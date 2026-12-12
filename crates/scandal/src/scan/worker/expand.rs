@@ -6,12 +6,13 @@ use crate::scan::planner::expansion::ZoneDemand;
 
 impl Worker {
     pub(super) fn partition_run(&self, start: u64, plan: &Plan) -> Option<PartitionRun> {
-        let priority = if self.output.order_buffer().is_none() {
-            self.priority_order.as_ref()
-        } else {
-            None
-        };
-        PartitionRun::for_plan(start, plan, self.output.is_reverse_rows(), priority)
+        PartitionRun::for_plan(start, plan, self.output.is_reverse_rows(), None)
+    }
+
+    pub(super) fn visit_order(&self) -> Option<&PriorityOrder> {
+        self.priority_order
+            .as_ref()
+            .filter(|_| self.output.order_buffer().is_none())
     }
 
     /// An estimate can drive discovery, but cannot place rows in an
@@ -63,7 +64,7 @@ impl Worker {
         if let Some(run) = self.partition_run(scout.row_range.start, &scout.plan) {
             self.adopt_partition_run(Arc::new(
                 run.with_satisfaction(satisfaction)
-                    .with_retained_evidence(retained_evidence),
+                    .bind_region(retained_evidence, self.visit_order()),
             ));
             self.frontier.finish_scout();
             return Ok(());
@@ -132,15 +133,14 @@ impl Worker {
                     return Ok(());
                 }
 
-                let live_rows = RowSet::from_range(0..total_rows);
-                let acquisition = if demand == ZoneDemand::FoldOnly {
-                    Ok(Acquisition::Ready(EvidenceProgress::new(
-                        nzones,
-                        self.planner.request.blueprint.conjuncts.len(),
-                    )))
-                } else {
-                    self.acquire_region(evidence, data, &bounds, &live_rows, &satisfaction)
-                };
+                let lease = Lease::with_evidence(
+                    scout.row_range,
+                    RowSet::from_range(0..total_rows),
+                    data.clone(),
+                    retained_evidence,
+                );
+                let index = self.index_scope(evidence, bounds);
+                let acquisition = self.acquire_index(&lease, &index, &satisfaction, demand);
                 let (task, est_bytes, overlap) = match acquisition {
                     Ok(Acquisition::Pending {
                         task,
@@ -152,27 +152,17 @@ impl Worker {
                         return Err(error);
                     }
                     Ok(Acquisition::Ready(progress)) => {
-                        let result = self.finish_scout_indexed(
-                            scout.row_range,
-                            Arc::clone(data),
-                            Arc::clone(evidence),
-                            satisfaction,
-                            retained_evidence,
-                            &bounds,
-                            progress,
-                        );
+                        let result =
+                            self.finish_scout_indexed(lease, index, satisfaction, progress);
                         self.frontier.finish_scout();
                         return result;
                     }
                 };
                 let pending = PendingEvidence::Scout {
-                    row_range: scout.row_range,
-                    data: Arc::clone(data),
-                    evidence: Arc::clone(evidence),
+                    lease,
+                    index,
                     satisfaction,
-                    retained_evidence,
                     overlap,
-                    bounds,
                     task,
                 };
                 let _ = self.poll_pending_evidence_slot(pending, est_bytes)?;
@@ -193,19 +183,7 @@ impl Worker {
                         self.frontier.finish_scout();
                         return Ok(());
                     }
-                    self.frontier.finish_scout();
-                    if matches!(data.as_ref(), Plan::RowSequence(_)) {
-                        self.push_sliced_leases_with_deletes(
-                            scout.row_range,
-                            data,
-                            surviving,
-                            &satisfaction,
-                            &retained_evidence,
-                            is_opaque_del,
-                        )?;
-                        return Ok(());
-                    }
-                    return self.start_lease(LeaseState::new(
+                    return self.lease_from_scout(LeaseState::new(
                         Lease::with_evidence(
                             scout.row_range,
                             surviving,
@@ -336,8 +314,7 @@ impl Worker {
             | Plan::List { .. }
             | Plan::Nested(_) => {
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
-                self.frontier.finish_scout();
-                self.start_lease(LeaseState::new(
+                self.lease_from_scout(LeaseState::new(
                     Lease::with_evidence(
                         scout.row_range,
                         RowSet::from_range(0..len),

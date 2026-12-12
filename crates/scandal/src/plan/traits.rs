@@ -1,5 +1,6 @@
 //! The 6 plain dyn-compatible plug-in traits and plan-facing descriptor types.
 
+use std::borrow::Borrow;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -166,7 +167,17 @@ impl ConjunctSatisfaction {
             Self::All => Self::All,
             Self::AllAtGen(g) => Self::AllAtGen(*g),
             Self::Partial(sat) => {
-                let shifted = RowSpan::new(offset..end).local_selection(sat);
+                // A visit can retain the owner's coordinates. Clip before
+                // intersecting two fragmented masks so each claim only touches
+                // the proof runs that overlap its live rows.
+                let shifted = if offset == 0 {
+                    let Some(rows) = local_live.bounds() else {
+                        return Self::None;
+                    };
+                    sat.intersect_range(rows.start..rows.end.min(end))
+                } else {
+                    RowSpan::new(offset..end).local_selection(sat)
+                };
                 let relevant = shifted.intersect(local_live);
                 if relevant.is_empty() {
                     Self::None
@@ -1108,7 +1119,11 @@ impl ZoneBounds {
             Self::Fixed {
                 zone_len,
                 row_count: rows,
-            } => *zone_len > 0 && *rows == row_count,
+            } => {
+                *zone_len > 0
+                    && *rows == row_count
+                    && usize::try_from(row_count.div_ceil(*zone_len)).is_ok()
+            }
             Self::Ragged(ranges) => {
                 let mut cursor = 0;
                 for range in ranges.iter() {
@@ -1444,6 +1459,32 @@ impl AggRequest {
         crate::compile::QueryMasks::referenced_field_masks(expr)
     }
 
+    /// Read ranking hints from borrowed entries or projected subranges.
+    /// Resolve the field path once per window, keeping the same bound
+    /// precision and null semantics as physical facts.
+    pub fn visit_bounds<S: Borrow<crate::compile::ZoneStats>>(
+        &self,
+        bounds: &ZoneBounds,
+        zones: &[usize],
+        stats: impl Fn(usize) -> Option<S>,
+    ) -> Option<Vec<Option<Scalar>>> {
+        if !self.func.is::<super::ValueBound>() && !self.func.is::<NullCount>() {
+            return None;
+        }
+        self.pure_field_path()?;
+        let dtype = self.input.as_ref()?.dtype();
+        Some(
+            zones
+                .iter()
+                .map(|&z| {
+                    let range = bounds.range(z)?;
+                    let rows = range.end.checked_sub(range.start)?;
+                    self.column_partial(stats(z)?.borrow(), rows, dtype)
+                })
+                .collect(),
+        )
+    }
+
     /// Synthesizes an exact `partial_dtype` `Scalar` from `(stats, zone_rows, col_dtype)` for built-in
     /// Vortex aggregate functions (`Count`, `NullCount`, `NanCount`, `Min`, `Max`, `Sum`, `SumV2`)
     /// when zone statistics are provably exact (`R8`), returning `None` whenever leaf decode is required.
@@ -1464,6 +1505,15 @@ impl AggRequest {
         let st = stats?;
         let dt = col_dtype.or_else(|| self.input.as_ref().map(BoundExpression::dtype))?;
 
+        self.column_partial(st, zone_rows, dt)
+    }
+
+    fn column_partial(
+        &self,
+        st: &crate::compile::ZoneStats,
+        zone_rows: u64,
+        dt: &DType,
+    ) -> Option<Scalar> {
         // A directional bound is its own aggregate. Its state can never
         // satisfy Min or Max, even if its scalar has the same physical type.
         if let Some(opts) = self.func.as_opt::<super::ValueBound>() {
@@ -2215,6 +2265,17 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
         _input: Option<&BoundExpression>,
     ) -> VortexResult<Option<Arc<ZoneFacts>>> {
         Ok(None)
+    }
+
+    /// Optional, resident visit-order hints for a directional bound or null
+    /// count. Return one entry per requested zone in request order, with None
+    /// for unknowns. Never use these hints to skip rows or answer aggregates.
+    /// Implement this only if the requested entries can be accessed directly,
+    /// even before zone discovery. Unknown ordinals must be safe to probe.
+    /// Providers can delegate to [`ZoneFacts::visit_bounds`](crate::compile::evidence::ZoneFacts::visit_bounds).
+    /// Scoring never polls `eval_aggregate` or requires discovery of all zones.
+    fn visit_bounds(&self, _req: &AggRequest, _zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+        None
     }
 
     /// Binds an abstract `StatFn(input, agg)` request to an `N_zones`-length `ArrayRef`

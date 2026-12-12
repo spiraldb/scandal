@@ -5,6 +5,7 @@ mod discovery;
 pub(crate) use discovery::DiscoveryClaim;
 mod prefix;
 mod run;
+mod visits;
 pub(crate) use admission::{LazyScoutPermit, RegionContext};
 pub(crate) use prefix::PrefixWork;
 pub use run::PartitionRun;
@@ -14,25 +15,55 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
+use vortex_mask::Mask;
 
 use super::driver::{PriorityOrder, Rank};
 use super::planner::regions::RegionStep;
-use crate::plan::{ConjunctSatisfaction, EvidenceSource, Plan, RowSet, SeekGranularity};
+use crate::plan::{
+    ConjunctSatisfaction, EvidenceSource, Plan, RowSet, SeekGranularity, ZoneBounds,
+};
 use crate::sync::{WaitQueue, Waiter};
 
 /// Inline-allocated per-conjunct satisfaction vector (`0` heap allocs for `<= 8` conjuncts on `None`/`All`).
 pub type SatisfactionVec = SmallVec<[ConjunctSatisfaction; 8]>;
 
-/// Retained outer [`EvidenceSource`] anchored at its global `base_row_offset` so descendant
-/// [`Scout`]s, [`PartitionRun`]s, and [`Lease`]s can re-evaluate dynamic conjunct zone proofs
-/// whenever dynamic filter versions advance mid-scan (`P1-11`).
+/// Each descendant tracks which generation it has applied to its own rows.
+/// The physical partition and proof vector span all descendants, including
+/// runs stolen by other workers. Both expire with the last descendant.
 #[derive(Clone, Debug)]
 pub(crate) struct RetainedEvidence {
-    pub(crate) source: Arc<dyn EvidenceSource>,
-    pub(crate) base_row_offset: u64,
-    pub(crate) evaluated_dyn_gens: SmallVec<[u64; 4]>,
+    pub(super) zones: Arc<RetainedZones>,
+    pub(super) evaluated_dyn_gens: SmallVec<[u64; 4]>,
+}
+
+#[derive(Debug)]
+pub(super) struct RetainedZones {
+    pub(super) source: Arc<dyn EvidenceSource>,
+    pub(super) bounds: ZoneBounds,
+    pub(super) base_row_offset: u64,
+    pub(super) falsified: ArcSwapOption<(SmallVec<[u64; 4]>, Mask)>,
+}
+
+impl RetainedEvidence {
+    pub(super) fn new(
+        source: Arc<dyn EvidenceSource>,
+        bounds: ZoneBounds,
+        base_row_offset: u64,
+        evaluated_dyn_gens: SmallVec<[u64; 4]>,
+    ) -> Self {
+        Self {
+            zones: Arc::new(RetainedZones {
+                source,
+                bounds,
+                base_row_offset,
+                falsified: ArcSwapOption::empty(),
+            }),
+            evaluated_dyn_gens,
+        }
+    }
 }
 
 /// A metadata-scout unit at the back of the `Frontier`.

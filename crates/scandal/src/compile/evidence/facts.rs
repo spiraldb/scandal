@@ -74,6 +74,28 @@ impl ZoneFacts {
         }
     }
 
+    /// Project advisory scores from resident facts for the given ordinals,
+    /// checking only their coordinates against the provider's partition.
+    pub fn visit_bounds(
+        &self,
+        req: &AggRequest,
+        bounds: &ZoneBounds,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        let (input, stats) = self.column.as_ref()?;
+        if req.input.as_ref()? != input || self.bounds.len() != bounds.len() {
+            return None;
+        }
+        // A ragged partition may have millions of cuts. Check only requested
+        // coordinates, since these hints can never certify coverage.
+        req.visit_bounds(bounds, zones, |z| {
+            if self.bounds.range(z) != bounds.range(z) {
+                return None;
+            }
+            stats.get(z)?.as_ref()
+        })
+    }
+
     /// A whole-plan summary requires disjoint, gapless coverage in plan order.
     pub(crate) fn covers(&self, bounds: &ZoneBounds, rows: u64) -> bool {
         self.matches_bounds(bounds) && bounds.covers(rows)
@@ -112,8 +134,41 @@ impl ZoneFacts {
 mod tests {
     use std::sync::Arc;
 
+    use vortex_array::aggregate_fn::fns::null_count::NullCount;
+    use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
+    use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::scalar::Scalar;
+    use vortex_error::VortexResult;
+
     use super::ZoneFacts;
-    use crate::plan::ZoneBounds;
+    use crate::compile::ZoneStats;
+    use crate::plan::{AggRequest, BoundExpression, ZoneBounds};
+
+    #[test]
+    fn sparse_hints_require_the_requested_physical_coordinates() -> VortexResult<()> {
+        let input = BoundExpression::new_root(DType::Primitive(PType::I64, Nullability::Nullable));
+        let req = AggRequest::expr(input.clone(), NullCount.bind(EmptyOptions));
+        let facts = ZoneFacts::column(
+            ZoneBounds::Ragged(Arc::from([0..4, 4..8, 8..12])),
+            input,
+            vec![
+                Some(ZoneStats::from_directional_bounds(
+                    None,
+                    None,
+                    Some(1),
+                    None
+                ));
+                3
+            ],
+        )?;
+        // The first cut moved. Only the last zone still maps to the same rows.
+        let moved = ZoneBounds::Ragged(Arc::from([0..5, 5..8, 8..12]));
+        assert_eq!(
+            facts.visit_bounds(&req, &moved, &[2, 1, 0]),
+            Some(vec![Some(Scalar::from(1_u64)), None, None])
+        );
+        Ok(())
+    }
 
     #[test]
     fn summary_rejects_overlaps_gaps_and_changed_partitions() {

@@ -1,7 +1,13 @@
 //! Revisit retained facts when dynamic generations advance.
 
+#[cfg(test)]
+mod tests;
+
 use super::*;
+use crate::compile::evidence::ProofBatch;
+use crate::kernel::zones::ZoneWindow;
 use smallvec::SmallVec;
+use vortex_mask::Mask;
 
 impl Worker {
     #[inline]
@@ -11,21 +17,20 @@ impl Worker {
             .collect()
     }
 
-    pub(super) fn eval_retained_dynamic_falsify(
+    fn eval_retained_dynamic_falsify(
         &mut self,
-        source: &Arc<dyn EvidenceSource>,
+        ret: &RetainedEvidence,
         cur_gens: &SmallVec<[u64; 4]>,
     ) -> VortexResult<Option<Mask>> {
-        let key = PinnedArcKey::new(Arc::clone(source));
-        if let Some((cached_key, cached_gens, cached_mask)) = &self.cached_dynamic_zone_falsify
-            && cached_key == &key
-            && cached_gens == cur_gens
+        let zones = &ret.zones;
+        let observed = zones.falsified.load();
+        if let Some((gens, mask)) = observed.as_deref()
+            && gens == cur_gens
         {
-            return Ok(Some(cached_mask.clone()));
+            return Ok(Some(mask.clone()));
         }
 
-        let bounds = source.zone_bounds();
-        let nzones = bounds.len();
+        let nzones = zones.bounds.len();
         if nzones == 0 {
             return Ok(None);
         }
@@ -33,6 +38,7 @@ impl Worker {
         self.refresh_all_dynamic_proofs();
         let mut combined: Option<Mask> = None;
         let num_conjuncts = self.planner.request.blueprint.conjuncts.len();
+        let mut batch = ProofBatch::new(zones.source.as_ref(), &zones.bounds, num_conjuncts > 1);
         for c_idx in 0..num_conjuncts {
             let Some(proof) = self
                 .planner
@@ -44,19 +50,11 @@ impl Worker {
                 continue;
             };
             let mut io_cx = IoCx::new(&self.io_scope, &mut self.io_session);
-            match EvidenceEvaluator::eval_compiled_proof_now(
-                &proof,
-                source.as_ref(),
-                &bounds,
-                &mut io_cx,
-                &mut self.exec_ctx,
-            ) {
+            match batch.eval_now(&proof, &mut io_cx, &mut self.exec_ctx) {
                 Some(Ok(mask)) => {
                     combined = Some(match combined {
                         None => mask,
-                        Some(prev) => {
-                            Mask::from_buffer(&prev.to_bit_buffer() | &mask.to_bit_buffer())
-                        }
+                        Some(prev) => prev | &mask,
                     });
                 }
                 Some(Err(e)) => return Err(e),
@@ -65,7 +63,12 @@ impl Worker {
         }
 
         let mask = combined.unwrap_or_else(|| Mask::new_false(nzones));
-        self.cached_dynamic_zone_falsify = Some((key, cur_gens.clone(), mask.clone()));
+        // Concurrent misses may compute independently. Never wait on a
+        // format callback, or replace a peer's newer result on completion.
+        if self.current_dyn_gens() == *cur_gens {
+            let entry = Arc::new((cur_gens.clone(), mask.clone()));
+            zones.falsified.compare_and_swap(&observed, Some(entry));
+        }
         Ok(Some(mask))
     }
 
@@ -86,43 +89,24 @@ impl Worker {
             return Ok(false);
         }
         let cur_gens = self.current_dyn_gens();
-        let span_len = scout_range.end - scout_range.start;
 
         for ret in &retained_evidence.evidence {
             if ret.evaluated_dyn_gens == cur_gens {
                 continue;
             }
-            let Some(falsified) = self.eval_retained_dynamic_falsify(&ret.source, &cur_gens)?
-            else {
+            let Some(falsified) = self.eval_retained_dynamic_falsify(ret, &cur_gens)? else {
                 continue;
             };
             if falsified.true_count() == 0 {
                 continue;
             }
-            let bounds = ret.source.zone_bounds();
-            let nzones = bounds.len().min(falsified.len());
-            let rel_off = scout_range.start.saturating_sub(ret.base_row_offset);
-            let rel_end = rel_off.saturating_add(span_len);
-
-            let mut remaining = RowSet::from_range(0..span_len);
-            let mut pruned_zones = 0u64;
-            for z in 0..nzones {
-                let Some(zr) = bounds.range(z) else {
-                    continue;
-                };
-                if zr.end <= rel_off || zr.start >= rel_end || !falsified.value(z) {
-                    continue;
-                }
-                let lz_start = zr.start.saturating_sub(rel_off);
-                let lz_end = zr.end.min(rel_end).saturating_sub(rel_off);
-                if lz_start < lz_end {
-                    remaining = remaining.difference(&RowSet::from_range(lz_start..lz_end));
-                    if zr.start >= rel_off {
-                        pruned_zones += 1;
-                    }
-                }
-            }
-            if remaining.is_empty() {
+            if let Some(window) = ZoneWindow::new(
+                &ret.zones.bounds,
+                &falsified,
+                ret.zones.base_row_offset,
+                scout_range,
+            ) && let Some(pruned_zones) = window.fully_pruned()
+            {
                 if pruned_zones > 0 {
                     self.stats.zones_pruned_dynamic += pruned_zones;
                     self.flush_telemetry();
@@ -149,7 +133,6 @@ impl Worker {
             return Ok(!live_rows.is_empty());
         }
         let cur_gens = self.current_dyn_gens();
-        let lease_len = global_range.end.saturating_sub(global_range.start);
         let prev_pruned = self.stats.zones_pruned_dynamic;
 
         for ret in lease_evidence.evidence.iter_mut() {
@@ -157,39 +140,22 @@ impl Worker {
                 continue;
             }
             ret.evaluated_dyn_gens = cur_gens.clone();
-            let Some(falsified) = self.eval_retained_dynamic_falsify(&ret.source, &cur_gens)?
-            else {
+            let Some(falsified) = self.eval_retained_dynamic_falsify(ret, &cur_gens)? else {
                 continue;
             };
             if falsified.true_count() == 0 {
                 continue;
             }
-            let bounds = ret.source.zone_bounds();
-            let nzones = bounds.len().min(falsified.len());
-            let rel_off = global_range.start.saturating_sub(ret.base_row_offset);
-            let rel_end = rel_off.saturating_add(lease_len);
-
-            for z in 0..nzones {
-                let Some(zr) = bounds.range(z) else {
-                    continue;
-                };
-                if zr.end <= rel_off || zr.start >= rel_end || !falsified.value(z) {
-                    continue;
-                }
-                let lz_start = zr.start.saturating_sub(rel_off);
-                let lz_end = zr.end.min(rel_end).saturating_sub(rel_off);
-                if lz_start < lz_end {
-                    let z_rs = RowSet::from_range(lz_start..lz_end);
-                    if !live_rows.intersect(&z_rs).is_empty() {
-                        *live_rows = live_rows.difference(&z_rs);
-                        if zr.start >= rel_off {
-                            self.stats.zones_pruned_dynamic += 1;
-                        }
-                        if live_rows.is_empty() {
-                            self.flush_telemetry();
-                            return Ok(false);
-                        }
-                    }
+            if let Some(window) = ZoneWindow::new(
+                &ret.zones.bounds,
+                &falsified,
+                ret.zones.base_row_offset,
+                global_range,
+            ) {
+                self.stats.zones_pruned_dynamic +=
+                    window.prune(live_rows, lease_evidence.visit_offset);
+                if live_rows.is_empty() {
+                    break;
                 }
             }
         }

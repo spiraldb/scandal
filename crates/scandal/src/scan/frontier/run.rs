@@ -9,7 +9,8 @@ use parking_lot::Mutex;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::{RegionContext, SatisfactionVec, admission};
+use super::visits::{Visits, ZoneHints};
+use super::{Lease, RegionContext, SatisfactionVec, admission};
 use crate::kernel::Cursor;
 use crate::plan::{
     LazyNode, Plan, RowDomain, RowSequence, RowSet, RowSpan, ScanQuery, SeekGranularity,
@@ -50,6 +51,11 @@ impl VisitMap {
     }
 }
 
+enum WindowStage {
+    Initial,
+    Successor,
+}
+
 /// One immutable permutation shared by peers. The final claim exposes
 /// the next window even when discovery visits ready and unopened files in
 /// different orders. No visit waits for another visit to finish.
@@ -57,6 +63,7 @@ impl VisitMap {
 struct RankedWindow {
     first: usize,
     physical: Vec<usize>,
+    hints: Option<Arc<ZoneHints>>,
     tail: Range<usize>,
     remaining: AtomicUsize,
 }
@@ -70,7 +77,7 @@ pub struct PartitionRun {
     pub is_lazy_parent: bool,
     pub owned: AtomicBool,
     pub(crate) satisfaction: SatisfactionVec,
-    pub(super) sequence: RowSequence,
+    pub(super) source: Visits,
     domain: RowDomain,
     base_offset: u64,
     reverse: bool,
@@ -107,15 +114,34 @@ impl PartitionRun {
         reverse: bool,
         seek_granularity: SeekGranularity,
     ) -> Self {
-        let count = sequence.region_count();
+        Self::new(
+            base_offset,
+            Visits::Children(sequence.clone()),
+            reverse,
+            seek_granularity,
+        )
+    }
+
+    fn new(
+        base_offset: u64,
+        source: Visits,
+        reverse: bool,
+        seek_granularity: SeekGranularity,
+    ) -> Self {
+        let (count, domain, is_lazy_parent) = match &source {
+            Visits::Children(seq) => (seq.region_count(), seq.domain(), seq.may_open_files()),
+            Visits::Spans { owner, bounds } => {
+                (bounds.len(), RowDomain::Exact(owner.row_count()), false)
+            }
+        };
         Self {
             cursor: Cursor::new(0, count, seek_granularity),
             visit_count: count,
-            is_lazy_parent: sequence.may_open_files(),
+            is_lazy_parent,
             owned: AtomicBool::new(false),
             satisfaction: SatisfactionVec::new(),
-            sequence: sequence.clone(),
-            domain: sequence.domain(),
+            source,
+            domain,
             base_offset,
             reverse,
             visits: VisitMap::Direct,
@@ -126,23 +152,97 @@ impl PartitionRun {
         }
     }
 
-    pub(crate) fn prioritized(mut self, priority: Option<&PriorityOrder>) -> Self {
+    /// A terminal owner can yield a visit at each useful boundary while
+    /// retaining a single coordinate system. Without a score, decode once.
+    pub(crate) fn ranked_spans(
+        lease: &mut Lease,
+        order: &PriorityOrder,
+    ) -> VortexResult<Option<Self>> {
+        let mut offered = lease.lease_evidence.hints.take();
+        while let Some(hints) = offered {
+            offered = hints.outer.clone();
+            if !hints.describes(lease.plan.row_count()) || !lease.plan.has_exact_row_count() {
+                continue;
+            }
+            let source = Visits::Spans {
+                owner: lease.plan.clone(),
+                bounds: hints.bounds.clone(),
+            };
+            let (run, _) = Self::new(lease.row_range.start, source, false, SeekGranularity::Row)
+                .with_selection(lease.live_rows.clone(), lease.has_opaque_deletes)?;
+            let run = run.rank_window(Some(order), Some(hints), WindowStage::Initial);
+            if run.ranked() {
+                return Ok(Some(run));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn bind_region(
+        self,
+        mut context: RegionContext,
+        priority: Option<&PriorityOrder>,
+    ) -> Self {
+        let hints = context.hints.take();
+        self.rank_window(priority, hints, WindowStage::Initial)
+            .with_retained_evidence(context)
+    }
+
+    pub(crate) fn prioritized(self, priority: Option<&PriorityOrder>) -> Self {
+        self.rank_window(priority, None, WindowStage::Initial)
+    }
+
+    fn rank_window(
+        mut self,
+        priority: Option<&PriorityOrder>,
+        hints: Option<Arc<ZoneHints>>,
+        stage: WindowStage,
+    ) -> Self {
         let Some(order) = priority else { return self };
         let (first, end) = self.cursor.snapshot();
         if self.reverse || end - first <= 1 {
             return self;
         }
         let stop = end.min(first.saturating_add(PriorityOrder::WINDOW));
-        let indices = (first..stop)
+        let indices: Vec<_> = (first..stop)
             .map(|i| self.visits.physical_index(i))
             .collect();
-        let Some(physical) = order.order_partitions(&self.sequence, indices) else {
+        let mut offered = hints.as_deref();
+        let mut projected = None;
+        while let Some(h) = offered {
+            if self.domain.exact_count().is_some_and(|n| h.describes(n)) {
+                projected = h.order(
+                    order,
+                    &self.source,
+                    self.selection.as_ref().map(|s| &s.live_rows),
+                    &indices,
+                );
+            }
+            if projected.is_some() || self.retains_owner_coordinates() {
+                break;
+            }
+            offered = h.outer.as_deref();
+        }
+        let physical = if let Some(ranked) = projected {
+            ranked
+        } else if let Some(seq) = self.source.children() {
+            // The next window may have useful bounds even if this one has none.
+            match order.order_partitions(seq, indices.clone()) {
+                Some(ranked) => ranked,
+                None if hints.is_some() => indices,
+                None => return self,
+            }
+        } else if matches!(stage, WindowStage::Successor) {
+            // This window may lack scores while its successor has them.
+            indices
+        } else {
             return self;
         };
         self.cursor = Cursor::new(first, stop, self.cursor.granularity());
         self.window = Some(Box::new(RankedWindow {
             first,
             physical,
+            hints,
             tail: stop..end,
             remaining: AtomicUsize::new(stop - first),
         }));
@@ -169,7 +269,10 @@ impl PartitionRun {
             window.tail.end,
             self.cursor.granularity(),
         );
-        Some(self.split(tail).prioritized(priority))
+        Some(
+            self.split(tail)
+                .rank_window(priority, window.hints.clone(), WindowStage::Successor),
+        )
     }
 
     pub(super) fn split(&self, cursor: Cursor) -> Self {
@@ -177,7 +280,7 @@ impl PartitionRun {
             window: None,
             cursor,
             owned: AtomicBool::new(true),
-            sequence: self.sequence.clone(),
+            source: self.source.clone(),
             visits: self.visits.clone(),
             selection: self.selection.clone(),
             satisfaction: self.satisfaction.clone(),
@@ -222,9 +325,9 @@ impl PartitionRun {
             visit_end: 1,
             physical_end: physical.start + 1,
         };
-        let mut row_end = self.sequence.partition_span(physical.start)?.rows().end;
+        let mut row_end = self.source.partition_span(physical.start)?.rows().end;
         let locate = |row| {
-            self.sequence
+            self.source
                 .child_index_at_row(row)
                 .ok_or_else(|| vortex_err!("no sequence child covers row {row}"))
         };
@@ -233,7 +336,7 @@ impl PartitionRun {
                 return Ok(());
             }
             let last = locate(span.end - 1)?;
-            let next = self.sequence.partition_span(last)?.rows();
+            let next = self.source.partition_span(last)?.rows();
             let first = if span.start <= row_end {
                 current.physical_end
             } else if next.contains(&span.start) {
@@ -277,7 +380,7 @@ impl PartitionRun {
             vortex_bail!("selection exceeds sequence extent");
         }
         let locate = |row| {
-            self.sequence
+            self.source
                 .child_index_at_row(row)
                 .ok_or_else(|| vortex_err!("no sequence child covers row {row}"))
         };
@@ -291,8 +394,8 @@ impl PartitionRun {
                 locate(bounds.end - 1)?
             };
             physical = first..last + 1;
-            covered = self.sequence.partition_span(first)?.rows().start
-                ..self.sequence.partition_span(last)?.rows().end;
+            covered = self.source.partition_span(first)?.rows().start
+                ..self.source.partition_span(last)?.rows().end;
         }
         let covered = self.global_range(RowSpan::new(covered));
         let range = if let Some(groups) = self.selected_groups(&live_rows, physical.clone())? {
@@ -347,12 +450,24 @@ impl PartitionRun {
         let Some(selection) = &self.selection else {
             return Ok(None);
         };
-        let span = self.sequence.partition_span(self.physical_index(ordinal))?;
+        let span = self.source.partition_span(self.physical_index(ordinal))?;
+        if matches!(self.source, Visits::Spans { .. }) {
+            // No rebase. Row indices, proofs and the output all address the owner.
+            return Ok(Some((
+                span.rows(),
+                selection.live_rows.intersect_range(span.rows()),
+                selection.has_opaque_deletes,
+            )));
+        }
         Ok(Some((
             span.rows(),
             span.local_selection(&selection.live_rows),
             selection.has_opaque_deletes,
         )))
+    }
+
+    pub(crate) fn retains_owner_coordinates(&self) -> bool {
+        matches!(self.source, Visits::Spans { .. })
     }
 
     #[must_use]
@@ -362,12 +477,13 @@ impl PartitionRun {
     }
 
     pub(in crate::scan) fn next_step(&self, visit: usize) -> RegionStep {
-        match &self.sequence {
-            RowSequence::Stored(children) => RegionStep::for_plan(
+        match self.source.children() {
+            None => RegionStep::Recheck,
+            Some(RowSequence::Stored(children)) => RegionStep::for_plan(
                 &children[self.physical_index(visit)],
                 !self.retained_evidence.evidence.is_empty(),
             ),
-            RowSequence::OnDemand(_) => RegionStep::Expand,
+            Some(RowSequence::OnDemand(_)) => RegionStep::Expand,
         }
     }
 
@@ -378,7 +494,8 @@ impl PartitionRun {
             return None;
         }
         let physical = self.physical_index(visit);
-        let node = match &self.sequence {
+        let sequence = self.source.children()?;
+        let node = match sequence {
             RowSequence::Stored(children) => {
                 let Plan::Lazy(node) = children[physical].as_ref() else {
                     return None;
@@ -396,8 +513,7 @@ impl PartitionRun {
         node.discovery()?;
         // Validate the same seams as demand materialization. Leave an
         // invalid span unclaimed so only a required visit reports it.
-        let rows = self
-            .sequence
+        let rows = sequence
             .known_span(physical)
             .ok()?
             .map_or(0..node.row_count(), |span| self.global_range(span));
@@ -419,17 +535,30 @@ impl PartitionRun {
         if self.domain.exact_count().is_none() {
             return Some(0..0);
         }
-        let range = self.sequence.scheduling_range(self.physical_index(ordinal));
+        let range = self.source.scheduling_range(self.physical_index(ordinal));
         Some(self.global_range(RowSpan::new(range)))
     }
 
     /// Only on-demand materialization needs a query binding.
     #[must_use]
     pub fn sequence_dtype(&self) -> Option<&DType> {
-        match &self.sequence {
+        match self.source.children()? {
             RowSequence::Stored(_) => None,
             RowSequence::OnDemand(source) => Some(source.dtype()),
         }
+    }
+
+    /// Retained evidence addresses forward physical rows. Validate both seams
+    /// before letting a proof retire a claim without materializing its child.
+    pub(crate) fn evidence_range(&self, ordinal: usize) -> VortexResult<Option<Range<u64>>> {
+        if self.reverse || self.domain.exact_count().is_none() {
+            return Ok(None);
+        }
+        let span = self.source.partition_span(self.physical_index(ordinal))?;
+        if self.base_offset.checked_add(span.rows().end).is_none() {
+            vortex_bail!("partition exceeds the physical row address space");
+        }
+        Ok(Some(self.global_range(span)))
     }
 
     /// Materialize a claimed child while preserving the physical query coordinates.
@@ -442,10 +571,15 @@ impl PartitionRun {
             return Ok(None);
         };
         let index = self.physical_index(ordinal);
-        let child = if self.selection.is_some() {
-            self.sequence.materialize(index, query)?
-        } else {
-            self.sequence.discover(index, query)?
+        let child = match &self.source {
+            Visits::Children(seq) if self.selection.is_some() => seq.materialize(index, query)?,
+            Visits::Children(seq) => seq.discover(index, query)?,
+            Visits::Spans { owner, .. } => {
+                return Ok(Some((
+                    self.global_range(RowSpan::new(0..owner.row_count())),
+                    owner.clone(),
+                )));
+            }
         };
         Ok(Some((self.domain.visit_range(range, &child), child)))
     }

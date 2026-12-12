@@ -36,7 +36,7 @@ use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentit
 use scandal::plan::{
     AggRequest, ColMask, CompareOperator, EvidenceSource, FieldId, FieldMask, FieldMaskOps,
     FloatOrder, IndexEvidence, IoCx, Plan, ReadPreview, RowSequence, RowSet, ScalarCompareMode,
-    SeekGranularity, ZoneMask, bound,
+    SeekGranularity, ValueBound, ValueBoundOptions, ZoneMask, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -810,6 +810,14 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     let scoped_bounds = scoped.zone_bounds();
     assert_eq!(scoped_bounds.len(), 2);
 
+    let upper = AggRequest::top_field(
+        schema_map.vortex_dtype(),
+        FieldId(0),
+        ValueBound.bind(ValueBoundOptions { upper: true }),
+    )?;
+    // Ranking alone must not trigger a full page-column conversion.
+    assert!(scoped.visit_bounds(&upper, &[1]).is_none());
+
     // Multi-page `stats_for_subrange` merge: even if `relevant_leaves` is empty (`1` whole-RG zone),
     // `zone_stats` on 2-page `metric` merges min (`1000`) and max (`1000 + 199*3 = 1597`) across pages!
     let single_zone = ParquetZoneSource::new(
@@ -895,6 +903,20 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         scoped.shared_cache(),
     )
     .with_relevant_leaves(Some(Arc::clone(&relevant)));
+    // The shared cache has decoded both pages. A clipped window still
+    // inherits the second page's upper bound, but not its exact maximum.
+    assert_eq!(clipped.zone_bounds().len(), 1);
+    let hints = clipped
+        .visit_bounds(&upper, &[0, 1])
+        .ok_or_else(|| vortex_err!("missing cached window hints"))?;
+    assert_eq!(
+        hints[0]
+            .as_ref()
+            .and_then(|s| s.as_primitive_opt()?.pvalue()),
+        Some(PValue::I32(199))
+    );
+    assert!(hints[1].is_none());
+    assert!(clipped.visit_bounds(&max, &[0]).is_none());
     let scope = scheduler.scope();
     let mut session_io = scope.session();
     let mut io = IoCx::new(&scope, &mut session_io);

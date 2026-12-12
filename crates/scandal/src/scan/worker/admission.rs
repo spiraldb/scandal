@@ -143,10 +143,36 @@ impl Worker {
             {
                 self.output.mark_pruned(gap);
             }
-            if let Some((range, rows, opaque)) = run
+            let mut selection = run
                 .child_selection(i)
-                .inspect_err(|_| self.frontier.finish_scout())?
-            {
+                .inspect_err(|_| self.frontier.finish_scout())?;
+            // Stored children already exist. For an on-demand child, only pay
+            // for a positional lookup when an ancestor proof can have changed.
+            if restricted && run.sequence_dtype().is_some() {
+                let generations = self.current_dyn_gens();
+                if run_ev
+                    .evidence
+                    .iter()
+                    .any(|e| e.evaluated_dyn_gens != generations)
+                    && let Some(global) = run
+                        .evidence_range(i)
+                        .inspect_err(|_| self.frontier.finish_scout())?
+                {
+                    let pruned = match &mut selection {
+                        Some((_, rows, _)) => self
+                            .prune_live_rows_with_retained_evidence(&global, rows, &mut run_ev)
+                            .map(|live| !live),
+                        None => self.is_scout_pruned_by_retained_evidence(&global, &run_ev),
+                    }
+                    .inspect_err(|_| self.frontier.finish_scout())?;
+                    if pruned {
+                        self.output.mark_pruned(global);
+                        self.frontier.finish_scout();
+                        return Ok(true);
+                    }
+                }
+            }
+            if let Some((range, rows, opaque)) = selection {
                 if rows.is_empty() {
                     if let Some(global) = run.row_range(i) {
                         self.output.mark_pruned(global);
@@ -155,8 +181,14 @@ impl Worker {
                     return Ok(true);
                 }
                 restricted = true;
+                let origin = if run.retains_owner_coordinates() {
+                    run_ev.visit_offset = range.start;
+                    0
+                } else {
+                    range.start
+                };
                 for proof in &mut run_sat {
-                    *proof = proof.slice_to_window(range.start, range.end, &rows);
+                    *proof = proof.slice_to_window(origin, range.end, &rows);
                 }
                 selected = Some((rows, opaque));
             }
@@ -180,9 +212,9 @@ impl Worker {
                 if let Some((rows, opaque)) = selected {
                     let lease = Lease::with_evidence(row_range, rows, plan, run_ev)
                         .with_opaque_deletes(opaque);
-                    let result = self.start_lease(LeaseState::new(lease, run_sat));
-                    self.frontier.finish_scout();
-                    return result.map(|()| true);
+                    return self
+                        .lease_from_scout(LeaseState::new(lease, run_sat))
+                        .map(|()| true);
                 }
                 let scout = Scout { row_range, plan };
                 self.expand_scout(scout, run_sat, run_ev, purpose.lookahead())?;
