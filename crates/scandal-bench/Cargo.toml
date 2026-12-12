@@ -125,3 +125,7 @@ harness = false
 [[bin]]
 name = "r2_proxy"
 path = "src/bin/r2_proxy.rs"
+
+[[bench]]
+name = "directory_bench"
+harness = false

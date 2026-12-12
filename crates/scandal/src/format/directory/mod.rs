@@ -219,3 +219,6 @@ async fn expand_child(
     let mut io = IoCx::new(&scheduler, &mut session, Some(&scope));
     node.expand(&request, &mut io).await
 }
+
+#[cfg(test)]
+mod tests;

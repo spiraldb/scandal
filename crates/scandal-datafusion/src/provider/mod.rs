@@ -292,7 +292,7 @@ pub struct ScandalTableConfig {
     /// Optional custom `VortexSession` (defaults to [`default_scandal_session()`]).
     pub vortex_session: Option<VortexSession>,
     /// Whether to reuse parsed file footers & zone indexes cached at table registration (`true`
-    /// by default, matching DataFusion's `FileMetadataCache` and `CachedVortexMetadata`).
+    /// by default, matching DataFusion's file metadata cache and `CachedVortexMetadata`).
     pub cache_metadata: bool,
     /// Declared physical sort order `(column_name, SortOrder)` for sorted tables (enables
     /// `SortedProbeJoinRule` semi/anti-join pushdown).

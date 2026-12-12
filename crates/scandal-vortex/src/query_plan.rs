@@ -943,7 +943,7 @@ fn collect_layout_segment_announces(
 }
 
 /// Optional callback invoked when [`VortexLazyTableFile`] reads a footer from storage so callers
-/// (such as DuckDB's `MultiFileSession` or DataFusion's `FileMetadataCache`) can cache it.
+/// (such as DuckDB's `MultiFileSession` or DataFusion's file metadata cache) can cache it.
 pub type FooterCacheHook = Arc<dyn Fn(&Footer) + Send + Sync>;
 
 /// Optional synchronous mid-scan file-pruning callback returning `Ok(true)` when a runtime dynamic
