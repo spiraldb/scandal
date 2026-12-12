@@ -214,3 +214,77 @@ fn runnable_batch_preempts_discovery_even_when_the_tail_prunes_immediately() {
     s.complete(Completion::Computed(0)).unwrap();
     assert_eq!(s.poll(), Action::Done);
 }
+
+#[test]
+fn optional_evidence_can_save_a_read_but_cannot_stall_the_transport() {
+    for early in [true, false] {
+        let mut core = Scheduler::new(Arc::new(Table::lazy(2)), 2, 131072).unwrap();
+        assert_eq!(core.poll_with_capacity(0, 1), Action::Wait);
+        assert_eq!(core.metrics().claimed, 0);
+        assert_eq!(
+            core.poll(),
+            Action::Read(Read {
+                ordinal: 0,
+                kind: Kind::Metadata
+            })
+        );
+        core.complete(Completion::MayPrune(0)).unwrap();
+        assert_eq!(
+            core.poll(),
+            Action::Read(Read {
+                ordinal: 1,
+                kind: Kind::Metadata
+            })
+        );
+        if early {
+            assert!(core.prove_empty(0));
+        }
+        core.complete(Completion::Metadata {
+            ordinal: 1,
+            keep: false,
+        })
+        .unwrap();
+        if !early {
+            assert_eq!(
+                core.poll(),
+                Action::Read(Read {
+                    ordinal: 0,
+                    kind: Kind::Payload
+                })
+            );
+            assert!(!core.prove_empty(0));
+            core.complete(Completion::Payload(0)).unwrap();
+            assert_eq!(core.poll_with_capacity(1, 0), Action::Wait);
+            assert_eq!(
+                core.poll_with_capacity(0, 1),
+                Action::Compute(Compute { ordinal: 0 })
+            );
+            core.complete(Completion::Computed(0)).unwrap();
+        }
+        assert_eq!(core.poll(), Action::Done);
+        assert_eq!(core.metrics().avoided_payloads, u64::from(early));
+        assert_eq!(core.metrics().speculative_payloads, u64::from(!early));
+        assert_eq!(core.metrics().retained, 0);
+    }
+}
+
+#[test]
+fn immediate_pruning_does_not_starve_a_deferred_payload() {
+    let mut core =
+        Scheduler::new(Arc::new(Table::lazy(1_000_000).limit_visits(2)), 2, 131072).unwrap();
+    assert!(matches!(core.poll(), Action::Read(_)));
+    core.complete(Completion::MayPrune(0)).unwrap();
+    assert!(matches!(core.poll(), Action::Read(_)));
+    core.complete(Completion::Metadata {
+        ordinal: 1,
+        keep: false,
+    })
+    .unwrap();
+    assert_eq!(
+        core.poll(),
+        Action::Read(Read {
+            ordinal: 0,
+            kind: Kind::Payload
+        })
+    );
+}

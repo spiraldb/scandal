@@ -45,7 +45,7 @@ pub struct Compute {
 pub enum Action {
     Read(Read),
     Compute(Compute),
-    /// Outstanding work will wake the owner on completion.
+    /// The host must wake the owner on completion or a new grant.
     Wait,
     /// Includes draining cancelled operations. Inspect the terminal error.
     Done,
@@ -58,6 +58,9 @@ pub enum Completion {
         ordinal: u64,
         keep: bool,
     },
+    /// Metadata is sufficient for a full decode. A pending optional fact
+    /// could prove the payload unnecessary, e.g. a tightening join bound.
+    MayPrune(u64),
     Payload(u64),
     Computed(u64),
     ReadFailed(Read),
@@ -82,6 +85,9 @@ pub struct Metrics {
     pub peak_regions: usize,
     pub retained: usize,
     pub peak_bytes: usize,
+    pub avoided_payloads: u64,
+    pub speculative_payloads: u64,
+    pub waits: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +112,7 @@ pub struct Scheduler {
     next: u64,
     pending: Option<Region>,
     active: HashMap<u64, Active>,
+    deferred: VecDeque<u64>,
     reads: VecDeque<u64>,
     cpu: VecDeque<u64>,
     cancelled: bool,
@@ -125,6 +132,7 @@ impl Scheduler {
             next: 0,
             pending: None,
             active: HashMap::new(),
+            deferred: VecDeque::new(),
             reads: VecDeque::new(),
             cpu: VecDeque::new(),
             cancelled: false,
@@ -148,6 +156,9 @@ impl Scheduler {
     /// Submitted work still owns its grant until completion or cancellation acknowledgement.
     pub fn cancel(&mut self) {
         self.cancelled = true;
+        while let Some(id) = self.deferred.pop_front() {
+            self.retire(id);
+        }
         while let Some(id) = self.reads.pop_front() {
             self.retire(id);
         }
@@ -167,11 +178,33 @@ impl Scheduler {
         self.cancel();
     }
 
+    /// A sound negative proof can retire a deferred read until it is submitted.
+    /// A late proof returns false. The host still owes any issued completion.
+    pub fn prove_empty(&mut self, ordinal: u64) -> bool {
+        if let Some(index) = self.deferred.iter().position(|id| *id == ordinal) {
+            self.deferred.remove(index);
+            self.metrics.avoided_payloads += 1;
+            self.metrics.pruned += 1;
+            self.retire(ordinal);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Each call exposes at most one operation and visits at most one new descriptor.
     /// Hand the read to the transport before asking for the next operation.
     pub fn poll(&mut self) -> Action {
+        self.poll_with_capacity(1, 1)
+    }
+
+    /// Capacity describes the host's available submission slots on this turn.
+    /// A host that withholds capacity must wake the scan when it returns.
+    pub fn poll_with_capacity(&mut self, read_slots: usize, cpu_slots: usize) -> Action {
         if !self.cancelled {
-            if let Some(ordinal) = self.reads.pop_front() {
+            if read_slots > 0
+                && let Some(ordinal) = self.reads.pop_front()
+            {
                 self.active
                     .get_mut(&ordinal)
                     .unwrap_or_else(|| unreachable!())
@@ -182,14 +215,26 @@ impl Scheduler {
                     kind: Kind::Payload,
                 });
             }
-            if let Some(ordinal) = self.cpu.pop_front() {
+            if cpu_slots > 0
+                && let Some(ordinal) = self.cpu.pop_front()
+            {
                 self.active
                     .get_mut(&ordinal)
                     .unwrap_or_else(|| unreachable!())
                     .stage = Stage::Computing;
                 return Action::Compute(Compute { ordinal });
             }
-            if self.next < self.layout.len() && self.active.len() < self.slots {
+            // Even immediate prune completions must not move discovery more
+            // than one window ahead of the oldest deferred payload.
+            let can_defer = self
+                .deferred
+                .front()
+                .is_none_or(|id| self.next - id < self.slots as u64);
+            if can_defer
+                && read_slots > 0
+                && self.next < self.layout.len()
+                && self.active.len() < self.slots
+            {
                 let ordinal = self.next;
                 let region = *self
                     .pending
@@ -220,10 +265,26 @@ impl Scheduler {
                     return Action::Read(Read { ordinal, kind });
                 }
             }
+            // Do not wait for optional pruning when productive reads run out.
+            if read_slots > 0
+                && let Some(ordinal) = self.deferred.pop_front()
+            {
+                self.active
+                    .get_mut(&ordinal)
+                    .unwrap_or_else(|| unreachable!())
+                    .stage = Stage::Payload;
+                self.metrics.speculative_payloads += 1;
+                self.metrics.payloads += 1;
+                return Action::Read(Read {
+                    ordinal,
+                    kind: Kind::Payload,
+                });
+            }
         }
-        if self.active.is_empty() {
+        if self.active.is_empty() && (self.cancelled || self.next == self.layout.len()) {
             Action::Done
         } else {
+            self.metrics.waits += 1;
             Action::Wait
         }
     }
@@ -231,7 +292,9 @@ impl Scheduler {
     /// Protocol errors leave the original operation outstanding so it can still drain.
     pub fn complete(&mut self, event: Completion) -> Result<(), Error> {
         let (ordinal, expected) = match event {
-            Completion::Metadata { ordinal, .. } => (ordinal, Stage::Metadata),
+            Completion::MayPrune(ordinal) | Completion::Metadata { ordinal, .. } => {
+                (ordinal, Stage::Metadata)
+            }
             Completion::Payload(i) => (i, Stage::Payload),
             Completion::Computed(i) => (i, Stage::Computing),
             Completion::ReadFailed(Read { ordinal, kind }) => (
@@ -253,6 +316,10 @@ impl Scheduler {
             return Ok(());
         }
         match event {
+            Completion::MayPrune(_) => {
+                active.stage = Stage::Ready;
+                self.deferred.push_back(ordinal);
+            }
             Completion::Metadata { keep: true, .. } => {
                 active.stage = Stage::Ready;
                 self.reads.push_back(ordinal);
