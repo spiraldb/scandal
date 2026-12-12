@@ -174,12 +174,14 @@ impl Reads {
                 (req.target.object.0, off)
             });
             *submitted += self.requests.len();
+            // The scope spans every wave. Only the probe cache may retain
+            // these bytes beyond this batch, including for windowed leaves.
             self.pending = Some(ReadBatch::stage(
                 session,
                 Priority::Demand,
                 self.requests
                     .iter()
-                    .map(|req| (req.target, req.placement(), req.scope_retain())),
+                    .map(|req| (req.target, req.placement(), false)),
             ));
             scope.flush(session);
         }

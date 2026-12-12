@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Waker};
 use futures::stream::{FuturesUnordered, StreamExt};
 use rustc_hash::FxHashSet;
 use vortex_array::ArrayRef;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_err};
 
 use crate::io::IoScope;
 use crate::plan::NodeTask;
@@ -26,7 +26,7 @@ struct NestedRead {
 }
 
 impl Future for NestedRead {
-    type Output = (usize, NestedCacheKey, VortexResult<ArrayRef>);
+    type Output = VortexResult<(usize, NestedCacheKey, ArrayRef)>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let before = self.task.flushed_fetches();
@@ -36,11 +36,11 @@ impl Future for NestedRead {
             self.submitted.fetch_add(delta, Ordering::Relaxed);
         }
         result.map(|arr| {
-            (
-                self.index,
-                self.key.take().expect("nested task completed once"),
-                arr,
-            )
+            let key = self
+                .key
+                .take()
+                .ok_or_else(|| vortex_err!("nested probe completed twice"))?;
+            Ok((self.index, key, arr?))
         })
     }
 }
@@ -106,13 +106,14 @@ impl Deferred {
         loop {
             let next = self.tasks.poll_next_unpin(&mut cx);
             *submitted += self.submitted.swap(0, Ordering::Relaxed);
-            let Poll::Ready(Some((index, key, result))) = next else {
+            let Poll::Ready(Some(completed)) = next else {
                 return Ok(());
             };
+            let (index, key, array) = completed?;
             let stage = selections[index]
                 .stage
                 .as_mut()
-                .expect("format task belongs to a staged selection");
+                .ok_or_else(|| vortex_err!("nested probe lost its selection state"))?;
             let removed = stage.active.remove(&key.0);
             debug_assert!(removed, "each completion retires an outstanding path");
             if key.0.in_list_metadata() {
@@ -122,7 +123,7 @@ impl Deferred {
                     self.dirty.insert(index);
                 }
             }
-            stage.state.insert_nested(key, result?);
+            stage.state.insert_nested(key, array);
         }
     }
 

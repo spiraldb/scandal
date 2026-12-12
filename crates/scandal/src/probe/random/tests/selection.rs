@@ -8,6 +8,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
+use crate::budget::S3FifoCache;
 use crate::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectIdentity, ObjectSpec,
     Priority, ReadResult, ReadTarget,
@@ -47,11 +48,14 @@ impl LeafNode for PagedKey {
     }
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        out.push(IoRequest::new(
-            IoRequestId(0),
-            self.target(rows),
-            IoIntent::Fetch(Priority::Demand),
-        ));
+        out.push(
+            IoRequest::new(
+                IoRequestId(0),
+                self.target(rows),
+                IoIntent::Fetch(Priority::Demand),
+            )
+            .with_scope_retain(true),
+        );
     }
 
     fn decode(
@@ -159,4 +163,28 @@ fn a_complete_window_can_still_lack_pages_for_the_inner_search() -> VortexResult
     );
     probe.push_wave(ProbeWave::from_scalar_keys([10_i64, 20, 30]))?;
     assert_middle_read(probe, &io, 1)
+}
+
+#[test]
+fn only_the_probe_cache_can_keep_bytes_across_waves() -> VortexResult<()> {
+    for capacity in [0, 4096] {
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let mut probe = Probe::open(paged_struct(&io), ColMask::all(), Arc::clone(&io))
+            .with_cache(Arc::new(S3FifoCache::new(capacity, 0)));
+        for wave in 0..2 {
+            probe.push_wave(ProbeWave::from_row_ids(vec![RowAddress::global(1)]))?;
+            if wave == 0 || capacity == 0 {
+                assert!(
+                    matches!(probe.step()?, PointProbeProgress::Blocked(_)),
+                    "unexpected reuse in wave {wave} with capacity {capacity}"
+                );
+                let mut reads = Vec::new();
+                assert_eq!(io.take_reads(2, &mut reads), 1);
+                let buffer = BufferHandle::new_host(ByteBuffer::full(1, 1));
+                io.complete(reads[0].id, Ok(ReadResult::new(buffer, None)));
+            }
+            assert!(matches!(probe.step()?, PointProbeProgress::Batch(_)));
+        }
+    }
+    Ok(())
 }

@@ -280,7 +280,7 @@ impl Projections {
                     let stage = sel
                         .stage
                         .as_mut()
-                        .expect("queued list belongs to a staged selection");
+                        .ok_or_else(|| vortex_err!("list probe lost its selection state"))?;
                     debug_assert!(stage.lists);
                     debug_assert_eq!(stage.pending_metadata, 0);
                     if !stage.state.resolve_lists(
