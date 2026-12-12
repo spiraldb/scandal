@@ -41,11 +41,7 @@ impl Worker {
         }
     }
 
-    pub(super) fn start_filter_then_project(
-        &mut self,
-        state: LeaseState,
-        is_lookahead: bool,
-    ) -> VortexResult<()> {
+    pub(super) fn start_filter_then_project(&mut self, state: LeaseState) -> VortexResult<()> {
         let order = self.bindings.ewma.ordered_conjuncts_with_priors(
             self.planner.request.blueprint.conjuncts.len(),
             0,
@@ -53,21 +49,9 @@ impl Worker {
         );
         let active_rows = state.lease.live_rows.clone();
         if order.len() > 1 && matches!(state.lease.plan.as_ref(), Plan::Struct { .. }) {
-            return self.start_prefilter_evidence_wave(
-                state,
-                order.to_vec(),
-                active_rows,
-                is_lookahead,
-            );
+            return self.start_prefilter_evidence_wave(state, order.to_vec(), active_rows);
         }
-        self.advance_filter_step(
-            state,
-            order.to_vec(),
-            0,
-            active_rows,
-            &ReadBuffers::empty(),
-            is_lookahead,
-        )
+        self.advance_filter_step(state, order.to_vec(), 0, active_rows, &ReadBuffers::empty())
     }
 
     pub(super) fn start_prefilter_evidence_wave(
@@ -75,18 +59,10 @@ impl Worker {
         mut state: LeaseState,
         order: Vec<usize>,
         mut active_rows: RowSet,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         let plan = Arc::clone(&state.lease.plan);
         let Plan::Struct { .. } = plan.as_ref() else {
-            return self.advance_filter_step(
-                state,
-                order,
-                0,
-                active_rows,
-                &ReadBuffers::empty(),
-                is_lookahead,
-            );
+            return self.advance_filter_step(state, order, 0, active_rows, &ReadBuffers::empty());
         };
         let bp = Arc::clone(&self.planner.request.blueprint);
         let mut io_candidates = Vec::new();
@@ -147,7 +123,6 @@ impl Worker {
             }
             let _ = self.poll_pending_evidence_slot(
                 PendingEvidence::PreFilterWave {
-                    is_lookahead,
                     state,
                     order,
                     active_rows,
@@ -158,14 +133,7 @@ impl Worker {
             return Ok(());
         }
 
-        self.advance_filter_step(
-            state,
-            order,
-            0,
-            active_rows,
-            &ReadBuffers::empty(),
-            is_lookahead,
-        )
+        self.advance_filter_step(state, order, 0, active_rows, &ReadBuffers::empty())
     }
 
     pub(super) fn advance_filter_step(
@@ -175,7 +143,6 @@ impl Worker {
         mut step: usize,
         mut active_rows: RowSet,
         bufs: &ReadBuffers,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
             return Ok(());
@@ -242,11 +209,11 @@ impl Worker {
                         .collect();
                     let val_has_nested = val_plan
                         .as_deref()
-                        .is_some_and(|vp| Self::contains_nested_plan_masked(vp, &[FieldMask::All]));
+                        .is_some_and(|vp| ReadGoal::Collect.needs_stage(vp, &[FieldMask::All]));
                     if val_has_nested
                         || resolved
                             .iter()
-                            .any(|(_, p, m)| Self::contains_nested_plan_masked(p, m))
+                            .any(|(_, p, m)| ReadGoal::Collect.needs_stage(p, m))
                     {
                         // If this conjunct targets a single `Plan::Nested` column (with no
                         // struct-level validity) and the `NestedNode` implements `eval_filter`,
@@ -323,7 +290,6 @@ impl Worker {
                                 eval_rows,
                                 is_partial,
                                 carried_bufs: bufs.clone(),
-                                is_lookahead,
                                 task,
                             },
                         });
@@ -365,7 +331,6 @@ impl Worker {
                             self.spawn_path_evidence(candidate);
                         let _ = self.poll_pending_evidence_slot(
                             PendingEvidence::Column {
-                                is_lookahead,
                                 state,
                                 order,
                                 step,
@@ -413,7 +378,6 @@ impl Worker {
                     c_idx,
                     &active_rows,
                     bufs,
-                    is_lookahead,
                 )? {
                     return Ok(());
                 }
@@ -484,7 +448,6 @@ impl Worker {
                                 share_id,
                                 cached,
                                 bufs,
-                                is_lookahead,
                             );
                         }
                         let values_plan = Arc::clone(values_plan);
@@ -506,7 +469,7 @@ impl Worker {
                                 &carried,
                                 Some((&codes_plan, &ancestor_validities)),
                                 &mut missing_vals,
-                            )?;
+                            );
                             if fused {
                                 self.flush_telemetry();
                             }
@@ -525,7 +488,6 @@ impl Worker {
                                 },
                                 missing_vals,
                                 carried,
-                                is_lookahead,
                             );
                         }
                         return self.queue_dict_values_compute(
@@ -639,7 +601,7 @@ impl Worker {
                         &carried,
                         None,
                         &mut missing,
-                    )?;
+                    );
                     if fused {
                         self.flush_telemetry();
                     }
@@ -652,7 +614,6 @@ impl Worker {
                         },
                         missing,
                         carried,
-                        is_lookahead,
                     );
                 }
 
@@ -750,7 +711,7 @@ impl Worker {
         }
 
         state.lease.live_rows = active_rows;
-        self.start_project_phase(state, bufs, is_lookahead)
+        self.start_project_phase(state, bufs)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -782,7 +743,6 @@ impl Worker {
                 share_id,
                 cached,
                 &bufs,
-                false,
             );
         }
         let gen_before = self.conjunct_dyn_gen(c_idx);
@@ -823,7 +783,6 @@ impl Worker {
         share_id: ShareId,
         cached: CachedDictFilter,
         bufs: &ReadBuffers,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         let bp = Arc::clone(&self.planner.request.blueprint);
         let c_idx = order[step];
@@ -868,14 +827,7 @@ impl Worker {
             if let Some(slot) = state.satisfaction.get_mut(c_idx) {
                 *slot = ConjunctSatisfaction::satisfied_for(is_dyn.then_some(cached.dyn_gen));
             }
-            return self.advance_filter_step(
-                state,
-                order,
-                step + 1,
-                active_rows,
-                bufs,
-                is_lookahead,
-            );
+            return self.advance_filter_step(state, order, step + 1, active_rows, bufs);
         }
         let mut codes_reqs = Vec::new();
         state.collect_reads(
@@ -913,7 +865,7 @@ impl Worker {
                 &carried,
                 None,
                 &mut missing_codes,
-            )?;
+            );
             if fused {
                 self.flush_telemetry();
             }
@@ -933,7 +885,6 @@ impl Worker {
                 },
                 missing_codes,
                 carried,
-                is_lookahead,
             );
         }
         let est_bytes = carried.total_bytes();
@@ -957,67 +908,6 @@ impl Worker {
         );
         self.push_ready_compute(work, est_bytes);
         Ok(())
-    }
-
-    pub(super) fn contains_nested_plan_masked(plan: &Plan, masks: &[FieldMask]) -> bool {
-        Self::requires_nested_stage(plan, masks, false)
-    }
-
-    pub(super) fn contains_nested_or_list_plan_masked(plan: &Plan, masks: &[FieldMask]) -> bool {
-        Self::requires_nested_stage(plan, masks, true)
-    }
-
-    fn requires_nested_stage(plan: &Plan, masks: &[FieldMask], include_lists: bool) -> bool {
-        let visit = |plan: &Plan, masks: &[FieldMask]| {
-            Self::requires_nested_stage(plan, masks, include_lists)
-        };
-        if masks.is_empty() {
-            return false;
-        }
-        match plan {
-            Plan::Nested(_) => true,
-            Plan::Leaf(_) => false,
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => visit(data, masks),
-            Plan::Dict { codes, values, .. } => {
-                visit(codes, &[FieldMask::All]) || visit(values, masks)
-            }
-            Plan::List { .. } if include_lists => true,
-            Plan::List {
-                offsets,
-                elements,
-                validity,
-                ..
-            } => {
-                let elem_masks = step_list_element_masks(masks);
-                visit(offsets, &[FieldMask::All])
-                    || visit(elements, &elem_masks)
-                    || validity
-                        .as_deref()
-                        .is_some_and(|v| visit(v, &[FieldMask::All]))
-            }
-            // A descriptor may synthesize a Nested node even for primitive
-            // data. Never open a directory merely to authorize a shortcut.
-            Plan::RowSequence(sequence) => sequence.may_require_nested_stage(),
-            Plan::Struct { fields, .. } => {
-                let sf_opt = fields.dtype().as_struct_fields_opt();
-                let child_has_nested = fields.fields(masks).is_ok_and(|cols| {
-                    cols.into_iter().any(|(idx, p)| {
-                        let sub = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                            Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
-                            None => vec![FieldMask::All],
-                        };
-                        visit(&p, &sub)
-                    })
-                });
-                child_has_nested
-                    || fields
-                        .validity()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|v| visit(&v, &[FieldMask::All]))
-            }
-            Plan::Lazy(_) | Plan::Empty { .. } => false,
-        }
     }
 
     /// Estimates the live pipelined morsel concurrency (`>= 1`) sharing the object's transfer
@@ -1048,10 +938,9 @@ impl Worker {
         total.saturating_add(unclaimed).min(cap)
     }
 
-    /// Evaluates [`LateMatCostGate`] when entering a filter I/O step on `state`, fusing remaining
-    /// filter conjuncts and projected payload column reads into `filter_reqs` (`1-RTT` single
-    /// `IoIntent::Fetch` wave) when `expected_saved_bytes / bandwidth < rtt_penalty`, or keeping
-    /// `2-RTT` late materialization otherwise.
+    /// Use [`LateMatCostGate`] to overlap later filters and payload reads with
+    /// the current filter. Only the original filter reads block this step.
+    /// Later steps plan their own demand if speculative data is unavailable.
     #[expect(clippy::too_many_arguments)]
     fn maybe_fuse_late_mat_reads(
         &mut self,
@@ -1061,15 +950,15 @@ impl Worker {
         active_rows: &RowSet,
         bufs: &ReadBuffers,
         dict_codes: Option<(&Arc<Plan>, &[Arc<Plan>])>,
-        filter_reqs: &mut Vec<IoRequest>,
-    ) -> VortexResult<bool> {
+        reads: &mut ReadDependencies,
+    ) -> bool {
         if self.planner.request.blueprint.is_unnest()
-            || filter_reqs.is_empty()
+            || reads.required().is_empty()
             || state.late_mat_recorded
         {
-            return Ok(false);
+            return false;
         }
-        let first_obj_id = filter_reqs[0].target.object;
+        let first_obj_id = reads.required()[0].target.object;
         let profile = self
             .scheduler
             .latency_profile(first_obj_id)
@@ -1078,14 +967,14 @@ impl Worker {
             crate::kernel::LateMaterializationMode::AlwaysLate => {
                 state.late_mat_recorded = true;
                 self.stats.late_mat_morsels += 1;
-                return Ok(false);
+                return false;
             }
             crate::kernel::LateMaterializationMode::Adaptive
                 if !self.late_mat_gate.can_consider_adaptive_fusion(profile) =>
             {
                 state.late_mat_recorded = true;
                 self.stats.late_mat_morsels += 1;
-                return Ok(false);
+                return false;
             }
             _ => {}
         }
@@ -1129,25 +1018,25 @@ impl Worker {
         {
             state.late_mat_recorded = true;
             self.stats.late_mat_morsels += 1;
-            return Ok(false);
+            return false;
         }
 
         // Skip fusion when all projected/aggregated outputs can fold without payload leaf reads
         // (e.g. `COUNT(*)` with empty `decode_cols`).
         if decode_cols.is_empty() && dict_codes.is_none() && remaining_conjuncts == 0 {
-            return Ok(false);
+            return false;
         }
 
         // Guard against opaque `Plan::Nested` tasks on projected columns (which execute their own
         // async I/O inside `NestedNode::execute`), while allowing `Plan::List` columns to fuse
         // their Wave-1 offsets + speculative elements when `LateMatCostGate` approves total bytes.
         let decode_masks = masks_for_plan(&state.lease.plan, decode_cols);
-        if Self::contains_nested_plan_masked(&state.lease.plan, &decode_masks) {
+        if ReadGoal::Collect.needs_stage(&state.lease.plan, &decode_masks) {
             if !state.late_mat_recorded {
                 state.late_mat_recorded = true;
                 self.stats.late_mat_morsels += 1;
             }
-            return Ok(false);
+            return false;
         }
         for &next_c in order.get((step + 1)..).unwrap_or(&[]) {
             if state
@@ -1161,12 +1050,12 @@ impl Worker {
                 &state.lease.plan,
                 &self.planner.request.blueprint.conjuncts[next_c].filter_cols,
             );
-            if Self::contains_nested_or_list_plan_masked(&state.lease.plan, &next_masks) {
+            if ReadGoal::Decode.needs_stage(&state.lease.plan, &next_masks) {
                 if !state.late_mat_recorded {
                     state.late_mat_recorded = true;
                     self.stats.late_mat_morsels += 1;
                 }
-                return Ok(false);
+                return false;
             }
         }
 
@@ -1176,21 +1065,15 @@ impl Worker {
         // hops across multi-conjunct filters (`f0 -> f1 -> f2`) at negligible byte cost!
         let mut extra_filter_raw = Vec::new();
         let mut extra_payload_raw = Vec::new();
+        let blueprint = &self.planner.request.blueprint;
         if let Some((codes_plan, ancestor_validities)) = dict_codes {
-            state.collect_reads(
-                &self.planner.request.blueprint,
-                codes_plan,
-                active_rows,
-                &mut extra_filter_raw,
-            )?;
-            for val_plan in ancestor_validities {
-                state.collect_reads(
-                    &self.planner.request.blueprint,
-                    val_plan,
-                    active_rows,
-                    &mut extra_filter_raw,
-                )?;
-            }
+            ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
+                state.collect_reads(blueprint, codes_plan, active_rows, out)?;
+                for validity in ancestor_validities {
+                    state.collect_reads(blueprint, validity, active_rows, out)?;
+                }
+                Ok(())
+            });
         }
         for &next_c in order.get((step + 1)..).unwrap_or(&[]) {
             if state
@@ -1200,38 +1083,43 @@ impl Worker {
             {
                 continue;
             }
-            state.collect_reads_masked(
-                &self.planner.request.blueprint,
-                &state.lease.plan,
-                active_rows,
-                &self.planner.request.blueprint.conjuncts[next_c].filter_cols,
-                &mut extra_filter_raw,
-            )?;
+            ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
+                state.collect_reads_masked(
+                    blueprint,
+                    &state.lease.plan,
+                    active_rows,
+                    &blueprint.conjuncts[next_c].filter_cols,
+                    out,
+                )
+            });
         }
         let headroom_bytes = self.scheduler.prefetch_headroom_bytes() as u64;
         let pipelined_morsels = self.estimate_pipelined_wave_morsels();
 
         let mut list_cands = Vec::new();
         if !decode_cols.is_empty() {
-            state.collect_reads_masked(
-                &self.planner.request.blueprint,
-                &state.lease.plan,
-                active_rows,
-                decode_cols,
-                &mut extra_payload_raw,
-            )?;
-            if headroom_bytes != 0 {
-                state.collect_speculative_list_candidates(
-                    &self.planner.request.blueprint,
+            ReadDependencies::collect_optional(&mut extra_payload_raw, |out| {
+                state.collect_reads_masked(
+                    blueprint,
                     &state.lease.plan,
                     active_rows,
                     decode_cols,
-                    &mut list_cands,
-                )?;
+                    out,
+                )
+            });
+            if headroom_bytes != 0 {
+                ReadDependencies::collect_optional(&mut list_cands, |out| {
+                    state.collect_speculative_list_candidates(
+                        blueprint,
+                        &state.lease.plan,
+                        active_rows,
+                        decode_cols,
+                        out,
+                    )
+                });
             }
         }
-        let mut reads = ReadDependencies::new(filter_reqs);
-        let base_end = reads.requests().len();
+        let base_end = reads.required().len();
         reads.extend_missing(extra_filter_raw, bufs);
         let filter_end = reads.requests().len();
         reads.extend_missing(extra_payload_raw, bufs);
@@ -1276,8 +1164,8 @@ impl Worker {
             }
         }
 
-        if reads.requests().len() == base_end {
-            return Ok(false);
+        if reads.optional().is_empty() {
+            return false;
         }
         let extra_filters = &reads.requests()[base_end..filter_end];
         let payload = &reads.requests()[filter_end..];
@@ -1315,7 +1203,7 @@ impl Worker {
             state.late_mat_recorded = true;
             state.wave1_fused_payload = true;
             self.stats.fused_single_rtt_morsels += 1;
-            Ok(true)
+            true
         } else {
             // Payload stays in Wave 2 (`2-RTT` late materialization), but if the filter wave
             // alone passes the 1-RTT cost gate on high-RTT storage (e.g. `32 KiB` of sibling filter
@@ -1352,7 +1240,7 @@ impl Worker {
                 state.late_mat_recorded = true;
                 self.stats.late_mat_morsels += 1;
             }
-            Ok(false)
+            false
         }
     }
 }

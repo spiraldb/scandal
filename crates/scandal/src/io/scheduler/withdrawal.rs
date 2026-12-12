@@ -1,0 +1,128 @@
+//! A subscription can end with a lease, an explicit release, or an entire
+//! scope. Reprice surviving subscribers at the same point in all three cases.
+
+use std::sync::atomic::Ordering;
+
+use super::IoScheduler;
+use super::demand::{DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter};
+use crate::io::{MemoryPlacement, ReadTarget, ScopeId};
+
+impl DemandEntry {
+    pub(super) fn remove_scope(&mut self, scope_id: ScopeId, withdrawn: &mut Vec<FetchWaiter>) {
+        self.retainers.retain(|r| r.scope != scope_id);
+        self.shared_scopes.retain(|s| *s != scope_id);
+        let mut index = 0;
+        while index < self.fetches.len() {
+            if self.fetches[index].scope_id == scope_id {
+                withdrawn.push(self.fetches.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+    }
+}
+
+impl IoScheduler {
+    /// Targeted withdrawal takes time proportional to the subscriptions
+    /// being released. Aggregate cache and driver notifications per run.
+    pub(super) fn withdraw_targets(
+        &self,
+        targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
+        mut remove: impl FnMut(&mut DemandEntry),
+    ) -> (bool, bool) {
+        let mut targets = targets.peekable();
+        let mut changed = false;
+        let mut orphaned = false;
+        while let Some((first, _)) = targets.peek() {
+            let id = first.object;
+            let mut run = std::iter::from_fn(|| targets.next_if(|(t, _)| t.object == id));
+            let Some(shard) = self.shard(id) else {
+                run.for_each(drop);
+                continue;
+            };
+            let mut deferred = DeferredCacheDrops::default();
+            let mut freed_bytes = 0usize;
+            for (target, placement) in &mut run {
+                // A suffix can resolve to a different stripe after discovery.
+                let resolved = target.read.resolve_suffix(shard.object_len());
+                let original = (resolved != target.read).then_some(target.read);
+                for read in std::iter::once(resolved).chain(original) {
+                    let stripe = shard.sub_shard_for_read(read);
+                    let mut demand = shard.sub_shards[stripe].demand.lock();
+                    let had_cache = demand.has_host_cache();
+                    let (released, freed, lost) =
+                        Self::withdraw(&mut demand, (read, placement), &mut deferred, &mut remove);
+                    self.cache_transition(&shard, stripe, had_cache, demand.has_host_cache());
+                    freed_bytes = freed_bytes.saturating_add(freed);
+                    changed |= released;
+                    orphaned |= lost;
+                }
+            }
+            if freed_bytes != 0 {
+                self.held_host_bytes
+                    .0
+                    .fetch_sub(freed_bytes, Ordering::Relaxed);
+            }
+        }
+        (changed, orphaned)
+    }
+
+    pub(super) fn withdraw(
+        demand: &mut Demand,
+        key: DemandKey,
+        deferred: &mut DeferredCacheDrops,
+        remove: impl FnOnce(&mut DemandEntry),
+    ) -> (bool, usize, bool) {
+        let mut orphaned = false;
+        let mut changed = false;
+        let mut freed_host_held = 0usize;
+        let should_remove = if let Some(entry) = demand.entries.get_mut(&key) {
+            // Passive coalescing interest cannot keep a flight active.
+            let was_active = matches!(entry.state, EntryState::InFlight { .. })
+                && entry.live_priority().is_some();
+            remove(entry);
+            let unused = !entry.has_consumers();
+            match &mut entry.state {
+                EntryState::Held { buffer, .. } => {
+                    if unused {
+                        changed = true;
+                        if key.1 == MemoryPlacement::Host {
+                            demand.held_host_count -= 1;
+                            freed_host_held = buffer.len();
+                        }
+                    }
+                    unused
+                }
+                EntryState::Wanted { seed_key } => {
+                    // Only downgrade a live seed. A previously declined hint
+                    // stays passive until a new subscriber requests it.
+                    if let Some((priority, sequence)) = *seed_key {
+                        let live = entry.live_priority();
+                        if live != Some(priority) {
+                            changed = true;
+                            entry.state = EntryState::Wanted {
+                                seed_key: live.map(|next| {
+                                    demand.seeds[next as usize].push_back((sequence, key));
+                                    (next, sequence)
+                                }),
+                            };
+                        }
+                    }
+                    unused
+                }
+                EntryState::InFlight { .. } => {
+                    orphaned = was_active && entry.live_priority().is_none();
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        if should_remove {
+            demand.remove_wanted(key);
+            deferred.entry(demand.entries.remove(&key));
+        }
+        (changed, freed_host_held, orphaned)
+    }
+}

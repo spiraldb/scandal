@@ -11,7 +11,6 @@ impl Worker {
         state: LeaseState,
         target: super::unnest::UnnestListTarget,
         bufs: &ReadBuffers,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         let mut reqs = Vec::new();
         super::unnest::collect_unnest_offsets_reads(
@@ -28,7 +27,6 @@ impl Worker {
                 LeasePhase::UnnestOffsets { target },
                 missing,
                 carried,
-                is_lookahead,
             );
         }
         self.finish_unnest_offsets_io(state, target, carried)
@@ -72,17 +70,10 @@ impl Worker {
         target: super::unnest::UnnestListTarget,
         rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         bufs: &ReadBuffers,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         if let Some(next_offsets) = rem_offsets {
             state.nested_cache.clear();
-            return self.after_unnest_offsets_resolved(
-                state,
-                target,
-                *next_offsets,
-                bufs,
-                is_lookahead,
-            );
+            return self.after_unnest_offsets_resolved(state, target, *next_offsets, bufs);
         }
         self.finish_terminal_empty_unnest(state)
     }
@@ -93,7 +84,6 @@ impl Worker {
         target: super::unnest::UnnestListTarget,
         mut offsets_plan: super::unnest::UnnestOffsetsPlan,
         bufs: &ReadBuffers,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         if self.cancelled.load(Ordering::Acquire) || self.output.is_done() {
             return self.finish_terminal_empty_unnest(state);
@@ -145,7 +135,6 @@ impl Worker {
                         rem_offsets,
                         surv_rows,
                         bufs,
-                        is_lookahead,
                     );
                 }
                 Some(Err(e)) => return Err(e),
@@ -177,11 +166,9 @@ impl Worker {
             rem_offsets,
             raw_rows,
             bufs,
-            is_lookahead,
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn after_unnest_elem_zones_pruned(
         &mut self,
         state: LeaseState,
@@ -190,14 +177,13 @@ impl Worker {
         rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         elem_rows: RowSet,
         bufs: &ReadBuffers,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         let Some(cu) = self.planner.request.blueprint.compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         if elem_rows.is_empty() {
             if !offsets_plan.has_any_synth_null {
-                return self.on_empty_unnest_page(state, target, rem_offsets, bufs, is_lookahead);
+                return self.on_empty_unnest_page(state, target, rem_offsets, bufs);
             }
             let raw_elem_dtype = target
                 .list_dtype
@@ -210,36 +196,28 @@ impl Worker {
                 &mut self.exec_ctx,
             )?;
             if !keep_synth_nulls {
-                return self.on_empty_unnest_page(state, target, rem_offsets, bufs, is_lookahead);
+                return self.on_empty_unnest_page(state, target, rem_offsets, bufs);
             }
             let Some(mut final_plan) =
                 super::unnest::build_unnest_final_plan(&offsets_plan, RowSet::empty(), None, true)?
             else {
-                return self.on_empty_unnest_page(state, target, rem_offsets, bufs, is_lookahead);
+                return self.on_empty_unnest_page(state, target, rem_offsets, bufs);
             };
             final_plan.remaining_offsets = rem_offsets;
-            return self.start_unnest_project_phase(state, target, final_plan, bufs, is_lookahead);
+            return self.start_unnest_project_phase(state, target, final_plan, bufs);
         }
 
         if cu.elem_conjuncts.is_empty() {
             let Some(mut final_plan) =
                 super::unnest::build_unnest_final_plan(&offsets_plan, elem_rows, None, true)?
             else {
-                return self.on_empty_unnest_page(state, target, rem_offsets, bufs, is_lookahead);
+                return self.on_empty_unnest_page(state, target, rem_offsets, bufs);
             };
             final_plan.remaining_offsets = rem_offsets;
-            return self.start_unnest_project_phase(state, target, final_plan, bufs, is_lookahead);
+            return self.start_unnest_project_phase(state, target, final_plan, bufs);
         }
 
-        self.finish_unnest_elem_filter_io(
-            state,
-            target,
-            offsets_plan,
-            rem_offsets,
-            elem_rows,
-            bufs,
-            is_lookahead,
-        )
+        self.finish_unnest_elem_filter_io(state, target, offsets_plan, rem_offsets, elem_rows, bufs)
     }
 }
 

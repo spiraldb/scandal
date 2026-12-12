@@ -66,7 +66,6 @@ pub(super) enum KvLookupContinuation {
     LeaseResult {
         state: LeaseState,
         meta: PendingResultCacheMeta,
-        is_lookahead: bool,
     },
     LeaseFilterBitmap {
         state: LeaseState,
@@ -75,7 +74,6 @@ pub(super) enum KvLookupContinuation {
         c_idx: usize,
         active_rows: RowSet,
         carried_bufs: ReadBuffers,
-        is_lookahead: bool,
     },
 }
 
@@ -273,7 +271,6 @@ impl Worker {
     pub(super) fn try_start_lease_kv_lookup(
         &mut self,
         state: &mut LeaseState,
-        is_lookahead: bool,
     ) -> VortexResult<bool> {
         let Some(kv) = self.kv_cache.clone() else {
             return Ok(false);
@@ -363,7 +360,6 @@ impl Worker {
             KvLookupContinuation::LeaseResult {
                 state: taken_state,
                 meta,
-                is_lookahead,
             },
         );
         let _ = self.poll_pending_kv_slot(active, 0)?;
@@ -430,7 +426,6 @@ impl Worker {
 
     /// Probes Tier-1 (`PredicateBitmap`) before submitting filter I/O for static conjunct `c_idx`.
     /// Returns `Ok(true)` if a lookup was launched (and either completed or parked in `self.slots`).
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn try_start_filter_bitmap_kv_lookup(
         &mut self,
         state: &mut LeaseState,
@@ -439,7 +434,6 @@ impl Worker {
         c_idx: usize,
         active_rows: &RowSet,
         bufs: &ReadBuffers,
-        is_lookahead: bool,
     ) -> VortexResult<bool> {
         let Some(kv) = self.kv_cache.clone() else {
             return Ok(false);
@@ -496,7 +490,6 @@ impl Worker {
                 c_idx,
                 active_rows: active_rows.clone(),
                 carried_bufs: bufs.clone(),
-                is_lookahead,
             },
         );
         let _ = self.poll_pending_kv_slot(active, bufs.total_bytes())?;
@@ -563,18 +556,14 @@ impl Worker {
                 let _ = self.poll_pending_node_slot(pending_node, 0)?;
                 Ok(())
             }
-            KvLookupContinuation::LeaseResult {
-                mut state,
-                meta,
-                is_lookahead,
-            } => {
+            KvLookupContinuation::LeaseResult { mut state, meta } => {
                 if let Some(bytes) = hit_opt
                     && self.try_apply_cached_scan_output_lease(&mut state, bytes)?
                 {
                     return Ok(());
                 }
                 state.pending_result_cache = Some(meta);
-                self.continue_lease_after_kv_miss(state, is_lookahead)
+                self.continue_lease_after_kv_miss(state)
             }
             KvLookupContinuation::LeaseFilterBitmap {
                 mut state,
@@ -583,7 +572,6 @@ impl Worker {
                 c_idx,
                 mut active_rows,
                 carried_bufs,
-                is_lookahead,
             } => {
                 if let Some(bytes) = hit_opt
                     && let Ok(cached_rows) = decode_row_set(bytes.as_slice())
@@ -629,18 +617,10 @@ impl Worker {
                         step + 1,
                         active_rows,
                         &carried_bufs,
-                        is_lookahead,
                     );
                 }
                 // Miss or corrupt bitmap bytes: evaluate `c_idx` normally against storage!
-                self.advance_filter_step(
-                    state,
-                    order,
-                    step,
-                    active_rows,
-                    &carried_bufs,
-                    is_lookahead,
-                )
+                self.advance_filter_step(state, order, step, active_rows, &carried_bufs)
             }
         }
     }

@@ -12,11 +12,11 @@ pub struct HostScanTelemetry {
     pub zones_pruned_dynamic: u64,
     /// Total post-filter / post-`LIMIT` rows emitted across all workers.
     pub rows_emitted: u64,
-    /// Morsels whose filter and projected payload reads were fused into a single 1-RTT
-    /// `IoIntent::Fetch` wave by the adaptive late-materialization cost gate.
+    /// Morsels offered filter and payload reads together. Admission can
+    /// decline a hint, and actual transfers can span multiple round trips.
     pub fused_single_rtt_morsels: u64,
-    /// Morsels that executed 2-phase late materialization (deferring projected payload I/O until
-    /// after filter columns were fetched and evaluated).
+    /// Morsels whose initial decision deferred payload reads. A rejecting
+    /// predicate may eliminate those reads altogether.
     pub late_mat_morsels: u64,
     /// `true` iff the scan terminated early (`RowLimit` reached or stream/scanner dropped before exhaustion).
     pub cancelled_early: bool,

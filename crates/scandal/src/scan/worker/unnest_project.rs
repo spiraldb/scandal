@@ -5,7 +5,6 @@ use vortex_error::vortex_bail;
 use super::*;
 
 impl Worker {
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn finish_unnest_elem_filter_io(
         &mut self,
         state: LeaseState,
@@ -14,7 +13,6 @@ impl Worker {
         rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         elem_rows: RowSet,
         bufs: &ReadBuffers,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         let Some(cu) = self.planner.request.blueprint.compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
@@ -40,7 +38,6 @@ impl Worker {
                 },
                 missing,
                 carried,
-                is_lookahead,
             );
         }
 
@@ -78,9 +75,8 @@ impl Worker {
         target: super::unnest::UnnestListTarget,
         final_plan: super::unnest::UnnestFinalPlan,
         bufs: &ReadBuffers,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
-        self.finish_unnest_project_io(state, target, final_plan, bufs, true, is_lookahead)
+        self.finish_unnest_project_io(state, target, final_plan, bufs, true)
     }
 
     pub(super) fn finish_unnest_project_io(
@@ -90,7 +86,6 @@ impl Worker {
         final_plan: super::unnest::UnnestFinalPlan,
         bufs: &ReadBuffers,
         check_missing_reads: bool,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         let Some(cu) = self.planner.request.blueprint.compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
@@ -148,17 +143,9 @@ impl Worker {
                         LeasePhase::UnnestProject { target, final_plan },
                         missing,
                         carried,
-                        is_lookahead,
                     );
                 }
-                return self.finish_unnest_project_io(
-                    state,
-                    target,
-                    final_plan,
-                    &carried,
-                    false,
-                    is_lookahead,
-                );
+                return self.finish_unnest_project_io(state, target, final_plan, &carried, false);
             }
         }
 

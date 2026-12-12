@@ -65,8 +65,7 @@ use crate::compile::{
 use crate::host::HostScanTelemetry;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{
-    IoIntent, IoRequest, IoScheduler, IoScope, IoSession, MemoryPlacement, Priority, ReadBatch,
-    ReadBatchBuilder, ReadBatchStep, ReadTarget,
+    IoIntent, IoRequest, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchStep,
 };
 use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
 use crate::morsel::ConjunctEwmaTable;
@@ -86,8 +85,8 @@ pub(crate) use super::compute::SharedDictFilterCache;
 use super::compute::{
     CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeWork, DecodedOutput,
     DictValuesKey, DriveStep, LeaseBindings, LeaseRuntime, LeaseState, NestedCacheKey,
-    PendingNestedNode, PlanPath, Step, WorkerExecutor, col_mask_contains_path, masks_for_plan,
-    peel_dict_plan, resolve_path_in_plan, step_list_element_masks,
+    PendingNestedNode, PlanPath, ReadGoal, Step, WorkerExecutor, col_mask_contains_path,
+    masks_for_plan, peel_dict_plan, resolve_path_in_plan,
 };
 use super::driver::{OutputControl, PriorityOrder, Progress, Work};
 use super::frontier::{
@@ -111,6 +110,7 @@ pub struct WorkerStats {
     pub evidence_prefetch_bytes: u64,
     pub zones_pruned_static: u64,
     pub zones_pruned_dynamic: u64,
+    /// Morsels offered filter and payload reads together, before admission.
     pub fused_single_rtt_morsels: u64,
     pub late_mat_morsels: u64,
     pub zones_folded_zero_io: u64,
@@ -154,7 +154,6 @@ enum PendingEvidence {
     Lease {
         state: LeaseState,
         evidence: Arc<dyn EvidenceSource>,
-        is_lookahead: bool,
         overlap: opportunity::Overlap,
         bounds: ZoneBounds,
         task: NodeTask<VortexResult<EvidenceProgress>>,
@@ -162,7 +161,6 @@ enum PendingEvidence {
     Column {
         state: LeaseState,
         order: Vec<usize>,
-        is_lookahead: bool,
         step: usize,
         active_rows: RowSet,
         carried_bufs: ReadBuffers,
@@ -174,7 +172,6 @@ enum PendingEvidence {
     PreFilterWave {
         state: LeaseState,
         order: Vec<usize>,
-        is_lookahead: bool,
         active_rows: RowSet,
         tasks: Vec<PreFilterEvidenceTask>,
     },
@@ -252,7 +249,6 @@ enum PendingNode {
         eval_rows: RowSet,
         is_partial: bool,
         carried_bufs: ReadBuffers,
-        is_lookahead: bool,
         task: NodeTask<Option<VortexResult<RowSet>>>,
     },
     UnnestElemZones {
@@ -320,7 +316,8 @@ pub(crate) struct PendingIo {
     pub(crate) state: LeaseState,
     phase: LeasePhase,
     pub(crate) batch: ReadBatch,
-    targets: Vec<(ReadTarget, MemoryPlacement)>,
+    ahead: Option<crate::io::scheduler::ReadAhead>,
+    required: Vec<IoRequest>,
     carried_bufs: ReadBuffers,
 }
 
@@ -1256,7 +1253,7 @@ impl Worker {
                     state.lease.live_rows = active_rows;
                     self.rerun_invalidated_dynamic_filter(state, &bufs)?;
                 } else {
-                    self.advance_filter_step(state, order, next_step, active_rows, &bufs, false)?;
+                    self.advance_filter_step(state, order, next_step, active_rows, &bufs)?;
                 }
                 if !self.has_ready_unlock() {
                     self.flush_io_if_dirty();
@@ -1305,7 +1302,6 @@ impl Worker {
                         share_id,
                         cached,
                         &bufs,
-                        false,
                     )?;
                 }
                 if !self.has_ready_unlock() {
@@ -1314,7 +1310,7 @@ impl Worker {
                 Ok(None)
             }
             ComputeOutcome::ProjectListsResolved { state, bufs } => {
-                self.finish_project_io(state, &bufs, true, false)?;
+                self.finish_project_io(state, &bufs, true)?;
                 if !self.has_ready_unlock() {
                     self.flush_io_if_dirty();
                 }
@@ -1326,7 +1322,7 @@ impl Worker {
                 offsets_plan,
                 bufs,
             } => {
-                self.after_unnest_offsets_resolved(state, target, offsets_plan, &bufs, false)?;
+                self.after_unnest_offsets_resolved(state, target, offsets_plan, &bufs)?;
                 if !self.has_ready_unlock() {
                     self.flush_io_if_dirty();
                 }
@@ -1347,7 +1343,6 @@ impl Worker {
                     rem_offsets,
                     elem_rows,
                     &bufs,
-                    false,
                 )?;
                 if !self.has_ready_unlock() {
                     self.flush_io_if_dirty();
@@ -1360,7 +1355,7 @@ impl Worker {
                 final_plan,
                 bufs,
             } => {
-                self.start_unnest_project_phase(state, target, final_plan, &bufs, false)?;
+                self.start_unnest_project_phase(state, target, final_plan, &bufs)?;
                 if !self.has_ready_unlock() {
                     self.flush_io_if_dirty();
                 }
@@ -1376,7 +1371,6 @@ impl Worker {
                     target,
                     next_offsets,
                     &ReadBuffers::empty(),
-                    false,
                 )?;
                 if !self.has_ready_unlock() {
                     self.flush_io_if_dirty();
@@ -1426,7 +1420,6 @@ impl Worker {
                             target,
                             next_offsets,
                             &ReadBuffers::empty(),
-                            false,
                         )?;
                         if !self.has_ready_unlock() {
                             self.flush_io_if_dirty();
@@ -1462,7 +1455,6 @@ impl Worker {
                                 target,
                                 next_offsets,
                                 &ReadBuffers::empty(),
-                                false,
                             )?;
                             if !self.has_ready_unlock() {
                                 self.flush_io_if_dirty();
@@ -1488,7 +1480,6 @@ impl Worker {
                                     target,
                                     next_offsets,
                                     &ReadBuffers::empty(),
-                                    false,
                                 )?;
                                 if !self.has_ready_unlock() {
                                     self.flush_io_if_dirty();
@@ -1532,7 +1523,6 @@ impl Worker {
                                         target,
                                         next_offsets,
                                         &ReadBuffers::empty(),
-                                        false,
                                     )?;
                                     if !self.has_ready_unlock() {
                                         self.flush_io_if_dirty();
@@ -1563,7 +1553,6 @@ impl Worker {
                                     target,
                                     next_offsets,
                                     &ReadBuffers::empty(),
-                                    false,
                                 )?;
                                 if !self.has_ready_unlock() {
                                     self.flush_io_if_dirty();
@@ -1613,7 +1602,6 @@ impl Worker {
                                         target,
                                         next_offsets,
                                         &ReadBuffers::empty(),
-                                        false,
                                     )?;
                                     if !self.has_ready_unlock() {
                                         self.flush_io_if_dirty();
@@ -1630,7 +1618,6 @@ impl Worker {
                             target,
                             next_offsets,
                             &ReadBuffers::empty(),
-                            false,
                         )?;
                         if !self.has_ready_unlock() {
                             self.flush_io_if_dirty();
@@ -1651,7 +1638,6 @@ impl Worker {
                             target,
                             next_offsets,
                             &ReadBuffers::empty(),
-                            false,
                         )?;
                         if !self.has_ready_unlock() {
                             self.flush_io_if_dirty();
@@ -1968,11 +1954,28 @@ impl Worker {
         }
     }
 
-    fn complete_pending_io(&mut self, pending: PendingIo) -> VortexResult<()> {
+    fn complete_pending_io(&mut self, mut pending: PendingIo) -> VortexResult<()> {
         match pending.batch.poll() {
             ReadBatchStep::Ready(Ok(handles)) => {
                 let mut entries = pending.carried_bufs.into_placed_entries();
-                entries.extend(pending.targets.into_iter().zip(handles));
+                entries.extend(
+                    pending
+                        .required
+                        .into_iter()
+                        .zip(handles)
+                        .map(|(req, handle)| ((req.target, req.placement()), handle)),
+                );
+                if let Some(ahead) = pending.ahead {
+                    let mut arrived = 0u64;
+                    for (key, handle) in ahead.ready() {
+                        arrived = arrived.saturating_add(handle.len() as u64);
+                        entries.push((key, handle));
+                    }
+                    pending.state.record_storage_bytes_read(arrived);
+                    // Keep earlier interests live through publication of this
+                    // batch, even for a stolen continuation on another worker.
+                    pending.state.read_ahead = Some(ahead);
+                }
                 let bufs = ReadBuffers::from_placed_entries(entries);
                 self.on_pending_io_ready(pending.state, pending.phase, bufs)
             }
@@ -2001,30 +2004,18 @@ impl Worker {
                 ready @ PipelineSlot::ReadyCompute { .. } => {
                     self.slots.push(ready);
                 }
-                PipelineSlot::PendingIo { pending, est_bytes } => match pending.batch.poll() {
-                    ReadBatchStep::Blocked(_) => {
-                        self.slots
-                            .push(PipelineSlot::PendingIo { pending, est_bytes });
-                    }
-                    ReadBatchStep::Ready(results) => {
+                PipelineSlot::PendingIo { pending, est_bytes } => {
+                    if pending.batch.is_ready() {
                         progressed = true;
-                        let handles = match results {
-                            Ok(h) => h,
-                            Err(e) => {
-                                self.slots.extend(iter);
-                                return Err(vortex_error::vortex_err!("{e}"));
-                            }
-                        };
-                        let mut entries = pending.carried_bufs.into_placed_entries();
-                        entries.extend(pending.targets.into_iter().zip(handles));
-                        let bufs = ReadBuffers::from_placed_entries(entries);
-                        if let Err(e) = self.on_pending_io_ready(pending.state, pending.phase, bufs)
-                        {
+                        if let Err(e) = self.complete_pending_io(pending) {
                             self.slots.extend(iter);
                             return Err(e);
                         }
+                    } else {
+                        self.slots
+                            .push(PipelineSlot::PendingIo { pending, est_bytes });
                     }
-                },
+                }
                 PipelineSlot::PendingEvidence { pending, est_bytes } => {
                     match self.poll_pending_evidence_slot(pending, est_bytes) {
                         Ok(did_progress) => progressed |= did_progress,
@@ -2145,7 +2136,7 @@ impl Worker {
             &self.planner.request.blueprint.conjunct_priors,
         );
         let active_rows = state.lease.live_rows.clone();
-        self.advance_filter_step(state, order.to_vec(), 0, active_rows, bufs, false)
+        self.advance_filter_step(state, order.to_vec(), 0, active_rows, bufs)
     }
 
     fn on_pending_io_ready(
@@ -2165,7 +2156,7 @@ impl Worker {
                     state.lease.live_rows = active_rows;
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
-                self.advance_filter_step(state, order, step, active_rows, &bufs, false)
+                self.advance_filter_step(state, order, step, active_rows, &bufs)
             }
             LeasePhase::DictValues {
                 order,
@@ -2270,7 +2261,6 @@ impl Worker {
                     rem_offsets,
                     elem_rows,
                     &bufs,
-                    false,
                 )
             }
             LeasePhase::UnnestProject { target, final_plan } => {
@@ -2278,14 +2268,14 @@ impl Worker {
                 if self.revalidate_satisfaction(&mut state.satisfaction) {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
-                self.finish_unnest_project_io(state, target, final_plan, &bufs, false, false)
+                self.finish_unnest_project_io(state, target, final_plan, &bufs, false)
             }
             LeasePhase::Project => {
                 let mut state = state;
                 if self.revalidate_satisfaction(&mut state.satisfaction) {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
-                self.finish_project_io(state, &bufs, false, false)
+                self.finish_project_io(state, &bufs, false)
             }
         }
     }

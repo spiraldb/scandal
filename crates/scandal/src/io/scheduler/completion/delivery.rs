@@ -11,10 +11,10 @@ use vortex_buffer::Alignment;
 use vortex_error::SharedVortexResult;
 
 use crate::io::session::CompletionSink;
-use crate::io::types::{ByteRead, Completion, ReadResult};
+use crate::io::types::{ByteRead, Completion, Priority, ReadResult};
 
 use super::super::demand::{
-    BatchDeliveries, DemandEntry, EntryState, FetchWaiter, SessionDeliveries,
+    BatchDeliveries, DemandEntry, DemandKey, EntryState, FetchWaiter, SessionDeliveries,
 };
 use super::{IoScheduler, SliceUse};
 
@@ -33,6 +33,48 @@ enum Member {
 pub(super) struct Deliveries(SmallVec<[(Member, Waiters); 2]>);
 
 impl Deliveries {
+    /// A speculative neighbor can extend a physical read past the available
+    /// bytes, or shift its base relative to a late device subscriber. Only
+    /// retry the required waiters that cannot consume the original result.
+    pub(super) fn isolate_required(
+        &mut self,
+        physical: ByteRead,
+        returned: Option<usize>,
+        key: DemandKey,
+        entry: &mut DemandEntry,
+    ) -> Option<Priority> {
+        let covered = returned.is_some_and(|bytes| match (physical, key.0) {
+            (ByteRead::Range { offset: start, .. }, ByteRead::Range { offset, len, .. }) => {
+                offset.saturating_sub(start).saturating_add(u64::from(len)) <= bytes as u64
+            }
+            _ => true,
+        });
+        if covered {
+            let compatible = |fetch: &FetchWaiter| {
+                physical.preserves_alignment(key.0.with_alignment(fetch.alignment))
+            };
+            if key.1.is_host()
+                || !entry
+                    .fetches
+                    .iter()
+                    .any(|fetch| fetch.priority != Priority::Prefetch && !compatible(fetch))
+            {
+                return None;
+            }
+            let (ready, retry): (Waiters, Waiters) = std::mem::take(&mut entry.fetches)
+                .into_iter()
+                .partition(compatible);
+            entry.fetches = retry;
+            if !ready.is_empty() {
+                entry
+                    .retainers
+                    .retain(|r| !ready.iter().any(|fetch| r.consumed_by(fetch.scope_id)));
+                self.push(key.0, entry, ready);
+            }
+        }
+        entry.live_priority().filter(|p| *p != Priority::Prefetch)
+    }
+
     pub(super) fn push(&mut self, read: ByteRead, entry: &DemandEntry, fetches: Waiters) {
         // The fetches have moved out. Only scopes retaining this member remain.
         // Slab hits and refused grants still need detached sparse deliveries.

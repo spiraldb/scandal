@@ -52,16 +52,18 @@ fn linear_merge(expected: &mut Vec<IoRequest>, wave: &[IoRequest], required: boo
 fn ordered_dependencies_match_linear_merge_across_declined_waves() {
     let bufs = ReadBuffers::empty();
     for width in [1, 2, 3, 8, 9, 127] {
-        let mut actual: Vec<_> = (0..17).map(|i| request(i, width)).collect();
+        let actual: Vec<_> = (0..17).map(|i| request(i, width)).collect();
         let mut expected = Vec::new();
         linear_merge(&mut expected, &actual, true);
-        let mut batch = ReadDependencies::new(&mut actual);
+        let required_len = expected.len();
+        let mut batch = ReadDependencies::new(actual);
         for wave in 0..40 {
             let start = expected.len();
             let candidates: Vec<_> = (0..37).map(|i| request(wave * 19 + i, width)).collect();
             linear_merge(&mut expected, &candidates, false);
             batch.extend_missing(candidates, &bufs);
-            assert_eq!(batch.requests(), expected.as_slice());
+            assert_eq!(batch.required(), &expected[..required_len]);
+            assert_eq!(batch.optional(), &expected[required_len..]);
             // ReadTarget equality deliberately ignores alignment.
             for (actual, reference) in batch.requests().iter().zip(&expected) {
                 assert_eq!(actual.alignment(), reference.alignment());
@@ -97,7 +99,7 @@ fn demand_keeps_exact_slices_across_partial_misses() {
         vec![request(32), request(1), request(1)],
     ] {
         let (carried, missing) = cached.prepare_reads(requests);
-        assert_eq!(missing, [request(32)]);
+        assert_eq!(missing.required(), [request(32)]);
         let resumed = carried.merged(ReadBuffers::from_entries(vec![(
             target(32, 4),
             data(32, 36),
@@ -112,4 +114,19 @@ fn demand_keeps_exact_slices_across_partial_misses() {
             );
         }
     }
+}
+
+#[test]
+fn failed_optional_collection_cannot_upgrade_demand_or_erase_prior_candidates() {
+    let demand = request(0, 4);
+    let mut batch = ReadDependencies::new(vec![demand]);
+    let mut candidates = vec![request(1, 4)];
+    ReadDependencies::collect_optional(&mut candidates, |out| {
+        out.push(demand.with_alignment(Alignment::new(64)));
+        out.push(request(2, 4));
+        Err(vortex_error::vortex_err!("unresolved projected field"))
+    });
+    batch.extend_missing(candidates, &ReadBuffers::empty());
+    assert_eq!(batch.required()[0].alignment(), demand.alignment());
+    assert_eq!(batch.optional(), [request(1, 4)]);
 }

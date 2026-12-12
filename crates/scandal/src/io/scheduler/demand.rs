@@ -78,9 +78,22 @@ pub(super) struct FetchWaiter {
 
 /// A one-shot cache interest. Announcements may piggyback on another
 /// transfer, whereas a prefetch may also start one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hint {
+    Announce,
+    Prefetch,
+    Ahead(SessionId, IoRequestId),
+}
+
 pub(super) struct Retainer {
     pub scope: ScopeId,
-    pub prefetch: bool,
+    pub hint: Hint,
+}
+
+impl Retainer {
+    pub fn consumed_by(&self, scope: ScopeId) -> bool {
+        !matches!(self.hint, Hint::Ahead(..)) && self.scope == scope
+    }
 }
 
 pub(super) struct DemandEntry {
@@ -99,10 +112,27 @@ pub(super) struct DemandEntry {
 
 impl DemandEntry {
     pub(super) fn retain(&mut self, hint: Retainer) {
-        match self.retainers.iter_mut().find(|r| r.scope == hint.scope) {
-            Some(previous) => previous.prefetch |= hint.prefetch,
-            None => self.retainers.push(hint),
+        for previous in &mut self.retainers {
+            if previous.scope != hint.scope {
+                continue;
+            }
+            if previous.hint == hint.hint {
+                return;
+            }
+            if !matches!(previous.hint, Hint::Ahead(..)) && !matches!(hint.hint, Hint::Ahead(..)) {
+                previous.hint = Hint::Prefetch;
+                return;
+            }
         }
+        self.retainers.push(hint);
+    }
+
+    pub(super) fn has_session(&self, id: SessionId) -> bool {
+        self.fetches.iter().any(|w| w.session_id == id)
+            || self
+                .retainers
+                .iter()
+                .any(|r| matches!(r.hint, Hint::Ahead(session, _) if id == session))
     }
 
     pub(super) fn live_priority(&self) -> Option<Priority> {
@@ -113,7 +143,7 @@ impl DemandEntry {
             .or_else(|| {
                 self.retainers
                     .iter()
-                    .any(|r| r.prefetch)
+                    .any(|r| r.hint != Hint::Announce)
                     .then_some(Priority::Prefetch)
             })
     }
@@ -139,6 +169,9 @@ pub(super) struct InFlightGroup {
     pub(super) placement: MemoryPlacement,
     pub(super) reservation: ReadReservation,
     pub(super) members: Vec<DemandKey>,
+    /// A hint may disappear before completion, but its bytes are still
+    /// part of the physical transfer the driver was asked to perform.
+    pub(super) speculative_span: bool,
 }
 
 pub(super) struct CoalescedSlab {
@@ -181,6 +214,8 @@ pub(super) struct Demand {
     pub(super) entries: HashMap<DemandKey, DemandEntry, FxBuildHasher>,
     /// Only coalescing objects index positional reads. Membership changes
     /// on commit, cancellation and rejection never scan unrelated ranges.
+    /// A seed reissued after a mixed read failed stays out of this index
+    /// so it can neither gather neighbors nor be gathered by another seed.
     pub(super) wanted_ranges: BTreeMap<(MemoryPlacement, u64, u32), Alignment>,
     pub(super) seeds: [VecDeque<(u64, DemandKey)>; 3],
     /// Number of consecutive times the current head seed was bypassed by a smaller read.
@@ -312,7 +347,7 @@ impl Demand {
                             seed_key: Some((p, s))
                         } if p == prio && s == seq
                     )
-                    && e.fetches.iter().any(|w| w.session_id == session_id)
+                    && e.has_session(session_id)
                 {
                     return Some((prio, idx, seq, k));
                 }
@@ -330,6 +365,11 @@ impl Demand {
         if let ByteRead::Range { offset, len, .. } = read {
             self.wanted_ranges.remove(&(placement, offset, len));
         }
+    }
+
+    pub(super) fn can_coalesce(&self, (read, placement): DemandKey) -> bool {
+        matches!(read, ByteRead::Range { offset, len, .. }
+            if self.wanted_ranges.contains_key(&(placement, offset, len)))
     }
 
     /// Bidirectional aligned range coalescing planner around `seed` within [`MemoryPlacement`]
@@ -382,11 +422,7 @@ impl Demand {
                 }
                 if let Some(sid) = session_filter {
                     let key = (ByteRead::range_aligned(off, len, align), seed_placement);
-                    if !self
-                        .entries
-                        .get(&key)
-                        .is_some_and(|e| e.fetches.iter().any(|f| f.session_id == sid))
-                    {
+                    if !self.entries.get(&key).is_some_and(|e| e.has_session(sid)) {
                         continue;
                     }
                 }
@@ -436,11 +472,7 @@ impl Demand {
             for (&(_, off, len), &align) in self.wanted_ranges.range(first..pivot).rev() {
                 if let Some(sid) = session_filter {
                     let key = (ByteRead::range_aligned(off, len, align), seed_placement);
-                    if !self
-                        .entries
-                        .get(&key)
-                        .is_some_and(|e| e.fetches.iter().any(|f| f.session_id == sid))
-                    {
+                    if !self.entries.get(&key).is_some_and(|e| e.has_session(sid)) {
                         continue;
                     }
                 }
@@ -493,7 +525,17 @@ impl Demand {
         }
 
         let phys_len = u32::try_from(end - start).unwrap_or(u32::MAX);
-        (ByteRead::range_aligned(start, phys_len, max_align), members)
+        let physical = ByteRead::range_aligned(start, phys_len, max_align);
+        if !seed_placement.is_host()
+            && members.len() > 1
+            && members
+                .iter()
+                .any(|(read, _)| !physical.preserves_alignment(*read))
+        {
+            members.truncate(1);
+            return (members[0].0, members);
+        }
+        (physical, members)
     }
 
     /// Commits `members` to `EntryState::InFlight` and strips them from `wanted_ranges`.
@@ -501,9 +543,11 @@ impl Demand {
         &mut self,
         members: &[DemandKey],
         phys_id: PhysicalReadId,
-    ) {
+    ) -> bool {
+        let mut speculative_span = false;
         for &m in members {
             if let Some(m_entry) = self.entries.get_mut(&m) {
+                speculative_span |= members.len() > 1 && !m_entry.has_required_seed();
                 m_entry.state = EntryState::InFlight { _read_id: phys_id };
             }
         }
@@ -512,6 +556,7 @@ impl Demand {
                 self.remove_wanted(member);
             }
         }
+        speculative_span
     }
 
     /// Evicts retained `gap_slabs` (first) and `EntryState::Held` Host slices up to `target_bytes`.

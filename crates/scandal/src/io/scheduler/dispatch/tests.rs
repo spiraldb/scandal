@@ -15,6 +15,7 @@ use crate::io::scheduler::tests::Host;
 use crate::io::{ReadBatchBuilder, ReadBatchStep};
 use std::sync::atomic::Ordering;
 
+mod isolation;
 mod pressure;
 mod subscribers;
 

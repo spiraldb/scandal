@@ -644,6 +644,54 @@ mod tests {
     }
 
     #[test]
+    fn a_late_device_alignment_upgrade_isolates_just_the_affected_member() {
+        let io = Arc::new(IoScheduler::default());
+        let object = io.register(ObjectSpec::nvme("upgrade", Some(256)));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let device = MemoryPlacement::Device(DeviceId(0));
+        let fetch = IoIntent::Fetch(Priority::Demand);
+        let key = ReadTarget::new(object, ByteRead::range(8, 8));
+        let weak = session.submit_placed(key, fetch, device);
+        let _ = session.submit_placed(
+            ReadTarget::new(object, ByteRead::range(0, 8)),
+            IoIntent::Announce,
+            device,
+        );
+        scope.flush(&mut session);
+        let mut reads = Vec::new();
+        assert_eq!(io.take_reads(1, &mut reads), 1);
+        assert_eq!(reads[0].read.len(), 16);
+        let strong = session.submit_placed(key.with_alignment(Alignment::new(128)), fetch, device);
+        scope.flush(&mut session);
+        let copies = Arc::new(AtomicUsize::new(0));
+        let bytes = MockDeviceBuffer::new(
+            DeviceId(0),
+            vec![1; 16],
+            Alignment::of::<u8>(),
+            Arc::clone(&copies),
+        );
+        io.complete(
+            reads[0].id,
+            Ok(ReadResult::new(BufferHandle::new_device(bytes), None)),
+        );
+        let mut done = Vec::new();
+        assert_eq!(session.poll_completions(&mut done), 1);
+        assert_eq!(done[0].request_id, weak);
+        assert!(done[0].result.as_ref().is_ok_and(|buf| buf.is_on_device()));
+        assert_eq!(io.take_reads(1, &mut reads), 1);
+        assert_eq!(reads[1].read, key.read);
+        assert_eq!(reads[1].read.alignment(), Alignment::new(128));
+        assert_eq!(reads[1].placement, device);
+        io.complete(reads[1].id, Err(Arc::new(vortex_err!("isolated failure"))));
+        assert_eq!(session.poll_completions(&mut done), 1);
+        assert_eq!(done[1].request_id, strong);
+        assert!(done[1].result.is_err());
+        assert_eq!(copies.load(Ordering::Acquire), 0);
+        assert!(!io.has_pending_io());
+    }
+
+    #[test]
     fn unsupported_device_upgrade_only_fails_its_waiter() {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let object = scheduler.register(ObjectSpec::nvme("device-upgrade.bin", Some(8)));

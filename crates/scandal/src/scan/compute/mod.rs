@@ -13,6 +13,8 @@ mod lease_state;
 mod lists;
 mod project;
 mod rows;
+mod staging;
+pub(in crate::scan) use staging::ReadGoal;
 #[cfg(test)]
 mod tests;
 

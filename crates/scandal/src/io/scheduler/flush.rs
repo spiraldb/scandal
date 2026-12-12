@@ -10,13 +10,13 @@ use vortex_error::vortex_err;
 use crate::budget::DetachPolicy;
 
 use crate::io::scope::IoScope;
-use crate::io::session::{CompletionSink, IoSession};
+use crate::io::session::{CompletionSink, Destination, IoSession};
 use crate::io::types::{ByteRead, IoIntent, MemoryPlacement, Priority};
 
 use super::IoScheduler;
 use super::demand::{
     CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter,
-    ImmediateHit, Retainer,
+    Hint, ImmediateHit, Retainer,
 };
 
 impl IoScheduler {
@@ -41,67 +41,13 @@ impl IoScheduler {
         let scope_id = session.scope_id();
         let session_id = session.id();
         let optional = scope.prefetch_only;
-        let mut newly_formable = false;
-        let mut orphaned = false;
         let mut withdrawn = Vec::new();
+        let (released, orphaned) = self.withdraw_targets(session.releasing.drain(..), |entry| {
+            entry.remove_scope(scope_id, &mut withdrawn)
+        });
+        let mut newly_formable = released && self.may_have_waiting_demand(0);
 
-        // 1. Process staged releases grouped by consecutive `ObjectId`.
-        if !session.releasing.is_empty() {
-            let mut r_idx = 0;
-            while r_idx < session.releasing.len() {
-                let obj = session.releasing[r_idx].0.object;
-                let run_start = r_idx;
-                while r_idx < session.releasing.len() && session.releasing[r_idx].0.object == obj {
-                    r_idx += 1;
-                }
-                if let Some(slot) = self.shards.get(obj)
-                    && let Some(shard) = slot.load().as_ref()
-                {
-                    let mut released_held_bytes = 0usize;
-                    let mut deferred = DeferredCacheDrops::default();
-                    let mut any_released = false;
-                    for &(target, placement) in &session.releasing[run_start..r_idx] {
-                        // Discovery may have resolved an earlier suffix to a
-                        // different stripe. Withdraw both possible publications.
-                        let resolved = target.read.resolve_suffix(shard.object_len());
-                        let original = (resolved != target.read).then_some(target.read);
-                        for read in std::iter::once(resolved).chain(original) {
-                            let stripe = shard.sub_shard_for_read(read);
-                            let mut demand = shard.sub_shards[stripe].demand.lock();
-                            let had_cache = demand.has_host_cache();
-                            let (released, freed_host, lost_consumers) =
-                                Self::release_scope_on_entry(
-                                    &mut demand,
-                                    (read, placement),
-                                    scope_id,
-                                    &mut withdrawn,
-                                    &mut deferred,
-                                );
-                            self.cache_transition(
-                                shard,
-                                stripe,
-                                had_cache,
-                                demand.has_host_cache(),
-                            );
-                            orphaned |= lost_consumers;
-                            any_released |= released;
-                            released_held_bytes = released_held_bytes.saturating_add(freed_host);
-                        }
-                    }
-                    if released_held_bytes > 0 {
-                        self.held_host_bytes
-                            .0
-                            .fetch_sub(released_held_bytes, Ordering::Relaxed);
-                    }
-                    if any_released && self.may_have_waiting_demand(0) {
-                        newly_formable = true;
-                    }
-                }
-            }
-            session.releasing.clear();
-        }
-
-        // 2. Process staged submits grouped by consecutive `ObjectId` (1 shard lock per object run!).
+        // Batch consecutive submissions to the same stripe.
         if !session.flushing.is_empty() {
             let fetch_cnt = session
                 .flushing
@@ -149,7 +95,7 @@ impl IoScheduler {
                         if req.intent.delivers_completion() {
                             immediate_hits.push((
                                 req.request_id,
-                                batch_opt.take(),
+                                batch_opt.take_batch(),
                                 Err(Arc::new(vortex_err!("Unregistered ObjectId {:?}", obj_id))),
                             ));
                         }
@@ -187,9 +133,13 @@ impl IoScheduler {
                         };
                         let req_align = norm_read.alignment();
                         let d_key: DemandKey = (norm_read, placement);
-                        let hint = || Retainer {
+                        let hint = Retainer {
                             scope: scope_id,
-                            prefetch: req.intent == IoIntent::Prefetch,
+                            hint: match batch_opt {
+                                Destination::Ahead(read) => read.hint(),
+                                _ if req.intent == IoIntent::Prefetch => Hint::Prefetch,
+                                _ => Hint::Announce,
+                            },
                         };
                         let fetch_priority =
                             seed_priority.filter(|_| req.intent.delivers_completion());
@@ -232,7 +182,7 @@ impl IoScheduler {
                             }
                             immediate_hits.push((
                                 req.request_id,
-                                batch_opt.take(),
+                                batch_opt.take_batch(),
                                 Err(Arc::new(vortex_err!("optional I/O declined"))),
                             ));
                             true
@@ -247,9 +197,10 @@ impl IoScheduler {
                                 entry.alignment = req_align;
                                 if has_coalesce
                                     && let ByteRead::Range { offset, len, .. } = norm_read
-                                    && matches!(entry.state, EntryState::Wanted { .. })
+                                    && let Some(alignment) =
+                                        wanted_ranges.get_mut(&(placement, offset, len))
                                 {
-                                    wanted_ranges.insert((placement, offset, len), entry.alignment);
+                                    *alignment = entry.alignment;
                                 }
                             }
 
@@ -258,7 +209,7 @@ impl IoScheduler {
                             }
 
                             if !req.intent.delivers_completion() {
-                                entry.retain(hint());
+                                entry.retain(hint);
                             }
                             match &mut entry.state {
                                 EntryState::Held { buffer, .. } => {
@@ -267,7 +218,7 @@ impl IoScheduler {
                                         let should_evict_held = entry.shared_scopes.is_empty()
                                             && (entry.retainers.is_empty()
                                                 || (entry.retainers.len() == 1
-                                                    && entry.retainers[0].scope == scope_id));
+                                                    && entry.retainers[0].consumed_by(scope_id)));
                                         if should_evict_held {
                                             if placement == MemoryPlacement::Host {
                                                 *held_host_count -= 1;
@@ -277,23 +228,27 @@ impl IoScheduler {
                                             }
                                             deferred.entry(entries.remove(&d_key));
                                         } else {
-                                            entry.retainers.retain(|r| r.scope != scope_id);
+                                            entry.retainers.retain(|r| !r.consumed_by(scope_id));
                                         }
                                         immediate_hits.push((
                                             req.request_id,
-                                            batch_opt.take(),
+                                            batch_opt.take_batch(),
                                             Ok((buf_clone, req_align)),
                                         ));
                                     }
                                 }
                                 EntryState::InFlight { .. } => {
                                     if let Some(priority) = fetch_priority {
-                                        entry.fetches.push(subscriber(priority, batch_opt.take()));
+                                        entry
+                                            .fetches
+                                            .push(subscriber(priority, batch_opt.take_batch()));
                                     }
                                 }
                                 EntryState::Wanted { seed_key } => {
                                     if let Some(priority) = fetch_priority {
-                                        entry.fetches.push(subscriber(priority, batch_opt.take()));
+                                        entry
+                                            .fetches
+                                            .push(subscriber(priority, batch_opt.take_batch()));
                                     }
 
                                     if let Some(new_prio) = seed_priority {
@@ -334,7 +289,7 @@ impl IoScheduler {
                                     );
                                     immediate_hits.push((
                                         req.request_id,
-                                        batch_opt.take(),
+                                        batch_opt.take_batch(),
                                         Ok((sliced, req_align)),
                                     ));
                                 }
@@ -360,9 +315,9 @@ impl IoScheduler {
                                 shared_scopes.push(scope_id);
                             }
                             if let Some(priority) = fetch_priority {
-                                fetches.push(subscriber(priority, batch_opt.take()));
+                                fetches.push(subscriber(priority, batch_opt.take_batch()));
                             } else {
-                                retainers.push(hint());
+                                retainers.push(hint);
                             }
 
                             if has_coalesce && let ByteRead::Range { offset, len, .. } = norm_read {

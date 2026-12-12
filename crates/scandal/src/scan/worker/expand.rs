@@ -205,19 +205,16 @@ impl Worker {
                         )?;
                         return Ok(());
                     }
-                    return self.start_lease(
-                        LeaseState::new(
-                            Lease::with_evidence(
-                                scout.row_range,
-                                surviving,
-                                Arc::clone(data),
-                                retained_evidence,
-                            )
-                            .with_opaque_deletes(is_opaque_del),
-                            satisfaction,
-                        ),
-                        is_lookahead,
-                    );
+                    return self.start_lease(LeaseState::new(
+                        Lease::with_evidence(
+                            scout.row_range,
+                            surviving,
+                            Arc::clone(data),
+                            retained_evidence,
+                        )
+                        .with_opaque_deletes(is_opaque_del),
+                        satisfaction,
+                    ));
                 }
                 let task = self.spawn_delete_task(Arc::clone(deletes), live.clone());
                 let pending = PendingNode::ScoutDelete {
@@ -340,18 +337,15 @@ impl Worker {
             | Plan::Nested(_) => {
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
                 self.frontier.finish_scout();
-                self.start_lease(
-                    LeaseState::new(
-                        Lease::with_evidence(
-                            scout.row_range,
-                            RowSet::from_range(0..len),
-                            scout.plan,
-                            retained_evidence,
-                        ),
-                        satisfaction,
+                self.start_lease(LeaseState::new(
+                    Lease::with_evidence(
+                        scout.row_range,
+                        RowSet::from_range(0..len),
+                        scout.plan,
+                        retained_evidence,
                     ),
-                    is_lookahead,
-                )
+                    satisfaction,
+                ))
             }
         }
     }
