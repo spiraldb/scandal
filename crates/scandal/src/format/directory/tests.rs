@@ -10,8 +10,9 @@ use super::{Directory, KeepOpened};
 use crate::compile::Blueprint;
 use crate::format::{FileFormat, ScanRequest};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
-use crate::plan::{IoCx, LazyNode, Plan};
-use crate::split::{SplitProgress, Splitter};
+use crate::plan::{IoCx, LazyNode, Plan, RowSet};
+use crate::scan::{OrderMode, Progress};
+use crate::split::{ResolvedDeleteSource, SplitProgress, Splitter};
 
 /// A format whose files open, with no reads, as `rows` rows of `dtype` that expand to nothing.
 #[derive(Debug)]
@@ -28,6 +29,10 @@ struct StubFile {
 }
 
 impl LazyNode for StubFile {
+    fn is_reusable_metadata(&self) -> bool {
+        true
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }
@@ -97,6 +102,65 @@ fn expand(plan: &Arc<Plan>) -> VortexResult<Arc<Plan>> {
     plan.expand_files(&request, &mut io, 4)
         .now_or_never()
         .unwrap_or_else(|| unreachable!("stub files expand without waiting"))
+}
+
+#[test]
+fn layout_releases_directory_and_scan_bindings_independently() -> VortexResult<()> {
+    let dtype = int(Nullability::NonNullable);
+    let format = Arc::new(StubFormat {
+        dtype: dtype.clone(),
+        rows: 10,
+        opened: AtomicUsize::new(0),
+    });
+    // A legacy host-bound node cannot be smuggled into the reusable
+    // snapshot by adding it back as if it were opened metadata.
+    let bound = Directory::new(dtype.clone())
+        .keeping_opened(Arc::new(CountKept::default()))
+        .unopened(
+            ObjectSpec::nvme("f", None),
+            Arc::clone(&format) as Arc<dyn FileFormat>,
+        )
+        .into_plan();
+    let Plan::Lazy(node) = bound.as_ref() else {
+        unreachable!("one deferred file")
+    };
+    assert!(
+        Directory::new(dtype.clone())
+            .opened(Arc::clone(node))
+            .into_layout()
+            .is_err()
+    );
+    let original = Arc::new(CountKept::default());
+    let weak = Arc::downgrade(&original);
+    let layout = Directory::new(dtype.clone())
+        .keeping_opened(original)
+        .unopened(ObjectSpec::nvme("f", None), format)
+        .into_layout()?;
+    assert!(weak.upgrade().is_none());
+
+    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let plan = layout.plan(request, OrderMode::Unordered)?;
+    for _ in 0..2 {
+        let kept = Arc::new(CountKept::default());
+        let weak = Arc::downgrade(&kept);
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let scan = plan.start_with_keep_opened(scheduler, Arc::clone(&kept) as Arc<dyn KeepOpened>);
+        let mut worker = scan.worker();
+        let mut progress = worker.step()?;
+        for _ in 0..32 {
+            if !matches!(progress, Progress::Yield) {
+                break;
+            }
+            progress = worker.step()?;
+        }
+        assert!(matches!(progress, Progress::Done));
+        assert_eq!(kept.0.load(Ordering::Relaxed), 1);
+        drop(kept);
+        drop(worker);
+        drop(scan);
+        assert!(weak.upgrade().is_none());
+    }
+    Ok(())
 }
 
 /// Unopened files open once each when expanded, and each opened file is handed to the host;
@@ -175,7 +239,7 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
                     rows,
                 }));
             }
-            let plan = directory
+            let layout = directory
                 .unopened(
                     ObjectSpec::nvme("unknown", None),
                     Arc::new(StubFormat {
@@ -184,7 +248,21 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
                         opened: AtomicUsize::new(0),
                     }),
                 )
-                .into_plan();
+                .into_layout()?;
+            let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+            for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
+                assert!(layout.plan(request.clone(), order).is_err());
+            }
+            if prefix.is_some() {
+                let deleted = Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..1)));
+                assert!(
+                    layout
+                        .plan(request.clone().with_deletes(deleted), OrderMode::Unordered)
+                        .is_err()
+                );
+            }
+            layout.plan(request, OrderMode::Unordered)?;
+            let plan = Arc::clone(layout.root());
             assert!(
                 matches!(Splitter::new(plan, 2).step(), Err(error) if error.to_string().contains("exact physical row counts"))
             );

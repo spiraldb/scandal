@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use scandal::format::Layout;
 use scandal::plan::{AggRequest, LazyNode, Plan};
 
 use super::builder::vx_scalar_u64;
@@ -15,11 +16,17 @@ use super::builder::vx_scalar_u64;
 /// ([`scandal::plan::LazyNode::expand_parts`]): the provider never looks inside it for files.
 #[derive(Clone, Debug)]
 pub struct ScandalTable {
-    plan: Arc<Plan>,
+    root: TableRoot,
     formats: Arc<str>,
     may_have_deletes: bool,
-    /// Only the provider's unopened directory can guarantee a type check at every open.
-    pub(super) exact_lazy_schema: bool,
+}
+
+/// The exact-schema directory validates each file against the declared type.
+/// Other providers may need to bind their parts to distinct types.
+#[derive(Clone, Debug)]
+enum TableRoot {
+    Plan(Arc<Plan>),
+    ExactDirectory(Layout),
 }
 
 impl ScandalTable {
@@ -29,10 +36,9 @@ impl ScandalTable {
     pub fn new(plan: Arc<Plan>) -> Self {
         let may_have_deletes = plan.live_row_count() != Some(plan.row_count());
         Self {
-            plan,
+            root: TableRoot::Plan(plan),
             formats: Arc::from("scandal"),
             may_have_deletes,
-            exact_lazy_schema: false,
         }
     }
 
@@ -56,14 +62,28 @@ impl ScandalTable {
         self
     }
 
-    pub(crate) const fn has_exact_lazy_schema(&self) -> bool {
-        self.exact_lazy_schema
+    pub(super) fn exact_directory(layout: Layout) -> Self {
+        Self {
+            root: TableRoot::ExactDirectory(layout),
+            formats: Arc::from("scandal"),
+            may_have_deletes: false,
+        }
+    }
+
+    pub(crate) const fn lazy_layout(&self) -> Option<&Layout> {
+        match &self.root {
+            TableRoot::ExactDirectory(layout) => Some(layout),
+            TableRoot::Plan(_) => None,
+        }
     }
 
     /// The table's plan.
     #[must_use]
     pub const fn plan(&self) -> &Arc<Plan> {
-        &self.plan
+        match &self.root {
+            TableRoot::ExactDirectory(layout) => layout.root(),
+            TableRoot::Plan(plan) => plan,
+        }
     }
 
     /// The distinct names of the table's formats, joined by `+`.

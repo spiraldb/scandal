@@ -655,10 +655,13 @@ impl ScandalTableProvider {
         for object in storage.object_specs(config.runtime.as_ref()) {
             directory = directory.unopened(object, Arc::clone(&format));
         }
-        let mut table = ScandalTable::new(directory.into_plan())
-            .with_formats(format.name())
-            .with_deletes(config.has_deletes);
-        table.exact_lazy_schema = config.exact_lazy_schema;
+        let table = if config.exact_lazy_schema {
+            ScandalTable::exact_directory(directory.into_layout().map_err(vortex_to_df_err)?)
+        } else {
+            ScandalTable::new(directory.into_plan())
+        }
+        .with_formats(format.name())
+        .with_deletes(config.has_deletes);
         let final_schema = config
             .arrow_schema
             .as_ref()

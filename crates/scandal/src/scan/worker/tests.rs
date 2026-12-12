@@ -5261,6 +5261,64 @@ fn test_row_idx_expr() -> vortex_expr::Expression {
 }
 
 #[test]
+fn reverse_row_idx_preserves_physical_positions_across_uneven_files() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let chunk = |values: Vec<i64>| {
+        let row_count = values.len() as u64;
+        let (leaf, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter(values).into_array());
+        Arc::new(Plan::Struct {
+            row_count,
+            fields: Arc::new(VecFieldTable {
+                dtype: dtype.clone(),
+                cols: vec![leaf],
+            }),
+        })
+    };
+    let file = |children: Vec<Arc<Plan>>| {
+        Arc::new(Plan::Concat {
+            row_count: children.iter().map(|child| child.row_count()).sum(),
+            dtype: dtype.clone(),
+            children,
+        })
+    };
+    // Zone-local delivery spans must not shift the plan-relative survivors.
+    let indexed = Arc::new(Plan::Indexed {
+        data: chunk(vec![1, 0, 0, 0, 0, 1, 0, 0]),
+        evidence: Arc::new(FixedI64ZoneSource {
+            zones: vec![None, None],
+        }),
+    });
+    let files = file(vec![
+        indexed,
+        file(vec![chunk(vec![1, 0, 1]), chunk(vec![1])]),
+    ]);
+    let blueprint = Blueprint::compile_emit(
+        Some(eq(col("x"), lit(1_i64)).bind(&dtype)?),
+        Emit::Project(test_row_idx_expr().bind(&dtype)?),
+    );
+    let scan = Scan::open(
+        files,
+        ScanRequest::new(Arc::new(blueprint)),
+        OrderMode::Reverse,
+    )
+    .with_row_idx_offset(1000);
+    let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+    let mut ids = Vec::new();
+    for batch in collect_all_batches(&scan)?.0 {
+        let array = batch.execute::<PrimitiveArray>(&mut ctx)?;
+        ids.extend_from_slice(array.as_slice::<u64>());
+    }
+    assert_eq!(ids, [1011, 1010, 1008, 1005, 1000]);
+    Ok(())
+}
+
+#[test]
 fn wave1_with_emit_reduction_ignores_limit_and_restores_on_project() -> VortexResult<()> {
     let dt = DType::Struct(
         StructFields::new(
@@ -5579,7 +5637,11 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
     });
 
     // `post_filter`: drop `vals == 13`, and project `(rid = row_idx(), v = vals)`!
-    let post_filter = not_eq(col("vals"), lit(13_i64)).bind(&virtual_dt)?;
+    let post_filter = and(
+        gt_eq(test_row_idx_expr(), lit(1000_u64)),
+        not_eq(col("vals"), lit(13_i64)),
+    )
+    .bind(&virtual_dt)?;
     let proj = pack(
         [("rid", test_row_idx_expr()), ("v", col("vals"))],
         Nullability::NonNullable,
@@ -5588,10 +5650,21 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
     let spec = UnnestSpec::new(list_path, proj).with_post_filter(post_filter);
     let bp = Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec)));
 
-    for mode in [OrderMode::Unordered, OrderMode::RowOrdered] {
+    for (mode, limited) in [
+        (OrderMode::Unordered, false),
+        (OrderMode::RowOrdered, false),
+        (OrderMode::RowOrdered, true),
+        (OrderMode::Reverse, false),
+        (OrderMode::Reverse, true),
+    ] {
         let scan = Scan::open(Arc::clone(&plan), ScanRequest::new(Arc::clone(&bp)), mode)
             .with_row_idx_offset(1000)
             .with_chunking(Chunking::Aligned { max_rows: 3 });
+        let scan = if limited {
+            scan.with_row_limit(4)
+        } else {
+            scan
+        };
         let (batches, _) = collect_all_batches(&scan)?;
         let mut pairs = Vec::new();
         for b in &batches {
@@ -5616,40 +5689,17 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
         if mode == OrderMode::Unordered {
             pairs.sort_unstable();
         }
-        assert_eq!(
-            pairs,
-            vec![
-                (1000, 1),
-                (1000, 2),
-                (1001, 10),
-                (1001, 11),
-                (1001, 12),
-                (1001, 14),
-                (1001, 15),
-                (1001, 16),
-                (1001, 17),
-                (1001, 18),
-                (1001, 19),
-                (1001, 20),
-                (1001, 21),
-                (1001, 22),
-                (1001, 23),
-                (1001, 24),
-                (1003, 30),
-                (1003, 31),
-                (1003, 32),
-            ]
-        );
+        let mut expected = vec![(1000, 1), (1000, 2)];
+        expected.extend((10..=24).filter(|&v| v != 13).map(|v| (1001, v)));
+        expected.extend([(1003, 30), (1003, 31), (1003, 32)]);
+        if mode == OrderMode::Reverse {
+            expected.reverse();
+        }
+        if limited {
+            expected.truncate(4);
+        }
+        assert_eq!(pairs, expected, "{mode:?}, limited={limited}");
     }
-
-    // Also verify `RowOrdered` + `with_row_limit(4)` stops cleanly at 4 rows!
-    let limited_scan = Scan::open(plan, ScanRequest::new(bp), OrderMode::RowOrdered)
-        .with_row_idx_offset(1000)
-        .with_chunking(Chunking::Aligned { max_rows: 3 })
-        .with_row_limit(4);
-    let (lim_batches, _) = collect_all_batches(&limited_scan)?;
-    let lim_rows: usize = lim_batches.iter().map(ArrayRef::len).sum();
-    assert_eq!(lim_rows, 4);
     Ok(())
 }
 

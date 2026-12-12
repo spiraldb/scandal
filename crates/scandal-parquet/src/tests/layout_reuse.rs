@@ -1,0 +1,167 @@
+//! Reusing opened metadata must preserve neither a query's pruning nor a host's object ids.
+
+use std::sync::Arc;
+
+use arrow_array::{Int64Array, RecordBatch};
+use bytes::Bytes;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
+use scandal::compile::Blueprint;
+use scandal::format::{Directory, ScanRequest};
+use scandal::host::{HostIoDriver, MemoryObjectDriver};
+use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, bound};
+use scandal::scan::{OrderMode, Progress, Scan};
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{PrimitiveArray, StructArray};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+use super::run_sans_io;
+use crate::metadata::pq_err;
+use crate::{ParquetFile, ParquetSession};
+
+fn write_file() -> VortexResult<Bytes> {
+    let keys = Int64Array::from_iter_values(0..128);
+    let values = Int64Array::from_iter_values((0..128).map(|k| 7 * k));
+    let batch = RecordBatch::try_from_iter([
+        ("k", Arc::new(keys) as arrow_array::ArrayRef),
+        ("v", Arc::new(values) as arrow_array::ArrayRef),
+    ])
+    .map_err(|e| vortex_err!("{e}"))?;
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(32))
+        .build();
+    let mut out = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).map_err(pq_err)?;
+    writer.write(&batch).map_err(pq_err)?;
+    writer.close().map_err(pq_err)?;
+    Ok(Bytes::from(out))
+}
+
+fn collect(
+    scan: &Scan,
+    object: ObjectId,
+    spec: &ObjectSpec,
+    bytes: &Bytes,
+) -> VortexResult<Vec<i64>> {
+    let driver = MemoryObjectDriver::new();
+    driver.insert(object, bytes.clone());
+    let mut worker = scan.worker();
+    let session = ParquetSession::new();
+    let mut ctx = session.create_execution_ctx();
+    let mut values = Vec::new();
+    let mut reads = Vec::new();
+    let mut saw_read = false;
+    for _ in 0..1024 {
+        match worker.step()? {
+            Progress::Batch(batch) => {
+                let fields = batch.execute::<StructArray>(&mut ctx)?;
+                let column = fields
+                    .unmasked_field(0)
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut ctx)?;
+                values.extend_from_slice(column.as_slice::<i64>());
+            }
+            Progress::Done => {
+                assert!(saw_read);
+                return Ok(values);
+            }
+            Progress::Blocked(_) | Progress::Yield => {}
+        }
+        scan.scheduler().take_reads(32, &mut reads);
+        for read in reads.drain(..) {
+            assert_eq!(read.object, object);
+            assert_eq!(read.identity, spec.identity);
+            saw_read = true;
+            let id = read.id;
+            let result = driver
+                .execute_read_sync(read)
+                .ok_or_else(|| vortex_err!("missing Parquet object"))?;
+            scan.scheduler().complete(id, result);
+        }
+    }
+    vortex_bail!("scan stalled while reusing opened Parquet metadata")
+}
+
+#[test]
+fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
+    let bytes = write_file()?;
+    let spec = ObjectSpec::new(
+        ObjectIdentity::unique("data.parquet"),
+        16,
+        None,
+        Some(u64::try_from(bytes.len()).unwrap_or(0)),
+    );
+    let file = {
+        let opener = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        opener.register(spec.clone());
+        let scope = opener.scope();
+        let mut session = opener.session(&scope);
+        let mut io = IoCx::new(&opener, &mut session, Some(&scope));
+        let open = ParquetFile::open(&spec, ParquetSession::new(), &mut io);
+        run_sans_io(&opener, &bytes, open)?.0
+    };
+    let dtype = file.dtype().clone();
+    let layout = Directory::new(dtype.clone())
+        .opened(Arc::new(file))
+        .into_layout()?;
+    let query = |lo: i64, hi: i64, field, order| -> VortexResult<_> {
+        let key = || bound::col("k", dtype.clone());
+        let filter = bound::and(
+            bound::gt_eq(key(), bound::lit(lo)),
+            bound::lt_eq(key(), bound::lit(hi)),
+        );
+        let projection = ColMask::from_indices(vec![field]);
+        let bp = Blueprint::compile(&dtype, Some(filter), projection)?;
+        layout.plan(ScanRequest::new(Arc::new(bp)), order)
+    };
+    let early = query(3, 35, FieldId(1), OrderMode::RowOrdered)?;
+    let late = query(93, 121, FieldId(0), OrderMode::RowOrdered)?;
+
+    // A stale id from the opener or the first scan points at an unrelated object on host B.
+    let a = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let b = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let other = ObjectSpec::new(ObjectIdentity::unique("other"), 16, None, spec.len);
+    let id_a = a.register(spec.clone());
+    a.register(other.clone());
+    assert_eq!(b.register(other), id_a);
+    let id_b = b.register(spec.clone());
+    assert_ne!(id_a, id_b);
+
+    let first = early.start(Arc::clone(&a));
+    let second = late.start(Arc::clone(&b));
+    let cancelled = early.start(Arc::clone(&b));
+    cancelled.cancel();
+    assert_eq!(
+        collect(&second, id_b, &spec, &bytes)?,
+        (93..=121).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        collect(&first, id_a, &spec, &bytes)?,
+        (3..=35).map(|k| k * 7).collect::<Vec<_>>()
+    );
+
+    // Unordered scans can discard entire row groups during file expansion.
+    let early = query(3, 35, FieldId(1), OrderMode::Unordered)?;
+    let late = query(93, 121, FieldId(0), OrderMode::Unordered)?;
+    let replaced = early.start(Arc::clone(&a)).with_filter(bound::gt_eq(
+        bound::col("k", dtype.clone()),
+        bound::lit(120_i64),
+    ));
+    for (scan, object, expected) in [
+        (
+            early.start(a),
+            id_a,
+            (3..=35).map(|k| k * 7).collect::<Vec<_>>(),
+        ),
+        (late.start(b), id_b, (93..=121).collect()),
+        (replaced, id_a, (120..128).map(|k| k * 7).collect()),
+    ] {
+        let mut actual = collect(&scan, object, &spec, &bytes)?;
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        assert!(scan.telemetry().zones_pruned_static > 0);
+    }
+    Ok(())
+}

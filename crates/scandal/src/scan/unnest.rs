@@ -2,6 +2,7 @@
 //! pruning, late element subfield materialization, `RunEndArray` parent column encoding, and
 //! `ListArray` / `ListViewArray` / `FixedSizeListArray` fallback).
 
+use std::cell::LazyCell;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -64,7 +65,7 @@ pub(crate) enum ParentListEntry {
 
 /// Resolved Wave-U1 offset/validity layout for surviving parent rows.
 ///
-/// Supports bounded cursor pagination (`next_entry_idx < entries.len()`) so high-fanout lists
+/// Supports bounded cursor pagination (`consumed_entries < entries.len()`) so high-fanout lists
 /// (e.g. `1 -> 10,000,000` elements) process Wave-U2/U3 in `O(chunking.max_rows())` sub-pages
 /// rather than materializing the entire morsel's unnested Cartesian output at once (`P1-1`).
 #[derive(Clone, Debug)]
@@ -75,33 +76,49 @@ pub(crate) struct UnnestOffsetsPlan {
     pub(crate) raw_elem_rows: RowSet,
     pub(crate) is_monotonic_disjoint: bool,
     pub(crate) has_any_synth_null: bool,
-    /// Next entry index in `entries` / `parent_ordinals` to paginate (`0..entries.len()`).
-    pub(crate) next_entry_idx: usize,
-    /// Partially consumed `Span` start offset inside `entries[next_entry_idx]` when a single
-    /// giant parent list spans multiple `max_rows` pages (`None` when starting at the beginning
-    /// of `entries[next_entry_idx]`).
-    pub(crate) partial_span_offset: Option<u64>,
+    /// Complete entries consumed from the traversal end of the parent list.
+    consumed_entries: usize,
+    /// Remaining span boundary (inclusive start forward, exclusive end in reverse).
+    partial_span_offset: Option<u64>,
 }
 
 impl UnnestOffsetsPlan {
     /// Returns `true` when all parent entries (and any split span slices) have been paged out.
     #[inline]
     pub(crate) fn is_exhausted(&self) -> bool {
-        self.next_entry_idx >= self.entries.len()
+        self.consumed_entries >= self.entries.len()
     }
 
-    /// Slices the next bounded sub-page of at most `max_rows` raw unnested rows (`>= 1` row even
-    /// if `max_rows == 0`), advancing `self.next_entry_idx` and `self.partial_span_offset` in place.
-    ///
-    /// When the entire remaining `UnnestOffsetsPlan` fits within `max_rows` and starts at index 0
-    /// with no partial span, marks `self` exhausted and returns a full-morsel page with zero
-    /// vector re-scanning.
-    pub(crate) fn take_next_page(&mut self, max_rows: usize) -> Option<Self> {
+    fn next_index(&self, reverse: bool) -> usize {
+        if reverse {
+            self.entries.len() - 1 - self.consumed_entries
+        } else {
+            self.consumed_entries
+        }
+    }
+
+    /// Parent offset in delivery order. An unfinished parent remains owned by
+    /// the guard until its final page, even if some earlier pages were empty.
+    pub(crate) fn next_parent_offset(&self, reverse: bool, parent_count: u64) -> Option<u64> {
+        if self.is_exhausted() {
+            return None;
+        }
+        let parent = self.parent_ordinals[self.next_index(reverse)];
+        if reverse {
+            parent_count.checked_sub(parent)?.checked_sub(1)
+        } else {
+            Some(parent)
+        }
+    }
+
+    /// Consume a bounded page in traversal order. Decoding always requires
+    /// ascending physical parent ordinals and spans, even on a reverse scan.
+    pub(crate) fn take_next_page(&mut self, max_rows: usize, reverse: bool) -> Option<Self> {
         if self.is_exhausted() {
             return None;
         }
         let budget = u64::try_from(max_rows.max(1)).unwrap_or(u64::MAX);
-        if self.next_entry_idx == 0 && self.partial_span_offset.is_none() {
+        if self.consumed_entries == 0 && self.partial_span_offset.is_none() {
             let synth_bound = if self.has_any_synth_null {
                 u64::try_from(self.entries.len()).unwrap_or(u64::MAX)
             } else {
@@ -110,90 +127,70 @@ impl UnnestOffsetsPlan {
             let upper_bound = self.raw_elem_rows.len().saturating_add(synth_bound);
             if upper_bound <= budget && self.is_monotonic_disjoint {
                 let page = self.clone();
-                self.next_entry_idx = self.entries.len();
+                self.consumed_entries = self.entries.len();
                 self.partial_span_offset = None;
                 return Some(page);
             }
         }
 
-        let mut page_ords: Vec<u64> = Vec::new();
-        let mut page_parent_runs: Vec<Range<u64>> = Vec::new();
-        let mut page_entries: Vec<ParentListEntry> = Vec::new();
+        let mut page_ords = Vec::new();
+        let mut page_entries = Vec::new();
+        let mut remaining = budget;
+        while remaining > 0 && !self.is_exhausted() {
+            let idx = self.next_index(reverse);
+            let entry = match &self.entries[idx] {
+                ParentListEntry::Drop => ParentListEntry::Drop,
+                ParentListEntry::SynthNull => {
+                    remaining -= 1;
+                    ParentListEntry::SynthNull
+                }
+                ParentListEntry::Span(span) => {
+                    let (slice, partial) = if reverse {
+                        let end = self.partial_span_offset.unwrap_or(span.end);
+                        let start = end.saturating_sub(remaining).max(span.start);
+                        (start..end, (start > span.start).then_some(start))
+                    } else {
+                        let start = self.partial_span_offset.unwrap_or(span.start);
+                        let end = start.saturating_add(remaining).min(span.end);
+                        (start..end, (end < span.end).then_some(end))
+                    };
+                    remaining -= slice.end - slice.start;
+                    self.partial_span_offset = partial;
+                    ParentListEntry::Span(slice)
+                }
+            };
+            page_ords.push(self.parent_ordinals[idx]);
+            page_entries.push(entry);
+            if self.partial_span_offset.is_none() {
+                self.consumed_entries += 1;
+            }
+        }
+        if reverse {
+            page_ords.reverse();
+            page_entries.reverse();
+        }
+
+        let mut page_parent_runs = Vec::new();
         let mut raw_runs: Vec<Range<u64>> = Vec::new();
         let mut is_monotonic_disjoint = true;
         let mut has_any_synth_null = false;
-        let mut taken: u64 = 0;
-
-        while self.next_entry_idx < self.entries.len() {
-            let idx = self.next_entry_idx;
-            let p_ord = self.parent_ordinals[idx];
-            match &self.entries[idx] {
-                ParentListEntry::Drop => {
-                    if taken >= budget {
-                        break;
-                    }
-                    push_coalesced_row(&mut page_parent_runs, p_ord);
-                    page_ords.push(p_ord);
-                    page_entries.push(ParentListEntry::Drop);
-                    self.next_entry_idx += 1;
-                    self.partial_span_offset = None;
-                }
-                ParentListEntry::SynthNull => {
-                    if taken >= budget && !page_entries.is_empty() {
-                        break;
-                    }
-                    has_any_synth_null = true;
-                    push_coalesced_row(&mut page_parent_runs, p_ord);
-                    page_ords.push(p_ord);
-                    page_entries.push(ParentListEntry::SynthNull);
-                    taken = taken.saturating_add(1);
-                    self.next_entry_idx += 1;
-                    self.partial_span_offset = None;
-                    if taken >= budget {
-                        break;
-                    }
-                }
-                ParentListEntry::Span(full_span) => {
-                    if taken >= budget && !page_entries.is_empty() {
-                        break;
-                    }
-                    let span_start = self.partial_span_offset.unwrap_or(full_span.start);
-                    let avail = full_span.end.saturating_sub(span_start);
-                    let rem_budget = budget.saturating_sub(taken).max(1);
-                    let slice_end = if avail > rem_budget {
-                        let split_at = span_start.saturating_add(rem_budget);
-                        self.partial_span_offset = Some(split_at);
-                        split_at
-                    } else {
-                        self.next_entry_idx += 1;
-                        self.partial_span_offset = None;
-                        full_span.end
-                    };
-                    if span_start < slice_end {
-                        if let Some(last) = raw_runs.last_mut() {
-                            if last.end == span_start {
-                                last.end = slice_end;
-                            } else if last.end < span_start {
-                                raw_runs.push(span_start..slice_end);
-                            } else {
-                                is_monotonic_disjoint = false;
-                                raw_runs.push(span_start..slice_end);
-                            }
-                        } else {
-                            raw_runs.push(span_start..slice_end);
+        for (&parent, entry) in page_ords.iter().zip(&page_entries) {
+            push_coalesced_row(&mut page_parent_runs, parent);
+            match entry {
+                ParentListEntry::Drop => {}
+                ParentListEntry::SynthNull => has_any_synth_null = true,
+                ParentListEntry::Span(span) => {
+                    if let Some(last) = raw_runs.last_mut() {
+                        if last.end == span.start {
+                            last.end = span.end;
+                            continue;
                         }
-                        push_coalesced_row(&mut page_parent_runs, p_ord);
-                        page_ords.push(p_ord);
-                        page_entries.push(ParentListEntry::Span(span_start..slice_end));
-                        taken = taken.saturating_add(slice_end - span_start);
+                        is_monotonic_disjoint &= last.end < span.start;
                     }
-                    if taken >= budget {
-                        break;
-                    }
+                    raw_runs.push(span.clone());
                 }
             }
         }
-
         let raw_elem_rows = if raw_runs.is_empty() {
             RowSet::empty()
         } else if is_monotonic_disjoint {
@@ -209,7 +206,7 @@ impl UnnestOffsetsPlan {
             raw_elem_rows,
             is_monotonic_disjoint,
             has_any_synth_null,
-            next_entry_idx: n_entries,
+            consumed_entries: n_entries,
             partial_span_offset: None,
         })
     }
@@ -389,7 +386,7 @@ pub(crate) fn resolve_unnest_offsets(
             raw_elem_rows: RowSet::empty(),
             is_monotonic_disjoint: true,
             has_any_synth_null: false,
-            next_entry_idx: 0,
+            consumed_entries: 0,
             partial_span_offset: None,
         });
     };
@@ -403,7 +400,7 @@ pub(crate) fn resolve_unnest_offsets(
             raw_elem_rows: RowSet::empty(),
             is_monotonic_disjoint: true,
             has_any_synth_null: false,
-            next_entry_idx: 0,
+            consumed_entries: 0,
             partial_span_offset: None,
         });
     }
@@ -528,7 +525,7 @@ pub(crate) fn resolve_unnest_offsets(
         raw_elem_rows,
         is_monotonic_disjoint,
         has_any_synth_null,
-        next_entry_idx: 0,
+        consumed_entries: 0,
         partial_span_offset: None,
     })
 }
@@ -1454,9 +1451,7 @@ pub(crate) fn execute_unnest_decode(
     )?;
 
     // 4. Apply `post_filter` (preserving `RunEndArray` on parent columns) + `projection`.
-    let parent_base = runtime
-        .row_idx_offset
-        .saturating_add(state.lease.row_range.start);
+    let parent_base = runtime.row_idx_base(&state.lease);
     finish_unnest_virtual_row(
         virtual_row,
         &final_plan.ends_arr,
@@ -1808,11 +1803,31 @@ fn finish_unnest_virtual_row(
     runtime: &LeaseRuntime,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<DecodedOutput> {
+    // Evaluate both expressions against the same physical parents. The
+    // post-filter sees the original runs and projection sees the survivors.
+    let parent_ids = LazyCell::new(|| {
+        let mut parent_global_ids =
+            Vec::with_capacity(usize::try_from(surviving_parent_rows.len()).unwrap_or(0));
+        for run in surviving_parent_rows.to_runs_vec() {
+            for parent_ord in run {
+                parent_global_ids.push(parent_base.saturating_add(parent_ord));
+            }
+        }
+        PrimitiveArray::from_iter(parent_global_ids).into_array()
+    });
     let mut active_ends = ends_arr.clone();
     let mut post_run_keep: Option<Mask> = None;
     if let Some(post_expr) = &spec.post_filter {
         let live_post = Blueprint::snapshot_dynamic_expr(post_expr);
-        let post_mask = apply_bound_rebound(virtual_row.clone(), &live_post)?
+        let post = if expr_contains_row_idx(&live_post) {
+            let row_ids =
+                wrap_in_run_end(ends_arr.clone(), (*parent_ids).clone(), virtual_row.len());
+            let rebound = rebind_bound_expr(&live_post, virtual_row.dtype())?;
+            apply_bound_with_row_idx(&rebound, &virtual_row, &row_ids)?
+        } else {
+            apply_bound_rebound(virtual_row.clone(), &live_post)?
+        };
+        let post_mask = post
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
         let surv = post_mask.true_count();
@@ -1837,14 +1852,7 @@ fn finish_unnest_virtual_row(
     let out_arr = if proj_expr.is_root() {
         virtual_row
     } else if expr_contains_row_idx(proj_expr) {
-        let mut parent_global_ids =
-            Vec::with_capacity(usize::try_from(surviving_parent_rows.len()).unwrap_or(0));
-        for run in surviving_parent_rows.to_runs_vec() {
-            for parent_ord in run {
-                parent_global_ids.push(parent_base.saturating_add(parent_ord));
-            }
-        }
-        let mut parent_ids_arr = PrimitiveArray::from_iter(parent_global_ids).into_array();
+        let mut parent_ids_arr = (*parent_ids).clone();
         if let Some(keep_mask) = post_run_keep
             && !keep_mask.all_true()
         {
@@ -2174,7 +2182,7 @@ impl Matcher for NonLazyListLike {
 pub(crate) fn execute_unnest_on_decoded_batch(
     decoded: ArrayRef,
     parent_rows: &RowSet,
-    lease_row_start: u64,
+    parent_base: u64,
     runtime: &LeaseRuntime,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<DecodedOutput> {
@@ -2387,7 +2395,6 @@ pub(crate) fn execute_unnest_on_decoded_batch(
         exec_ctx,
     )?;
 
-    let parent_base = runtime.row_idx_offset.saturating_add(lease_row_start);
     finish_unnest_virtual_row(
         virtual_row,
         &ends_arr,

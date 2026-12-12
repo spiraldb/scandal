@@ -1,0 +1,180 @@
+//! Physical ordinals are assigned before predicates, deletes and output ordering.
+//! A child span maps those ordinals without renumbering survivors by rank.
+
+use std::ops::Range;
+
+use super::{Plan, RowSet};
+
+/// Extent of a physical layout. An estimate, even zero, cannot locate a child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowDomain {
+    /// Physical row count and child boundaries are known.
+    Exact(u64),
+    /// At least one physical boundary still depends on deferred metadata.
+    Estimated(u64),
+}
+
+impl Plan {
+    /// Resolve trust in the full domain, including concatenation boundaries.
+    /// Use [`Self::row_count`] alone for costing to avoid visiting children.
+    #[must_use]
+    pub fn row_domain(&self) -> RowDomain {
+        if self.has_exact_row_count() {
+            RowDomain::Exact(self.row_count())
+        } else {
+            RowDomain::Estimated(self.row_count())
+        }
+    }
+}
+
+impl RowDomain {
+    /// Count suitable for cost estimates only.
+    #[must_use]
+    pub const fn estimate(self) -> u64 {
+        match self {
+            Self::Exact(rows) | Self::Estimated(rows) => rows,
+        }
+    }
+
+    /// Count suitable for positional operations.
+    #[must_use]
+    pub const fn exact_count(self) -> Option<u64> {
+        match self {
+            Self::Exact(rows) => Some(rows),
+            Self::Estimated(_) => None,
+        }
+    }
+
+    /// The whole layout in its own coordinates, once known.
+    #[must_use]
+    pub fn span(self) -> Option<RowSpan> {
+        self.exact_count().map(|rows| RowSpan::new(0..rows))
+    }
+}
+
+/// A contiguous child's physical positions in its parent. The child's local
+/// coordinates always start at zero, even after multiple levels of slicing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RowSpan {
+    start: u64,
+    end: u64,
+}
+
+impl RowSpan {
+    /// A backwards range denotes an empty span at its start.
+    #[must_use]
+    pub fn new(rows: Range<u64>) -> Self {
+        Self {
+            start: rows.start,
+            end: rows.end.max(rows.start),
+        }
+    }
+
+    /// Physical positions in the parent.
+    #[must_use]
+    pub const fn rows(self) -> Range<u64> {
+        self.start..self.end
+    }
+
+    /// Physical extent before applying any selection.
+    #[must_use]
+    pub const fn row_count(self) -> u64 {
+        self.end - self.start
+    }
+
+    /// Clip parent coordinates to this child and rebase them.
+    #[must_use]
+    pub fn to_local(self, rows: Range<u64>) -> Range<u64> {
+        let local = |pos: u64| pos.clamp(self.start, self.end) - self.start;
+        local(rows.start)..local(rows.end.max(rows.start))
+    }
+
+    /// Clip child coordinates to its extent and translate into its parent.
+    #[must_use]
+    pub fn to_parent(self, local: Range<u64>) -> Range<u64> {
+        let parent = |pos: u64| self.start + pos.min(self.row_count());
+        parent(local.start)..parent(local.end.max(local.start))
+    }
+
+    /// Reflect a child's position in a parent traversed in reverse order.
+    /// Empty children retain their reflected boundary.
+    #[must_use]
+    pub fn reversed(self, total: u64) -> Self {
+        Self {
+            start: total.saturating_sub(self.end),
+            end: total.saturating_sub(self.start),
+        }
+    }
+
+    /// Restrict a parent selection (including positional deletes) to this child.
+    #[must_use]
+    pub fn local_selection(self, rows: &RowSet) -> RowSet {
+        rows.intersect(&RowSet::from_range(self.rows()))
+            .shifted_back(self.start)
+    }
+
+    /// Lift selected child ordinals into their parent, dropping out-of-range rows.
+    #[must_use]
+    pub fn parent_selection(self, local: &RowSet) -> RowSet {
+        local
+            .intersect(&RowSet::from_range(0..self.row_count()))
+            .shifted_forward(self.start)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RowSet, RowSpan};
+
+    #[test]
+    fn nested_slices_and_reverse_match_enumerated_physical_ordinals() {
+        for base in [0, u64::MAX - 8] {
+            let parent = RowSpan::new(base..base + 8);
+
+            for start in 0..=8 {
+                for end in start..=8 {
+                    let window = start..end;
+                    let child = RowSpan::new(parent.to_parent(window.clone()));
+                    let expected: Vec<_> = parent
+                        .rows()
+                        .filter(|row| window.contains(&(row - base)))
+                        .collect();
+                    assert_eq!(child.rows().collect::<Vec<_>>(), expected);
+                    assert_eq!(parent.to_local(child.rows()), window);
+                    let reversed = RowSpan::new(window).reversed(8);
+                    let reflected: Vec<_> = reversed.rows().map(|i| base + (7 - i)).collect();
+                    assert_eq!(
+                        reflected,
+                        expected.iter().rev().copied().collect::<Vec<_>>()
+                    );
+                    for bits in 0..256_u64 {
+                        let selected = |row: &u64| bits & (1 << (*row - base)) != 0;
+                        let mask = RowSet::from_indices(parent.rows().filter(selected).collect());
+                        let local = child.local_selection(&mask);
+                        let lifted = child.parent_selection(&local);
+                        let oracle: Vec<_> = expected.iter().copied().filter(selected).collect();
+                        assert_eq!(
+                            lifted
+                                .to_runs_vec()
+                                .into_iter()
+                                .flatten()
+                                .collect::<Vec<_>>(),
+                            oracle
+                        );
+                        assert_eq!(
+                            local
+                                .to_runs_vec()
+                                .into_iter()
+                                .flatten()
+                                .collect::<Vec<_>>(),
+                            oracle
+                                .iter()
+                                .map(|row| row - (base + start))
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

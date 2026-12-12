@@ -203,6 +203,20 @@ impl ScanQuery {
         !self.disallow_compaction
     }
 
+    /// An enclosing selection addresses physical rows and may exclude rows even
+    /// when every local filter is true. Keep their positions and defer reductions.
+    #[must_use]
+    pub const fn with_row_restriction(self) -> Self {
+        self.with_has_opaque_filters(true)
+            .with_compaction_allowed(false)
+    }
+
+    /// Keep ancestor constraints when replacing filters with a fresh snapshot.
+    pub fn inherit_restrictions(&mut self, parent: &Self) {
+        self.has_opaque_filters |= parent.has_opaque_filters;
+        self.disallow_compaction |= parent.disallow_compaction;
+    }
+
     /// Sets whether downstream lowerers/adapters may compact rows.
     #[must_use]
     pub const fn with_compaction_allowed(mut self, allowed: bool) -> Self {

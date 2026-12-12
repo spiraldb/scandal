@@ -26,7 +26,9 @@ use vortex_session::VortexSession;
 
 use crate::compile::Blueprint;
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
-use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId};
+use crate::plan::{
+    ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, RowSpan, ShareId,
+};
 use crate::sync::{SpanGuard, Waiter};
 
 use super::frontier::{Lease, SatisfactionVec};
@@ -211,10 +213,21 @@ pub(crate) struct LeaseRuntime {
     pub(crate) dict_filter_cache: SharedDictFilterCache,
     pub(crate) conjunct_dyn_gens: Option<Arc<[Option<u64>]>>,
     pub(crate) row_idx_offset: u64,
+    pub(crate) reverse_row_count: Option<u64>,
     pub(crate) session: VortexSession,
 }
 
 impl LeaseRuntime {
+    /// Lease ranges follow delivery order, but live rows are always local
+    /// physical ordinals. Reflect the span once before adding those ordinals.
+    pub(crate) fn row_idx_base(&self, lease: &Lease) -> u64 {
+        let span = RowSpan::new(lease.row_range.clone());
+        let physical = self
+            .reverse_row_count
+            .map_or(span, |total| span.reversed(total));
+        self.row_idx_offset.saturating_add(physical.rows().start)
+    }
+
     #[inline]
     pub(crate) fn has_unsatisfied_conjuncts(&self, sat: &[ConjunctSatisfaction]) -> bool {
         (0..self.blueprint.conjuncts.len()).any(|idx| sat.get(idx).is_none_or(|s| !s.is_all()))

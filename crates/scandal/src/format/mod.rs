@@ -2,8 +2,7 @@
 //!
 //! A format crate (`scandal-parquet`, `scandal-vortex`, ...) implements [`FileFormat`], whose
 //! [`FileFormat::open`] reads a file's footer into a [`LazyNode`]: the opened file, a node of the
-//! table's plan. A host engine (`scandal-datafusion`, `scandal-duckdb`) holds one plan per table
-//! and only ever talks to it: optimizer rules ask the plan plan-time questions
+//! table's reusable [`Layout`]. Host optimizer rules ask its root metadata questions
 //! ([`crate::plan::Plan::zone_aggregates`], [`crate::plan::Plan::summarize`]) and express what
 //! they decided as a [`ScanRequest`], which each node turns into its part of the plan when the
 //! scan expands it.
@@ -26,6 +25,7 @@
 mod directory;
 mod file_plan;
 mod index;
+mod layout;
 mod parts;
 mod request;
 mod zones;
@@ -39,6 +39,7 @@ use vortex_error::VortexResult;
 pub use self::directory::{Directory, KeepOpened};
 pub use self::file_plan::FilePlan;
 pub use self::index::{IndexProbeCounters, IndexProbeCounts};
+pub use self::layout::Layout;
 pub use self::parts::PlanPart;
 pub(crate) use self::parts::expand_whole;
 pub use self::request::{
@@ -48,7 +49,11 @@ pub use self::zones::{FileZone, FileZones, ZoneAnswerCache, ZoneAnswers, ZoneGra
 use crate::io::ObjectSpec;
 use crate::plan::{IoCx, LazyNode};
 
-/// A file format: opens files as plan nodes.
+/// Opens a file as reusable physical metadata.
+///
+/// Both the format and the returned node can outlive the host that opened the file.
+/// Keep the object description and immutable metadata here. Scheduler registrations,
+/// host callbacks and query-specific pruning belong to the individual expansion.
 pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
     /// Short name, such as `"parquet"` or `"vortex"`.
     fn name(&self) -> &'static str;

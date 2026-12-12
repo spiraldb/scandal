@@ -7,7 +7,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use super::{Plan, PlanSequence, ScanQuery};
+use super::{Plan, PlanSequence, RowSpan, ScanQuery};
 
 /// One run of a split plan: the plan of its rows and their range in the original plan.
 pub type PlanRun = (Arc<Plan>, Range<u64>);
@@ -27,7 +27,7 @@ impl Plan {
         Arc::new(Self::Sequence(Arc::new(SequenceSlice {
             inner: Arc::clone(inner),
             children: start..end,
-            rows,
+            span: RowSpan::new(rows),
         })))
     }
 
@@ -89,7 +89,7 @@ impl Plan {
                     Self::Sequence(seq) => Arc::new(Self::Sequence(Arc::new(SequenceSlice {
                         inner: Arc::clone(seq),
                         children: group,
-                        rows: rows.clone(),
+                        span: RowSpan::new(rows.clone()),
                     }))),
                     _ => Arc::clone(data),
                 };
@@ -128,7 +128,7 @@ fn balanced_groups(weights: Vec<u64>, parts: usize) -> Vec<Range<usize>> {
 struct SequenceSlice {
     inner: Arc<dyn PlanSequence>,
     children: Range<usize>,
-    rows: Range<u64>,
+    span: RowSpan,
 }
 
 impl PlanSequence for SequenceSlice {
@@ -137,7 +137,7 @@ impl PlanSequence for SequenceSlice {
     }
 
     fn row_count(&self) -> u64 {
-        self.rows.end - self.rows.start
+        self.span.row_count()
     }
 
     fn dtype(&self) -> &DType {
@@ -146,19 +146,19 @@ impl PlanSequence for SequenceSlice {
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {
         let range = self.inner.child_row_range(self.children.start + idx);
-        range.start.saturating_sub(self.rows.start)..range.end.min(self.rows.end) - self.rows.start
+        self.span.to_local(range)
     }
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
         let index = self.children.start + idx;
         let range = self.inner.child_row_range(index);
         let child = self.inner.materialize(index, query)?;
-        if self.rows.start <= range.start && self.rows.end >= range.end {
+        let span = RowSpan::new(range);
+        let local = span.to_local(self.span.rows());
+        if local == (0..span.row_count()) {
             return Ok(child);
         }
-        let start = self.rows.start.saturating_sub(range.start);
-        let end = self.rows.end.min(range.end) - range.start;
-        Ok(crate::split::WindowedPlan::slice(&child, start..end))
+        Ok(crate::split::WindowedPlan::slice(&child, local))
     }
 }
 
