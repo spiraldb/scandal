@@ -1,0 +1,199 @@
+//! Field metadata must commit a complete aggregate tuple or leave every slot for decode.
+
+#![allow(clippy::tests_outside_test_module)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use futures::future::BoxFuture;
+use parking_lot::Mutex;
+use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
+use vortex_array::scalar::Scalar;
+use vortex_array::{ArrayRef, IntoArray};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+use scandal::compile::Blueprint;
+use scandal::format::ScanRequest;
+use scandal::io::IoRequest;
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, EvalCx, EvidenceSource, FieldId, FieldMask, FieldMaskOps,
+    FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
+    ZoneMask,
+};
+use scandal::scan::{OrderMode, Progress, Scan};
+
+#[derive(Debug)]
+struct Column {
+    values: ArrayRef,
+    min: Option<i64>,
+    max: Option<i64>,
+    batches: AtomicUsize,
+    decoded: Mutex<Vec<u64>>,
+}
+
+impl Column {
+    fn indexed(self: &Arc<Self>) -> Arc<Plan> {
+        let leaf = Arc::clone(self);
+        let evidence = Arc::clone(self);
+        Arc::new(Plan::Indexed {
+            data: Arc::new(Plan::Leaf(leaf)),
+            evidence,
+        })
+    }
+}
+
+impl LeafNode for Column {
+    fn row_count(&self) -> u64 {
+        3
+    }
+
+    fn dtype(&self) -> &DType {
+        self.values.dtype()
+    }
+
+    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
+
+    fn decode(&self, rows: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+        self.decoded
+            .lock()
+            .extend(rows.to_runs_vec().into_iter().flatten());
+        let mask = rows
+            .slice_to_mask(0..self.row_count())
+            .ok_or_else(|| vortex_err!("unexpected empty decode"))?;
+        self.values.filter(mask)
+    }
+}
+
+impl EvidenceSource for Column {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 3,
+            row_count: 3,
+        }
+    }
+
+    fn eval_aggregates<'a>(
+        &'a self,
+        requests: &'a [AggRequest],
+        zones: &'a ZoneMask,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+        Box::pin(async move {
+            self.batches.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(zones.live, [true]);
+            assert_eq!(requests.len(), 1 + usize::from(self.min.is_some()));
+            let mut partials = Vec::new();
+            for request in requests {
+                let value = if request.func.is::<Min>() {
+                    self.min
+                } else {
+                    assert!(request.func.is::<Max>());
+                    self.max
+                };
+                partials.push(vec![value.map(Scalar::from)]);
+            }
+            Ok(partials)
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Fields {
+    dtype: DType,
+    columns: [Arc<Plan>; 2],
+}
+
+impl FieldTable for Fields {
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+            .into_iter()
+            .map(|i| (i, Arc::clone(&self.columns[i])))
+            .collect())
+    }
+}
+
+#[test]
+fn interleaved_field_batches_fold_atomically_in_query_order() -> VortexResult<()> {
+    for max_b in [Some(90), None] {
+        let a = Arc::new(Column {
+            values: PrimitiveArray::from_iter([7_i64, 2, 5]).into_array(),
+            min: Some(2),
+            max: Some(7),
+            batches: AtomicUsize::default(),
+            decoded: Mutex::default(),
+        });
+        let b = Arc::new(Column {
+            values: PrimitiveArray::from_iter([40_i64, 90, 60]).into_array(),
+            min: None,
+            max: max_b,
+            batches: AtomicUsize::default(),
+            decoded: Mutex::default(),
+        });
+        let names = ["a", "b"].into_iter().collect::<FieldNames>();
+        let types = vec![a.dtype().clone(), b.dtype().clone()];
+        let dtype = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
+        let requests = vec![
+            AggRequest::top_field(
+                &dtype,
+                FieldId(0),
+                Min.bind(NumericalAggregateOpts::default()),
+            )?,
+            AggRequest::row_count(),
+            AggRequest::top_field(
+                &dtype,
+                FieldId(1),
+                Max.bind(NumericalAggregateOpts::default()),
+            )?,
+            AggRequest::top_field(
+                &dtype,
+                FieldId(0),
+                Max.bind(NumericalAggregateOpts::default()),
+            )?,
+        ];
+        let plan = Plan::Struct {
+            row_count: 3,
+            fields: Arc::new(Fields {
+                dtype,
+                columns: [a.indexed(), b.indexed()],
+            }),
+        };
+        let query = Blueprint::compile_aggregates(None, requests);
+        let scan = Scan::open(
+            Arc::new(plan),
+            ScanRequest::new(Arc::new(query)),
+            OrderMode::Unordered,
+        );
+        let mut worker = scan.worker();
+        for step in 0..256 {
+            if matches!(worker.step()?, Progress::Done) {
+                break;
+            }
+            if step == 255 {
+                vortex_bail!("in-memory scan did not finish");
+            }
+        }
+        assert_eq!(
+            worker.take_agg_state().finish()?,
+            [
+                Scalar::primitive(2_i64, Nullability::Nullable),
+                Scalar::from(3_u64),
+                Scalar::primitive(90_i64, Nullability::Nullable),
+                Scalar::primitive(7_i64, Nullability::Nullable),
+            ]
+        );
+        let expected: &[u64] = if max_b.is_some() { &[] } else { &[0, 1, 2] };
+        for column in [a, b] {
+            assert_eq!(column.batches.load(Ordering::Relaxed), 1);
+            let mut decoded = column.decoded.lock();
+            decoded.sort_unstable();
+            assert_eq!(decoded.as_slice(), expected);
+        }
+    }
+    Ok(())
+}

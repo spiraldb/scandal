@@ -1,15 +1,6 @@
 //! Apply a planned zone reduction and publish residual work in the required order.
 
 use super::*;
-use crate::scan::group_by::{
-    build_zone_folded_group_batch, finalize_zone_agg_partials, try_fold_constant_zone_group,
-};
-use crate::scan::planner::fold::ZoneFold;
-use vortex_array::aggregate_fn::fns::count::Count;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
-
 impl Worker {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn finish_scout_indexed(
@@ -40,213 +31,39 @@ impl Worker {
             &mut satisfaction,
         );
         self.record_evidence(&decision, self.planner.request.blueprint.is_aggregate());
-        let RegionDecision {
-            live: zone_live,
-            rows: live_rs,
-            indexed,
-            satisfied,
-            ..
-        } = decision;
-        if live_rs.is_empty() {
+        if decision.rows.is_empty() {
             self.output.mark_pruned(row_range);
             return Ok(());
         }
-
-        match ZoneFold::choose(
-            &self.planner.request.blueprint.emit,
-            self.output.order_buffer().is_some(),
-            || {
-                data.preserves_physical_rows()
-                    && evidence.zone_stat_cost() == EvidenceCost::InMemory
-            },
-            indexed,
-            &zone_live,
-            self.planner.residuals(&satisfaction),
-            &satisfied,
-        ) {
-            ZoneFold::Skip => {}
-            ZoneFold::AggregateFallback => {
-                self.stats.zones_scanned_fallback +=
-                    zone_live.iter().filter(|&&b| b).count() as u64;
-                self.flush_telemetry();
-            }
-            ZoneFold::Aggregate(live_mask) => {
-                let mut io_cx =
-                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                let waker = Waker::noop();
-                let mut cx = Context::from_waker(waker);
-
-                let bp = Arc::clone(&self.planner.request.blueprint);
-                let reqs = bp.aggregates();
-                let per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> = {
-                    let mut fut = evidence.eval_aggregates(reqs, &live_mask, &mut io_cx);
-                    match fut.as_mut().poll(&mut cx) {
-                        Poll::Ready(Ok(batches)) if batches.len() == reqs.len() => batches
-                            .into_iter()
-                            .map(|s| (s.len() == nzones).then_some(s))
-                            .collect(),
-                        Poll::Ready(Err(e)) => return Err(e),
-                        _ => vec![None; reqs.len()],
-                    }
-                };
-
-                let mut fallback_rows = Vec::new();
-                for z in 0..nzones {
-                    if !zone_live[z] {
-                        continue;
-                    }
-                    let all_ok = live_mask.live[z]
-                        && per_agg_partials.iter().all(|opt| {
-                            opt.as_ref()
-                                .and_then(|v| v.get(z))
-                                .and_then(Option::as_ref)
-                                .is_some()
-                        });
-                    if all_ok {
-                        self.stats.zones_folded_zero_io += 1;
-                        for (idx, opt) in per_agg_partials.iter().enumerate() {
-                            if let Some(partial) =
-                                opt.as_ref().and_then(|v| v.get(z)).and_then(Option::as_ref)
-                            {
-                                self.agg_state.fold_partial(idx, partial)?;
-                            }
-                        }
-                    } else if let Some(r) = bounds.range(z) {
-                        self.stats.zones_scanned_fallback += 1;
-                        fallback_rows.push(r);
-                    }
-                }
-                self.flush_telemetry();
-
-                if fallback_rows.is_empty() {
+        if let Some(reduction) =
+            self.fold_region(&data, evidence.as_ref(), bounds, &decision, &satisfaction)?
+        {
+            if reduction.residual.is_empty() {
+                if let Some(batch) = reduction.batch {
+                    self.stage_folded_batch(row_range, None, batch)?;
+                } else {
                     self.output.mark_pruned(row_range);
-                    return Ok(());
                 }
-                self.push_sliced_leases(
-                    row_range,
-                    &data,
-                    RowSet::from_ranges(fallback_rows),
-                    &satisfaction,
-                    &retained_evidence,
-                )?;
                 return Ok(());
             }
-            ZoneFold::Group {
-                key_expr,
-                aggs,
-                live_mask,
-            } => {
-                let mut io_cx =
-                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                let waker = Waker::noop();
-                let mut cx = Context::from_waker(waker);
-
-                static MIN_FN: std::sync::LazyLock<vortex_array::aggregate_fn::AggregateFnRef> =
-                    std::sync::LazyLock::new(|| Min.bind(NumericalAggregateOpts::default()));
-                static MAX_FN: std::sync::LazyLock<vortex_array::aggregate_fn::AggregateFnRef> =
-                    std::sync::LazyLock::new(|| Max.bind(NumericalAggregateOpts::default()));
-                static COUNT_FN: std::sync::LazyLock<vortex_array::aggregate_fn::AggregateFnRef> =
-                    std::sync::LazyLock::new(|| Count.bind(NumericalAggregateOpts::default()));
-                let min_req = AggRequest::expr(key_expr.clone(), MIN_FN.clone());
-                let max_req = AggRequest::expr(key_expr.clone(), MAX_FN.clone());
-                let cnt_req = AggRequest::expr(key_expr.clone(), COUNT_FN.clone());
-
-                let mut all_reqs = Vec::with_capacity(3 + aggs.len());
-                all_reqs.push(min_req);
-                all_reqs.push(max_req);
-                all_reqs.push(cnt_req);
-                all_reqs.extend(aggs.iter().cloned());
-
-                let mut batched = {
-                    let mut fut = evidence.eval_aggregates(&all_reqs, &live_mask, &mut io_cx);
-                    match fut.as_mut().poll(&mut cx) {
-                        Poll::Ready(Ok(batches)) if batches.len() == all_reqs.len() => batches
-                            .into_iter()
-                            .map(|s| (s.len() == nzones).then_some(s))
-                            .collect::<Vec<_>>(),
-                        Poll::Ready(Err(e)) => return Err(e),
-                        _ => vec![None; all_reqs.len()],
-                    }
-                };
-                let mut iter = batched.drain(..);
-                let min_vals = iter.next().flatten();
-                let max_vals = iter.next().flatten();
-                let cnt_vals = iter.next().flatten();
-                let per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> = iter.collect();
-
-                let mut folded_rows = Vec::new();
-                let mut fallback_rows = Vec::new();
-                for z in 0..nzones {
-                    if !zone_live[z] {
-                        continue;
-                    }
-                    let Some(zr) = bounds.range(z) else {
-                        continue;
-                    };
-                    let zrows = zr.end.saturating_sub(zr.start);
-                    let mut folded_this_zone = None;
-                    if live_mask.live[z] && zrows > 0 {
-                        let key_nc = cnt_vals
-                            .as_ref()
-                            .and_then(|v| v.get(z))
-                            .and_then(Option::as_ref)
-                            .and_then(Scalar::as_primitive_opt)
-                            .and_then(|p| p.as_::<u64>())
-                            .and_then(|c| zrows.checked_sub(c))
-                            .or_else(|| (!key_expr.dtype().is_nullable()).then_some(0));
-                        let key_min = min_vals
-                            .as_ref()
-                            .and_then(|v| v.get(z))
-                            .and_then(Option::as_ref);
-                        let key_max = max_vals
-                            .as_ref()
-                            .and_then(|v| v.get(z))
-                            .and_then(Option::as_ref);
-                        let zone_partials: Vec<Option<Scalar>> = per_agg_partials
-                            .iter()
-                            .map(|opt| opt.as_ref().and_then(|v| v.get(z)).cloned().flatten())
-                            .collect();
-                        if let Some(fin_aggs) = finalize_zone_agg_partials(aggs, &zone_partials)? {
-                            folded_this_zone = try_fold_constant_zone_group(
-                                zrows,
-                                key_min,
-                                key_max,
-                                key_nc,
-                                key_expr.dtype(),
-                                &fin_aggs,
-                            );
-                        }
-                    }
-                    if let Some(row) = folded_this_zone {
-                        folded_rows.push(row);
-                    } else {
-                        fallback_rows.push(zr);
-                    }
-                }
-
-                if !folded_rows.is_empty()
-                    && (self.output.order_buffer().is_none() || fallback_rows.is_empty())
-                {
-                    let batch =
-                        build_zone_folded_group_batch(key_expr.dtype(), aggs, &folded_rows)?;
-                    if fallback_rows.is_empty() {
-                        self.stage_folded_batch(row_range, None, batch)?;
-                        return Ok(());
-                    }
-                    self.push_ready_batch(batch);
-                    self.push_sliced_leases(
-                        row_range,
-                        &data,
-                        RowSet::from_ranges(fallback_rows),
-                        &satisfaction,
-                        &retained_evidence,
-                    )?;
-                    return Ok(());
-                }
+            if let Some(batch) = reduction.batch {
+                self.push_ready_batch(batch);
             }
+            return self.push_sliced_leases(
+                row_range,
+                &data,
+                reduction.residual,
+                &satisfaction,
+                &retained_evidence,
+            );
         }
+        let RegionDecision {
+            live: zone_live,
+            rows: live_rs,
+            ..
+        } = decision;
 
-        // 4. Advisory best-first zone scheduling (`PriorityOrder`) for `OrderMode::Unordered`:
+        // Advisory best-first zone scheduling (`PriorityOrder`) for `OrderMode::Unordered`:
         // when `>= 2` surviving zones meet `min_zone_rows` and `eval_aggregate` resolves from
         // in-memory zone stats without extra I/O, push zones best-first onto `Frontier`.
         if self.output.order_buffer().is_none()
@@ -313,7 +130,7 @@ impl Worker {
             }
         }
 
-        // 5. Reverse-scan multi-zone `Plan::Indexed`: emit zones back-to-front with exact
+        // Reverse-scan multi-zone `Plan::Indexed`: emit zones back-to-front with exact
         //    reversed `OrderBuffer` ranges while keeping `data` and `live_rs` in original coords.
         if self.output.is_reverse_rows() && bounds.len() > 1 {
             if matches!(data.as_ref(), Plan::Concat(_) | Plan::Sequence(_)) {
@@ -364,7 +181,7 @@ impl Worker {
             }
         }
 
-        // 6. Push sliced `Lease`s whenever rows were narrowed OR any conjunct is partially satisfied!
+        // Push sliced `Lease`s whenever rows were narrowed OR any conjunct is partially satisfied!
         let has_partial_sat = satisfaction
             .iter()
             .any(|s| matches!(s, ConjunctSatisfaction::Partial(_)));

@@ -17,6 +17,9 @@ use vortex_error::VortexResult;
 
 use super::VortexZoneStatEntry;
 
+#[cfg(test)]
+mod tests;
+
 /// Zone statistics for one window of a file: zone `z` of the window is zone `zone_offset + z` of
 /// each column's entries.
 #[derive(Debug)]
@@ -60,8 +63,47 @@ impl VortexWindowZoneStats {
         req: &AggRequest,
         live: &ZoneMask,
     ) -> VortexResult<Vec<Option<Scalar>>> {
-        let Some(facts) = self.resident_zone_facts(req.input.as_ref())? else {
-            return Ok(vec![None; live.live.len()]);
+        let facts = self.resident_zone_facts(req.input.as_ref())?;
+        Ok(self.partials(req, live, facts.as_deref()))
+    }
+
+    fn aggregates(
+        &self,
+        reqs: &[AggRequest],
+        live: &ZoneMask,
+    ) -> VortexResult<Vec<Vec<Option<Scalar>>>> {
+        if let [req] = reqs {
+            return Ok(vec![self.aggregate(req, live)?]);
+        }
+
+        // Group request positions, not projected columns. Even above the cache
+        // budget we project each distinct input once and release it before the next.
+        #[expect(
+            clippy::mutable_key_type,
+            reason = "BoundExpression equality uses the immutable expression tree, including its input schema"
+        )]
+        let mut groups = FxHashMap::<Option<&BoundExpression>, Vec<usize>>::default();
+        for (i, req) in reqs.iter().enumerate() {
+            groups.entry(req.input.as_ref()).or_default().push(i);
+        }
+        let mut out = vec![Vec::new(); reqs.len()];
+        for (input, positions) in groups {
+            let facts = self.resident_zone_facts(input)?;
+            for i in positions {
+                out[i] = self.partials(&reqs[i], live, facts.as_deref());
+            }
+        }
+        Ok(out)
+    }
+
+    fn partials(
+        &self,
+        req: &AggRequest,
+        live: &ZoneMask,
+        facts: Option<&ZoneFacts>,
+    ) -> Vec<Option<Scalar>> {
+        let Some(facts) = facts else {
+            return vec![None; live.live.len()];
         };
         let mut out = facts.partials(req, live);
         // A stored sum can be more precise than a product derived from extrema.
@@ -97,7 +139,7 @@ impl VortexWindowZoneStats {
                 }
             }
         }
-        Ok(out)
+        out
     }
 }
 
@@ -145,5 +187,14 @@ impl EvidenceSource for VortexWindowZoneStats {
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move { self.aggregate(req, live_zones) })
+    }
+
+    fn eval_aggregates<'a>(
+        &'a self,
+        reqs: &'a [AggRequest],
+        live_zones: &'a ZoneMask,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+        Box::pin(async move { self.aggregates(reqs, live_zones) })
     }
 }

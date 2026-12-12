@@ -17,14 +17,13 @@ pub(in crate::scan) struct EvidenceProgress {
     satisfied: Vec<Option<Mask>>,
     candidates: Option<RowSet>,
     dynamic_index: bool,
-    indexed: bool,
 }
 
 pub(in crate::scan) struct RegionDecision {
     pub rows: RowSet,
+    pub restricted: bool,
     pub live: Vec<bool>,
     pub satisfied: Vec<Option<Mask>>,
-    pub indexed: bool,
     pub static_pruned: u64,
     pub dynamic_pruned: u64,
 }
@@ -37,7 +36,6 @@ impl EvidenceProgress {
             satisfied: vec![None; conjuncts],
             candidates: None,
             dynamic_index: false,
-            indexed: false,
         }
     }
 
@@ -113,7 +111,6 @@ impl EvidenceProgress {
                 rows
             }
         };
-        self.indexed = true;
         self.dynamic_index |= strength == ProofStrength::Dynamic;
         self.candidates = Some(match self.candidates.take() {
             Some(previous) => previous.intersect(&rows),
@@ -183,9 +180,9 @@ impl EvidenceProgress {
         }
         RegionDecision {
             rows,
+            restricted: self.candidates.is_some(),
             live,
             satisfied: self.satisfied,
-            indexed: self.indexed,
             static_pruned,
             dynamic_pruned,
         }
@@ -223,7 +220,6 @@ mod tests {
             assert_eq!(outcome.live, [true, false, true]);
             assert_eq!(outcome.static_pruned, 1);
             assert_eq!(proofs[1].is_all(), strength == ProofStrength::Static);
-            assert!(outcome.indexed);
         }
     }
 

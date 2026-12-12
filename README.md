@@ -6,6 +6,16 @@ Our goal is to upstream Scandal into Vortex as `vortex-scan`, so the existing Vo
 
 Vortex is a framework for storing, scanning, and computing over compressed columnar data. Vortex arrays can keep useful encodings through computation and pass them on to compatible native query engine vectors. Scandal brings these techniques to Parquet and other formats. The Vortex file format is designed to take full advantage of them.
 
+## A note on AI
+
+I have long dreamt of this system. Vortex was an effort to build towards it. But without AI, it was simply going to take a long time to build a system that brings so many technical subjects together in novel ways and integrates with numerous query engines and file formats. I had to make progress on Vortex one step at a time, even when I wasn’t entirely sure where I was headed.
+
+The advances in AI this year have made it feasible to explore the space and build greenfield experiments at frankly absurd speed, allowing me to explore all sorts of competing architectural ideas that would previously have either taken me months, or I would have to opt for a direction without sufficient experimentation of the consequences.
+
+So yes, the repo is AI-authored. But without AI, I don’t think it would be able to exist. I will try to keep the book as close to my ideas as possible, so I would ask you please to excuse the sloppy code while I continue to experiment and iterate toward the system I believe Scandal can be.
+
+— Nicholas Gates
+
 ## Why an N + M scan engine?
 
 With N query engines and M formats, separate readers can mean N × M implementations of pruning, scheduling, and decoding. Scandal shares that work in a [sans-I/O Rust core](crates/scandal). Each query engine supplies one host adapter and each format describes its physical layout once.
