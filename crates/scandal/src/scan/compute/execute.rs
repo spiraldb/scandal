@@ -20,11 +20,11 @@ use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolv
 
 use super::{
     CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeWork, ComputeWorkInner,
-    DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, apply_dict_codes_filter,
-    cache_remaining_filter_cols, compute_live_slots, decode_column_plan, decode_plan_at_plan_path,
-    eval_conjunct_mask, eval_dict_values_mask, execute_decode_lease, narrow_active_rows,
-    resolve_ready_lists, resolve_ready_lists_at_plan_path, should_use_full_span,
-    subset_positional_mask,
+    DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, ReadGoal,
+    apply_dict_codes_filter, cache_remaining_filter_cols, compute_live_slots, decode_column_plan,
+    decode_plan_at_plan_path, eval_conjunct_mask, eval_dict_values_mask, execute_decode_lease,
+    masks_for_plan, narrow_active_rows, resolve_ready_lists, resolve_ready_lists_at_plan_path,
+    should_use_full_span, subset_positional_mask,
 };
 
 impl ComputeWork {
@@ -1477,15 +1477,10 @@ fn try_chain_decode_lease(
             return Ok(None);
         }
     }
-    if let Plan::Struct { fields, .. } = state.lease.plan.as_ref()
-        && let Ok(resolved) = fields.fields(&decode_cols.to_field_masks(fields.dtype()))
-        && resolved.iter().any(|(_, p)| {
-            matches!(
-                p.as_ref(),
-                Plan::List { .. } | Plan::Nested { .. } | Plan::Lazy { .. }
-            )
-        })
-    {
+    if ReadGoal::Decode.needs_stage(
+        &state.lease.plan,
+        &masks_for_plan(&state.lease.plan, decode_cols),
+    ) {
         return Ok(None);
     }
     let mut decode_reqs = Vec::new();

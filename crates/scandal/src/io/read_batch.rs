@@ -10,7 +10,7 @@ use vortex_error::{SharedVortexResult, VortexError, VortexResult, vortex_err};
 
 use crate::sync::{WaitQueue, Waiter};
 
-use super::session::IoSession;
+use super::session::{Destination, IoSession};
 use super::types::{IoIntent, IoRequest, MemoryPlacement, Priority, ReadTarget};
 
 /// Slot index within a [`ReadBatch`].
@@ -113,23 +113,13 @@ impl ReadBatchBuilder {
     /// Submits all staged `Fetch` reads (preserving per-slot `retain_in_scope` flags) and sibling
     /// `Announce` hints into `session` at `priority`, returning the single-allocation [`ReadBatch`].
     pub fn submit_into(self, session: &mut IoSession, priority: Priority) -> ReadBatch {
-        let batch = ReadBatch::with_slots(self.fetches.len());
-        session
-            .submits
-            .reserve(self.fetches.len() + self.announces.len());
-        for (idx, ((target, placement), retain)) in self
+        let fetches = self
             .fetches
             .into_iter()
             .zip(self.fetch_placements)
             .zip(self.fetch_retains)
-            .enumerate()
-        {
-            let req = IoRequest::new(session.next_request_id(), target, IoIntent::Fetch(priority))
-                .with_placement(placement)
-                .with_scope_retain(retain);
-            let slot_id = BatchSlotId(u32::try_from(idx).unwrap_or(u32::MAX));
-            session.submits.push((req, Some((batch.clone(), slot_id))));
-        }
+            .map(|((target, placement), retain)| (target, placement, retain));
+        let batch = ReadBatch::stage(session, priority, fetches);
         for (target, placement) in self.announces.into_iter().zip(self.announce_placements) {
             let _ = session.submit_placed(target, IoIntent::Announce, placement);
         }
@@ -183,6 +173,27 @@ pub enum ReadBatchStep {
 }
 
 impl ReadBatch {
+    /// Freeze a known set of dependencies directly into the session.
+    /// Slot order is identical to the input order.
+    pub(crate) fn stage(
+        session: &mut IoSession,
+        priority: Priority,
+        fetches: impl ExactSizeIterator<Item = (ReadTarget, MemoryPlacement, bool)>,
+    ) -> Self {
+        let batch = Self::with_slots(fetches.len());
+        session.submits.reserve(fetches.len());
+        for (idx, (target, placement, retain)) in fetches.enumerate() {
+            let req = IoRequest::new(session.next_request_id(), target, IoIntent::Fetch(priority))
+                .with_placement(placement)
+                .with_scope_retain(retain);
+            let slot_id = BatchSlotId(u32::try_from(idx).unwrap_or(u32::MAX));
+            session
+                .submits
+                .push((req, Destination::Batch(batch.clone(), slot_id)));
+        }
+        batch
+    }
+
     /// Allocates a single-allocation `ReadBatch` expecting `slot_count` `Fetch` completions.
     #[must_use]
     pub fn with_slots(slot_count: usize) -> Self {
@@ -231,6 +242,18 @@ impl ReadBatch {
         if self.is_ready() { None } else { Some(waiter) }
     }
 
+    // Readiness is a publication barrier. A thief observing it must
+    // also see the terminal error without registering a second waiter.
+    fn fail(&self, err: Arc<VortexError>) {
+        let mut first = self.inner.first_error.lock();
+        if first.is_none() {
+            *first = Some(err);
+            self.inner.failed.store(true, Ordering::Release);
+            drop(first);
+            let _ = self.inner.queue.notify_all();
+        }
+    }
+
     /// Delivers multiple slot completions under a **single** lock acquisition and atomic `fetch_sub(n)`,
     /// cutting 5,000 lock/atomic ops down to 1 when a coalesced physical read spans wide columns!
     pub fn complete_slots(&self, items: &mut [(BatchSlotId, SharedVortexResult<BufferHandle>)]) {
@@ -261,11 +284,7 @@ impl ReadBatch {
         }
 
         if let Some(err) = first_err {
-            let first = !self.inner.failed.swap(true, Ordering::AcqRel);
-            if first {
-                *self.inner.first_error.lock() = Some(err);
-                let _ = self.inner.queue.notify_all();
-            }
+            self.fail(err);
         }
 
         if newly_filled > 0 {
@@ -301,11 +320,7 @@ impl ReadBatch {
                 }
             }
             Err(err) => {
-                let first = !self.inner.failed.swap(true, Ordering::AcqRel);
-                if first {
-                    *self.inner.first_error.lock() = Some(err);
-                    let _ = self.inner.queue.notify_all();
-                }
+                self.fail(err);
             }
         }
     }

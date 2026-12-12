@@ -11,6 +11,7 @@ use vortex_error::{SharedVortexResult, vortex_err};
 use crate::sync::{WaitQueue, Waiter};
 
 use super::read_batch::{BatchSlotId, ReadBatch, ReadBatchBuilder};
+use super::scheduler::ReadAhead;
 use super::scope::ScopeId;
 use super::types::{
     Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, Priority, ReadTarget,
@@ -21,6 +22,27 @@ use super::types::{
 pub(crate) enum CompletionSink {
     Inbox(Arc<SessionInbox>),
     Batch { batch: ReadBatch, slot: BatchSlotId },
+}
+
+/// A conditional read has an owner, but no completion slot. Keeping the
+/// owner until flush also covers cancellation before publication.
+#[derive(Debug, Default)]
+pub(crate) enum Destination {
+    #[default]
+    Session,
+    Batch(ReadBatch, BatchSlotId),
+    Ahead(ReadAhead),
+}
+
+impl Destination {
+    pub(super) fn take_batch(&mut self) -> Option<(ReadBatch, BatchSlotId)> {
+        if matches!(self, Self::Batch(..))
+            && let Self::Batch(batch, slot) = std::mem::take(self)
+        {
+            return Some((batch, slot));
+        }
+        None
+    }
 }
 
 /// Shared completion inbox populated in batched `deliver()` calls by `IoScheduler::complete`.
@@ -70,8 +92,8 @@ pub struct IoSession {
     scope_id: ScopeId,
     next_req_seq: u64,
     pub(crate) inbox: Arc<SessionInbox>,
-    pub(crate) submits: Vec<(IoRequest, Option<(ReadBatch, BatchSlotId)>)>,
-    pub(crate) flushing: Vec<(IoRequest, Option<(ReadBatch, BatchSlotId)>)>,
+    pub(crate) submits: Vec<(IoRequest, Destination)>,
+    pub(crate) flushing: Vec<(IoRequest, Destination)>,
     pub(crate) releases: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) releasing: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) local_ready: Vec<Completion>,
@@ -87,7 +109,7 @@ impl Drop for IoSession {
         // batches that never made it to a flush.
         let mut cancelled = None;
         for (_, sink) in self.submits.drain(..) {
-            if let Some((batch, slot)) = sink {
+            if let Destination::Batch(batch, slot) = sink {
                 let error = cancelled
                     .get_or_insert_with(|| Arc::new(vortex_err!("unpublished batch cancelled")));
                 batch.complete_slot(slot, Err(Arc::clone(error)));
@@ -172,7 +194,7 @@ impl IoSession {
     ) -> IoRequestId {
         let req = IoRequest::new(self.next_request_id(), target, intent).with_placement(placement);
         let request_id = req.request_id;
-        self.submits.push((req, None));
+        self.submits.push((req, Destination::Session));
         request_id
     }
 

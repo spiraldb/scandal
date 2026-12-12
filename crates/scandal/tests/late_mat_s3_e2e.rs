@@ -483,6 +483,10 @@ mod tests {
             payload_base,
         )?;
 
+        println!(
+            "simulated Q6, adaptive {:?}, always late {:?}",
+            out_adap.io, out_late.io
+        );
         assert_eq!(out_adap.rows_out, out_late.rows_out);
         assert_eq!(out_adap.rows_out.len(), num_morsels * 20);
         assert_eq!(
@@ -986,21 +990,43 @@ mod tests {
 
         // Case 2: Selective filter (`tag < 2`, ~3% selectivity) + small `List<List<i32>>` on S3:
         // fuses `tag + outer_offsets + inner_offsets + elements` into **1 single RTT wave**!
-        let sched_flt = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-        let obj_flt = sched_flt.register(ObjectSpec::object_storage("s3://b/nested-flt", None));
-        let (plan_flt, _) = build_nested_plan(obj_flt, 64 * 1024, false);
-        let pred_flt = lt(col("tag"), lit(2i32)).bind(plan_flt.dtype())?;
-        let bp_flt = Arc::new(Blueprint::compile(
-            plan_flt.dtype(),
-            Some(pred_flt),
-            ColMask::from_indices(vec![FieldId(1)]),
-        )?);
-        let (rows_flt, waves_flt) = drive_nested(plan_flt, bp_flt, sched_flt, ScanOptions::new())?;
-        assert_eq!(rows_flt, 2);
-        assert_eq!(
-            waves_flt, 1,
-            "Selective filter + small nested list on S3 must fuse filter + offsets + elements into 1 RTT"
-        );
+        for wrapped in [false, true] {
+            let sched_flt = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+            let obj_flt = sched_flt.register(ObjectSpec::object_storage("s3://b/nested-flt", None));
+            let (plan_flt, _) = build_nested_plan(obj_flt, 64 * 1024, false);
+            let plan_flt = if wrapped {
+                let Plan::Struct { fields, row_count } = &*plan_flt else {
+                    vortex_bail!("expected a struct");
+                };
+                let columns = fields.fields(&[FieldMask::All])?;
+                let [(_, tag), (_, list)] = columns.as_slice() else {
+                    vortex_bail!("expected tag and nested list");
+                };
+                let record = Arc::new(Plan::Struct {
+                    row_count: *row_count,
+                    fields: TestFieldTable::new(&["items"], vec![Arc::clone(list)]),
+                });
+                Arc::new(Plan::Struct {
+                    row_count: *row_count,
+                    fields: TestFieldTable::new(&["tag", "nested"], vec![Arc::clone(tag), record]),
+                })
+            } else {
+                plan_flt
+            };
+            let pred_flt = lt(col("tag"), lit(2i32)).bind(plan_flt.dtype())?;
+            let bp_flt = Arc::new(Blueprint::compile(
+                plan_flt.dtype(),
+                Some(pred_flt),
+                ColMask::from_indices(vec![FieldId(1)]),
+            )?);
+            let (rows_flt, waves_flt) =
+                drive_nested(plan_flt, bp_flt, sched_flt, ScanOptions::new())?;
+            assert_eq!(rows_flt, 2);
+            assert_eq!(
+                waves_flt, 1,
+                "Selective filter + small nested list on S3 must fuse filter + offsets + elements into 1 RTT"
+            );
+        }
 
         // Case 3: Selective 0-match filter (`tag < 0`) + huge 16 MiB multi-chunk elements on S3:
         // cost gate MUST defer elements and skip ALL element decodes/fetches (1 filter wave only)!

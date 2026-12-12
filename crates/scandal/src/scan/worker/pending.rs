@@ -135,7 +135,7 @@ impl Worker {
                                 );
                                 state.pending_result_cache = Some(rc);
                                 self.frontier.finish_scout();
-                                self.start_lease(state, false)?;
+                                self.start_lease(state)?;
                                 return Ok(true);
                             } else {
                                 self.frontier.push_scout_with_context(
@@ -172,7 +172,7 @@ impl Worker {
                             return Ok(true);
                         }
                         state.lease.plan = data;
-                        self.start_lease(state, false)?;
+                        self.start_lease(state)?;
                         return Ok(true);
                     }
                 },
@@ -185,7 +185,7 @@ impl Worker {
                         };
                         expanded.check_extent(state.lease.plan.row_count())?;
                         state.lease.plan = expanded;
-                        self.start_lease(state, false)?;
+                        self.start_lease(state)?;
                         return Ok(true);
                     }
                 },
@@ -219,7 +219,6 @@ impl Worker {
                             rem_offsets,
                             pruned_rows,
                             &carried_bufs,
-                            false,
                         )?;
                         return Ok(true);
                     }
@@ -283,7 +282,6 @@ impl Worker {
                         eval_rows,
                         is_partial,
                         carried_bufs,
-                        is_lookahead,
                         ..
                     } = pending
                     else {
@@ -312,14 +310,7 @@ impl Worker {
                         self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
                         return Ok(true);
                     }
-                    self.advance_filter_step(
-                        state,
-                        order,
-                        step + 1,
-                        next_active,
-                        &carried_bufs,
-                        is_lookahead,
-                    )?;
+                    self.advance_filter_step(state, order, step + 1, next_active, &carried_bufs)?;
                     return Ok(true);
                 }
             };

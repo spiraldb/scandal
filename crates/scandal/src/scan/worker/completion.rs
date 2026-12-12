@@ -44,21 +44,13 @@ impl Worker {
                     let PendingEvidence::PreFilterWave {
                         state,
                         order,
-                        is_lookahead,
                         active_rows,
                         ..
                     } = pending
                     else {
                         vortex_error::vortex_bail!("PendingEvidence variant mismatch");
                     };
-                    self.advance_filter_step(
-                        state,
-                        order,
-                        0,
-                        active_rows,
-                        &ReadBuffers::empty(),
-                        is_lookahead,
-                    )?;
+                    self.advance_filter_step(state, order, 0, active_rows, &ReadBuffers::empty())?;
                     return Ok(true);
                 }
                 self.slots
@@ -106,20 +98,18 @@ impl Worker {
                         state,
                         evidence,
                         bounds,
-                        is_lookahead,
                         ..
                     } => {
                         if let Some(state) =
                             self.apply_lease_evidence(state, evidence.as_ref(), &bounds, resolved)?
                         {
-                            self.start_lease(state, is_lookahead)?;
+                            self.start_lease(state)?;
                         }
                         Ok(true)
                     }
                     PendingEvidence::Column {
                         mut state,
                         order,
-                        is_lookahead,
                         step,
                         mut active_rows,
                         carried_bufs,
@@ -136,14 +126,7 @@ impl Worker {
                         ) {
                             return Ok(true);
                         }
-                        self.advance_filter_step(
-                            state,
-                            order,
-                            step,
-                            active_rows,
-                            &carried_bufs,
-                            is_lookahead,
-                        )?;
+                        self.advance_filter_step(state, order, step, active_rows, &carried_bufs)?;
                         Ok(true)
                     }
                     PendingEvidence::PreFilterWave { .. } => {

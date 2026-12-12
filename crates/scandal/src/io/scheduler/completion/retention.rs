@@ -11,7 +11,8 @@ use crate::budget::{CachedPermit, DetachPolicy};
 use crate::io::types::{ByteRead, MemoryPlacement};
 
 use super::super::demand::{
-    CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, InFlightGroup,
+    CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, Hint,
+    InFlightGroup,
 };
 use super::{IoScheduler, SliceUse};
 
@@ -33,19 +34,28 @@ impl Interest {
         let mut useful = 0usize;
         let mut retained = 0usize;
         let mut shared = false;
-        let mut live = false;
+        let mut scope_owned = false;
         for (index, key) in group.members.iter().enumerate() {
             useful = useful.saturating_add(key.0.len());
             let Some(entry) = demand.entries.get(key) else {
                 continue;
             };
-            live |= entry.has_consumers();
-            shared |= !entry.shared_scopes.is_empty();
-            if !entry.shared_scopes.is_empty()
+            // A lease can withdraw only individual ranges. It must not pin
+            // a whole slab for the rest of the scan.
+            scope_owned |= !entry.fetches.is_empty()
+                || !entry.shared_scopes.is_empty()
                 || entry
                     .retainers
                     .iter()
-                    .any(|r| !entry.fetches.iter().any(|fetch| fetch.scope_id == r.scope))
+                    .any(|r| !matches!(r.hint, Hint::Ahead(..)));
+            shared |= !entry.shared_scopes.is_empty();
+            if !entry.shared_scopes.is_empty()
+                || entry.retainers.iter().any(|r| {
+                    !entry
+                        .fetches
+                        .iter()
+                        .any(|fetch| r.consumed_by(fetch.scope_id))
+                })
             {
                 interest.slices.push((index, entry.alignment));
                 retained = retained.saturating_add(key.0.len());
@@ -54,7 +64,7 @@ impl Interest {
 
         // Pick one owner for a host allocation. Keep gaps for subsequent waves,
         // except when a few one-shot hints would pin a large backing allocation.
-        if live && group.placement == MemoryPlacement::Host && len > 0 {
+        if scope_owned && group.placement == MemoryPlacement::Host && len > 0 {
             let useful_gap = len > useful && !DetachPolicy::should_detach(retained, len);
             interest.requires_shared =
                 !useful_gap && matches!(group.physical_read, ByteRead::Range { .. });
@@ -168,6 +178,7 @@ impl Retention {
         for &scope in entry
             .retainers
             .iter()
+            .filter(|r| !matches!(r.hint, Hint::Ahead(..)))
             .map(|r| &r.scope)
             .chain(&entry.shared_scopes)
             .chain(entry.fetches.iter().map(|fetch| &fetch.scope_id))

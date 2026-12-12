@@ -186,6 +186,25 @@ impl ByteRead {
         }
     }
 
+    /// Can the delivered buffer supply this member as a zero-copy slice?
+    /// A device may have no fallback for a misaligned interior address.
+    pub(super) fn preserves_alignment(self, member: Self) -> bool {
+        if self.alignment() < member.alignment() {
+            return false;
+        }
+        match (self, member) {
+            (
+                Self::Range { offset: start, .. },
+                Self::Range {
+                    offset, alignment, ..
+                },
+            ) => offset
+                .checked_sub(start)
+                .is_some_and(|relative| relative.is_multiple_of(usize::from(alignment) as u64)),
+            _ => self == member,
+        }
+    }
+
     /// Byte length of this logical read.
     #[inline]
     #[must_use]

@@ -30,7 +30,7 @@ impl Worker {
                 if lease.lease_evidence.is_empty() && !context.is_empty() {
                     lease.lease_evidence = context;
                 }
-                self.start_lease(LeaseState::new(lease, proofs), ahead)
+                self.start_lease(LeaseState::new(lease, proofs))
             }
         }
     }
@@ -165,8 +165,7 @@ impl Worker {
                 if let Some((rows, opaque)) = selected {
                     let lease = Lease::with_evidence(row_range, rows, plan, run_ev)
                         .with_opaque_deletes(opaque);
-                    let result =
-                        self.start_lease(LeaseState::new(lease, run_sat), purpose.lookahead());
+                    let result = self.start_lease(LeaseState::new(lease, run_sat));
                     self.frontier.finish_scout();
                     return result.map(|()| true);
                 }

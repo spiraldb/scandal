@@ -25,11 +25,7 @@ impl Worker {
         )
     }
 
-    pub(super) fn start_lease(
-        &mut self,
-        mut state: LeaseState,
-        is_lookahead: bool,
-    ) -> VortexResult<()> {
+    pub(super) fn start_lease(&mut self, mut state: LeaseState) -> VortexResult<()> {
         // Even a cached expansion can reach this point without a scout.
         // COUNT(*) can finish the lease without ever reading the codes.
         if let Plan::Dict { codes, .. } = state.lease.plan.as_ref() {
@@ -134,7 +130,6 @@ impl Worker {
                                 overlap,
                                 state,
                                 bounds,
-                                is_lookahead,
                                 task,
                             };
                             self.poll_pending_evidence_slot(pending, bytes)?;
@@ -190,19 +185,16 @@ impl Worker {
             state.span_guard = Some(ob.guard(state.lease.row_range.clone()));
         }
 
-        if state.pending_result_cache.is_none()
-            && self.try_start_lease_kv_lookup(&mut state, is_lookahead)?
-        {
+        if state.pending_result_cache.is_none() && self.try_start_lease_kv_lookup(&mut state)? {
             return Ok(());
         }
 
-        self.continue_lease_after_kv_miss(state, is_lookahead)
+        self.continue_lease_after_kv_miss(state)
     }
 
     pub(super) fn continue_lease_after_kv_miss(
         &mut self,
         mut state: LeaseState,
-        is_lookahead: bool,
     ) -> VortexResult<()> {
         if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
             return Ok(());
@@ -229,9 +221,9 @@ impl Worker {
             &state.lease.plan,
             self.has_unsatisfied_conjuncts(&state.satisfaction),
         ) {
-            return self.start_filter_then_project(state, is_lookahead);
+            return self.start_filter_then_project(state);
         }
 
-        self.start_project_phase(state, &ReadBuffers::empty(), is_lookahead)
+        self.start_project_phase(state, &ReadBuffers::empty())
     }
 }

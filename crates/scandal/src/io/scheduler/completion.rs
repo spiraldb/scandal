@@ -12,9 +12,7 @@ use crate::budget::DetachPolicy;
 use crate::io::object::ObjectId;
 use crate::io::scope::ScopeId;
 use crate::io::session::CompletionSink;
-use crate::io::types::{
-    ByteRead, Completion, MemoryPlacement, PhysicalReadId, Priority, ReadResult,
-};
+use crate::io::types::{ByteRead, Completion, PhysicalReadId, Priority, ReadResult};
 
 mod delivery;
 mod retention;
@@ -68,11 +66,11 @@ impl IoScheduler {
         let Some(group) = in_flight.get_mut(&seq) else {
             return *retired;
         };
-        if group
-            .members
-            .iter()
-            .any(|key| entries.get(key).is_some_and(|entry| entry.has_consumers()))
-        {
+        if group.members.iter().any(|key| {
+            entries
+                .get(key)
+                .is_some_and(|entry| entry.live_priority().is_some())
+        }) {
             return false;
         }
         for key in group.members.drain(..) {
@@ -193,10 +191,33 @@ impl IoScheduler {
             }
 
             let had_cache = demand.has_host_cache();
+            let mut reissued = false;
             for (index, key) in group.members.into_iter().enumerate() {
                 let Some(mut entry) = demand.entries.remove(&key) else {
                     continue;
                 };
+                // A failure in extra bytes must not fail required work.
+                // Keep the original sinks and acquire fresh credit through
+                // ordinary dispatch. Without a range index entry this seed
+                // must run alone, so its next result is terminal.
+                if group.speculative_span
+                    && key.0 != group.physical_read
+                    && let Some(priority) = deliveries.isolate_required(
+                        group.physical_read,
+                        result.is_ok().then_some(len),
+                        key,
+                        &mut entry,
+                    )
+                {
+                    let seq = self.next_seed_seq.0.fetch_add(1, Ordering::Relaxed);
+                    entry.state = EntryState::Wanted {
+                        seed_key: Some((priority, seq)),
+                    };
+                    demand.seeds[priority as usize].push_back((seq, key));
+                    demand.entries.insert(key, entry);
+                    reissued = true;
+                    continue;
+                }
                 if let Some(cache) = &mut retention {
                     cache.observe(&entry);
                 }
@@ -204,7 +225,7 @@ impl IoScheduler {
                 if !fetches.is_empty() {
                     entry
                         .retainers
-                        .retain(|r| !fetches.iter().any(|fetch| fetch.scope_id == r.scope));
+                        .retain(|r| !fetches.iter().any(|fetch| r.consumed_by(fetch.scope_id)));
                 }
                 let held = retention
                     .as_mut()
@@ -226,6 +247,10 @@ impl IoScheduler {
                 demand.has_seeds(),
                 !demand.seeds[Priority::Pioneer as usize].is_empty(),
             );
+            // Pair publication with a racing slot release, as in dispatch.
+            if reissued && shard.slots.should_requeue(&shard) {
+                self.enqueue_formable(&shard, sub_idx);
+            }
         }
         drop(retention);
         self.wake_after_release(owner, Some(&shard));
@@ -248,13 +273,10 @@ impl IoScheduler {
                     let keys: Vec<DemandKey> = demand.entries.keys().copied().collect();
                     let mut dropped_held_bytes = 0usize;
                     for key in keys {
-                        let (changed, freed_host, lost_consumers) = Self::release_scope_on_entry(
-                            &mut demand,
-                            key,
-                            scope_id,
-                            &mut withdrawn,
-                            &mut deferred,
-                        );
+                        let (changed, freed_host, lost_consumers) =
+                            Self::withdraw(&mut demand, key, &mut deferred, |entry| {
+                                entry.remove_scope(scope_id, &mut withdrawn)
+                            });
                         orphaned |= lost_consumers;
                         released |= changed;
                         if freed_host > 0 {
@@ -326,75 +348,6 @@ impl IoScheduler {
         for (inbox, mut completions) in inboxes.into_values() {
             inbox.deliver_batch(&mut completions);
         }
-    }
-
-    /// Releases `scope_id` from `key`, returning `(changed, freed_host_held_bytes, orphaned_read)`.
-    pub(super) fn release_scope_on_entry(
-        demand: &mut Demand,
-        key: DemandKey,
-        scope_id: ScopeId,
-        withdrawn: &mut Vec<FetchWaiter>,
-        deferred: &mut DeferredCacheDrops,
-    ) -> (bool, usize, bool) {
-        let mut orphaned = false;
-        let mut changed = false;
-        let mut freed_host_held = 0usize;
-        let should_remove = if let Some(entry) = demand.entries.get_mut(&key) {
-            let was_used = entry.has_consumers();
-            entry.retainers.retain(|r| r.scope != scope_id);
-            entry.shared_scopes.retain(|s| *s != scope_id);
-            let mut index = 0;
-            while index < entry.fetches.len() {
-                if entry.fetches[index].scope_id == scope_id {
-                    withdrawn.push(entry.fetches.swap_remove(index));
-                } else {
-                    index += 1;
-                }
-            }
-
-            let unused = !entry.has_consumers();
-            match &mut entry.state {
-                EntryState::Held { buffer, .. } => {
-                    if unused {
-                        changed = true;
-                        if key.1 == MemoryPlacement::Host {
-                            demand.held_host_count -= 1;
-                            freed_host_held = buffer.len();
-                        }
-                    }
-                    unused
-                }
-                EntryState::Wanted { seed_key } => {
-                    // Only downgrade a live seed. A previously declined hint
-                    // stays passive until a new subscriber requests it.
-                    if let Some((priority, sequence)) = *seed_key {
-                        let live = entry.live_priority();
-                        if live != Some(priority) {
-                            changed = true;
-                            entry.state = EntryState::Wanted {
-                                seed_key: live.map(|next| {
-                                    demand.seeds[next as usize].push_back((sequence, key));
-                                    (next, sequence)
-                                }),
-                            };
-                        }
-                    }
-                    unused
-                }
-                EntryState::InFlight { .. } => {
-                    orphaned = was_used && unused;
-                    false
-                }
-            }
-        } else {
-            false
-        };
-
-        if should_remove {
-            demand.remove_wanted(key);
-            deferred.entry(demand.entries.remove(&key));
-        }
-        (changed, freed_host_held, orphaned)
     }
 
     pub(super) fn aligned_handle(

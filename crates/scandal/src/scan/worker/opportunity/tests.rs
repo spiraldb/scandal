@@ -1,6 +1,8 @@
 use super::*;
 use crate::format::ScanRequest;
-use crate::io::{ByteRead, DeviceId, IoLimits, IoRequestId, ObjectSpec};
+use crate::io::{
+    ByteRead, DeviceId, IoLimits, IoRequestId, MemoryPlacement, ObjectSpec, ReadTarget,
+};
 use crate::plan::{FieldTable, col, gt, lit};
 use crate::scan::{OrderMode, Scan};
 use vortex_array::dtype::{Nullability, PType};
