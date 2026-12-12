@@ -135,6 +135,15 @@ impl ParquetBloomStore {
         Ok(entry.clone())
     }
 
+    /// Costing and probing must agree on the same non-repeated physical leaf.
+    fn probe_leaf(&self, schema: &ParquetSchemaMap, clause: &MembershipClause) -> Option<usize> {
+        let field = clause.resolve_column(schema.vortex_dtype())?;
+        let leaves = schema.leaf_range(field)?;
+        let descriptor = self.metadata.file_metadata().schema_descr();
+        (leaves.len() == 1 && descriptor.column(leaves.start).max_rep_level() == 0)
+            .then_some(leaves.start)
+    }
+
     /// Evaluates whether `pred` is **definitely falsified** on `row_group_idx` by Parquet Bloom filters.
     ///
     /// Returns `Ok(true)` ONLY when every equality candidate required for `pred` to hold is
@@ -154,18 +163,10 @@ impl ParquetBloomStore {
         let parquet_schema = self.metadata.file_metadata().schema_descr();
 
         for eq_clause in candidates {
-            let Some(leaf_range) = schema_map.leaf_range(eq_clause.column) else {
+            let Some(leaf_idx) = self.probe_leaf(schema_map, &eq_clause) else {
                 continue;
             };
-            // Only single-leaf non-repeated columns map 1:1 to a single leaf Bloom filter.
-            if leaf_range.len() != 1 {
-                continue;
-            }
-            let leaf_idx = leaf_range.start;
             let col_descr = parquet_schema.column(leaf_idx);
-            if col_descr.max_rep_level() > 0 {
-                continue;
-            }
 
             let Some(sbbf) = self.get_or_load(row_group_idx, leaf_idx, io).await? else {
                 continue;

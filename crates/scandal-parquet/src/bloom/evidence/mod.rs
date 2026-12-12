@@ -250,13 +250,10 @@ impl EvidenceSource for BloomEvidence {
         let mut estimated_bytes = 0_usize;
         let mut any = false;
         for clause in &clauses {
-            let Some(leaves) = index.schema_map.leaf_range(clause.column) else {
+            let Some(leaf) = index.store.probe_leaf(&index.schema_map, clause) else {
                 continue;
             };
-            if leaves.len() != 1 {
-                continue;
-            }
-            if let Ok(chunk) = metadata.column_chunk(rg, leaves.start)
+            if let Ok(chunk) = metadata.column_chunk(rg, leaf)
                 && chunk.bloom_filter_offset().is_some()
             {
                 any = true;

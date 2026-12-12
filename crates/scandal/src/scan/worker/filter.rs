@@ -31,11 +31,7 @@ impl Worker {
 
     #[inline]
     pub(super) fn conjunct_dyn_gen(&self, c_idx: usize) -> u64 {
-        match self
-            .conjunct_dyn_updates
-            .get(c_idx)
-            .and_then(Option::as_ref)
-        {
+        match self.planner.updates.get(c_idx).and_then(Option::as_ref) {
             Some(updates) => updates.version(),
             None => 0,
         }
@@ -47,9 +43,9 @@ impl Worker {
         is_lookahead: bool,
     ) -> VortexResult<()> {
         let order = self.ewma.ordered_conjuncts_with_priors(
-            self.request.blueprint.conjuncts.len(),
+            self.planner.request.blueprint.conjuncts.len(),
             0,
-            &self.request.blueprint.conjunct_priors,
+            &self.planner.request.blueprint.conjunct_priors,
         );
         let active_rows = state.lease.live_rows.clone();
         if order.len() > 1 && matches!(state.lease.plan.as_ref(), Plan::Struct { .. }) {
@@ -88,15 +84,8 @@ impl Worker {
                 is_lookahead,
             );
         };
-        let bp = Arc::clone(&self.request.blueprint);
-        let mut io_candidates: Vec<(
-            usize,
-            bool,
-            BoundExpression,
-            Arc<dyn EvidenceSource>,
-            Arc<Plan>,
-            ZoneBounds,
-        )> = Vec::new();
+        let bp = Arc::clone(&self.planner.request.blueprint);
+        let mut io_candidates = Vec::new();
 
         // Pass 1: evaluate all in-memory zone maps synchronously (0 I/O, 0 task allocs).
         for &c_idx in &order {
@@ -109,7 +98,8 @@ impl Worker {
             }
             let conjunct = &bp.conjuncts[c_idx];
             if self
-                .conjunct_dyn_updates
+                .planner
+                .updates
                 .get(c_idx)
                 .and_then(Option::as_ref)
                 .is_some()
@@ -126,104 +116,22 @@ impl Worker {
                     return Ok(());
                 }
             }
-            let Some((target_path, path_expr)) = &conjunct.single_path_expr else {
-                continue;
-            };
-            let Some(resolved_path) = resolve_path_in_plan(&plan, target_path)? else {
-                continue;
-            };
-            let Plan::Indexed {
-                data: col_data,
-                evidence: col_ev,
-            } = resolved_path.leaf_plan.as_ref()
-            else {
-                continue;
-            };
-            if !self.can_use_path_evidence(c_idx, resolved_path.any_ancestor_nullable) {
-                continue;
+            if let Some(candidate) = self.path_evidence(c_idx, &mut state, &mut active_rows)? {
+                io_candidates.push(candidate);
             }
-            let bounds = col_ev.zone_bounds();
-            let cur_gen = self.conjunct_dyn_gen(c_idx);
-            if bounds.is_empty()
-                || !state
-                    .evaluated_col_evidence
-                    .insert((c_idx, target_path.clone(), cur_gen))
-            {
-                continue;
-            }
-            let col_span = 0..col_data.row_count();
-            if col_ev.zone_stat_cost() == EvidenceCost::InMemory
-                && let Some(sync_res) = self.try_eval_evidence_sync(
-                    col_ev,
-                    col_data,
-                    &bounds,
-                    col_span,
-                    &active_rows,
-                    &state.satisfaction,
-                    Some((c_idx, resolved_path.any_ancestor_nullable)),
-                )
-            {
-                let resolved = sync_res?;
-                if !self.apply_column_evidence(
-                    c_idx,
-                    &bounds,
-                    resolved,
-                    &mut active_rows,
-                    &mut state.satisfaction,
-                ) {
-                    return Ok(());
-                }
-                continue;
-            }
-            if col_ev.zone_stat_cost() == EvidenceCost::InMemory
-                || self.passes_eval_index_roi_gate_with_fallback(
-                    col_ev.as_ref(),
-                    path_expr,
-                    col_data,
-                    Some(&plan),
-                    &active_rows,
-                    &ColMask::all(),
-                )
-            {
-                io_candidates.push((
-                    c_idx,
-                    resolved_path.any_ancestor_nullable,
-                    path_expr.clone(),
-                    Arc::clone(col_ev),
-                    Arc::clone(col_data),
-                    bounds,
-                ));
+            if active_rows.is_empty() {
+                return Ok(());
             }
         }
 
-        // Pass 2: launch all remaining ROI-approved `IoIndex` columns together in 1 parallel wave.
+        // Allocate tasks only after all inline checks have had a chance to prune the lease.
         if !io_candidates.is_empty() {
             let mut est_bytes = 0usize;
             let mut tasks = Vec::with_capacity(io_candidates.len());
-            for (c_idx, any_ancestor_nullable, path_expr, col_ev, col_data, bounds) in io_candidates
-            {
-                if let EvidenceCost::IoIndex { estimated_bytes } = col_ev.zone_stat_cost() {
-                    est_bytes = est_bytes.saturating_add(estimated_bytes);
-                } else if let Some(EvidenceCost::IoIndex { estimated_bytes }) =
-                    col_ev.index_cost(&path_expr)
-                {
-                    est_bytes = est_bytes.saturating_add(estimated_bytes);
-                }
-                let col_span = 0..col_data.row_count();
-                let task = self.spawn_evidence_task(
-                    col_ev,
-                    &col_data,
-                    &bounds,
-                    col_span,
-                    &active_rows,
-                    &state.satisfaction,
-                    Some((c_idx, any_ancestor_nullable)),
-                );
-                tasks.push(PreFilterEvidenceTask {
-                    c_idx,
-                    bounds,
-                    task,
-                });
+            for candidate in io_candidates {
+                let (task, bytes) = self.spawn_path_evidence(candidate);
+                est_bytes = est_bytes.saturating_add(bytes);
+                tasks.push(task);
             }
             let _ = self.poll_pending_evidence_slot(
                 PendingEvidence::PreFilterWave {
@@ -259,7 +167,7 @@ impl Worker {
         if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
             return Ok(());
         }
-        let bp = Arc::clone(&self.request.blueprint);
+        let bp = Arc::clone(&self.planner.request.blueprint);
         let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
         let root_dtype = plan_dtype(&state.lease.plan).cloned();
 
@@ -275,7 +183,8 @@ impl Worker {
             }
             let conjunct = &bp.conjuncts[c_idx];
             if self
-                .conjunct_dyn_updates
+                .planner
+                .updates
                 .get(c_idx)
                 .and_then(Option::as_ref)
                 .is_some()
@@ -420,94 +329,36 @@ impl Worker {
 
             if let Some(filter_fields) = filter_fields_opt {
                 // 1. Per-column / nested-path `Plan::Indexed` inspection.
-                let cur_gen = self.conjunct_dyn_gen(c_idx);
-                if filter_fields.len() == 1
-                    && let Some((target_path, path_expr)) = &conjunct.single_path_expr
-                    && let Some(resolved_path) =
-                        resolve_path_in_plan(&state.lease.plan, target_path)?
-                    && let Plan::Indexed {
-                        data: col_data,
-                        evidence: col_ev,
-                    } = resolved_path.leaf_plan.as_ref()
-                    && self.can_use_path_evidence(c_idx, resolved_path.any_ancestor_nullable)
-                    && state
-                        .evaluated_col_evidence
-                        .insert((c_idx, target_path.clone(), cur_gen))
-                {
-                    let bounds = col_ev.zone_bounds();
-                    if !bounds.is_empty() {
-                        let col_span = 0..col_data.row_count();
-                        if col_ev.zone_stat_cost() == EvidenceCost::InMemory
-                            && let Some(sync_res) = self.try_eval_evidence_sync(
-                                col_ev,
-                                col_data,
-                                &bounds,
-                                col_span.clone(),
-                                &active_rows,
-                                &state.satisfaction,
-                                Some((c_idx, resolved_path.any_ancestor_nullable)),
-                            )
-                        {
-                            let resolved = sync_res?;
-                            if !self.apply_column_evidence(
-                                c_idx,
-                                &bounds,
-                                resolved,
-                                &mut active_rows,
-                                &mut state.satisfaction,
-                            ) {
-                                return Ok(());
-                            }
-                            if state
-                                .satisfaction
-                                .get(c_idx)
-                                .is_some_and(ConjunctSatisfaction::is_all)
-                            {
-                                step += 1;
-                                continue;
-                            }
-                        } else if col_ev.zone_stat_cost() == EvidenceCost::InMemory
-                            || self.passes_eval_index_roi_gate_with_fallback(
-                                col_ev.as_ref(),
-                                path_expr,
-                                col_data,
-                                Some(&state.lease.plan),
-                                &active_rows,
-                                &ColMask::all(),
-                            )
-                        {
-                            let est_bytes = match col_ev.zone_stat_cost() {
-                                EvidenceCost::InMemory => match col_ev.index_cost(path_expr) {
-                                    Some(EvidenceCost::IoIndex { estimated_bytes }) => {
-                                        estimated_bytes
-                                    }
-                                    _ => 0,
-                                },
-                                EvidenceCost::IoIndex { estimated_bytes } => estimated_bytes,
-                            };
-                            let task = self.spawn_evidence_task(
-                                Arc::clone(col_ev),
-                                col_data,
-                                &bounds,
-                                col_span,
-                                &active_rows,
-                                &state.satisfaction,
-                                Some((c_idx, resolved_path.any_ancestor_nullable)),
-                            );
-                            let _ = self.poll_pending_evidence_slot(
-                                PendingEvidence::Column {
-                                    state,
-                                    order,
-                                    step,
-                                    active_rows,
-                                    carried_bufs: bufs.clone(),
-                                    bounds,
-                                    task,
-                                },
-                                est_bytes,
-                            )?;
-                            return Ok(());
-                        }
+                if filter_fields.len() == 1 {
+                    if let Some(candidate) =
+                        self.path_evidence(c_idx, &mut state, &mut active_rows)?
+                    {
+                        let (PreFilterEvidenceTask { bounds, task, .. }, est_bytes) =
+                            self.spawn_path_evidence(candidate);
+                        let _ = self.poll_pending_evidence_slot(
+                            PendingEvidence::Column {
+                                state,
+                                order,
+                                step,
+                                active_rows,
+                                carried_bufs: bufs.clone(),
+                                bounds,
+                                task,
+                            },
+                            est_bytes,
+                        )?;
+                        return Ok(());
+                    }
+                    if active_rows.is_empty() {
+                        return Ok(());
+                    }
+                    if state
+                        .satisfaction
+                        .get(c_idx)
+                        .is_some_and(ConjunctSatisfaction::is_all)
+                    {
+                        step += 1;
+                        continue;
                     }
                 }
 
@@ -560,7 +411,8 @@ impl Worker {
                         DictPathPushdownEligibility::Ineligible(
                             IneligibleReason::NotNullStrict,
                         ) if self
-                            .conjunct_dyn_updates
+                            .planner
+                            .updates
                             .get(c_idx)
                             .and_then(Option::as_ref)
                             .is_some() =>
@@ -610,7 +462,7 @@ impl Worker {
                         let val_rows = RowSet::from_range(0..values_plan.row_count());
                         let mut val_reqs = Vec::new();
                         state.collect_reads(
-                            &self.request.blueprint,
+                            &self.planner.request.blueprint,
                             &values_plan,
                             &val_rows,
                             &mut val_reqs,
@@ -688,7 +540,7 @@ impl Worker {
                         if state.col_cache.get_full(slot, morsel_rows).is_none() {
                             let field_plan_path = PlanPath::root_field(id.0);
                             state.collect_reads_at_plan_path(
-                                &self.request.blueprint,
+                                &self.planner.request.blueprint,
                                 child,
                                 full_rs,
                                 child_masks,
@@ -729,7 +581,7 @@ impl Worker {
                     {
                         let field_plan_path = PlanPath::root_field(id.0);
                         state.collect_reads_at_plan_path(
-                            &self.request.blueprint,
+                            &self.planner.request.blueprint,
                             child,
                             target_rows,
                             child_masks,
@@ -742,7 +594,7 @@ impl Worker {
                 if let Some(vp) = &root_validity_plan {
                     let val_plan_path = PlanPath::root_validity();
                     state.collect_reads_at_plan_path(
-                        &self.request.blueprint,
+                        &self.planner.request.blueprint,
                         vp,
                         &eval_rows,
                         &[FieldMask::All],
@@ -797,7 +649,7 @@ impl Worker {
                     if !state.col_cache.has(slot, target_rows)
                         && (!is_partial || !state.col_cache.has(slot, &active_rows))
                         && state.has_ready_unresolved_lists_at_plan_path(
-                            &self.request.blueprint,
+                            &self.planner.request.blueprint,
                             child,
                             target_rows,
                             child_masks,
@@ -813,7 +665,7 @@ impl Worker {
                 if !has_ready_list
                     && let Some(vp) = &root_validity_plan
                     && state.has_ready_unresolved_lists_at_plan_path(
-                        &self.request.blueprint,
+                        &self.planner.request.blueprint,
                         vp,
                         &eval_rows,
                         &[FieldMask::All],
@@ -965,10 +817,11 @@ impl Worker {
         bufs: &ReadBuffers,
         is_lookahead: bool,
     ) -> VortexResult<()> {
-        let bp = Arc::clone(&self.request.blueprint);
+        let bp = Arc::clone(&self.planner.request.blueprint);
         let c_idx = order[step];
         let is_dyn = self
-            .conjunct_dyn_updates
+            .planner
+            .updates
             .get(c_idx)
             .and_then(Option::as_ref)
             .is_some();
@@ -1016,14 +869,14 @@ impl Worker {
         }
         let mut codes_reqs = Vec::new();
         state.collect_reads(
-            &self.request.blueprint,
+            &self.planner.request.blueprint,
             &codes_plan,
             &active_rows,
             &mut codes_reqs,
         )?;
         for val_plan in &ancestor_validities {
             state.collect_reads(
-                &self.request.blueprint,
+                &self.planner.request.blueprint,
                 val_plan,
                 &active_rows,
                 &mut codes_reqs,
@@ -1236,7 +1089,10 @@ impl Worker {
         dict_codes: Option<(&Arc<Plan>, &[Arc<Plan>])>,
         filter_reqs: &mut Vec<IoRequest>,
     ) -> VortexResult<bool> {
-        if self.request.blueprint.is_unnest() || filter_reqs.is_empty() || state.late_mat_recorded {
+        if self.planner.request.blueprint.is_unnest()
+            || filter_reqs.is_empty()
+            || state.late_mat_recorded
+        {
             return Ok(false);
         }
         let first_obj_id = filter_reqs[0].target.object;
@@ -1271,10 +1127,11 @@ impl Worker {
             observed_ppms.push(self.ewma.selectivity_ppm(c_idx, 0));
         }
         let decode_cols = self
+            .planner
             .request
             .blueprint
             .masks
-            .decode_cols(self.request.blueprint.is_aggregate());
+            .decode_cols(self.planner.request.blueprint.is_aggregate());
         let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
         let remaining_conjuncts = order.get((step + 1)..).map_or(0, |s| s.len() as u64);
         let decode_col_count = decode_cols
@@ -1329,7 +1186,7 @@ impl Worker {
             }
             let next_masks = masks_for_plan(
                 &state.lease.plan,
-                &self.request.blueprint.conjuncts[next_c].filter_cols,
+                &self.planner.request.blueprint.conjuncts[next_c].filter_cols,
             );
             if Self::contains_nested_or_list_plan_masked(&state.lease.plan, &next_masks) {
                 if !state.late_mat_recorded {
@@ -1348,14 +1205,14 @@ impl Worker {
         let mut extra_payload_raw = Vec::new();
         if let Some((codes_plan, ancestor_validities)) = dict_codes {
             state.collect_reads(
-                &self.request.blueprint,
+                &self.planner.request.blueprint,
                 codes_plan,
                 active_rows,
                 &mut extra_filter_raw,
             )?;
             for val_plan in ancestor_validities {
                 state.collect_reads(
-                    &self.request.blueprint,
+                    &self.planner.request.blueprint,
                     val_plan,
                     active_rows,
                     &mut extra_filter_raw,
@@ -1371,10 +1228,10 @@ impl Worker {
                 continue;
             }
             state.collect_reads_masked(
-                &self.request.blueprint,
+                &self.planner.request.blueprint,
                 &state.lease.plan,
                 active_rows,
-                &self.request.blueprint.conjuncts[next_c].filter_cols,
+                &self.planner.request.blueprint.conjuncts[next_c].filter_cols,
                 &mut extra_filter_raw,
             )?;
         }
@@ -1383,7 +1240,7 @@ impl Worker {
 
         if !decode_cols.is_empty() {
             state.collect_reads_masked(
-                &self.request.blueprint,
+                &self.planner.request.blueprint,
                 &state.lease.plan,
                 active_rows,
                 decode_cols,
@@ -1391,7 +1248,7 @@ impl Worker {
             )?;
             let mut list_cands = Vec::new();
             state.collect_speculative_list_candidates(
-                &self.request.blueprint,
+                &self.planner.request.blueprint,
                 &state.lease.plan,
                 active_rows,
                 decode_cols,

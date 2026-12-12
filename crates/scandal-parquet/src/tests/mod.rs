@@ -1039,26 +1039,15 @@ fn parquet_cache_identity_distinct_across_row_groups_windows_and_versions() -> V
     // 3. `ParquetLazyFileNode::cache_identity()` returns `None` without identity and `Some` with identity.
     let loader = ParquetMetadataLoader::new(scandal::io::ObjectId(1), file_len);
     let root_dt = plan_v1_a.dtype().clone();
-    let lazy_unident = ParquetLazyFileNode::new(
-        loader.clone(),
-        200,
-        root_dt.clone(),
-        Arc::from([]),
-        ParquetSession::new(),
-    );
+    let lazy_unident =
+        ParquetLazyFileNode::new(loader.clone(), 200, root_dt.clone(), ParquetSession::new());
     assert!(scandal::plan::LazyNode::cache_identity(&lazy_unident).is_none());
 
-    let lazy_v1 = ParquetLazyFileNode::new(
-        loader.clone(),
-        200,
-        root_dt.clone(),
-        Arc::from([]),
-        ParquetSession::new(),
-    )
-    .with_object_identity(id_v1);
-    let lazy_v2 =
-        ParquetLazyFileNode::new(loader, 200, root_dt, Arc::from([]), ParquetSession::new())
-            .with_object_identity(id_v2);
+    let lazy_v1 =
+        ParquetLazyFileNode::new(loader.clone(), 200, root_dt.clone(), ParquetSession::new())
+            .with_object_identity(id_v1);
+    let lazy_v2 = ParquetLazyFileNode::new(loader, 200, root_dt, ParquetSession::new())
+        .with_object_identity(id_v2);
     let lazy_fp1 = scandal::plan::LazyNode::cache_identity(&lazy_v1)
         .ok_or_else(|| vortex_err!("expected lazy_v1 cache_identity"))?
         .fingerprint_bytes();

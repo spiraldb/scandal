@@ -1,0 +1,169 @@
+//! Select the physical fields and legal shortcuts at the current proof boundary.
+
+use std::sync::Arc;
+
+use vortex_array::dtype::DType;
+use vortex_error::VortexResult;
+
+use crate::compile::Blueprint;
+use crate::compile::blueprint::ResidualConjuncts;
+use crate::plan::{ColMask, Emit, FieldMaskOps, Plan};
+use crate::scan::compute::{dtype_contains_list, peel_dict_plan, resolve_path_in_plan};
+
+/// A shortcut may decline at execution time. The fallback always reads `columns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::scan) enum Projection {
+    Decode,
+    RowsOnly,
+    FoldAggregates,
+    FoldGroups,
+    Unnest,
+}
+
+pub(in crate::scan) struct FieldDemand {
+    pub(in crate::scan) columns: ColMask,
+    pub(in crate::scan) projection: Projection,
+}
+
+impl FieldDemand {
+    pub(in crate::scan) fn filter_first(plan: &Plan, residual: bool) -> bool {
+        residual
+            && (matches!(plan, Plan::Struct { .. } | Plan::Leaf(_) | Plan::Nested(_))
+                || peel_dict_plan(plan).is_some())
+    }
+
+    pub(in crate::scan) fn choose(bp: &Blueprint, residuals: ResidualConjuncts<'_>) -> Self {
+        if residuals.any_remaining() {
+            return Self {
+                columns: bp.masks.total_cols.clone(),
+                projection: Projection::Decode,
+            };
+        }
+
+        let columns = bp.masks.decode_cols(bp.is_aggregate()).clone();
+        let projection = match &bp.emit {
+            Emit::Aggregate(_) if columns.is_empty() => Projection::RowsOnly,
+            Emit::Aggregate(_) => Projection::FoldAggregates,
+            Emit::GroupBy { .. } => Projection::FoldGroups,
+            Emit::Project(_) => Projection::Decode,
+            Emit::Unnest(_) => Projection::Unnest,
+        };
+        Self {
+            columns,
+            projection,
+        }
+    }
+
+    /// Recheck coverage after zone folding, which may already have consumed some rows.
+    /// A DISTINCT on values alone is valid only when every value is referenced by a live code.
+    pub(in crate::scan) fn distinct_values(
+        bp: &Blueprint,
+        plan: &Arc<Plan>,
+        live_rows: u64,
+    ) -> VortexResult<Option<(Arc<Plan>, DType)>> {
+        if !bp.conjuncts.is_empty() || live_rows == 0 || live_rows != plan.row_count() {
+            return Ok(None);
+        }
+        let Emit::GroupBy { keys, aggs } = &bp.emit else {
+            return Ok(None);
+        };
+        if keys.len() != 1 || !aggs.is_empty() {
+            return Ok(None);
+        }
+        let key_expr = &keys[0];
+        let Some(fp) = FieldMaskOps::pure_field_path(key_expr) else {
+            return Ok(None);
+        };
+        let Some(resolved) = resolve_path_in_plan(plan, &fp)? else {
+            return Ok(None);
+        };
+        if resolved.any_ancestor_nullable {
+            return Ok(None);
+        }
+        let col_plan = resolved.leaf_plan;
+
+        let mut cur = &col_plan;
+        while let Plan::Indexed { data, .. } = cur.as_ref() {
+            cur = data;
+        }
+        let Plan::Dict {
+            codes,
+            values,
+            all_values_referenced: true,
+            ..
+        } = cur.as_ref()
+        else {
+            return Ok(None);
+        };
+        if codes.dtype().is_nullable()
+            || values.row_count() == 0
+            || plan_contains_list_or_lazy(values)
+        {
+            return Ok(None);
+        }
+        Ok(Some((Arc::clone(values), key_expr.dtype().clone())))
+    }
+}
+
+fn plan_contains_list_or_lazy(plan: &Plan) -> bool {
+    match plan {
+        Plan::List { .. } | Plan::Lazy(_) => true,
+        Plan::Leaf(_) | Plan::Nested(_) | Plan::Empty { .. } => false,
+        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_contains_list_or_lazy(data),
+        Plan::Dict { codes, values, .. } => {
+            plan_contains_list_or_lazy(codes) || plan_contains_list_or_lazy(values)
+        }
+        Plan::Concat { children, .. } => children.iter().any(|c| plan_contains_list_or_lazy(c)),
+        Plan::Sequence(seq) => dtype_contains_list(seq.dtype()),
+        Plan::Struct { .. } => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
+    use vortex_error::VortexResult;
+
+    use super::{FieldDemand, Projection};
+    use crate::compile::Blueprint;
+    use crate::plan::{AggRequest, ConjunctSatisfaction, Emit, RowSet, col, eq, lit};
+
+    #[test]
+    fn partial_proof_keeps_filter_input_even_for_count_star() -> VortexResult<()> {
+        let dtype = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["active", "key"]),
+                vec![DType::Bool(Nullability::NonNullable); 2],
+            ),
+            Nullability::NonNullable,
+        );
+        let pred = eq(col("active"), lit(true)).bind(&dtype)?;
+        let count =
+            Blueprint::compile_aggregates(Some(pred.clone()), vec![AggRequest::row_count()]);
+        let groups = Blueprint::compile_emit(
+            Some(pred),
+            Emit::GroupBy {
+                keys: vec![col("key").bind(&dtype)?],
+                aggs: vec![],
+            },
+        );
+        let partial = [ConjunctSatisfaction::Partial(RowSet::from_range(1..4))];
+        for bp in [&count, &groups] {
+            for proofs in [&[][..], &partial[..]] {
+                let fallback = FieldDemand::choose(bp, bp.residuals(proofs));
+                assert_eq!(fallback.projection, Projection::Decode);
+                assert_eq!(fallback.columns, bp.masks.total_cols);
+                assert!(!fallback.columns.is_empty());
+            }
+        }
+        let all = [ConjunctSatisfaction::All];
+        let rows = FieldDemand::choose(&count, count.residuals(&all));
+        assert_eq!(rows.projection, Projection::RowsOnly);
+        assert!(rows.columns.is_empty());
+        let keys = FieldDemand::choose(&groups, groups.residuals(&all));
+        assert_eq!(keys.projection, Projection::FoldGroups);
+        assert_eq!(keys.columns, groups.masks.project_cols);
+        assert_ne!(keys.columns, groups.masks.total_cols);
+        Ok(())
+    }
+}

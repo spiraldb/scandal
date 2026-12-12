@@ -1,5 +1,8 @@
-//! `IcebergSnapshotNode` (`LazyNode` impl) with two-phase `expand()` / `expand_query()`,
+//! `IcebergSnapshotNode` (`LazyNode` impl) with two-phase expansion,
 //! equality-delete rejection (`R7`), and delete-ordinal domain validation.
+
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 
@@ -13,10 +16,10 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use scandal::cache::PlanCacheIdentity;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
-use scandal::io::{IoLimits, IoScheduler, ObjectIdentity};
+use scandal::format::ScanRequest;
+use scandal::io::ObjectIdentity;
 use scandal::plan::{
-    DeleteSource, EvidenceSource, FieldMask, FieldMaskOps, IoCx, LazyNode, Plan, RowSet, ScanQuery,
-    ZoneBounds,
+    DeleteSource, EvidenceSource, FieldMaskOps, IoCx, LazyNode, Plan, RowSet, ZoneBounds,
 };
 
 /// Iceberg manifest content kind.
@@ -231,33 +234,26 @@ impl EvidenceSource for DataFileKeyEvidence {
     }
 }
 
-/// `IcebergSnapshotNode` (`LazyNode` impl) with two-phase `expand()` / `expand_query()`
-/// (`DELETES` metadata first -> manifest prune -> child `ScanQuery` pushdown -> validated `Plan::Deleted`).
+/// Immutable manifest and file metadata. Each expansion evaluates the current
+/// request's filters before attaching positional deletes to surviving files.
 #[derive(Debug)]
 pub struct IcebergSnapshotNode {
     row_count: u64,
     dtype: DType,
     manifests: Vec<ManifestContent>,
     files: Vec<DataFileEntry>,
-    prune_pred_eq: Option<i64>,
 }
 
 impl IcebergSnapshotNode {
     /// Creates a new `IcebergSnapshotNode`.
     #[must_use]
-    pub fn new(
-        dtype: DType,
-        manifests: Vec<ManifestContent>,
-        files: Vec<DataFileEntry>,
-        prune_pred_eq: Option<i64>,
-    ) -> Self {
+    pub fn new(dtype: DType, manifests: Vec<ManifestContent>, files: Vec<DataFileEntry>) -> Self {
         let row_count = files.iter().map(|f| f.row_count).sum();
         Self {
             row_count,
             dtype,
             manifests,
             files,
-            prune_pred_eq,
         }
     }
 
@@ -265,6 +261,7 @@ impl IcebergSnapshotNode {
         &self,
         entry: &DataFileEntry,
         filters: &[BoundExpression],
+        io: &mut IoCx<'_>,
     ) -> bool {
         if filters.is_empty() || (entry.min_key.is_none() && entry.max_key.is_none()) {
             return false;
@@ -304,15 +301,11 @@ impl IcebergSnapshotNode {
             },
         };
         let bounds = ev.zone_bounds();
-        let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let scope = sched.scope();
-        let mut io_sess = sched.session(&scope);
-        let mut io = IoCx::new(&sched, &mut io_sess, Some(&scope));
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         for filter in filters {
             if let Some(proof) = EvidenceEvaluator::compile_falsify(filter)
                 && let Some(Ok(mask)) =
-                    EvidenceEvaluator::eval_proof_now(&proof, &ev, &bounds, &mut io, &mut ctx)
+                    EvidenceEvaluator::eval_proof_now(&proof, &ev, &bounds, io, &mut ctx)
                 && !mask.is_empty()
                 && mask.value(0)
             {
@@ -324,15 +317,20 @@ impl IcebergSnapshotNode {
 
     async fn expand_inner(
         &self,
-        masks: Vec<FieldMask>,
-        query: Option<ScanQuery>,
-        scheduler: Arc<IoScheduler>,
+        request: &ScanRequest,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
         // Phase 1: Inspect DELETES / EqualityDeletes manifests first (`R7`).
         if self.manifests.contains(&ManifestContent::EqualityDeletes) {
             vortex_bail!("Iceberg v2 equality-delete manifests are unsupported");
         }
-        if query.as_ref().is_some_and(ScanQuery::is_empty) {
+        // Resolve dynamic predicates once so manifest pruning and all child
+        // expansions observe the same generation. Snapshot deletes stay here.
+        let file = request.for_file(&self.dtype, false);
+        let query = file.query_for(&self.dtype);
+        let deleted_file = file.for_file(&self.dtype, true);
+        let prune = query.compaction_allowed();
+        if prune && query.is_empty() {
             return Ok(Arc::new(Plan::Concat {
                 row_count: 0,
                 dtype: self.dtype.clone(),
@@ -340,90 +338,35 @@ impl IcebergSnapshotNode {
             }));
         }
 
-        let scope = scheduler.scope();
-        let mut owned_sess = scheduler.session(&scope);
-        let mut sub_io = IoCx::new(&scheduler, &mut owned_sess, Some(&scope));
-
         // Phase 2: Prune data files via file-level min/max stats before attaching DeleteSource.
         let mut surviving = Vec::new();
         for f in &self.files {
-            if let (Some(target), Some(min), Some(max)) = (self.prune_pred_eq, f.min_key, f.max_key)
-                && (target < min || target > max)
-            {
-                // Pruned data file -> 0 delete I/O!
-                continue;
-            }
-            if let Some(q) = &query
-                && self.is_pruned_by_query_filters(f, &q.filters)
-            {
+            if prune && self.is_pruned_by_query_filters(f, &query.filters, io) {
                 continue;
             }
 
             let has_deletes = f.delete_source.is_some();
-            if has_deletes {
+            let preserve_rows = has_deletes || !prune;
+            if preserve_rows {
                 vortex_ensure!(
                     f.data_plan.row_count() == f.row_count,
-                    "Iceberg DataFileEntry row_count {} does not match data_plan row_count {} before positional delete attachment",
-                    f.row_count,
-                    f.data_plan.row_count()
+                    "Iceberg manifest and data plan disagree on physical row count"
                 );
             }
 
-            let data_plan = match (f.data_plan.as_ref(), &query) {
-                (Plan::Lazy(lazy), Some(q)) if !has_deletes => {
-                    lazy.expand(
-                        &scandal::format::ScanRequest::from_query(lazy.dtype(), (*q).clone())?,
-                        &mut sub_io,
-                    )
-                    .await?
-                }
-                (Plan::Lazy(lazy), Some(q)) => {
-                    // Positional deletes index into the uncompacted physical file domain `0..f.row_count`
-                    // and act as an opaque row filter over file-level aggregates! Ensure we only
-                    // forward projection field_masks (no zone-compacting filters or aggregate
-                    // short-circuits) beneath `Plan::Deleted`.
-                    let proj_only = ScanQuery::from_field_masks(q.field_masks.clone())
-                        .with_has_opaque_filters(true);
-                    let expanded = lazy
-                        .expand(
-                            &scandal::format::ScanRequest::from_query(lazy.dtype(), proj_only)?,
-                            &mut sub_io,
-                        )
-                        .await?;
-                    vortex_ensure!(
-                        expanded.row_count() == f.row_count,
-                        "Iceberg lazy data_plan expanded to {} rows (expected uncompacted {} rows for positional deletes)",
-                        expanded.row_count(),
-                        f.row_count
-                    );
-                    expanded
-                }
-                (Plan::Lazy(lazy), None) if !has_deletes => {
-                    let q = ScanQuery::from_field_masks(masks.clone());
-                    lazy.expand(
-                        &scandal::format::ScanRequest::from_query(lazy.dtype(), q)?,
-                        &mut sub_io,
-                    )
-                    .await?
-                }
-                (Plan::Lazy(lazy), None) => {
-                    let q = ScanQuery::from_field_masks(masks.clone());
-                    let expanded = lazy
-                        .expand(
-                            &scandal::format::ScanRequest::from_query(lazy.dtype(), q)?,
-                            &mut sub_io,
-                        )
-                        .await?;
-                    vortex_ensure!(
-                        expanded.row_count() == f.row_count,
-                        "Iceberg lazy data_plan expanded to {} rows (expected uncompacted {} rows for positional deletes)",
-                        expanded.row_count(),
-                        f.row_count
-                    );
-                    expanded
+            let data_plan = match f.data_plan.as_ref() {
+                Plan::Lazy(lazy) => {
+                    let child = if has_deletes { &deleted_file } else { &file };
+                    lazy.expand(child, io).await?
                 }
                 _ => Arc::clone(&f.data_plan),
             };
+            if preserve_rows {
+                vortex_ensure!(
+                    data_plan.row_count() == f.row_count && data_plan.has_exact_row_count(),
+                    "Iceberg file lost its physical row coordinates during expansion"
+                );
+            }
 
             if data_plan.row_count() == 0 {
                 continue;
@@ -444,11 +387,18 @@ impl IcebergSnapshotNode {
         }
 
         let total_rows = surviving.iter().map(|p| p.row_count()).sum();
-        Ok(Arc::new(Plan::Concat {
+        let data = Arc::new(Plan::Concat {
             row_count: total_rows,
             dtype: self.dtype.clone(),
             children: surviving,
-        }))
+        });
+        Ok(match &request.deletes {
+            Some(deletes) => Arc::new(Plan::Deleted {
+                data,
+                deletes: ValidatedDeleteSource::try_new(Arc::clone(deletes), self.row_count)?,
+            }),
+            None => data,
+        })
     }
 }
 
@@ -467,13 +417,9 @@ impl LazyNode for IcebergSnapshotNode {
 
     fn expand<'a>(
         &'a self,
-        request: &'a scandal::format::ScanRequest,
+        request: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        let query = &*request.query_for(self.dtype());
-        let masks_owned = query.field_masks.clone();
-        let query_owned = query.clone();
-        let scheduler = Arc::clone(io.scheduler());
-        Box::pin(self.expand_inner(masks_owned, Some(query_owned), scheduler))
+        Box::pin(self.expand_inner(request, io))
     }
 }

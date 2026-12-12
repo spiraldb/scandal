@@ -9,8 +9,9 @@ use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
+use scandal::format::ScanRequest;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::plan::{FieldMask, FieldPath, IoCx, LazyNode, Plan};
+use scandal::plan::{FieldMask, FieldPath, IoCx, LazyNode, Plan, ScanQuery, col, gt_eq, lit};
 use scandal_parquet::{ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -29,7 +30,13 @@ fn parquet_file() -> VortexResult<Bytes> {
     let mut buf = Vec::new();
     let mut writer =
         ArrowWriter::try_new(&mut buf, schema, None).map_err(|e| vortex_err!("{e}"))?;
-    writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+    let half = batch.num_rows() / 2;
+    for offset in [0, half] {
+        writer
+            .write(&batch.slice(offset, half))
+            .map_err(|e| vortex_err!("{e}"))?;
+        writer.flush().map_err(|e| vortex_err!("{e}"))?;
+    }
     writer.close().map_err(|e| vortex_err!("{e}"))?;
     Ok(Bytes::from(buf))
 }
@@ -53,21 +60,24 @@ fn expand(
     scheduler: &Arc<IoScheduler>,
     file: &Bytes,
 ) -> VortexResult<(Arc<Plan>, usize)> {
-    expand_projected(node, &[FieldMask::All], scheduler, file)
+    expand_query(
+        node,
+        ScanQuery::from_field_masks(vec![FieldMask::All]),
+        scheduler,
+        file,
+    )
 }
 
-/// Expands `node` for the columns `masks` project.
-fn expand_projected(
+fn expand_query(
     node: &ParquetLazyFileNode,
-    masks: &[FieldMask],
+    query: ScanQuery,
     scheduler: &Arc<IoScheduler>,
     file: &Bytes,
 ) -> VortexResult<(Arc<Plan>, usize)> {
     let scope = scheduler.scope();
     let mut session = scheduler.session(&scope);
     let mut io = IoCx::new(scheduler, &mut session, Some(&scope));
-    let query = scandal::plan::ScanQuery::default().with_field_masks(masks.to_vec());
-    let request = scandal::format::ScanRequest::from_query(node.dtype(), query)?;
+    let request = ScanRequest::from_query(node.dtype(), query)?;
     let mut fut = node.expand(&request, &mut io);
     let mut cx = Context::from_waker(Waker::noop());
     let mut reads = 0;
@@ -102,14 +112,12 @@ fn unknown_length_resolves_in_the_footer_read() -> VortexResult<()> {
         ParquetMetadataLoader::new(known_id, len),
         ROWS as u64,
         dtype.clone(),
-        Arc::from([]),
         ParquetSession::new(),
     );
     let (known_plan, known_reads) = expand(&known, &known_sched, &file)?;
 
     let (sched, id) = scheduler_with(None);
-    let unknown =
-        ParquetLazyFileNode::with_unknown_len(id, dtype, Arc::from([]), ParquetSession::new());
+    let unknown = ParquetLazyFileNode::with_unknown_len(id, dtype, ParquetSession::new());
     assert_eq!(
         unknown.row_count(),
         0,
@@ -131,12 +139,8 @@ fn unknown_length_resolves_in_the_footer_read() -> VortexResult<()> {
 fn unknown_length_file_with_another_schema_is_rejected() -> VortexResult<()> {
     let file = parquet_file()?;
     let (sched, id) = scheduler_with(None);
-    let node = ParquetLazyFileNode::with_unknown_len(
-        id,
-        table_dtype(PType::I32),
-        Arc::from([]),
-        ParquetSession::new(),
-    );
+    let node =
+        ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I32), ParquetSession::new());
     let err = expand(&node, &sched, &file).map(|_| ());
     assert!(
         err.as_ref()
@@ -151,30 +155,40 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
     // A pruned file schema types the columns it skips as `Null`; they still fit the table.
     let file = parquet_file()?;
     let (sched, id) = scheduler_with(None);
-    let node = ParquetLazyFileNode::with_unknown_len(
-        id,
-        table_dtype(PType::I64),
-        Arc::from([]),
-        ParquetSession::new(),
-    );
-    let masks = [FieldMask::Exact(FieldPath::from_name("v"))];
-    let (plan, _) = expand_projected(&node, &masks, &sched, &file)?;
+    let node =
+        ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I64), ParquetSession::new());
+    let query = ScanQuery::from_field_masks(vec![FieldMask::Exact(FieldPath::from_name("v"))]);
+    let (plan, _) = expand_query(&node, query, &sched, &file)?;
     assert_eq!(plan.row_count(), ROWS as u64);
 
     // The projection doesn't hide a type mismatch in a column the scan decodes.
     let (sched, id) = scheduler_with(None);
-    let node = ParquetLazyFileNode::with_unknown_len(
-        id,
-        table_dtype(PType::I32),
-        Arc::from([]),
-        ParquetSession::new(),
-    );
-    let masks = [FieldMask::Exact(FieldPath::from_name("id"))];
-    let err = expand_projected(&node, &masks, &sched, &file).map(|_| ());
+    let node =
+        ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I32), ParquetSession::new());
+    let query = ScanQuery::from_field_masks(vec![FieldMask::Exact(FieldPath::from_name("id"))]);
+    let err = expand_query(&node, query, &sched, &file).map(|_| ());
     assert!(
         err.as_ref()
             .is_err_and(|e| e.to_string().contains("does not match the table schema")),
         "{err:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()> {
+    let file = parquet_file()?;
+    let (sched, id) = scheduler_with(None);
+    let dtype = table_dtype(PType::I64);
+    let filter = gt_eq(col("id"), lit(ROWS / 2)).bind(&dtype)?;
+    let query = ScanQuery::new(vec![filter], None, vec![FieldMask::All]);
+    let node = ParquetLazyFileNode::with_unknown_len(id, dtype, ParquetSession::new());
+
+    // The first row group cannot match. Dropping it would shift the second
+    // group's file ordinals under an enclosing delete mask.
+    let (pruned, _) = expand_query(&node, query.clone(), &sched, &file)?;
+    assert_eq!(pruned.row_count(), ROWS as u64 / 2);
+    let (aligned, _) = expand_query(&node, query.with_row_restriction(), &sched, &file)?;
+    assert_eq!(aligned.row_count(), ROWS as u64);
     Ok(())
 }

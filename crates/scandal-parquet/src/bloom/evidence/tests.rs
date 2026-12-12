@@ -8,7 +8,7 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_err};
 
@@ -29,7 +29,7 @@ const ROWS_PER_GROUP: usize = 4;
 const GROUPS: usize = 3;
 
 /// A file of `GROUPS` row groups: `k` (bloom filtered) holds `100 * rg + i`, `v` (no bloom)
-/// mirrors it.
+/// holds 42 throughout.
 struct BloomFile {
     bytes: Bytes,
     scheduler: Arc<IoScheduler>,
@@ -58,8 +58,8 @@ impl BloomFile {
         let batch = RecordBatch::try_new(
             schema,
             vec![
-                Arc::new(Int64Array::from(keys.clone())),
                 Arc::new(Int64Array::from(keys)),
+                Arc::new(Int64Array::from(vec![42; GROUPS * ROWS_PER_GROUP])),
             ],
         )
         .map_err(|e| vortex_err!("{e}"))?;
@@ -224,6 +224,31 @@ fn planned_zones_probe_their_own_row_group_bloom_filter() -> VortexResult<()> {
         counters.snapshot().probes,
         u64::try_from(GROUPS).unwrap_or(0)
     );
+    Ok(())
+}
+
+#[test]
+fn reordered_table_probes_only_the_matching_file_field() -> VortexResult<()> {
+    let file = BloomFile::write()?;
+    let plan = file.plan(&Arc::new(IndexProbeCounters::default()))?;
+    let zones = indexed_zones(&plan)?;
+    let (rows, evidence) = &zones[0];
+    let int = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let table = DType::Struct(
+        StructFields::new(FieldNames::from(["v", "k"]), vec![int.clone(), int]),
+        Nullability::NonNullable,
+    );
+
+    // Every row matches v = 42. Using its table ordinal would probe k and drop them all.
+    let present = bound::eq(bound::col("v", table.clone()), bound::lit(42_i64));
+    assert!(evidence.index_cost(&present).is_none());
+    assert!(matches!(
+        file.probe(evidence, &present, rows.clone())?,
+        IndexEvidence::Unknown
+    ));
+    let absent = bound::eq(bound::col("k", table), bound::lit(42_i64));
+    assert!(evidence.index_cost(&absent).is_some());
+    assert!(is_refuted(&file.probe(evidence, &absent, rows.clone())?));
     Ok(())
 }
 

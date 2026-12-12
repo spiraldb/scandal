@@ -1,5 +1,6 @@
 //! Scout expansion, zone/column evidence evaluation, and secondary-index ROI gating.
 
+use futures::future::BoxFuture;
 use smallvec::SmallVec;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -11,11 +12,31 @@ use super::*;
 use crate::scan::group_by::{
     build_zone_folded_group_batch, finalize_zone_agg_partials, try_fold_constant_zone_group,
 };
+use crate::scan::planner::expansion::ZoneDemand;
+use crate::scan::planner::fold::ZoneFold;
+
+use crate::scan::planner::{
+    EvidenceBinding, EvidenceScope, IndexAction, IndexProbe, ProofStrength,
+};
+
+impl IndexProbe {
+    fn probe<'a>(
+        &'a self,
+        source: &'a dyn EvidenceSource,
+        rows: Range<u64>,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+        match self {
+            Self::Direct(predicate) => source.eval_index(predicate, rows, io),
+            Self::Prepared(index) => index.eval(rows, io),
+        }
+    }
+}
 
 impl Worker {
     #[inline]
     pub(super) fn current_dyn_gens(&self) -> SmallVec<[u64; 4]> {
-        (0..self.request.blueprint.conjuncts.len())
+        (0..self.planner.request.blueprint.conjuncts.len())
             .map(|c_idx| self.conjunct_dyn_gen(c_idx))
             .collect()
     }
@@ -41,10 +62,11 @@ impl Worker {
 
         self.refresh_all_dynamic_proofs();
         let mut combined: Option<Mask> = None;
-        let num_conjuncts = self.request.blueprint.conjuncts.len();
+        let num_conjuncts = self.planner.request.blueprint.conjuncts.len();
         for c_idx in 0..num_conjuncts {
             let Some(proof) = self
-                .conjunct_dyn_proofs
+                .planner
+                .proofs
                 .get(c_idx)
                 .and_then(Option::as_ref)
                 .and_then(|dp| dp.falsify_proof.clone())
@@ -87,7 +109,7 @@ impl Worker {
         scout_range: &Range<u64>,
         retained_evidence: &LeaseEvidenceVec,
     ) -> VortexResult<bool> {
-        if !self.has_any_dynamic_conjunct()
+        if !self.planner.has_any_dynamic_conjunct()
             || retained_evidence.is_empty()
             || scout_range.start >= scout_range.end
         {
@@ -150,7 +172,10 @@ impl Worker {
         live_rows: &mut RowSet,
         lease_evidence: &mut LeaseEvidenceVec,
     ) -> VortexResult<bool> {
-        if !self.has_any_dynamic_conjunct() || lease_evidence.is_empty() || live_rows.is_empty() {
+        if !self.planner.has_any_dynamic_conjunct()
+            || lease_evidence.is_empty()
+            || live_rows.is_empty()
+        {
             return Ok(!live_rows.is_empty());
         }
         let cur_gens = self.current_dyn_gens();
@@ -297,13 +322,11 @@ impl Worker {
                             .with_retained_evidence(retained_evidence),
                     ));
                 } else {
-                    let runtime_query = if !satisfaction.iter().all(ConjunctSatisfaction::is_none)
-                        || self.has_any_dynamic_conjunct()
-                    {
-                        Some(self.lazy_scan_query(seq.dtype(), &satisfaction, false))
-                    } else {
-                        None
-                    };
+                    let runtime_query = self.planner.sequence_query(
+                        seq.dtype(),
+                        &satisfaction,
+                        !retained_evidence.is_empty(),
+                    );
                     let child = match seq.materialize(0, runtime_query.as_deref()) {
                         Ok(c) => c,
                         Err(e) => {
@@ -330,8 +353,15 @@ impl Worker {
                 let bounds = evidence.zone_bounds();
                 let nzones = bounds.len();
                 let total_rows = data.row_count();
-                if nzones == 0 || total_rows == 0 {
-                    if total_rows == 0 && self.output.order_buffer().is_some() {
+                let demand = ZoneDemand::choose(
+                    total_rows,
+                    nzones,
+                    self.output.order_buffer().is_some(),
+                    || self.has_unsatisfied_conjuncts(&satisfaction),
+                    || evidence.zone_stat_cost(),
+                );
+                if matches!(demand, ZoneDemand::Prune | ZoneDemand::Descend) {
+                    if demand == ZoneDemand::Prune {
                         self.output.mark_pruned(scout.row_range);
                         self.frontier.finish_scout();
                         return Ok(());
@@ -349,16 +379,17 @@ impl Worker {
                 }
 
                 let live_rows = RowSet::from_range(0..total_rows);
-                if self.request.blueprint.conjuncts.is_empty()
-                    || !self.has_unsatisfied_conjuncts(&satisfaction)
-                {
+                if demand == ZoneDemand::FoldOnly {
                     let empty_res = ResolvedEvidence {
                         falsified_zones: vec![false; nzones],
                         falsified_dynamic: vec![false; nzones],
-                        satisfied_per_conjunct: vec![None; self.request.blueprint.conjuncts.len()],
+                        satisfied_per_conjunct: vec![
+                            None;
+                            self.planner.request.blueprint.conjuncts.len()
+                        ],
                         index_per_conjunct: vec![
                             IndexEvidence::Unknown;
-                            self.request.blueprint.conjuncts.len()
+                            self.planner.request.blueprint.conjuncts.len()
                         ],
                     };
                     let out = self.finish_scout_indexed(
@@ -374,7 +405,7 @@ impl Worker {
                     return out;
                 }
 
-                if evidence.zone_stat_cost() == EvidenceCost::InMemory
+                if demand == ZoneDemand::TryInline
                     && let Some(sync_res) = self.try_eval_evidence_sync(
                         evidence,
                         data,
@@ -405,9 +436,10 @@ impl Worker {
                     return res;
                 }
 
-                let est_bytes = match evidence.zone_stat_cost() {
-                    EvidenceCost::InMemory => self.estimate_scout_index_bytes(evidence.as_ref()),
-                    EvidenceCost::IoIndex { estimated_bytes } => estimated_bytes,
+                let est_bytes = if let ZoneDemand::Fetch { estimated_bytes } = demand {
+                    estimated_bytes
+                } else {
+                    self.estimate_scout_index_bytes(evidence.as_ref())
                 };
                 let task = self.spawn_evidence_task(
                     Arc::clone(evidence),
@@ -435,12 +467,9 @@ impl Worker {
                 let is_opaque_del = delete_digest.is_none();
                 let len = scout.row_range.end.saturating_sub(scout.row_range.start);
                 let live = RowSet::from_range(0..len);
-                let preloaded = match deletes.preloaded() {
-                    PreloadedDeletes::Included(keep) => Some(keep.intersect(&live)),
-                    PreloadedDeletes::Excluded(init) => Some(live.difference(init)),
-                    PreloadedDeletes::Lazy => None,
-                };
-                if let Some(surviving) = preloaded {
+                if let DeleteAction::Keep(surviving) =
+                    DeleteAction::choose(deletes.preloaded(), &live)
+                {
                     if surviving.is_empty() {
                         self.output.mark_pruned(scout.row_range);
                         self.frontier.finish_scout();
@@ -495,27 +524,27 @@ impl Worker {
                     self.frontier.finish_scout();
                     return Ok(());
                 }
-                let has_any_filter = self.has_unsatisfied_conjuncts(&satisfaction);
                 // Neither the node's summary nor its cache identity includes
                 // deletes supplied by the caller at expansion time.
-                let pending_deletes = self.request.deletes.is_some() && self.is_lazy_root(lazy);
-                if !pending_deletes && self.request.blueprint.is_aggregate() && !has_any_filter {
-                    let bp = Arc::clone(&self.request.blueprint);
-                    let reqs = bp.aggregates();
-                    let summaries: Vec<Option<Scalar>> =
-                        reqs.iter().map(|req| lazy.summarize(req)).collect();
-                    if summaries.iter().all(Option::is_some) {
-                        for (idx, part_opt) in summaries.into_iter().enumerate() {
-                            if let Some(partial) = &part_opt {
-                                self.agg_state.fold_partial(idx, partial)?;
-                            }
-                        }
-                        self.stats.zones_folded_zero_io += 1;
-                        self.flush_telemetry();
-                        self.output.mark_pruned(scout.row_range);
-                        self.frontier.finish_scout();
-                        return Ok(());
+                let pending_deletes =
+                    self.planner.request.deletes.is_some() && self.is_lazy_root(lazy);
+                if let Some(reqs) = self
+                    .planner
+                    .request
+                    .summary_requests(self.planner.residuals(&satisfaction), pending_deletes)
+                    && let Some(partials) = reqs
+                        .iter()
+                        .map(|req| lazy.summarize(req))
+                        .collect::<Option<Vec<_>>>()
+                {
+                    for (idx, partial) in partials.iter().enumerate() {
+                        self.agg_state.fold_partial(idx, partial)?;
                     }
+                    self.stats.zones_folded_zero_io += 1;
+                    self.flush_telemetry();
+                    self.output.mark_pruned(scout.row_range);
+                    self.frontier.finish_scout();
+                    return Ok(());
                 }
                 if !pending_deletes
                     && self.try_start_scout_lazy_kv_lookup(
@@ -527,7 +556,11 @@ impl Worker {
                 {
                     return Ok(());
                 }
-                let query = self.lazy_scan_query(lazy.dtype(), &satisfaction, false);
+                let query = self.planner.lazy_scan_query(
+                    lazy.dtype(),
+                    &satisfaction,
+                    !retained_evidence.is_empty(),
+                );
                 if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
                     self.output.mark_pruned(scout.row_range);
                     self.frontier.finish_scout();
@@ -584,7 +617,7 @@ impl Worker {
         resolved: ResolvedEvidence,
     ) -> VortexResult<()> {
         if !self.output.is_reverse_rows()
-            && self.has_any_dynamic_conjunct()
+            && self.planner.has_any_dynamic_conjunct()
             && evidence.zone_stat_cost() == EvidenceCost::InMemory
         {
             retained_evidence.push(RetainedEvidence {
@@ -601,7 +634,7 @@ impl Worker {
         for (z, &falsified) in resolved.falsified_zones.iter().enumerate().take(nzones) {
             if falsified {
                 zone_live[z] = false;
-                if self.request.blueprint.is_aggregate() {
+                if self.planner.request.blueprint.is_aggregate() {
                     self.stats.zones_folded_zero_io += 1;
                 }
                 if resolved.falsified_dynamic.get(z).copied().unwrap_or(false) {
@@ -619,7 +652,8 @@ impl Worker {
                 IndexEvidence::Unknown => {}
                 IndexEvidence::Candidates(cand) => {
                     if self
-                        .conjunct_dyn_updates
+                        .planner
+                        .updates
                         .get(c_idx)
                         .and_then(Option::as_ref)
                         .is_some()
@@ -631,7 +665,8 @@ impl Worker {
                 }
                 IndexEvidence::Exact(exact) => {
                     if self
-                        .conjunct_dyn_updates
+                        .planner
+                        .updates
                         .get(c_idx)
                         .and_then(Option::as_ref)
                         .is_some()
@@ -653,7 +688,7 @@ impl Worker {
                     && idx_rows.intersect(&RowSet::from_range(r)).is_empty()
                 {
                     *is_live = false;
-                    if self.request.blueprint.is_aggregate() {
+                    if self.planner.request.blueprint.is_aggregate() {
                         self.stats.zones_folded_zero_io += 1;
                     }
                     if any_dyn_index {
@@ -717,43 +752,28 @@ impl Worker {
             }
         }
 
-        // 3. Zero-I/O aggregate summaries on per-zone satisfied zones.
-        if self.request.blueprint.is_aggregate()
-            && data.preserves_physical_rows()
-            && resolved
-                .index_per_conjunct
-                .iter()
-                .all(|ev| matches!(ev, IndexEvidence::Unknown))
-        {
-            let zone_satisfied: Vec<bool> = (0..nzones)
-                .map(|z| {
-                    zone_live[z]
-                        && crate::scan::ScanAggState::can_pushdown(
-                            !self.has_unsatisfied_conjuncts(&satisfaction)
-                                || (0..self.request.blueprint.conjuncts.len()).all(|c_idx| {
-                                    satisfaction
-                                        .get(c_idx)
-                                        .is_some_and(ConjunctSatisfaction::is_all)
-                                        || resolved
-                                            .satisfied_per_conjunct
-                                            .get(c_idx)
-                                            .and_then(Option::as_ref)
-                                            .is_some_and(|m| z < m.len() && m.value(z))
-                                }),
-                        )
-                })
-                .collect();
-
-            if zone_satisfied.iter().any(|&b| b) {
-                let live_mask = ZoneMask {
-                    live: zone_satisfied.clone(),
-                };
+        match ZoneFold::choose(
+            &self.planner.request.blueprint.emit,
+            self.output.order_buffer().is_some(),
+            || data.preserves_physical_rows(),
+            &resolved.index_per_conjunct,
+            &zone_live,
+            self.planner.residuals(&satisfaction),
+            &resolved.satisfied_per_conjunct,
+        ) {
+            ZoneFold::Skip => {}
+            ZoneFold::AggregateFallback => {
+                self.stats.zones_scanned_fallback +=
+                    zone_live.iter().filter(|&&b| b).count() as u64;
+                self.flush_telemetry();
+            }
+            ZoneFold::Aggregate(live_mask) => {
                 let mut io_cx =
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
 
-                let bp = Arc::clone(&self.request.blueprint);
+                let bp = Arc::clone(&self.planner.request.blueprint);
                 let reqs = bp.aggregates();
                 let per_agg_partials: Vec<Option<Vec<Option<Scalar>>>> = {
                     let mut fut = evidence.eval_aggregates(reqs, &live_mask, &mut io_cx);
@@ -772,7 +792,7 @@ impl Worker {
                     if !zone_live[z] {
                         continue;
                     }
-                    let all_ok = zone_satisfied[z]
+                    let all_ok = live_mask.live[z]
                         && per_agg_partials.iter().all(|opt| {
                             opt.as_ref()
                                 .and_then(|v| v.get(z))
@@ -807,53 +827,12 @@ impl Worker {
                     &retained_evidence,
                 )?;
                 return Ok(());
-            } else {
-                let live_cnt = zone_live.iter().filter(|&&b| b).count() as u64;
-                if live_cnt > 0 {
-                    self.stats.zones_scanned_fallback += live_cnt;
-                    self.flush_telemetry();
-                }
             }
-        }
-
-        // 3b. Zero-I/O constant-zone folding for single-key `Emit::GroupBy` (`GROUP BY` / `DISTINCT`).
-        if let crate::plan::Emit::GroupBy { keys, aggs } = self.request.blueprint.emit.clone()
-            && keys.len() == 1
-            && !keys[0].dtype().is_float()
-            && data.preserves_physical_rows()
-            && resolved
-                .index_per_conjunct
-                .iter()
-                .all(|ev| matches!(ev, IndexEvidence::Unknown))
-        {
-            let key_expr = &keys[0];
-            let zone_satisfied: Vec<bool> = (0..nzones)
-                .map(|z| {
-                    zone_live[z]
-                        && crate::scan::ScanAggState::can_pushdown(
-                            !self.has_unsatisfied_conjuncts(&satisfaction)
-                                || (0..self.request.blueprint.conjuncts.len()).all(|c_idx| {
-                                    satisfaction
-                                        .get(c_idx)
-                                        .is_some_and(ConjunctSatisfaction::is_all)
-                                        || resolved
-                                            .satisfied_per_conjunct
-                                            .get(c_idx)
-                                            .and_then(Option::as_ref)
-                                            .is_some_and(|m| z < m.len() && m.value(z))
-                                }),
-                        )
-                })
-                .collect();
-
-            let can_try_fold = zone_satisfied.iter().any(|&b| b)
-                && (self.output.order_buffer().is_none()
-                    || (0..nzones).all(|z| !zone_live[z] || zone_satisfied[z]));
-
-            if can_try_fold {
-                let live_mask = ZoneMask {
-                    live: zone_satisfied.clone(),
-                };
+            ZoneFold::Group {
+                key_expr,
+                aggs,
+                live_mask,
+            } => {
                 let mut io_cx =
                     IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
                 let waker = Waker::noop();
@@ -903,7 +882,7 @@ impl Worker {
                     };
                     let zrows = zr.end.saturating_sub(zr.start);
                     let mut folded_this_zone = None;
-                    if zone_satisfied[z] && zrows > 0 {
+                    if live_mask.live[z] && zrows > 0 {
                         let key_nc = cnt_vals
                             .as_ref()
                             .and_then(|v| v.get(z))
@@ -924,7 +903,7 @@ impl Worker {
                             .iter()
                             .map(|opt| opt.as_ref().and_then(|v| v.get(z)).cloned().flatten())
                             .collect();
-                        if let Some(fin_aggs) = finalize_zone_agg_partials(&aggs, &zone_partials)? {
+                        if let Some(fin_aggs) = finalize_zone_agg_partials(aggs, &zone_partials)? {
                             folded_this_zone = try_fold_constant_zone_group(
                                 zrows,
                                 key_min,
@@ -946,7 +925,7 @@ impl Worker {
                     && (self.output.order_buffer().is_none() || fallback_rows.is_empty())
                 {
                     let batch =
-                        build_zone_folded_group_batch(key_expr.dtype(), &aggs, &folded_rows)?;
+                        build_zone_folded_group_batch(key_expr.dtype(), aggs, &folded_rows)?;
                     if fallback_rows.is_empty() {
                         self.stage_folded_batch(row_range, None, batch)?;
                         return Ok(());
@@ -1035,7 +1014,7 @@ impl Worker {
             // A zone-only range gives row_idx and unnest page guards the wrong
             // origin because live rows still address the entire data plan.
             if !plan_has_multi_child_split(&data)
-                && !self.request.blueprint.is_unnest()
+                && !self.planner.request.blueprint.is_unnest()
                 && !self.emit_depends_on_global_row_idx()
             {
                 for z in 0..bounds.len() {
@@ -1089,26 +1068,247 @@ impl Worker {
         );
         Ok(())
     }
+}
 
-    /// Returns `true` if evaluating single-path `Plan::Indexed` evidence for `c_idx` can either
-    /// falsify or satisfy zones under `any_ancestor_nullable`.
-    ///
-    /// When an enclosing `Plan::Struct` along the path is nullable (`any_ancestor_nullable == true`),
-    /// `satisfy` is always suppressed and `falsify`/`eval_index` are suppressed whenever a `NULL`
-    /// leaf can satisfy the predicate (`null_can_satisfy == true`, e.g. `IS NULL`).
-    pub(super) fn can_use_path_evidence(
+pub(super) struct DeferredPath {
+    c_idx: usize,
+    source: Arc<dyn EvidenceSource>,
+    bounds: ZoneBounds,
+    rows: Range<u64>,
+    plan: EvidencePlan,
+}
+
+impl ResolvedEvidence {
+    fn empty(zones: usize, conjuncts: usize) -> Self {
+        Self {
+            falsified_zones: vec![false; zones],
+            falsified_dynamic: vec![false; zones],
+            satisfied_per_conjunct: vec![None; conjuncts],
+            index_per_conjunct: vec![IndexEvidence::Unknown; conjuncts],
+        }
+    }
+}
+
+impl Worker {
+    /// Apply cheap proofs first. A deferred path carries the exact snapshot and
+    /// index decision that survived this check, even across a prefilter wave.
+    pub(super) fn path_evidence(
         &mut self,
         c_idx: usize,
-        any_ancestor_nullable: bool,
-    ) -> bool {
-        if !any_ancestor_nullable {
-            return true;
-        }
+        state: &mut LeaseState,
+        active_rows: &mut RowSet,
+    ) -> VortexResult<Option<DeferredPath>> {
+        let bp = &self.planner.request.blueprint;
+        let Some((path, _)) = &bp.conjuncts[c_idx].single_path_expr else {
+            return Ok(None);
+        };
+        let Some(leaf) = resolve_path_in_plan(&state.lease.plan, path)? else {
+            return Ok(None);
+        };
+        let Plan::Indexed { data, evidence } = leaf.leaf_plan.as_ref() else {
+            return Ok(None);
+        };
+        let path = path.clone();
         self.refresh_all_dynamic_proofs();
-        if let Some(dp) = self.conjunct_dyn_proofs.get(c_idx).and_then(Option::as_ref) {
-            return !dp.single_path_null_can_satisfy;
+        let generation = self
+            .planner
+            .proofs
+            .get(c_idx)
+            .and_then(Option::as_ref)
+            .map_or(0, |snapshot| snapshot.dyn_gen);
+        if !state
+            .evaluated_col_evidence
+            .insert((c_idx, path, generation))
+        {
+            return Ok(None);
         }
-        !self.request.blueprint.conjuncts[c_idx].single_path_null_can_satisfy
+        let Some(binding) = self.evidence_binding(
+            c_idx,
+            Some((c_idx, leaf.any_ancestor_nullable)),
+            &state.satisfaction,
+        ) else {
+            return Ok(None);
+        };
+        let bounds = evidence.zone_bounds();
+        if bounds.is_empty() {
+            return Ok(None);
+        }
+        let zones = evidence.zone_stat_cost();
+        let mut inline = None;
+        if zones == EvidenceCost::InMemory {
+            let mut result = ResolvedEvidence::empty(
+                bounds.len(),
+                self.planner.request.blueprint.conjuncts.len(),
+            );
+            match self.try_zone_proofs(c_idx, &binding, evidence.as_ref(), &bounds, &mut result)? {
+                Some(true) => {
+                    self.apply_column_evidence(
+                        c_idx,
+                        &bounds,
+                        result,
+                        active_rows,
+                        &mut state.satisfaction,
+                    );
+                    return Ok(None);
+                }
+                Some(false) => inline = Some(result),
+                None => {}
+            }
+        }
+        let Some(plan) = binding.plan_path(
+            zones,
+            |predicate| evidence.index_cost(predicate),
+            || self.estimate_leaf_bytes(data, active_rows, &ColMask::all()),
+            || self.high_latency(data, Some(&state.lease.plan)),
+        ) else {
+            return Ok(None);
+        };
+        let rows = 0..data.row_count();
+        if let Some(mut result) = inline
+            && let Some(index) = self.try_probe_now(evidence.as_ref(), &plan, rows.clone())?
+        {
+            result.index_per_conjunct[c_idx] = index;
+            self.apply_column_evidence(
+                c_idx,
+                &bounds,
+                result,
+                active_rows,
+                &mut state.satisfaction,
+            );
+            return Ok(None);
+        }
+        Ok(Some(DeferredPath {
+            c_idx,
+            source: Arc::clone(evidence),
+            bounds,
+            rows,
+            plan,
+        }))
+    }
+
+    pub(super) fn spawn_path_evidence(&self, path: DeferredPath) -> (PreFilterEvidenceTask, usize) {
+        let DeferredPath {
+            c_idx,
+            source,
+            bounds,
+            rows,
+            plan,
+        } = path;
+        let bytes = plan.deferred_bytes.unwrap_or(0);
+        let mut specs = vec![None; self.planner.request.blueprint.conjuncts.len()];
+        specs[c_idx] = Some(plan);
+        let task = self.evidence_task(source, &bounds, rows, specs);
+        (
+            PreFilterEvidenceTask {
+                c_idx,
+                bounds,
+                task,
+            },
+            bytes,
+        )
+    }
+
+    fn evidence_binding(
+        &self,
+        idx: usize,
+        path: Option<(usize, bool)>,
+        satisfaction: &[ConjunctSatisfaction],
+    ) -> Option<EvidenceBinding> {
+        EvidenceScope::from(path).bind(
+            idx,
+            &self.planner.request.blueprint.conjuncts[idx],
+            self.planner.proofs.get(idx).and_then(Option::as_ref),
+            satisfaction,
+        )
+    }
+
+    fn plan_index(
+        &mut self,
+        idx: usize,
+        binding: EvidenceBinding,
+        source: &Arc<dyn EvidenceSource>,
+        data: &Plan,
+        live_rows: &RowSet,
+    ) -> EvidencePlan {
+        let prepared = if binding.can_prepare {
+            self.planner.get_or_prepare_index(source, idx)
+        } else {
+            None
+        };
+        let (cost, prepared) = match prepared {
+            Some((cost, index)) => (Some(cost), Some(index)),
+            None => (source.index_cost(&binding.predicate), None),
+        };
+        let action = self.index_action(cost, data, None, live_rows, &binding.columns);
+        binding.evaluate(action, prepared)
+    }
+
+    /// None means a proof yielded. Otherwise report whether every zone was falsified.
+    fn try_zone_proofs(
+        &mut self,
+        c_idx: usize,
+        binding: &EvidenceBinding,
+        evidence: &dyn EvidenceSource,
+        bounds: &ZoneBounds,
+        result: &mut ResolvedEvidence,
+    ) -> VortexResult<Option<bool>> {
+        let mut eval = |proof: &crate::compile::evidence::CompiledProof| {
+            let mut io = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+            EvidenceEvaluator::eval_compiled_proof_now(
+                proof,
+                evidence,
+                bounds,
+                &mut io,
+                &mut self.exec_ctx,
+            )
+            .transpose()
+        };
+        if let Some(proof) = &binding.falsify {
+            let Some(mask) = eval(proof)? else {
+                return Ok(None);
+            };
+            for (z, slot) in result
+                .falsified_zones
+                .iter_mut()
+                .enumerate()
+                .take(mask.len())
+            {
+                if mask.value(z) && !*slot {
+                    *slot = true;
+                    result.falsified_dynamic[z] = binding.strength == ProofStrength::Dynamic;
+                }
+            }
+            if result.falsified_zones.iter().all(|&b| b) {
+                return Ok(Some(true));
+            }
+        }
+        if let Some(proof) = &binding.satisfy {
+            let Some(mask) = eval(proof)? else {
+                return Ok(None);
+            };
+            result.satisfied_per_conjunct[c_idx] = Some(mask);
+        }
+        Ok(Some(false))
+    }
+
+    fn try_probe_now(
+        &mut self,
+        evidence: &dyn EvidenceSource,
+        plan: &EvidencePlan,
+        rows: Range<u64>,
+    ) -> VortexResult<Option<IndexEvidence>> {
+        if plan.deferred_bytes.is_some() {
+            return Ok(None);
+        }
+        let Some(probe) = &plan.index else {
+            return Ok(Some(IndexEvidence::Unknown));
+        };
+        let mut io = IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
+        let mut fut = probe.probe(evidence, rows, &mut io);
+        match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(ev) => Ok(Some(plan.strength.restrict(ev?))),
+            Poll::Pending => Ok(None),
+        }
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1123,195 +1323,31 @@ impl Worker {
         only_conjunct: Option<(usize, bool)>,
     ) -> Option<VortexResult<ResolvedEvidence>> {
         self.refresh_all_dynamic_proofs();
-        let nzones = bounds.len();
-        let n_conj = self.request.blueprint.conjuncts.len();
-        let mut falsified_zones = vec![false; nzones];
-        let mut falsified_dynamic = vec![false; nzones];
-        let mut satisfied_per_conjunct = vec![None; n_conj];
-        let mut index_per_conjunct = vec![IndexEvidence::Unknown; n_conj];
-
-        let waker = Waker::noop();
-        let mut task_cx = Context::from_waker(waker);
-
+        let n_conj = self.planner.request.blueprint.conjuncts.len();
+        let mut result = ResolvedEvidence::empty(bounds.len(), n_conj);
         for c_idx in 0..n_conj {
-            if only_conjunct.is_some_and(|(only, _)| only != c_idx) {
+            let Some(binding) = self.evidence_binding(c_idx, only_conjunct, satisfaction) else {
                 continue;
-            }
-            if satisfaction
-                .get(c_idx)
-                .is_some_and(ConjunctSatisfaction::is_all)
+            };
+            match self
+                .try_zone_proofs(c_idx, &binding, evidence.as_ref(), bounds, &mut result)
+                .transpose()?
             {
-                continue;
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(err) => return Some(Err(err)),
             }
-            let conj = &self.request.blueprint.conjuncts[c_idx];
-            let dyn_proof = self.conjunct_dyn_proofs.get(c_idx).and_then(Option::as_ref);
-            let is_dynamic = dyn_proof.is_some();
-            let (eval_expr, falsify_opt, satisfy_opt, roi_cols, allow_index) =
-                if let Some((_, any_ancestor_nullable)) = only_conjunct {
-                    if let Some(dp) = dyn_proof {
-                        let Some(path_expr) = dp.single_path_snap_eval.clone() else {
-                            continue;
-                        };
-                        let allow_falsify =
-                            !any_ancestor_nullable || !dp.single_path_null_can_satisfy;
-                        (
-                            path_expr,
-                            allow_falsify
-                                .then(|| dp.single_path_falsify.clone())
-                                .flatten(),
-                            None,
-                            ColMask::all(),
-                            allow_falsify,
-                        )
-                    } else {
-                        let Some((_, path_expr)) = &conj.single_path_expr else {
-                            continue;
-                        };
-                        let allow_falsify =
-                            !any_ancestor_nullable || !conj.single_path_null_can_satisfy;
-                        let allow_satisfy = !any_ancestor_nullable;
-                        (
-                            path_expr.clone(),
-                            allow_falsify
-                                .then(|| conj.single_path_falsify.clone())
-                                .flatten(),
-                            allow_satisfy
-                                .then(|| conj.single_path_satisfy.clone())
-                                .flatten(),
-                            ColMask::all(),
-                            allow_falsify,
-                        )
-                    }
-                } else if let Some(dp) = dyn_proof {
-                    (
-                        dp.snap_eval.clone(),
-                        dp.falsify_proof.clone(),
-                        None,
-                        conj.filter_cols.clone(),
-                        true,
-                    )
-                } else {
-                    (
-                        conj.eval.clone(),
-                        conj.falsify_proof.clone(),
-                        conj.satisfy_proof.clone(),
-                        conj.filter_cols.clone(),
-                        true,
-                    )
-                };
-
-            if let Some(proof) = &falsify_opt {
-                let mut io_cx =
-                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                match EvidenceEvaluator::eval_compiled_proof_now(
-                    proof,
-                    evidence.as_ref(),
-                    bounds,
-                    &mut io_cx,
-                    &mut self.exec_ctx,
-                ) {
-                    Some(Ok(mask)) => {
-                        for (z, f_slot) in falsified_zones
-                            .iter_mut()
-                            .enumerate()
-                            .take(nzones.min(mask.len()))
-                        {
-                            if mask.value(z) && !*f_slot {
-                                *f_slot = true;
-                                if is_dynamic {
-                                    falsified_dynamic[z] = true;
-                                }
-                            }
-                        }
-                        if falsified_zones.iter().all(|&b| b) {
-                            return Some(Ok(ResolvedEvidence {
-                                falsified_zones,
-                                falsified_dynamic,
-                                satisfied_per_conjunct,
-                                index_per_conjunct,
-                            }));
-                        }
-                    }
-                    Some(Err(e)) => return Some(Err(e)),
-                    None => return None,
-                }
-            }
-
-            if let Some(proof) = &satisfy_opt {
-                let mut io_cx =
-                    IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                match EvidenceEvaluator::eval_compiled_proof_now(
-                    proof,
-                    evidence.as_ref(),
-                    bounds,
-                    &mut io_cx,
-                    &mut self.exec_ctx,
-                ) {
-                    Some(Ok(mask)) => satisfied_per_conjunct[c_idx] = Some(mask),
-                    Some(Err(e)) => return Some(Err(e)),
-                    None => return None,
-                }
-            }
-
-            let downgrade_exact_index = only_conjunct.is_some_and(|(_, anc_null)| anc_null);
-            if allow_index {
-                let prepared_opt = self.get_or_prepare_index(evidence, c_idx);
-                if let Some((cost, prepared)) = prepared_opt {
-                    if self.passes_index_cost_roi_gate(cost, data, None, live_rows, &roi_cols) {
-                        if cost != EvidenceCost::InMemory {
-                            return None;
-                        }
-                        let mut io_cx =
-                            IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                        let mut fut = prepared.eval(row_range.clone(), &mut io_cx);
-                        match fut.as_mut().poll(&mut task_cx) {
-                            Poll::Ready(Ok(ev)) => {
-                                index_per_conjunct[c_idx] = match ev {
-                                    IndexEvidence::Exact(rows) if downgrade_exact_index => {
-                                        IndexEvidence::Candidates(rows)
-                                    }
-                                    other => other,
-                                };
-                            }
-                            Poll::Ready(Err(e)) => return Some(Err(e)),
-                            Poll::Pending => return None,
-                        }
-                    }
-                } else if self.passes_eval_index_roi_gate(
-                    evidence.as_ref(),
-                    &eval_expr,
-                    data,
-                    live_rows,
-                    &roi_cols,
-                ) {
-                    if evidence.index_cost(&eval_expr) != Some(EvidenceCost::InMemory) {
-                        return None;
-                    }
-                    let mut io_cx =
-                        IoCx::new(&self.scheduler, &mut self.io_session, Some(&self.io_scope));
-                    let mut fut = evidence.eval_index(&eval_expr, row_range.clone(), &mut io_cx);
-                    match fut.as_mut().poll(&mut task_cx) {
-                        Poll::Ready(Ok(ev)) => {
-                            index_per_conjunct[c_idx] = match ev {
-                                IndexEvidence::Exact(rows) if downgrade_exact_index => {
-                                    IndexEvidence::Candidates(rows)
-                                }
-                                other => other,
-                            };
-                        }
-                        Poll::Ready(Err(e)) => return Some(Err(e)),
-                        Poll::Pending => return None,
-                    }
-                }
+            // Keep preparation lazy: a falsified span never needs an index.
+            let plan = self.plan_index(c_idx, binding, evidence, data, live_rows);
+            match self
+                .try_probe_now(evidence.as_ref(), &plan, row_range.clone())
+                .transpose()?
+            {
+                Ok(index) => result.index_per_conjunct[c_idx] = index,
+                Err(err) => return Some(Err(err)),
             }
         }
-
-        Some(Ok(ResolvedEvidence {
-            falsified_zones,
-            falsified_dynamic,
-            satisfied_per_conjunct,
-            index_per_conjunct,
-        }))
+        Some(Ok(result))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1327,127 +1363,24 @@ impl Worker {
     ) -> PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>
     {
         self.refresh_all_dynamic_proofs();
-        let blueprint = Arc::clone(&self.request.blueprint);
-        let mut conj_specs = Vec::with_capacity(blueprint.conjuncts.len());
-        for (c_idx, conj) in blueprint.conjuncts.iter().enumerate() {
-            let skip = only_conjunct.is_some_and(|(only, _)| only != c_idx)
-                || satisfaction
-                    .get(c_idx)
-                    .is_some_and(ConjunctSatisfaction::is_all);
-            let roi_cols = if only_conjunct.is_some() {
-                ColMask::all()
-            } else {
-                conj.filter_cols.clone()
-            };
-            let prepared_opt = (!skip)
-                .then(|| self.get_or_prepare_index(&evidence, c_idx))
-                .flatten();
-            let dyn_proof = self.conjunct_dyn_proofs.get(c_idx).and_then(Option::as_ref);
-            let eval_for_roi = if only_conjunct.is_some() {
-                dyn_proof
-                    .and_then(|dp| dp.single_path_snap_eval.as_ref())
-                    .or_else(|| conj.single_path_expr.as_ref().map(|(_, pe)| pe))
-            } else {
-                dyn_proof.map(|dp| &dp.snap_eval).or(Some(&conj.eval))
-            };
-            let (run_idx, prepared_idx) = if let Some((cost, prepared)) = prepared_opt {
-                let passes =
-                    self.passes_index_cost_roi_gate(cost, data, None, live_rows, &roi_cols);
-                (passes, passes.then_some(prepared))
-            } else {
-                let passes = !skip
-                    && eval_for_roi.is_some_and(|pred| {
-                        self.passes_eval_index_roi_gate(
-                            evidence.as_ref(),
-                            pred,
-                            data,
-                            live_rows,
-                            &roi_cols,
-                        )
-                    });
-                (passes, None)
-            };
-            let is_dynamic = dyn_proof.is_some();
-            let skipped_spec = || EvidenceConjunctSpec {
-                eval_expr: conj.eval.clone(),
-                falsify_opt: None,
-                satisfy_opt: None,
-                skip: true,
-                run_idx: false,
-                prepared_idx: None,
-                downgrade_exact_index: false,
-                is_dynamic: false,
-            };
-            if let Some((_, any_ancestor_nullable)) = only_conjunct {
-                if !skip {
-                    if let Some(dp) = dyn_proof {
-                        if let Some(path_expr) = &dp.single_path_snap_eval {
-                            let allow_falsify =
-                                !any_ancestor_nullable || !dp.single_path_null_can_satisfy;
-                            conj_specs.push(EvidenceConjunctSpec {
-                                eval_expr: path_expr.clone(),
-                                falsify_opt: allow_falsify
-                                    .then(|| dp.single_path_falsify.clone())
-                                    .flatten(),
-                                satisfy_opt: None,
-                                skip,
-                                run_idx: run_idx && allow_falsify,
-                                prepared_idx: allow_falsify.then_some(prepared_idx).flatten(),
-                                downgrade_exact_index: any_ancestor_nullable,
-                                is_dynamic: true,
-                            });
-                        } else {
-                            conj_specs.push(skipped_spec());
-                        }
-                    } else if let Some((_, path_expr)) = &conj.single_path_expr {
-                        let allow_falsify =
-                            !any_ancestor_nullable || !conj.single_path_null_can_satisfy;
-                        let allow_satisfy = !any_ancestor_nullable;
-                        conj_specs.push(EvidenceConjunctSpec {
-                            eval_expr: path_expr.clone(),
-                            falsify_opt: allow_falsify
-                                .then(|| conj.single_path_falsify.clone())
-                                .flatten(),
-                            satisfy_opt: allow_satisfy
-                                .then(|| conj.single_path_satisfy.clone())
-                                .flatten(),
-                            skip,
-                            run_idx: run_idx && allow_falsify,
-                            prepared_idx: allow_falsify.then_some(prepared_idx).flatten(),
-                            downgrade_exact_index: any_ancestor_nullable,
-                            is_dynamic: false,
-                        });
-                    } else {
-                        conj_specs.push(skipped_spec());
-                    }
-                } else {
-                    conj_specs.push(skipped_spec());
-                }
-            } else if let Some(dp) = dyn_proof {
-                conj_specs.push(EvidenceConjunctSpec {
-                    eval_expr: dp.snap_eval.clone(),
-                    falsify_opt: dp.falsify_proof.clone(),
-                    satisfy_opt: None,
-                    skip,
-                    run_idx,
-                    prepared_idx,
-                    downgrade_exact_index: false,
-                    is_dynamic: true,
-                });
-            } else {
-                conj_specs.push(EvidenceConjunctSpec {
-                    eval_expr: conj.eval.clone(),
-                    falsify_opt: conj.falsify_proof.clone(),
-                    satisfy_opt: conj.satisfy_proof.clone(),
-                    skip,
-                    run_idx,
-                    prepared_idx,
-                    downgrade_exact_index: false,
-                    is_dynamic,
-                });
-            }
-        }
+        let conj_specs = (0..self.planner.request.blueprint.conjuncts.len())
+            .map(|idx| {
+                let binding = self.evidence_binding(idx, only_conjunct, satisfaction)?;
+                Some(self.plan_index(idx, binding, &evidence, data, live_rows))
+            })
+            .collect();
 
+        self.evidence_task(evidence, bounds, row_range, conj_specs)
+    }
+
+    fn evidence_task(
+        &self,
+        evidence: Arc<dyn EvidenceSource>,
+        bounds: &ZoneBounds,
+        row_range: Range<u64>,
+        conj_specs: Vec<Option<EvidencePlan>>,
+    ) -> PinnedNodeFuture<dyn EvidenceSource, EvidenceTaskArgs, VortexResult<ResolvedEvidence>>
+    {
         let args = EvidenceTaskArgs {
             bounds: bounds.clone(),
             row_range,
@@ -1466,10 +1399,8 @@ impl Worker {
                 let mut exec_ctx = ExecutionCtx::new(a.session.clone());
 
                 for (c_idx, spec) in a.conjuncts.iter().enumerate() {
-                    if spec.skip {
-                        continue;
-                    }
-                    if let Some(proof) = &spec.falsify_opt {
+                    let Some(spec) = spec else { continue };
+                    if let Some(proof) = &spec.falsify {
                         let mask = EvidenceEvaluator::eval_compiled_proof(
                             proof,
                             src,
@@ -1485,7 +1416,7 @@ impl Worker {
                         {
                             if mask.value(z) && !*f_slot {
                                 *f_slot = true;
-                                if spec.is_dynamic {
+                                if spec.strength == ProofStrength::Dynamic {
                                     falsified_dynamic[z] = true;
                                 }
                             }
@@ -1499,7 +1430,7 @@ impl Worker {
                             });
                         }
                     }
-                    if let Some(proof) = &spec.satisfy_opt {
+                    if let Some(proof) = &spec.satisfy {
                         let mask = EvidenceEvaluator::eval_compiled_proof(
                             proof,
                             src,
@@ -1510,19 +1441,9 @@ impl Worker {
                         .await?;
                         satisfied_per_conjunct[c_idx] = Some(mask);
                     }
-                    if spec.run_idx {
-                        let ev = if let Some(prepared) = &spec.prepared_idx {
-                            prepared.eval(a.row_range.clone(), io_cx).await?
-                        } else {
-                            src.eval_index(&spec.eval_expr, a.row_range.clone(), io_cx)
-                                .await?
-                        };
-                        index_per_conjunct[c_idx] = match ev {
-                            IndexEvidence::Exact(rows) if spec.downgrade_exact_index => {
-                                IndexEvidence::Candidates(rows)
-                            }
-                            other => other,
-                        };
+                    if let Some(probe) = &spec.index {
+                        let ev = probe.probe(src, a.row_range.clone(), io_cx).await?;
+                        index_per_conjunct[c_idx] = spec.strength.restrict(ev);
                     }
                 }
 
@@ -1673,9 +1594,10 @@ impl Worker {
     fn estimate_scout_index_bytes(&mut self, evidence: &dyn EvidenceSource) -> usize {
         self.refresh_all_dynamic_proofs();
         let mut total = 0usize;
-        for (c_idx, conj) in self.request.blueprint.conjuncts.iter().enumerate() {
+        for (c_idx, conj) in self.planner.request.blueprint.conjuncts.iter().enumerate() {
             let eval_expr = self
-                .conjunct_dyn_proofs
+                .planner
+                .proofs
                 .get(c_idx)
                 .and_then(Option::as_ref)
                 .map_or(&conj.eval, |dp| &dp.snap_eval);
@@ -1687,64 +1609,26 @@ impl Worker {
         total
     }
 
-    pub(super) fn passes_eval_index_roi_gate(
+    fn high_latency(&self, data: &Plan, fallback_plan: Option<&Plan>) -> bool {
+        WindowedPlan::discover_single_object(data)
+            .or_else(|| fallback_plan.and_then(WindowedPlan::discover_single_object))
+            .and_then(|oid| self.scheduler.latency_profile(oid))
+            .is_some_and(|p| p.is_high_latency())
+    }
+
+    fn index_action(
         &self,
-        evidence: &dyn EvidenceSource,
-        predicate: &BoundExpression,
+        cost: Option<EvidenceCost>,
         data: &Plan,
+        fallback_plan: Option<&Plan>,
         live_rows: &RowSet,
         filter_cols: &ColMask,
-    ) -> bool {
-        self.passes_eval_index_roi_gate_with_fallback(
-            evidence,
-            predicate,
-            data,
-            None,
-            live_rows,
-            filter_cols,
+    ) -> IndexAction {
+        IndexAction::choose(
+            cost,
+            || self.estimate_leaf_bytes(data, live_rows, filter_cols),
+            || self.high_latency(data, fallback_plan),
         )
-    }
-
-    pub(super) fn passes_eval_index_roi_gate_with_fallback(
-        &self,
-        evidence: &dyn EvidenceSource,
-        predicate: &BoundExpression,
-        data: &Plan,
-        fallback_plan: Option<&Plan>,
-        live_rows: &RowSet,
-        filter_cols: &ColMask,
-    ) -> bool {
-        let Some(cost) = evidence.index_cost(predicate) else {
-            return false;
-        };
-        self.passes_index_cost_roi_gate(cost, data, fallback_plan, live_rows, filter_cols)
-    }
-
-    pub(super) fn passes_index_cost_roi_gate(
-        &self,
-        cost: EvidenceCost,
-        data: &Plan,
-        fallback_plan: Option<&Plan>,
-        live_rows: &RowSet,
-        filter_cols: &ColMask,
-    ) -> bool {
-        match cost {
-            EvidenceCost::InMemory => true,
-            EvidenceCost::IoIndex { estimated_bytes } => {
-                let est_leaf_bytes = self.estimate_leaf_bytes(data, live_rows, filter_cols);
-                if est_leaf_bytes == 0 {
-                    return false;
-                }
-                if (estimated_bytes as f64) > (est_leaf_bytes as f64) * IO_INDEX_MAX_COST_RATIO {
-                    return false;
-                }
-                let is_object_store = WindowedPlan::discover_single_object(data)
-                    .or_else(|| fallback_plan.and_then(WindowedPlan::discover_single_object))
-                    .and_then(|oid| self.scheduler.latency_profile(oid))
-                    .is_some_and(|p| p.is_high_latency());
-                !is_object_store || est_leaf_bytes >= OBJECT_STORE_MIN_LEAF_BYTES_FOR_IO_INDEX
-            }
-        }
     }
 
     pub(super) fn estimate_leaf_bytes(
@@ -1768,7 +1652,7 @@ impl Worker {
         );
         if empty_state
             .collect_reads_masked(
-                &self.request.blueprint,
+                &self.planner.request.blueprint,
                 data,
                 live_rows,
                 filter_cols,
@@ -1850,7 +1734,8 @@ impl Worker {
         let nzones = bounds.len();
         let mut falsified_ranges = Vec::new();
         let is_dyn = self
-            .conjunct_dyn_updates
+            .planner
+            .updates
             .get(c_idx)
             .and_then(Option::as_ref)
             .is_some();
@@ -2012,7 +1897,6 @@ impl Worker {
                     let cr = seq.child_row_range(c_idx);
                     let chunk_start = cr.start;
                     let chunk_end = cr.end;
-                    let child_len = chunk_end.saturating_sub(chunk_start);
                     let mut group_end = pos + 1;
                     while group_end < idxs.len() && idxs[group_end] < chunk_end {
                         group_end += 1;
@@ -2026,15 +1910,7 @@ impl Worker {
                         .iter()
                         .map(|s| s.slice_to_window(chunk_start, chunk_end, &shifted))
                         .collect();
-                    let has_row_restriction = shifted.len() < child_len;
-                    let runtime_query = if has_row_restriction
-                        || !sub_sat.iter().all(ConjunctSatisfaction::is_none)
-                        || self.has_any_dynamic_conjunct()
-                    {
-                        Some(self.lazy_scan_query(seq.dtype(), &sub_sat, has_row_restriction))
-                    } else {
-                        None
-                    };
+                    let runtime_query = self.planner.sequence_query(seq.dtype(), &sub_sat, true);
                     let sub_plan = seq.materialize(c_idx, runtime_query.as_deref())?;
                     let global_range = row_range.start.saturating_add(chunk_start)
                         ..row_range.start.saturating_add(chunk_end).min(row_range.end);
@@ -2061,7 +1937,6 @@ impl Worker {
                 let cr = seq.child_row_range(i);
                 let offset = cr.start;
                 let end = cr.end;
-                let child_len = end.saturating_sub(offset);
                 let global_range = if reverse_rows {
                     row_range
                         .start
@@ -2085,15 +1960,7 @@ impl Worker {
                         .iter()
                         .map(|s| s.slice_to_window(offset, end, &shifted))
                         .collect();
-                    let has_row_restriction = shifted.len() < child_len;
-                    let runtime_query = if has_row_restriction
-                        || !sub_sat.iter().all(ConjunctSatisfaction::is_none)
-                        || self.has_any_dynamic_conjunct()
-                    {
-                        Some(self.lazy_scan_query(seq.dtype(), &sub_sat, has_row_restriction))
-                    } else {
-                        None
-                    };
+                    let runtime_query = self.planner.sequence_query(seq.dtype(), &sub_sat, true);
                     let child = seq.materialize(i, runtime_query.as_deref())?;
                     sub_leases.push((global_range, child, shifted, sub_sat));
                 }
@@ -2351,7 +2218,7 @@ impl Worker {
             }
         }
         if !self.output.is_reverse_rows()
-            && self.has_any_dynamic_conjunct()
+            && self.planner.has_any_dynamic_conjunct()
             && evidence.zone_stat_cost() == EvidenceCost::InMemory
         {
             state.lease.lease_evidence.push(RetainedEvidence {

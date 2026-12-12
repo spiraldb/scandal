@@ -281,13 +281,7 @@ impl ScandalUnnestExec {
             self.source.projection(),
             self.source.table_schema().as_ref(),
         );
-        let open_dyn = extract_open_time_dynamic_pruning(
-            self.source.dynamic_filters(),
-            self.source.projection(),
-            self.source.table_schema().as_ref(),
-            self.source.file_int_bounds(),
-            self.source.vortex_session(),
-        );
+        let open_dyn = extract_open_time_dynamic_pruning(self.source.dynamic_filters());
 
         let OpenedPlan {
             root,

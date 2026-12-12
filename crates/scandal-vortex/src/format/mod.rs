@@ -209,26 +209,26 @@ impl LazyNode for VortexFileNode {
 #[derive(Clone, Debug)]
 pub struct VortexScanParams<'a> {
     /// Conjuncts known before the scan started.
-    pub static_conjuncts: &'a [CompiledConjunct],
+    static_conjuncts: &'a [CompiledConjunct],
     /// Conjuncts to prune with at open time.
-    pub open_conjuncts: &'a [CompiledConjunct],
+    open_conjuncts: &'a [CompiledConjunct],
     /// Whether `open_conjuncts` adds dynamic conjuncts to `static_conjuncts`.
-    pub has_open_dynamic_conjuncts: bool,
+    has_open_dynamic_conjuncts: bool,
     /// Columns whose per-zone statistics the plan must carry for dynamic filters.
-    pub dynamic_zone_cols: &'a [FieldId],
+    dynamic_zone_cols: &'a [FieldId],
     /// What to read and evaluate.
-    pub scan_query: Option<Arc<ScanQuery>>,
+    scan_query: Option<Arc<ScanQuery>>,
     /// Preferred rows per morsel.
-    pub target_morsel_rows: Option<u64>,
+    target_morsel_rows: Option<u64>,
     /// Split morsels along the file's natural chunk boundaries.
-    pub prefer_natural_chunks: bool,
+    prefer_natural_chunks: bool,
     /// Keep each zone in its own morsel.
-    pub one_zone_per_morsel: bool,
+    one_zone_per_morsel: bool,
     /// Workers that will scan the plan concurrently; sizes [`VortexFileNode::plan_scan`]'s
     /// shared state, and is ignored when planning dynamic zones.
-    pub expected_workers: usize,
+    expected_workers: usize,
     /// Rows deleted from the file, in file row ordinals, applied to each planned window.
-    pub deletes: Option<&'a Arc<dyn DeleteSource>>,
+    deletes: Option<&'a Arc<dyn DeleteSource>>,
 }
 
 impl<'a> VortexScanParams<'a> {
@@ -239,22 +239,17 @@ impl<'a> VortexScanParams<'a> {
         let (needs, tuning) = (&request.needs, &request.tuning);
         let one_zone_per_morsel =
             needs.zone_order.is_some() || needs.ordered.is_some() || request.index_probes.is_some();
-        let (static_conjuncts, open_conjuncts): (&[CompiledConjunct], &[CompiledConjunct]) =
-            if needs.row_address {
-                (&[], &[])
-            } else {
-                (&request.static_conjuncts, &request.open_conjuncts)
-            };
+        let prune = request.allows_open_pruning();
         Self {
-            static_conjuncts,
-            open_conjuncts,
-            has_open_dynamic_conjuncts: request.has_open_dynamic_conjuncts && !needs.row_address,
+            static_conjuncts: if prune {
+                request.static_conjuncts()
+            } else {
+                &[]
+            },
+            open_conjuncts: if prune { request.open_conjuncts() } else { &[] },
+            has_open_dynamic_conjuncts: prune && request.has_open_dynamic_conjuncts(),
             dynamic_zone_cols: &needs.dynamic_zone_cols,
-            scan_query: Some(
-                request.scan_query.clone().unwrap_or_else(|| {
-                    Arc::new(ScanQuery::from_blueprint(&request.blueprint, dtype))
-                }),
-            ),
+            scan_query: Some(request.query_for(dtype)),
             target_morsel_rows: tuning.target_morsel_rows,
             prefer_natural_chunks: tuning.target_morsel_rows.is_none() && !one_zone_per_morsel,
             one_zone_per_morsel,

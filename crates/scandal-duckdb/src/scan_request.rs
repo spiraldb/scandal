@@ -5,15 +5,13 @@
 //! format plans from.
 //!
 //! DuckDB pushes a projection (or aggregates, or an unnest) and a filter into the scan; `init_global`
-//! compiles them into one [`Blueprint`]. This splits the blueprint's conjuncts into the static ones
-//! and the dynamic ones DuckDB tightens while the query runs (top-N thresholds, join keys), and
-//! states in [`ScanNeeds`] and [`ScanTuning`] how the scan will consume each plan. A `file_row_number` filter becomes
-//! the request's deletes, in file rows.
+//! compiles them into one blueprint. The request derives pruning predicates from it. DuckDB
+//! also identifies columns whose statistics it needs for dynamic filters (top-N thresholds,
+//! join keys). A `file_row_number` filter becomes the request's deletes, in file rows.
 
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal::compile::CompiledConjunct;
 use scandal::format::{ScanNeeds, ScanRequest, ScanTuning};
 use scandal::kernel::RowSet;
 use scandal::plan::DynamicExprUpdates;
@@ -38,28 +36,16 @@ impl GlobalState {
                 .as_ref()
                 .vortex_expect("a V3 scan compiles its blueprint at init"),
         );
-        let is_dynamic =
-            |conjunct: &&CompiledConjunct| DynamicExprUpdates::new(&conjunct.eval).is_some();
-        let static_conjuncts: Arc<[CompiledConjunct]> = blueprint
-            .conjuncts
-            .iter()
-            .filter(|conjunct| !is_dynamic(conjunct))
-            .cloned()
-            .collect();
         let mut dynamic_zone_cols: Vec<FieldId> = blueprint
             .conjuncts
             .iter()
-            .filter(is_dynamic)
+            .filter(|conjunct| DynamicExprUpdates::new(&conjunct.eval).is_some())
             .filter_map(|conjunct| conjunct.filter_cols.indices())
             .flatten()
             .copied()
             .collect();
         dynamic_zone_cols.sort_unstable();
         dynamic_zone_cols.dedup();
-        // Formats prune at open time with every conjunct, the dynamic ones at their values when the
-        // file opens.
-        let open_conjuncts: Arc<[CompiledConjunct]> = Arc::from(blueprint.conjuncts.as_slice());
-        let has_dynamic = static_conjuncts.len() < open_conjuncts.len();
         let needs = ScanNeeds {
             dynamic_zone_cols,
             // `file_row_number` counts rows by their place in the plan, so the plan must cover the
@@ -74,7 +60,6 @@ impl GlobalState {
             ..ScanTuning::default()
         };
         ScanRequest::new(blueprint)
-            .with_pruning(static_conjuncts, open_conjuncts, has_dynamic)
             .with_needs(needs)
             .with_tuning(tuning)
     }

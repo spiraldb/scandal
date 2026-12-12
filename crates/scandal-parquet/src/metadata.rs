@@ -1045,7 +1045,6 @@ pub struct ParquetLazyFileNode {
     row_count: u64,
     exact_rows: bool,
     dtype: DType,
-    conjuncts: Arc<[CompiledConjunct]>,
     session: VortexSession,
     expected_workers: usize,
 }
@@ -1057,10 +1056,9 @@ impl ParquetLazyFileNode {
         loader: ParquetMetadataLoader,
         row_count: u64,
         dtype: DType,
-        conjuncts: Arc<[CompiledConjunct]>,
         session: VortexSession,
     ) -> Self {
-        let mut node = Self::new(loader, row_count, dtype, conjuncts, session);
+        let mut node = Self::new(loader, row_count, dtype, session);
         node.exact_rows = true;
         node
     }
@@ -1071,7 +1069,6 @@ impl ParquetLazyFileNode {
         loader: ParquetMetadataLoader,
         row_count: u64,
         dtype: DType,
-        conjuncts: Arc<[CompiledConjunct]>,
         session: VortexSession,
     ) -> Self {
         Self {
@@ -1082,7 +1079,6 @@ impl ParquetLazyFileNode {
             row_count,
             exact_rows: false,
             dtype,
-            conjuncts,
             session,
             expected_workers: ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
         }
@@ -1098,7 +1094,6 @@ impl ParquetLazyFileNode {
         metadata: Arc<ParquetMetaData>,
         row_count: u64,
         dtype: DType,
-        conjuncts: Arc<[CompiledConjunct]>,
         session: VortexSession,
     ) -> Self {
         Self {
@@ -1109,7 +1104,6 @@ impl ParquetLazyFileNode {
             object_identity: None,
             row_count,
             dtype,
-            conjuncts,
             session,
             expected_workers: ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
         }
@@ -1119,12 +1113,7 @@ impl ParquetLazyFileNode {
     /// length is resolved on expansion with the footer's first read; until then the node reports
     /// zero rows. `dtype` must be the file's schema.
     #[must_use]
-    pub fn with_unknown_len(
-        object_id: ObjectId,
-        dtype: DType,
-        conjuncts: Arc<[CompiledConjunct]>,
-        session: VortexSession,
-    ) -> Self {
+    pub fn with_unknown_len(object_id: ObjectId, dtype: DType, session: VortexSession) -> Self {
         Self {
             object_id,
             loader: None,
@@ -1133,7 +1122,6 @@ impl ParquetLazyFileNode {
             row_count: 0,
             exact_rows: false,
             dtype,
-            conjuncts,
             session,
             expected_workers: ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS,
         }
@@ -1195,6 +1183,13 @@ impl LazyNode for ParquetLazyFileNode {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let query = &*request.query_for(self.dtype());
+        // An enclosing delete mask or row-address consumer needs every file
+        // position. Use the same decision for footer, page and Bloom pruning.
+        let conjuncts = if request.allows_open_pruning() {
+            request.open_conjuncts()
+        } else {
+            &[]
+        };
         let masks = &query.field_masks;
         let (cols, dynamic_zone_cols) = if masks.iter().any(scandal::plan::FieldMask::matches_all) {
             (ColMask::all(), Vec::new())
@@ -1204,7 +1199,7 @@ impl LazyNode for ParquetLazyFileNode {
                     .into_iter()
                     .map(FieldId)
                     .collect();
-            let dynamic_zone_cols = if self.conjuncts.is_empty() {
+            let dynamic_zone_cols = if conjuncts.is_empty() {
                 root_ids.clone()
             } else {
                 Vec::new()
@@ -1238,7 +1233,7 @@ impl LazyNode for ParquetLazyFileNode {
                         Arc::clone(preloaded),
                         None,
                         &cols,
-                        &self.conjuncts,
+                        conjuncts,
                         &[],
                         true,
                         &self.session,
@@ -1247,7 +1242,7 @@ impl LazyNode for ParquetLazyFileNode {
                     .await?
             } else {
                 loader
-                    .load_pruned(&cols, &self.conjuncts, &self.session, &mut sub_io)
+                    .load_pruned(&cols, conjuncts, &self.session, &mut sub_io)
                     .await?
             };
             // A listed file's schema was taken from another file: hold it to that schema.
@@ -1267,8 +1262,9 @@ impl LazyNode for ParquetLazyFileNode {
             ParquetPlanBuilder::new(self.session.clone(), loader.object_id)
                 .with_object_identity_opt(resolved_identity)
                 .with_file_len(loader.file_len)
+                .with_file_deletes(request.deletes.clone())
                 .with_surviving_row_groups(surviving_rgs)
-                .with_conjuncts(self.conjuncts.to_vec())
+                .with_conjuncts(conjuncts.to_vec())
                 .with_projected_cols(cols)
                 .with_dynamic_zone_cols(dynamic_zone_cols)
                 .with_expected_workers(self.expected_workers)

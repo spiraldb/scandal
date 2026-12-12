@@ -191,10 +191,10 @@ impl DuckDbFile {
                 rg,
             )
             .with_object_id(object);
-            if !falsifies(&request.open_conjuncts, &evidence, io, &mut ctx) {
+            if !falsifies(request.open_conjuncts(), &evidence, io, &mut ctx) {
                 surviving.push(rg);
-            } else if request.has_open_dynamic_conjuncts
-                && !falsifies(&request.static_conjuncts, &evidence, io, &mut ctx)
+            } else if request.has_open_dynamic_conjuncts()
+                && !falsifies(request.static_conjuncts(), &evidence, io, &mut ctx)
             {
                 dynamic_pruned += 1;
             } else {
@@ -287,7 +287,7 @@ impl DuckDbFile {
                 Arc::clone(&self.meta_store),
             )
             .with_lazy_row_groups(self.lazy_row_groups);
-            if request.needs.row_address {
+            if !request.allows_open_pruning() {
                 // Row addresses span the whole table, so nothing is pruned at open time.
                 return Ok(FilePlan::new(builder.build()?));
             }

@@ -26,11 +26,10 @@ mod tests {
     use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
     use scandal::compile::Blueprint;
-    use scandal::format::ScanRequest;
+    use scandal::format::{IndexProbeCounters, PrunedZones, ScanNeeds, ScanRequest, ScanTuning};
     use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity};
     use scandal::plan::{
-        DeleteSource, Emit, EvalCx, FieldMask, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet,
-        ScanQuery, bound,
+        DeleteSource, EvalCx, FieldId, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet, bound,
     };
     use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -115,29 +114,17 @@ mod tests {
                 data_plan: Arc::clone(&dummy_plan),
                 delete_source: Some(pruned_del),
             }],
-            Some(999),
         );
-        let expanded = rt.block_on(snap.expand(
-            &ScanRequest::from_query(snap.dtype(), ScanQuery::default())?,
-            &mut io,
-        ))?;
+        let filter = bound::eq(bound::root(dtype.clone()), bound::lit(999_i64));
+        let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))));
+        let expanded = rt.block_on(snap.expand(&request, &mut io))?;
         assert_eq!(expanded.row_count(), 0);
         assert_eq!(pruned_calls.load(Ordering::Relaxed), 0);
 
         // Equality-delete manifest must be rejected cleanly
-        let eq_snap = IcebergSnapshotNode::new(
-            dtype,
-            vec![ManifestContent::EqualityDeletes],
-            Vec::new(),
-            None,
-        );
-        assert!(
-            rt.block_on(eq_snap.expand(
-                &ScanRequest::from_query(eq_snap.dtype(), ScanQuery::default())?,
-                &mut io
-            ))
-            .is_err()
-        );
+        let eq_snap =
+            IcebergSnapshotNode::new(dtype, vec![ManifestContent::EqualityDeletes], Vec::new());
+        assert!(rt.block_on(eq_snap.expand(&request, &mut io)).is_err());
         Ok(())
     }
 
@@ -234,6 +221,12 @@ mod tests {
                 request: &'a scandal::format::ScanRequest,
                 _io: &'a mut IoCx<'_>,
             ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+                assert_eq!(request.needs.finest_zones, [FieldId(0)]);
+                assert_eq!(request.tuning.expected_workers, 7);
+                if let Some(probes) = &request.index_probes {
+                    probes.record_probe();
+                }
+                request.record_pruned(0, 1);
                 let query = &*request.query_for(self.dtype());
                 self.saw_filters
                     .store(query.filters.len(), Ordering::Relaxed);
@@ -262,11 +255,19 @@ mod tests {
 
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let filter = bound::gt(bound::root(dtype.clone()), bound::lit(50_i64));
-        let query = ScanQuery::new(
-            vec![filter],
-            Some(Emit::project_all(&dtype)),
-            vec![FieldMask::All],
-        );
+        let probes = Arc::new(IndexProbeCounters::default());
+        let pruned = Arc::new(PrunedZones::default());
+        let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))))
+            .with_index_probes(Arc::clone(&probes))
+            .with_pruned(Arc::clone(&pruned))
+            .with_needs(ScanNeeds {
+                finest_zones: vec![FieldId(0)],
+                ..ScanNeeds::default()
+            })
+            .with_tuning(ScanTuning {
+                expected_workers: 7,
+                ..ScanTuning::default()
+            });
 
         let pruned_del_calls = Arc::new(AtomicUsize::new(0));
         let f0_filters = Arc::new(AtomicUsize::new(99));
@@ -279,7 +280,7 @@ mod tests {
             dtype.clone(),
             vec![ManifestContent::Data, ManifestContent::Deletes],
             vec![
-                // File 0: min=0..max=50 -> falsified by live `root > 50` in `expand_query` (0 delete I/O!).
+                // File 0: min=0..max=50 -> falsified by live `root > 50` during expansion (0 delete I/O!).
                 DataFileEntry {
                     row_count: 100,
                     min_key: Some(0),
@@ -325,14 +326,12 @@ mod tests {
                     ))),
                 },
             ],
-            None,
         );
 
-        let expanded = rt.block_on(snap.expand(
-            &ScanRequest::from_query(snap.dtype(), query.clone())?,
-            &mut io,
-        ))?;
+        let expanded = rt.block_on(snap.expand(&request, &mut io))?;
         assert_eq!(expanded.row_count(), 200);
+        assert_eq!(probes.snapshot().probes, 2);
+        assert_eq!(pruned.dynamic_zones(), 2);
         assert_eq!(pruned_del_calls.load(Ordering::Relaxed), 0);
         assert_eq!(f0_filters.load(Ordering::Relaxed), 99); // never expanded!
         assert_eq!(f1_filters.load(Ordering::Relaxed), 1);
@@ -357,15 +356,8 @@ mod tests {
                     vec![100],
                 )))),
             }],
-            None,
         );
-        assert!(
-            rt.block_on(bad_oob_snap.expand(
-                &ScanRequest::from_query(bad_oob_snap.dtype(), query.clone())?,
-                &mut io
-            ))
-            .is_err()
-        );
+        assert!(rt.block_on(bad_oob_snap.expand(&request, &mut io)).is_err());
 
         // Pre-compacted `data_plan` (`50 != entry.row_count 100`) beneath positional deletes must error!
         let bad_compacted_snap = IcebergSnapshotNode::new(
@@ -384,14 +376,10 @@ mod tests {
                     vec![1],
                 )))),
             }],
-            None,
         );
         assert!(
-            rt.block_on(bad_compacted_snap.expand(
-                &ScanRequest::from_query(bad_compacted_snap.dtype(), query)?,
-                &mut io
-            ))
-            .is_err()
+            rt.block_on(bad_compacted_snap.expand(&request, &mut io))
+                .is_err()
         );
         Ok(())
     }
@@ -525,13 +513,9 @@ mod tests {
                 data_plan: Arc::clone(&base_leaf),
                 delete_source: Some(Arc::new(chained_ok)),
             }],
-            None,
         );
-        let q_all = ScanQuery::new(vec![], None, vec![FieldMask::All]);
-        let exp_ok = rt.block_on(snap_identified.expand(
-            &ScanRequest::from_query(snap_identified.dtype(), q_all.clone())?,
-            &mut io,
-        ))?;
+        let request = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        let exp_ok = rt.block_on(snap_identified.expand(&request, &mut io))?;
         let Plan::Concat { children: c_ok, .. } = exp_ok.as_ref() else {
             vortex_bail!("expected Plan::Concat");
         };
@@ -547,12 +531,8 @@ mod tests {
                 data_plan: base_leaf,
                 delete_source: Some(Arc::new(chained_fail_closed)),
             }],
-            None,
         );
-        let exp_unident = rt.block_on(snap_unident.expand(
-            &ScanRequest::from_query(snap_unident.dtype(), q_all)?,
-            &mut io,
-        ))?;
+        let exp_unident = rt.block_on(snap_unident.expand(&request, &mut io))?;
         let Plan::Concat {
             children: c_unident,
             ..

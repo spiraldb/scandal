@@ -232,26 +232,17 @@ impl VortexQueryPlan {
     #[must_use]
     pub fn from_blueprint(blueprint: Arc<Blueprint>, root_dtype: &DType) -> Self {
         let mut base_query = ScanQuery::from_blueprint(&blueprint, root_dtype);
-        if blueprint
-            .conjuncts
-            .iter()
-            .any(|c| DynamicExprUpdates::new(&c.eval).is_some())
+        // A constant snapshot has no field references. Keep its live input
+        // visible to layout lowering so later generations still have evidence.
+        for ((filter, conjunct), updates) in base_query
+            .filters
+            .iter_mut()
+            .zip(&blueprint.conjuncts)
+            .zip(blueprint.dyn_updates().iter())
         {
-            let filters = blueprint
-                .conjuncts
-                .iter()
-                .map(|c| {
-                    let snapped = Blueprint::snapshot_dynamic_expr(&c.eval);
-                    if DynamicExprUpdates::new(&c.eval).is_some()
-                        && snapped.is::<vortex_array::scalar_fn::builtin::literal::Literal>()
-                    {
-                        c.eval.clone()
-                    } else {
-                        snapped
-                    }
-                })
-                .collect();
-            base_query = base_query.with_filters(filters);
+            if updates.is_some() && filter.is::<Literal>() {
+                *filter = conjunct.eval.clone();
+            }
         }
         let scan_query = Arc::new(base_query);
         let uses_zone_aggregates = blueprint.uses_zone_aggregates();
@@ -391,13 +382,8 @@ impl VortexQueryPlan {
         let has_external_row_restriction =
             window.is_some() || !matches!(selection, SelectionDeletes::KeepAll);
         let effective_query = runtime_query.unwrap_or_else(|| Arc::clone(&self.scan_query));
-        let final_query = if has_external_row_restriction && !effective_query.has_opaque_filters {
-            Arc::new(
-                effective_query
-                    .as_ref()
-                    .clone()
-                    .with_has_opaque_filters(true),
-            )
+        let final_query = if has_external_row_restriction {
+            Arc::new(Arc::unwrap_or_clone(effective_query).with_row_restriction())
         } else {
             effective_query
         };

@@ -1,0 +1,212 @@
+//! Incremental planning state. Its inputs are the query, metadata and dynamic
+//! generations. No frontier, worker, scheduler or pending operation is needed.
+
+use rustc_hash::FxHashMap;
+use std::sync::Arc;
+use vortex_array::ExecutionCtx;
+use vortex_array::dtype::DType;
+use vortex_array::expr::BoundExpression;
+use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_expr::bound::lit as bound_lit;
+use vortex_session::VortexSession;
+
+use crate::compile::blueprint::ResidualConjuncts;
+use crate::compile::{Blueprint, EvidenceEvaluator};
+use crate::format::ScanRequest;
+use crate::plan::{
+    ConjunctSatisfaction, DynamicExprUpdates, EvidenceCost, EvidenceSource, PinnedArcKey,
+    PreparedIndex, ScanQuery,
+};
+
+use super::CachedDynamicProofs;
+use super::expansion::ChildQuery;
+
+type PreparedKey = (PinnedArcKey<dyn EvidenceSource>, usize);
+type Prepared = (EvidenceCost, Arc<dyn PreparedIndex>);
+
+/// One independent cursor over a scan's query. Reuse is local to the driver
+/// advancing it, so dynamic snapshot changes require no global coordination.
+pub(in crate::scan) struct Planner {
+    pub(in crate::scan) request: Arc<ScanRequest>,
+    pub(in crate::scan) updates: Arc<[Option<DynamicExprUpdates>]>,
+    pub(in crate::scan) proofs: Vec<Option<CachedDynamicProofs>>,
+    cached_lazy_query: Option<(DType, Vec<Option<u64>>, Arc<ScanQuery>)>,
+    /// Prepared static indexes live only for this cursor.
+    prepared_indexes: FxHashMap<PreparedKey, Option<Prepared>>,
+}
+
+impl Planner {
+    const MAX_PREPARED: usize = 256;
+
+    pub(in crate::scan) fn new(
+        request: Arc<ScanRequest>,
+        session: &VortexSession,
+        ctx: &mut ExecutionCtx,
+    ) -> Self {
+        let updates = Arc::clone(request.blueprint.dyn_updates());
+        let mut planner = Self {
+            request,
+            proofs: vec![None; updates.len()],
+            updates,
+            cached_lazy_query: None,
+            prepared_indexes: FxHashMap::default(),
+        };
+        planner.refresh(session, ctx, |_, _| {});
+        planner
+    }
+
+    #[inline]
+    pub(in crate::scan) fn has_any_dynamic_conjunct(&self) -> bool {
+        self.updates.iter().any(Option::is_some)
+    }
+
+    pub(in crate::scan) fn current_dyn_gens_vec(&self) -> Vec<Option<u64>> {
+        self.updates
+            .iter()
+            .map(|opt| opt.as_ref().map(DynamicExprUpdates::version))
+            .collect()
+    }
+
+    pub(in crate::scan) fn current_dyn_gens_arc(&self) -> Option<Arc<[Option<u64>]>> {
+        if !self.has_any_dynamic_conjunct() {
+            return None;
+        }
+        Some(Arc::from(self.current_dyn_gens_vec()))
+    }
+
+    pub(in crate::scan) fn refresh(
+        &mut self,
+        session: &VortexSession,
+        ctx: &mut ExecutionCtx,
+        mut changed: impl FnMut(usize, u64),
+    ) {
+        if !self.has_any_dynamic_conjunct() {
+            return;
+        }
+        let compile_falsify = |expr: &BoundExpression, session: &VortexSession| {
+            if let Some(sc) = expr.as_opt::<Literal>()
+                && let Some(b) = sc.as_bool_opt()
+            {
+                return match b.value() {
+                    Some(true) => None,
+                    Some(false) | None => Some(bound_lit(true)),
+                };
+            }
+            EvidenceEvaluator::compile_falsify_with_session(expr, session)
+        };
+        for (c_idx, upd_opt) in self.updates.iter().enumerate() {
+            let Some(upd) = upd_opt.as_ref() else {
+                continue;
+            };
+            let cur_gen = upd.version();
+            if self
+                .proofs
+                .get(c_idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|p| p.dyn_gen == cur_gen)
+            {
+                continue;
+            }
+            changed(c_idx, cur_gen);
+            self.proofs[c_idx] = Some(CachedDynamicProofs::snapshot(
+                &self.request.blueprint.conjuncts[c_idx],
+                cur_gen,
+                ctx,
+                |expr| compile_falsify(expr, session),
+            ));
+        }
+    }
+
+    pub(in crate::scan) fn get_or_prepare_index(
+        &mut self,
+        evidence: &Arc<dyn EvidenceSource>,
+        c_idx: usize,
+    ) -> Option<Prepared> {
+        let key = (PinnedArcKey::new(Arc::clone(evidence)), c_idx);
+        if let Some(cached) = self.prepared_indexes.get(&key) {
+            return cached.clone();
+        }
+        let prepared = self
+            .request
+            .blueprint
+            .conjuncts
+            .get(c_idx)
+            .and_then(|conj| evidence.prepare_index(conj))
+            .map(|(cost, idx)| (cost, Arc::from(idx)));
+        // A pinned source can own a whole file. Bound the working set even
+        // on a long sequence of distinct sources.
+        if self.prepared_indexes.len() >= Self::MAX_PREPARED {
+            self.prepared_indexes.clear();
+        }
+        self.prepared_indexes.insert(key, prepared.clone());
+        prepared
+    }
+
+    pub(in crate::scan) fn residuals<'a>(
+        &'a self,
+        proofs: &'a [ConjunctSatisfaction],
+    ) -> ResidualConjuncts<'a> {
+        self.request.blueprint.residuals(proofs).live(&self.updates)
+    }
+
+    pub(in crate::scan) fn expired(&self, idx: usize, proof: &ConjunctSatisfaction) -> bool {
+        matches!(proof, ConjunctSatisfaction::AllAtGen(_))
+            && !proof.covers_at(|| {
+                self.updates
+                    .get(idx)?
+                    .as_ref()
+                    .map(DynamicExprUpdates::version)
+            })
+    }
+
+    pub(in crate::scan) fn sequence_query(
+        &mut self,
+        dtype: &DType,
+        proofs: &[ConjunctSatisfaction],
+        restricted: bool,
+    ) -> Option<Arc<ScanQuery>> {
+        match ChildQuery::choose(proofs, restricted, || self.has_any_dynamic_conjunct()) {
+            ChildQuery::Inherit => None,
+            ChildQuery::Rebind { restricted } => {
+                Some(self.lazy_scan_query(dtype, proofs, restricted))
+            }
+        }
+    }
+
+    pub(in crate::scan) fn lazy_scan_query(
+        &mut self,
+        lazy_dtype: &DType,
+        satisfaction: &[ConjunctSatisfaction],
+        has_row_restriction: bool,
+    ) -> Arc<crate::plan::ScanQuery> {
+        let has_row_restriction = has_row_restriction
+            || satisfaction
+                .iter()
+                .any(|proof| matches!(proof, ConjunctSatisfaction::Partial(_)));
+        let cur_gens = if self.has_any_dynamic_conjunct() {
+            self.current_dyn_gens_vec()
+        } else {
+            Vec::new()
+        };
+        let residuals = self
+            .request
+            .blueprint
+            .residuals(satisfaction)
+            .snapshot(&cur_gens);
+        let base = if let Some((cached_dt, cached_gens, cached_q)) = &self.cached_lazy_query
+            && cached_dt == lazy_dtype
+            && cached_gens == &cur_gens
+        {
+            Arc::clone(cached_q)
+        } else {
+            let built = Arc::new(self.request.expansion_query(lazy_dtype));
+            self.cached_lazy_query =
+                Some((lazy_dtype.clone(), cur_gens.clone(), Arc::clone(&built)));
+            built
+        };
+        let blueprint = &self.request.blueprint;
+        residuals.lazy_query(base, has_row_restriction, |idx| {
+            Blueprint::snapshot_dynamic_expr(&blueprint.conjuncts[idx].eval)
+        })
+    }
+}

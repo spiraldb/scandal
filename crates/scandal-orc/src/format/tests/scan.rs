@@ -3,13 +3,14 @@
 
 use std::sync::Arc;
 
-use scandal::compile::{Blueprint, CompiledConjunct};
+use scandal::compile::Blueprint;
 use scandal::format::{ScanNeeds, ScanRequest};
 use scandal::plan::LazyNode;
-use scandal::plan::{ColMask, FieldId, bound};
+use scandal::plan::{ColMask, CompareOperator, FieldId, bound, col, dynamic};
 use vortex_array::ArrayRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
@@ -107,14 +108,21 @@ fn plan_refuting_every_stride_scans_nothing() -> VortexResult<()> {
 fn dynamic_pruning_is_counted_and_row_addresses_disable_pruning() -> VortexResult<()> {
     let fixture = Fixture::new(columns(Nulls::None))?;
     let file = fixture.open()?;
-    let bp = blueprint(file.as_ref(), Some(15_000))?;
-    let open: Arc<[CompiledConjunct]> = Arc::from(bp.conjuncts.as_slice());
-    let dynamic = ScanRequest::new(Arc::clone(&bp)).with_pruning(Arc::from([]), open, true);
-    let plan = fixture.plan(file.as_ref(), &dynamic)?;
+    let filter = dynamic(
+        CompareOperator::Gte,
+        || Scalar::from(15_000_i64).into_value(),
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        true,
+        col("id"),
+    )
+    .bind(file.dtype())?;
+    let bp = Arc::new(Blueprint::project_all(file.dtype(), Some(filter)));
+    let request = ScanRequest::new(Arc::clone(&bp));
+    let plan = fixture.plan(file.as_ref(), &request)?;
     assert_eq!(plan.plan.row_count(), (ROWS - 10_000) as u64);
     assert_eq!(plan.dynamic_zones_pruned, 1);
 
-    let addressed = ScanRequest::new(Arc::clone(&bp)).with_needs(ScanNeeds {
+    let addressed = request.with_needs(ScanNeeds {
         row_address: true,
         ..ScanNeeds::default()
     });

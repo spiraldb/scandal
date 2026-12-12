@@ -1,22 +1,25 @@
 //! Membership clauses: the `col = lit`, `col IN (...)` and same-column `OR` shapes a membership
 //! index (a Bloom filter, say) can refute.
 
+use vortex_array::dtype::{DType, FieldName};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_functions::list_contains::{InList, ListContains, PreparedSet};
 
-use crate::plan::{
-    BooleanOperator, BoundExpression, CompareOperator, FieldId, FieldMaskOps, FloatOrder,
-};
+use crate::plan::{BooleanOperator, BoundExpression, CompareOperator, FieldId, FloatOrder};
+
+type NamedField = (FieldName, DType);
 
 /// A conjunct requiring top-level column `column` to equal one of `literals`, which are never
 /// null and never empty.
 #[derive(Clone, Debug)]
 pub struct MembershipClause {
-    /// The column the clause constrains.
+    /// The ordinal in the predicate binding, which may differ from file order.
     pub column: FieldId,
+    named_field: Option<NamedField>,
     /// How float literals compare to stored values.
     pub float_order: FloatOrder,
     /// The values the column must take one of.
@@ -24,6 +27,19 @@ pub struct MembershipClause {
 }
 
 impl MembershipClause {
+    /// Resolve a named field in a physical schema. A scalar root has no file identity,
+    /// and a cast may change the representation hashed by a membership index.
+    #[must_use]
+    pub fn resolve_column(&self, file: &DType) -> Option<FieldId> {
+        let (name, expected) = self.named_field.as_ref()?;
+        let fields = file.as_struct_fields_opt()?;
+        let index = fields.find(name)?;
+        let dtype = fields.field_by_index(index)?;
+        dtype
+            .eq_ignore_nullability(expected)
+            .then_some(FieldId(index))
+    }
+
     /// Every membership clause `predicate` implies, taken from its top-level `AND`s.
     #[must_use]
     pub fn extract_all(predicate: &BoundExpression) -> Vec<Self> {
@@ -62,12 +78,13 @@ impl MembershipClause {
                 (expr.child(0), expr.child(1)),
                 (expr.child(1), expr.child(0)),
             ] {
-                if let Some(column) = top_column(col_side)
+                if let Some((column, named_field)) = top_column(col_side)
                     && let Some(lit_val) = lit_side.as_opt::<Literal>()
                     && !lit_val.is_null()
                 {
                     return Some(Self {
                         column,
+                        named_field,
                         float_order,
                         literals: vec![lit_val.clone()],
                     });
@@ -91,10 +108,11 @@ impl MembershipClause {
             && let Some(elems) = list_sc.elements()
             && !elems.is_empty()
             && elems.iter().all(|s| !s.is_null())
-            && let Some(column) = top_column(needle_child)
+            && let Some((column, named_field)) = top_column(needle_child)
         {
             return Some(Self {
                 column,
+                named_field,
                 float_order: compare_mode.float_order(),
                 literals: elems,
             });
@@ -104,46 +122,47 @@ impl MembershipClause {
 
     /// `lhs OR rhs` where every leaf is a membership clause on one column with one float order.
     fn same_column_or(lhs: &BoundExpression, rhs: &BoundExpression) -> Option<Self> {
-        let mut literals = Vec::new();
         let mut target = None;
-        Self::or_leaves(lhs, &mut target, &mut literals)?;
-        Self::or_leaves(rhs, &mut target, &mut literals)?;
-        let (column, float_order) = target?;
-        Some(Self {
-            column,
-            float_order,
-            literals,
-        })
+        Self::or_leaves(lhs, &mut target)?;
+        Self::or_leaves(rhs, &mut target)?;
+        target
     }
 
-    fn or_leaves(
-        expr: &BoundExpression,
-        target: &mut Option<(FieldId, FloatOrder)>,
-        literals: &mut Vec<Scalar>,
-    ) -> Option<()> {
+    fn or_leaves(expr: &BoundExpression, target: &mut Option<Self>) -> Option<()> {
         if let Some(clause) = Self::single(expr) {
-            match *target {
-                None => *target = Some((clause.column, clause.float_order)),
-                Some((c, fo)) if c == clause.column && fo == clause.float_order => {}
-                Some(_) => return None,
+            if let Some(first) = target {
+                if first.column != clause.column
+                    || first.named_field != clause.named_field
+                    || first.float_order != clause.float_order
+                {
+                    return None;
+                }
+                first.literals.extend(clause.literals);
+            } else {
+                *target = Some(clause);
             }
-            literals.extend(clause.literals);
             return Some(());
         }
         if expr.as_opt::<Boolean>() == Some(&BooleanOperator::Or) && expr.children().len() == 2 {
-            Self::or_leaves(expr.child(0), target, literals)?;
-            return Self::or_leaves(expr.child(1), target, literals);
+            Self::or_leaves(expr.child(0), target)?;
+            return Self::or_leaves(expr.child(1), target);
         }
         None
     }
 }
 
 /// The top-level column `expr` reads, when it is a plain reference to one.
-fn top_column(expr: &BoundExpression) -> Option<FieldId> {
-    FieldMaskOps::pure_field_path(expr)
-        .is_some_and(|fp| fp.parts().len() <= 1)
-        .then(|| FieldMaskOps::top_field_id(expr))
-        .flatten()
+fn top_column(expr: &BoundExpression) -> Option<(FieldId, Option<NamedField>)> {
+    if expr.is_root() {
+        return Some((FieldId(0), None));
+    }
+    let name = expr.as_opt::<GetItem>()?;
+    let root = expr.children().first()?;
+    if !root.is_root() {
+        return None;
+    }
+    let index = root.dtype().as_struct_fields_opt()?.find(name)?;
+    Some((FieldId(index), Some((name.clone(), expr.dtype().clone()))))
 }
 
 #[cfg(test)]

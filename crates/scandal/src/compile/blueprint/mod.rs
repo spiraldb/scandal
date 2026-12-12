@@ -4,6 +4,8 @@ mod dict_projection;
 mod dynamic;
 pub mod eq_set;
 mod intervals;
+mod residual;
+pub(crate) use residual::ResidualConjuncts;
 #[cfg(test)]
 mod tests;
 
@@ -330,7 +332,7 @@ impl Blueprint {
         }
     }
 
-    fn compile_single_conjunct(
+    pub(crate) fn compile_single_conjunct(
         eval: BoundExpression,
         filter_cols: ColMask,
         session: Option<&VortexSession>,

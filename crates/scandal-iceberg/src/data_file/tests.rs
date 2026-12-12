@@ -272,7 +272,7 @@ fn manifest_pruned_file_reads_neither_data_nor_deletes() -> VortexResult<()> {
     let planned = store.plan(&file, &req)?;
     assert!(matches!(planned.plan.as_ref(), Plan::Empty { .. }));
     assert_eq!(
-        store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?,
+        store.scan_ids(planned.plan, Arc::clone(req.blueprint()))?,
         Vec::<i64>::new()
     );
     assert_eq!((store.gets(data), store.gets(dv_obj)), (0, 0));
@@ -316,7 +316,7 @@ fn puffin_dv_deletes_match_brute_force_past_pruned_row_groups() -> VortexResult<
         let dv_obj = store.put(dv_spec.clone(), Bytes::from(puffin.clone()));
         let req = request(&dtype, min_id);
         let planned = store.plan(&file, &req)?;
-        let got = store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?;
+        let got = store.scan_ids(planned.plan, Arc::clone(req.blueprint()))?;
         let expected: Vec<i64> = (min_id..ROWS).filter(|id| id % 7 != 0).collect();
         assert_eq!(got, expected, "min_id = {min_id}");
         // The vector is parsed once per data file, so only the first query reads it.
@@ -365,7 +365,7 @@ fn puffin_dv_file_still_prunes_row_groups() -> VortexResult<()> {
         let planned = store.plan(file, &req)?;
         // Only the last row group (rows 750..1000) can hold `id >= 800`.
         assert_eq!(planned.plan.row_count(), ROW_GROUP_ROWS as u64);
-        let got = store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?;
+        let got = store.scan_ids(planned.plan, Arc::clone(req.blueprint()))?;
         let expected: Vec<i64> = (800..ROWS)
             .filter(|&id| !(std::ptr::eq(file, &with_dv) && id == 900))
             .collect();
@@ -467,7 +467,7 @@ fn positional_deletes_match_brute_force() -> VortexResult<()> {
     store.put(data_spec(&bytes), bytes);
     let req = request(&dtype, 300);
     let planned = store.plan(&file, &req)?;
-    let got = store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?;
+    let got = store.scan_ids(planned.plan, Arc::clone(req.blueprint()))?;
     let expected: Vec<i64> = (300..ROWS)
         .filter(|&id| !deleted.contains(&(id as u64)))
         .collect();
@@ -664,7 +664,7 @@ fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
     // The pruned file, and the kept file's two row groups below 500.
     assert_eq!(planned.static_zones_pruned, 3);
     assert_eq!(
-        store.scan_ids(planned.plan, Arc::clone(&req.blueprint))?,
+        store.scan_ids(planned.plan, Arc::clone(req.blueprint()))?,
         (500..ROWS).collect::<Vec<_>>()
     );
     assert!(store.gets(kept_obj) > 0);

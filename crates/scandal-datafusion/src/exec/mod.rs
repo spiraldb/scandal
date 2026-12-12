@@ -30,7 +30,7 @@ use scandal::format::{
     OrderedScanHint, PrunedZones, ScanNeeds, ScanRequest, ScanTuning, ZoneOrderHint,
 };
 use scandal::io::{IoIntent, IoLimits, IoScheduler};
-use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan, ScanQuery};
+use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, IoCx, Plan};
 use scandal::scan::{OrderMode, Scan};
 use scandal::{ScanKvCache, ScanOptions};
 use scandal_tokio::SharedIoPump;
@@ -41,8 +41,8 @@ use vortex_session::VortexSession;
 
 use crate::expr::{
     OpenTimeDynamicPruning, PushedPredicate, TranslatedFilter, contains_dynamic_filter,
-    convert_dynamic_filter_to_vortex, extract_dynamic_field_ids,
-    extract_open_time_dynamic_pruning_opts, remap_physical_expr_to_table, translate_physical_expr,
+    convert_dynamic_filter_to_vortex, extract_dynamic_field_ids, extract_open_time_dynamic_pruning,
+    remap_physical_expr_to_table, translate_physical_expr,
 };
 use crate::provider::{
     ScandalStorage, ScandalTable, ScandalTableConfig, build_schema_statistics,
@@ -59,7 +59,6 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use announce::infer_plan_dtype;
 use announce::*;
 use open_file::FilePlanner;
 pub use shared::ScandalExecTelemetry;
@@ -92,7 +91,6 @@ type CompileBlueprint<'a> =
 /// Only a regular stream can consume a directory whose parts have no row offsets yet.
 enum PlanConsumer<'a> {
     Stream,
-    Parts,
     Custom(&'a CompileBlueprint<'a>),
 }
 
@@ -106,6 +104,9 @@ pub(crate) struct OpenedPlan {
     /// The request the parts were planned for, which the scan runs: its blueprint, needs, tuning and
     /// pruned-zone counter.
     pub(crate) request: Arc<ScanRequest>,
+    /// Inputs to the custom compiler, including live predicates. Only needed
+    /// while rebinding a heterogeneous table's remaining physical types.
+    pub(crate) predicates: Vec<PushedPredicate>,
     /// The columns the plan opened.
     pub(crate) open_cols: ColMask,
     pub(crate) scheduler: Arc<IoScheduler>,
@@ -270,7 +271,7 @@ impl ScandalExec {
         self
     }
 
-    /// Attaches exact non-null integer `[min, max]` bounds per column to elide tautological runtime bounds.
+    /// Attaches exact non-null integer `[min, max]` bounds per column for scan statistics.
     #[must_use]
     pub fn with_file_int_bounds(mut self, bounds: Arc<FxHashMap<FieldId, (i64, i64)>>) -> Self {
         self.file_int_bounds = bounds;
@@ -639,12 +640,6 @@ impl ScandalExec {
         &self.dynamic_filters
     }
 
-    /// Exact non-null integer `[min, max]` file bounds per table column, if cached.
-    #[must_use]
-    pub(crate) const fn file_int_bounds(&self) -> &Arc<FxHashMap<FieldId, (i64, i64)>> {
-        &self.file_int_bounds
-    }
-
     /// Clones this `ScandalExec` over the full `table_schema` (`0..N`) with `pushed_predicates`
     /// and `dynamic_filters` (in `table_schema` coordinates), used by [`ScandalUnnestExec`](crate::ScandalUnnestExec).
     #[must_use]
@@ -714,6 +709,7 @@ impl ScandalExec {
 
     /// Plans the table for one scan, attaching per-zone statistics for `extra_zone_cols` and
     /// optionally using 1-zone morsels.
+    #[cfg(test)]
     pub(crate) async fn open_plan_with_zone_cols(
         &self,
         extra_zone_cols: &[FieldId],
@@ -724,14 +720,13 @@ impl ScandalExec {
             &[],
             one_zone_per_morsel,
             &OpenTimeDynamicPruning::default(),
-            PlanConsumer::Parts,
+            PlanConsumer::Stream,
         )
         .await
     }
 
     /// Plans the table for one scan of a blueprint `compile_bp` compiles (e.g. `Emit::GroupBy`
-    /// or `Emit::Unnest`), forwarding `ScanQuery` into Vortex layout lowerers and
-    /// `extra_dict_cols` into Parquet dict pushdown.
+    /// or `Emit::Unnest`), forwarding `extra_dict_cols` into Parquet dict pushdown.
     pub(crate) async fn open_plan_for_custom_blueprint<F>(
         &self,
         extra_zone_cols: &[FieldId],
@@ -763,7 +758,7 @@ impl ScandalExec {
     ) -> DFResult<OpenedPlan> {
         let custom_compile_bp = match consumer {
             PlanConsumer::Custom(compile) => Some(compile),
-            PlanConsumer::Parts | PlanConsumer::Stream => None,
+            PlanConsumer::Stream => None,
         };
         let mut zone_cols = extra_zone_cols.to_vec();
         if let Some((sort_col, _)) = self.zone_sort_order
@@ -833,110 +828,32 @@ impl ScandalExec {
         let is_static_unmasked = custom_compile_bp.is_none()
             && all_preds.len() == self.pushed_predicates.len()
             && self.nested_field_masks.is_none();
-        let mut blueprint = if let Some(compile_fn) = custom_compile_bp {
-            compile_fn(&schema_fallback_dtype, &all_preds)?
-        } else if is_static_unmasked {
+        let compile = |dtype: &DType| -> DFResult<Arc<Blueprint>> {
+            if let Some(compile_fn) = custom_compile_bp {
+                return compile_fn(dtype, &all_preds);
+            }
+            let filter =
+                PushedPredicate::bind_conjunction(&all_preds, dtype).map_err(vortex_to_df_err)?;
+            let compiled = if let Some(ref masks) = self.nested_field_masks {
+                Blueprint::compile_masks(dtype, filter, masks)
+            } else {
+                Blueprint::compile(dtype, filter, proj_mask.clone())
+            }
+            .map_err(vortex_to_df_err)?;
+            Ok(Arc::new(compiled.with_skip_unselective_dynamic(true)))
+        };
+        let blueprint = if is_static_unmasked {
             if let Some(cached) = self.cached_static_blueprint.get() {
                 Arc::clone(cached)
             } else {
-                let initial_filter =
-                    PushedPredicate::bind_conjunction(&all_preds, &schema_fallback_dtype)
-                        .map_err(vortex_to_df_err)?;
-                let compiled = Arc::new(
-                    Blueprint::compile(&schema_fallback_dtype, initial_filter, proj_mask.clone())
-                        .map_err(vortex_to_df_err)?
-                        .with_skip_unselective_dynamic(true),
-                );
+                let compiled = compile(&schema_fallback_dtype)?;
                 let _ = self.cached_static_blueprint.set(Arc::clone(&compiled));
                 compiled
             }
         } else {
-            let initial_filter =
-                PushedPredicate::bind_conjunction(&all_preds, &schema_fallback_dtype)
-                    .map_err(vortex_to_df_err)?;
-            if let Some(ref masks) = self.nested_field_masks {
-                Arc::new(
-                    Blueprint::compile_masks(&schema_fallback_dtype, initial_filter, masks)
-                        .map_err(vortex_to_df_err)?
-                        .with_skip_unselective_dynamic(true),
-                )
-            } else {
-                Arc::new(
-                    Blueprint::compile(&schema_fallback_dtype, initial_filter, proj_mask.clone())
-                        .map_err(vortex_to_df_err)?
-                        .with_skip_unselective_dynamic(true),
-                )
-            }
+            compile(&schema_fallback_dtype)?
         };
 
-        let static_bp = if is_static_unmasked {
-            Arc::clone(&blueprint)
-        } else if let Some(compile_fn) = custom_compile_bp {
-            if all_preds.len() == self.pushed_predicates.len() && self.nested_field_masks.is_none()
-            {
-                Arc::clone(&blueprint)
-            } else {
-                compile_fn(&schema_fallback_dtype, &self.pushed_predicates)?
-            }
-        } else if self.nested_field_masks.is_none() {
-            if let Some(cached) = self.cached_static_blueprint.get() {
-                Arc::clone(cached)
-            } else {
-                let static_filter = PushedPredicate::bind_conjunction(
-                    &self.pushed_predicates,
-                    &schema_fallback_dtype,
-                )
-                .map_err(vortex_to_df_err)?;
-                let compiled = Arc::new(
-                    Blueprint::compile(&schema_fallback_dtype, static_filter, proj_mask.clone())
-                        .map_err(vortex_to_df_err)?
-                        .with_skip_unselective_dynamic(true),
-                );
-                let _ = self.cached_static_blueprint.set(Arc::clone(&compiled));
-                compiled
-            }
-        } else {
-            let static_filter =
-                PushedPredicate::bind_conjunction(&self.pushed_predicates, &schema_fallback_dtype)
-                    .map_err(vortex_to_df_err)?;
-            Arc::new(
-                Blueprint::compile(&schema_fallback_dtype, static_filter, proj_mask.clone())
-                    .map_err(vortex_to_df_err)?,
-            )
-        };
-        let open_pruning_bp: Arc<Blueprint> = if open_dyn.predicates.is_empty() {
-            Arc::clone(&static_bp)
-        } else {
-            let mut merged_preds = self.pushed_predicates.clone();
-            for p in &open_dyn.predicates {
-                if !merged_preds.contains(p) {
-                    merged_preds.push(p.clone());
-                }
-            }
-            if let Some(compile_fn) = custom_compile_bp {
-                compile_fn(&schema_fallback_dtype, &merged_preds)
-                    .unwrap_or_else(|_| Arc::clone(&blueprint))
-            } else {
-                let rebound_res =
-                    PushedPredicate::bind_conjunction(&merged_preds, &schema_fallback_dtype)
-                        .and_then(|f| {
-                            if let Some(ref masks) = self.nested_field_masks {
-                                Blueprint::compile_masks(&schema_fallback_dtype, f, masks)
-                            } else {
-                                Blueprint::compile(&schema_fallback_dtype, f, proj_mask.clone())
-                            }
-                        });
-                match rebound_res {
-                    Ok(compiled) => Arc::new(compiled),
-                    Err(_) => Arc::clone(&blueprint),
-                }
-            }
-        };
-        let scan_query = Arc::new(ScanQuery::from_blueprint(
-            &blueprint,
-            &schema_fallback_dtype,
-        ));
-        let has_open_dyn_preds = !open_dyn.predicates.is_empty();
         let pruned = Arc::new(PrunedZones::default());
 
         let mut open_cols = blueprint.masks.total_cols.clone();
@@ -1013,6 +930,7 @@ impl ScandalExec {
                 root: empty_plan,
                 lazy_scouts_per_worker: None,
                 parts: Vec::new(),
+                predicates: all_preds,
                 request: Arc::new(ScanRequest::new(blueprint).with_pruned(pruned)),
                 open_cols,
                 scheduler,
@@ -1021,14 +939,9 @@ impl ScandalExec {
             });
         }
 
-        let mut file_request = ScanRequest::new(Arc::clone(&blueprint))
-            .with_pruned(Arc::clone(&pruned))
-            .with_pruning(
-                Arc::from(static_bp.conjuncts.as_slice()),
-                Arc::from(open_pruning_bp.conjuncts.as_slice()),
-                has_open_dyn_preds,
-            )
-            .with_scan_query(Arc::clone(&scan_query))
+        let mut file_request = ScanRequest::new(blueprint)
+            .with_pruned(pruned)
+            .with_table_dtype(schema_fallback_dtype.clone())
             .with_needs(ScanNeeds {
                 dynamic_zone_cols: zone_cols.clone(),
                 finest_zones: Vec::new(),
@@ -1091,6 +1004,7 @@ impl ScandalExec {
             return Ok(OpenedPlan {
                 root: Arc::clone(self.table.plan()),
                 parts: Vec::new(),
+                predicates: all_preds,
                 request: file_request,
                 open_cols,
                 scheduler,
@@ -1121,7 +1035,7 @@ impl ScandalExec {
         };
         let fallback_dtype = all_file_plans
             .first()
-            .and_then(|p| infer_plan_dtype(p).ok())
+            .map(|p| p.dtype().clone())
             .unwrap_or_else(|| schema_fallback_dtype.clone());
         let mut live_file_plans: Vec<Arc<Plan>> = all_file_plans
             .into_iter()
@@ -1140,7 +1054,7 @@ impl ScandalExec {
             let total_plan_rows: u64 = live_file_plans.iter().map(|p| p.row_count()).sum();
             let dtype = live_file_plans
                 .first()
-                .and_then(|p| infer_plan_dtype(p).ok())
+                .map(|p| p.dtype().clone())
                 .unwrap_or(fallback_dtype);
             let children = if is_ordered_scan {
                 flatten_multi_file_morsels(live_file_plans, false)
@@ -1159,29 +1073,19 @@ impl ScandalExec {
             })
         };
 
-        if let Ok(actual_dtype) = infer_plan_dtype(&root_plan)
-            && actual_dtype != schema_fallback_dtype
-        {
-            if let Some(compile_fn) = custom_compile_bp {
-                blueprint = compile_fn(&actual_dtype, &all_preds)?;
-            } else {
-                let rebound_filter = PushedPredicate::bind_conjunction(&all_preds, &actual_dtype)
-                    .map_err(vortex_to_df_err)?;
-                blueprint = if let Some(ref masks) = self.nested_field_masks {
-                    Arc::new(
-                        Blueprint::compile_masks(&actual_dtype, rebound_filter, masks)
-                            .map_err(vortex_to_df_err)?
-                            .with_skip_unselective_dynamic(true),
-                    )
-                } else {
-                    Arc::new(
-                        Blueprint::compile(&actual_dtype, rebound_filter, proj_mask)
-                            .map_err(vortex_to_df_err)?
-                            .with_skip_unselective_dynamic(true),
-                    )
-                };
-            }
-        }
+        // A file can expose a different physical type from the table schema.
+        // Rebind the same query once, keeping the request's execution bindings.
+        let actual_dtype = root_plan.dtype();
+        let request = if *actual_dtype != schema_fallback_dtype {
+            Arc::new(
+                (*file_request)
+                    .clone()
+                    .with_blueprint(compile(actual_dtype)?)
+                    .with_table_dtype(actual_dtype.clone()),
+            )
+        } else {
+            file_request
+        };
 
         if let Some((sort_col, sort_opts)) = self.zone_sort_order {
             root_plan =
@@ -1189,16 +1093,9 @@ impl ScandalExec {
                     .await;
         }
 
-        // The scan runs the request the parts were planned for, recompiled when the plan's
-        // type turned out to differ, so a node it expands late sees the same needs and tuning and counts
-        // its pruned zones in the same place.
-        let request = if Arc::ptr_eq(&blueprint, &file_request.blueprint) {
-            file_request
-        } else {
-            Arc::new((*file_request).clone().with_blueprint(blueprint))
-        };
         Ok(OpenedPlan {
             root: root_plan,
+            predicates: all_preds,
             lazy_scouts_per_worker: None,
             parts,
             request,
@@ -1215,28 +1112,7 @@ impl ScandalExec {
             &self.projection,
             self.table_schema.as_ref(),
         );
-        let has_runtime_bloom =
-            self.runtime_bloom.is_some() || self.config.vortex_bloom_index.is_some();
-        let raw_open_dyn = extract_open_time_dynamic_pruning_opts(
-            &self.dynamic_filters,
-            &self.projection,
-            self.table_schema.as_ref(),
-            &self.file_int_bounds,
-            &self.vortex_session,
-            !has_runtime_bloom,
-        );
-        // When `RuntimeBloomFilterPushdown` is active, preserve static / `[min, max]` open-time
-        // range bounds from `raw_open_dyn` while deferring discrete-set / `IN`-list conjuncts to
-        // runtime `Worker` -> two-factor Bloom ROI gate -> `EvidenceSource::eval_index`.
-        let open_dyn = if has_runtime_bloom && !raw_open_dyn.always_false {
-            OpenTimeDynamicPruning {
-                predicates: raw_open_dyn.predicates,
-                always_false: false,
-                has_unresolved: true,
-            }
-        } else {
-            raw_open_dyn
-        };
+        let open_dyn = extract_open_time_dynamic_pruning(&self.dynamic_filters);
         let OpenedPlan {
             root: root_plan,
             request,
@@ -1266,7 +1142,7 @@ impl ScandalExec {
         let should_cloud_prefetch_all = should_announce
             && is_cloud_coalesced
             && !open_dyn.has_unresolved
-            && request.blueprint.conjuncts.is_empty()
+            && request.blueprint().conjuncts.is_empty()
             && self.config.runtime.is_none()
             && self.config.segment_budget_bytes.is_none();
         let announce_scope = if should_announce {

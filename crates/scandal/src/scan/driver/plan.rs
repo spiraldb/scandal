@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::format::{IndexProbeCounters, KeepOpened, Layout, ScanRequest};
+use crate::format::{IndexProbeCounters, KeepOpened, Layout, ScanRequest, ScanSpec};
 use crate::io::IoScheduler;
 use crate::plan::{Emit, Plan, PlanSequence, RowDomain, SeekGranularity};
 use crate::scan::compute::expr_contains_row_idx;
@@ -22,7 +22,7 @@ use super::{OrderMode, PriorityOrder, ReversedPlanSequence, Scan};
 #[derive(Clone, Debug)]
 pub struct ScanPlan {
     shape: ScanShape,
-    request: ScanRequest,
+    spec: ScanSpec,
     probe_indexes: bool,
 }
 
@@ -74,14 +74,12 @@ impl Layout {
             }
             // The order buffer must see every physical ordinal, even in a
             // fully refuted zone. Keep the zone until its skip can be reported.
-            request.needs.row_address = true;
+            request.spec.needs.row_address = true;
         }
-        request.pruned = None;
-        request.keep_opened = None;
-        let probe_indexes = request.index_probes.take().is_some();
+        let probe_indexes = request.index_probes.is_some();
         Ok(ScanPlan {
             shape: ScanShape::new(Arc::clone(self.root()), order_mode),
-            request,
+            spec: request.spec,
             probe_indexes,
         })
     }
@@ -127,7 +125,7 @@ impl ScanPlan {
     }
 
     fn bind(&self, scheduler: Arc<IoScheduler>, keep: Option<Arc<dyn KeepOpened>>) -> Scan {
-        let mut request = self.request.clone();
+        let mut request = self.spec.clone().bind();
         request.keep_opened = keep;
         request.index_probes = self
             .probe_indexes

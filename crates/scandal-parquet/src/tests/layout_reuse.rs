@@ -1,6 +1,7 @@
 //! Reusing opened metadata must preserve neither a query's pruning nor a host's object ids.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use arrow_array::{Int64Array, RecordBatch};
 use bytes::Bytes;
@@ -10,16 +11,18 @@ use scandal::compile::Blueprint;
 use scandal::format::{Directory, ScanRequest};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
-use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, bound};
+use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
 use scandal::scan::{OrderMode, Progress, Scan};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::run_sans_io;
 use crate::metadata::pq_err;
-use crate::{ParquetFile, ParquetSession};
+use crate::{ParquetFile, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
 
 fn write_file() -> VortexResult<Bytes> {
     let keys = Int64Array::from_iter_values(0..128);
@@ -129,6 +132,34 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
     let id_b = b.register(spec.clone());
     assert_ne!(id_a, id_b);
 
+    // Direct trees have no Layout::plan call to set positional requirements.
+    // Rejecting the first three groups must still advance the ordered buffer.
+    let direct = ParquetLazyFileNode::new_exact(
+        ParquetMetadataLoader::new(
+            id_a,
+            spec.len.ok_or_else(|| vortex_err!("missing file size"))?,
+        ),
+        128,
+        dtype.clone(),
+        ParquetSession::new(),
+    );
+    let filter = bound::gt_eq(bound::col("k", dtype.clone()), bound::lit(99_i64));
+    let bp = Blueprint::compile(
+        &dtype,
+        Some(filter),
+        ColMask::from_indices(vec![FieldId(0)]),
+    )?;
+    let scan = Scan::open_with_scheduler(
+        Arc::new(Plan::Lazy(Arc::new(direct))),
+        ScanRequest::new(Arc::new(bp)),
+        Arc::clone(&a),
+        OrderMode::RowOrdered,
+    );
+    assert_eq!(
+        collect(&scan, id_a, &spec, &bytes)?,
+        (99..128).collect::<Vec<_>>()
+    );
+
     let first = early.start(Arc::clone(&a));
     let second = late.start(Arc::clone(&b));
     let cancelled = early.start(Arc::clone(&b));
@@ -141,6 +172,32 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         collect(&first, id_a, &spec, &bytes)?,
         (3..=35).map(|k| k * 7).collect::<Vec<_>>()
     );
+
+    // A proof compiled at 5 must not discard groups needed on a later
+    // execution. Each execution uses the bound current at expansion time.
+    let limit = Arc::new(AtomicI64::new(5));
+    let value = Arc::clone(&limit);
+    let filter = dynamic(
+        CompareOperator::Lt,
+        move || Scalar::from(value.load(Ordering::Relaxed)).into_value(),
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        true,
+        col("k"),
+    )
+    .bind(&dtype)?;
+    let bp = Blueprint::compile(
+        &dtype,
+        Some(filter),
+        ColMask::from_indices(vec![FieldId(0)]),
+    )?;
+    let live = layout.plan(ScanRequest::new(Arc::new(bp)), OrderMode::Unordered)?;
+    for (scheduler, id, cutoff) in [(&a, id_a, 120), (&b, id_b, 10), (&a, id_a, 85)] {
+        let scan = live.start(Arc::clone(scheduler));
+        limit.store(cutoff, Ordering::Relaxed);
+        let mut actual = collect(&scan, id, &spec, &bytes)?;
+        actual.sort_unstable();
+        assert_eq!(actual, (0..cutoff).collect::<Vec<_>>());
+    }
 
     // Unordered scans can discard entire row groups during file expansion.
     let early = query(3, 35, FieldId(1), OrderMode::Unordered)?;

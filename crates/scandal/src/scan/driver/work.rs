@@ -15,7 +15,7 @@ use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoScheduler, IoScope};
 use crate::kernel::LateMatCostGate;
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
-use crate::plan::{Chunking, DynamicExprUpdates, Plan, ScanQuery};
+use crate::plan::Chunking;
 use crate::scan::frontier::Frontier;
 use crate::scan::steal::StealPool;
 use crate::scan::worker::SharedDictFilterCache;
@@ -30,7 +30,6 @@ pub(in crate::scan) struct Work {
     pub(in crate::scan) session: VortexSession,
     pub(in crate::scan) canonical_slots: Arc<CanonicalSlots>,
     pub(in crate::scan) dict_filter_cache: SharedDictFilterCache,
-    pub(in crate::scan) conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]>,
     pub(in crate::scan) ewma: Arc<ConjunctEwmaTable>,
     pub(in crate::scan) telemetry: Arc<SharedScanTelemetry>,
     pub(in crate::scan) cancelled: Arc<AtomicBool>,
@@ -53,12 +52,6 @@ impl Work {
         output: OutputControl,
     ) -> Self {
         let io_scope = Arc::new(scheduler.scope());
-        let conjunct_dyn_updates: Arc<[Option<DynamicExprUpdates>]> = request
-            .blueprint
-            .conjuncts
-            .iter()
-            .map(|c| DynamicExprUpdates::new(&c.eval))
-            .collect();
         Self {
             frontier,
             steal_pool: StealPool::new(),
@@ -67,7 +60,6 @@ impl Work {
             session: crate::scan::worker::WORKER_SESSION.clone(),
             canonical_slots: Arc::new(CanonicalSlots::new()),
             dict_filter_cache: Arc::new(crate::scan::compute::ShardedDictFilterCache::new()),
-            conjunct_dyn_updates,
             ewma: Arc::new(ConjunctEwmaTable::new()),
             telemetry: Arc::new(SharedScanTelemetry::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -84,19 +76,7 @@ impl Work {
     }
 
     /// Replace evaluation and lazy lowering atomically before attaching workers.
-    pub(super) fn rebind(&mut self, root: &Plan, blueprint: Blueprint) {
-        let blueprint = Arc::new(blueprint);
-        self.conjunct_dyn_updates = blueprint
-            .conjuncts
-            .iter()
-            .map(|c| DynamicExprUpdates::new(&c.eval))
-            .collect();
-        let mut request = (*self.request).clone().with_blueprint(blueprint);
-        if let Some(parent) = &self.request.scan_query {
-            let mut query = ScanQuery::from_blueprint(&request.blueprint, root.dtype());
-            query.inherit_restrictions(parent);
-            request.scan_query = Some(Arc::new(query));
-        }
-        self.request = Arc::new(request);
+    pub(super) fn rebind(&mut self, blueprint: Blueprint) {
+        self.request = Arc::new((*self.request).clone().with_blueprint(Arc::new(blueprint)));
     }
 }
