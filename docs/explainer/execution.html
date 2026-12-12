@@ -3,77 +3,133 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>Workers share the work, filter first, and decode last · The ScanDAL Explainer</title>
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Incremental query optimization · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
-<style>
-/* Chapter figure CSS: scoped under #fig-<slug>, --sp-* tokens and styles.css classes only, no colour literals. */
-#fig-morsel-sim rect[data-cell], #fig-lease-phases rect[data-cell] { fill: var(--sp-surface-raised); stroke: var(--sp-edge); stroke-width: 1; }
-#fig-lease-phases .fig-legend, #fig-morsel-sim .fig-legend { min-height: 1.5rem; }
-</style>
 </head>
 <body data-chapter="execution">
 <a class="skip-link" href="#main">Skip to content</a>
 <div id="sp-topbar"></div>
 <main id="main" class="page">
   <header class="chapter-head">
-    <p class="eyebrow">Chapter 5</p>
-    <h1>Workers share the work, filter first, and decode last</h1>
-    <p class="lede">After planning, the scan is a tree of surviving row ranges. This chapter follows that tree through the workers: how they divide it without a coordinator, how each keeps enough reads in flight to hide the storage’s latency, and how each range is decoded filter columns first.</p>
+    <p class="eyebrow"><a href="index.html#part-2">Part II — Planning a scan</a> · Chapter 7</p>
+    <h1>Incremental query optimization</h1>
+    <p class="lede">We can bind a predicate long before we know which files we’ll have to read. Quite often the best way to find out is to start the scan. ScanDAL keeps enough information about each pending decision to reconsider it as we learn more about the input.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
-
   <section class="prose">
-    <p>Three habits make a scan slow after planning has done its job. Split a file into sixteen static partitions, and the slowest one sets the query’s wall time while fifteen cores wait. Decode every projected column before filtering, and Q6 decodes four columns for each of its <span class="num" data-num="q6.rows_kept">1,146,880</span> surviving rows, though only about <span class="num" data-num="q6.rows_out_pct">1.9%</span> of the file’s rows reach the sum. Read one piece of work, wait for it, decode it, then ask for the next, and a <span class="num" data-num="method.ttfb_ms">50</span> ms first byte is paid once per round, in series. ScanDAL answers each with one rule. Any idle worker can take any work. A filter column is decoded before the columns it might spare. And a worker keeps as many bytes in flight as the storage needs to stay busy.</p>
 
-    <h2 id="morsels">A unit of work is a piece of the plan, sized by the medium</h2>
-    <p>Other engines hand out <a class="term" data-term="morsel" href="glossary.html#g-morsel">morsels</a>, fixed counts of rows. Here the unit of work is a piece of the <a class="term" data-term="plan" href="glossary.html#g-plan">plan</a>, and the format decides where pieces start and end. When a worker claims a piece, the rows still alive in it become a <a class="term" data-term="lease" href="glossary.html#g-lease">lease</a>: a row range that one worker will decode. The right size depends on what a request costs. On object storage a request costs as much as reading megabytes (<a href="io.html#coalesce">chapter 6</a>), so leases are large and their reads merge. On a local drive a request costs microseconds, so leases are small and decoding spreads over every core.</p>
-    <p>A <a class="term" data-term="worker" href="glossary.html#g-worker">worker</a> is the state one thread drives: the leases it has in progress and the reads it has issued for them. Each partition of the engine holds one worker over the same scan. Workers never message each other; they share one <a class="term" data-term="frontier" href="glossary.html#g-frontier">queue of work</a>.</p>
+    <h2 id="events">Partial knowledge of the input</h2>
+    <p>This revenue query restricts US shipments of more than ten units to customers listed in a second table, <code>chosen</code>. ScanDAL can apply the shipment filters while the query engine builds the set of customer IDs.</p>
+    <pre><code>SELECT SUM(o.price * o.quantity)
+FROM orders o
+WHERE o.country = 'US' AND o.quantity &gt; 10
+  AND EXISTS (
+    SELECT 1 FROM chosen c
+    WHERE c.customer_id = o.customer_id
+  )</code></pre>
+    <p>File H contains only UK shipments. File P contains eight rows in four two-row blocks. Three rows pass both predicates on <code>orders</code>.</p>
+    <pre><code>Block   Position   Customer   Price × quantity
+  B         2         10         350 × 15 =  5,250
+  B         3         30         450 × 30 = 13,500
+  C         5         10         500 × 20 = 10,000</code></pre>
+    <p>In this example the complete set contains only customer 30. The engine publishes it at 24 ms. Until publication, all three rows remain eligible. The times illustrate one schedule.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Time</th><th>New information</th><th>Effect on outstanding work</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Time">0 ms</td><td data-th="New information">Query and snapshot</td><td data-th="Effect on outstanding work">The bound query needs the manifest to locate its inputs.</td></tr>
+          <tr><td data-th="Time">2 ms</td><td data-th="New information">Partition bounds</td><td data-th="Effect on outstanding work">The manifest excludes H without a file read.</td></tr>
+          <tr><td data-th="Time">5 ms</td><td data-th="New information">P’s location and size</td><td data-th="Effect on outstanding work">The format offers a footer read to discover P’s structure and statistics.</td></tr>
+          <tr><td data-th="Time">12 ms</td><td data-th="New information">Footer statistics</td><td data-th="Effect on outstanding work">A fails with <code>MAX(quantity) = 8</code>. Both rows in B pass the shipment filters. The join is still pending.</td></tr>
+          <tr><td data-th="Time">15 ms</td><td data-th="New information">Page index</td><td data-th="Effect on outstanding work">The reader can map price selections to ranges. The scan waits for the selection.</td></tr>
+          <tr><td data-th="Time">18 ms</td><td data-th="New information">Dictionary contents</td><td data-th="Effect on outstanding work">The dictionary test selects the US code. The scan requests codes, quantities and customer IDs.</td></tr>
+          <tr><td data-th="Time">20 ms</td><td data-th="New information">Actual masks</td><td data-th="Effect on outstanding work">Only position 5 survives in C. D needs no prices.</td></tr>
+          <tr><td data-th="Time">24 ms</td><td data-th="New information">Complete join filter</td><td data-th="Effect on outstanding work">Only customer 30 qualifies. Of the pending prices at 2, 3 and 5, only 3 remains necessary.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>At 12 ms both rows in B pass the shipment tests. That suffices to use B’s stored product sum of 18,750 in the <a href="why.html#revenue">query without the join</a>. Here the customer restriction still applies. When the set closes, it excludes customer 10’s contribution of 5,250 from B as well as the 10,000 from C. Only position 3 contributes, giving <strong>13,500</strong>.</p>
 
-    <h2 id="worker">A worker keeps a window of reads in flight, sized to the pipe</h2>
-    <p>A lease with three filters and a projection needs up to four rounds of reads. Run one lease at a time, and each round’s first-byte wait is paid while the CPU sits idle, then the CPU decodes while the network sits idle. The fix is the one TCP uses. To keep a pipe busy, keep <em>bandwidth × delay</em> bytes outstanding, the <a class="term" data-term="bdp" href="glossary.html#g-bdp">bandwidth-delay product</a>. Keep less and the pipe idles; keep more and memory fills with bytes nobody is decoding yet.</p>
-    <p>So a worker runs several leases at once. One is the lease whose rows are needed next. Behind it, the worker claims further leases and issues their reads until the bytes pending reach its <a class="term" data-term="run-ahead" href="glossary.html#g-run-ahead">run-ahead window</a>. The window is capped by a fair share of the scan’s memory and starts at zero under a row <code>LIMIT</code>. It grows when the worker stalls on I/O and shrinks when decoding falls behind. The worker does not decode on threads of its own: it hands each CPU step to the host, and starts the next reads before the current decode (<a href="interface.html#pull">chapter 3</a>).</p>
+    <h3 id="alternatives">Eager and deferred reads</h3>
+    <p>For C the planner can ask the format for the cost of reading both prices immediately or wait for the shipment tests to narrow the selection. It can also tell the scheduler the range that an early read needs. The scheduler may include that range in another transfer if the extra bytes cost less than a dependent read. Announcing a possible range commits no I/O.</p>
+    <p>For each decision we record both the facts it relies on and the inputs that can change its cost. We want to hear about a tighter bound even if it leaves our original choice perfectly legal. In this simplified sketch the decision owns the dependency list and the plan owns the expression.</p>
+    <pre><code>struct Decision {
+    region: RegionId,
+    requires: Dependencies,
+    legal: Alternatives,
+    fallback: Action,
+}</code></pre>
+    <p>If D shares a pending read with C, an empty selection in D can shorten the read without changing C’s predicate. A larger memory grant can make the read affordable without changing either selection. Before committing the operation, the scheduler checks that its dependencies still hold and that the grant still covers the resulting request.</p>
+  </section>
+  <section class="prose">
+    <h2 id="morsels">A plan without the filter</h2>
+    <p>If ScanDAL never receives a key set, it can return the three candidate rows with their customer IDs, prices and quantities. The engine performs the membership test and computes the sum. The optimizer can remove that membership test only if the scan guarantees it evaluates <code>EXISTS</code> exactly.</p>
+    <p>C contains two shipments, five units to the UK and twenty to the US. Testing these conditions is useful whether or not the key set arrives. The worker can start with that computation while the decision about prices remains open.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Step</th><th>For C</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Step">Bind</td><td data-th="For C">Bind <code>customer_id</code> for the join, <code>country</code> and <code>quantity</code> for the filter, and <code>price * quantity</code> for the sum.</td></tr>
+          <tr><td data-th="Step">Propagate</td><td data-th="For C">Values of <code>quantity</code> range from 5 to 20. Neither pass nor fail is certain.</td></tr>
+          <tr><td data-th="Step">Enumerate</td><td data-th="For C">Read prices now, filter first, or wait for the join keys.</td></tr>
+          <tr><td data-th="Step">Price</td><td data-th="For C">Compare bytes still avoidable, decode cost and exposed waits.</td></tr>
+          <tr><td data-th="Step">Admit</td><td data-th="For C">Reserve a request slot and bytes for the chosen operation. Queue it with its dependencies.</td></tr>
+          <tr><td data-th="Step">Revalidate</td><td data-th="For C">Before submission, check demand, coverage, generation and the grant again.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The planner compiles the product and filters once. After the comparisons, C’s alternatives concern just one price. A decision to wait for the key set can therefore save at most eight bytes in the packed layout, and possibly less if another transfer already covers that range.</p>
 
-    <h2 id="frontier">Idle workers share one queue and take ready work first</h2>
-    <p>All workers draw from one shared queue. An idle worker first takes a lease that a peer claimed ahead but has not reached, and only one whose bytes have already arrived, so it never waits on another worker’s reads. Failing that, it splits the largest stretch of unclaimed work in two and takes the upper half. The two moves do different jobs. A split moves <em>future</em> work cheaply, before any bytes are read. Taking a ready lease moves <em>present</em> work, so a slow worker’s run-ahead never strands bytes. That is the whole of <a class="term" data-term="work-stealing" href="glossary.html#g-work-stealing">work stealing</a> here.</p>
+    <h3 id="timing">The timing of a proof</h3>
+    <p>The <a href="interface.html#bytes">price at position 5</a> occupies [64, 72). In each schedule the planned submission is at 24 ms, the read takes 10 ms and decoding takes 3 ms. Publication of the complete key set {30} excludes position 5. The arrival time determines how much work ScanDAL can still avoid.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Publication</th><th>Action</th><th>Work saved</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Publication">23 ms</td><td data-th="Action">Withdraw pending price demand for C.</td><td data-th="Work saved">The read and the decode if nobody else needs the bytes.</td></tr>
+          <tr><td data-th="Publication">29 ms</td><td data-th="Action">Detach C from the submitted read and retire its completion.</td><td data-th="Work saved">The decode. Budget for the transfer remains committed.</td></tr>
+          <tr><td data-th="Publication">38 ms</td><td data-th="Action">Apply membership before accepting the row into the sum.</td><td data-th="Work saved">Neither read nor decode. The sum still excludes 500 × 20.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>All three schedules return 13,500. If position 5 reaches the engine before publication, the engine’s membership test rejects it. Until that test is resolved, the product of 10,000 has to remain distinguishable from the contributions of other customers.</p>
+    <p>Publishing {30} brings the price requests for B and C back to the planner. We needn’t revisit A or D, since we’ve already excluded them independently of the join. Increasing the memory grant brings back a different set of decisions, those waiting for space. Neither event requires recompiling the query.</p>
+  </section>
+  <section class="prose">
+    <h2 id="worker">The cost of a Bloom filter</h2>
+    <p>One of the slightly awkward things about optimizing I/O is that we often have to perform I/O to find out which I/O we can avoid. For <code>customer_id = 1234</code>, a Bloom filter already in memory is cheap to probe. Fetching it from the same object store as the data can cost almost as much as reading the data itself.</p>
+    <p>Here the filter takes 12 ms to fetch and rules out a 15 ms data read one time in four. With nothing else to do, probing first costs <strong>12 + 0.75 × 15 = 23.25 ms</strong> on average. We’re better off reading the data directly.</p>
+    <p>If the next slot for a data read opens in 20 ms and we have spare capacity for the smaller probe, we can get the answer in time to use that slot for something else. We still pay for the probe, but the consumer no longer waits for it.</p>
   </section>
 
-  <figure class="fig" id="fig-morsel-sim" data-fig="5.1" data-h="330" data-h-sm="420" data-illustrative>
-    <div class="fig-controls" role="group" aria-label="Scheduling controls">
-      <div class="seg" role="radiogroup" aria-label="Scheduling">
-        <button type="button" role="radio" aria-checked="true" data-value="frontier">Shared queue</button>
-        <button type="button" role="radio" aria-checked="false" data-value="static">Static partitions</button>
-      </div>
+  <figure class="fig" id="fig-probe-cost" data-fig="7.1" data-h="178" data-h-sm="178" data-illustrative>
+    <div class="fig-controls">
+      <label class="range">Other work <code data-cover>20 ms</code><input type="range" min="0" max="20" step="1" value="20" aria-label="Milliseconds before the data slot opens"></label>
+      <label class="range">Definite miss <code data-miss>25%</code><input type="range" min="0" max="100" step="5" value="25" aria-label="Chance of definite miss in percent"></label>
     </div>
-    <div class="fig-stage" role="group" aria-label="Four worker lanes over time; worker 0 runs three times slower"></div>
+    <div class="fig-stage" role="img" aria-label="Expected extra time after the data slot opens"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 5.1</span>Idle workers take over a slow worker’s share, so the scan ends well before static partitions would.</figcaption>
+    <figcaption><span class="fig-num">Figure 7.1</span>At a 25% rejection rate, probing saves us 3.75 ms of data access on average. We break even when the visible part of the probe takes just as long.</figcaption>
   </figure>
 
   <section class="prose">
-    <h2 id="late">Filter columns are read first, projected columns only for survivors</h2>
-    <p>Reading filter columns before projected ones is <a class="term" data-term="late-materialization" href="glossary.html#g-late-materialization">late materialization</a>, and ScanDAL applies it one <a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjunct</a> at a time. For each conjunct that statistics have not already proven, the worker reads that conjunct’s columns for the rows still alive and not already proven. It decodes them, evaluates the conjunct to a <a class="term" data-term="selection-mask" href="glossary.html#g-selection-mask">selection mask</a>, and narrows the lease’s <a class="term" data-term="row-set" href="glossary.html#g-row-set">row set</a>. An empty mask ends the lease on the spot: no later column is touched. When the conjuncts are done, the projection reads the output columns for the final rows only.</p>
-    <p>The price is a round of reads per conjunct. On a local drive a round is cheap, and the run-ahead window overlaps one lease’s rounds with another’s. On slow storage, later columns ride along with the first read whenever their bytes cost less than a round trip, so a lease pays one or two rounds instead of one per conjunct; only the reads move, and the decode order is unchanged. When every range a lease will need is known up front, the first read can carry them all (<a href="io.html#intents">chapter 6</a>).</p>
-    <p id="conjunct-order">The order of conjuncts is <a class="term" data-term="conjunct-ordering" href="glossary.html#g-conjunct-ordering">learned</a>: workers share a running score of how many rows each conjunct eliminates, and each lease runs the strongest first. A conjunct on a dictionary column is tested on the dictionary’s values before any code is read (<a href="vortex.html#dict">chapter 2</a>).</p>
+    <p>A <a class="term" data-term="run-ahead" href="glossary.html#g-run-ahead">run-ahead window</a> keeps replacement work ready to cover the wait. The <a href="scheduling.html#slots">scheduler</a> uses the <a class="term" data-term="bdp" href="glossary.html#g-bdp">bandwidth-delay product</a> to estimate how much data can move during a request’s first-byte delay.</p>
+    <p>With the assumed rejection rate, overlapping more than 8.25 ms of the 12 ms probe leaves less than 3.75 ms of exposed delay. This calculation assumes a spare slot. If the probe displaces another useful request, its cost also includes the delay to that request.</p>
   </section>
+  <section class="prose">
 
-  <figure class="fig" id="fig-lease-phases" data-fig="5.2" data-h="300" data-h-sm="360">
-    <div class="fig-controls" role="group" aria-label="Lease step controls"></div>
-    <div class="fig-stage" role="group" aria-label="Q6 rows alive after each filter"></div>
-    <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 5.2</span>Each filter decodes only the rows earlier filters left alive, so Q6 decodes well under half the values a decode-everything reader would, and projects only about <span class="num" data-num="q6.rows_out">114,000</span> rows.</figcaption>
-  </figure>
+    <h2 id="direct">The dense path</h2>
+    <p>For <code>SELECT price FROM orders_p</code> a flat array of eight prices offers a single contiguous range. Once the host has room for 64 bytes, the read can proceed directly. There is no predicate to bind to individual regions and no competing index operation to price. CPU time before the first submission measures the overhead of this path.</p>
 
-  <aside class="thread" data-stage="3">
-    <p class="eyebrow">Worked example · Q6 · decode</p>
-    <div class="thread-body">
-      <p>On the Vortex file, Q6 starts from <span class="num" data-num="q6.rows_kept">1,146,880</span> rows in <span class="num" data-num="q6.zones.kept">140</span> zones. The date conjuncts run only on the <span class="num" data-num="q6.zones.fringe">58</span> straddling zones, since the rest are proved in. The date filter leaves about <span class="num" data-num="q6.date_pct">15.2%</span> of the file, discount keeps <span class="num" data-num="q6.disc_values">3 of 11</span> values, and quantity about <span class="num" data-num="q6.qty_pct">46%</span> of the rest. Roughly <span class="num" data-num="q6.rows_out">114,000</span> rows reach the projection, and only for those is <code>l_extendedprice</code> decoded.</p>
-    </div>
-  </aside>
+    <h3 id="bounded">I/O dependencies</h3>
+    <p>An offset array can unblock the only element read needed for the next ordered batch. If those offsets arrive with a thousand page-index results, processing every index first leaves the read waiting behind unrelated planning work. ScanDAL exposes the element request to the host and processes the other updates in bounded groups, scheduling another turn if any remain.</p>
+  </section>
 </main>
 <div id="sp-chapter-foot"></div>
-<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
 <script src="data.js"></script>
 <script src="glossary.js"></script>
 <script src="glossary/why.js"></script>

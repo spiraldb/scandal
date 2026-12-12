@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>Statistics prove zones out, and sometimes in · The ScanDAL Explainer</title>
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Evidence and proofs · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
@@ -17,97 +18,179 @@
 <div id="sp-topbar"></div>
 <main id="main" class="page">
   <header class="chapter-head">
-    <p class="eyebrow">Chapter 4</p>
-    <h1>Statistics prove zones out, and sometimes in</h1>
-    <p class="lede">Against a <a class="term" data-term="zone" href="glossary.html#g-zone">zone</a>’s <a class="term" data-term="statistics" href="glossary.html#g-statistics">statistics</a>, a filter term is false on every row, true on every row, or undecided. Most scans act on the first verdict only: they skip what cannot match. ScanDAL acts on both, per filter term and per row, on every format that exposes zone statistics. A zone proved out is never read. A zone proved in is not filtered, a column read only for the filter is not fetched for it, and an aggregate over it is answered from its summary.</p>
+    <p class="eyebrow"><a href="index.html#part-2">Part II — Planning a scan</a> · Chapter 6</p>
+    <h1>Evidence and proofs</h1>
+    <p class="lede">In ScanDAL we use the term <em>evidence</em> to describe what we know about a collection of rows without necessarily having to read them. This includes statistics, indexes, partition values and the results of earlier computations. What we can deduce from this evidence depends on the query we’re running. We call such a deduction a <em>proof</em>.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
-
   <section class="prose">
-    <h2 id="three-states">Every zone is out, in, or straddling</h2>
-    <p>A <a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjunct</a> meets a zone in one of three states. Proved out: the zone’s bounds show that no row can pass, so the zone is never read. Proved in: the bounds show that every row passes, so the conjunct need not run there. Straddling: neither proof holds, and the conjunct is evaluated row by row. Q6’s window on <code>l_shipdate</code> sorts the <span class="num" data-num="q6.zones.total">733</span> zones of the Vortex lineitem file into all three groups (Figure 4.1).</p>
-    <p>The two proofs pay in different currencies. Proving out saves I/O and is what every reader does. Proving in saves three other things. (1) The conjunct’s evaluation on those rows. (2) The column itself, when no later conjunct and no projected output needs it: a column read only for a proved conjunct is fetched for the unproved rows alone. (3) The rows altogether, when every conjunct is proved on a zone and the query wants an aggregate, because the zone’s summary is then the answer for that zone. The third is the largest, and it is why this chapter treats proving in as a mechanism of its own rather than a refinement of pruning.</p>
-    <p>DataFusion and DuckDB’s Parquet readers mostly stop at the first proof: they skip <a class="term" data-term="row-group" href="glossary.html#g-row-group">row groups</a> and <a class="term" data-term="page" href="glossary.html#g-page">pages</a> that cannot match, then filter every row they read, and DuckDB drops a filter on a proved row group only in its own storage format. ScanDAL records the proof as a set of rows rather than a flag on a row group, combines proofs from each column’s own zone grid, and does this once, below every engine, for every format that exposes zone statistics.</p>
+
+    <h2 id="three-states">Nulls complicate things</h2>
+    <pre><code>SELECT SUM(price)
+FROM orders_p
+WHERE quantity &gt; 10</code></pre>
+    <p>SQL’s <code>MIN</code> ignores nulls. If <code>MIN(quantity)</code> is 15, every non-null value passes <code>quantity &gt; 10</code>. To use the stored sum for the whole group, we also need to know whether any prices belong to rows where <code>quantity</code> is null.</p>
+    <p>The file groups the eight rows of <code>orders_p</code> into pairs called <a class="term" data-term="zone" href="glossary.html#g-zone">zones</a> and stores statistics for each zone. The values in each pair appear in row order.</p>
+    <div class="tbl-scroll" id="zone-statistics">
+      <table class="tbl zone-stats" aria-label="Quantity and price statistics by zone">
+        <colgroup span="1"></colgroup>
+        <colgroup span="3"></colgroup>
+        <colgroup span="2"></colgroup>
+        <thead>
+          <tr><th rowspan="2" scope="col">Zone</th><th colspan="3" scope="colgroup">Quantity</th><th colspan="2" scope="colgroup">Price</th></tr>
+          <tr><th scope="col">Values</th><th scope="col">Min</th><th scope="col">Nulls</th><th scope="col">Values</th><th scope="col">Sum</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">A</th><td>1, 8</td><td>1</td><td>0</td><td>200, 300</td><td>500</td></tr>
+          <tr><th scope="row">B</th><td>15, 30</td><td>15</td><td>0</td><td>350, 450</td><td>800</td></tr>
+          <tr><th scope="row">C</th><td>5, 20</td><td>5</td><td>0</td><td>100, 500</td><td>600</td></tr>
+          <tr><th scope="row">D</th><td>15, NULL</td><td>15</td><td>1</td><td>700, 200</td><td>900</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>In B both rows pass, so the group contributes its stored sum of 800. In D the null count tells us that one row fails to qualify, and the validity bitmap identifies it as the second row. The scan therefore needs only the first price, 700.</p>
+    <p>A’s maximum of 8 rules out both rows. C’s range of 5 to 20 straddles the threshold, so we test both values of <code>quantity</code> and keep the second price. The answer is <strong>800 + 500 + 700 = 2,000</strong>.</p>
+    <p>B’s minimum and zero null count are <a class="term" data-term="evidence" href="glossary.html#g-evidence">evidence</a>. “Every row passes” is a <a class="term" data-term="proof" href="glossary.html#g-proof"><strong>proof</strong></a>. Using the stored sum is a <strong>planning decision</strong>. If we erase B’s sum, the proof still holds. We can skip the test on <code>quantity</code> and compute the sum from B’s prices.</p>
+
   </section>
 
-  <figure class="fig" id="fig-zone-strip" data-fig="4.1" data-h="280" data-h-sm="330">
+  <figure class="fig" id="fig-orders" data-fig="6.1" data-h="230" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Orders and metadata">
+      <div class="seg" role="radiogroup" aria-label="Change one fact">
+        <button type="button" role="radio" aria-checked="true" data-value="base">Original</button>
+        <button type="button" role="radio" aria-checked="false" data-value="valid">Replace null</button>
+        <button type="button" role="radio" aria-checked="false" data-value="delete">Delete row 3</button>
+        <button type="button" role="radio" aria-checked="false" data-value="missing">No sums</button>
+      </div>
+      <label class="range">Quantity &gt; <code>10</code><input type="range" min="0" max="30" value="10" aria-label="Quantity threshold"></label>
+    </div>
+    <div class="fig-stage" role="img" aria-label="Contribution and price values needed in zones A through D"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 6.1</span>Without stored sums the same rows qualify. The worker gathers their prices and accumulates them directly.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h2 id="falsify">Sources of evidence</h2>
+    <p><a href="interface.html#statistics"><code>Layout::Indexed</code></a> pairs a child with an <code>EvidenceSource</code>. Here the Parquet reader has read the footer, so the row group statistics are already in memory. The indexes and dictionary are still on disk.</p>
+    <pre><code>Indexed             row group statistics
+└─ Struct
+   ├─ Indexed       page index · 24 KiB
+   │  └─ Leaf       quantity
+   ├─ Indexed       Bloom filter · 64 KiB
+   │  └─ Leaf       customer ID
+   ├─ Dict          country
+   │  ├─ Leaf       codes
+   │  └─ Leaf       dictionary · 128 KiB
+   └─ Leaf          price</code></pre>
+    <p>The page index for <code>quantity</code> occupies 24&nbsp;KiB. Its location and size are in the footer, so the reader can tell ScanDAL what it costs to fetch the index before issuing a read. If the row group statistics already rule out the group, we can skip that read entirely.</p>
+    <p>In this simplified interface, a request identifies a statistic, an index test or an aggregate state. An empty list leaves the planner to obtain the information from another source or evaluate the rows.</p>
+    <pre><code>trait EvidenceSource {
+    fn offers(&amp;self, region: RegionId, need: &amp;FactRequest)
+        -&gt; Vec&lt;Offer&gt;;
+}
+
+enum Offer {
+    Resident(Fact),
+    Discover { recipe: Recipe, estimate: Cost },
+}</code></pre>
+    <p>The maximum of <code>quantity</code> is already in memory. A membership test for customer 1234 instead returns a recipe for fetching and probing the Bloom filter. The planner can compare that operation with reading customer IDs directly. Only an admitted operation reaches the host, and two tests on different IDs can share the same 64 KiB transfer.</p>
+
+    <h3 id="scope">The scope of a statistic</h3>
+    <p>We identify a statistic by the expression it summarizes and the Vortex aggregate applied to that expression. This lets a format offer <code>Min(price * quantity)</code> without requiring ScanDAL to keep a list of all the statistics a format might conceivably store. The bound expression in this simplified sketch includes the types and arithmetic rules that give the product its meaning.</p>
+    <pre><code>struct StatRequest {
+    input: BoundExpression,
+    aggregate: AggregateFnRef,
+}
+struct EvidenceBatch {
+    domain: RowDomainId,
+    zones: ZoneBounds,
+    coverage: Coverage,
+    facts: Vec&lt;StatColumn&gt;,
+}
+struct StatColumn {
+    request: StatRequest,
+    values: ArrayRef,
+    precision: Precision,
+}</code></pre>
+    <p>The domain identifies the coordinate system and snapshot. Within that domain, <a class="term" data-term="coverage" href="glossary.html#g-coverage">coverage</a> specifies which positions contributed after selections and deletes. Columns over the same rows share that description. Each statistic separately records whether its value is exact or a conservative bound.</p>
+    <p>B’s exact maximum price of 450 rules out <code>price &gt; 500</code>, answers <code>MAX(price)</code> and caps the price of a possible winner in <code>ORDER BY price DESC</code>.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Change to B</th><th>What survives</th><th>What breaks</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Change to B">Slice to row 2</td><td data-th="What survives">450 remains an upper bound.</td><td data-th="What breaks">The new maximum and sum are both 350.</td></tr>
+          <tr><td data-th="Change to B">Delete row 3</td><td data-th="What survives">All remaining quantities still exceed 10.</td><td data-th="What breaks">Adding 800 counts the deleted price.</td></tr>
+          <tr><td data-th="Change to B">Make the parent of row 2 null</td><td data-th="What survives">The upper bound still limits valid prices.</td><td data-th="What breaks">The child’s zero null count no longer proves the comparison for both parents.</td></tr>
+          <tr><td data-th="Change to B">Raise a price threshold from 300 to 400</td><td data-th="What survives">The stored minimum stays 350.</td><td data-th="What breaks">A proof that both pass at 300 expires.</td></tr>
+          <tr><td data-th="Change to B">Reverse both rows</td><td data-th="What survives">An exact integer sum still covers both.</td><td data-th="What breaks">A claim about first position changes.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>If we remove rows, the maximum can’t increase. We can, however, remove the only row that attained it. That’s why we can pass an upper bound down to a subset even when we can’t pass down an exact maximum. In the other direction, we can merge compatible partials from disjoint children to recover an exact result for their union.</p>
+
+    <h3 id="falsify-rules">Vectorized proofs</h3>
+    <p>For our integers, the <a class="term" data-term="falsify" href="glossary.html#g-falsify">falsify</a> test succeeds when no row can pass. The <a class="term" data-term="satisfy" href="glossary.html#g-satisfy">satisfy</a> test requires every row to pass. Vortex rewrites the comparison into expressions over statistics. Each column below represents a zone, with a 1 in the last two rows wherever the corresponding proof succeeds.</p>
+    <pre><code>                       A   B   C   D
+max(quantity)          8  30  20  15
+min(quantity)          1  15   5  15
+null_count             0   0   0   1
+max &lt;= 10              1   0   0   0
+min &gt; 10 &amp;&amp; nulls = 0  0   1   0   0</code></pre>
+    <p>The strict inequality matters on both sides. A maximum of exactly 10 is enough to exclude a zone. A minimum of exactly 10 cannot establish that every row passes. Even a minimum of 15 leaves that conclusion open if the null count is missing.</p>
+    <p><code>CompiledProof</code> collects the distinct statistics a rewrite needs and replaces their references with field lookups. The format can supply one array per statistic, with one entry per zone. <code>EvidenceEvaluator</code> evaluates the rewritten expression across those arrays. An absent statistic binds as a typed null. Only a true result establishes the proof.</p>
+    <p>This division lets the expression system handle comparison semantics while the format handles storage. For example, under IEEE comparisons a NaN fails <code>&gt; 10</code>. A minimum calculated over ordinary numbers alone cannot prove that every float passes. The proof needs to exclude NaNs as well as nulls.</p>
+
+    <h3 id="validity">Validity bitmaps</h3>
+    <p>In D the minimum proves that every non-null value passes. The validity bits [1, 0] therefore give the exact selection without decoding the values of <code>quantity</code>. It is tempting to subtract the excluded price of 200 from the stored sum of 900. That shortcut requires an exact, reversible state with compatible null and overflow semantics. An aggregate that supports merging partials need not support subtraction.</p>
+
+    <h2 id="satisfy">Proofs for individual filter terms</h2>
+    <p>Adding <code>price &gt; 400</code> narrows the result in B to the second row. The worker tracks a <a class="term" data-term="row-set" href="glossary.html#g-row-set">row set</a> for each <a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjunct</a>, a term joined by AND. The proof for <code>quantity &gt; 10</code> covers both positions, 2 and 3. Even if the page boundary for <code>price</code> falls between those positions, the proof still applies on both sides.</p>
+    <p>The figure compares two sizes of region on the same rows. Fine bounds can come from a Parquet page index or a Vortex zone map. At the initial setting in Figure 6.2, <span class="num" data-num="q6.zones.contained">82</span> of the <span class="num" data-num="q6.zones.kept">140</span> surviving zones lie entirely inside the selected year, so only the other predicates need evaluation there.</p>
+  </section>
+
+  <figure class="fig" id="fig-zone-strip" data-fig="6.2" data-h="280" data-h-sm="330" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Zone strip controls">
       <div class="seg" role="radiogroup" aria-label="Granularity">
-        <button type="button" role="radio" aria-checked="true" data-value="zone">Vortex zones</button>
-        <button type="button" role="radio" aria-checked="false" data-value="rg">Parquet row groups</button>
+        <button type="button" role="radio" aria-checked="true" data-value="zone">Fine zones</button>
+        <button type="button" role="radio" aria-checked="false" data-value="rg">Row groups</button>
       </div>
       <label class="range">One year from <code data-role="win">1994-01</code> <input type="range" min="0" max="72" value="24" step="1" aria-label="First month of the one-year ship-date window"></label>
       <button type="button" class="btn">Reset</button>
     </div>
     <div class="fig-stage"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 4.1</span>Q6’s date window: <span class="num" data-num="q6.zones.skipped">593</span> zones out, <span class="num" data-num="q6.zones.contained">82</span> in, <span class="num" data-num="q6.zones.fringe">58</span> straddling.</figcaption>
+    <figcaption><span class="fig-num">Figure 6.2</span>At the initial setting both surviving row groups straddle a boundary of the year. With finer bounds, we can skip the date test for parts of each group.</figcaption>
   </figure>
 
   <section class="prose">
-    <p>“In” here means both date conjuncts are proved on the zone; Q6’s discount and quantity conjuncts still run there. The figure draws the Vortex file’s grid of <span class="num" data-num="q6.zone_rows">8,192</span> rows per zone. The same window over the Parquet file’s <span class="num" data-num="q6.rg.total">7</span> row groups of up to <span class="num" data-num="q6.rg_rows">1,000,000</span> rows keeps <span class="num" data-num="q6.rg.kept">2</span>, and neither lies wholly inside the year, so nothing is proved in. The rules are the same; a coarser grid turns more of the file into straddling zones, which makes zone size a planning decision and not only a compression one.</p>
-  </section>
 
-  <aside class="thread" data-stage="2">
-    <p class="eyebrow">Worked example · Q6 · pruning</p>
-    <div class="thread-body">
-      <p>Q6 carries five conjuncts: two on <code>l_shipdate</code>, two on <code>l_discount</code>, one on <code>l_quantity</code>. The date pair does the pruning, because the generator writes <code>lineitem</code> in order-date order and ships each line within 90 days of its order. The <span class="num" data-num="q6.zones.kept">140</span> surviving zones are one contiguous range of <span class="num" data-num="q6.rows_kept">1,146,880</span> rows, <span class="num" data-num="q6.zones.kept_pct">19.1%</span> of the file.</p>
-    </div>
-  </aside>
-
-  <section class="prose">
-    <h2 id="falsify">Zones are proved out when the file is opened</h2>
-    <p>Proving runs twice. When the format opens a file, it tests every conjunct against the file’s whole-column statistics; one proof drops the file. Otherwise it cuts the file’s rows at the union of every filter column’s zone boundaries, because nothing requires the columns to share them, and tests each piece against the zone of each column that covers it. A piece is dropped when any conjunct is proved out on it, and adjacent survivors merge into ranges; the plan covers only those. On a Parquet file the same work runs cheapest first: row-group statistics from the footer, then Bloom filters for equality conjuncts, then the page index. Statistics that are not in memory cost a read, so a zone map is fetched only when it is small next to the bytes it could save. When a worker later claims rows, it tests them again, to prove rows in and to apply filters learned mid-scan (below).</p>
-
-    <h3 id="falsify-rules">One bound proves a zone out; both counts are needed to prove it in</h3>
-    <p>Each conjunct compiles to two tests over the zone’s statistics: a <a class="term" data-term="falsify" href="glossary.html#g-falsify">falsify</a> proof, true only when no row can pass, and a <a class="term" data-term="satisfy" href="glossary.html#g-satisfy">satisfy</a> proof, true only when every row passes. For a column compared with a literal:</p>
+    <h2 id="index">Exact and approximate indexes</h2>
+    <p>For <code>quantity = 15</code>, only rows 2 and 6 match. The <code>IndexEvidence</code> result tells the worker how much it can trust a lookup.</p>
     <div class="tbl-scroll">
-    <table class="tbl stack">
-      <thead><tr><th>Conjunct</th><th>Proved out when</th><th>Proved in when</th></tr></thead>
-      <tbody>
-        <tr><td data-th="Conjunct"><code>col = lit</code></td><td data-th="Proved out when"><code>min &gt; lit</code> or <code>max &lt; lit</code></td><td data-th="Proved in when"><code>min = max = lit</code></td></tr>
-        <tr><td data-th="Conjunct"><code>col &lt;&gt; lit</code></td><td data-th="Proved out when"><code>min = max = lit</code></td><td data-th="Proved in when"><code>min &gt; lit</code> or <code>max &lt; lit</code></td></tr>
-        <tr><td data-th="Conjunct"><code>col &lt; lit</code></td><td data-th="Proved out when"><code>min &gt;= lit</code></td><td data-th="Proved in when"><code>max &lt; lit</code></td></tr>
-        <tr><td data-th="Conjunct"><code>col &lt;= lit</code></td><td data-th="Proved out when"><code>min &gt; lit</code></td><td data-th="Proved in when"><code>max &lt;= lit</code></td></tr>
-        <tr><td data-th="Conjunct"><code>col &gt; lit</code></td><td data-th="Proved out when"><code>max &lt;= lit</code></td><td data-th="Proved in when"><code>min &gt; lit</code></td></tr>
-        <tr><td data-th="Conjunct"><code>col &gt;= lit</code></td><td data-th="Proved out when"><code>max &lt; lit</code></td><td data-th="Proved in when"><code>min &gt;= lit</code></td></tr>
-        <tr><td data-th="Conjunct"><code>col IS NOT NULL</code></td><td data-th="Proved out when">null count = row count</td><td data-th="Proved in when">null count = 0</td></tr>
-        <tr><td data-th="Conjunct"><code>x AND y</code>, nested</td><td data-th="Proved out when">either side is proved out</td><td data-th="Proved in when">both sides are proved in</td></tr>
-        <tr><td data-th="Conjunct"><code>x OR y</code></td><td data-th="Proved out when">both sides are proved out</td><td data-th="Proved in when">either side is proved in</td></tr>
-      </tbody>
-    </table>
+      <table class="tbl stack">
+        <thead><tr><th>Answer</th><th>Possible return</th><th>Work left</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Answer">Unknown</td><td data-th="Possible return">No restriction</td><td data-th="Work left">Test the live rows.</td></tr>
+          <tr><td data-th="Answer">Candidates</td><td data-th="Possible return">{2, 3, 6, 7}</td><td data-th="Work left">Discard the others. Check these four.</td></tr>
+          <tr><td data-th="Answer">Exact</td><td data-th="Possible return">{2, 6}</td><td data-th="Work left">Intersect with live rows. This test is done.</td></tr>
+        </tbody>
+      </table>
     </div>
-    <p>A function with no rule proves nothing and is evaluated on rows. Every “proved in” cell carries two more conditions: the column’s null count is known to be zero, and for a float column its NaN count is known to be zero. That is the asymmetry. A proof out needs one valid bound, because a null row fails a comparison anyway. A proof in must account for every row, and a single null fails <code>col &gt;= lit</code>. So what a format must record to prove rows in is not a sharper bound but a complete count. Float comparisons resolve every ambiguity, signed zero and NaN alike, toward no proof, because a false proof loses rows and a missed proof only costs time.</p>
+    <p>A Parquet reader can translate a definite Bloom miss into an empty candidate set. A possible hit gives <code>Unknown</code> because it identifies no particular rows. An exact bitmap supplies positions directly, but its scope still matters. For a field inside a nullable struct, those positions remain candidates until the scan also accounts for parent validity.</p>
 
-    <h2 id="satisfy">A proof in is a set of rows, kept per conjunct</h2>
-    <p>A proof that holds on some zones and not others must survive until the rows are decoded. ScanDAL records it per conjunct as one of three values: none, no row proved; all, every surviving row proved; or a <a class="term" data-term="row-set" href="glossary.html#g-row-set">row set</a> holding the proved rows.</p>
-    <p>When rows are filtered (<a href="execution.html#late">chapter 5</a>), each conjunct runs only on the rows it has not been proved on, and a column needed only by that conjunct is read only for those rows. Because proofs are rows rather than flags on zones, proofs from columns with different zone boundaries simply union, and when the union covers every surviving row the value becomes all. Before reading data, a worker consults each filter column’s own zone map, fetching the ones not in memory in one parallel read, so four filter columns cost one round trip for statistics, not four.</p>
-    <p>For Q6 on the Vortex file, this proves both date conjuncts on every zone inside the window and one of the two on every straddling zone. <code>l_shipdate</code> is not projected, so on the zones inside the window its bytes need not be fetched at all.</p>
+    <h2 id="agg-ladder">Aggregate coverage</h2>
 
-    <h2 id="runtime">Joins prune the scan with filters learned mid-scan</h2>
-    <p>A <a class="term" data-term="runtime-filter" href="glossary.html#g-runtime-filter">runtime filter</a> is a predicate the engine learns after the scan has started. A hash join builds a table from one side and then probes it with rows from the other; once the build side is complete, its keys say which probe rows can join, and every probe-side zone whose key range misses them is dead weight. DataFusion hands the scan such a filter as one expression whose contents change, with a generation number that rises on every update.</p>
-    <p>ScanDAL gives runtime filters no path of their own. The filter becomes an ordinary conjunct: each worker snapshots it when the generation moves and compiles a falsify proof for the snapshot, and from then on it is pruned and evaluated like a static conjunct. It never gets a satisfy proof, because a zone’s bounds cannot show that every row will find a join partner, so no zone is answered from its summary while a runtime filter is active.</p>
-    <p>The generation is what turns a filter into re-pruning. Work queued before a publication carries the zone statistics it was planned from, tagged with the generation it was tested at. When a worker picks up that work under a newer generation, it re-tests them and drops the zones the new snapshot rules out (Figure 4.2). Bytes already read are not recalled.</p>
-    <p>A worker that tests a zone against an older snapshot does no harm. Each snapshot removes only rows the join above would reject anyway, and later snapshots remove more; an older one is less selective, never wrong. Checking for a new snapshot therefore costs a generation comparison, with no coordination between workers. In a benchmark where a join keeps 0.1% of a 6M-row file and publishes mid-scan, the scan drops <span class="num" data-num="dynfilter.zones_pruned">725 of 733</span> zones, runs <span class="num" data-num="dynfilter.nvme.speedup">16.5×</span> faster than the unpruned scan on NVMe and reads <span class="num" data-num="dynfilter.nvme.bytes_ratio">70×</span> fewer bytes.</p>
+    <h3 id="product">Expression identity</h3>
+    <p>A stored partial must match both the requested expression and the rows that contribute to it. B’s stored sum of 800 answers <code>SUM(price)</code>. A request for <code>SUM(price * quantity)</code> needs a <a href="vortex.html#state">different partial</a>, even when exactly the same rows qualify.</p>
+    <h3 id="disjoint">Disjoint contributions</h3>
+    <p>With <a class="term" data-term="aggregate-pushdown" href="glossary.html#g-aggregate-pushdown">aggregate pushdown</a>, the planner can combine stored states with states computed from selected rows. The coverage of those states must partition the input to the aggregate.</p>
+    <p>For <code>SUM(price) WHERE quantity &gt; 10</code> the required positions are {2, 3, 5, 6}. B’s partial covers {2, 3}. C and D contribute {5} and {6} from data. Their union covers the request exactly once. A second partial over {3, 5} counts row 3 twice. That overlap invalidates the combination even though both rows pass. A loose upper bound is useful for pruning, but only an <a class="term" data-term="exact-statistic" href="glossary.html#g-exact-statistic">exact statistic</a> can answer a maximum.</p>
+    <p>A missing partial leaves a gap in coverage. A <a href="aggregation.html#empty">valid empty state</a> certifies that the region contributes no values. If the metadata covers the entire input, the result is a <a class="term" data-term="zero-io-aggregate" href="glossary.html#g-zero-io-aggregate">zero-I/O aggregate</a> once that metadata is resident.</p>
+    <p>A request for both <code>SUM(price)</code> and <code>MAX(price)</code> needs separate coverage for each. If B has a sum but no maximum, we still need B’s prices. The planner can compute both aggregates in that pass. If it keeps the sum partial, it excludes B from the rows accumulated for SUM even as those rows feed MAX.</p>
+    <p>Clustering the filter key increases the chance that a zone qualifies in full. In Figure 6.3, each fully qualifying zone contributes its stored row count to <code>COUNT(*)</code>. Only zones that straddle the cutoff require a selection.</p>
   </section>
 
-  <figure class="fig" id="fig-runtime-filter" data-fig="4.2" data-h="330" data-h-sm="330" data-illustrative>
-    <div class="fig-controls" role="group" aria-label="Filter generations"></div>
-    <div class="fig-stage"></div>
-    <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 4.2</span>Queued zones are re-tested against each published key range; zones already read stay read.</figcaption>
-  </figure>
-
-  <section class="prose">
-    <h3 id="topk">A limit turns ordering into pruning</h3>
-    <p><a class="term" data-term="top-k" href="glossary.html#g-top-k">Top-K</a>, <code>ORDER BY x LIMIT k</code>, is a runtime filter: the sort publishes its <a class="term" data-term="cutoff" href="glossary.html#g-cutoff">cutoff</a>, the k-th best value it holds, and zones that cannot beat it are dropped unread. How much that saves depends on the order zones are read in. In file order the cutoff tightens only as fast as good rows happen to arrive. Read best first, by each zone’s maximum for a descending sort or its minimum for an ascending one, the cutoff is nearly final after the first batch: on a top-20 over 6M lineitem rows, <span class="num" data-num="topk.zones_pruned_pct">95%+</span> of zones are dropped unread once the first batch has set the cutoff.</p>
-
-    <h2 id="agg-ladder">A filtered aggregate is answered where the filter is proved in</h2>
-    <p>A zone on which every conjunct is proved in contributes all of its rows to the aggregate, so its summary is the zone’s share of the answer: its row count for <code>COUNT(*)</code>, its non-null count for <code>COUNT(col)</code>, its minimum and maximum for <code>MIN</code> and <code>MAX</code>. We call that folding the zone. It needs <a class="term" data-term="exact-statistic" href="glossary.html#g-exact-statistic">exact statistics</a>: pruning can use loose bounds, such as Parquet’s truncated strings, and an answer cannot. The result is a <a class="term" data-term="zero-io-aggregate" href="glossary.html#g-zero-io-aggregate">zero-I/O aggregate</a>, a form of <a class="term" data-term="aggregate-pushdown" href="glossary.html#g-aggregate-pushdown">aggregate pushdown</a> that reads no data. Without proving in, statistics answer an aggregate only when there is no filter at all, which DataFusion already does for <code>COUNT(*)</code>. With it, the filtered case splits three ways: zones out contribute nothing, zones in contribute their summaries, and only straddling zones are read. A <code>SUM</code> needs the rows unless the zone holds one constant value.</p>
-    <p>The consequence is a scaling law. On a column sorted by the filter key, at most one zone straddles a range bound, so a filtered aggregate costs one zone’s read whatever the filter’s selectivity. On a column whose values are scattered across zones, nothing is proved and every zone is read (Figure 4.3). With <code>lineitem</code> sorted by <code>l_orderkey</code>, counts, minima and maxima under <code>l_orderkey &gt;= 1000000</code> read <span class="num" data-num="rules.agg.s3_mib_ratio">66×</span> fewer megabytes from simulated S3 than the same scan without the fold.</p>
-  </section>
-
-  <figure class="fig" id="fig-agg-fold" data-fig="4.3" data-h="300" data-h-sm="340" data-illustrative>
+  <figure class="fig" id="fig-agg-fold" data-fig="6.3" data-h="300" data-h-sm="340" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Aggregate fold controls">
       <div class="seg" role="radiogroup" aria-label="Key layout">
         <button type="button" role="radio" aria-checked="true" data-value="clustered">Key sorted</button>
@@ -117,11 +200,31 @@
     </div>
     <div class="fig-stage"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 4.3</span>With a sorted key at most one zone is scanned; with a scattered key, all of them.</figcaption>
+    <figcaption><span class="fig-num">Figure 6.3</span>At 1,050 only one sorted zone needs a row comparison. Scattering the same keys makes every zone straddle the cutoff.</figcaption>
   </figure>
+
+  <section class="prose">
+
+    <h2 id="runtime">Dynamic predicates</h2>
+    <p>A <a class="term" data-term="runtime-filter" href="glossary.html#g-runtime-filter">runtime filter</a> carries a generation and a guarantee about how it can change. Whether a proof survives an update depends on the direction of that change and on what the proof establishes.</p>
+    <p>A worker that proves both prices in B exceed 300 at one generation cannot reuse that proof when the threshold rises to 400. Only 450 still passes. A region whose maximum was already below 300 stays excluded as the threshold rises, so a tightening update need only revisit decisions that can change.</p>
+  </section>
+
+  <figure class="fig" id="fig-runtime-filter" data-fig="6.4" data-h="330" data-h-sm="330" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Filter generations"></div>
+    <div class="fig-stage"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 6.4</span>An update can withdraw queued work. The same exclusion after submission may save only the computation.</figcaption>
+  </figure>
+
+  <section class="prose">
+
+    <h3 id="topk">Top-K bounds</h3>
+    <p>In a <a class="term" data-term="top-k" href="glossary.html#g-top-k">Top-K</a> query ordered by descending price, a region’s maximum can exclude it as soon as it falls strictly below the <a class="term" data-term="cutoff" href="glossary.html#g-cutoff">cutoff</a>. Equality still leaves a possible <a href="patterns.html#topk">tie</a>. The cutoff can only tighten once it comes from eligible rows. A <a href="dynamic.html">growing set of join keys</a> gives no such guarantee about rows it excludes.</p>
+  </section>
 </main>
 <div id="sp-chapter-foot"></div>
-<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
 <script src="data.js"></script>
 <script src="glossary.js"></script>
 <script src="glossary/why.js"></script>

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Parallelism and scalability · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+#fig-morsel-sim rect[data-cell] { fill: var(--sp-surface-raised); stroke: var(--sp-edge); stroke-width: 1; }
+#fig-morsel-sim .fig-legend { min-height: 1.5rem; }
+</style>
+</head>
+<body data-chapter="parallel">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-4">Part IV — Keeping the machine busy</a> · Chapter 17</p>
+    <h1>Parallelism and scalability</h1>
+    <p class="lede">It’s tempting to split a scan into equal ranges of rows, particularly when we know the row counts before we open the files. The cost of processing those rows can be much harder to predict.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+
+    <h2 id="skew">Load imbalance</h2>
+    <p>Each of sixteen groups holds the same number of rows. Decoding a group of long strings takes nine times as long as decoding a group of integers. If the first four groups contain the strings, assigning consecutive groups in fours puts all the expensive work on worker 0. One time unit below is the cost of decoding an integer group.</p>
+    <pre><code>Fixed contiguous shares
+Worker 0    9 9 9 9    36
+Worker 1    1 1 1 1     4
+Worker 2    1 1 1 1     4
+Worker 3    1 1 1 1     4</code></pre>
+    <p>The three idle workers spend 32 time units each waiting for worker 0. We use just 48 / (4 × 36), or a third of the available compute capacity. Giving each worker one heavy group and three light ones brings the ideal completion time down to 12. We haven’t changed the number of rows assigned to anyone.</p>
+
+    <h2 id="frontier">Work stealing</h2>
+    <p>A worker estimates remaining work from the ranges a format expects to fetch, the cost of its kernels and the regions that existing proofs exclude. Workers can expand different manifests independently and refine the estimate for each child as they go. When a worker runs out of work, <a class="term" data-term="work-stealing" href="glossary.html#g-work-stealing">work stealing</a> transfers a ready lease or splits a long unclaimed range. It cannot split an indivisible decode halfway through its kernel.</p>
+    <p>When we split a range we try to divide the estimated remaining cost evenly. That can mean handing over just two of eight unclaimed children. If a read already covers both halves of the work, the workers share it and resume their respective tasks on completion.</p>
+  </section>
+  <figure class="fig" id="fig-morsel-sim" data-fig="17.1" data-h="330" data-h-sm="420" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Scheduling controls">
+      <div class="seg" role="radiogroup" aria-label="Scheduling">
+        <button type="button" role="radio" aria-checked="true" data-value="frontier">Shared queue</button>
+        <button type="button" role="radio" aria-checked="false" data-value="static">Static partitions</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="Four worker lanes over time. Worker 0 runs three times slower"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 17.1</span>Here the tasks have equal cost but worker 0 runs more slowly. Reassigning unclaimed tasks reduces the time other workers wait for it.</figcaption>
+  </figure>
+
+  <section class="prose">
+
+    <h2 id="locality">Locality and stragglers</h2>
+    <p>In the diagram worker 0 takes three times as long per task as its peers. A worker waiting for a remote footer can also finish late, but moving the wait leaves the transfer time unchanged. Other workers can still advance independent branches until they reach the limit on out-of-order output.</p>
+    <p>At larger core counts, updating one shared queue for every row can cost more than the comparisons. ScanDAL keeps selection buffers and short queues local, publishes ranges of work and merges partials in groups. On a NUMA machine a worker close to the backing memory can often process a large decoded array more cheaply than a remote peer. That benefit shrinks if the local worker has a long queue.</p>
+
+    <h2 id="global">A shared Top-K cutoff</h2>
+    <p>Workers can establish a global Top-K cutoff before any individual worker has K rows. In the <a href="patterns.html#hundred">ranking query</a>, one worker has 96 eligible positions and another has eight. Merging their candidates gives a cutoff of 70 for the top 100. The merge must count each position once, even if a speculative task returns a duplicate.</p>
+    <p>Publishing the new cutoff can spare another worker from opening a region whose maximum is below 70. For a sum, publishing each addition helps no other worker prune its input. Workers can accumulate local results and exchange partial states much less frequently.</p>
+
+    <h2 id="scale">Scaling efficiency</h2>
+    <p>The four-worker assignment above completes in 36 units for 48 units of serial work, a speedup of 1.33×. The balanced assignment reaches 4× only if scheduling, communication and merging take no time. For example, two extra units of coordination on the critical path increase the balanced time from 12 to 14 and reduce speedup to 48 / 14 ≈ 3.43×.</p>
+    <p>Increasing queue traffic and falling throughput per core suggest that workers spend more time exchanging tasks or accessing remote memory. A full I/O queue and idle cores suggest a different limit. Both comparisons need the same input and consumer, with helper threads and the final merge included in the cost.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/parallel.js"></script>
+</body>
+</html>

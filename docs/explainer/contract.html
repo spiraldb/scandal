@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>The query contract · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<style>
+#fig-request-anatomy text.strong { font-family: var(--sp-font-mono); }
+</style>
+</head>
+<body data-chapter="contract">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-1">Part I — The architecture</a> · Chapter 4</p>
+    <h1>The query contract</h1>
+    <p class="lede">When a scan accepts a predicate, the query optimizer needs to know what that acceptance means. A prefilter that occasionally admits a false positive can be quite useful. It also limits which other operations we can safely push down.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+
+    <h2 id="deep">A residual filter can prevent an early limit</h2>
+    <pre><code>SELECT id, price FROM orders_p
+WHERE quantity &gt; 10 AND approved(id)
+ORDER BY price DESC, id ASC
+LIMIT 2</code></pre>
+    <p>Four of the <a href="why.html#why">eight rows</a> in <code>orders_p</code> pass <code>quantity &gt; 10</code>. ScanDAL can apply this filter and sort by <code>price</code>. Only the query engine has access to the registry used by <code>approved(id)</code>. The approval test is a residual filter, an expression the engine still has to evaluate.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>ID</th><th>Price</th><th>Approved</th><th>Rank among approved rows</th></tr></thead>
+        <tbody>
+          <tr><td data-th="ID">6</td><td data-th="Price">700</td><td data-th="Approved">No</td><td data-th="Rank among approved rows">Excluded</td></tr>
+          <tr><td data-th="ID">5</td><td data-th="Price">500</td><td data-th="Approved">Yes</td><td data-th="Rank among approved rows">1</td></tr>
+          <tr><td data-th="ID">3</td><td data-th="Price">450</td><td data-th="Approved">Yes</td><td data-th="Rank among approved rows">2</td></tr>
+          <tr><td data-th="ID">2</td><td data-th="Price">350</td><td data-th="Approved">Yes</td><td data-th="Rank among approved rows">3</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Applying <code>LIMIT 2</code> in the scan returns [6, 5]. The registry rejects 6, leaving one approved row. A batch size of two produces the same first pair but leaves the remaining candidates available. The engine can request [3, 2], accept 3 and return <strong>5, 3</strong>.</p>
+    <p>The same residual prevents a final <code>SUM(price)</code> in the scan. The sum of the four prices is 2,000. Without the individual IDs and prices the engine cannot identify and subtract the rejected 700.</p>
+    <p><a class="term" data-term="operator-pushdown" href="glossary.html#g-operator-pushdown">Operator pushdown</a> therefore affects both the shape and the size of the result. A <a class="term" data-term="projection" href="glossary.html#g-projection">projection</a> can include extra fields needed by a remaining test. A <a class="term" data-term="batch" href="glossary.html#g-batch">batch</a> size controls how many candidates the engine receives at a time. Only the limit restricts how many it can receive in total.</p>
+
+    <h2 id="request">Projection dependencies</h2>
+    <pre><code>SELECT price FROM orders</code></pre>
+    <p>The projection has one field reference, so the scan needs only the price and any inputs required to determine row visibility.</p>
+    <pre><code>SELECT price * quantity
+FROM orders
+WHERE customer_id = 123</code></pre>
+    <p>Here the projection still produces one field, but the expression depends on two inputs. A third field, customer ID, is needed only for filtering. In file P the maximum customer ID is 40, so ScanDAL can exclude the file before evaluating a single product. An index that reports only a possible match leaves the exact comparison in the scan.</p>
+    <p>Each <a class="term" data-term="conjunct" href="glossary.html#g-conjunct">conjunct</a> is a separately tracked term of an AND. The <a class="term" data-term="emit" href="glossary.html#g-emit">output description</a> says what survives the scan boundary. Binding fixes types, overflow, comparison rules and null behavior before ScanDAL moves work or prunes rows. An integer product that wraps is no substitute for an engine expression that reports overflow.</p>
+
+    <h3 id="group">Global and local rankings</h3>
+    <pre><code>SELECT customer_id, SUM(price * quantity)
+FROM orders
+GROUP BY customer_id
+ORDER BY SUM(price * quantity) DESC
+LIMIT 10</code></pre>
+    <p>A customer can occur in several partitions. The engine must merge partial sums by customer before it ranks the groups.</p>
+    <p>A customer can rank eleventh in two partitions and first overall. Each partition has ten customers earning 100 each, all distinct across the partitions. A further customer earns 90 in each partition. Keeping only the local top ten drops the only customer with a combined total of 180. The reply distinguishes partial groups, complete groups and globally ordered final groups.</p>
+  </section>
+  <section class="prose">
+    <h2 id="boundary">The scan agreement</h2>
+    <p>The <a class="term" data-term="query-engine" href="glossary.html#g-query-engine">query engine</a> separates requirements from hints in the <a class="term" data-term="request" href="glossary.html#g-request">scan request</a>. The <a class="term" data-term="scan-engine" href="glossary.html#g-scan-engine">scan engine</a> can ignore a preferred batch size. It has to account for the approval test, either by performing it or by preserving the inputs the engine needs to do so.</p>
+    <pre><code>Required   snapshot S, quantity &gt; 10, approved(id)
+           return id and price, price DESC then id ASC
+           take two after filtering
+Hint       prefer batches of two
+At start   object handles, memory grants, wakeups
+Reply      quantity &gt; 10 exact, approved(id) in engine
+           ordered candidates, no final limit</code></pre>
+    <p>The useful property here is that filtering a sorted sequence preserves its order. Since the scan guarantees global ordering, we can remove the sort even though the approval test and limit stay in the engine. Sorting each batch independently gives a weaker guarantee. A higher price can still turn up in a later batch, so we need a merge or a sort before we can stop.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Reply for one predicate</th><th>What reaches the engine</th><th>What can disappear</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Reply for one predicate">Exact</td><td data-th="What reaches the engine">All and only the qualifying rows, with their original multiplicities, subject to the other agreed restrictions.</td><td data-th="What can disappear">That predicate, provided its semantics match.</td></tr>
+          <tr><td data-th="Reply for one predicate">Safe prefilter</td><td data-th="What reaches the engine">Every possible match, perhaps extras.</td><td data-th="What can disappear">Keep the final check.</td></tr>
+          <tr><td data-th="Reply for one predicate">Unsupported</td><td data-th="What reaches the engine">All rows surviving other safe tests.</td><td data-th="What can disappear">Nothing for this predicate. Return its inputs.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>A Bloom filter for the <strong>complete</strong> approval registry is a safe prefilter. A filter built before ID 3 enters the registry can rule out a qualifying row. ScanDAL cannot use that filter for exclusion. An engine that needs a particular null ordering, collation, overflow rule or observable error must request it and check the reply. A hint may be ignored without changing any answer.</p>
+    <p>A simplified Rust signature makes the handoff explicit. The agreement records the exact predicates, safe prefilters, <a class="term" data-term="residual" href="glossary.html#g-residual">residual inputs</a> and guarantees. The engine inspects it before rewriting the query. Only starting the plan requires host resources.</p>
+    <pre><code>fn bind(layout: Arc&lt;Layout&gt;, request: ScanRequest)
+    -&gt; Result&lt;(ScanPlan, Agreement)&gt;
+fn start(plan: Arc&lt;ScanPlan&gt;, host: Bindings)
+    -&gt; Result&lt;Run&gt;</code></pre>
+    <p>The split between <code>bind</code> and <code>start</code> lets two runs share the same plan while using different I/O limits, memory grants and sources of dynamic updates.</p>
+  </section>
+  <section class="prose">
+
+    <h2 id="blueprint">One compiled query</h2>
+    <p>The <a class="term" data-term="plan" href="glossary.html#g-plan">ScanPlan</a> holds a reference to the immutable layout, a compiled Blueprint and the accepted guarantees. A region borrows that blueprint and tracks which predicates it still needs to evaluate. For the <a href="why.html#revenue">revenue query</a>, both rows of B ship to the US and exceed ten units. The view for B can drop both tests and keep the product sum. C still needs to distinguish its two rows.</p>
+    <pre><code>struct ScanPlan {
+    layout: Arc&lt;Layout&gt;,
+    query: Blueprint,
+    guarantees: Guarantees,
+}
+struct RegionView&lt;&#x27;a&gt; {
+    query: &amp;&#x27;a Blueprint,
+    remaining: PredicateMask,
+    positions: Selection,
+}</code></pre>
+    <p>The important detail in this sketch is what the bits of <code>remaining</code> refer to. Every region uses the same expression IDs in the same blueprint, even when the formats resolve the field references differently. When a child proves a predicate, it clears one bit in its own view. Its siblings still have to account for that predicate.</p>
+
+    <h2 id="dynamic">Dynamic inputs</h2>
+    <p>A changing cutoff can exclude a block only under a contract that guarantees safe tightening. A stream of join keys still being built can influence priority. It cannot certify absence. Starting another run binds fresh update sources, memory grants and object handles. An old cutoff is never part of the snapshot.</p>
+  </section>
+  <figure class="fig" id="fig-request-anatomy" data-fig="4.1" data-h="286" data-h-sm="286" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Scan capabilities">
+      <div class="seg" role="radiogroup" aria-label="Who evaluates approved(id)?">
+        <button type="button" role="radio" aria-checked="true" data-value="residual">Host checks approval</button>
+        <button type="button" role="radio" aria-checked="false" data-value="exact">Scan checks approval</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="Operations above and below the scan boundary"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 4.1</span>Both executions return IDs 5 and 3. With the approval test in the engine, a second batch supplies ID 3 after ID 6 fails.</figcaption>
+  </figure>
+
+  <section class="prose">
+
+    <h2 id="agreement">Partial and final results</h2>
+    <p>With <a href="aggregation.html#boundary">partial aggregation</a>, the scan returns states for the engine to merge and finalize. Removing the finalizer requires an agreement that covers the full input and produces the final value under the engine’s rules for nulls, empty inputs and overflow.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/contract.js"></script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-// patterns.html figures: F7.1 fig-gallop, F7.2 fig-merge-overlap.
+// patterns.html figures: F8.1 fig-gallop, F8.2 fig-merge-overlap.
 // Ports of kernel/gallop.rs (ZoneGallop::partition_point_from, probe_key) and of the passthrough and
 // cluster rules in merge/cluster.rs (try_pop_passthrough, pop_connected_overlap_cluster), so the
 // counts drawn here come from the rule the engine applies, not from a hand-set number.
@@ -102,7 +102,7 @@
   // A class sets `fill` in CSS and would beat the attribute, so a hatched rect drops its class.
   function hatchRect(rect, el, cls) { rect.setAttribute("class", ""); rect.setAttribute("fill", Fig.pattern(el, "hatch", { cls: cls })); return rect; }
 
-  // ------------------------------------------------------------------ F7.1 fig-gallop
+  // ------------------------------------------------------------------ F8.1 fig-gallop
   Fig.mount("fig-gallop", function (ctx) {
     var ZN = 48;
     // Zone z holds key values [z*1000, z*1000 + 899]; 900 to 999 is a gap with no row.
@@ -161,7 +161,7 @@
     return draw;
   });
 
-  // ------------------------------------------------------------------ F7.2 fig-merge-overlap
+  // ------------------------------------------------------------------ F8.2 fig-merge-overlap
   Fig.mount("fig-merge-overlap", function (ctx) {
     // Three runs over eight key epochs of 200 keys. In an epoch where the runs overlap, every run holds a
     // zone there, shifted by 10 keys per run so the ranges overlap but are not identical. In any other

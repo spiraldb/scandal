@@ -1,4 +1,4 @@
-// vortex.html figures: F2.1 fig-encoding-tree, F2.2 fig-compressed-filter.
+// vortex.html figures: F5.1 fig-encoding-tree, F5.2 fig-compressed-filter.
 (function () {
   "use strict";
 
@@ -16,19 +16,19 @@
     root.querySelectorAll('[data-key="' + key + '"]').forEach(function (n) { n.setAttribute("data-active", ""); });
   }
 
-  // ================================================================== F2.1 an encoding tree
+  // ================================================================== F5.1 an encoding tree
   // l_discount as a Vortex dictionary tree beside the same column as a flat Arrow buffer. The encoding
   // is a plausible choice for the generated column, not read from the benchmark file; byte counts are
   // arithmetic over ROWS.
   Fig.mount("fig-encoding-tree", function (ctx) {
     var ARROW = { label: "Arrow Float64", bytes: 8 * ROWS };
     var TREE = { id: "dict", name: "Dict", sub: "6,000,008 rows",
-      learn: "11 distinct values; a predicate on the values decides every row.",
+      learn: "A comparison on 11 values gives one result per dictionary entry.",
       kids: [
         { id: "values", name: "values", sub: "11 doubles", bytes: 11 * 8,
-          learn: "The only place the comparison runs." },
+          learn: "Each distinct discount rate needs one comparison." },
         { id: "codes", name: "codes", sub: "4 bits per row", bytes: ROWS / 2,
-          learn: "Read only when some value matched." }
+          learn: "The codes map matching entries to row positions." }
       ] };
     function treeBytes(n) { return (n.bytes || 0) + (n.kids || []).reduce(function (a, k) { return a + treeBytes(k); }, 0); }
     function flatten(n, depth, out) { n.depth = depth; out.push(n); (n.kids || []).forEach(function (k) { flatten(k, depth + 1, out); }); return out; }
@@ -101,7 +101,7 @@
     return draw;
   });
 
-  // ================================================================== F2.2 filter on a dictionary
+  // ================================================================== F5.2 filter on a dictionary
   // Eleven discount values (tpch_gen DISC_RATES), a 64-row sample of codes, and the work each strategy
   // does over all ROWS. Q6 keeps 0.05, 0.06 and 0.07.
   Fig.mount("fig-compressed-filter", function (ctx) {
@@ -139,13 +139,14 @@
       // row 1: dictionary values
       var rowGap = narrow ? 34 : 26, vy = narrow ? 18 : 8;
       var vh = Math.max(24, Math.min(48, (H - vy - 2 * rowGap - 6) / 3)), vw = gw / VALUES.length;
-      text(el, narrow ? 0 : 0, narrow ? vy - 6 : vy + vh / 2 + 4, narrow ? "dictionary values (11)" : "values (11)", "ink");
+      text(el, narrow ? 0 : 0, narrow ? vy - 6 : vy + vh / 2 + 4, narrow ? "discount rates (%)" : "values (11)", "ink");
       var valueEls = VALUES.map(function (v, k) {
         var cls = strat === "decode" ? "is-track" : matches(v) ? "is-claim" : "is-keep";
         var g = el("g", { "data-key": "v" + k, "aria-label": "Value " + v.toFixed(2) + ", code " + k + (strat === "dict" ? (matches(v) ? ": matches" : ": no match") : ": not evaluated on its own") });
         Fig.el("rect", { x: x0 + k * vw + 1, y: vy, width: vw - 2, height: vh, "class": cls }, g);
         var t = Fig.el("text", { x: x0 + k * vw + vw / 2, y: vy + vh / 2 + 4, "text-anchor": "middle", "class": "mono" + (cls === "is-claim" ? "" : " ink"), text: narrow ? String(Math.round(v * 100)) : v.toFixed(2) }, g);
         if (cls === "is-claim") t.setAttribute("style", "fill: var(--sp-on-accent)");
+        if (cls === "is-keep") t.setAttribute("style", "fill: var(--sp-surface)");
         return g;
       });
 

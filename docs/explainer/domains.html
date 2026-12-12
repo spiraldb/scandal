@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Row domains and transformations · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-chapter="domains">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-1">Part I — The architecture</a> · Chapter 3</p>
+    <h1>Row domains and transformations</h1>
+    <p class="lede">In an array of lists, position 3 identifies the fourth list. In the child array it identifies the fourth element, which might still belong to the first list. A row domain tells us which set of positions we’re referring to.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+
+    <h2 id="domains">List offsets</h2>
+    <pre><code>Parent       0       1       2       3
+List       [A,B]    [C]     []    [D,E,F]
+Offsets     0       2       3       3      6
+Element     0   1   2   3   4   5
+Value       A   B   C   D   E   F</code></pre>
+    <p>A <a class="term" data-term="domain" href="glossary.html#g-domain">row domain</a> identifies the coordinate system of a selection. Parent 3 owns the range [3, 6), containing D, E and F. The two equal offsets for parent 2 give [3, 3), an empty range. Copying the parent bitmap to the elements can therefore lose values or select elements from a different list.</p>
+    <p>For each selected parent in <code>{0, 3}</code>, two consecutive offsets bound its elements. The union of [0, 2) and [3, 6) gives <strong>{0, 1, 3, 4, 5}</strong>. Until those offsets arrive, the element reader cannot translate the selection into byte ranges. This dependency can give a small offsets read priority over a much larger transfer.</p>
+
+    <h3 id="length">List lengths</h3>
+    <p>For the projection <code>list_len(items)</code>, ScanDAL subtracts each offset from the next. The offsets [0, 2, 3, 3, 6] give lengths [2, 1, 0, 3]. A null element occupies a slot and counts toward the length. A null list returns null, so if parent 3 is null the result is [2, 1, 0, null].</p>
+    <p>When offsets and parent validity are independently readable, this projection removes the entire element subtree from the read plan. Even if each element is a struct, none of its fields need decoding. If the format stores the list boundaries together with element data, the reader may still have to fetch those bytes.</p>
+
+    <h3 id="back">From elements back to lists</h3>
+    <p>An element filter matching B and D selects element positions {1, 3}. Mapping those positions back to parents gives {0, 3}, the lists with at least one hit. An <code>EXISTS</code> test needs only that parent set. Returning the complete lists also requires A, E and F.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Question</th><th>Output positions</th><th>Reason</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Question">Inner UNNEST of selected parents</td><td data-th="Output positions">0, 1, 3, 4, 5 in elements</td><td data-th="Reason">Emit one row per element.</td></tr>
+          <tr><td data-th="Question">Parents with any hit</td><td data-th="Output positions">0, 3 in parents</td><td data-th="Reason">Collapse multiple hits per parent.</td></tr>
+          <tr><td data-th="Question">Parents with no hit</td><td data-th="Output positions">1, 2 in parents</td><td data-th="Reason">The empty list has no match.</td></tr>
+          <tr><td data-th="Question">All elements satisfy</td><td data-th="Output positions">2 in parents</td><td data-th="Reason">For this universal test an empty list passes vacuously.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>An inner <code>UNNEST</code> also respects parent validity. If parent 3 is null, its physical span can still contain D, E and F, but none of them appear in the result. The same rule applies to a non-nullable field inside a nullable struct. Even an exact match on the field needs the parent’s validity bit.</p>
+
+    <h2 id="selection">Selection algebra</h2>
+    <p>Selections in the same row domain can be intersected, combined by union or subtracted. For the <a href="why.html#revenue">revenue query</a> in file P, the intersection of the masks for <code>country</code> and <code>quantity</code> selects {2, 3, 5}. Subtracting a deletion at position 3 leaves {2, 5}.</p>
+    <pre><code>struct Selection {
+    domain: RowDomainId,
+    rows: RowSet,
+}
+struct Address {
+    snapshot: SnapshotId,
+    file: FileVersion,
+    ordinal: u64,
+}</code></pre>
+    <p>A <code>Selection</code> is a set. That’s useful when deciding what to fetch, since we’d prefer to read a value only once. It does mean we’ve lost the order and multiplicity of the original request. For a join asking for [5, 2, 5], we can fetch {2, 5} and keep a separate index vector [1, 0, 1] into that pair. This operation is called a gather.</p>
+
+    <h3 id="composition">Deletes and gathers</h3>
+    <p>A delete at file position 5 removes both occurrences of 5 from [5, 2, 5]. It leaves just row 2. The compact buffer containing rows 2 and 5 has positions 0 and 1. Subtracting {5} from those positions has no effect.</p>
+    <pre><code>Physical addresses       2   5
+Visible                   1   0
+Gather indices            1   0   1
+Visibility after gather   0   1   0</code></pre>
+    <p>ScanDAL can intersect with visibility before fetching or carry the visibility bits through the same gather. The first route avoids a price read for 5. The second works when the delete vector arrives after the buffer. Both remove <em>every</em> reference to the deleted row. Any aggregate over the buffer must wait for that decision.</p>
+
+    <h2 id="dictionary">Shared dictionaries</h2>
+    <p>Blocks A and B of P share a dictionary in which code 1 means US. A contains codes [0, 1] and B contains [1, 1]. A test on dictionary entry 1 applies to both blocks. Mapping that answer through the codes selects local position {1} in A and {0, 1} in B.</p>
+    <p>Reusing A’s row mask for B loses B’s first row, position 2 in the file. The cache can share the entry test by dictionary and expression, but the matching rows also depend on each block’s own codes and validity.</p>
+
+    <h2 id="visibility">Physical extent and visible rows</h2>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Fact about P</th><th>Value</th><th>What it authorizes</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Fact about P">Exact extent</td><td data-th="Value">8 positions</td><td data-th="What it authorizes">Locate D at [6, 8).</td></tr>
+          <tr><td data-th="Fact about P">Estimated matches</td><td data-th="Value">Perhaps 2</td><td data-th="What it authorizes">Reserve initial space, subject to adjustment.</td></tr>
+          <tr><td data-th="Fact about P">Visible count after deleting 3</td><td data-th="Value">7</td><td data-th="What it authorizes">Answer a visible row count before the revenue filter.</td></tr>
+          <tr><td data-th="Fact about P">Revenue matches after deleting 3</td><td data-th="Value">2</td><td data-th="What it authorizes">Read prices for 2 and 5.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Skipping A leaves B at file positions 2 and 3. A delete at 3 therefore removes B’s local position 1, even if B is the first block the scan delivers. In reverse traversal D arrives first, but its two rows still have addresses 6 and 7. The scan derives original row numbers from physical extents, independently of how many rows it has returned.</p>
+
+    <h3 id="unknown">Global row numbers</h3>
+    <p>To assign a global row number we need exact extents for all preceding files. An estimate that’s off by two shifts every subsequent address by two. ScanDAL keeps the file-local identity until the missing extents are known, and resolves them before delivery if the query requests global positions.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+</body>
+</html>

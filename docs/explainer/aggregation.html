@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Aggregation without materialization · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-chapter="aggregation">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-3">Part III — Doing less work</a> · Chapter 11</p>
+    <h1>Aggregation without materialization</h1>
+    <p class="lede">We can merge a sum stored in a file footer with one we’ve just computed over a filtered array. Both are aggregate partials. They need to agree on the arithmetic, and between them they need to account for every qualifying row exactly once.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+
+    <h2 id="states">Aggregate states</h2>
+    <pre><code>SELECT SUM(price), MAX(quantity), COUNT(*)
+FROM orders
+WHERE country = &#x27;US&#x27;</code></pre>
+    <p>For this example the <code>orders</code> table spans five files. Each file contributes to the same three aggregates, using whichever representation its format makes available. Prices and quantities are integers. A dash denotes an aggregate with no non-null input.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>File</th><th>Evidence or input</th><th>Partial (sum, max, count)</th></tr></thead>
+        <tbody>
+          <tr><td data-th="File">1</td><td data-th="Evidence or input">Only UK orders</td><td data-th="Partial (sum, max, count)">No contribution</td></tr>
+          <tr><td data-th="File">2</td><td data-th="Evidence or input">All US, exact footer for two rows</td><td data-th="Partial (sum, max, count)">(800, 30, 2)</td></tr>
+          <tr><td data-th="File">3</td><td data-th="Evidence or input">Two US zones with partials (100, 5, 1) and (500, 20, 1)</td><td data-th="Partial (sum, max, count)">(600, 20, 2)</td></tr>
+          <tr><td data-th="File">4</td><td data-th="Evidence or input">US price 40 occurs three times, quantities 3, 8, 4</td><td data-th="Partial (sum, max, count)">(120, 8, 3)</td></tr>
+          <tr><td data-th="File">5</td><td data-th="Evidence or input">One US row (NULL, 12) and one rejected UK row</td><td data-th="Partial (sum, max, count)">(–, 12, 1)</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The three nonempty sums give 800 + 600 + 120 = <strong>1,520</strong>, and file 2 supplies the maximum quantity of <strong>30</strong>. The counts add up to <strong>8</strong> because the US shipment in file 5 contributes a row even though its price is null.</p>
+    <p>In file 4 we can compute the sum from a dictionary entry and its frequency, 40 × 3 = 120. We’ve learned very little about <code>MAX(quantity)</code> in the process. For that we still need the quantities 3, 8 and 4 or a summary covering the same three rows.</p>
+
+    <h3 id="empty">Empty input and null values</h3>
+    <p>An integer sum needs to distinguish zero from the absence of any non-null input. A simplified state stores that distinction alongside the running total.</p>
+    <pre><code>struct SumState {
+    total: WideInteger,
+    seen_non_null: bool,
+}</code></pre>
+    <p>We merge the totals under the agreed overflow policy and combine the flags with OR. File 5 contributes a state with a clear flag. On its own that state finalizes to SQL null, and merging it with file 2 leaves 800. An empty partial tells us we’re done with that region. A missing partial leaves us with work to do.</p>
+    <p>The count depends on which expression the query names. <code>COUNT(*)</code> includes file 5’s matching row, while <code>COUNT(price)</code> excludes it and returns seven. Both counts return zero on an empty selection.</p>
+
+    <h2 id="coverage">Coverage after a deletion</h2>
+    <p>File 2’s footer sums 350 and 450. After we delete the second row the footer still says 800, but only 350 contributes and the count falls to one. If the deleted row held the maximum of <code>quantity</code>, knowing the old maximum and the deleted value still leaves the next largest quantity unknown.</p>
+    <p>If we delete one of file 4’s three matching rows, the constant price and the new live count give 40 × 2 = 80. For <code>MAX(quantity)</code> it matters which row disappeared. Deleting the row for eight units leaves a maximum of four. Deleting either other row leaves eight.</p>
+
+    <h2 id="product">Group identity</h2>
+    <p>A joint frequency table for <code>price</code> and <code>quantity</code> preserves the <a href="vortex.html#state">pairing of the inputs</a> to <code>SUM(price * quantity)</code>. The worker can multiply each distinct pair once and weight the result by its count. Grouping by customer requires one more key in that table.</p>
+    <p>In the <a href="why.html#revenue">revenue query</a>, the stored total of 18,750 for B spans two customers. The grouped result needs separate contributions of 5,250 for customer 10 and 13,500 for customer 30. Only the first merges with customer 10’s other contribution of 10,000. A zone with a single customer can reuse its scalar partial by attaching that customer’s key.</p>
+
+    <h2 id="boundary">The merge contract</h2>
+    <p>The engine accepts a state only when the function, input types, options, state format and merge order agree. For example, a partition with one price of 10 and a partition with nine prices of 20 have a combined average of 19. Averaging the partition averages gives 15. Merging sums and counts gives (10 + 180) / (1 + 9) = 19. For floating-point sums, changing the order of addition can also change the answer. If the engine requires a particular order, the scan needs a compatible state representation or must return the values in that order.</p>
+    <p>The run retains every outstanding group state under its memory grant. When a partial batch crosses the boundary the receiving operator takes responsibility for merging it. A final scalar can cross only once all contributing regions are accounted for.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+</body>
+</html>

@@ -3,116 +3,80 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>What runs where today · The ScanDAL Explainer</title>
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Which guarantees travel together? · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
-<style>
-.grid-legend { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; align-items: center; margin-top: 1.25rem; font-size: 0.875rem; color: var(--sp-ink-muted); }
-.grid-legend .lg-item { display: inline-flex; align-items: center; gap: 0.375rem; }
-.grid-tbl td .na { color: var(--sp-ink-faint); }
-.grid-tbl tr.cat-row td {
-  background: var(--sp-surface-shade); font-family: var(--sp-font-mono); font-size: 0.75rem;
-  text-transform: uppercase; letter-spacing: 0.04em; color: var(--sp-ink); padding: 0.4rem 0.75rem;
-  border-top: 1px solid var(--sp-edge); border-bottom: 1px solid var(--sp-edge);
-}
-.grid-tbl td:first-child { min-width: 14rem; }
-@media (max-width: 599px) {
-  .grid-tbl td:first-child { min-width: 0; }
-  .grid-tbl tr.cat-row td { padding: 0.4rem 0.25rem; }
-}
-</style>
 </head>
 <body data-chapter="matrix">
 <a class="skip-link" href="#main">Skip to content</a>
 <div id="sp-topbar"></div>
 <main id="main" class="page">
   <header class="chapter-head">
-    <p class="eyebrow">Appendix</p>
-    <h1>What runs where today</h1>
-    <p class="lede">For each mechanism, whether it runs by default, only when opted in, only in tests, or not yet, in each host engine and format. The badges were read from the code, not run: a badge says a path exists, not that it is fast.</p>
+    <p class="eyebrow">Reference</p>
+    <h1>Which guarantees travel together?</h1>
+    <p class="lede">For each optimization, these tables list what the query engine must accept, what the format must supply and how the scan proceeds when a guarantee is missing.</p>
   </header>
-
   <nav class="toc" aria-label="On this page"></nav>
-
   <section class="prose">
-    <h2 id="legend">How to read the grids</h2>
-    <div class="grid-legend" role="list" aria-label="Status legend">
-      <span class="lg-item" role="listitem"><span class="st st-live">Live</span> on by default</span>
-      <span class="lg-item" role="listitem"><span class="st st-opt">Opt-in</span> behind a rule, build option or setting</span>
-      <span class="lg-item" role="listitem"><span class="st st-test">Test-only</span> only tests or benchmarks run it</span>
-      <span class="lg-item" role="listitem"><span class="st st-design">Not built</span> not built for this engine or format</span>
-      <span class="lg-item" role="listitem">— does not apply to this engine or format</span>
+
+    <h2 id="legend">Requirements for a filtered sum</h2>
+    <p>For <a href="plan.html#three-states"><code>SUM(price) WHERE quantity &gt; 10</code></a>, zone B contains two quantities above ten and a stored sum of 800. Without a null count, the planner needs the validity bits or the values to establish that both rows qualify. Without compatible overflow semantics, even complete evidence leaves the engine responsible for the sum.</p>
+
+    <h2 id="host-grid">Query engine guarantees</h2>
+    <div class="tbl-scroll" id="tbl-hosts">
+      <table class="tbl stack">
+        <thead><tr><th>Operation</th><th>Required guarantee</th><th>If it’s missing</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Operation"><a href="contract.html#request">Projection</a></td><td data-th="Required guarantee">Each output expression preserves the engine’s result type, values, nulls and errors.</td><td data-th="If it’s missing">Return the inputs the engine needs to evaluate the expression.</td></tr>
+          <tr><td data-th="Operation"><a href="why.html#boundary">Filter</a></td><td data-th="Required guarantee">Exact truth under the engine’s types, nulls and error rules.</td><td data-th="If it’s missing">Keep the residual and its inputs.</td></tr>
+          <tr><td data-th="Operation"><a href="contract.html#deep">Limit</a></td><td data-th="Required guarantee">All preceding row eliminations are complete. Respect required order.</td><td data-th="If it’s missing">Use demand as a hint and allow more batches.</td></tr>
+          <tr><td data-th="Operation"><a href="patterns.html#topk">Top-K</a></td><td data-th="Required guarantee">Eligible winners under the full ordering, null policy and ties.</td><td data-th="If it’s missing">Return candidates to an engine sort.</td></tr>
+          <tr><td data-th="Operation"><a href="plan.html#agg-ladder">Aggregate</a></td><td data-th="Required guarantee">Compatible input, state, merge, overflow and finalization.</td><td data-th="If it’s missing">Return the qualifying inputs.</td></tr>
+          <tr><td data-th="Operation"><a href="plan.html#runtime">Dynamic exclusion</a></td><td data-th="Required guarantee">A safe upper bound on all possible matches.</td><td data-th="If it’s missing">Wait for a complete publication or retain candidates.</td></tr>
+        </tbody>
+      </table>
     </div>
-    <ul>
-      <li><strong>DataFusion</strong>: a table provider and scan node; its optimizer rewrites are opt-in.</li>
-      <li><strong>DuckDB</strong>: scan functions on DuckDB's native table-scan path, reading through DuckDB's own filesystem and taking its filter and projection pushdown.</li>
-    </ul>
+
+    <h2 id="format-grid">Format capabilities</h2>
+    <div class="tbl-scroll" id="tbl-formats">
+      <table class="tbl stack">
+        <thead><tr><th>Region</th><th>Usable fact</th><th>Boundary</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Region">Parquet row group</td><td data-th="Usable fact">An upper bound of 8 rules out <code>quantity &gt; 10</code>.</td><td data-th="Boundary">A loose bound cannot answer MAX.</td></tr>
+          <tr><td data-th="Region"><a href="interface.html#statistics">Parquet page or Vortex zone</a></td><td data-th="Usable fact">Bounds can narrow the selection within a surviving group.</td><td data-th="Boundary">Other fields can have different boundaries. Each reader maps the selected positions independently.</td></tr>
+          <tr><td data-th="Region">Vortex dictionary</td><td data-th="Usable fact">No passing values can eliminate codes for a strict comparison.</td><td data-th="Boundary">A null-sensitive predicate also needs validity.</td></tr>
+          <tr><td data-th="Region">Table snapshot</td><td data-th="Usable fact">A deletion vector removes original file positions.</td><td data-th="Boundary">A stale physical sum includes deleted values.</td></tr>
+          <tr><td data-th="Region">List</td><td data-th="Usable fact">Offsets and parent validity suffice for <a href="domains.html#length"><code>list_len</code></a>.</td><td data-th="Boundary">An empty list and a null list can have identical offsets.</td></tr>
+          <tr><td data-th="Region">Sorted run</td><td data-th="Usable fact">A strict gap permits compatible blocks to pass through.</td><td data-th="Boundary">Equal boundary keys require duplicate handling.</td></tr>
+          <tr><td data-th="Region">Dense leaf</td><td data-th="Usable fact">One exact extent maps directly to a contiguous read.</td><td data-th="Boundary">An estimated extent cannot locate the last byte.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 id="runtime-grid">Host responsibilities</h2>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Handoff</th><th>Host obligation</th><th>What releases it</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Handoff">Read ticket</td><td data-th="Host obligation">Deliver success, failure or acknowledged cancellation.</td><td data-th="What releases it">The run retires that ticket exactly once.</td></tr>
+          <tr><td data-th="Handoff">Buffer grant</td><td data-th="Host obligation">Charge the backing allocation across all subscribers.</td><td data-th="What releases it">Last reference drops or another account accepts ownership.</td></tr>
+          <tr><td data-th="Handoff">CPU work</td><td data-th="Host obligation">Return its result or terminal error, even during shutdown.</td><td data-th="What releases it">The run consumes or discards the completion.</td></tr>
+          <tr><td data-th="Handoff">Blocked worker</td><td data-th="Host obligation">Arm a wakeup and recheck the observed dependency.</td><td data-th="What releases it">A completion, grant, demand change or cancellation makes progress possible.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>See the <a href="hosts.html#who-saves">two host traces</a> for the same query on Tokio and fixed workers.</p>
   </section>
-
-  <section class="prose">
-    <h2 id="host-grid">Host engines</h2>
-    <p>Mechanisms in the core take the status of the host's scan path; the rewrites are opt-in: rules registered in DataFusion, an environment setting in the DuckDB integration.</p>
-  </section>
-
-  <div class="tbl-scroll tbl-wide">
-    <table class="tbl stack grid-tbl" id="tbl-hosts">
-      <thead><tr><th>Mechanism</th><th>DataFusion</th><th>DuckDB</th></tr></thead>
-      <tbody>
-        <tr class="cat-row"><td colspan="3">Execution, I/O and memory</td></tr>
-        <tr><td data-th="Mechanism"><a href="interface.html">The host runs the scan on its own threads</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="execution.html">One scan shared by many workers</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="io.html">Object-storage reads through one scheduler</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="io.html">Memory budget composed with the host's</a></td><td data-th="DataFusion"><span class="st st-opt">Opt-in</span></td><td data-th="DuckDB"><span class="st st-design">Not built</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="execution.html">Ordering and LIMIT</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-design">Not built</span></td></tr>
-        <tr class="cat-row"><td colspan="3">Filters and pruning</td></tr>
-        <tr><td data-th="Mechanism"><a href="plan.html">Pushed projection and filters, zones proved out or in</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="execution.html">Filter columns first, learned filter order</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="vortex.html">Filter on dictionary values</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="plan.html">Runtime filters from joins and top-K</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="plan.html">Exact scan statistics and row counts</a></td><td data-th="DataFusion"><span class="st st-live">Live</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
-        <tr class="cat-row"><td colspan="3">Projection and nesting</td></tr>
-        <tr><td data-th="Mechanism"><a href="interface.html">Projection down to nested fields</a></td><td data-th="DataFusion"><span class="st st-opt">Opt-in</span></td><td data-th="DuckDB"><span class="st st-opt">Opt-in</span></td></tr>
-        <tr class="cat-row"><td colspan="3">Rewrites and access patterns</td></tr>
-        <tr><td data-th="Mechanism"><a href="plan.html">Aggregates from statistics</a></td><td data-th="DataFusion"><span class="st st-opt">Opt-in</span></td><td data-th="DuckDB"><span class="st st-opt">Opt-in</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="plan.html">Top-K in zone order</a></td><td data-th="DataFusion"><span class="st st-opt">Opt-in</span></td><td data-th="DuckDB"><span class="st st-design">Not built</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="patterns.html">Sorted probe</a></td><td data-th="DataFusion"><span class="st st-opt">Opt-in</span></td><td data-th="DuckDB"><span class="st st-design">Not built</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="patterns.html">Merges</a></td><td data-th="DataFusion"><span class="st st-test">Test-only</span></td><td data-th="DuckDB"><span class="st st-design">Not built</span></td></tr>
-        <tr><td data-th="Mechanism"><a href="patterns.html">Deletes</a></td><td data-th="DataFusion"><span class="st st-opt">Opt-in</span></td><td data-th="DuckDB"><span class="st st-live">Live</span></td></tr>
-      </tbody>
-    </table>
-  </div>
-
-  <section class="prose">
-    <h2 id="format-grid">Storage and table formats</h2>
-    <p>A badge is the best status on either host. Iceberg and the ORC-like container are read only under DataFusion, as build options; <code>.duckdb</code> files are read by default under DuckDB and as a build option under DataFusion. The ORC-like column is a test container, not Apache ORC. Iceberg is given the list of data files and each file's key bounds; it does not read manifest files itself.</p>
-  </section>
-
-  <div class="tbl-scroll tbl-wide">
-    <table class="tbl stack grid-tbl" id="tbl-formats">
-      <thead><tr><th>Capability</th><th>Vortex</th><th>Parquet</th><th>Iceberg</th><th>ORC-like test container</th><th>.duckdb</th></tr></thead>
-      <tbody>
-        <tr class="cat-row"><td colspan="6">Layout and plan</td></tr>
-        <tr><td data-th="Capability"><a href="interface.html">Leaf decode</a></td><td data-th="Vortex"><span class="st st-live">Live</span></td><td data-th="Parquet"><span class="st st-live">Live</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC-like test container"><span class="st st-test">Test-only</span></td><td data-th=".duckdb"><span class="st st-live">Live</span></td></tr>
-        <tr><td data-th="Capability"><a href="interface.html">Nested lists and repeated fields</a></td><td data-th="Vortex"><span class="st st-live">Live</span></td><td data-th="Parquet"><span class="st st-live">Live</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC-like test container"><span class="st st-design">Not built</span></td><td data-th=".duckdb"><span class="st st-design">Not built</span></td></tr>
-        <tr><td data-th="Capability"><a href="patterns.html">Deletes</a></td><td data-th="Vortex"><span class="st st-opt">Opt-in</span></td><td data-th="Parquet"><span class="st st-opt">Opt-in</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC-like test container"><span class="na">—</span></td><td data-th=".duckdb"><span class="st st-live">Live</span></td></tr>
-        <tr class="cat-row"><td colspan="6">I/O</td></tr>
-        <tr><td data-th="Capability"><a href="io.html">Coalescing</a></td><td data-th="Vortex"><span class="st st-live">Live</span></td><td data-th="Parquet"><span class="st st-live">Live</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC-like test container"><span class="st st-test">Test-only</span></td><td data-th=".duckdb"><span class="st st-live">Live</span></td></tr>
-        <tr class="cat-row"><td colspan="6">Statistics and indexes</td></tr>
-        <tr><td data-th="Capability"><a href="plan.html">Zone statistics, out and in</a></td><td data-th="Vortex"><span class="st st-live">Live</span></td><td data-th="Parquet"><span class="st st-live">Live</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC-like test container"><span class="st st-test">Test-only</span></td><td data-th=".duckdb"><span class="st st-live">Live</span></td></tr>
-        <tr><td data-th="Capability"><a href="plan.html">Aggregates from statistics without I/O</a></td><td data-th="Vortex"><span class="st st-opt">Opt-in</span></td><td data-th="Parquet"><span class="st st-opt">Opt-in</span></td><td data-th="Iceberg"><span class="st st-opt">Opt-in</span></td><td data-th="ORC-like test container"><span class="st st-test">Test-only</span></td><td data-th=".duckdb"><span class="st st-opt">Opt-in</span></td></tr>
-        <tr class="cat-row"><td colspan="6">Random access, probes and compaction</td></tr>
-        <tr><td data-th="Capability"><a href="patterns.html">Sorted probe on encoded keys</a></td><td data-th="Vortex"><span class="st st-opt">Opt-in</span></td><td data-th="Parquet"><span class="st st-opt">Opt-in</span></td><td data-th="Iceberg"><span class="st st-design">Not built</span></td><td data-th="ORC-like test container"><span class="st st-design">Not built</span></td><td data-th=".duckdb"><span class="st st-test">Test-only</span></td></tr>
-        <tr><td data-th="Capability"><a href="patterns.html">Merge without re-encoding</a></td><td data-th="Vortex"><span class="st st-test">Test-only</span></td><td data-th="Parquet"><span class="st st-design">Not built</span></td><td data-th="Iceberg"><span class="na">—</span></td><td data-th="ORC-like test container"><span class="st st-design">Not built</span></td><td data-th=".duckdb"><span class="st st-test">Test-only</span></td></tr>
-      </tbody>
-    </table>
-  </div>
 </main>
 <div id="sp-chapter-foot"></div>
-
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
 <script src="data.js"></script>
 <script src="glossary.js"></script>
 <script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
 <script src="glossary/plan.js"></script>
 <script src="glossary/execution.js"></script>
 <script src="glossary/io.js"></script>

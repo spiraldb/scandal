@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Scheduling I/O · The ScanDAL Explainer</title>
+<link rel="icon" href="assets/favicon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-chapter="scheduling">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<main id="main" class="page">
+  <header class="chapter-head">
+    <p class="eyebrow"><a href="index.html#part-4">Part IV — Keeping the machine busy</a> · Chapter 14</p>
+    <h1>Scheduling I/O</h1>
+    <p class="lede">Given 100,000 potential reads and 64 request slots, which 64 should we issue? Some reads supply data we already need. Others tell us which of the remaining requests are worth issuing at all.</p>
+  </header>
+  <nav class="toc" aria-label="On this page"></nav>
+  <section class="prose">
+
+    <h2 id="ready">I/O dependencies</h2>
+    <p>Of the 64 slots, 63 are occupied for at least another 30 ms. The next batch depends on a read of region A. Region B may contain additional matching rows. Each data read takes 15 ms, and the format offers a Bloom filter for B that takes 12 ms to fetch and probe.</p>
+    <p>For an ordered limit of one batch, A contains enough qualifying rows to finish the scan. If its address is available, issuing A immediately delivers the result at 15 ms. Probing B first delays delivery to 27 ms without avoiding any required read. The limit already makes B unnecessary.</p>
+    <p>For a scan of all matches we also have to account for B. If a metadata computation already running on the CPU needs another 12 ms to locate A, we can fit the probe into that wait. Reading B directly ties up the last slot for 15 ms, delaying A by 3 ms.</p>
+    <pre><code>First request     Time in the last slot       Both regions resolved
+B’s filter, miss  probe 0–12   A 12–27              27 ms
+B’s filter, hit   probe 0–12   A 12–27   B 27–42    42 ms
+B directly        B     0–15   A 15–30              30 ms</code></pre>
+    <p>A possible hit still requires reading B. If the filter rules out B 90% of the time, the expected time for the two regions is 0.9 × 27 + 0.1 × 42 = 28.5 ms. At a 25% rejection rate it rises to 38.25 ms. With these timings the probe saves time only when the rejection rate exceeds 80%.</p>
+    <p>Only the pending requests matter to this comparison. Reads that share an existing transfer need no new slot. A pair of adjacent reads can become a single physical request. The scheduler prices the alternatives that remain after those adjustments.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Request</th><th>What it unlocks</th><th>What can go wrong</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Request">Next required input</td><td data-th="What it unlocks">Delivery and release of queued output</td><td data-th="What can go wrong">A delay stalls delivery.</td></tr>
+          <tr><td data-th="Request">Manifest or offsets</td><td data-th="What it unlocks">Addresses for dependent reads</td><td data-th="What can go wrong">Descriptors for distant reads can fill memory.</td></tr>
+          <tr><td data-th="Request">Bloom filter</td><td data-th="What it unlocks">A chance to avoid a large read</td><td data-th="What can go wrong">A possible hit adds a dependent wait.</td></tr>
+          <tr><td data-th="Request">Filter column</td><td data-th="What it unlocks">Useful CPU work and a selection</td><td data-th="What can go wrong">Too much input queues behind a saturated CPU.</td></tr>
+          <tr><td data-th="Request">Payload</td><td data-th="What it unlocks">Output after filtering</td><td data-th="What can go wrong">An early request can fetch rejected rows.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The scheduler protects the capacity needed to finish mandatory work. For example, an early payload read that uses the last available buffer can delay A even when the device has a free slot. The <a href="memory.html#reserve">memory reservation</a> for A therefore participates in the same decision.</p>
+
+    <h2 id="cover">The cost of discovery</h2>
+    <p>We can afford to defer a decision for as long as other useful work covers the wait. With 20 ms of independent work and a spare slot, a 12 ms index lookup can finish before we need to choose the next data read. With only 2 ms of work, the consumer may spend the other 10 ms waiting for us.</p>
+    <p>The <a href="execution.html#worker">Bloom filter calculation</a> weighs the exposed delay against the probability of avoiding a read. The same decision depends on downstream capacity. If workers already have more compressed input than they can decode, a speculative read occupies a buffer without bringing delivery forward.</p>
+
+    <h2 id="slots">Queue capacity</h2>
+    <p>The queue model below assigns one MiB of input capacity to each request, including metadata. That simplifying assumption lets us express both the memory grant and the CPU’s demand for input in units of requests. Scratch and output have separate reservations. The limits on discovery and speculation are illustrative policy choices.</p>
+    <p>At the initial settings, the link transfers 100 MiB/s × 0.05 s = 5 MiB during one first-byte delay. The model uses this estimate for five discovery requests. It also reserves one slot for mandatory work and admits 24 inputs for filtering. At 10% survival it rounds 2.4 expected survivors up to three speculative reads. That leaves 64 − 1 − 5 − 24 − 3 = 31 slots idle.</p>
+  </section>
+  <figure class="fig" id="fig-admit" data-fig="14.1" data-illustrative data-h="220" data-h-sm="220">
+    <div class="fig-controls" role="group" aria-label="Scheduling inputs">
+      <label class="range">Latency <code>50 ms</code><input type="range" aria-label="First-byte latency in milliseconds" min="0" max="100" step="5" value="50"></label>
+      <label class="range">Bandwidth <code>100 MiB/s</code><input type="range" aria-label="Bandwidth in MiB per second" min="50" max="1000" step="50" value="100"></label>
+      <label class="range">Slots <code>64</code><input type="range" aria-label="Concurrent request slots" min="1" max="64" value="64"></label>
+      <label class="range">CPU <code>24</code><input type="range" aria-label="Ready input target in requests" min="1" max="64" value="24"></label>
+      <label class="range">Grant <code>64 MiB</code><input type="range" aria-label="Available input grant in MiB" min="1" max="64" value="64"></label>
+      <label class="range">Survive <code>10%</code><input type="range" aria-label="Expected percentage of inputs with matches" min="0" max="100" step="5" value="10"></label>
+      <div class="seg" role="radiogroup" aria-label="Output order">
+        <button type="button" role="radio" aria-checked="true" data-value="free">Unordered</button>
+        <button type="button" role="radio" aria-checked="false" data-value="ordered">Row order</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="img" aria-label="Assignment of up to 64 slots"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 14.1</span>A free network slot can stay idle when an input buffer is unavailable or when ordered delivery limits how far ahead the scan can read.</figcaption>
+  </figure>
+  <section class="prose">
+
+    <h3 id="policy">Assumptions behind the model</h3>
+    <p>The model admits at most one request per slot and one per available MiB. In ordered mode it also caps the total at eight, including the next required input. One slot goes to that input first. The discovery allowance is the bandwidth-delay product in MiB rounded up, with a minimum of one and a maximum of eight when capacity permits.</p>
+    <p>The remaining slots go to independent filter reads up to the CPU target. Speculative reads are limited to half that target or the expected number of filter inputs with matches, whichever is smaller, rounding both up. When CPU is saturated, a deeper queue can increase the amount of retained input without increasing throughput.</p>
+
+    <h3 id="choice">Query priorities</h3>
+    <p>A stored aggregate state can free a request slot by eliminating the last use of an input. An ordering guarantee can make a previously speculative read mandatory. For the <a href="patterns.html#hundred">ranking query</a>, the scheduler can fetch the payloads of the first 96 guaranteed winners while workers rank candidates for the remaining four places.</p>
+    <p>A <a href="dynamic.html">join filter</a> can change priorities while the build set grows. Dropping reads requires a guarantee that no later key can match.</p>
+
+    <h2 id="last">The point of submission</h2>
+    <p>While a request is queued, a new proof can eliminate its last subscriber. Even after admission the scheduler can release its reservation if the host has yet to submit the read. After submission the host may have to finish the transfer. The proof can still save the cost of decoding the result.</p>
+    <p>The host reports submission and completion times. A gap between a dependency becoming ready and a required submission, with both CPU and network idle, suggests the scheduler waited too long. Unused input accumulating behind a full output queue suggests it issued work too early.</p>
+  </section>
+</main>
+<div id="sp-chapter-foot"></div>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
+<script src="data.js"></script>
+<script src="glossary.js"></script>
+<script src="glossary/why.js"></script>
+<script src="glossary/vortex.js"></script>
+<script src="glossary/interface.js"></script>
+<script src="glossary/plan.js"></script>
+<script src="glossary/execution.js"></script>
+<script src="glossary/io.js"></script>
+<script src="glossary/patterns.js"></script>
+<script src="glossary/evidence.js"></script>
+<script src="shell.js"></script>
+<script src="fig.js"></script>
+<script src="figs/scheduling.js"></script>
+</body>
+</html>

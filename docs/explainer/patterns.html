@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>Probes, merges and deletes run on the same core · The ScanDAL Explainer</title>
+<meta name="color-scheme" content="light dark">
+<script src="appearance.js"></script>
+<title>Ordering, traversal and early termination · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -13,36 +14,79 @@
 <div id="sp-topbar"></div>
 <main id="main" class="page">
   <header class="chapter-head">
-    <p class="eyebrow">Chapter 7</p>
-    <h1>Probes, merges and deletes run on the same core</h1>
-    <p class="lede">A scan is one access pattern. A semi-join against sorted keys, a merge of sorted runs, and a scan with deletes are three more, and each runs on the same plan, the same zone statistics and the same I/O pipeline with different logic on top. Each one is defined by what its cost scales with.</p>
+    <p class="eyebrow"><a href="index.html#part-2">Part II — Planning a scan</a> · Chapter 8</p>
+    <h1>Ordering, traversal and early termination</h1>
+    <p class="lede">For an unordered limit we can stop as soon as we have enough qualifying rows. With an ordering requirement we also need to establish that nothing left to read belongs ahead of them. Sometimes the manifest alone tells us enough to rule out whole files.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
-
   <section class="prose">
-    <h2 id="map">What each pattern’s cost scales with</h2>
-    <p>A plain scan costs what the zones that survive pruning cost. Each pattern here replaces that with a different quantity, and if you can say what the cost scales with, you can predict where the pattern wins.</p>
+
+    <h2 id="traversals">Traversal order</h2>
+    <pre><code>SELECT * FROM events LIMIT 100</code></pre>
+    <pre><code>SELECT * FROM events
+ORDER BY timestamp LIMIT 100</code></pre>
+    <pre><code>SELECT * FROM events
+ORDER BY score DESC LIMIT 100</code></pre>
+    <p>The six files in this example each contain 60 visible rows. Within each file timestamps increase, and the last timestamp of each file precedes the first timestamp of its successor. Each manifest entry includes a score upper bound. C and F are already resident.</p>
+    <pre><code>Physical order       A   B   C   D   E   F
+Best score          51  96  48  50  99  91
+Unordered            C → F
+Timestamp prefix     A → B
+Score search         E → B → F → …</code></pre>
+    <p>An unordered scan can deliver 60 resident rows from C and 40 from F. Timestamp order requires A and the first 40 rows of B. If B finishes first, its rows wait for A. Descending timestamps require reversing both the files and the rows within each file. Visiting F first but scanning it forwards starts with F’s earliest timestamp.</p>
+    <p>For score order, E and B supply 120 candidates. If the hundredth score is 87, only F among the remaining files has a bound high enough to improve it. The planner can omit A, C and D. That reasoning determines which files to visit, but E’s rows still have to compete with B’s and F’s before they can be emitted in order.</p>
+
+    <h3 id="frontier">Ordering through lazy discovery</h3>
+    <p>A manifest can establish that A precedes B without opening either file. We’re then free to handle any overlap between sorted runs <em>inside</em> B with a local merge. Only when the ranges of A and B also overlap do we need a merge across the files. A file with unknown bounds stays in contention.</p>
+    <p>An allowance of three batches leaves room for at most two later batches while the first is missing. Their physical buffers can exhaust the byte allowance even sooner. The <a href="memory.html">memory account</a> limits speculation even when the ordering proof permits it.</p>
+
+    <h3 id="hundred">The Top-K cutoff</h3>
+    <p>The <a href="why.html#rank">ranking query</a> requests the 100 highest scores across two files containing 104 rows. File H supplies the 96 highest scores, from 196 down to 101. The remaining four come from file P’s eight rows.</p>
+    <p>P’s scores in file order are [20, 30, 60, 80, 10, 90, 100, 70]. Sorting the four highest scores puts position 6 first and sets the cutoff at 70.</p>
+    <pre><code>                     Positions        Scores
+File order            3  5  6  7       80  90 100  70
+Rank order            6  5  3  7      100  90  80  70</code></pre>
+    <p>The format can gather positions 5, 6 and 7 together. ScanDAL keeps the <a href="materialization.html#rank">rank of each position</a> because neither file order nor completion order guarantees score order.</p>
+  </section>
+  <section class="prose">
+
+    <h2 id="map">Physical prefixes</h2>
+    <pre><code>SELECT id, description FROM orders_p
+WHERE quantity &gt; 10
+ORDER BY id ASC LIMIT 2</code></pre>
+    <p>The view <code>orders_p</code> exposes the file position as <code>id</code>. In <a href="why.html#why">file P</a>, blocks A through D each hold two consecutive rows. The values of <code>quantity</code> are 1 and 8 in A, then 15 and 30 in B. The first two qualifying IDs are therefore 2 and 3. Once B supplies 2 and 3 we can stop. A speculative result from D stays behind the earlier ranges until they finish or are proved empty. Without an ordering requirement, two qualifying rows from D and C can satisfy demand immediately.</p>
+
+    <h2 id="topk">Visit order and result order</h2>
+    <pre><code>SELECT id, description FROM orders_p
+WHERE quantity &gt; 10
+ORDER BY price DESC NULLS LAST, id ASC LIMIT 2</code></pre>
+    <p>ScanDAL chooses the <strong>visit order</strong> using the highest price each block can contain. A high price helps establish a cutoff early. The query still requires sorting the qualifying rows by price and then by ID. All prices in this file are non-null.</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Visit</th><th>Bound</th><th>Qualifying rows so far</th><th>Next decision</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Visit">D</td><td data-th="Bound">700</td><td data-th="Qualifying rows so far">6 at 700</td><td data-th="Next decision">One slot is still empty. Visit C.</td></tr>
+          <tr><td data-th="Visit">C</td><td data-th="Bound">500</td><td data-th="Qualifying rows so far">6 at 700, 5 at 500</td><td data-th="Next decision">The second price sets a cutoff of 500.</td></tr>
+          <tr><td data-th="Visit">B</td><td data-th="Bound">450</td><td data-th="Qualifying rows so far">Unchanged</td><td data-th="Next decision">Skip prices and descriptions.</td></tr>
+          <tr><td data-th="Visit">A</td><td data-th="Bound">300</td><td data-th="Qualifying rows so far">Unchanged</td><td data-th="Next decision">Fails <code>quantity &gt; 10</code>.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>If row 3’s price rises from 450 to 500, it ties the cutoff. Its lower ID puts it ahead of row 5, so the answer becomes <strong>6, 3</strong>. To exclude a block whose best price is 500, we’d also have to know that none of its rows at that price can beat ID 5.</p>
+    <p>The ordering contract matters here. Ordering by price alone with <code>WITH TIES</code> keeps both 500s. With nulls first, even a maximum of 450 can’t exclude a block unless we also know that it contains no nulls.</p>
+    <p>The cutoff must come from two <strong>eligible</strong> rows. If a <a href="contract.html#deep">residual filter</a> can still disqualify one of them, we may need a row we’ve just discarded.</p>
+
+    <h3 id="hydrate">Deferred payloads</h3>
+    <p>ScanDAL retains each candidate’s sort key and its address in the snapshot. Once the winners are known, the format maps their addresses to the ranges needed for descriptions. Those reads can finish in either order. In the original example C’s description belongs in slot 1 even if it arrives before D’s, because row 6 ranks ahead of row 5.</p>
+    <p>On a million-file table the two winners may need only two descriptions. Finding them can still require inspecting a million bounds. A manifest with a maximum of 450 lets the planner exclude all its children once the cutoff reaches 500, even if none of their individual bounds have been read.</p>
+
+    <h2 id="sorted-probe">Sorted probes</h2>
+    <p>A <a class="term" data-term="semi-join" href="glossary.html#g-semi-join">semi-join</a> against the sorted keys [2, 3, 6] keeps three rows. Its <a class="term" data-term="anti-join" href="glossary.html#g-anti-join">anti-join</a> counterpart keeps [0, 1, 4, 5, 7]. Here IDs are non-null and we use EXISTS semantics. SQL NOT IN with a null in the lookup set needs a different rule.</p>
+    <p>A <a class="term" data-term="sorted-probe" href="glossary.html#g-sorted-probe">sorted probe</a> advances a cursor over block maxima [1, 3, 5, 7]. Key 2 skips A and opens B. Key 3 reuses B. Key 6 skips C and opens D. For the anti-join, A and C pass intact. In both cases key overlap identifies where comparisons remain necessary.</p>
+    <p>For a large jump the cursor can <a class="term" data-term="gallop" href="glossary.html#g-gallop">gallop</a> forward, doubling the search distance until a maximum can reach the key, then searching that interval by bisection. If equal keys span two zones, keep both. An unsorted probe stream needs sorting or a lookup that can move backward.</p>
   </section>
 
-  <div class="tbl-scroll">
-    <table class="tbl stack">
-      <thead><tr><th>Pattern</th><th>Answers</th><th>Its cost scales with</th></tr></thead>
-      <tbody>
-        <tr><td data-th="Pattern">Sorted probe</td><td data-th="Answers">semi-joins and anti-joins against a sorted key stream</td><td data-th="Its cost scales with">the distance the key cursor moves</td></tr>
-        <tr><td data-th="Pattern">Merge</td><td data-th="Answers">a merge of sorted runs, as in LSM compaction</td><td data-th="Its cost scales with">the overlap between runs</td></tr>
-        <tr><td data-th="Pattern">Deletes</td><td data-th="Answers">scans of tables with positional deletes</td><td data-th="Its cost scales with">the live rows of the files that survive pruning</td></tr>
-      </tbody>
-    </table>
-  </div>
-
-  <section class="prose">
-    <p>Which engines reach each pattern today is in the appendix, <a href="matrix.html">What runs where today</a>.</p>
-
-    <h2 id="sorted-probe">Sorted probe: cost is cursor distance</h2>
-    <p>A sorted key stream never needs to look backwards. The <a class="term" data-term="sorted-probe" href="glossary.html#g-sorted-probe">sorted probe</a> takes sorted keys and returns the rows whose key is in the stream, a <a class="term" data-term="semi-join" href="glossary.html#g-semi-join">semi-join</a>, or every other row, an <a class="term" data-term="anti-join" href="glossary.html#g-anti-join">anti-join</a>. It searches the zone bounds with a <a class="term" data-term="gallop" href="glossary.html#g-gallop">gallop</a> from a cursor that only moves forward: it steps one, two, four zones ahead until a zone could hold the key, then bisects the last step. A key near the previous one costs almost nothing, and a key that falls between two zones opens nothing.</p>
-  </section>
-
-  <figure class="fig" id="fig-gallop" data-fig="7.1" data-h="170" data-h-sm="190" data-illustrative>
+  <figure class="fig" id="fig-gallop" data-fig="8.1" data-h="170" data-h-sm="190" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Gallop controls">
       <div class="seg" role="radiogroup" aria-label="Key layout">
         <button type="button" role="radio" aria-checked="true" data-value="burst">Keys in bursts</button>
@@ -51,17 +95,20 @@
     </div>
     <div class="fig-stage" role="group" aria-label="A sorted key stream and the zones it opens"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 7.1</span>Sorted keys walk the zone bounds forward, and only zones that can hold a key are opened.</figcaption>
+    <figcaption><span class="fig-num">Figure 8.1</span>Consecutive probes can reuse an open zone. Widely separated keys require more distinct regions for the same number of probes.</figcaption>
   </figure>
 
   <section class="prose">
-    <p>Once the gallop names a zone, the probe searches that zone’s key column, inside the encoding where it can. On a six-million-row Vortex file sorted by key, a key set of one row in ten thousand skips <span class="num" data-num="sorted_probe.sf1.zones_skipped">727 of 733</span> zones and runs <span class="num" data-num="sorted_probe.sf1.speedup">19.0×</span> faster than a full scan on local NVMe; on simulated S3 it moves <span class="num" data-num="sorted_probe.sf1.s3_bytes_ratio">65.0×</span> fewer bytes.</p>
 
-    <h2 id="merge">Merge: cost is overlap</h2>
-    <p>A <a class="term" data-term="k-way-merge" href="glossary.html#g-k-way-merge">K-way merge</a> normally decodes every row of every run. This one starts from zone key ranges instead. A zone whose key range overlaps no other run is a <a class="term" data-term="passthrough-zone" href="glossary.html#g-passthrough-zone">passthrough zone</a>: it is copied as encoded bytes, with no key read and nothing decoded. Only overlapping zones are decoded and merged, and only they can hold equal keys, so the <a class="term" data-term="merge-policy" href="glossary.html#g-merge-policy">merge policy</a> for duplicates runs on them alone. The work follows the overlap between runs and not their size.</p>
+    <h2 id="merge">Overlapping sorted runs</h2>
+    <p>A <a class="term" data-term="k-way-merge" href="glossary.html#g-k-way-merge">merge</a> combines ordered runs. In this price table each update produces a run with one value per key.</p>
+    <pre><code>older     [1, 2]    [4, 6]    [10, 11]
+newer               [6, 8]             [13, 14]</code></pre>
+    <p>The first block ends at 2, strictly before the other run’s first key, 6. It’s a <a class="term" data-term="passthrough-zone" href="glossary.html#g-passthrough-zone">passthrough zone</a> if the output accepts its encoding and no other transformation needs the rows. The next two blocks share key 6, so the scan has to resolve that overlap before it can emit either block in full.</p>
+    <p>If key 6 carries 700 in the older run and 710 in the newer, the <a class="term" data-term="merge-policy" href="glossary.html#g-merge-policy">merge policy</a> matters. Keep-all emits both in the agreed order. Last-write-wins emits 710. A summing merge for additive contributions emits 1,410. The same sorted inputs support three different answers.</p>
   </section>
 
-  <figure class="fig" id="fig-merge-overlap" data-fig="7.2" data-h="230" data-h-sm="250" data-illustrative>
+  <figure class="fig" id="fig-merge-overlap" data-fig="8.2" data-h="184" data-h-sm="184" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Merge controls">
       <div class="seg" role="radiogroup" aria-label="Share of the key range where the runs overlap">
         <button type="button" role="radio" aria-checked="false" data-value="0">0%</button>
@@ -72,19 +119,18 @@
     </div>
     <div class="fig-stage" role="group" aria-label="Three sorted runs over one key range, and the merged output"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 7.2</span>A zone whose key range overlaps no other run is copied without decoding.</figcaption>
+    <figcaption><span class="fig-num">Figure 8.2</span>Disjoint runs can pass through in order. Where their ranges overlap, the merge compares keys and resolves duplicates.</figcaption>
   </figure>
 
   <section class="prose">
-    <p>On a test built to mix disjoint runs with one overlapping cluster, <span class="num" data-num="merge.passthrough">6 of 10</span> zones pass through, and the merge makes <span class="num" data-num="merge.gets">12</span> GETs where a naive merge of the same runs makes <span class="num" data-num="merge.gets_baseline">33</span>. Runs that overlap everywhere gain nothing.</p>
 
-    <h2 id="deletes">Deletes are a wrapper node</h2>
-    <p>A delete is rows removed from the live set before anything is read. In the plan it is a <a class="term" data-term="wrapper-node" href="glossary.html#g-wrapper-node">wrapper node</a> over the data, and the scan subtracts its row set from each range of live rows; a range with no live rows issues no reads, and a range half deleted decodes half its rows. The row set can be a <a class="term" data-term="positional-delete" href="glossary.html#g-positional-delete">positional delete</a> list or a <a class="term" data-term="deletion-vector" href="glossary.html#g-deletion-vector">deletion vector</a>, and subtracting it from a contiguous range costs time in the number of deleted stretches, not rows.</p>
-    <p>Order decides cost. For an Iceberg table, a data file is pruned first by the column bounds supplied with the table’s file list, then by its own statistics, and only the files that survive have their deletion vectors fetched.</p>
+    <h2 id="deletes">File versions and position deletes</h2>
+    <p>A <a class="term" data-term="positional-delete" href="glossary.html#g-positional-delete">positional delete</a> addresses a specific file version. A <a class="term" data-term="deletion-vector" href="glossary.html#g-deletion-vector">deletion vector</a> can represent many such positions. In a <a href="domains.html#visibility">version of P</a> split into two four-row files F and G, deleting G’s local row 2 removes original row 6 before it enters the ranking. The winners become 5 and 3. In the <a href="plan.html#three-states">price sum</a> for quantities above 10, subtract 700 from 2,000 to get 1,300. US revenue stays at 28,750 because row 6 ships to the UK.</p>
+    <p>Choosing two winners before applying the delete leaves just one. Applying it to positions in a compacted array can remove a different row. ScanDAL keeps the original address through selection, checks visibility before counting a winner and retrieves the description from the same snapshot.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>
-<noscript><nav class="noscript-nav" aria-label="Chapters">Chapters: <a href="index.html">Overview</a> · <a href="why.html">1 Why</a> · <a href="vortex.html">2 Vortex</a> · <a href="interface.html">3 Interface</a> · <a href="plan.html">4 Planning</a> · <a href="execution.html">5 Execution</a> · <a href="io.html">6 I/O</a> · <a href="patterns.html">7 Patterns</a> · <a href="evidence.html">8 Evidence</a> · <a href="matrix.html">Appendix: what runs where</a> · <a href="glossary.html">Glossary</a></nav></noscript>
+<noscript><nav class="noscript-nav"><a href="index.html#chapters">All chapters</a></nav></noscript>
 <script src="data.js"></script>
 <script src="glossary.js"></script>
 <script src="glossary/why.js"></script>
