@@ -12,8 +12,8 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, ReadResult, ReadTarget,
 };
 use scandal::plan::{
-    BoundExpression, EvidenceCost, EvidenceSource, FieldId, FieldMask, FieldTable, IndexEvidence,
-    IoCx, Plan, RowSet, ZoneBounds, and, col, gt, lit, not_eq, root,
+    BoundExpression, EvidenceCost, EvidenceSource, FieldId, FieldMask, FieldMaskOps, FieldTable,
+    IndexEvidence, IoCx, Plan, RowSet, ZoneBounds, and, col, gt, lit, not_eq, root,
 };
 use scandal::scan::{EvidenceEvent, EvidencePolicy, OrderMode, Scan, ScanOptions, Step};
 use vortex_array::ExecutionCtx;
@@ -190,6 +190,7 @@ fn stop_on_empty_candidates_and_resume_without_reprobing() -> VortexResult<()> {
 struct TwoKeys {
     dtype: DType,
     keys: [Arc<Plan>; 2],
+    lowerings: Arc<AtomicUsize>,
 }
 
 impl FieldTable for TwoKeys {
@@ -201,8 +202,12 @@ impl FieldTable for TwoKeys {
         Some(Arc::clone(&self.keys[field.0]))
     }
 
-    fn fields(&self, _: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        panic!("the negative probe must prune before lowering either key")
+    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        self.lowerings.fetch_add(1, Ordering::Relaxed);
+        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+            .into_iter()
+            .map(|idx| (idx, Arc::clone(&self.keys[idx])))
+            .collect())
     }
 }
 
@@ -229,6 +234,7 @@ struct Pair {
     evidence: Arc<TwoIndexes>,
     pages: [ReadTarget; 2],
     decodes: Arc<AtomicUsize>,
+    lowerings: Arc<AtomicUsize>,
 }
 
 fn pair(cheap_first: bool) -> VortexResult<Pair> {
@@ -277,10 +283,15 @@ fn pair(cheap_first: bool) -> VortexResult<Pair> {
             decodes: Arc::clone(&decodes),
         })))
     });
+    let lowerings = Arc::new(AtomicUsize::new(0));
     let plan = Arc::new(Plan::Indexed {
         data: Arc::new(Plan::Struct {
             row_count: 1,
-            fields: Arc::new(TwoKeys { dtype, keys }),
+            fields: Arc::new(TwoKeys {
+                dtype,
+                keys,
+                lowerings: Arc::clone(&lowerings),
+            }),
         }),
         evidence: Arc::<TwoIndexes>::clone(&evidence),
     });
@@ -301,6 +312,7 @@ fn pair(cheap_first: bool) -> VortexResult<Pair> {
         evidence,
         pages: [page, other_page],
         decodes,
+        lowerings,
     })
 }
 
@@ -322,6 +334,39 @@ fn dropping_a_handed_back_queue_releases_probe_and_page() -> VortexResult<()> {
     Ok(())
 }
 
+#[test]
+fn abandoned_probe_cannot_justify_a_second_remote_probe() -> VortexResult<()> {
+    let pair = pair(true)?;
+    let mut worker = pair.scan.worker();
+    assert!(matches!(worker.poll()?, Step::Blocked(_)));
+    let probe = dispatch(&pair.io, pair.evidence.positive_byte);
+    assert!(matches!(worker.poll()?, Step::Blocked(_)));
+    respond(&pair.io, dispatch(&pair.io, pair.pages[0]), 0);
+    for _ in 0..16 {
+        let step = worker.poll()?;
+        assert_eq!(pair.evidence.other_calls.load(Ordering::Relaxed), 0);
+        match step {
+            Step::Compute(work) => assert!(worker.complete(work.execute()?)?.is_none()),
+            Step::Blocked(waiter) => {
+                let mut reads = Vec::new();
+                pair.io.take_reads(2, &mut reads);
+                assert!(!reads.is_empty() || waiter.has_advanced());
+                for read in reads {
+                    assert_eq!(read.object, pair.pages[1].object);
+                    respond(&pair.io, read, 2);
+                }
+            }
+            Step::Done => {
+                assert!(pair.io.retire_if_unused(probe.id));
+                respond(&pair.io, probe, 1);
+                return Ok(());
+            }
+            Step::Batch(_) => panic!("the first residual should have rejected the row"),
+        }
+    }
+    panic!("the stale probe held up residual execution")
+}
+
 fn two_keys(host: Host, cheap_first: bool, cheap_matches: bool) -> VortexResult<()> {
     let Pair {
         scan,
@@ -330,6 +375,7 @@ fn two_keys(host: Host, cheap_first: bool, cheap_matches: bool) -> VortexResult<
         evidence,
         pages: [page, other_page],
         decodes,
+        lowerings,
     } = pair(cheap_first)?;
     let index = evidence.positive_byte;
     let other = evidence.other_byte.expect("second cold probe");
@@ -368,6 +414,7 @@ fn two_keys(host: Host, cheap_first: bool, cheap_matches: bool) -> VortexResult<
         usize::from(cheap_matches)
     );
     assert_eq!(decodes.load(Ordering::Relaxed), 0);
+    assert_eq!(lowerings.load(Ordering::Relaxed), 0);
     let scheduler = scan.admission().scheduler;
     assert_eq!(
         (

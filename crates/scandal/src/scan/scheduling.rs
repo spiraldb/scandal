@@ -239,14 +239,9 @@ impl Opportunity {
     pub(super) fn price_race(&mut self, scheduler: &crate::io::IoScheduler, peers: Option<usize>) {
         self.probe_headroom = self.overlap.and_then(|request| {
             self.profile = scheduler.latency_profile(request.target.object)?;
-            let slots = scheduler
-                .limits()
-                .concurrency
-                .saturating_sub(scheduler.in_flight_reads());
-            if slots < 2 {
-                return None;
-            }
-            Self::room(scheduler, request, peers?)
+            // The probe's object may be opaque. Don't assume that it can
+            // run on a different object from the candidate page.
+            Self::room(scheduler, request, peers?, 2, self.profile)
         });
     }
 
@@ -254,9 +249,10 @@ impl Opportunity {
         scheduler: &crate::io::IoScheduler,
         request: IoRequest,
         peers: usize,
+        slots: usize,
+        profile: ObjectLatencyProfile,
     ) -> Option<usize> {
         let bytes = request.target.read.len();
-        let profile = scheduler.latency_profile(request.target.object)?;
         if !profile.is_high_latency()
             || bytes as u64 > Self::round_trip_bytes(profile)
             || scheduler
@@ -265,7 +261,7 @@ impl Opportunity {
         {
             return None;
         }
-        (scheduler.prefetch_headroom_bytes() / peers).checked_sub(bytes)
+        (scheduler.speculative_headroom(request.target.object, slots)? / peers).checked_sub(bytes)
     }
 
     pub(super) fn race(&self, estimated_bytes: usize) -> Option<IoRequest> {

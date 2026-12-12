@@ -3,11 +3,11 @@
 //! Neither a queued read nor a failed attempt establishes readiness.
 
 use super::*;
-use crate::io::IoScope;
 use crate::scan::EvidenceEvent;
 use crate::scan::scheduling::{EvidencePlan, Opportunity};
 use parking_lot::Mutex;
 use std::future::{Future, poll_fn};
+use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Weak;
 
@@ -35,7 +35,6 @@ pub(super) struct Alternative {
     state: Mutex<State>,
     // The frontier can own this task between worker attachments.
     owner: Weak<Work>,
-    pub(super) probe: Arc<IoScope>,
 }
 
 impl Alternative {
@@ -59,7 +58,6 @@ impl Alternative {
             Arc::new(Self {
                 owner: Arc::downgrade(owner),
                 state: Mutex::default(),
-                probe: Arc::new(owner.io_scope.child()),
             })
         })
     }
@@ -72,20 +70,20 @@ impl Alternative {
     }
 
     /// A resolved operation always wins a tie, including its error. On data
-    /// readiness drop just this operation, keeping earlier contributions.
+    /// readiness return accumulated proofs and retire the queue's session.
     pub(super) async fn resolve(
         &self,
         plan: &EvidencePlan,
         operation: impl Future<Output = VortexResult<()>>,
-    ) -> VortexResult<()> {
+    ) -> VortexResult<ControlFlow<()>> {
         let Some((read, complete)) = plan
             .opportunity
             .and_then(|offer| Some((offer.race(plan.deferred_bytes()?)?, offer.complete_input)))
         else {
-            return operation.await;
+            return operation.await.map(ControlFlow::Continue);
         };
         if matches!(*self.state.lock(), State::Spent) {
-            return operation.await;
+            return operation.await.map(ControlFlow::Continue);
         }
         let id = plan.decision_id;
         *self.state.lock() = State::Offered(Candidate { read, id, complete });
@@ -103,7 +101,11 @@ impl Alternative {
                     return Poll::Pending;
                 }
                 *self.state.lock() = State::Spent;
-                if self.probe.scheduler().read_is_resident(read) {
+                if self
+                    .owner
+                    .upgrade()
+                    .is_some_and(|work| work.scheduler.read_is_resident(read))
+                {
                     Poll::Ready(Ok(true))
                 } else {
                     Poll::Pending
@@ -112,7 +114,6 @@ impl Alternative {
             .await?
         };
         if retired {
-            self.probe.clear();
             if let Some(work) = self.owner.upgrade()
                 && let Some(observer) = &work.observer
             {
@@ -121,13 +122,14 @@ impl Alternative {
                     target: read.target,
                 });
             }
+            return Ok(ControlFlow::Break(()));
         }
         let mut state = self.state.lock();
         *state = match *state {
             State::Submitted(..) | State::Spent => State::Spent,
             _ => State::Idle,
         };
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }
 
     fn consider(&self, idle: &mut Idle<'_>, region: &mut RegionContext) {
@@ -169,9 +171,11 @@ impl Alternative {
             }
             work.io_scope.subscribing_child()
         } else {
+            let Some(profile) = scheduler.latency_profile(read.target.object) else {
+                return;
+            };
             if idle.issued != 0
-                || scheduler.in_flight_reads() >= scheduler.limits().concurrency
-                || Opportunity::room(scheduler, read, work.evidence_peers()).is_none()
+                || Opportunity::room(scheduler, read, work.evidence_peers(), 1, profile).is_none()
             {
                 return;
             }

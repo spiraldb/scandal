@@ -9,6 +9,7 @@ use vortex_buffer::{Alignment, ByteBuffer};
 
 use crate::budget::SegmentBudget;
 use crate::io::object::ObjectSpec;
+use crate::io::read_batch::{ReadBatchBuilder, ReadBatchStep};
 use crate::io::scheduler::{IoScheduler, ObjectShard};
 use crate::io::types::{
     ByteRead, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId, MemoryPlacement, Priority,
@@ -162,4 +163,19 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
     assert_eq!(reads[0].read, outside);
     let bytes = BufferHandle::new_host(ByteBuffer::full(0, 8));
     scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+
+    // A single-key scope can hold a slab without any corresponding entry.
+    // It must outlive the original consumers, then release the last interest.
+    let child = scope.subscribing_child();
+    let mut peer = child.session();
+    let mut builder = ReadBatchBuilder::with_capacity(1);
+    builder.add_fetch_retained(target(gap), true);
+    let batch = peer.submit_batch(builder, Priority::Prefetch);
+    child.flush(&mut peer);
+    assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+    scope.clear();
+    assert!(scheduler.read_is_resident(request(gap)));
+    drop(child);
+    assert!(!scheduler.read_is_resident(request(gap)));
+    assert_eq!(scheduler.admission().retained_bytes, 0);
 }

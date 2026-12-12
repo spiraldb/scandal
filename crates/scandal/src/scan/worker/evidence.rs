@@ -31,6 +31,7 @@ pub(super) struct DeferredPath {
     data: Arc<Plan>,
     zones: EvidenceCost,
     binding: EvidenceBinding,
+    generation: Option<u64>,
     nullable_parent: bool,
 }
 
@@ -59,16 +60,24 @@ pub(super) enum Acquisition {
 }
 
 impl Worker {
-    fn binding_trace(&self, conjunct: usize, field_path: bool) -> Option<BindingTrace<'_>> {
+    fn bound_generation(&self, conjunct: usize) -> Option<u64> {
+        self.planner
+            .proofs
+            .get(conjunct)
+            .and_then(Option::as_ref)
+            .map(|p| p.dyn_gen)
+    }
+
+    fn binding_trace(
+        &self,
+        conjunct: usize,
+        field_path: bool,
+        generation: Option<u64>,
+    ) -> Option<BindingTrace<'_>> {
         Some(BindingTrace {
             observer: self.shared.observer.as_deref()?,
             conjunct,
-            generation: self
-                .planner
-                .proofs
-                .get(conjunct)
-                .and_then(Option::as_ref)
-                .map(|p| p.dyn_gen),
+            generation,
             field_path,
             policy: self.evidence_policy,
         })
@@ -95,15 +104,10 @@ impl Worker {
         };
         let path = path.clone();
         self.refresh_all_dynamic_proofs();
-        let generation = self
-            .planner
-            .proofs
-            .get(c_idx)
-            .and_then(Option::as_ref)
-            .map_or(0, |snapshot| snapshot.dyn_gen);
+        let generation = self.bound_generation(c_idx);
         if !state
             .evaluated_col_evidence
-            .insert((c_idx, path, generation))
+            .insert((c_idx, path, generation.unwrap_or_default()))
         {
             return Ok(None);
         }
@@ -155,6 +159,7 @@ impl Worker {
             data: Arc::clone(data),
             zones,
             binding,
+            generation,
             nullable_parent: leaf.any_ancestor_nullable,
         }))
     }
@@ -188,6 +193,7 @@ impl Worker {
             data,
             zones,
             binding,
+            generation,
             nullable_parent,
         } in paths
         {
@@ -196,7 +202,7 @@ impl Worker {
             }
             let Some(plan) = binding.plan_path(
                 zones,
-                self.binding_trace(c_idx, true),
+                self.binding_trace(c_idx, true, generation),
                 |predicate| source.index_cost(predicate),
                 || {
                     let mut offer = self.opportunity(
@@ -258,7 +264,7 @@ impl Worker {
             zone_cost,
             cost,
             prepared,
-            self.binding_trace(idx, false),
+            self.binding_trace(idx, false, self.bound_generation(idx)),
             |predicate, columns| self.opportunity(data, None, live_rows, columns, Some(predicate)),
         )
     }
@@ -394,7 +400,7 @@ impl Worker {
         let competing = alternative.clone();
         let scope = alternative.as_ref().map_or_else(
             || Arc::clone(&self.shared.io_scope),
-            |alt| Arc::clone(&alt.probe),
+            |_| Arc::new(self.shared.io_scope.child()),
         );
         let session = self.shared.session.clone();
         let observer = self.shared.observer.clone();
@@ -468,9 +474,15 @@ impl Worker {
                             }
                             Ok(())
                         };
-                        match &competing {
-                            Some(alt) => alt.resolve(&plan, operation).await?,
-                            None => operation.await?,
+                        if let Some(alt) = &competing {
+                            // Resident operations ran first. Once the input wins,
+                            // resume the residual without reusing the abandoned
+                            // session or counting its pending I/O as useful work.
+                            if alt.resolve(&plan, operation).await?.is_break() {
+                                break;
+                            }
+                        } else {
+                            operation.await?;
                         }
                         if progress.exhausted_in(bounds) {
                             break;

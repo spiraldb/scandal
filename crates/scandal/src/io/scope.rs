@@ -11,6 +11,7 @@ use vortex_error::VortexResult;
 use super::object::{ObjectId, ObjectSpec};
 use super::scheduler::IoScheduler;
 use super::session::IoSession;
+use super::types::{ByteRead, MemoryPlacement};
 
 /// Registers an object with the host serving a particular execution.
 ///
@@ -27,9 +28,55 @@ pub trait ObjectBinding: Send + Sync + fmt::Debug + 'static {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ScopeId(pub u32);
 
-// An empty set can be reused after clear. None permanently closes publication.
-type Interests = Arc<Mutex<Option<HashSet<ObjectId, FxBuildHasher>>>>;
+// None permanently closes publication. Empty scopes can be reused after clear.
+type Interests = Arc<Mutex<Option<Touched>>>;
 type Members = HashMap<ScopeId, Interests, FxBuildHasher>;
+
+/// Remember the exact published key for single-read scopes. A wide scan
+/// tracks only object IDs, keeping storage independent of page count.
+#[derive(Default)]
+enum Touched {
+    #[default]
+    Empty,
+    One(ObjectId, (ByteRead, MemoryPlacement)),
+    Objects(HashSet<ObjectId, FxBuildHasher>),
+}
+
+impl Touched {
+    fn object_count(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(..) => 1,
+            Self::Objects(objects) => objects.len(),
+        }
+    }
+
+    fn record(&mut self, object: ObjectId, key: Option<(ByteRead, MemoryPlacement)>) {
+        match (&mut *self, key) {
+            (Self::Empty, Some(key)) => *self = Self::One(object, key),
+            (Self::One(id, first), Some(key)) if *id == object && *first == key => {}
+            (Self::Objects(objects), _) => {
+                objects.insert(object);
+            }
+            _ => {
+                let mut objects = HashSet::with_hasher(FxBuildHasher);
+                if let Self::One(id, _) = self {
+                    objects.insert(*id);
+                }
+                objects.insert(object);
+                *self = Self::Objects(objects);
+            }
+        }
+    }
+
+    fn withdraw(self, scheduler: &IoScheduler, id: ScopeId) {
+        match self {
+            Self::Empty => {}
+            Self::One(object, key) => scheduler.drop_scope(id, [object], Some(key)),
+            Self::Objects(objects) => scheduler.drop_scope(id, objects, None),
+        }
+    }
+}
 
 /// Only registration, scope drop and cancellation take the group lock.
 /// Published reads continue to synchronize through their own scope.
@@ -66,7 +113,11 @@ impl fmt::Debug for IoScope {
             .field("id", &self.id)
             .field(
                 "touched_objects",
-                &self.touched.lock().as_ref().map_or(0, HashSet::len),
+                &self
+                    .touched
+                    .lock()
+                    .as_ref()
+                    .map_or(0, Touched::object_count),
             )
             .finish()
     }
@@ -79,7 +130,7 @@ impl IoScope {
             scheduler,
             binding: None,
             admission: FetchAdmission::Normal,
-            touched: Arc::new(Mutex::new(Some(HashSet::with_hasher(FxBuildHasher)))),
+            touched: Arc::new(Mutex::new(Some(Touched::Empty))),
             group: None,
         }
     }
@@ -114,14 +165,10 @@ impl IoScope {
         // through a wake callback.
         let withdrawals = std::iter::once(group.root.clone())
             .chain(children)
-            .filter_map(|(id, touched)| {
-                let objects = touched.lock().take()?;
-                (!objects.is_empty()).then_some((id, objects))
-            })
+            .filter_map(|(id, touched)| touched.lock().take().map(|keys| (id, keys)))
             .collect::<Vec<_>>();
-        for (id, objects) in withdrawals {
-            self.scheduler
-                .drop_scope(id, &objects.into_iter().collect::<Vec<_>>());
+        for (id, keys) in withdrawals {
+            keys.withdraw(&self.scheduler, id);
         }
     }
 
@@ -199,27 +246,25 @@ impl IoScope {
 
     /// Called under the stripe demand lock. Cancellation either observes
     /// this registration and withdraws the run, or prevents publication.
-    pub(super) fn record_touched(&self, object: ObjectId) -> bool {
+    pub(super) fn record_touched(
+        &self,
+        object: ObjectId,
+        key: Option<(ByteRead, MemoryPlacement)>,
+    ) -> bool {
         let mut touched = self.touched.lock();
         let Some(objects) = touched.as_mut() else {
             return false;
         };
-        objects.insert(object);
+        objects.record(object, key);
         true
     }
 
     /// Synchronously purges all `Announce`, `Prefetch`, `EntryState::Held`, and gap-slab interests
     /// recorded under this scope and fails outstanding published fetches.
     pub fn clear(&self) {
-        let objects: Vec<ObjectId> = {
-            let mut touched = self.touched.lock();
-            let Some(objects) = touched.as_mut() else {
-                return;
-            };
-            objects.drain().collect()
-        };
-        if !objects.is_empty() {
-            self.scheduler.drop_scope(self.id, &objects);
+        let touched = self.touched.lock().as_mut().map(std::mem::take);
+        if let Some(keys) = touched {
+            keys.withdraw(&self.scheduler, self.id);
         }
     }
 }

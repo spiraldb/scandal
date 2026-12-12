@@ -619,19 +619,27 @@ impl IoScheduler {
         self.in_flight_bytes.0.load(Ordering::Acquire)
     }
 
-    /// Lock-free remaining byte headroom available for speculative `IoIntent::Prefetch` staging,
-    /// bounded by both `IoLimits::in_flight_bytes` and `SegmentBudget`'s 75% prefetch ceiling.
-    #[inline]
-    #[must_use]
-    pub fn prefetch_headroom_bytes(&self) -> usize {
+    fn prefetch_window(&self) -> usize {
         const FALLBACK_PREFETCH_CAP: usize = 16 * 1024 * 1024;
-        let bdp_headroom = if self.limits.in_flight_bytes > 0 {
+        let window = if self.limits.in_flight_bytes > 0 {
             self.limits
                 .in_flight_bytes
                 .saturating_sub(self.in_flight_bytes())
         } else {
             FALLBACK_PREFETCH_CAP
         };
+        if self.budget.is_some() {
+            window
+        } else {
+            window.min(FALLBACK_PREFETCH_CAP)
+        }
+    }
+
+    /// Estimate for pipelining demand, which can reclaim retained pages.
+    #[inline]
+    #[must_use]
+    pub fn prefetch_headroom_bytes(&self) -> usize {
+        let bdp_headroom = self.prefetch_window();
         match &self.budget {
             Some(budget) => {
                 // Evictable `gap_slabs` and Host `EntryState::Held` slices are reclaimed on demand,
@@ -645,8 +653,27 @@ impl IoScheduler {
                 let effective = ceiling.saturating_sub(non_reclaimable);
                 bdp_headroom.min(effective)
             }
-            None => bdp_headroom.min(FALLBACK_PREFETCH_CAP),
+            None => bdp_headroom,
         }
+    }
+
+    /// Credit for optional host reads. These cannot evict retained pages.
+    /// The dispatch path still owns the actual reservations.
+    pub(crate) fn speculative_headroom(&self, object: ObjectId, slots: usize) -> Option<usize> {
+        let shard = self.shard(object)?;
+        if self
+            .limits
+            .concurrency
+            .saturating_sub(self.in_flight_reads())
+            < slots
+            || shard.slots.remaining(&shard) < slots
+        {
+            return None;
+        }
+        let window = self.prefetch_window();
+        Some(self.budget.as_ref().map_or(window, |budget| {
+            window.min(budget.prefetch_headroom_bytes())
+        }))
     }
 
     /// Returns `true` iff any `PhysicalRead` is currently in flight, being formed in `take_reads`,

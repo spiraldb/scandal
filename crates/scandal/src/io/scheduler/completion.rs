@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustc_hash::FxHashMap;
+use smallvec::{SmallVec, smallvec};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{SharedVortexResult, vortex_err};
@@ -257,20 +258,36 @@ impl IoScheduler {
         deliveries.finish(group.physical_read, result);
     }
 
-    pub(crate) fn drop_scope(&self, scope_id: ScopeId, objects: &[ObjectId]) {
+    pub(in crate::io) fn drop_scope(
+        &self,
+        scope_id: ScopeId,
+        objects: impl IntoIterator<Item = ObjectId>,
+        exact: Option<DemandKey>,
+    ) {
         let mut withdrawn = Vec::new();
         let mut released = false;
         let mut orphaned = false;
         {
-            for &obj_id in objects {
+            for obj_id in objects {
                 let Some(shard) = self.shard(obj_id) else {
                     continue;
                 };
-                for (index, sub) in shard.sub_shards.iter().enumerate() {
+                let stripes = match exact {
+                    Some((read, _)) => {
+                        let index = shard.sub_shard_for_read(read);
+                        index..index + 1
+                    }
+                    None => 0..shard.sub_shards.len(),
+                };
+                for index in stripes {
+                    let sub = &shard.sub_shards[index];
                     let mut deferred = DeferredCacheDrops::default();
                     let mut demand = sub.demand.lock();
                     let had_cache = demand.has_host_cache();
-                    let keys: Vec<DemandKey> = demand.entries.keys().copied().collect();
+                    let keys: SmallVec<[DemandKey; 1]> = match exact {
+                        Some(key) => smallvec![key],
+                        None => demand.entries.keys().copied().collect(),
+                    };
                     let mut dropped_held_bytes = 0usize;
                     for key in keys {
                         let (changed, freed_host, lost_consumers) =

@@ -92,8 +92,15 @@ impl IoScheduler {
                     (!demand.retired).then_some((shard, demand))
                 });
                 let registered = live.is_some();
-                let Some((shard, live_demand)) = live.filter(|_| scope.record_touched(obj_id))
-                else {
+                let Some((shard, live_demand)) = live.filter(|_| {
+                    // Record the same suffix resolution used by this publication,
+                    // even if the object length changes before withdrawal.
+                    let key = (run_end - run_start == 1).then(|| {
+                        let req = session.flushing[run_start].0;
+                        (req.target.read.resolve_suffix(object_len), req.placement())
+                    });
+                    scope.record_touched(obj_id, key)
+                }) else {
                     let error = Arc::new(if registered {
                         vortex_err!("I/O scope {:?} cancelled", scope_id)
                     } else {
