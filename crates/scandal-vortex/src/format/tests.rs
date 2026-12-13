@@ -3,8 +3,8 @@ use std::sync::Arc;
 use super::window::VortexWindowZoneStats;
 use scandal::compile::ZoneStats;
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, EvidenceSource, FieldId, NumericalAggregateOpts, ValueBound,
-    ValueBoundOptions, ZoneBounds, ZoneSelection,
+    AggRequest, AggregateFnVTableExt, EvidenceSource, FieldId, MetadataRequest,
+    NumericalAggregateOpts, ValueBound, ZoneBounds, ZoneSelection,
 };
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -179,25 +179,29 @@ fn window_facts_separate_offsets_bounds_and_complete_partials() -> VortexResult<
     let all = window(0, 3);
     let tail = window(1, 1);
     let max = AggRequest::root(dtype.clone(), Max.bind(NumericalAggregateOpts::default()));
-    let upper = AggRequest::root(
-        dtype.clone(),
-        ValueBound.bind(ValueBoundOptions { upper: true }),
-    );
+    let upper = ValueBound::top_field(&dtype, FieldId(0), true).unwrap();
     let sum = AggRequest::root(dtype.clone(), SumV2.bind(NumericalAggregateOpts::default()));
-    let hints = all.visit_bounds(&upper, &[1, 0]).unwrap();
+    let hints = all
+        .zone_ranking_hints(&MetadataRequest::Bound(upper.clone()), &[1, 0])
+        .unwrap();
     assert!(all.projected.read().is_empty());
     let max_facts = all.resident_zone_facts(max.input.as_ref())?.unwrap();
-    let bound_facts = all.resident_zone_facts(upper.input.as_ref())?.unwrap();
+    let bound_facts = all.resident_zone_facts(Some(&upper.input))?.unwrap();
     assert!(Arc::ptr_eq(&max_facts, &bound_facts));
     let both = ZoneSelection::all(2);
     let one = ZoneSelection::all(1);
     let extrema = max_facts.partials(&max, &both);
     assert_eq!(extrema, [Some(Scalar::from(7_i64).into_nullable()), None]);
-    let bounds = bound_facts.partials(&upper, &both);
+    let bounds = bound_facts.value_bounds(&upper, &both);
     assert_eq!(hints, [bounds[1].clone(), bounds[0].clone()]);
     assert_eq!(bounds[0], bounds[1]);
     assert!(bounds[0].is_some());
-    assert_eq!(tail.aggregate(&upper, &one)[0], bounds[1]);
+    assert_eq!(
+        tail.resident_zone_facts(Some(&upper.input))?
+            .unwrap()
+            .value_bounds(&upper, &one)[0],
+        bounds[1]
+    );
     assert_eq!(tail.aggregate(&max, &one), [None]);
     assert_eq!(
         all.aggregate(&sum, &both),
@@ -232,14 +236,15 @@ fn sparse_visit_hints_use_window_coordinates_without_projecting_a_column() {
         struct_dtype: dtype.clone(),
         cols: Arc::new([(FieldId(0), entries)].into_iter().collect()),
     };
-    let upper = AggRequest::root(
-        dtype.clone(),
-        ValueBound.bind(ValueBoundOptions { upper: true }),
-    );
+    let upper = ValueBound::top_field(&dtype, FieldId(0), true).unwrap();
     let nulls = AggRequest::root(dtype, NullCount.bind(EmptyOptions));
     let zones = [4999, 0, 5000, 4999];
-    let values = window.visit_bounds(&upper, &zones).unwrap();
-    let counts = window.visit_bounds(&nulls, &zones).unwrap();
+    let values = window
+        .zone_ranking_hints(&MetadataRequest::Bound(upper.clone()), &zones)
+        .unwrap();
+    let counts = window
+        .zone_ranking_hints(&MetadataRequest::Exact(nulls), &zones)
+        .unwrap();
     assert_eq!(values[0], Some(Scalar::from(5000_i64).into_nullable()));
     assert_eq!(values[1], Some(Scalar::from(1_i64).into_nullable()));
     assert_eq!(counts[0], Some(Scalar::from(1_u64)));

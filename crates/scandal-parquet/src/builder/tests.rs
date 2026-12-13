@@ -8,8 +8,8 @@ use scandal::compile::Blueprint;
 use scandal::format::{ScanSpec, ScanTuning};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, FieldId, IoCx, LazyNode, NumericalAggregateOpts,
-    Plan, PreloadedDeletes, RowSequence, RowSet, ValueBound, ValueBoundOptions, bound,
+    AggregateFnVTableExt, ColMask, FieldId, IoCx, LazyNode, MetadataRequest,
+    NumericalAggregateOpts, Plan, PreloadedDeletes, RowSequence, RowSet, ValueBound, bound,
 };
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::scalar::Scalar;
@@ -97,12 +97,12 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     );
     // Both groups have maximum 2 before deletes. The value still bounds
     // surviving rows, but cannot supply their exact maximum.
-    let ask = |func| AggRequest::top_field(file.dtype(), FieldId(0), func);
+    let ask = |func| MetadataRequest::top_field(file.dtype(), FieldId(0), func);
     let exact = ask(Max.bind(NumericalAggregateOpts::default()))?;
-    let bound = ask(ValueBound.bind(ValueBoundOptions { upper: true }))?;
-    assert!(groups.partition_summaries(&exact, &[0, 1]).is_none());
+    let bound = MetadataRequest::Bound(ValueBound::top_field(file.dtype(), FieldId(0), true)?);
+    assert!(groups.partition_ranking_hints(&exact, &[0, 1]).is_none());
     assert_eq!(
-        groups.partition_summaries(&bound, &[0, 1]),
+        groups.partition_ranking_hints(&bound, &[0, 1]),
         Some(vec![Some(Scalar::from(2_i32).into_nullable()); 2])
     );
     // Workers may claim groups in either order.

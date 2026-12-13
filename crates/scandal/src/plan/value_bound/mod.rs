@@ -1,221 +1,211 @@
-//! [`ValueBound`]: a lower or upper bound on the non-null, non-NaN values of a column.
-//!
-//! File formats use it to answer the plan-time question "what range can the values of this zone
-//! lie in?" from whatever statistics they store (Parquet page/row-group min/max, Vortex zone maps),
-//! which may be truncated or otherwise inexact. Over real data it is exactly Vortex's NaN-skipping
-//! `Min` (lower) or `Max` (upper), and it delegates to their accumulators.
+//! Metadata may enclose the data without identifying either extremum.
+//! A bound has no aggregate function and cannot enter a scan's output slots.
 
 #[cfg(test)]
 mod tests;
 
-use std::fmt::{self, Display, Formatter};
+use std::borrow::Borrow;
+use vortex_array::aggregate_fn::fns::{count::Count, nan_count::NanCount};
 
-use vortex_array::aggregate_fn::fns::max::{Max, MaxPartial};
-use vortex_array::aggregate_fn::fns::min::{Min, MinPartial};
-use vortex_array::aggregate_fn::{
-    AggregateArgs, AggregateFnId, AggregateFnVTable, NumericalAggregateOpts,
-};
+use vortex_array::aggregate_fn::fns::{max::Max, min::Min, null_count::NullCount};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, Columnar, ExecutionCtx};
-use vortex_error::{VortexResult, vortex_bail};
-use vortex_session::VortexSession;
-use vortex_session::registry::CachedId;
+use vortex_error::VortexResult;
 
-/// Options for [`ValueBound`]: which side of the values the bound sits on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ValueBoundOptions {
-    /// `false` asks for a lower bound, `true` for an upper bound.
+use super::traits::extract_pure_field_path;
+use super::{
+    AggRequest, AggregateFnRef, AggregateFnVTable, AggregateFnVTableExt, BoundExpression, FieldId,
+    FieldMaskOps, NumericalAggregateOpts, ZoneBounds,
+};
+use crate::compile::ZoneStats;
+
+/// Inclusive lower or upper bound on every non-null, non-NaN value.
+/// A truncated string or a widened signed zero can satisfy this request.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ValueBound {
+    pub input: BoundExpression,
     pub upper: bool,
 }
 
-impl Display for ValueBoundOptions {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "upper={}", self.upper)
-    }
-}
-
-/// Host aggregate returning the input dtype made nullable: a value `b` with `b <= v` (lower,
-/// `upper=false`) or `b >= v` (upper, `upper=true`) for every non-null, non-NaN value `v` of the
-/// input, or null when the input has no such value.
-///
-/// It is a *bound*, not necessarily an extremum: a format may answer it from truncated or
-/// otherwise inexact statistics (e.g. a truncated Parquet string min). Accumulated over actual
-/// data it is the exact NaN-skipping min (lower) or max (upper), computed by Vortex's own `Min` /
-/// `Max`, so it supports exactly the dtypes they do.
-///
-/// Floats: bounds exclude NaN. Because `-0.0 == +0.0`, a stored zone min of `±0.0` is only a valid
-/// lower bound read as `-0.0`, and a stored max of `±0.0` only a valid upper bound read as `+0.0`;
-/// consumers of inexact statistics widen signed zeros accordingly.
-///
-/// Bind with `ValueBound.bind(ValueBoundOptions { upper: false })`.
-#[derive(Clone, Debug)]
-pub struct ValueBound;
-
-/// Partial state for [`ValueBound`]: the delegated Vortex `Min` or `Max` partial.
-pub enum ValueBoundPartial {
-    /// Lower bound, accumulated by Vortex `Min`.
-    Lower(MinPartial),
-    /// Upper bound, accumulated by Vortex `Max`.
-    Upper(MaxPartial),
-}
-
-/// The delegated `Min` / `Max` options: bounds never include NaN.
-const SKIP_NANS: NumericalAggregateOpts = NumericalAggregateOpts::skip_nans();
-
-/// Re-targets `args` at the delegated `Min` / `Max`, whose return and partial dtypes match ours.
-fn inner(args: AggregateArgs<'_, ValueBoundOptions>) -> AggregateArgs<'_, NumericalAggregateOpts> {
-    AggregateArgs {
-        options: &SKIP_NANS,
-        dtype: args.dtype,
-        return_dtype: args.return_dtype,
-        partial_dtype: args.partial_dtype,
-    }
-}
-
-impl AggregateFnVTable for ValueBound {
-    type Options = ValueBoundOptions;
-    type Partial = ValueBoundPartial;
-
-    fn id(&self) -> AggregateFnId {
-        static ID: CachedId = CachedId::new("scandal.value_bound");
-        *ID
-    }
-
-    fn serialize(&self, options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
-        Ok(Some(vec![u8::from(options.upper)]))
-    }
-
-    fn deserialize(
-        &self,
-        metadata: &[u8],
-        _session: &VortexSession,
-    ) -> VortexResult<Self::Options> {
-        match metadata {
-            [0] => Ok(ValueBoundOptions { upper: false }),
-            [1] => Ok(ValueBoundOptions { upper: true }),
-            _ => vortex_bail!("invalid ValueBound options: expected one boolean byte"),
-        }
-    }
-
-    fn return_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        if options.upper {
-            Max.return_dtype(&SKIP_NANS, input_dtype)
-        } else {
-            Min.return_dtype(&SKIP_NANS, input_dtype)
-        }
-    }
-
-    fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        if options.upper {
-            Max.partial_dtype(&SKIP_NANS, input_dtype)
-        } else {
-            Min.partial_dtype(&SKIP_NANS, input_dtype)
-        }
-    }
-
-    fn empty_partial(&self, args: AggregateArgs<'_, Self::Options>) -> VortexResult<Self::Partial> {
-        Ok(if args.options.upper {
-            ValueBoundPartial::Upper(Max.empty_partial(inner(args))?)
-        } else {
-            ValueBoundPartial::Lower(Min.empty_partial(inner(args))?)
+impl ValueBound {
+    /// Bind to the same physical input as an aggregate on this column.
+    pub fn top_field(dtype: &DType, field: FieldId, upper: bool) -> VortexResult<Self> {
+        Ok(Self {
+            input: field.bind_input(dtype)?,
+            upper,
         })
     }
 
-    fn partial_from_scalar(
-        &self,
-        args: AggregateArgs<'_, Self::Options>,
-        scalar: &Scalar,
-    ) -> VortexResult<Self::Partial> {
-        Ok(if args.options.upper {
-            ValueBoundPartial::Upper(Max.partial_from_scalar(inner(args), scalar)?)
+    // Combining lower bounds takes their minimum, upper bounds their maximum.
+    // Only the merge law is shared with exact extrema.
+    pub(super) fn merge_function(&self) -> AggregateFnRef {
+        let opts = NumericalAggregateOpts::skip_nans();
+        if self.upper {
+            Max.bind(opts)
         } else {
-            ValueBoundPartial::Lower(Min.partial_from_scalar(inner(args), scalar)?)
-        })
+            Min.bind(opts)
+        }
     }
 
-    fn merge_partials(
+    #[must_use]
+    pub fn from_zone_stats(&self, stats: &ZoneStats, rows: u64) -> Option<Scalar> {
+        extract_pure_field_path(&self.input)?;
+        let dtype = self.input.dtype();
+        if stats.null_count == Some(rows) {
+            return Some(Scalar::null(dtype.as_nullable()));
+        }
+        let bound = if self.upper {
+            stats.upper_bound()?.into_scalar()
+        } else {
+            stats.min.clone()?
+        };
+        if bound.is_null()
+            || !bound.dtype().eq_ignore_nullability(dtype)
+            || ZoneStats::is_nan_scalar(&bound)
+        {
+            return None;
+        }
+        let value = if self.upper {
+            ZoneStats::widen_max_zero(&bound)
+        } else {
+            ZoneStats::widen_min_zero(&bound)
+        };
+        Some(value.into_nullable())
+    }
+}
+
+/// One question in a mixed zone table or a ranking request. Only the
+/// exact variant can be submitted to an aggregate accumulator.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MetadataRequest {
+    Exact(AggRequest),
+    Bound(ValueBound),
+}
+
+impl MetadataRequest {
+    /// Ask for an exact aggregate on a top-level column.
+    pub fn top_field(dtype: &DType, field: FieldId, func: AggregateFnRef) -> VortexResult<Self> {
+        AggRequest::top_field(dtype, field, func).map(Self::Exact)
+    }
+
+    #[must_use]
+    pub fn input(&self) -> Option<&BoundExpression> {
+        match self {
+            Self::Exact(request) => request.input.as_ref(),
+            Self::Bound(bound) => Some(&bound.input),
+        }
+    }
+
+    #[must_use]
+    pub fn return_dtype(&self) -> Option<DType> {
+        match self {
+            Self::Exact(request) => request.return_dtype(),
+            Self::Bound(bound) => bound.merge_function().return_dtype(bound.input.dtype()),
+        }
+    }
+
+    #[must_use]
+    pub fn is<F: AggregateFnVTable>(&self) -> bool {
+        matches!(self, Self::Exact(req) if req.func.is::<F>())
+    }
+
+    #[must_use]
+    pub fn as_opt<F: AggregateFnVTable>(&self) -> Option<&F::Options> {
+        match self {
+            Self::Exact(req) => req.func.as_opt::<F>(),
+            Self::Bound(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn physical_field(&self, physical: &DType) -> Option<FieldId> {
+        FieldMaskOps::physical_field(self.input()?, physical)
+    }
+
+    /// Resolve a nonempty batch against one physical column.
+    #[must_use]
+    pub fn shared_physical_field(requests: &[Self], physical: &DType) -> Option<FieldId> {
+        let (first, rest) = requests.split_first()?;
+        let col = first.physical_field(physical)?;
+        rest.iter()
+            .all(|r| r.physical_field(physical) == Some(col))
+            .then_some(col)
+    }
+
+    /// Whether a question compares non-null extrema rather than counting rows.
+    #[must_use]
+    pub fn compares_extrema(&self) -> bool {
+        matches!(self, Self::Bound(_)) || self.is::<Min>() || self.is::<Max>()
+    }
+
+    /// Combine scalar statistics from disjoint groups for the same question.
+    /// Formats decide which statistics they can supply. A missing answer
+    /// invalidates the result, while a known null extremum contributes no value.
+    /// This is separate from merging arbitrary aggregate accumulator states.
+    pub fn combine_summaries(
         &self,
-        args: AggregateArgs<'_, Self::Options>,
-        acc: Self::Partial,
-        partial: Self::Partial,
-    ) -> VortexResult<Self::Partial> {
-        Ok(match (acc, partial) {
-            (ValueBoundPartial::Lower(a), ValueBoundPartial::Lower(b)) => {
-                ValueBoundPartial::Lower(Min.merge_partials(inner(args), a, b)?)
+        answers: impl Iterator<Item = Option<Scalar>>,
+    ) -> Option<Scalar> {
+        let dtype = self.return_dtype()?;
+        if self.compares_extrema() {
+            // Use the requested aggregate's merge law, including its NaN
+            // policy. Ordering two scalar values can silently lose a NaN.
+            let mut answers = answers.peekable();
+            if answers.peek().is_none() {
+                return Some(Scalar::null(dtype.as_nullable()));
             }
-            (ValueBoundPartial::Upper(a), ValueBoundPartial::Upper(b)) => {
-                ValueBoundPartial::Upper(Max.merge_partials(inner(args), a, b)?)
+            return super::questions::combine(self, answers);
+        }
+        if self.is::<NullCount>() || self.is::<Count>() || self.is::<NanCount>() {
+            let mut total = 0_u64;
+            for answer in answers {
+                let count = answer?.as_primitive_opt()?.typed_value::<u64>()?;
+                total = total.checked_add(count)?;
             }
-            _ => vortex_bail!("ValueBound cannot merge lower and upper partials"),
-        })
+            return Some(Scalar::primitive(total, dtype.nullability()));
+        }
+        None
     }
 
-    fn to_scalar(
+    /// Read a resident statistic with the guarantee requested by this question.
+    #[must_use]
+    pub fn metadata_partial(
         &self,
-        args: AggregateArgs<'_, Self::Options>,
-        partial: &Self::Partial,
-    ) -> VortexResult<Scalar> {
-        match partial {
-            ValueBoundPartial::Lower(p) => Min.to_scalar(inner(args), p),
-            ValueBoundPartial::Upper(p) => Max.to_scalar(inner(args), p),
+        stats: Option<&ZoneStats>,
+        rows: u64,
+        dtype: Option<&DType>,
+    ) -> Option<Scalar> {
+        match self {
+            Self::Exact(req) => req.try_satisfy_from_zone_stats(stats, rows, dtype),
+            Self::Bound(req) => {
+                if dtype.is_some_and(|dt| !dt.eq_ignore_nullability(req.input.dtype())) {
+                    return None;
+                }
+                req.from_zone_stats(stats?, rows)
+            }
         }
     }
 
-    fn is_saturated(
+    /// Advisory scores keep ordinal order, duplicates and missing entries.
+    pub fn zone_ranking_hints<S: Borrow<ZoneStats>>(
         &self,
-        args: AggregateArgs<'_, Self::Options>,
-        partial: &Self::Partial,
-    ) -> bool {
-        match partial {
-            ValueBoundPartial::Lower(p) => Min.is_saturated(inner(args), p),
-            ValueBoundPartial::Upper(p) => Max.is_saturated(inner(args), p),
+        bounds: &ZoneBounds,
+        zones: &[usize],
+        stats: impl Fn(usize) -> Option<S>,
+    ) -> Option<Vec<Option<Scalar>>> {
+        if !matches!(self, Self::Bound(_)) && !self.is::<NullCount>() {
+            return None;
         }
-    }
-
-    fn try_accumulate(
-        &self,
-        args: AggregateArgs<'_, Self::Options>,
-        partial: &mut Self::Partial,
-        batch: &ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        match partial {
-            ValueBoundPartial::Lower(p) => Min.try_accumulate(inner(args), p, batch, ctx),
-            ValueBoundPartial::Upper(p) => Max.try_accumulate(inner(args), p, batch, ctx),
-        }
-    }
-
-    fn accumulate(
-        &self,
-        args: AggregateArgs<'_, Self::Options>,
-        partial: &mut Self::Partial,
-        batch: &Columnar,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<()> {
-        match partial {
-            ValueBoundPartial::Lower(p) => Min.accumulate(inner(args), p, batch, ctx),
-            ValueBoundPartial::Upper(p) => Max.accumulate(inner(args), p, batch, ctx),
-        }
-    }
-
-    fn finalize(
-        &self,
-        args: AggregateArgs<'_, Self::Options>,
-        partials: ArrayRef,
-    ) -> VortexResult<ArrayRef> {
-        if args.options.upper {
-            Max.finalize(inner(args), partials)
-        } else {
-            Min.finalize(inner(args), partials)
-        }
-    }
-
-    fn finalize_scalar(
-        &self,
-        args: AggregateArgs<'_, Self::Options>,
-        partial: &Self::Partial,
-    ) -> VortexResult<Scalar> {
-        self.to_scalar(args, partial)
+        extract_pure_field_path(self.input()?)?;
+        Some(
+            zones
+                .iter()
+                .map(|&z| {
+                    let range = bounds.range(z)?;
+                    let rows = range.end.checked_sub(range.start)?;
+                    self.metadata_partial(Some(stats(z)?.borrow()), rows, None)
+                })
+                .collect(),
+        )
     }
 }

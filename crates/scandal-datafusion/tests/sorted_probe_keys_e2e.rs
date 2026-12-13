@@ -1,5 +1,5 @@
 //! End-to-end coverage of `ScandalSortedProbeExec` planning cached files through the format API:
-//! per-zone key spans built from `ValueBound` zone aggregates that may be inexact (truncated
+//! per-zone key spans built from `ValueBound` questions that may be inexact (truncated
 //! Parquet string page bounds, widened float signed zeros), and files split into several runs
 //! when `target_partitions` exceeds one. Every case checks row parity against plain DataFusion
 //! over `MemTable`s and checks that unmatched zones were galloped past.

@@ -9,7 +9,10 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::ZoneStats;
-use crate::plan::{AggRequest, DynamicExprUpdates, ZoneBounds, ZoneSelection, ZoneStatRequest};
+use crate::plan::{
+    AggRequest, DynamicExprUpdates, MetadataRequest, ValueBound, ZoneBounds, ZoneSelection,
+    ZoneStatRequest,
+};
 
 /// Immutable statistics projected onto one source's physical zones. A missing
 /// column denotes row counts only. Bounds are useful for proofs even where
@@ -76,19 +79,19 @@ impl ZoneFacts {
 
     /// Project advisory scores from resident facts for the given ordinals,
     /// checking only their coordinates against the provider's partition.
-    pub fn visit_bounds(
+    pub fn zone_ranking_hints(
         &self,
-        req: &AggRequest,
+        req: &MetadataRequest,
         bounds: &ZoneBounds,
         zones: &[usize],
     ) -> Option<Vec<Option<Scalar>>> {
         let (input, stats) = self.column.as_ref()?;
-        if req.input.as_ref()? != input || self.bounds.len() != bounds.len() {
+        if req.input()? != input || self.bounds.len() != bounds.len() {
             return None;
         }
         // A ragged partition may have millions of cuts. Check only requested
         // coordinates, since these hints can never certify coverage.
-        req.visit_bounds(bounds, zones, |z| {
+        req.zone_ranking_hints(bounds, zones, |z| {
             if self.bounds.range(z) != bounds.range(z) {
                 return None;
             }
@@ -105,11 +108,30 @@ impl ZoneFacts {
     /// Never reinterpret a pruning array (e.g. widened signed zero) as state.
     #[must_use]
     pub fn partials(&self, req: &AggRequest, whole: &ZoneSelection) -> Vec<Option<Scalar>> {
+        self.selected(req.input.as_ref(), whole, |stats, rows| {
+            req.try_satisfy_from_zone_stats(stats, rows, None)
+        })
+    }
+
+    /// Bounds describe the physical zones even when only some rows survive.
+    #[must_use]
+    pub fn value_bounds(&self, req: &ValueBound, whole: &ZoneSelection) -> Vec<Option<Scalar>> {
+        self.selected(Some(&req.input), whole, |stats, rows| {
+            req.from_zone_stats(stats?, rows)
+        })
+    }
+
+    fn selected(
+        &self,
+        input: Option<&BoundExpression>,
+        whole: &ZoneSelection,
+        answer: impl Fn(Option<&ZoneStats>, u64) -> Option<Scalar>,
+    ) -> Vec<Option<Scalar>> {
         let n = whole.selected_count();
         if self.bounds.len() != whole.zone_count() {
             return vec![None; n];
         }
-        let stats = match (&self.column, &req.input) {
+        let stats = match (&self.column, input) {
             (None, None) => None,
             (Some((key, zones)), Some(input)) if key == input => Some(zones),
             _ => return vec![None; n],
@@ -119,7 +141,7 @@ impl ZoneFacts {
             .map(|z| {
                 let range = self.bounds.range(z)?;
                 let rows = range.end.checked_sub(range.start)?;
-                req.try_satisfy_from_zone_stats(stats.and_then(|s| s[z].as_ref()), rows, None)
+                answer(stats.and_then(|s| s[z].as_ref()), rows)
             })
             .collect()
     }
@@ -135,7 +157,7 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
 
-    use super::ZoneFacts;
+    use super::{MetadataRequest, ZoneFacts};
     use crate::compile::ZoneStats;
     use crate::plan::{AggRequest, BoundExpression, ZoneBounds};
 
@@ -159,7 +181,7 @@ mod tests {
         // The first cut moved. Only the last zone still maps to the same rows.
         let moved = ZoneBounds::Ragged(Arc::from([0..5, 5..8, 8..12]));
         assert_eq!(
-            facts.visit_bounds(&req, &moved, &[2, 1, 0]),
+            facts.zone_ranking_hints(&MetadataRequest::Exact(req), &moved, &[2, 1, 0]),
             Some(vec![Some(Scalar::from(1_u64)), None, None])
         );
         Ok(())

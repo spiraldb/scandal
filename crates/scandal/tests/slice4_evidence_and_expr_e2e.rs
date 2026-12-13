@@ -4,7 +4,7 @@
 //!   compound arithmetic (`price * (1.0 - discount)`), plus live `DynamicFilter::bind_column_expr`
 //!   bridging into `BoundExpression` via `DynamicExpressionSource`!
 //! - Proof #3: Open secondary-index `EvidenceSource::eval_index` (`Candidates(RowSet)` +
-//!   `Exact(RowSet)`) on `Plan::Indexed`, plus two-factor `EvidenceCost::IoIndex` ROI gate
+//!   `Exact(RowSet)`) on `Plan::Indexed`, plus two-factor `EvidenceCost::RequiresIo` ROI gate
 //!   acceptance (`<= 0.20` and `>= 1 MiB` on S3) and rejection (`> 0.20` or `< 1 MiB` on S3,
 //!   while NVMe `< 1 MiB` at `<= 0.20` is accepted!).
 
@@ -521,7 +521,7 @@ fn external_scalar_fn_in_filter_and_project_with_compound_expr_and_dynamic_sourc
 
 // ============================================================================
 // Proof #3: Secondary Index `EvidenceSource::eval_index` (`Candidates` + `Exact`)
-//           and Two-Factor `EvidenceCost::IoIndex` ROI Gate!
+//           and Two-Factor `EvidenceCost::RequiresIo` ROI Gate!
 // ============================================================================
 
 #[derive(Debug)]
@@ -703,12 +703,12 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     assert_eq!(k_decodes_exact, 0);
     assert_eq!(p_decodes_exact, 1);
 
-    // 3. Two-factor `EvidenceCost::IoIndex` ROI gate:
+    // 3. Two-factor `EvidenceCost::RequiresIo` ROI gate:
     //    a) ACCEPTED on S3 (`CoalesceConfig::object_store()`): `estimated_bytes = 50 KiB`,
     //       `est_k_leaf_bytes = 2 MiB` (`ratio = 0.024 <= 0.20` AND `2 MiB >= 1 MiB`)!
     let (out_s3_ok, calls_s3_ok, k_gets_s3_ok, k_decodes_s3_ok, _) = run_indexed_scan_case(
         IoLimits::default(),
-        EvidenceCost::IoIndex {
+        EvidenceCost::RequiresIo {
             estimated_bytes: 50 * 1_024,
         },
         IndexEvidence::Exact(exact_rs.clone()),
@@ -728,7 +728,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     let (out_ratio_no, calls_ratio_no, k_gets_ratio_no, k_decodes_ratio_no, _) =
         run_indexed_scan_case(
             IoLimits::default(),
-            EvidenceCost::IoIndex {
+            EvidenceCost::RequiresIo {
                 estimated_bytes: 600 * 1_024,
             },
             IndexEvidence::Exact(exact_rs.clone()),
@@ -738,7 +738,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     assert_eq!(out_ratio_no, vec![7_770]);
     assert_eq!(
         calls_ratio_no, 0,
-        "ROI gate must SKIP IoIndex when estimated_bytes / est_leaf_bytes > 0.20!"
+        "ROI gate must SKIP RequiresIo when estimated_bytes / est_leaf_bytes > 0.20!"
     );
     assert!(k_gets_ratio_no >= 1);
     assert!(k_decodes_ratio_no >= 1);
@@ -750,7 +750,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     let (out_s3_small, calls_s3_small, k_gets_s3_small, k_decodes_s3_small, _) =
         run_indexed_scan_case(
             IoLimits::new(0, 1),
-            EvidenceCost::IoIndex {
+            EvidenceCost::RequiresIo {
                 estimated_bytes: 32 * 1_024,
             },
             IndexEvidence::Exact(exact_rs.clone()),
@@ -760,14 +760,14 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     assert_eq!(out_s3_small, vec![7_770]);
     assert_eq!(
         calls_s3_small, 0,
-        "S3 high-latency RTT floor must SKIP IoIndex when est_leaf_bytes < 1 MiB!"
+        "S3 high-latency RTT floor must SKIP RequiresIo when est_leaf_bytes < 1 MiB!"
     );
     assert!(k_gets_s3_small >= 1);
     assert!(k_decodes_s3_small >= 1);
 
     let (out_s3_256k, calls_s3_256k, k_gets_s3_256k, k_decodes_s3_256k, _) = run_indexed_scan_case(
         IoLimits::new(0, 1),
-        EvidenceCost::IoIndex {
+        EvidenceCost::RequiresIo {
             estimated_bytes: 32 * 1_024,
         },
         IndexEvidence::Exact(exact_rs.clone()),
@@ -786,7 +786,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     // arrives inline, so the offered filter read must never reach the host.
     let (concurrent, calls, gets, decodes, _) = run_indexed_scan_case(
         IoLimits::new(0, 2),
-        EvidenceCost::IoIndex {
+        EvidenceCost::RequiresIo {
             estimated_bytes: 32 * 1_024,
         },
         IndexEvidence::Exact(exact_rs.clone()),
@@ -799,7 +799,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     let (out_nvme_small, calls_nvme_small, k_gets_nvme_small, k_decodes_nvme_small, _) =
         run_indexed_scan_case(
             IoLimits::default(),
-            EvidenceCost::IoIndex {
+            EvidenceCost::RequiresIo {
                 estimated_bytes: 32 * 1_024,
             },
             IndexEvidence::Exact(exact_rs),

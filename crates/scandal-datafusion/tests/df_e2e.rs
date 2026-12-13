@@ -3520,7 +3520,7 @@ async fn sf10_high_span_hash_join_row_predicate_and_q6_zone_cache_sql_parity() -
         vx_prov
             .table()
             .plan()
-            .summarize(&AggRequest::row_count())
+            .exact_summary(&AggRequest::row_count())
             .is_some(),
         "Expected registration to keep every Vortex file's metadata"
     );
@@ -4264,7 +4264,7 @@ async fn heterogeneous_four_format_duckdb_table_sql_single_scandal_exec() -> Vor
     // physical count, so the table knows its live rows exactly and that some file deletes rows.
     let plan = mixed_prov.table().plan();
     let live = plan
-        .summarize(&AggRequest::row_count())
+        .exact_summary(&AggRequest::row_count())
         .and_then(|rows| rows.as_primitive_opt()?.as_::<u64>());
     vortex_ensure!(
         (

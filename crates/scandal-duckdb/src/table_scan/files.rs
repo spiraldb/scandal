@@ -70,7 +70,7 @@ impl TableFiles {
             }
         };
         let first_file_rows = metadata
-            .summarize(&AggRequest::row_count())
+            .exact_summary(&AggRequest::row_count())
             .and_then(|rows| rows.as_primitive_opt()?.as_::<u64>())
             .unwrap_or_else(|| metadata.row_count());
         Ok(Self {

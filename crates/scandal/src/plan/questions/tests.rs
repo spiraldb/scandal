@@ -2,15 +2,21 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use vortex_array::IntoArray;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::aggregate_fn::fns::{min::Min, null_count::NullCount, sum_v2::SumV2};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use crate::format::{ScanRequest, ZoneAnswers, ZoneGrain};
-use crate::plan::{AggRequest, IoCx, LazyLayout, LazyNode, Plan, RowDomain};
+use crate::compile::ZoneStats;
+use crate::compile::evidence::ZoneFacts;
+use crate::format::{FileZone, FileZones, ScanRequest, ZoneAnswers, ZoneGrain};
+use crate::plan::{
+    AggRequest, BoundExpression, ConstantLeaf, EvidenceSource, IoCx, LazyLayout, LazyNode,
+    MetadataRequest, NumericalAggregateOpts, Plan, RowDomain, RowSet, ValueBound, ZoneBounds,
+};
+use crate::split::ResolvedDeleteSource;
 
 const KEY: DType = DType::Primitive(PType::I64, Nullability::Nullable);
 
@@ -34,7 +40,7 @@ impl LazyNode for File {
         const { &KEY }
     }
 
-    fn zone_aggregates(&self, _: &[AggRequest], _: ZoneGrain) -> Option<ZoneAnswers> {
+    fn zone_aggregates(&self, _: &[MetadataRequest], _: ZoneGrain) -> Option<ZoneAnswers> {
         Some(self.1.clone())
     }
 
@@ -59,7 +65,10 @@ fn file(domain: RowDomain, rows: &[u64]) -> Arc<Plan> {
 
 #[test]
 fn zone_boundaries_must_match_each_physical_file() {
-    let request = [AggRequest::root(KEY, NullCount.bind(EmptyOptions))];
+    let request = [MetadataRequest::Exact(AggRequest::root(
+        KEY,
+        NullCount.bind(EmptyOptions),
+    ))];
     let ask = |children| {
         Plan::from_partitions(KEY, children).zone_aggregates(&request, ZoneGrain::Finest)
     };
@@ -78,7 +87,10 @@ fn zone_boundaries_must_match_each_physical_file() {
 
 #[test]
 fn malformed_zone_tables_cannot_prove_a_partition() {
-    let request = [AggRequest::root(KEY, NullCount.bind(EmptyOptions))];
+    let request = [MetadataRequest::Exact(AggRequest::root(
+        KEY,
+        NullCount.bind(EmptyOptions),
+    ))];
     let ask = |plan: &Plan| plan.zone_aggregates(&request, ZoneGrain::Reorderable);
     let full = RowDomain::Exact(u64::MAX);
     assert!(ask(&file(full, &[u64::MAX])).is_some());
@@ -94,4 +106,142 @@ fn malformed_zone_tables_cannot_prove_a_partition() {
     assert!(ask(&malformed(answers.clone())).is_none());
     answers.columns.clear();
     assert!(ask(&malformed(answers)).is_none());
+}
+
+#[derive(Debug)]
+struct Resident(Arc<ZoneFacts>);
+
+impl EvidenceSource for Resident {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 2,
+            row_count: 2,
+        }
+    }
+
+    fn resident_zone_facts(
+        &self,
+        _: Option<&BoundExpression>,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        Ok(Some(Arc::clone(&self.0)))
+    }
+}
+
+#[test]
+fn restricted_partitions_preserve_bounds_but_invalidate_exact_extrema() -> VortexResult<()> {
+    let input = BoundExpression::new_root(KEY);
+    let min = AggRequest::expr(input.clone(), Min.bind(NumericalAggregateOpts::default()));
+    let lower = ValueBound {
+        input: input.clone(),
+        upper: false,
+    };
+    let upper = ValueBound {
+        input: input.clone(),
+        upper: true,
+    };
+    let partition = |n: i64, exact| -> VortexResult<Arc<Plan>> {
+        let value = Scalar::from(n).into_nullable();
+        let stats = ZoneStats {
+            min: Some(if exact {
+                value.clone()
+            } else {
+                Scalar::from(n - 1).into_nullable()
+            }),
+            max: Some(value.clone()),
+            is_exact: exact,
+            null_count: Some(0),
+            nan_count: Some(0),
+        };
+        let facts = ZoneFacts::column(
+            ZoneBounds::Fixed {
+                zone_len: 2,
+                row_count: 2,
+            },
+            input.clone(),
+            vec![Some(stats)],
+        )?;
+        Ok(Arc::new(Plan::Indexed {
+            data: ConstantLeaf::new(value, 2).into_plan(),
+            evidence: Arc::new(Resident(Arc::new(facts))),
+        }))
+    };
+    let left = partition(7, true)?;
+    let right = partition(4, false)?;
+    assert_eq!(
+        left.exact_summary(&min),
+        Some(Scalar::from(7_i64).into_nullable())
+    );
+    assert_eq!(right.exact_summary(&min), None);
+    let restricted = Arc::new(Plan::Deleted {
+        data: left,
+        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![0]))),
+    });
+    assert_eq!(restricted.exact_summary(&min), None);
+    let table = Plan::from_partitions(KEY, vec![restricted, right]);
+    assert_eq!(
+        table.value_bound(&lower),
+        Some(Scalar::from(3_i64).into_nullable())
+    );
+    assert_eq!(
+        table.value_bound(&upper),
+        Some(Scalar::from(7_i64).into_nullable())
+    );
+    assert_eq!(table.exact_summary(&min), None);
+    Ok(())
+}
+
+/// A comparison of scalar sort keys could hide a NaN in one of the groups.
+/// Merging statistics must obey the same NaN policy as the requested MIN.
+#[test]
+fn exact_summary_merges_nan_groups_in_either_order() {
+    let dtype = DType::Primitive(PType::F64, Nullability::Nullable);
+    let value = Scalar::primitive(5.0_f64, Nullability::Nullable);
+    let nan = Scalar::primitive(f64::NAN, Nullability::Nullable);
+    let request = MetadataRequest::Exact(AggRequest::expr(
+        BoundExpression::new_root(dtype),
+        Min.bind(NumericalAggregateOpts { skip_nans: false }),
+    ));
+    for parts in [[nan.clone(), value.clone()], [value, nan]] {
+        let result = request
+            .combine_summaries(parts.into_iter().map(Some))
+            .expect("two exact minima");
+        assert!(ZoneStats::is_nan_scalar(&result));
+    }
+}
+
+#[test]
+fn mixed_zone_table_finalizes_sum_without_losing_bounds() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::I32, Nullability::Nullable);
+    let input = BoundExpression::new_root(dtype.clone());
+    let sum = MetadataRequest::Exact(AggRequest::expr(
+        input.clone(),
+        SumV2.bind(NumericalAggregateOpts::default()),
+    ));
+    let lower = MetadataRequest::Bound(ValueBound {
+        input,
+        upper: false,
+    });
+    let constant = Scalar::from(5_i32).into_nullable();
+    let zone = FileZone {
+        rows: 3,
+        sorted_descending: None,
+        stats: ZoneStats {
+            min: Some(constant.clone()),
+            max: Some(constant.clone()),
+            null_count: Some(0),
+            nan_count: Some(0),
+            is_exact: true,
+        },
+    };
+    let expected = Scalar::from(15_i64).into_nullable();
+    assert_eq!(zone.answer(&sum, &dtype), Some(expected));
+    assert_eq!(zone.answer(&lower, &dtype), Some(constant));
+    let questions = [sum, lower];
+    let answers = FileZones {
+        zones: vec![zone],
+        fine: true,
+    }
+    .answer(&questions, &dtype)?;
+    assert!(answers.covers(&questions, 3));
+    Ok(())
 }

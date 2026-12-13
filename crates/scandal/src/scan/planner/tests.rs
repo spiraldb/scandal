@@ -188,7 +188,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
 #[test]
 fn io_probes_require_both_sufficient_savings_and_remote_read_size() {
     let choose = |estimated_bytes, leaf, remote| {
-        EvidenceAction::choose(Some(EvidenceCost::IoIndex { estimated_bytes }), || {
+        EvidenceAction::choose(Some(EvidenceCost::RequiresIo { estimated_bytes }), || {
             Opportunity::test(leaf, remote)
         })
     };

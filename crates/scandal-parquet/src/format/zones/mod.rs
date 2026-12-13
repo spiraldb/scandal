@@ -3,7 +3,7 @@
 
 use scandal::compile::ZoneStats;
 use scandal::format::{FileZone, FileZones, ZoneAnswers, ZoneGrain};
-use scandal::plan::{AggRequest, FieldId};
+use scandal::plan::{FieldId, MetadataRequest};
 use vortex_array::dtype::DType;
 
 use self::table::ZoneTable;
@@ -20,7 +20,7 @@ impl ParquetFile {
     pub(super) fn answer_zones(
         &self,
         col: FieldId,
-        requests: &[AggRequest],
+        requests: &[MetadataRequest],
         grain: ZoneGrain,
     ) -> Option<ZoneAnswers> {
         let scalar = || {

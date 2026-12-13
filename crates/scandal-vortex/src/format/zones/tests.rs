@@ -14,8 +14,8 @@ use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 #[cfg(feature = "probe")]
 use scandal::kernel::{SortOrder, ZoneKeySpan};
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, IoCx,
-    IsSortedDescending, LazyNode, NumericalAggregateOpts, ValueBound, ValueBoundOptions,
+    AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, IoCx, IsSortedDescending,
+    LazyNode, MetadataRequest, NumericalAggregateOpts, ValueBound,
 };
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -149,7 +149,7 @@ fn write_zoned(
 
 fn ask(file: &VortexFileNode, col: usize) -> VortexResult<ZoneAnswers> {
     let sorted = IsSortedOptions { strict: false };
-    let requests: Vec<AggRequest> = [
+    let requests: Vec<MetadataRequest> = [
         Min.bind(NumericalAggregateOpts::default()),
         Max.bind(NumericalAggregateOpts::default()),
         NullCount.bind(AggregateEmptyOptions),
@@ -157,7 +157,7 @@ fn ask(file: &VortexFileNode, col: usize) -> VortexResult<ZoneAnswers> {
         IsSortedDescending.bind(sorted),
     ]
     .into_iter()
-    .map(|func| AggRequest::top_field(file.dtype(), FieldId(col), func))
+    .map(|func| MetadataRequest::top_field(file.dtype(), FieldId(col), func))
     .collect::<VortexResult<_>>()?;
     file.zone_aggregates(&requests, ZoneGrain::Finest)
         .ok_or_else(|| vortex_err!("no zone answers for column {col}"))
@@ -389,11 +389,13 @@ fn float_zone_with_zero_min_does_not_answer_min() -> VortexResult<()> {
 }
 
 /// Every question the zone table answers column-wise.
-fn differential_requests(file: &VortexFileNode) -> VortexResult<Vec<AggRequest>> {
+fn differential_requests(file: &VortexFileNode) -> VortexResult<Vec<MetadataRequest>> {
     let sorted = IsSortedOptions { strict: false };
-    [
-        ValueBound.bind(ValueBoundOptions { upper: false }),
-        ValueBound.bind(ValueBoundOptions { upper: true }),
+    let mut requests = vec![
+        MetadataRequest::Bound(ValueBound::top_field(file.dtype(), FieldId(0), false)?),
+        MetadataRequest::Bound(ValueBound::top_field(file.dtype(), FieldId(0), true)?),
+    ];
+    for func in [
         NullCount.bind(AggregateEmptyOptions),
         NanCount.bind(AggregateEmptyOptions),
         Min.bind(NumericalAggregateOpts::default()),
@@ -404,10 +406,10 @@ fn differential_requests(file: &VortexFileNode) -> VortexResult<Vec<AggRequest>>
         IsSortedDescending.bind(sorted),
         IsSorted.bind(IsSortedOptions { strict: true }),
         IsSortedDescending.bind(IsSortedOptions { strict: true }),
-    ]
-    .into_iter()
-    .map(|func| AggRequest::top_field(file.dtype(), FieldId(0), func))
-    .collect()
+    ] {
+        requests.push(MetadataRequest::top_field(file.dtype(), FieldId(0), func)?);
+    }
+    Ok(requests)
 }
 
 /// Rows of every differential column: four full zones and a ragged one.
@@ -491,8 +493,8 @@ fn zone_table_answers_match_scalar_zone_answers() -> VortexResult<()> {
                 for request in &requests {
                     assert!(
                         zone_table.answer(request, &mut ctx)?.is_some(),
-                        "{ty} {} falls back to scalar zones",
-                        request.func
+                        "{ty} {:?} falls back to scalar zones",
+                        request
                     );
                 }
                 assert_eq!(table.rows, scalar.rows, "{ty} {null_pct}% rows");
@@ -500,15 +502,15 @@ fn zone_table_answers_match_scalar_zone_answers() -> VortexResult<()> {
                     assert_eq!(
                         table.column(r)?.dtype(),
                         scalar.column(r)?.dtype(),
-                        "{ty} {null_pct}% {} dtype",
-                        request.func
+                        "{ty} {null_pct}% {:?} dtype",
+                        request
                     );
                     for z in 0..scalar.zone_count() {
                         assert_eq!(
                             render(&table, r, z),
                             render(&scalar, r, z),
-                            "{ty} {null_pct}% defaults={defaults} {} zone {z}",
-                            request.func
+                            "{ty} {null_pct}% defaults={defaults} {:?} zone {z}",
+                            request
                         );
                     }
                 }

@@ -20,7 +20,7 @@ use vortex_error::VortexResult;
 
 use crate::format::{ZoneAnswers, ZoneGrain};
 use crate::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortDirection, SortOrder, ZoneKeySpan};
-use crate::plan::{AggRequest, FieldId, LazyNode, Plan, ValueBound, ValueBoundOptions};
+use crate::plan::{FieldId, LazyNode, MetadataRequest, Plan, ValueBound};
 
 /// Index of each question in the request list.
 const LOWER: usize = 0;
@@ -43,7 +43,7 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
         ctx: &mut ExecutionCtx,
     ) -> Option<ZoneKeySpans<K>> {
         let request = KeySpanRequest::new(plan.dtype(), key)?;
-        let answers = plan.zone_aggregates(request.aggregates(), ZoneGrain::Finest)?;
+        let answers = plan.zone_aggregates(request.questions(), ZoneGrain::Finest)?;
         Self::from_answers(&answers, order, ctx).ok().flatten()
     }
 
@@ -60,7 +60,7 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
             return None;
         }
         let request = KeySpanRequest::new(node.dtype(), key)?;
-        let answers = node.zone_aggregates(request.aggregates(), ZoneGrain::Finest)?;
+        let answers = node.zone_aggregates(request.questions(), ZoneGrain::Finest)?;
         request
             .resolve(&answers, node.row_count(), order, ctx)
             .ok()
@@ -69,23 +69,22 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
 }
 
 /// The questions and interpretation of one physical column's zone bounds.
-/// Formats answer these aggregates in order. Validate each source before
+/// Formats answer these questions in order. Validate each source before
 /// translating its rows into a larger coordinate system.
-pub struct KeySpanRequest(Vec<AggRequest>);
+pub struct KeySpanRequest(Vec<MetadataRequest>);
 
 impl KeySpanRequest {
     /// Request both bounds and the counts of values the bounds exclude.
     #[must_use]
     pub fn new(dtype: &DType, key: FieldId) -> Option<Self> {
-        let ask = |func| AggRequest::top_field(dtype, key, func).ok();
+        let ask = |func| MetadataRequest::top_field(dtype, key, func).ok();
         let mut requests = vec![
-            ask(ValueBound.bind(ValueBoundOptions { upper: false }))?,
-            ask(ValueBound.bind(ValueBoundOptions { upper: true }))?,
+            MetadataRequest::Bound(ValueBound::top_field(dtype, key, false).ok()?),
+            MetadataRequest::Bound(ValueBound::top_field(dtype, key, true).ok()?),
             ask(NullCount.bind(EmptyOptions))?,
         ];
         let is_float = requests[LOWER]
-            .input
-            .as_ref()
+            .input()
             .is_some_and(|input| input.dtype().is_float());
         if is_float {
             requests.push(ask(NanCount.bind(EmptyOptions))?);
@@ -94,7 +93,7 @@ impl KeySpanRequest {
     }
 
     #[must_use]
-    pub fn aggregates(&self) -> &[AggRequest] {
+    pub fn questions(&self) -> &[MetadataRequest] {
         &self.0
     }
 
@@ -107,7 +106,7 @@ impl KeySpanRequest {
         order: SortOrder,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ZoneKeySpans<K>>> {
-        if !answers.covers(self.aggregates(), physical_rows) {
+        if !answers.covers(self.questions(), physical_rows) {
             return Ok(None);
         }
         ZoneKeySpan::from_answers(answers, order, ctx)
@@ -123,7 +122,7 @@ impl KeySpanRequest {
         spec: &CompositeKeySpec,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ZoneKeySpans<RowKey>>> {
-        if !answers.covers(self.aggregates(), physical_rows) {
+        if !answers.covers(self.questions(), physical_rows) {
             return Ok(None);
         }
         if self.0.len() > NANS && answers.counts(NANS, ctx)?.iter().any(|&n| n != Some(0)) {

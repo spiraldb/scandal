@@ -4,8 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use scandal::format::FileZone;
-use scandal::plan::{AggRequest, IntegerSum, ValueBound};
+use scandal::plan::{AggRequest, FieldMaskOps, IntegerSum, ValueBound};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
@@ -15,8 +14,8 @@ use super::VortexFileNode;
 use crate::stats::VortexFileZoneSource;
 
 impl VortexFileNode {
-    /// A bound is a legitimate answer only when the request explicitly asks for one.
-    pub(super) fn summarize_from_footer(&self, request: &AggRequest) -> Option<Scalar> {
+    /// Only exact statistics supply an aggregate state.
+    pub(super) fn exact_from_footer(&self, request: &AggRequest) -> Option<Scalar> {
         let rows = self.footer.layout().row_count();
         let root = self.footer.layout().dtype();
         let func = &request.func;
@@ -32,19 +31,16 @@ impl VortexFileNode {
                 request,
             );
         }
-        if !(func.is::<Min>()
-            || func.is::<Max>()
-            || func.is::<NullCount>()
-            || func.is::<ValueBound>())
-        {
+        if !(func.is::<Min>() || func.is::<Max>() || func.is::<NullCount>()) {
             return None;
         }
         let dtype = self.column_dtype(col)?;
-        FileZone {
-            rows,
-            stats: self.file_zone_stats(col)?,
-            sorted_descending: None,
-        }
-        .answer(request, &dtype)
+        request.try_satisfy_from_zone_stats(Some(&self.file_zone_stats(col)?), rows, Some(&dtype))
+    }
+
+    pub(super) fn bound_from_footer(&self, request: &ValueBound) -> Option<Scalar> {
+        let layout = self.footer.layout();
+        let col = FieldMaskOps::physical_field(&request.input, layout.dtype())?;
+        request.from_zone_stats(&self.file_zone_stats(col)?, layout.row_count())
     }
 }

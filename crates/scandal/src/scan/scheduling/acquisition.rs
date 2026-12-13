@@ -55,8 +55,8 @@ impl EvidenceBinding {
                 EvidenceAction::Skip(_) => {}
             }
         }
-        let cold = matches!(zones, Some(EvidenceCost::IoIndex { .. }))
-            || matches!(index, Some(EvidenceCost::IoIndex { .. }));
+        let cold = matches!(zones, Some(EvidenceCost::RequiresIo { .. }))
+            || matches!(index, Some(EvidenceCost::RequiresIo { .. }));
         let id = trace.map_or(0, |trace| {
             trace.observer.start(|id| EvidenceEvent::Planned {
                 id,
@@ -135,14 +135,14 @@ mod tests {
                 None,
                 |expr| {
                     assert_eq!(expr, predicate);
-                    Some(EvidenceCost::IoIndex {
+                    Some(EvidenceCost::RequiresIo {
                         estimated_bytes: 16,
                     })
                 },
                 || Opportunity::test(4096, remote),
             )
         };
-        let deferred = EvidenceCost::IoIndex {
+        let deferred = EvidenceCost::RequiresIo {
             estimated_bytes: 64,
         };
         assert!(plan(deferred, true).is_none());

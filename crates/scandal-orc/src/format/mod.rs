@@ -17,7 +17,7 @@ use futures::future::BoxFuture;
 use scandal::format::FilePlan;
 use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::{AggRequest, IoCx};
+use scandal::plan::{AggRequest, IoCx, MetadataRequest, ValueBound};
 use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
@@ -120,12 +120,20 @@ impl LazyNode for OrcFile {
         self.row_count
     }
 
-    fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
-        self.summarize_from_strides(request)
+    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        self.metadata_partial(&MetadataRequest::Exact(request.clone()))
     }
 
-    fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
-        let col = AggRequest::shared_physical_field(requests, self.dtype())?;
+    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
+        self.metadata_partial(&MetadataRequest::Bound(request.clone()))
+    }
+
+    fn zone_aggregates(
+        &self,
+        requests: &[MetadataRequest],
+        grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
+        let col = MetadataRequest::shared_physical_field(requests, self.dtype())?;
         // Strides are both the finest zones and the ones a plan reorders.
         self.zone_answers
             .get_or_answer(requests, grain, || self.answer_zones(col, requests))

@@ -21,7 +21,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::format::{ZoneAnswers, ZoneGrain};
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IsSortedDescending,
+    AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IsSortedDescending, MetadataRequest,
     NumericalAggregateOpts,
 };
 use vortex_array::ExecutionCtx;
@@ -162,7 +162,7 @@ fn read_back(bytes: Bytes, n: usize, page_index: bool) -> VortexResult<Written> 
 }
 
 /// The requests sort elimination asks, all over column `col`.
-fn requests(file: &ParquetFile, col: usize) -> VortexResult<Vec<AggRequest>> {
+fn requests(file: &ParquetFile, col: usize) -> VortexResult<Vec<MetadataRequest>> {
     let sorted = IsSortedOptions { strict: false };
     [
         Min.bind(NumericalAggregateOpts::default()),
@@ -172,7 +172,7 @@ fn requests(file: &ParquetFile, col: usize) -> VortexResult<Vec<AggRequest>> {
         IsSortedDescending.bind(sorted),
     ]
     .into_iter()
-    .map(|func| AggRequest::top_field(file.dtype(), FieldId(col), func))
+    .map(|func| MetadataRequest::top_field(file.dtype(), FieldId(col), func))
     .collect()
 }
 
@@ -587,7 +587,11 @@ fn every_admitted_type_answers_min_and_max_per_zone() -> VortexResult<()> {
             assert_eq!(answers.zone_count(), zones.len(), "{ty} zone count");
             // The fallback to a single row group is the only case with fewer than two zones.
             let fallback = page_index && byte_array;
-            assert!(zones.len() >= 2 || fallback, "{ty}: {} zones", zones.len());
+            assert!(
+                zones.len() >= 2 || fallback,
+                "{ty}: {:?} zones",
+                zones.len()
+            );
             let expected = expected_extrema(&file, &k, zones)?;
             for (z, (min, max)) in expected.into_iter().enumerate() {
                 assert_eq!(at(&answers, MIN, z), Some(min), "{ty} zone {z} min");

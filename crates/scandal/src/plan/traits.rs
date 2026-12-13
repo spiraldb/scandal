@@ -1,7 +1,6 @@
 //! The 6 plain dyn-compatible plug-in traits and plan-facing descriptor types.
 
 use crate::io::read_batch::{PlacedBuffer, TaskInputs};
-use std::borrow::Borrow;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -39,7 +38,7 @@ pub use vortex_array::scalar_fn::{
 use vortex_array::{ArrayRef, Columnar, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::RowSpan;
+use super::{MetadataRequest, RowSpan, ValueBound};
 use crate::compile::evidence::ZoneFacts;
 use crate::format::{PlanPart, ScanRequest, ZoneAnswers, ZoneGrain};
 pub use vortex_expr::{
@@ -1273,7 +1272,7 @@ pub enum EvidenceCost {
     #[default]
     InMemory,
     /// Secondary index or external stats requiring `estimated_bytes` of physical I/O.
-    IoIndex { estimated_bytes: usize },
+    RequiresIo { estimated_bytes: usize },
 }
 
 /// Row-level narrowing evidence returned by [`EvidenceSource::eval_index`].
@@ -1288,14 +1287,40 @@ pub enum IndexEvidence {
     Exact(RowSet),
 }
 
-/// Open Vortex v3 aggregate request evaluated by `Scan`, `LazyNode::summarize`, and `EvidenceSource::eval_aggregate`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Aggregate evaluated by a scan, [`LazyNode::exact_summary`] or [`EvidenceSource::eval_aggregate`].
+/// Each partial must represent exactly its input rows. Use [`ValueBound`] for conservative bounds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AggRequest {
     /// `None` for row-count (`COUNT(*)` — 0-I/O fast path);
     /// `Some(BoundExpression)` for column or arbitrary scalar-expression aggregates (e.g. `a * (1 - b)`).
     pub input: Option<BoundExpression>,
     /// Any Vortex built-in or host custom `AggregateFnVTable`.
     pub func: AggregateFnRef,
+}
+
+impl FieldId {
+    pub(crate) fn bind_input(self, root_dtype: &DType) -> VortexResult<BoundExpression> {
+        match root_dtype {
+            DType::Struct(sf, _) => {
+                let Some(name) = sf.field_name(self.0) else {
+                    vortex_bail!(
+                        "FieldId({}) out of bounds for struct with {} fields",
+                        self.0,
+                        sf.nfields()
+                    );
+                };
+                BoundExpression::try_new(
+                    GetItem.bind(name.clone()),
+                    [BoundExpression::new_root(root_dtype.clone())],
+                )
+            }
+            other if self.0 == 0 => Ok(BoundExpression::new_root(other.clone())),
+            other => vortex_bail!(
+                "FieldId({}) invalid for non-struct root dtype {other}",
+                self.0
+            ),
+        }
+    }
 }
 
 impl AggRequest {
@@ -1334,23 +1359,7 @@ impl AggRequest {
         field_id: FieldId,
         func: AggregateFnRef,
     ) -> VortexResult<Self> {
-        match root_dtype {
-            DType::Struct(sf, _) => {
-                let Some(name) = sf.field_name(field_id.0) else {
-                    vortex_bail!(
-                        "FieldId({}) out of bounds for struct with {} fields",
-                        field_id.0,
-                        sf.nfields()
-                    );
-                };
-                Self::column(root_dtype, &FieldPath::from_name(name.clone()), func)
-            }
-            other if field_id.0 == 0 => Ok(Self::root(other.clone(), func)),
-            other => vortex_bail!(
-                "FieldId({}) invalid for non-struct root dtype {other}",
-                field_id.0
-            ),
-        }
+        Ok(Self::expr(field_id.bind_input(root_dtype)?, func))
     }
 
     /// Constructs an aggregate directly over a single-column root `col_dtype`.
@@ -1464,16 +1473,6 @@ impl AggRequest {
         FieldMaskOps::physical_field(self.input.as_ref()?, physical)
     }
 
-    /// Resolve a nonempty batch of requests against one physical column.
-    #[must_use]
-    pub fn shared_physical_field(requests: &[Self], physical: &DType) -> Option<FieldId> {
-        let (first, rest) = requests.split_first()?;
-        let col = first.physical_field(physical)?;
-        rest.iter()
-            .all(|r| r.physical_field(physical) == Some(col))
-            .then_some(col)
-    }
-
     /// Extracts minimal [`FieldMask`]s required to evaluate `self.input` on fallback morsels
     /// (empty for `COUNT(*)`, exact maximal `GetItem`/`Select` paths for column/expression aggregates).
     #[must_use]
@@ -1482,32 +1481,6 @@ impl AggRequest {
             return Vec::new();
         };
         crate::compile::QueryMasks::referenced_field_masks(expr)
-    }
-
-    /// Read ranking hints from borrowed entries or projected subranges.
-    /// Resolve the field path once per window, keeping the same bound
-    /// precision and null semantics as physical facts.
-    pub fn visit_bounds<S: Borrow<crate::compile::ZoneStats>>(
-        &self,
-        bounds: &ZoneBounds,
-        zones: &[usize],
-        stats: impl Fn(usize) -> Option<S>,
-    ) -> Option<Vec<Option<Scalar>>> {
-        if !self.func.is::<super::ValueBound>() && !self.func.is::<NullCount>() {
-            return None;
-        }
-        self.pure_field_path()?;
-        let dtype = self.input.as_ref()?.dtype();
-        Some(
-            zones
-                .iter()
-                .map(|&z| {
-                    let range = bounds.range(z)?;
-                    let rows = range.end.checked_sub(range.start)?;
-                    self.column_partial(stats(z)?.borrow(), rows, dtype)
-                })
-                .collect(),
-        )
     }
 
     /// Synthesizes an exact `partial_dtype` `Scalar` from `(stats, zone_rows, col_dtype)` for built-in
@@ -1574,28 +1547,6 @@ impl AggRequest {
         zone_rows: u64,
         dt: &DType,
     ) -> Option<Scalar> {
-        // A directional bound is its own aggregate. Its state can never
-        // satisfy Min or Max, even if its scalar has the same physical type.
-        if let Some(opts) = self.func.as_opt::<super::ValueBound>() {
-            let bound = if opts.upper {
-                st.upper_bound()?.into_scalar()
-            } else {
-                st.min.clone()?
-            };
-            if bound.is_null()
-                || !bound.dtype().eq_ignore_nullability(dt)
-                || crate::compile::ZoneStats::is_nan_scalar(&bound)
-            {
-                return None;
-            }
-            let value = if opts.upper {
-                crate::compile::ZoneStats::widen_max_zero(&bound)
-            } else {
-                crate::compile::ZoneStats::widen_min_zero(&bound)
-            };
-            return Some(value.into_nullable());
-        }
-
         if let Some(opts) = self.func.as_opt::<Count>() {
             let nc = st.null_count?;
             if nc > zone_rows {
@@ -2050,9 +2001,9 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
 pub enum PruneDecision {
     /// Fragment may contain matching rows and must be expanded.
     #[default]
-    Keep,
+    MayMatch,
     /// Fragment is provably falsified by the query and can be skipped without calling `expand`.
-    Prune,
+    CannotMatch,
 }
 
 /// Open a file's physical metadata independently of query planning.
@@ -2117,7 +2068,7 @@ impl LazyLayout<'_> {
 /// one, which plans itself when the scan reaches it.
 ///
 /// A node answers plan-time questions from metadata already in memory (row count, type,
-/// whole-node aggregates through [`Self::summarize`], per-zone aggregates through
+/// whole-node aggregates through [`Self::exact_summary`], per-zone aggregates through
 /// [`Self::zone_aggregates`]); engine rules ask the plan holding it (see
 /// [`Plan::zone_aggregates`]) rather than inspecting footers or manifests. [`Self::expand`]
 /// plans the node for one query's [`ScanRequest`], reading what metadata it needs.
@@ -2146,11 +2097,11 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
 
     /// The rows the node's plans address, before any deletes. A node that cannot know them
     /// without reading (an unopened file) answers an estimate and no `count` from
-    /// [`Self::summarize`].
+    /// [`Self::exact_summary`].
     fn row_count(&self) -> u64;
     /// Whether [`Self::row_count`] is the exact physical extent before deletes.
     /// Splitters need this guarantee to assign ordinal ranges. A live count from
-    /// [`Self::summarize`] alone cannot establish it.
+    /// [`Self::exact_summary`] alone cannot establish it.
     fn has_exact_row_count(&self) -> bool {
         false
     }
@@ -2158,29 +2109,51 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn dtype(&self) -> &DType;
     /// Answers an aggregate over the node's live rows (`min`, `max`, `null_count`, `count`, ...)
     /// as a partial state from metadata, or `None` when metadata cannot answer it exactly.
-    fn summarize(&self, _req: &AggRequest) -> Option<Scalar> {
+    fn exact_summary(&self, _req: &AggRequest) -> Option<Scalar> {
         None
     }
-    /// Same exact answer as [`Self::summarize`], subject to a planning budget.
-    /// Decline if this would inspect more than `max_regions` summaries.
+    /// Same exact answer as [`Self::exact_summary`], subject to a planning budget.
+    /// Decline if this would inspect more than `max_summaries` summaries.
     /// Never open a child. The default leaves order-sensitive expressions
     /// in source order unless the physical type alone proves reordering safe.
-    fn bounded_summary(&self, _request: &AggRequest, _max_regions: usize) -> Option<Scalar> {
+    fn exact_summary_with_budget(
+        &self,
+        _request: &AggRequest,
+        _max_summaries: usize,
+    ) -> Option<Scalar> {
         None
     }
+    /// Conservative inclusive bound over the live rows. Physical statistics
+    /// over a superset remain valid after a selection or deletes.
+    fn value_bound(&self, _request: &ValueBound) -> Option<Scalar> {
+        None
+    }
+
+    /// As above, inspecting at most this many resident summaries and opening no children.
+    fn value_bound_with_budget(
+        &self,
+        _request: &ValueBound,
+        _max_summaries: usize,
+    ) -> Option<Scalar> {
+        None
+    }
+
     /// Advisory physical statistic for ranking one visit. Unlike
-    /// [`Self::summarize`], this may describe a superset of the live rows.
+    /// [`Self::exact_summary`], this may describe a superset of the live rows.
     /// Use only resident metadata and decline if computing a hint would
-    /// inspect more than `max_regions` summaries. Never open a child.
-    fn visit_summary(&self, request: &AggRequest, max_regions: usize) -> Option<Scalar> {
-        self.bounded_summary(request, max_regions)
+    /// inspect more than `max_summaries` summaries. Never open a child.
+    fn ranking_hint(&self, request: &MetadataRequest, max_summaries: usize) -> Option<Scalar> {
+        match request {
+            MetadataRequest::Exact(req) => self.exact_summary_with_budget(req, max_summaries),
+            MetadataRequest::Bound(req) => self.value_bound_with_budget(req, max_summaries),
+        }
     }
 
     /// Lightweight synchronous pre-expansion prune hook checked before calling [`Self::expand`].
-    /// Returning [`PruneDecision::Prune`] skips the entire fragment without performing I/O or
+    /// Returning [`PruneDecision::CannotMatch`] skips the entire fragment without performing I/O or
     /// constructing field tables/schema maps.
     fn prune(&self, _query: &super::ScanQuery) -> PruneDecision {
-        PruneDecision::Keep
+        PruneDecision::MayMatch
     }
 
     /// Whether the node keeps a membership index (such as a bloom filter) on top-level column
@@ -2193,10 +2166,14 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// row per zone, or `None` when metadata cannot describe every zone.
     ///
     /// Every request must aggregate the same top-level column (see
-    /// [`AggRequest::shared_physical_field`]); the zones partition that column's rows. Nodes with many
+    /// [`MetadataRequest::shared_physical_field`]); the zones partition that column's rows. Nodes with many
     /// zones should build each column straight from stored statistics and memoize answers in a
     /// [`crate::format::ZoneAnswerCache`].
-    fn zone_aggregates(&self, _requests: &[AggRequest], _grain: ZoneGrain) -> Option<ZoneAnswers> {
+    fn zone_aggregates(
+        &self,
+        _requests: &[MetadataRequest],
+        _grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
         None
     }
 
@@ -2261,9 +2238,9 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
     /// Missing entries are unknown. Return None for an unsupported request.
     /// Do no I/O, child materialization or traversal of unrelated partitions.
     /// These answers never authorize filtering rows or returning aggregates.
-    fn partition_summaries(
+    fn partition_ranking_hints(
         &self,
-        _request: &AggRequest,
+        _request: &MetadataRequest,
         _ordinals: &[usize],
     ) -> Option<Vec<Option<Scalar>>> {
         None
@@ -2392,9 +2369,13 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     /// for unknowns. Never use these hints to skip rows or answer aggregates.
     /// Implement this only if the requested entries can be accessed directly,
     /// even before zone discovery. Unknown ordinals must be safe to probe.
-    /// Providers can delegate to [`ZoneFacts::visit_bounds`](crate::compile::evidence::ZoneFacts::visit_bounds).
+    /// Providers can delegate to [`ZoneFacts::zone_ranking_hints`](crate::compile::evidence::ZoneFacts::zone_ranking_hints).
     /// Scoring never polls `eval_aggregate` or requires discovery of all zones.
-    fn visit_bounds(&self, _req: &AggRequest, _zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+    fn zone_ranking_hints(
+        &self,
+        _req: &MetadataRequest,
+        _zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
         None
     }
 

@@ -1,5 +1,6 @@
 use super::*;
 use crate::compile::evidence::ZoneFacts;
+use crate::plan::MetadataRequest;
 use crate::scan::PriorityOrder;
 
 #[derive(Debug)]
@@ -13,7 +14,11 @@ impl EvidenceSource for RankedZones {
         }
     }
 
-    fn visit_bounds(&self, _: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+    fn zone_ranking_hints(
+        &self,
+        _: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
         Some(
             zones
                 .iter()
@@ -44,7 +49,7 @@ impl LazyNode for RankedFile {
     fn dtype(&self) -> &DType {
         self.data.dtype()
     }
-    fn visit_summary(&self, _: &AggRequest, _: usize) -> Option<Scalar> {
+    fn ranking_hint(&self, _: &MetadataRequest, _: usize) -> Option<Scalar> {
         self.summaries.fetch_add(1, Ordering::Relaxed);
         None
     }
@@ -175,9 +180,9 @@ impl PartitionSource for RankedSource {
     fn may_open_files(&self) -> bool {
         self.files
     }
-    fn partition_summaries(
+    fn partition_ranking_hints(
         &self,
-        _: &AggRequest,
+        _: &MetadataRequest,
         ordinals: &[usize],
     ) -> Option<Vec<Option<Scalar>>> {
         self.scored.fetch_add(ordinals.len(), Ordering::Relaxed);
@@ -365,14 +370,18 @@ impl EvidenceSource for ResidentRanks {
         self.bounds.clone()
     }
 
-    fn visit_bounds(&self, req: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+    fn zone_ranking_hints(
+        &self,
+        req: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
         self.probes.fetch_add(zones.len(), Ordering::Relaxed);
-        self.facts.visit_bounds(req, &self.bounds, zones)
+        self.facts.zone_ranking_hints(req, &self.bounds, zones)
     }
 }
 
 #[test]
-fn ranked_resident_zones_bound_startup_like_partition_summaries() -> VortexResult<()> {
+fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -548,7 +557,11 @@ impl EvidenceSource for VirtualZones {
         }
     }
 
-    fn visit_bounds(&self, _: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+    fn zone_ranking_hints(
+        &self,
+        _: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
         self.0.fetch_add(zones.len(), Ordering::Relaxed);
         Some(
             zones

@@ -1,4 +1,5 @@
 use super::*;
+use crate::plan::MetadataRequest;
 use crate::plan::RowSequence;
 use crate::scan::PriorityOrder;
 
@@ -41,7 +42,11 @@ struct Unranked {
 }
 
 impl EvidenceSource for Unranked {
-    fn visit_bounds(&self, _: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+    fn zone_ranking_hints(
+        &self,
+        _: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
         self.equal
             .then(|| vec![Some(Scalar::from(7_i64)); zones.len()])
     }
@@ -133,7 +138,11 @@ impl EvidenceSource for RaggedHints {
         ZoneBounds::Ragged(vec![0..2, 2..5, 5..9, 9..11, 11..14, 14..16].into())
     }
 
-    fn visit_bounds(&self, _: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+    fn zone_ranking_hints(
+        &self,
+        _: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
         self.requested.lock().extend_from_slice(zones);
         let bounds = if self.descending {
             [1_i64, 4, -5, 10, 13, 15]
@@ -240,7 +249,11 @@ impl EvidenceSource for LeadingHint {
             row_count: 1,
         }
     }
-    fn visit_bounds(&self, _: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+    fn zone_ranking_hints(
+        &self,
+        _: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
         Some(
             zones
                 .iter()
@@ -260,7 +273,11 @@ impl EvidenceSource for GappedRanks {
             row_count: 3 * PriorityOrder::WINDOW as u64,
         }
     }
-    fn visit_bounds(&self, _: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+    fn zone_ranking_hints(
+        &self,
+        _: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
         Some(
             zones
                 .iter()

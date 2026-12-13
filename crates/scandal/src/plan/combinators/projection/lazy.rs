@@ -11,7 +11,10 @@ use vortex_error::VortexResult;
 
 use super::SchemaProjection;
 use crate::format::{ScanRequest, ZoneAnswers, ZoneGrain};
-use crate::plan::{AggRequest, FieldId, IoCx, LazyLayout, LazyNode, Plan};
+use crate::plan::{
+    AggRequest, FieldId, FieldMaskOps, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan,
+    ValueBound,
+};
 
 /// A changed schema preserves positions. Only unchanged columns can also
 /// retain physical facts, and only after translating the table ordinal.
@@ -43,7 +46,24 @@ impl SchemaProjection {
         (from == to).then_some(source)
     }
 
-    pub(super) fn rebind(&self, request: &AggRequest) -> Option<AggRequest> {
+    pub(super) fn rebind(&self, request: &MetadataRequest) -> Option<MetadataRequest> {
+        Some(match request {
+            MetadataRequest::Exact(req) => MetadataRequest::Exact(self.rebind_exact(req)?),
+            MetadataRequest::Bound(req) => MetadataRequest::Bound(self.rebind_bound(req)?),
+        })
+    }
+
+    fn rebind_bound(&self, request: &ValueBound) -> Option<ValueBound> {
+        let column = FieldMaskOps::physical_field(&request.input, &self.table)?;
+        ValueBound::top_field(
+            &self.physical,
+            self.unchanged_column(column)?,
+            request.upper,
+        )
+        .ok()
+    }
+
+    fn rebind_exact(&self, request: &AggRequest) -> Option<AggRequest> {
         if request.is_row_count() {
             return Some(request.clone());
         }
@@ -57,18 +77,37 @@ impl LazyNode for ProjectedNode {
         self.input.layout().wrapped()
     }
 
-    fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
-        self.input.summarize(&self.projection.rebind(request)?)
+    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        self.input
+            .exact_summary(&self.projection.rebind_exact(request)?)
     }
 
-    fn bounded_summary(&self, request: &AggRequest, max_regions: usize) -> Option<Scalar> {
+    fn exact_summary_with_budget(
+        &self,
+        request: &AggRequest,
+        max_summaries: usize,
+    ) -> Option<Scalar> {
         self.input
-            .bounded_summary(&self.projection.rebind(request)?, max_regions)
+            .exact_summary_with_budget(&self.projection.rebind_exact(request)?, max_summaries)
     }
 
-    fn visit_summary(&self, request: &AggRequest, max_regions: usize) -> Option<Scalar> {
+    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
         self.input
-            .visit_summary(&self.projection.rebind(request)?, max_regions)
+            .value_bound(&self.projection.rebind_bound(request)?)
+    }
+
+    fn value_bound_with_budget(
+        &self,
+        request: &ValueBound,
+        max_summaries: usize,
+    ) -> Option<Scalar> {
+        self.input
+            .value_bound_with_budget(&self.projection.rebind_bound(request)?, max_summaries)
+    }
+
+    fn ranking_hint(&self, request: &MetadataRequest, max_summaries: usize) -> Option<Scalar> {
+        self.input
+            .ranking_hint(&self.projection.rebind(request)?, max_summaries)
     }
 
     fn has_membership_index(&self, column: FieldId) -> bool {
@@ -77,12 +116,15 @@ impl LazyNode for ProjectedNode {
             .is_some_and(|source| self.input.has_membership_index(source))
     }
 
-    fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
-        let column = AggRequest::shared_physical_field(requests, &self.projection.table)?;
-        let source = self.projection.unchanged_column(column)?;
+    fn zone_aggregates(
+        &self,
+        requests: &[MetadataRequest],
+        grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
+        MetadataRequest::shared_physical_field(requests, &self.projection.table)?;
         let rebound = requests
             .iter()
-            .map(|r| AggRequest::top_field(self.input.dtype(), source, r.func.clone()).ok())
+            .map(|r| self.projection.rebind(r))
             .collect::<Option<Vec<_>>>()?;
         self.input.zone_aggregates(&rebound, grain)
     }

@@ -231,7 +231,7 @@ fn ancestor_seam_survives_wrapped_estimated_zero_until_file_open() -> VortexResu
     for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
         let file = Arc::new(Plan::Lazy(Arc::new(Descriptor {
             inner: leaf(&[10, 20, 30, 40]),
-            decision: PruneDecision::Keep,
+            decision: PruneDecision::MayMatch,
             exact: false,
         })));
         let indexed = Arc::new(Plan::Indexed {

@@ -383,7 +383,7 @@ fn column_indexed_dict_on_s3_respects_roi_gate_floor() -> VortexResult<()> {
                 zone_len: 8192,
                 row_count: n as u64,
             },
-            cost: EvidenceCost::IoIndex {
+            cost: EvidenceCost::RequiresIo {
                 estimated_bytes: 400,
             },
             eval_calls: Arc::clone(&eval_calls),
@@ -420,7 +420,7 @@ fn column_indexed_dict_on_s3_respects_roi_gate_floor() -> VortexResult<()> {
     assert_eq!(
         eval_calls.load(Ordering::Relaxed),
         0,
-        "Per-column IoIndex on 65,536-row cached u16 S3 dict (128 KiB < 1 MiB) MUST be skipped by ROI gate!"
+        "Per-column RequiresIo on 65,536-row cached u16 S3 dict (128 KiB < 1 MiB) MUST be skipped by ROI gate!"
     );
     Ok(())
 }
@@ -866,7 +866,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
         }
 
         fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
-            Some(EvidenceCost::IoIndex {
+            Some(EvidenceCost::RequiresIo {
                 estimated_bytes: self.byte_len as usize,
             })
         }
@@ -992,11 +992,11 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
     }
     assert_eq!(
         rtt_waves, 1,
-        "multi-column IoIndex evidence must execute in 1 parallel RTT wave (got {rtt_waves})"
+        "multi-column RequiresIo evidence must execute in 1 parallel RTT wave (got {rtt_waves})"
     );
     assert_eq!(
         physical_reads, 1,
-        "adjacent column IoIndex segments must coalesce into 1 PhysicalRead (got {physical_reads})"
+        "adjacent column RequiresIo segments must coalesce into 1 PhysicalRead (got {physical_reads})"
     );
     assert_eq!(
         leaf_decodes.load(Ordering::Relaxed),
@@ -4765,7 +4765,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
 
     // Case D: Secondary index returning `IndexEvidence::Exact(exact_rows)` on `a.b == 42` when
     // outer struct `a` is nullable (`a[1] == NULL`, even though unmasked `b[1] == 42`!).
-    // Both sync (`EvidenceCost::InMemory`) and async (`EvidenceCost::IoIndex`) paths MUST
+    // Both sync (`EvidenceCost::InMemory`) and async (`EvidenceCost::RequiresIo`) paths MUST
     // downgrade `IndexEvidence::Exact` -> `IndexEvidence::Candidates` so residual evaluation
     // enforces `a`'s struct validity (narrowing `b` decode to 2 candidate rows `[1, 3]` and
     // emitting ONLY `id = [3]`)!
@@ -4799,7 +4799,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
 
     for cost in [
         EvidenceCost::InMemory,
-        EvidenceCost::IoIndex { estimated_bytes: 1 },
+        EvidenceCost::RequiresIo { estimated_bytes: 1 },
     ] {
         let a_dt = DType::Struct(
             StructFields::new(FieldNames::from(["b"]), vec![i64_dt.clone()]),

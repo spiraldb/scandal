@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::run_source::{RunSource, ZoneHints};
+use super::run_source::{RunSource, ZoneRankingSource};
 use super::{Lease, RowPlacement, SatisfactionVec, SubtreeContext, subtree};
 use crate::kernel::Cursor;
 use crate::plan::{LazyNode, Plan, RowSequence, RowSet, RowSpan, ScanQuery, SeekGranularity};
@@ -62,7 +62,7 @@ enum WindowStage {
 struct RankedWindow {
     first: usize,
     physical_indices: Vec<usize>,
-    hints: Option<Arc<ZoneHints>>,
+    zone_ranking: Option<Arc<ZoneRankingSource>>,
     tail: Range<usize>,
     remaining: AtomicUsize,
 }
@@ -145,19 +145,20 @@ impl PartitionRun {
         lease: &mut Lease,
         order: &PriorityOrder,
     ) -> VortexResult<Option<Self>> {
-        let mut offered = lease.subtree_context.hints.take();
-        while let Some(hints) = offered {
-            offered = hints.outer.clone();
-            if !hints.describes(lease.plan.row_count()) || !lease.plan.has_exact_row_count() {
+        let mut offered = lease.subtree_context.zone_ranking.take();
+        while let Some(zone_ranking) = offered {
+            offered = zone_ranking.outer.clone();
+            if !zone_ranking.describes(lease.plan.row_count()) || !lease.plan.has_exact_row_count()
+            {
                 continue;
             }
             let source = RunSource::ZoneSpans {
                 owner: lease.plan.clone(),
-                bounds: hints.bounds.clone(),
+                bounds: zone_ranking.bounds.clone(),
             };
             let (run, _) = Self::new(source, lease.subtree_context.clone(), SeekGranularity::Row)
                 .with_selection(lease.live_rows.clone(), lease.has_opaque_deletes)?;
-            let run = run.rank_window(Some(order), Some(hints), WindowStage::Initial);
+            let run = run.rank_window(Some(order), Some(zone_ranking), WindowStage::Initial);
             if run.ranked() {
                 return Ok(Some(run.share_resources()));
             }
@@ -166,15 +167,15 @@ impl PartitionRun {
     }
 
     pub(crate) fn bind_subtree(mut self, priority: Option<&PriorityOrder>) -> Self {
-        let hints = self.subtree_context.hints.take();
-        self.rank_window(priority, hints, WindowStage::Initial)
+        let zone_ranking = self.subtree_context.zone_ranking.take();
+        self.rank_window(priority, zone_ranking, WindowStage::Initial)
             .share_resources()
     }
 
     fn rank_window(
         mut self,
         priority: Option<&PriorityOrder>,
-        hints: Option<Arc<ZoneHints>>,
+        zone_ranking: Option<Arc<ZoneRankingSource>>,
         stage: WindowStage,
     ) -> Self {
         let Some(order) = priority else { return self };
@@ -186,7 +187,7 @@ impl PartitionRun {
         let indices: Vec<_> = (first..stop)
             .map(|i| self.ordinal_map.physical_index(i))
             .collect();
-        let mut offered = hints.as_deref();
+        let mut offered = zone_ranking.as_deref();
         let mut projected = None;
         while let Some(h) = offered {
             if self.row_placement().count().is_some_and(|n| h.describes(n)) {
@@ -208,7 +209,7 @@ impl PartitionRun {
             // The next window may have useful bounds even if this one has none.
             match order.order_partitions(seq, indices.clone()) {
                 Some(ranked) => ranked,
-                None if hints.is_some() => indices,
+                None if zone_ranking.is_some() => indices,
                 None => return self,
             }
         } else if matches!(stage, WindowStage::Successor) {
@@ -221,7 +222,7 @@ impl PartitionRun {
         self.window = Some(Box::new(RankedWindow {
             first,
             physical_indices,
-            hints,
+            zone_ranking,
             tail: stop..end,
             remaining: AtomicUsize::new(stop - first),
         }));
@@ -248,10 +249,11 @@ impl PartitionRun {
             window.tail.end,
             self.cursor.granularity(),
         );
-        Some(
-            self.split(tail)
-                .rank_window(priority, window.hints.clone(), WindowStage::Successor),
-        )
+        Some(self.split(tail).rank_window(
+            priority,
+            window.zone_ranking.clone(),
+            WindowStage::Successor,
+        ))
     }
 
     pub(super) fn split(&self, cursor: Cursor) -> Self {

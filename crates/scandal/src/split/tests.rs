@@ -90,9 +90,9 @@ impl LazyNode for File {
                 .iter()
                 .any(|p| p.expression == lit(false))
         {
-            PruneDecision::Prune
+            PruneDecision::CannotMatch
         } else {
-            PruneDecision::Keep
+            PruneDecision::MayMatch
         }
     }
     fn expand<'a>(

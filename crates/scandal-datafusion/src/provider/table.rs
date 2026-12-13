@@ -148,7 +148,7 @@ pub(crate) trait LiveRows {
 
 impl LiveRows for dyn LazyNode {
     fn live_row_count(&self) -> Option<u64> {
-        self.summarize(&AggRequest::row_count())
+        self.exact_summary(&AggRequest::row_count())
             .as_ref()
             .and_then(vx_scalar_u64)
     }
@@ -156,7 +156,7 @@ impl LiveRows for dyn LazyNode {
 
 impl LiveRows for Plan {
     fn live_row_count(&self) -> Option<u64> {
-        self.summarize(&AggRequest::row_count())
+        self.exact_summary(&AggRequest::row_count())
             .as_ref()
             .and_then(vx_scalar_u64)
     }

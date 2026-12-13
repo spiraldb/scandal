@@ -22,7 +22,9 @@ use scandal::compile::CompiledConjunct;
 use scandal::format::FilePlan;
 use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::{AggRequest, DeleteSource, FieldId, IoCx, ScanQuery};
+use scandal::plan::{
+    AggRequest, DeleteSource, FieldId, IoCx, MetadataRequest, ScanQuery, ValueBound,
+};
 use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -186,15 +188,41 @@ impl LazyNode for VortexFileNode {
         self.footer.layout().row_count()
     }
 
-    fn bounded_summary(&self, request: &AggRequest, _max_regions: usize) -> Option<Scalar> {
-        self.summarize(request)
+    fn exact_summary_with_budget(
+        &self,
+        request: &AggRequest,
+        max_summaries: usize,
+    ) -> Option<Scalar> {
+        if max_summaries == 0 {
+            return None;
+        }
+        self.exact_summary(request)
     }
 
-    fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
-        self.summarize_from_footer(request)
+    fn value_bound_with_budget(
+        &self,
+        request: &ValueBound,
+        max_summaries: usize,
+    ) -> Option<Scalar> {
+        if max_summaries == 0 {
+            return None;
+        }
+        self.value_bound(request)
     }
 
-    fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
+    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        self.exact_from_footer(request)
+    }
+
+    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
+        self.bound_from_footer(request)
+    }
+
+    fn zone_aggregates(
+        &self,
+        requests: &[MetadataRequest],
+        grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
         // Vortex keeps one zone grain per column, so both grains get the same answers.
         self.zone_answers.get_or_answer(requests, grain, || {
             self.answer_zones(requests).ok().flatten()

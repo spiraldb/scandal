@@ -10,8 +10,8 @@ use vortex_array::scalar::Scalar;
 use crate::format::ZoneOrderHint;
 use crate::plan::combinators::is_float_nan;
 use crate::plan::{
-    AggRequest, BoundExpression, EvidenceView, NumericalAggregateOpts, Plan, RowSequence,
-    ValueBound, ValueBoundOptions,
+    AggRequest, BoundExpression, EvidenceView, MetadataRequest, NumericalAggregateOpts, Plan,
+    RowSequence, ValueBound,
 };
 
 /// Advisory traversal of unordered input. Bound estimates have no effect
@@ -68,22 +68,20 @@ impl PriorityOrder {
 
     /// Returns the extreme-value [`AggRequest`] (`Max` for descending, `Min` for ascending).
     #[must_use]
-    pub(crate) fn agg_request(&self) -> AggRequest {
+    pub(crate) fn agg_request(&self) -> MetadataRequest {
         let func = if self.descending {
             Max.bind(NumericalAggregateOpts::default())
         } else {
             Min.bind(NumericalAggregateOpts::default())
         };
-        AggRequest::expr(self.expr.clone(), func)
+        MetadataRequest::Exact(AggRequest::expr(self.expr.clone(), func))
     }
 
-    pub(crate) fn bound_request(&self) -> AggRequest {
-        AggRequest::expr(
-            self.expr.clone(),
-            ValueBound.bind(ValueBoundOptions {
-                upper: self.descending,
-            }),
-        )
+    pub(crate) fn bound_request(&self) -> MetadataRequest {
+        MetadataRequest::Bound(ValueBound {
+            input: self.expr.clone(),
+            upper: self.descending,
+        })
     }
 
     /// Earlier results can prune later partitions through an execution-specific
@@ -101,13 +99,7 @@ impl PriorityOrder {
     }
 
     pub(super) fn bind(dtype: &DType, hint: ZoneOrderHint) -> Option<Self> {
-        let expr = AggRequest::top_field(
-            dtype,
-            hint.column,
-            Min.bind(NumericalAggregateOpts::default()),
-        )
-        .ok()?
-        .input?;
+        let expr = hint.column.bind_input(dtype).ok()?;
         let order = if hint.descending {
             Self::descending(expr)
         } else {
@@ -120,9 +112,13 @@ impl PriorityOrder {
         )
     }
 
-    pub(in crate::scan) fn null_request(&self) -> Option<AggRequest> {
-        (self.nulls_first && self.expr.dtype().is_nullable())
-            .then(|| AggRequest::expr(self.expr.clone(), NullCount.bind(EmptyOptions)))
+    pub(in crate::scan) fn null_request(&self) -> Option<MetadataRequest> {
+        (self.nulls_first && self.expr.dtype().is_nullable()).then(|| {
+            MetadataRequest::Exact(AggRequest::expr(
+                self.expr.clone(),
+                NullCount.bind(EmptyOptions),
+            ))
+        })
     }
 
     // Treating NaN as equal to every value breaks transitivity.
@@ -168,13 +164,13 @@ impl PriorityOrder {
         }
         // A single child might itself be a whole table. Do not reduce
         // unrelated partitions just to decide what to visit next.
-        let ask = |request: &AggRequest| match view {
-            EvidenceView::Footer(node) => node.visit_summary(request, Self::WINDOW),
+        let ask = |request: &MetadataRequest| match view {
+            EvidenceView::Footer(node) => node.ranking_hint(request, Self::WINDOW),
             // Estimate an unopened partition from its leading zone. Asking
             // even for the zone count can force page-index construction.
             // The estimate never participates in pruning or early termination.
             EvidenceView::Indexed { source, .. } => {
-                source.visit_bounds(request, &[0])?.pop().flatten()
+                source.zone_ranking_hints(request, &[0])?.pop().flatten()
             }
             _ => None,
         };
@@ -202,9 +198,9 @@ impl PriorityOrder {
                 .unwrap_or(indices),
             ),
             RowSequence::OnDemand(source) => {
-                let ask = |req: &AggRequest| {
+                let ask = |req: &MetadataRequest| {
                     source
-                        .partition_summaries(req, &indices)
+                        .partition_ranking_hints(req, &indices)
                         .filter(|v| v.len() == indices.len())
                 };
                 let bounds = ask(&self.bound_request()).or_else(|| ask(&self.agg_request()));

@@ -45,18 +45,18 @@ pub(super) struct IndexScope {
 
 #[derive(Debug)]
 pub(super) struct EvidenceTask {
-    pub(super) node: NodeTask<EvidenceProgress>,
+    pub(super) node: NodeTask<PruningEvidence>,
     pub(super) alternative: Option<Arc<Alternative>>,
 }
 
 impl EvidenceTask {
-    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<VortexResult<EvidenceProgress>> {
+    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<VortexResult<PruningEvidence>> {
         self.node.poll(cx)
     }
 }
 
 pub(super) enum Acquisition {
-    Ready(Option<EvidenceProgress>),
+    Ready(Option<PruningEvidence>),
     Pending { task: EvidenceTask, bytes: usize },
 }
 
@@ -132,7 +132,7 @@ impl Worker {
         }
         let zones = evidence.zone_stat_cost();
         if zones == Some(EvidenceCost::InMemory) {
-            let mut result = EvidenceProgress::new(bounds.len(), bp_count);
+            let mut result = PruningEvidence::new(bounds.len(), bp_count);
             let mut batch = ProofBatch::new(
                 evidence.as_ref(),
                 &bounds,
@@ -223,7 +223,7 @@ impl Worker {
                 continue;
             };
             bytes = bytes.saturating_add(plan.deferred_bytes().unwrap_or(0));
-            let progress = EvidenceProgress::new(
+            let progress = PruningEvidence::new(
                 bounds.len(),
                 self.planner.request.blueprint().conjuncts.len(),
             );
@@ -283,7 +283,7 @@ impl Worker {
         idx: usize,
         binding: &mut EvidenceBinding,
         batch: &mut ProofBatch<'_>,
-        progress: &mut EvidenceProgress,
+        progress: &mut PruningEvidence,
     ) -> VortexResult<()> {
         let mut io = IoCx::new(&self.shared.io_scope, &mut self.io_session);
         if let Some(proof) = &binding.falsify
@@ -331,7 +331,7 @@ impl Worker {
             // mask. Ranking can consult a sparse subset of the facts later.
             return Ok(Acquisition::Ready(
                 self.planner.request.blueprint().is_reduction().then(|| {
-                    EvidenceProgress::new(
+                    PruningEvidence::new(
                         bounds.len(),
                         self.planner.request.blueprint().conjuncts.len(),
                     )
@@ -341,7 +341,7 @@ impl Worker {
         let data = subtree.plan.as_ref();
         self.refresh_all_dynamic_proofs();
         let n = self.planner.request.blueprint().conjuncts.len();
-        let mut progress = EvidenceProgress::new(bounds.len(), n);
+        let mut progress = PruningEvidence::new(bounds.len(), n);
         let mut batch = ProofBatch::new(
             source.as_ref(),
             bounds,
@@ -401,7 +401,7 @@ impl Worker {
         bounds: &ZoneBounds,
         row_range: Range<u64>,
         pending: Vec<(usize, EvidencePlan)>,
-        mut progress: EvidenceProgress,
+        mut progress: PruningEvidence,
     ) -> EvidenceTask {
         let alternative = Alternative::for_queue(&pending, &self.shared.run);
         let competing = alternative.clone();

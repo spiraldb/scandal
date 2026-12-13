@@ -23,7 +23,7 @@ impl SumBounds {
         let rows = if node.has_exact_row_count() {
             node.row_count()
         } else if let Some(rows) = node
-            .summarize(&AggRequest::row_count())
+            .exact_summary(&AggRequest::row_count())
             .and_then(|count| count.as_primitive_opt()?.as_::<u64>())
         {
             rows
@@ -32,8 +32,8 @@ impl SumBounds {
         };
         let [min, max] = &self.requests;
         self.permits_span(
-            node.summarize(min).as_ref(),
-            node.summarize(max).as_ref(),
+            node.exact_summary(min).as_ref(),
+            node.exact_summary(max).as_ref(),
             rows,
         )
     }

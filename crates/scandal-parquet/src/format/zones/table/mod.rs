@@ -14,7 +14,7 @@ use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::basic::{LogicalType, Type as PhysicalType};
 use parquet::schema::types::ColumnDescriptor;
 use scandal::format::ZoneAnswers;
-use scandal::plan::{AggRequest, FieldId, IsSortedDescending, ValueBound};
+use scandal::plan::{FieldId, IsSortedDescending, MetadataRequest};
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -367,11 +367,11 @@ impl ZoneTable {
 
     /// Whether `requests` read zone bounds only as bounds (`ValueBound`), besides null and `NaN`
     /// counts: a truncated bound still bounds its zone, so inexact zones answer them.
-    pub(super) fn bounds_suffice(requests: &[AggRequest]) -> bool {
+    pub(super) fn bounds_suffice(requests: &[MetadataRequest]) -> bool {
         requests.iter().all(|request| {
-            request.func.is::<ValueBound>()
-                || request.func.is::<NullCount>()
-                || request.func.is::<NanCount>()
+            matches!(request, MetadataRequest::Bound(_))
+                || request.is::<NullCount>()
+                || request.is::<NanCount>()
         })
     }
 
@@ -399,7 +399,7 @@ impl ZoneTable {
     /// path.
     pub(super) fn answer(
         &self,
-        requests: &[AggRequest],
+        requests: &[MetadataRequest],
         session: &VortexSession,
     ) -> VortexResult<Vec<Option<ArrayRef>>> {
         requests
@@ -410,7 +410,7 @@ impl ZoneTable {
 
     fn answer_one(
         &self,
-        request: &AggRequest,
+        request: &MetadataRequest,
         session: &VortexSession,
     ) -> VortexResult<Option<ArrayRef>> {
         let Some(return_dtype) = request.return_dtype().map(|dt| dt.as_nullable()) else {
@@ -431,38 +431,36 @@ impl ZoneTable {
                 .collect::<BoolArray>()
                 .into_array()
         };
-        let flags = if let Some(opts) = request.func.as_opt::<IsSorted>() {
+        let flags = if let Some(opts) = request.as_opt::<IsSorted>() {
             Some(sorted(false, opts.strict))
         } else {
             request
-                .func
                 .as_opt::<IsSortedDescending>()
                 .map(|opts| sorted(true, opts.strict))
         };
         if let Some(flags) = flags {
             return Ok(Self::typed(flags, &return_dtype));
         }
-        if let Some(opts) = request.func.as_opt::<ValueBound>() {
+        if let MetadataRequest::Bound(opts) = request {
             let bounds = if opts.upper { &self.upper } else { &self.lower };
             return self.bounds(Arc::clone(bounds), &return_dtype, session);
         }
-        // The rest mirror `AggRequest::try_satisfy_from_zone_stats`, which needs a plain column.
-        let plain = request.pure_field_path().is_some()
+        // The rest mirror `MetadataRequest::metadata_partial`, which needs a plain column.
+        let plain = matches!(request, MetadataRequest::Exact(req) if req.pure_field_path().is_some())
             && request
-                .input
-                .as_ref()
+                .input()
                 .is_some_and(|input| input.dtype() == &self.dtype);
         if !plain {
             return Ok(None);
         }
-        if request.func.is::<NullCount>() {
+        if request.is::<NullCount>() {
             return Ok(Self::typed(self.counts(&self.null_counts), &return_dtype));
         }
-        if request.func.is::<NanCount>() {
+        if request.is::<NanCount>() {
             return Ok(Self::typed(self.counts(&self.nan_counts), &return_dtype));
         }
         // Float extrema hinge on `NaN` options and zero signs: the scalar path settles them.
-        let (is_min, is_max) = (request.func.is::<Min>(), request.func.is::<Max>());
+        let (is_min, is_max) = (request.is::<Min>(), request.is::<Max>());
         if (is_min || is_max) && !self.dtype.is_float() {
             let bounds = if is_min { &self.lower } else { &self.upper };
             let unproven = BooleanArray::from(

@@ -27,7 +27,7 @@ use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::{ByteRead, FormatBatch, ObjectId, ReadTarget};
 use scandal::plan::{
     AggRequest, DynamicExprUpdates, EvidenceCost, EvidenceSource, Field, FieldMaskOps, IntegerSum,
-    IoCx, ZoneBounds, ZoneSelection,
+    IoCx, MetadataRequest, ZoneBounds, ZoneSelection,
 };
 
 use crate::registry::VortexSharedState;
@@ -276,13 +276,17 @@ impl VortexZoneSource {
 }
 
 impl EvidenceSource for VortexZoneSource {
-    fn visit_bounds(&self, req: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+    fn zone_ranking_hints(
+        &self,
+        req: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
         let base = self.zone_base_idx?;
         let stats = self.cached_zone_stats.get()?;
-        if !self.describes(req.input.as_ref()?) {
+        if !self.describes(req.input()?) {
             return None;
         }
-        req.visit_bounds(&self.zone_bounds(), zones, |z| {
+        req.zone_ranking_hints(&self.zone_bounds(), zones, |z| {
             stats.get(base.checked_add(z)?)
         })
     }
@@ -317,7 +321,7 @@ impl EvidenceSource for VortexZoneSource {
         }
         let idx = usize::try_from(*seg_id).unwrap_or(usize::MAX);
         Some(match self.segment_map.get(idx) {
-            Some(spec) => EvidenceCost::IoIndex {
+            Some(spec) => EvidenceCost::RequiresIo {
                 estimated_bytes: usize::try_from(spec.length).unwrap_or(usize::MAX),
             },
             None => EvidenceCost::InMemory,
@@ -804,10 +808,14 @@ impl VortexFileZoneSource {
 }
 
 impl EvidenceSource for VortexFileZoneSource {
-    fn visit_bounds(&self, req: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
-        self.resident_zone_facts(req.input.as_ref())
+    fn zone_ranking_hints(
+        &self,
+        req: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        self.resident_zone_facts(req.input())
             .ok()??
-            .visit_bounds(req, &self.zone_bounds(), zones)
+            .zone_ranking_hints(req, &self.zone_bounds(), zones)
     }
 
     fn zone_bounds(&self) -> ZoneBounds {

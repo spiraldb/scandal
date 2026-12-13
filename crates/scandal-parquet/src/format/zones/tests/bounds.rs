@@ -12,8 +12,8 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::format::{ZoneAnswers, ZoneGrain};
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, NumericalAggregateOpts,
-    ValueBound, ValueBoundOptions,
+    AggregateEmptyOptions, AggregateFnVTableExt, FieldId, MetadataRequest, NumericalAggregateOpts,
+    ValueBound,
 };
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -77,7 +77,7 @@ fn open(keys: &[String]) -> VortexResult<ParquetFile> {
     })
 }
 
-fn finest(file: &ParquetFile, requests: &[AggRequest]) -> VortexResult<ZoneAnswers> {
+fn finest(file: &ParquetFile, requests: &[MetadataRequest]) -> VortexResult<ZoneAnswers> {
     file.zone_aggregates(requests, ZoneGrain::Finest)
         .ok_or_else(|| vortex_err!("no zone answers"))
 }
@@ -86,10 +86,10 @@ fn finest(file: &ParquetFile, requests: &[AggRequest]) -> VortexResult<ZoneAnswe
 fn truncated_string_pages_answer_bounds_but_not_extrema() -> VortexResult<()> {
     let keys = keys();
     let file = open(&keys)?;
-    let ask = |func| AggRequest::top_field(file.dtype(), FieldId(0), func);
+    let ask = |func| MetadataRequest::top_field(file.dtype(), FieldId(0), func);
     let bounds = [
-        ask(ValueBound.bind(ValueBoundOptions { upper: false }))?,
-        ask(ValueBound.bind(ValueBoundOptions { upper: true }))?,
+        MetadataRequest::Bound(ValueBound::top_field(file.dtype(), FieldId(0), false)?),
+        MetadataRequest::Bound(ValueBound::top_field(file.dtype(), FieldId(0), true)?),
         ask(NullCount.bind(AggregateEmptyOptions))?,
     ];
     let answers = finest(&file, &bounds)?;
@@ -131,6 +131,9 @@ fn truncated_string_pages_answer_bounds_but_not_extrema() -> VortexResult<()> {
         ask(Min.bind(NumericalAggregateOpts::default()))?,
         ask(Max.bind(NumericalAggregateOpts::default()))?,
     ];
+    // Warm the cache with a same-width lower/upper pair. The cache key
+    // must retain the guarantee even though both result dtypes match.
+    assert!(finest(&file, &bounds[..2])?.fine);
     let answers = finest(&file, &extrema)?;
     assert!(
         !answers.fine,

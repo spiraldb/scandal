@@ -86,7 +86,7 @@ impl ScanRequest {
             return None;
         }
         let request = &self.spec.blueprint.aggregates()[slot];
-        let value = node.summarize(request)?;
+        let value = node.exact_summary(request)?;
         if self.merge_law(slot) == MergeLaw::NeedsProof
             && !SumBounds::for_request(request)?.permits_summary(node)
         {
@@ -104,7 +104,7 @@ fn integer_bounds(root: &Plan, input: &BoundExpression) -> Option<(i64, i64)> {
     };
     let read = |func| {
         let request = AggRequest::expr(input.clone(), func);
-        let value = node.bounded_summary(&request, 128)?;
+        let value = node.exact_summary_with_budget(&request, 128)?;
         if value.dtype().as_nullable() != input.dtype().as_nullable() {
             return None;
         }

@@ -12,7 +12,7 @@ use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{ConjunctSatisfaction, IndexEvidence, RowSet, ZoneBounds};
 
 #[derive(Debug)]
-pub(in crate::scan) struct EvidenceProgress {
+pub(in crate::scan) struct PruningEvidence {
     zone_count: usize,
     rejected: ZoneSet,
     dynamic: ZoneSet,
@@ -21,15 +21,15 @@ pub(in crate::scan) struct EvidenceProgress {
     dynamic_index: bool,
 }
 
-pub(in crate::scan) struct RegionDecision {
-    pub rows: RowSet,
+pub(in crate::scan) struct PruningResult {
+    pub candidate_rows: RowSet,
     pub restricted: bool,
-    pub live: ZoneSet,
-    pub static_pruned: u64,
-    pub dynamic_pruned: u64,
+    pub live_zones: ZoneSet,
+    pub static_zones_pruned: u64,
+    pub dynamic_zones_pruned: u64,
 }
 
-impl EvidenceProgress {
+impl PruningEvidence {
     pub(in crate::scan) fn new(zones: usize, conjuncts: usize) -> Self {
         Self {
             zone_count: zones,
@@ -122,7 +122,7 @@ impl EvidenceProgress {
         bounds: &ZoneBounds,
         active: &RowSet,
         residuals: &mut [ConjunctSatisfaction],
-    ) -> RegionDecision {
+    ) -> PruningResult {
         let touched = ZoneSet::touched(bounds, active);
         let (candidates, selected) = match &self.candidates {
             Some(index) => {
@@ -160,12 +160,12 @@ impl EvidenceProgress {
                 }
             }
         }
-        RegionDecision {
-            rows,
+        PruningResult {
+            candidate_rows: rows,
             restricted: self.candidates.is_some(),
-            live,
-            static_pruned: (removed - dynamic_pruned) as u64,
-            dynamic_pruned: dynamic_pruned as u64,
+            live_zones: live,
+            static_zones_pruned: (removed - dynamic_pruned) as u64,
+            dynamic_zones_pruned: dynamic_pruned as u64,
         }
     }
 }

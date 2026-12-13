@@ -22,7 +22,8 @@ use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, EvidenceCost, EvidenceSource,
-    FieldId, IndexEvidence, IoCx, NumericalAggregateOpts, Plan, RowSequence, bound,
+    FieldId, IndexEvidence, IoCx, MetadataRequest, NumericalAggregateOpts, Plan, RowSequence,
+    bound,
 };
 
 use crate::format::ParquetFile;
@@ -267,12 +268,12 @@ fn reordered_aggregates_use_file_names_for_footer_and_zones() -> VortexResult<()
     let v = AggRequest::top_field(file.dtype(), FieldId(1), max)?;
     let expected = [3_i64, 103, 203];
     assert_eq!(
-        file.summarize(&k),
+        file.exact_summary(&k),
         Some(Scalar::from(203_i64).into_nullable())
     );
     let grain = ZoneGrain::Reorderable;
     let zones = file
-        .zone_aggregates(std::slice::from_ref(&k), grain)
+        .zone_aggregates(&[MetadataRequest::Exact(k.clone())], grain)
         .ok_or_else(|| vortex_err!("missing row group maxima"))?;
     assert_eq!(zones.zone_count(), expected.len());
     let mut ctx = ExecutionCtx::new(ParquetSession::new());
@@ -283,10 +284,19 @@ fn reordered_aggregates_use_file_names_for_footer_and_zones() -> VortexResult<()
         );
     }
     // Both inputs have ordinal one, but they describe different physical columns.
-    assert!(file.zone_aggregates(&[k, v], grain).is_none());
+    assert!(
+        file.zone_aggregates(
+            &[MetadataRequest::Exact(k), MetadataRequest::Exact(v)],
+            grain
+        )
+        .is_none()
+    );
     let root = AggRequest::root(table, NullCount.bind(AggregateEmptyOptions));
-    assert!(file.summarize(&root).is_none());
-    assert!(file.zone_aggregates(&[root], grain).is_none());
+    assert!(file.exact_summary(&root).is_none());
+    assert!(
+        file.zone_aggregates(&[MetadataRequest::Exact(root)], grain)
+            .is_none()
+    );
     Ok(())
 }
 
@@ -486,7 +496,7 @@ fn compacted_windows_share_a_filter_but_do_not_hide_read_errors() -> VortexResul
 
     assert!(matches!(
         zone.index_cost(&file.k_eq(1)),
-        Some(EvidenceCost::IoIndex { estimated_bytes }) if estimated_bytes > 0
+        Some(EvidenceCost::RequiresIo { estimated_bytes }) if estimated_bytes > 0
     ));
     // A failed backend read must be retryable. The advertised object length is unchanged.
     assert!(probe(&Bytes::new(), 1).is_err());

@@ -89,7 +89,7 @@ impl EvidenceSource for PositiveIndex {
     }
 
     fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
-        Some(EvidenceCost::IoIndex { estimated_bytes: 1 })
+        Some(EvidenceCost::RequiresIo { estimated_bytes: 1 })
     }
 
     fn eval_index<'a>(

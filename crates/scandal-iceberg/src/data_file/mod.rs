@@ -18,7 +18,7 @@ use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
 use scandal::format::{FileFormat, ScanRequest, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::{AggRequest, FieldId, IoCx, Plan, RowSet};
+use scandal::plan::{AggRequest, FieldId, IoCx, MetadataRequest, Plan, RowSet, ValueBound};
 use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -162,7 +162,7 @@ impl IcebergDataFile {
     }
 
     /// The manifest's answers to `requests` as one zone covering the file.
-    pub(crate) fn manifest_zone(&self, requests: &[AggRequest]) -> Option<ZoneAnswers> {
+    pub(crate) fn manifest_zone(&self, requests: &[MetadataRequest]) -> Option<ZoneAnswers> {
         self.bounds.zone(requests, self.deletes.is_some())
     }
 }
@@ -184,12 +184,34 @@ impl LazyNode for IcebergDataFile {
         self.bounds.row_count
     }
 
-    fn bounded_summary(&self, request: &AggRequest, _max_regions: usize) -> Option<Scalar> {
-        self.summarize(request)
+    fn exact_summary_with_budget(
+        &self,
+        request: &AggRequest,
+        max_summaries: usize,
+    ) -> Option<Scalar> {
+        if max_summaries == 0 {
+            return None;
+        }
+        self.exact_summary(request)
     }
 
-    fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
-        self.bounds.summarize(request, self.deletes.is_some())
+    fn value_bound_with_budget(
+        &self,
+        request: &ValueBound,
+        max_summaries: usize,
+    ) -> Option<Scalar> {
+        if max_summaries == 0 {
+            return None;
+        }
+        self.value_bound(request)
+    }
+
+    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        self.bounds.exact_summary(request, self.deletes.is_some())
+    }
+
+    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
+        self.bounds.value_bound(request)
     }
 
     fn has_membership_index(&self, column: FieldId) -> bool {
@@ -200,7 +222,11 @@ impl LazyNode for IcebergDataFile {
 
     /// Zones come from the inner file once a plan has opened it, and only without deletes: its
     /// statistics describe rows the deletes may remove.
-    fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
+    fn zone_aggregates(
+        &self,
+        requests: &[MetadataRequest],
+        grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
         if self.deletes.is_some() {
             return None;
         }

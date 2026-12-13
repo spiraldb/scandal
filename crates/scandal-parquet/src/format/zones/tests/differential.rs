@@ -14,8 +14,8 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::format::{ZoneAnswers, ZoneGrain};
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IsSortedDescending,
-    NumericalAggregateOpts, ValueBound, ValueBoundOptions,
+    AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IsSortedDescending, MetadataRequest,
+    NumericalAggregateOpts, ValueBound,
 };
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
@@ -33,11 +33,9 @@ use crate::metadata::pq_err;
 const ROWS: usize = 64;
 
 /// Every request the table answers or defers, that has a result type over `col`'s type.
-fn requests(file: &ParquetFile) -> VortexResult<Vec<AggRequest>> {
+fn requests(file: &ParquetFile) -> VortexResult<Vec<MetadataRequest>> {
     let sorted = IsSortedOptions { strict: false };
     let funcs = [
-        ValueBound.bind(ValueBoundOptions { upper: false }),
-        ValueBound.bind(ValueBoundOptions { upper: true }),
         Min.bind(NumericalAggregateOpts::default()),
         Max.bind(NumericalAggregateOpts::default()),
         Min.bind(NumericalAggregateOpts::skip_nans()),
@@ -47,8 +45,15 @@ fn requests(file: &ParquetFile) -> VortexResult<Vec<AggRequest>> {
         IsSortedDescending.bind(sorted),
     ];
     let mut requests = Vec::new();
+    for upper in [false, true] {
+        let request =
+            MetadataRequest::Bound(ValueBound::top_field(file.dtype(), FieldId(0), upper)?);
+        if request.return_dtype().is_some() {
+            requests.push(request);
+        }
+    }
     for func in funcs {
-        let request = AggRequest::top_field(file.dtype(), FieldId(0), func)?;
+        let request = MetadataRequest::top_field(file.dtype(), FieldId(0), func)?;
         if request.return_dtype().is_some() {
             requests.push(request);
         }
@@ -192,11 +197,11 @@ fn table_answers_equal_the_scalar_path() -> VortexResult<()> {
                     // Bounds and counts never take the scalar path, nor do non-float extrema.
                     let vectorized = table.answer(&requests, &file.session)?;
                     for (request, column) in requests.iter().zip(&vectorized) {
-                        let extremum = request.func.is::<Min>() || request.func.is::<Max>();
+                        let extremum = request.is::<Min>() || request.is::<Max>();
                         assert!(
                             column.is_some() || (extremum && dtype.is_float()),
-                            "{case}: {} took the scalar path",
-                            request.func
+                            "{case}: {:?} took the scalar path",
+                            request
                         );
                     }
                     let actual = file
@@ -228,7 +233,7 @@ fn float_nan_counts_come_from_the_writer() -> VortexResult<()> {
     ]));
     // Two row groups: the `NaN` keeps the file off page grain (`describes`).
     let file = write(&k, 4, true)?;
-    let request = AggRequest::top_field(
+    let request = MetadataRequest::top_field(
         file.dtype(),
         FieldId(0),
         NanCount.bind(AggregateEmptyOptions),

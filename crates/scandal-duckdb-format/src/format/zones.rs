@@ -1,7 +1,7 @@
 //! A column's `RowGroup` zones, described from each `RowGroup`'s `BaseStatistics`.
 
 use scandal::format::{FileZone, ZoneAnswers};
-use scandal::plan::{AggRequest, FieldId, ValueBound};
+use scandal::plan::{FieldId, MetadataRequest};
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
@@ -30,9 +30,9 @@ impl RowGroupZone {
     /// A zone's rows are the `RowGroup`'s physical rows, as the plan addresses them, so on a
     /// `RowGroup` with deletes no count is proven but a zero null or `NaN` count; its statistics
     /// still cover the deleted rows, so its bounds hold but are inexact.
-    pub(super) fn answer(&self, request: &AggRequest, dtype: &DType) -> Option<Scalar> {
+    pub(super) fn answer(&self, request: &MetadataRequest, dtype: &DType) -> Option<Scalar> {
         if self.has_deletes {
-            let func = &request.func;
+            let func = request;
             if func.is::<NullCount>() || func.is::<NanCount>() {
                 return self.zone.answer(request, dtype).filter(|n| {
                     n.as_primitive_opt().and_then(|p| p.typed_value::<u64>()) == Some(0)
@@ -42,7 +42,7 @@ impl RowGroupZone {
                 return None;
             }
         }
-        if self.all_null && request.func.is::<ValueBound>() {
+        if self.all_null && matches!(request, MetadataRequest::Bound(_)) {
             // Nothing to bound: null, as `Min` and `Max` answer over an all-null zone.
             return Some(Scalar::null(dtype.as_nullable()));
         }
@@ -100,7 +100,7 @@ impl DuckDbFile {
     pub(super) fn answer_zones(
         &self,
         col: FieldId,
-        requests: &[AggRequest],
+        requests: &[MetadataRequest],
     ) -> Option<ZoneAnswers> {
         let dtype = self.column_dtype(col)?;
         let zones = self.row_group_zones(col)?;

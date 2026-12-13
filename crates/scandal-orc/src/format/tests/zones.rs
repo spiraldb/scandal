@@ -1,4 +1,4 @@
-//! `zone_aggregates` (per stride) and `summarize` (whole file) against brute force over the written
+//! `zone_aggregates` (per stride) and `exact_summary` (whole file) against brute force over the written
 //! values, across null patterns, `NaN`s and signed zeros. Non-float columns must be answered.
 
 use std::cmp::Ordering;
@@ -6,8 +6,8 @@ use std::cmp::Ordering;
 use scandal::format::ZoneGrain;
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, NumericalAggregateOpts,
-    ValueBound, ValueBoundOptions,
+    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, MetadataRequest,
+    NumericalAggregateOpts, ValueBound,
 };
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -20,20 +20,24 @@ use super::{Fixture, Nulls, ROWS, columns, exec_ctx, value};
 use crate::OrcColumnKind::{Bool, Date32, Float64, Int32, Int64, Utf8};
 use crate::writer::OrcValues;
 
-fn requests(file: &dyn LazyNode, col: FieldId) -> VortexResult<Vec<AggRequest>> {
+fn requests(file: &dyn LazyNode, col: FieldId) -> VortexResult<Vec<MetadataRequest>> {
     let funcs = [
         Min.bind(NumericalAggregateOpts::default()),
         Max.bind(NumericalAggregateOpts::default()),
         Min.bind(NumericalAggregateOpts::skip_nans()),
         Max.bind(NumericalAggregateOpts::skip_nans()),
-        ValueBound.bind(ValueBoundOptions { upper: false }),
-        ValueBound.bind(ValueBoundOptions { upper: true }),
         NullCount.bind(AggregateEmptyOptions),
         NanCount.bind(AggregateEmptyOptions),
     ];
     let mut out = Vec::new();
+    for upper in [false, true] {
+        let request = MetadataRequest::Bound(ValueBound::top_field(file.dtype(), col, upper)?);
+        if request.return_dtype().is_some() {
+            out.push(request);
+        }
+    }
     for func in funcs {
-        let request = AggRequest::top_field(file.dtype(), col, func)?;
+        let request = MetadataRequest::top_field(file.dtype(), col, func)?;
         if request.return_dtype().is_some() {
             out.push(request);
         }
@@ -80,41 +84,46 @@ impl Truth {
     /// false) and claims "no values" in a summary.
     fn check(
         &self,
-        request: &AggRequest,
+        request: &MetadataRequest,
         answer: Option<Scalar>,
         must_answer: bool,
         claims_null: bool,
         case: &str,
     ) -> VortexResult<()> {
-        let func = &request.func;
+        let func = request;
         let answer = answer.filter(|a| claims_null || !a.is_null());
         let Some(answer) = answer else {
             // Counts are always kept; bounds of non-float values with some present must be too.
             // Float bounds survive signed zeros (widened) but not `NaN`s.
-            let float_bound = func.is::<ValueBound>() && self.nans == 0 && !self.values.is_empty();
+            let float_bound = matches!(func, MetadataRequest::Bound(_))
+                && self.nans == 0
+                && !self.values.is_empty();
             let required = func.is::<NullCount>()
                 || float_bound
                 || (must_answer && (!self.values.is_empty() || claims_null));
-            assert!(!required, "{case}: {func} unanswered");
+            assert!(!required, "{case}: {func:?} unanswered");
             return Ok(());
         };
         let count = |n: u64| answer.as_primitive().typed_value::<u64>() == Some(n);
         if func.is::<NullCount>() {
             assert!(
                 count(self.nulls),
-                "{case}: {func} = {answer}, want {}",
+                "{case}: {func:?} = {answer}, want {}",
                 self.nulls
             );
         } else if func.is::<NanCount>() {
             assert!(
                 count(self.nans),
-                "{case}: {func} = {answer}, want {}",
+                "{case}: {func:?} = {answer}, want {}",
                 self.nans
             );
         } else if answer.is_null() {
-            assert!(self.values.is_empty(), "{case}: {func} is null over values");
+            assert!(
+                self.values.is_empty(),
+                "{case}: {func:?} is null over values"
+            );
         } else {
-            let (keep, exact) = if let Some(opts) = func.as_opt::<ValueBound>() {
+            let (keep, exact) = if let MetadataRequest::Bound(opts) = func {
                 (
                     if opts.upper {
                         Ordering::Greater
@@ -131,7 +140,7 @@ impl Truth {
                     .is_some_and(|o| o.skip_nans);
                 assert!(
                     skips || self.nans == 0,
-                    "{case}: {func} = {answer} ignores NaNs"
+                    "{case}: {func:?} = {answer} ignores NaNs"
                 );
                 (
                     if func.is::<Max>() {
@@ -144,23 +153,23 @@ impl Truth {
             };
             let truth = self
                 .extremum(keep)
-                .ok_or_else(|| vortex_err!("{case}: {func} over no values"))?;
+                .ok_or_else(|| vortex_err!("{case}: {func:?} over no values"))?;
             let ord = truth.cast(answer.dtype())?.partial_cmp(&answer);
             if exact {
                 assert_eq!(
                     ord,
                     Some(Ordering::Equal),
-                    "{case}: {func} = {answer}, want {truth}"
+                    "{case}: {func:?} = {answer}, want {truth}"
                 );
             } else {
                 assert_ne!(
                     ord,
                     Some(keep),
-                    "{case}: {func} = {answer} does not bound {truth}"
+                    "{case}: {func:?} = {answer} does not bound {truth}"
                 );
                 assert!(
                     ord.is_some(),
-                    "{case}: {func} = {answer} incomparable to {truth}"
+                    "{case}: {func:?} = {answer} incomparable to {truth}"
                 );
             }
         }
@@ -175,7 +184,7 @@ fn zone_aggregates_and_summaries_match_brute_force() -> VortexResult<()> {
     for nulls in Nulls::ALL {
         let fixture = Fixture::new(columns(nulls))?;
         let file = fixture.open()?;
-        let rows = file.summarize(&AggRequest::row_count());
+        let rows = file.exact_summary(&AggRequest::row_count());
         assert_eq!(
             rows.and_then(|s| s.as_primitive().typed_value::<u64>()),
             Some(ROWS as u64)
@@ -206,7 +215,16 @@ fn zone_aggregates_and_summaries_match_brute_force() -> VortexResult<()> {
             let whole = Truth::of(&column.values, 0..ROWS);
             for request in &requests {
                 let case = format!("{nulls:?} {} summary", column.name);
-                whole.check(request, file.summarize(request), must_answer, true, &case)?;
+                whole.check(
+                    request,
+                    match request {
+                        MetadataRequest::Exact(req) => file.exact_summary(req),
+                        MetadataRequest::Bound(req) => file.value_bound(req),
+                    },
+                    must_answer,
+                    true,
+                    &case,
+                )?;
             }
         }
     }

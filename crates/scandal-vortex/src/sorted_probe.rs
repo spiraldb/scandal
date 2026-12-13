@@ -20,7 +20,7 @@ use crate::stats::{VortexFileZoneSource, decode_flat_stats_handle};
 use scandal::format::ZoneAnswers;
 use scandal::io::{ByteRead, IoScheduler, ObjectId, Priority, ReadBatch, ReadTarget};
 use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
-use scandal::plan::{AggRequest, ColMask, FieldId, IoCx};
+use scandal::plan::{ColMask, FieldId, IoCx, MetadataRequest};
 use scandal::probe::sorted::{KeySpanRequest, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
 
 /// Resolved Vortex `ZonedLayout` statistics segment descriptor (`slot(1)`) without an active `ReadBatch`,
@@ -177,7 +177,7 @@ impl VortexSemiJoinZones {
         let Some(request) = KeySpanRequest::new(&spec.column_dtype, FieldId(0)) else {
             return Ok(None);
         };
-        let Some(answers) = spec.answers(handle, request.aggregates())? else {
+        let Some(answers) = spec.answers(handle, request.questions())? else {
             return Ok(None);
         };
         let mut ctx = spec.session.create_execution_ctx();
@@ -195,7 +195,7 @@ impl VortexSemiJoinZones {
         let Some(request) = KeySpanRequest::new(&spec.column_dtype, FieldId(0)) else {
             return Ok(None);
         };
-        let Some(answers) = spec.answers(handle, request.aggregates())? else {
+        let Some(answers) = spec.answers(handle, request.questions())? else {
             return Ok(None);
         };
         let mut ctx = spec.session.create_execution_ctx();
@@ -208,7 +208,7 @@ impl VortexZoneMetaSpec {
     fn answers(
         &self,
         handle: BufferHandle,
-        requests: &[AggRequest],
+        requests: &[MetadataRequest],
     ) -> VortexResult<Option<ZoneAnswers>> {
         let Some(flat) = self.stats_layout.as_opt::<Flat>() else {
             return Ok(None);

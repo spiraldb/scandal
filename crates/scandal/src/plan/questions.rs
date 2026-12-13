@@ -6,7 +6,8 @@ use std::sync::Arc;
 use vortex_array::scalar::Scalar;
 
 use super::{
-    AggRequest, EvidenceSource, FieldId, LazyNode, Plan, RowSequence, ValueBound, ZoneSelection,
+    AggRequest, EvidenceSource, FieldId, LazyNode, MetadataRequest, Plan, RowSequence, ValueBound,
+    ZoneSelection,
 };
 use crate::format::{ZoneAnswers, ZoneGrain};
 
@@ -48,10 +49,16 @@ impl Plan {
 
     /// Answers an aggregate over the plan's live rows as a partial state from its nodes'
     /// metadata, combining a concatenation's children, or `None` when any part cannot answer
-    /// exactly. See [`super::LazyNode::summarize`].
+    /// exactly. See [`super::LazyNode::exact_summary`].
     #[must_use]
-    pub fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
-        self.evidence().summary(request)
+    pub fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        self.evidence().exact_summary(request)
+    }
+
+    /// A conservative bound can survive restrictions that invalidate an exact summary.
+    #[must_use]
+    pub fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
+        self.evidence().value_bound(request)
     }
 
     /// Answers `requests` zone by zone at `grain` over the plan's rows, concatenating a
@@ -60,7 +67,7 @@ impl Plan {
     #[must_use]
     pub fn zone_aggregates(
         &self,
-        requests: &[AggRequest],
+        requests: &[MetadataRequest],
         grain: ZoneGrain,
     ) -> Option<ZoneAnswers> {
         let rows = self.row_domain().exact_count()?;
@@ -100,41 +107,65 @@ impl EvidenceView<'_> {
     /// Ask only for resident state. A missing partial preserves the fallback
     /// for the entire request, including gaps in physical zone coverage.
     #[must_use]
-    pub fn summary(self, request: &AggRequest) -> Option<Scalar> {
+    pub fn exact_summary(self, request: &AggRequest) -> Option<Scalar> {
+        self.metadata_partial(&MetadataRequest::Exact(request.clone()))
+    }
+
+    #[must_use]
+    pub fn value_bound(self, request: &ValueBound) -> Option<Scalar> {
+        self.metadata_partial(&MetadataRequest::Bound(request.clone()))
+    }
+
+    fn metadata_partial(self, request: &MetadataRequest) -> Option<Scalar> {
         match self {
-            Self::Footer(node) => node.summarize(request),
-            Self::Restricted(data) if request.func.is::<ValueBound>() => data.summarize(request),
+            Self::Footer(node) => match request {
+                MetadataRequest::Exact(req) => node.exact_summary(req),
+                MetadataRequest::Bound(req) => node.value_bound(req),
+            },
+            Self::Restricted(data) => match request {
+                MetadataRequest::Bound(_) => data.evidence().metadata_partial(request),
+                MetadataRequest::Exact(_) => None,
+            },
             Self::Indexed { data, source } => {
-                if !request.func.is::<ValueBound>() && !data.preserves_physical_rows() {
+                if matches!(request, MetadataRequest::Exact(_)) && !data.preserves_physical_rows() {
                     return None;
                 }
                 let rows = data.row_domain().exact_count()?;
-                if request.is_row_count() {
+                if matches!(request, MetadataRequest::Exact(req) if req.is_row_count()) {
                     return Some(Scalar::from(rows));
                 }
-                let facts = source.resident_zone_facts(request.input.as_ref()).ok()??;
+                let facts = source.resident_zone_facts(request.input()).ok()??;
                 let bounds = source.zone_bounds();
                 if !facts.covers(&bounds, rows) {
                     return None;
                 }
                 let all = ZoneSelection::all(bounds.len());
-                combine(request, facts.partials(request, &all).into_iter())
+                let parts = match request {
+                    MetadataRequest::Exact(req) => facts.partials(req, &all),
+                    MetadataRequest::Bound(req) => facts.value_bounds(req, &all),
+                };
+                combine(request, parts.into_iter())
             }
-            Self::Empty if request.is_row_count() => Some(Scalar::from(0_u64)),
-            Self::Partitions(children) => {
-                combine(request, children.iter().map(|c| c.summarize(request)))
+            Self::Empty if matches!(request, MetadataRequest::Exact(req) if req.is_row_count()) => {
+                Some(Scalar::from(0_u64))
             }
+            Self::Partitions(children) => combine(
+                request,
+                children
+                    .iter()
+                    .map(|c| c.evidence().metadata_partial(request)),
+            ),
             _ => None,
         }
     }
 }
 
 /// Combines the partial answers `parts` to `request` into one, `None` if any is missing.
-fn combine(
-    request: &AggRequest,
+pub(super) fn combine(
+    request: &MetadataRequest,
     mut parts: impl Iterator<Item = Option<Scalar>>,
 ) -> Option<Scalar> {
-    if request.is_row_count() {
+    if matches!(request, MetadataRequest::Exact(req) if req.is_row_count()) {
         let mut total = 0_u64;
         for part in parts {
             total = total.checked_add(part?.as_primitive_opt()?.as_::<u64>()?)?;
@@ -144,10 +175,13 @@ fn combine(
     let first = parts.next()??;
     // Concatenating states is a separate capability from knowing that
     // each individual answer covers all of its rows.
-    if !request.permits_concatenated_partials() {
-        return parts.next().is_none().then_some(first);
-    }
-    let mut accumulator = request.func.accumulator(&request.input_dtype()).ok()?;
+    let mut accumulator = match request {
+        MetadataRequest::Exact(req) if !req.permits_concatenated_partials() => {
+            return parts.next().is_none().then_some(first);
+        }
+        MetadataRequest::Exact(req) => req.func.accumulator(&req.input_dtype()).ok()?,
+        MetadataRequest::Bound(req) => req.merge_function().accumulator(req.input.dtype()).ok()?,
+    };
     accumulator.combine_partials(&first).ok()?;
     for part in parts {
         let part = part?;

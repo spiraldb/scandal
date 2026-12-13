@@ -63,16 +63,16 @@ impl RunSource {
 
 /// Advisory only. All claims still use the owner's validated positions.
 #[derive(Debug)]
-pub(super) struct ZoneHints {
+pub(super) struct ZoneRankingSource {
     pub(super) source: Arc<dyn EvidenceSource>,
     pub(super) bounds: ZoneBounds,
-    pub(super) outer: Option<Arc<ZoneHints>>,
+    pub(super) outer: Option<Arc<ZoneRankingSource>>,
 }
 
 impl SubtreeContext {
     /// Hints flow through transparent wrappers in the same domain. A
     /// physical cursor consumes them once, before rebasing its children.
-    pub(crate) fn offer_order(
+    pub(crate) fn offer_zone_ranking(
         &mut self,
         order: &PriorityOrder,
         source: &Arc<dyn EvidenceSource>,
@@ -80,16 +80,16 @@ impl SubtreeContext {
         rows: u64,
     ) {
         if bounds.len() >= 2 && rows / (bounds.len() as u64) >= order.min_zone_rows {
-            self.hints = Some(Arc::new(ZoneHints {
+            self.zone_ranking = Some(Arc::new(ZoneRankingSource {
                 source: source.clone(),
                 bounds: bounds.clone(),
-                outer: self.hints.take(),
+                outer: self.zone_ranking.take(),
             }));
         }
     }
 }
 
-impl ZoneHints {
+impl ZoneRankingSource {
     pub(super) fn describes(&self, rows: u64) -> bool {
         self.bounds
             .range(self.bounds.len() - 1)
@@ -134,7 +134,7 @@ impl ZoneHints {
         }
         let ask = |req: &_| {
             self.source
-                .visit_bounds(req, &zones)
+                .zone_ranking_hints(req, &zones)
                 .filter(|v| v.len() == zones.len())
         };
         let bounds = ask(&order.bound_request());

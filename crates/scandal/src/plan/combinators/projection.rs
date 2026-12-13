@@ -12,8 +12,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::mask::rebind_bound_expr_to_dtype;
 use crate::plan::{
-    AggRequest, BoundExpression, EvidenceCost, EvidenceSource, Field, FieldId, FieldMask,
-    FieldMaskOps, IndexEvidence, IoCx, PartitionIndex, PartitionSource, Plan, RowSequence,
+    BoundExpression, EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps,
+    IndexEvidence, IoCx, MetadataRequest, PartitionIndex, PartitionSource, Plan, RowSequence,
     ScanQuery, ZoneBounds,
 };
 
@@ -299,13 +299,13 @@ impl PartitionSource for ProjectedPartitions {
         &self.projection.table
     }
 
-    fn partition_summaries(
+    fn partition_ranking_hints(
         &self,
-        request: &AggRequest,
+        request: &MetadataRequest,
         ordinals: &[usize],
     ) -> Option<Vec<Option<Scalar>>> {
         self.source
-            .partition_summaries(&self.projection.rebind(request)?, ordinals)
+            .partition_ranking_hints(&self.projection.rebind(request)?, ordinals)
     }
 
     fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {

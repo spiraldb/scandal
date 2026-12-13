@@ -35,8 +35,8 @@ use scandal::compile::Blueprint;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     AggRequest, ColMask, CompareOperator, EvidenceSource, FieldId, FieldMask, FieldMaskOps,
-    FloatOrder, IndexEvidence, IoCx, Plan, ReadPreview, RowSequence, RowSet, ScalarCompareMode,
-    SeekGranularity, ValueBound, ValueBoundOptions, ZoneSelection, bound,
+    FloatOrder, IndexEvidence, IoCx, MetadataRequest, Plan, ReadPreview, RowSequence, RowSet,
+    ScalarCompareMode, SeekGranularity, ValueBound, ZoneSelection, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -810,13 +810,13 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     let scoped_bounds = scoped.zone_bounds();
     assert_eq!(scoped_bounds.len(), 2);
 
-    let upper = AggRequest::top_field(
+    let upper = MetadataRequest::Bound(ValueBound::top_field(
         schema_map.vortex_dtype(),
         FieldId(0),
-        ValueBound.bind(ValueBoundOptions { upper: true }),
-    )?;
+        true,
+    )?);
     // Ranking alone must not trigger a full page-column conversion.
-    assert!(scoped.visit_bounds(&upper, &[1]).is_none());
+    assert!(scoped.zone_ranking_hints(&upper, &[1]).is_none());
 
     // Multi-page `stats_for_subrange` merge: even if `relevant_leaves` is empty (`1` whole-RG zone),
     // `zone_stats` on 2-page `metric` merges min (`1000`) and max (`1000 + 199*3 = 1597`) across pages!
@@ -907,7 +907,7 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     // inherits the second page's upper bound, but not its exact maximum.
     assert_eq!(clipped.zone_bounds().len(), 1);
     let hints = clipped
-        .visit_bounds(&upper, &[0, 1])
+        .zone_ranking_hints(&upper, &[0, 1])
         .ok_or_else(|| vortex_err!("missing cached window hints"))?;
     assert_eq!(
         hints[0]
@@ -916,7 +916,11 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         Some(PValue::I32(199))
     );
     assert!(hints[1].is_none());
-    assert!(clipped.visit_bounds(&max, &[0]).is_none());
+    assert!(
+        clipped
+            .zone_ranking_hints(&MetadataRequest::Exact(max.clone()), &[0])
+            .is_none()
+    );
     let scope = scheduler.scope();
     let mut session_io = scope.session();
     let mut io = IoCx::new(&scope, &mut session_io);
@@ -998,7 +1002,7 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         data: Arc::clone(&unindexed_plan),
         evidence: Arc::<ParquetZoneSource>::clone(&scoped),
     };
-    let answer = indexed.summarize(&max);
+    let answer = indexed.exact_summary(&max);
     assert_eq!(
         answer.as_ref().and_then(|s| s.as_primitive_opt()?.pvalue()),
         Some(PValue::I32(199))
@@ -1016,7 +1020,7 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         FieldId(0),
         Max.bind(NumericalAggregateOpts::default()),
     )?;
-    let metric_max = indexed.summarize(&metric);
+    let metric_max = indexed.exact_summary(&metric);
     assert_eq!(
         metric_max
             .as_ref()

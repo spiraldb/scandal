@@ -72,7 +72,7 @@ pub use traits::{
     select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
-pub use value_bound::{ValueBound, ValueBoundOptions};
+pub use value_bound::{MetadataRequest, ValueBound};
 
 /// ABA-safe identity map/set key pinning an [`Arc<T>`] for the key's entire lifetime.
 ///

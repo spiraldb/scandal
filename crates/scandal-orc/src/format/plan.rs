@@ -8,8 +8,8 @@ use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::format::{FilePlan, FileZone, FileZones, ScanRequest, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, EvidenceSource, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan, ZoneBounds,
-    ZoneSelection,
+    AggRequest, EvidenceSource, FieldMaskOps, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan,
+    ZoneBounds, ZoneSelection,
 };
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
@@ -129,9 +129,13 @@ impl LazyNode for PlannedStrides {
         self.plan.dtype()
     }
 
-    fn zone_aggregates(&self, requests: &[AggRequest], _grain: ZoneGrain) -> Option<ZoneAnswers> {
-        let col = AggRequest::shared_physical_field(requests, self.dtype())?;
-        let dtype = requests.first()?.input_dtype();
+    fn zone_aggregates(
+        &self,
+        requests: &[MetadataRequest],
+        _grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
+        let col = MetadataRequest::shared_physical_field(requests, self.dtype())?;
+        let dtype = requests.first()?.input()?.dtype().clone();
         let zones = self
             .retained
             .iter()

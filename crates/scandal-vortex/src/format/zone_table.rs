@@ -1,7 +1,7 @@
 //! A Vortex column's zone map as a zone table: the stats columns of its zone map, one row per
 //! zone, kept canonical so per-zone questions are answered a whole column at a time.
 
-use scandal::plan::{AggRequest, IsSortedDescending, ValueBound};
+use scandal::plan::{IsSortedDescending, MetadataRequest};
 use vortex_array::aggregate_fn::AggregateFnVTableExt as _;
 use vortex_array::aggregate_fn::fns::bounded_max::{BOUNDED_MAX_BOUND, BOUNDED_MAX_UNKNOWN};
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
@@ -191,7 +191,7 @@ impl VortexZoneTable {
     /// when the request is not one the table answers column-wise.
     pub(crate) fn answer(
         &self,
-        request: &AggRequest,
+        request: &MetadataRequest,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         // A request with no result over this input (such as `NanCount` over integers) proves
@@ -208,27 +208,26 @@ impl VortexZoneTable {
         let return_dtype = return_dtype.as_nullable();
         // Only a plain column of the zoned column's own type reads its stats as is.
         if !request
-            .input
-            .as_ref()
+            .input()
             .map(BoundExpression::dtype)
             .is_some_and(|dt| dt.eq_ignore_nullability(&self.dtype))
         {
             return Ok(None);
         }
-        let column = if let Some(opts) = request.func.as_opt::<ValueBound>() {
+        let column = if let MetadataRequest::Bound(opts) = request {
             self.bound(opts.upper, ctx)?
-        } else if request.func.is::<NullCount>() {
+        } else if request.is::<NullCount>() {
             Some(self.counts(self.null_count.as_ref(), |_| true))
-        } else if request.func.is::<NanCount>() {
+        } else if request.is::<NanCount>() {
             // Zone maps prove `NaN`-free zones; a positive count is not trusted as exact.
             Some(self.counts(self.nan_count.as_ref(), |count| count == 0))
-        } else if let Some(opts) = request.func.as_opt::<IsSorted>() {
+        } else if let Some(opts) = request.as_opt::<IsSorted>() {
             Some(self.sorted(false, opts.strict))
-        } else if let Some(opts) = request.func.as_opt::<IsSortedDescending>() {
+        } else if let Some(opts) = request.as_opt::<IsSortedDescending>() {
             Some(self.sorted(true, opts.strict))
-        } else if let Some(opts) = request.func.as_opt::<Min>() {
+        } else if let Some(opts) = request.as_opt::<Min>() {
             Some(self.extremum(false, opts.skip_nans, ctx)?)
-        } else if let Some(opts) = request.func.as_opt::<Max>() {
+        } else if let Some(opts) = request.as_opt::<Max>() {
             Some(self.extremum(true, opts.skip_nans, ctx)?)
         } else {
             None

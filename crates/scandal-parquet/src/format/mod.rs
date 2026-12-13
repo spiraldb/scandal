@@ -18,7 +18,9 @@ use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, LazyLayout, LazyNode, Plan};
+use scandal::plan::{
+    AggRequest, ColMask, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, ValueBound,
+};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
@@ -185,19 +187,42 @@ impl LazyNode for ParquetFile {
         self.row_count
     }
 
-    fn bounded_summary(&self, request: &AggRequest, max_regions: usize) -> Option<Scalar> {
-        if self.metadata.num_row_groups() > max_regions {
+    fn exact_summary_with_budget(
+        &self,
+        request: &AggRequest,
+        max_summaries: usize,
+    ) -> Option<Scalar> {
+        if self.metadata.num_row_groups() > max_summaries {
             return None;
         }
-        self.summarize(request)
+        self.exact_summary(request)
     }
 
-    fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
-        self.summarize_from_footer(request)
+    fn value_bound_with_budget(
+        &self,
+        request: &ValueBound,
+        max_summaries: usize,
+    ) -> Option<Scalar> {
+        if self.metadata.num_row_groups() > max_summaries {
+            return None;
+        }
+        self.value_bound(request)
     }
 
-    fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
-        let col = AggRequest::shared_physical_field(requests, self.dtype())?;
+    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        self.metadata_partial(&MetadataRequest::Exact(request.clone()))
+    }
+
+    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
+        self.metadata_partial(&MetadataRequest::Bound(request.clone()))
+    }
+
+    fn zone_aggregates(
+        &self,
+        requests: &[MetadataRequest],
+        grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
+        let col = MetadataRequest::shared_physical_field(requests, self.dtype())?;
         self.zone_answers
             .get_or_answer(requests, grain, || self.answer_zones(col, requests, grain))
     }

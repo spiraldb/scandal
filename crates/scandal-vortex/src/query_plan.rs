@@ -19,7 +19,7 @@ use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadT
 use scandal::kernel::RowSet;
 use scandal::plan::{
     AggRequest, DeleteSource, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx,
-    LazyLayout, LazyNode, Plan, ScanQuery, ValueBound, ZoneSelection,
+    LazyLayout, LazyNode, MetadataRequest, Plan, ScanQuery, ValueBound, ZoneSelection,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -610,15 +610,6 @@ impl VortexLazyTableFile {
         self
     }
 
-    /// Exact partials require an unrestricted file.
-    #[must_use]
-    pub fn summarize_cached_stats(&self, req: &AggRequest) -> Option<Scalar> {
-        if self.row_range.is_some() || !matches!(self.selection, Selection::All) {
-            return None;
-        }
-        self.cached_source()?.eval_aggregate_sync(req)
-    }
-
     // A custom registry can reinterpret a built-in encoding. Only its
     // lowerers can supply evidence or identities for those logical values.
     fn physical_identity(&self) -> Option<ObjectIdentity> {
@@ -741,22 +732,47 @@ impl LazyNode for VortexLazyTableFile {
         &self.dtype
     }
 
-    fn bounded_summary(&self, req: &AggRequest, _max_regions: usize) -> Option<Scalar> {
-        self.summarize_cached_stats(req)
-    }
-
-    fn visit_summary(&self, req: &AggRequest, _max_regions: usize) -> Option<Scalar> {
-        // Only a scheduling estimate can ignore row visibility.
-        if req.func.is::<ValueBound>() {
-            let source = self.cached_source()?;
-            let facts = source.resident_zone_facts(req.input.as_ref()).ok()??;
-            return facts.partials(req, &ZoneSelection::all(1)).pop()?;
+    fn exact_summary_with_budget(&self, req: &AggRequest, max_summaries: usize) -> Option<Scalar> {
+        if max_summaries == 0 {
+            return None;
         }
-        self.summarize_cached_stats(req)
+        self.exact_summary(req)
     }
 
-    fn summarize(&self, req: &AggRequest) -> Option<Scalar> {
-        self.summarize_cached_stats(req)
+    fn value_bound(&self, req: &ValueBound) -> Option<Scalar> {
+        if self.row_range.is_some() || !matches!(self.selection, Selection::All) {
+            return None;
+        }
+        let source = self.cached_source()?;
+        let facts = source.resident_zone_facts(Some(&req.input)).ok()??;
+        facts.value_bounds(req, &ZoneSelection::all(1)).pop()?
+    }
+
+    fn value_bound_with_budget(&self, req: &ValueBound, max_summaries: usize) -> Option<Scalar> {
+        if max_summaries == 0 {
+            return None;
+        }
+        self.value_bound(req)
+    }
+
+    fn ranking_hint(&self, req: &MetadataRequest, max_summaries: usize) -> Option<Scalar> {
+        if max_summaries == 0 {
+            return None;
+        }
+        // Only a scheduling estimate can ignore row visibility.
+        match req {
+            MetadataRequest::Bound(_) => {
+                self.cached_source()?.zone_ranking_hints(req, &[0])?.pop()?
+            }
+            MetadataRequest::Exact(req) => self.exact_summary_with_budget(req, max_summaries),
+        }
+    }
+
+    fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
+        if self.row_range.is_some() || !matches!(self.selection, Selection::All) {
+            return None;
+        }
+        self.cached_source()?.eval_aggregate_sync(req)
     }
 
     fn cache_identity(&self) -> Option<PlanCacheIdentity> {
@@ -840,7 +856,7 @@ mod tests {
     use scandal::kernel::RowSet;
     use scandal::plan::{
         AggRequest, AggregateFnVTableExt, ColMask, DeleteSource, FieldId, LazyNode,
-        NumericalAggregateOpts, Plan, ValueBound, ValueBoundOptions,
+        MetadataRequest, NumericalAggregateOpts, Plan, ValueBound,
     };
     use scandal::scan::{OrderMode, PriorityOrder, Progress, Scan};
     use vortex_array::aggregate_fn::fns::min::Min;
@@ -1389,20 +1405,23 @@ mod tests {
             // on the selected values, but using it for their exact minimum would be wrong.
             let key = col("k").bind(&root_dt)?;
             let min = AggRequest::expr(key.clone(), Min.bind(NumericalAggregateOpts::default()));
-            let lower = AggRequest::expr(key, ValueBound.bind(ValueBoundOptions { upper: false }));
+            let lower = ValueBound {
+                input: key,
+                upper: false,
+            };
             let plan = VortexLazyTableFile::build_table_plan(vec![lazy_a, lazy_b], root_dt);
             let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = plan.as_ref()
             else {
                 vortex_error::vortex_bail!("expected a stored table sequence");
             };
             for (child, identity) in children.iter().zip([id_lazy_a, id_lazy_b]) {
-                assert!(child.summarize(&min).is_none());
-                assert!(child.summarize(&lower).is_none());
+                assert!(child.exact_summary(&min).is_none());
+                assert!(child.value_bound(&lower).is_none());
                 let Plan::Lazy(file) = child.as_ref() else {
                     vortex_error::vortex_bail!("missing file")
                 };
                 assert_eq!(
-                    file.visit_summary(&lower, 1),
+                    file.ranking_hint(&MetadataRequest::Bound(lower.clone()), 1),
                     Some(Scalar::from(0_i64).into_nullable())
                 );
                 let actual = child

@@ -175,7 +175,7 @@ impl ParquetBloomStore {
         Some(if estimated_bytes == 0 {
             EvidenceCost::InMemory
         } else {
-            EvidenceCost::IoIndex { estimated_bytes }
+            EvidenceCost::RequiresIo { estimated_bytes }
         })
     }
 
