@@ -53,13 +53,13 @@ pub(crate) struct Unclaimed {
 }
 
 struct Registration {
-    index: Arc<Unclaimed>,
+    budget: SegmentBudget,
     key: u64,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.index.waves.lock().remove(&self.key);
+        self.budget.unclaimed().waves.lock().remove(&self.key);
     }
 }
 
@@ -116,6 +116,10 @@ impl Retry {
 }
 
 impl Binding {
+    pub(super) fn budget(&self) -> &SegmentBudget {
+        &self.registration.budget
+    }
+
     // Only reissued host inputs use exact, non-coalesced transfers.
     // One lost slot already commits the wave to another restage.
     fn partial(&self, slots: &[Slot]) -> Option<u64> {
@@ -151,16 +155,16 @@ impl BatchSink {
     }
 }
 
-impl Unclaimed {
+impl SegmentBudget {
     /// Preserve the oldest intact partial retry that this driver can
     /// finish. A non-replayable consumer can displace even that wave.
     /// No balance is held for unfinished requests.
-    pub(in crate::io) fn reclaim(
+    pub(in crate::io) fn reclaim_unclaimed(
         &self,
-        budget: &SegmentBudget,
         driver: Option<(&IoScheduler, Option<SessionId>, &BatchSink, &Pull)>,
     ) -> (bool, Option<BatchSink>) {
-        let candidates: Vec<_> = self.waves.lock().values().cloned().collect();
+        let candidates: Vec<_> = self.unclaimed().waves.lock().values().cloned().collect();
+        let mut refund = None;
         let mut retired = Vec::new();
         let mut protected = None;
         let mut repoll = 0;
@@ -191,7 +195,7 @@ impl Unclaimed {
                         continue;
                     }
                 } else if !owner.waits.is_empty()
-                    && let Some(next) = retry.yield_until(self, contender)
+                    && let Some(next) = retry.yield_until(self.unclaimed(), contender)
                 {
                     repoll = repoll.max(next);
                     continue;
@@ -201,6 +205,9 @@ impl Unclaimed {
                 if let Slot::Filled(req, _) = slot
                     && req.placement().is_host()
                 {
+                    if refund.is_none() {
+                        refund = self.consumer_turn();
+                    }
                     let req = *req;
                     retired.push(std::mem::replace(slot, Slot::Reclaimed(req)));
                 }
@@ -214,10 +221,8 @@ impl Unclaimed {
             wait.invalidate();
         }
         let released = !retired.is_empty();
-        if released {
-            let _refunding = budget.consumer_turn();
-            drop(retired);
-        }
+        drop(retired);
+        drop(refund);
         (released, protected)
     }
 }
@@ -250,19 +255,19 @@ impl ReadBatch {
         true
     }
 
-    pub(crate) fn track(&self, index: &Arc<Unclaimed>) {
-        self.bind(index, None);
+    pub(crate) fn track(&self, budget: &SegmentBudget) {
+        self.bind(budget, None);
     }
 
-    fn bind(&self, index: &Arc<Unclaimed>, retry: Option<Retry>) {
+    fn bind(&self, budget: &SegmentBudget, retry: Option<Retry>) {
         let key = {
-            let mut waves = index.waves.lock();
+            let mut waves = budget.unclaimed().waves.lock();
             let key = waves.last_key_value().map_or(0, |(&k, _)| k + 1);
             waves.insert(key, Arc::downgrade(&self.0));
             key
         };
         let registration = Registration {
-            index: Arc::clone(index),
+            budget: budget.clone(),
             key,
         };
         let mut wave = self.0.wave.lock();
@@ -325,7 +330,7 @@ impl ReadBatch {
         }
         let batch =
             Self::stage_ordered(&self.0.scheduler, submits, slots.into_iter()).with_hints(hints);
-        batch.bind(&binding.registration.index, Some(retry));
+        batch.bind(&binding.registration.budget, Some(retry));
         Ok(Claim::Restaged {
             batch,
             retained,

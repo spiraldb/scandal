@@ -105,6 +105,29 @@ struct Wave {
     hints: Option<ReadAhead>,
 }
 
+impl Wave {
+    /// Transfer the right to reclaim a filled input from the visible wave
+    /// to its settlement before a sibling withdrawal can block or reenter.
+    fn close(&mut self, output: Outcome, settlement: &mut Settlement) -> Self {
+        if let Some(binding) = &self.worker
+            && let Outcome::Slots(slots) = &self.output
+            && slots
+                .iter()
+                .any(|slot| matches!(slot, Slot::Filled(req, _) if req.placement().is_host()))
+        {
+            settlement.protect(binding.budget());
+        }
+        std::mem::replace(
+            self,
+            Self {
+                output,
+                hints: None,
+                worker: None,
+            },
+        )
+    }
+}
+
 struct BatchState {
     scheduler: Weak<IoScheduler>,
     remaining: AtomicUsize,
@@ -132,14 +155,7 @@ impl BatchState {
             let slot = &mut slots[id.0];
             let buffer = match result {
                 Err(err) => {
-                    let retired = std::mem::replace(
-                        &mut *wave,
-                        Wave {
-                            output: Outcome::Failed(Arc::clone(err)),
-                            hints: None,
-                            worker: None,
-                        },
-                    );
+                    let retired = wave.close(Outcome::Failed(Arc::clone(err)), settlement);
                     // Failed closes further publication under the wave lock.
                     // Independent pollers can see the error only after this
                     // wave's subscriptions have left the demand tables.
@@ -193,23 +209,17 @@ impl Drop for ReadBatch {
         if matches!(wave.output, Outcome::Failed(_)) {
             return;
         }
-        let retired = std::mem::replace(
-            &mut *wave,
-            Wave {
-                output: Outcome::Taken,
-                hints: None,
-                worker: None,
-            },
-        );
+        let mut settlement = Settlement::default();
+        let retired = wave.close(Outcome::Taken, &mut settlement);
         let pending = self.0.remaining.swap(0, Ordering::AcqRel) != 0;
         drop(wave);
         // A successful result can still own hints. Retire them before
         // releasing filled slots whose backing owners can run the driver.
         if pending
+            || retired.worker.is_some()
             || retired.hints.is_some()
             || matches!(&retired.output,Outcome::Slots(s) if s.len()>1)
         {
-            let mut settlement = Settlement::default();
             self.0.retire(retired, &mut settlement);
             if pending {
                 settlement.wakes.push(self.0.queue.clone());

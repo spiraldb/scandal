@@ -261,23 +261,48 @@ impl<'a> ReadThrough<'a> {
     fn expanded(
         &self,
         response: SharedVortexResult<ReadResult>,
-        grant: Expansion<'_>,
+        expansion: Expansion<'_>,
     ) -> Option<SharedVortexResult<ReadResult>> {
-        match response.and_then(|read| self.publish(read, Some(grant))) {
-            Err(error) if !ReadResult::conflicts(&error) => None,
-            result => Some(result),
+        // The optional allocation and its window must outlive even a
+        // malformed response. Bind the payload last and move its grant
+        // only when the cache takes ownership of both.
+        let read = match response {
+            Err(error) if ReadResult::conflicts(&error) => return Some(Err(error)),
+            Err(_) => return None,
+            Ok(read) => read,
+        };
+        if let Err(error) = read.check_extent(self.size) {
+            return Some(Err(error));
         }
+        let range = self.request.read.response_range(self.size)?;
+        let host = read.bytes.as_host_opt()?;
+        if host.len() != expansion.grant.bytes() {
+            return None;
+        }
+        let span = self.block(expansion.block, self.size);
+        let relative = overlap(&span, &range)?;
+        let out = ByteBuffer::copy_from_aligned(
+            &host.as_slice()[relative],
+            self.request.read.alignment(),
+        );
+        let key = self.keys.key(expansion.block);
+        if let Some((kv, cost)) = self.kv {
+            maybe_enqueue_kv_block(kv, key, cost, host.as_slice());
+        }
+        if let Some(cache) = self.cache {
+            cache.store(
+                key,
+                read.bytes.unwrap_host(),
+                expansion.grant,
+                self.tier(expansion.block, self.size),
+            );
+        }
+        Some(Ok(ReadResult::new(BufferHandle::new_host(out), self.size)))
     }
 
-    fn publish(
-        &self,
-        read: ReadResult,
-        expansion: Option<Expansion<'_>>,
-    ) -> SharedVortexResult<ReadResult> {
+    fn publish(&self, read: ReadResult) -> SharedVortexResult<ReadResult> {
         read.check_extent(self.size)?;
         let size = self.size.or(read.object_len);
-        // Extent discovery belongs to the scheduler. The router can use a
-        // complete, well-formed response to cache its own addressed bytes.
         if size == Some(u64::MAX) {
             return Err(Arc::new(vortex_err!("invalid object length")));
         }
@@ -287,34 +312,6 @@ impl<'a> ReadThrough<'a> {
         let Some(host) = read.bytes.as_host_opt() else {
             return Err(Arc::new(vortex_err!("block read returned device memory")));
         };
-        if let Some(Expansion {
-            grant,
-            block,
-            _window,
-        }) = expansion
-        {
-            let span = self.block(block, size);
-            if host.len() != grant.bytes() {
-                return Err(Arc::new(vortex_err!("incomplete expanded block read")));
-            }
-            let relative = overlap(&span, &range)
-                .ok_or_else(|| Arc::new(vortex_err!("invalid block extent")))?;
-            let out = ByteBuffer::copy_from_aligned(
-                &host.as_slice()[relative],
-                self.request.read.alignment(),
-            );
-            let key = self.keys.key(block);
-            if let Some((kv, cost)) = self.kv {
-                maybe_enqueue_kv_block(kv, key, cost, host.as_slice());
-            }
-            if let Some(cache) = self.cache {
-                cache.store(key, read.bytes.unwrap_host(), grant, self.tier(block, size));
-            } else {
-                drop(read);
-                drop(grant);
-            }
-            return Ok(ReadResult::new(BufferHandle::new_host(out), size));
-        }
         if host.len() as u64 != range.end - range.start {
             // Short or oversized responses belong to the scheduler's
             // failure path. Never seed a future hit from them.
@@ -381,7 +378,7 @@ impl RuntimeIoRouter {
         }
         Some(
             drv.execute_read_sync(pr.clone())?
-                .and_then(|response| plan.publish(response, None)),
+                .and_then(|response| plan.publish(response)),
         )
     }
 
@@ -419,7 +416,7 @@ impl RuntimeIoRouter {
             let response = drv
                 .execute_read_with_scheduler(pr.clone(), scheduler)
                 .await?;
-            plan.publish(response, None)
+            plan.publish(response)
         })
     }
 }

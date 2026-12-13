@@ -27,6 +27,10 @@ pub(in crate::io) struct Settlement {
 }
 
 impl Settlement {
+    pub(in crate::io) fn protect(&mut self, budget: &crate::budget::SegmentBudget) {
+        self.deferred.protect(Some(budget));
+    }
+
     pub(in crate::io) fn defer(&mut self, buffer: BufferHandle) {
         self.deferred.buffer(buffer, None);
     }

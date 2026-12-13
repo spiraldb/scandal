@@ -117,7 +117,7 @@ impl Worker {
             .budget()
             .filter(|_| self.shared.steal_pool.metered)
         {
-            batch.track(budget.unclaimed());
+            batch.track(budget);
         }
         let ahead = (!reads.optional().is_empty()).then(|| {
             ReadAhead::stage_with_hints(

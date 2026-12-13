@@ -10,7 +10,7 @@ fn worker_wave(session: &mut IoSession, budget: &SegmentBudget, keys: &[ReadTarg
         Priority::Demand,
         keys.iter().map(|key| (*key, MemoryPlacement::Host, false)),
     );
-    batch.track(budget.unclaimed());
+    batch.track(budget);
     batch
 }
 
@@ -202,7 +202,7 @@ fn overlapping_retries_only_pay_for_the_transfers_they_issue() {
                 ack.complete(Ok(ledger.read(4)));
             }
             assert!(wave.is_ready());
-            assert!(budget.unclaimed().reclaim(&budget, None).0);
+            assert!(budget.reclaim_unclaimed(None).0);
             claim_retry(wave, session)
         };
         let wa = restage(&mut one, &[x, y]);
@@ -284,7 +284,7 @@ fn recovery_uses_the_resolved_key_and_never_pins_a_late_slab() {
             None,
         )));
     }
-    assert!(budget.unclaimed().reclaim(&budget, None).0);
+    assert!(budget.reclaim_unclaimed(None).0);
     let Claim::Restaged { batch, .. } = wave.claim(&mut session).unwrap() else {
         panic!("must retry")
     };

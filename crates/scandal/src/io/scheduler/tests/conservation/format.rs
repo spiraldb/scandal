@@ -155,6 +155,52 @@ fn all_contenders_parked_before_a_denial_yield_to_the_same_complete_retry() {
 }
 
 #[test]
+fn a_reentrant_driver_observes_refunds_before_the_first_withdrawal() {
+    struct Check(Arc<IoScheduler>, AtomicUsize);
+    impl Wake for Check {
+        fn wake(self: Arc<Self>) {
+            assert!(self.0.budget().unwrap().host_can_release());
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let ledger = Ledger::new(16);
+    let budget = SegmentBudget::new(32).with_accountant(ledger.clone());
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(budget.clone()),
+    ));
+    let scope = io.scope();
+    let mut session = scope.session();
+    let mut cx = IoCx::new(&scope, &mut session);
+    let complete = |bytes| {
+        let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+        ack.complete(Ok(ledger.read(bytes)));
+    };
+    let mut a = cx.submit_fetch([key(&io, "retry", 8)], Priority::Demand);
+    complete(8);
+    let displaced = cx.submit_fetch([key(&io, "displace", 16)], Priority::Demand);
+    complete(16);
+    drop(displaced);
+    assert!(matches!(a.poll(), ReadBatchStep::Blocked(_)));
+    complete(8);
+    let ordinary = cx.submit_fetch([key(&io, "ordinary", 8)], Priority::Demand);
+    complete(8);
+    let mut contender = cx.submit_fetch([key(&io, "contender", 8)], Priority::Demand);
+    let ReadBatchStep::Blocked(wait) = contender.poll() else {
+        panic!("expected wait")
+    };
+    let check = Arc::new(Check(io.clone(), AtomicUsize::new(0)));
+    let _registration = wait.register_scoped(Waker::from(check.clone())).unwrap();
+    let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+    assert_eq!(check.1.load(Ordering::SeqCst), 1);
+    ack.complete(Ok(ledger.read(8)));
+    assert_eq!(ledger.charged(), 16);
+    assert!(!budget.host_can_release());
+    drop((ordinary, contender, a));
+    assert_eq!(ledger.charged(), 0);
+}
+
+#[test]
 fn retiring_a_format_wait_between_delivery_and_notification_never_loses_the_wake() {
     struct Stop(Barrier);
     impl Wake for Stop {

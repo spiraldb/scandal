@@ -25,11 +25,11 @@ fn equal_priority_direct_join_reactivates_a_dormant_ticket() {
         Priority::Demand,
         std::iter::once((target, MemoryPlacement::Host, false)),
     );
-    wave.track(budget.unclaimed());
+    wave.track(&budget);
     scope.flush(&mut session);
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
     ack.complete(Ok(ledger.read(8)));
-    assert!(budget.unclaimed().reclaim(&budget, None).0);
+    assert!(budget.reclaim_unclaimed(None).0);
     let crate::io::read_batch::unclaimed::Claim::Restaged { batch, .. } =
         wave.claim(&mut session).unwrap()
     else {
@@ -234,7 +234,7 @@ fn a_worker_claim_during_eviction_invalidates_the_previous_refusal() {
         Priority::Demand,
         std::iter::once((key(&io, "producer", 8), MemoryPlacement::Host, false)),
     );
-    input.track(budget.unclaimed());
+    input.track(&budget);
     scope.flush(&mut session);
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
     ack.complete(Ok(ledger.read(8)));
@@ -284,7 +284,7 @@ fn alternating_completions_allow_claim_without_pinning_an_abandoned_pull() {
                 Priority::Demand,
                 std::iter::once((key(&io, name, 8), MemoryPlacement::Host, false)),
             );
-            wave.track(budget.unclaimed());
+            wave.track(&budget);
             scope.flush(&mut session);
             wave
         };

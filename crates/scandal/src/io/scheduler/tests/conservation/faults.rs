@@ -97,7 +97,7 @@ fn reclaiming_partial_input_keeps_the_original_failure_and_wait_epoch() {
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
     }
     let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
-    batch.track(budget.unclaimed());
+    batch.track(&budget);
     let mut reads = io.issue_reads(None, 2);
     let (_, a) = reads.next().unwrap();
     let (_, b) = reads.next().unwrap();
@@ -105,7 +105,7 @@ fn reclaiming_partial_input_keeps_the_original_failure_and_wait_epoch() {
     a.complete(Ok(ledger.read(64)));
     // Reclamation disposes only of the first result. Its sibling
     // retains its credit and its failure must reach this exact waiter.
-    assert!(budget.unclaimed().reclaim(&budget, None).0);
+    assert!(budget.reclaim_unclaimed(None).0);
     assert_eq!(ledger.charged(), 64);
     assert!(!waiting.has_advanced());
     assert_eq!(batch.remaining(), 1);
@@ -155,7 +155,7 @@ fn denial_from_an_earlier_pull_cannot_reject_a_new_wait() {
     );
     scope.flush(&mut direct);
     let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
-    batch.track(budget.unclaimed());
+    batch.track(&budget);
     let earlier = budget.input_wait(&Arc::new(WaitQueue::new()));
     let next = budget.input_wait(&Arc::new(WaitQueue::new()));
     batch.sponsor(&earlier);

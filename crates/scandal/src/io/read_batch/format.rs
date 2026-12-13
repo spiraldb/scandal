@@ -86,7 +86,7 @@ impl<'scope> FormatBatch<'scope> {
                     && priority != Priority::Prefetch
             })
             .map(|budget| {
-                batch.track(budget.unclaimed());
+                batch.track(budget);
                 let mut replay = Box::new(Replay {
                     scope,
                     budget,

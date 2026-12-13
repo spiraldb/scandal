@@ -143,7 +143,7 @@ impl Default for DevicePool {
 }
 
 struct SegmentBudgetInner {
-    unclaimed: Arc<Unclaimed>,
+    unclaimed: Unclaimed,
     host: Arc<HostPool>,
     caches: Mutex<Vec<std::sync::Weak<dyn Reclaimable>>>,
     device_pools: Arc<RwLock<FxHashMap<DeviceId, DevicePool>>>,
@@ -253,7 +253,7 @@ impl SegmentBudget {
         self.inner.host.pool.can_still_release()
     }
 
-    pub(crate) fn unclaimed(&self) -> &Arc<Unclaimed> {
+    pub(crate) fn unclaimed(&self) -> &Unclaimed {
         &self.inner.unclaimed
     }
 
@@ -292,7 +292,7 @@ impl SegmentBudget {
         Self {
             reserve_host_io: capacity_bytes < usize::MAX,
             inner: Arc::new(SegmentBudgetInner {
-                unclaimed: Arc::default(),
+                unclaimed: Unclaimed::default(),
                 host: HostPool::new(capacity_bytes, None),
                 caches: Mutex::default(),
                 device_pools: Arc::default(),
@@ -317,7 +317,7 @@ impl SegmentBudget {
         Self {
             reserve_host_io: true,
             inner: Arc::new(SegmentBudgetInner {
-                unclaimed: Arc::default(),
+                unclaimed: Unclaimed::default(),
                 host: HostPool::new(self.capacity_bytes(), Some(accountant)),
                 caches: Mutex::default(),
                 device_pools: Arc::clone(&self.inner.device_pools),

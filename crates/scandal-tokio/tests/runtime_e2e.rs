@@ -1228,6 +1228,25 @@ mod runtime_suite {
         accountant: Arc<StrictHostAccountant>,
     }
 
+    struct CheckedPayload {
+        bytes: Vec<u8>,
+        accountant: Arc<StrictHostAccountant>,
+        charged: usize,
+    }
+    impl AsRef<[u8]> for CheckedPayload {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    impl Drop for CheckedPayload {
+        fn drop(&mut self) {
+            assert!(
+                self.accountant.reserved_bytes() >= self.charged,
+                "payload outlived its grant"
+            );
+        }
+    }
+
     impl FaultyBlock {
         fn read(&self, request: PhysicalRead) -> SharedVortexResult<ReadResult> {
             let (len, size) = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -1239,7 +1258,11 @@ mod runtime_suite {
                 (request.read.len(), 8)
             };
             Ok(ReadResult::new(
-                BufferHandle::new_host(ByteBuffer::full(17, len)),
+                BufferHandle::new_host(ByteBuffer::from(Bytes::from_owner(CheckedPayload {
+                    bytes: vec![17; len],
+                    accountant: self.accountant.clone(),
+                    charged: self.accountant.reserved_bytes(),
+                }))),
                 Some(size),
             ))
         }

@@ -3016,6 +3016,7 @@ async fn open_expression_pushdown_like_ilike_cast_case_colcmp_parity() -> Vortex
 struct PeakTrackingMemoryPool {
     inner: Arc<FairSpillPool>,
     peak_reserved: AtomicUsize,
+    scan_peak: AtomicUsize,
 }
 
 impl PeakTrackingMemoryPool {
@@ -3023,6 +3024,7 @@ impl PeakTrackingMemoryPool {
         Arc::new(Self {
             inner: Arc::new(FairSpillPool::new(cap_bytes)),
             peak_reserved: AtomicUsize::new(0),
+            scan_peak: AtomicUsize::new(0),
         })
     }
 
@@ -3070,6 +3072,10 @@ impl MemoryPool for PeakTrackingMemoryPool {
         additional: usize,
     ) -> datafusion::common::Result<()> {
         self.inner.try_grow(reservation, additional)?;
+        if reservation.consumer().name() == "ScandalSharedRuntime" {
+            self.scan_peak
+                .fetch_max(reservation.size() + additional, Ordering::Relaxed);
+        }
         self.record_sample();
         Ok(())
     }
@@ -3161,6 +3167,23 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     .build();
     let ctx = SessionContext::new_with_state(state);
 
+    // A registration without reusable metadata releases every read
+    // even while the provider itself is still alive.
+    let transient = ScandalTableProvider::try_from_object_store(
+        ScandalFormat::Vortex,
+        Arc::clone(&mem_store),
+        [ScandalObjectEntry::with_size(vx_obj_path.clone(), vx_len)],
+        ScandalTableConfig::new()
+            .with_cache_metadata(false)
+            .with_runtime(Arc::clone(&runtime)),
+    )
+    .await
+    .map_err(|e| vortex_err!("{e}"))?;
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(accountant.reserved_bytes(), 0);
+    assert_eq!(runtime.budget().total_bytes(), 0);
+    drop(transient);
+
     let prov_vx = ScandalTableProvider::try_from_object_store(
         ScandalFormat::Vortex,
         Arc::clone(&mem_store),
@@ -3182,16 +3205,18 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     ctx.register_table("facts_pq", Arc::new(prov_pq))
         .map_err(|e| vortex_err!("{e}"))?;
 
-    // Table registration footer inspection must leave 0 B reserved in `FairSpillPool`!
-    vortex_ensure!(
-        pool.reserved() == 0 && accountant.reserved_bytes() == 0,
-        "Expected 0 B reserved after table registration, got pool={} B, accountant={} B",
-        pool.reserved(),
-        accountant.reserved_bytes()
-    );
-
-    // Reset peak tracker so we measure strictly query-time live segment reservations!
-    pool_tracker.peak_reserved.store(0, Ordering::Release);
+    // The Vortex provider retains zone-map segments across executions.
+    // Count those aliases for exactly the lifetime of the registered table.
+    let registered = runtime.budget().resident_bytes();
+    assert!(registered > 0 && registered < vx_len as usize);
+    let check_registration = || {
+        assert_eq!(runtime.budget().in_use_bytes(), 0);
+        assert_eq!(runtime.budget().total_bytes(), registered);
+        assert_eq!(accountant.reserved_bytes(), registered);
+        assert_eq!(pool.reserved(), registered);
+    };
+    check_registration();
+    pool_tracker.scan_peak.store(registered, Ordering::Release);
 
     let sql_q1 = "SELECT region_id, COUNT(*), SUM(amount) FROM facts_vx WHERE active AND id >= 500 GROUP BY region_id ORDER BY region_id";
     let sql_q2 = "SELECT id, pname, amount FROM facts_pq WHERE region_id IN (1, 3, 7) AND amount > 50.0 ORDER BY id LIMIT 250";
@@ -3244,7 +3269,9 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     let scan_peak_pool = pool_tracker.peak_reserved();
     let scan_peak_scandal = accountant.peak_bytes();
     vortex_ensure!(
-        scan_peak_scandal > 0 && scan_peak_pool >= scan_peak_scandal && scan_peak_pool <= POOL_CAP,
+        pool_tracker.scan_peak.load(Ordering::Acquire) > registered
+            && scan_peak_pool >= scan_peak_scandal
+            && scan_peak_pool <= POOL_CAP,
         "Expected live segment bytes tracked in FairSpillPool (scandal_peak={scan_peak_scandal} B, pool_peak={scan_peak_pool} B, cap={POOL_CAP} B)"
     );
 
@@ -3286,6 +3313,12 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     drop(res_q2);
     drop(limit_batches);
     drop(inexact_limit_batches);
+
+    check_registration();
+    drop(
+        ctx.deregister_table("facts_vx")
+            .map_err(|e| vortex_err!("{e}"))?,
+    );
 
     // Prove `FairSpillPool::reserved()` AND `DataFusionMemoryAccountant` return to EXACT `0 B`
     // EVEN WHILE `limit_plan` and `inexact_limit_plan` are still alive on the stack!

@@ -166,7 +166,7 @@ impl IoScheduler {
                         let driver = sponsor
                             .pull()
                             .map(|(batch, wait)| (self, session_filter, batch, wait));
-                        let (released, owner) = budget.unclaimed().reclaim(budget, driver);
+                        let (released, owner) = budget.reclaim_unclaimed(driver);
                         protected = owner;
                         if released {
                             decision = offer.fund(budget);
