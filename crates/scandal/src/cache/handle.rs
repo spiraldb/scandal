@@ -34,9 +34,8 @@ const DEFAULT_WRITER_CONCURRENCY: usize = 4;
 ///   leader future cancels mid-flight!).
 /// - **Graceful degradation**: any `KvCache::get` error increments `stats.errors` and degrades to a
 ///   clean cache miss (`None`) so transient cache outages never fail user queries.
-/// - **Zero-blocking out-of-band writes**: [`Self::maybe_enqueue_write`] evaluates
-///   [`CachePolicy::should_store`], constructs the [`CacheWritePayload`] *only* when admitted, and
-///   pushes it into [`CacheWriteSink`] in $O(1)$ without blocking scan workers.
+/// - **Bounded writes**. [`Self::maybe_enqueue_write`] checks policy and reserves queue
+///   capacity before encoding. Backend latency stays off the reader path.
 #[derive(Clone)]
 pub struct ScanKvCache {
     backend: Arc<dyn KvCache>,

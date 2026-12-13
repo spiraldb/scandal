@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Out-of-band non-blocking cache write queue (`CacheWriteSink`) and background encoding/put
-//! driver (`CacheWriteDriver`).
-//!
-//! Scan workers enqueue raw `RowSet`s, `ArrayRef`s, or partial aggregate scalars in strictly $O(1)$
-//! time without blocking or running serialization on the query hot path. Serialization and
-//! `KvCache::put` I/O execute asynchronously inside [`CacheWriteDriver`].
+//! Bounded cache publication. Admission encodes into independent bytes before
+//! returning to the producer. Only backend writes run in the background.
+//! A paused backend therefore cannot pin scan inputs through array aliases.
 
 use std::fmt;
 use std::sync::Arc;
@@ -25,7 +22,7 @@ use crate::kernel::RowSet;
 use super::codec::{encode_aggregate_partials, encode_array, encode_row_set};
 use super::{CacheKey, KvCache, KvCacheStats};
 
-/// Deferred payload serialized off the reader thread inside [`CacheWriteDriver`].
+/// Input to a cache write. Only the encoded bytes can enter the queue.
 #[derive(Clone)]
 pub enum CacheWritePayload {
     /// Already-encoded raw bytes (e.g. metadata blob or block segment).
@@ -91,7 +88,7 @@ impl CacheWritePayload {
     /// Serializes this payload into a version-tagged [`ByteBuffer`].
     pub fn encode(self) -> VortexResult<ByteBuffer> {
         match self {
-            Self::Raw(buf) => Ok(buf),
+            Self::Raw(buf) => Ok(ByteBuffer::copy_from(buf.as_slice())),
             Self::RowSet(rs) => encode_row_set(&rs),
             Self::Array { array, session } => encode_array(&array, &session),
             Self::AggregatePartials { partials, session } => {
@@ -187,8 +184,7 @@ impl Drop for CacheWriterGuard {
     }
 }
 
-/// Background driver that pops [`CacheWriteJob`]s from a [`CacheWriteSink`], encodes payloads off
-/// the scan hot path, and writes them to a [`KvCache`] backend.
+/// Drives admitted writes to the [`KvCache`] backend.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct CacheWriteDriver;
 
@@ -241,7 +237,7 @@ impl CacheWriteDriver {
         }
     }
 
-    /// Deterministically encodes and flushes every job currently queued in `sink` without closing it.
+    /// Deterministically flushes every job currently queued in `sink` without closing it.
     pub async fn drain_all_pending(
         sink: &CacheWriteSink,
         backend: &dyn KvCache,
@@ -253,21 +249,9 @@ impl CacheWriteDriver {
     }
 
     async fn execute_one(item: Pending, backend: &dyn KvCache, stats: &KvCacheStats) {
-        let Pending { job, mut permit } = item;
-        let bytes = match job.payload.encode() {
-            Ok(b) => b,
-            Err(_) => {
-                stats.writes_failed.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        };
-        if !permit.resize(bytes.len()) {
-            stats.writes_dropped_full.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let byte_len = u64::try_from(item.bytes.len()).unwrap_or(u64::MAX);
         match backend
-            .put(job.key, bytes, job.ttl_secs, job.priority)
+            .put(item.key, item.bytes, item.ttl_secs, item.priority)
             .await
         {
             Ok(()) => {

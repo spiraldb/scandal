@@ -287,7 +287,7 @@ impl<'a> ReadThrough<'a> {
         );
         let key = self.keys.key(expansion.block);
         if let Some((kv, cost)) = self.kv {
-            maybe_enqueue_kv_block(kv, key, cost, host.as_slice());
+            maybe_enqueue_kv_block(kv, key, cost, host.clone());
         }
         if let Some(cache) = self.cache {
             cache.store(
@@ -336,12 +336,12 @@ impl<'a> ReadThrough<'a> {
             let Some(part) = overlap(&range, &span) else {
                 continue;
             };
-            let bytes = &host.as_slice()[part];
+            let bytes = host.slice_unaligned(part);
             let key = self.keys.key(b);
             if let Some(cache) = self.cache
                 && !cache.contains(&key)
             {
-                cache.copy(key, bytes, self.tier(b, size));
+                cache.copy(key, bytes.as_slice(), self.tier(b, size));
             }
             if let Some((kv, cost)) = self.kv {
                 maybe_enqueue_kv_block(kv, key, cost, bytes);
@@ -425,7 +425,7 @@ fn maybe_enqueue_kv_block(
     kv: &ScanKvCache,
     key: RuntimeBlockKey,
     object_rtt_ns: u64,
-    blk_buf: &[u8],
+    blk_buf: ByteBuffer,
 ) {
     let RuntimeBlockKey::Versioned(bkey) = key else {
         return;
@@ -442,7 +442,5 @@ fn maybe_enqueue_kv_block(
         has_version_token: true,
     };
 
-    let _ = kv.maybe_enqueue_write(&candidate, move || {
-        CacheWritePayload::Raw(ByteBuffer::copy_from(blk_buf))
-    });
+    let _ = kv.maybe_enqueue_write(&candidate, move || CacheWritePayload::Raw(blk_buf));
 }

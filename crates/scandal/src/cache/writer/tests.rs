@@ -108,7 +108,7 @@ fn factory_reentry_close_and_encoding_growth_cannot_overcommit_the_sink() {
     assert!(!sink.try_enqueue_with(1, &stats, || raw(33)));
     let mut job = raw(1);
     job.payload = CacheWritePayload::RowSet(RowSet::Indices(Arc::from([1, 3])));
-    assert!(sink.try_enqueue(job, &stats));
+    assert!(!sink.try_enqueue(job, &stats));
     let backend = Backend::default();
     let run = CacheWriteDriver::drain_all_pending(&sink, &backend, &stats);
     assert!(

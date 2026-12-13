@@ -1,9 +1,14 @@
 //! Compare backing lifetimes against an independent external ceiling.
 use super::retirement::key;
 use super::*;
+use crate::cache::{
+    CacheKey, CacheNamespace, CacheWriteJob, CacheWritePayload, CacheWriteSink, KvCacheStats,
+};
 use crate::io::ReadBatch;
 use crate::io::session::Destination;
 use crate::plan::IoCx;
+use vortex_array::{IntoArray, arrays::PrimitiveArray, validity::Validity};
+use vortex_session::VortexSession;
 
 #[test]
 fn peer_waits_for_the_filled_slot_while_sibling_withdrawal_is_blocked() {
@@ -217,4 +222,50 @@ fn a_late_optional_alias_cannot_force_reissue_or_export_a_larger_slab() {
     assert!(out[0].result.is_err());
     assert!(!io.has_pending_io());
     assert_eq!(ledger.charged(), 0);
+}
+
+#[test]
+fn a_queued_cache_write_cannot_pin_the_input_of_another_read() {
+    for raw in [false, true] {
+        let ledger = Ledger::new(64);
+        let budget = SegmentBudget::new(64).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+        let scope = io.scope();
+        let sink = CacheWriteSink::new(1, 4096);
+        let stats = KvCacheStats::new();
+        let get = |name| {
+            let mut b = ReadBatchBuilder::default();
+            b.add_fetch(key(&io, name, 64));
+            let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+            let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+            ack.complete(Ok(ledger.read(64)));
+            let ReadBatchStep::Ready(Ok(mut parts)) = batch.poll() else {
+                panic!("expected input")
+            };
+            parts.pop().unwrap().unwrap_host()
+        };
+        let input = get("first").slice_unaligned(0..8);
+        let payload = if raw {
+            CacheWritePayload::Raw(input)
+        } else {
+            let session = VortexSession::empty();
+            vortex_array::initialize(&session);
+            CacheWritePayload::Array {
+                array: PrimitiveArray::new(input, Validity::NonNullable).into_array(),
+                session,
+            }
+        };
+        assert_eq!(ledger.charged(), 64);
+        let job = CacheWriteJob::new(
+            CacheKey::new(CacheNamespace::ScanResult, [1; 32]),
+            payload,
+            None,
+            0,
+        );
+        assert!(sink.try_enqueue(job, &stats));
+        assert_eq!(ledger.charged(), 0);
+        assert_eq!(get("next").len(), 64);
+        assert_eq!(sink.pending_jobs(), 1);
+        assert_eq!(ledger.charged(), 0);
+    }
 }

@@ -720,11 +720,9 @@ impl Worker {
             estimated_bytes: est_bytes,
             has_version_token: meta.has_version_token,
         };
-        let arr_cloned = arr.clone();
-        let session = self.shared.request.session().clone();
-        let _ = kv.maybe_enqueue_write(&candidate, move || CacheWritePayload::Array {
-            array: arr_cloned,
-            session,
+        let _ = kv.maybe_enqueue_write(&candidate, || CacheWritePayload::Array {
+            array: arr.clone(),
+            session: self.shared.request.session().clone(),
         });
     }
 
