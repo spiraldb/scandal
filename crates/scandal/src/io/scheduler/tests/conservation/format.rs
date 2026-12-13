@@ -248,3 +248,65 @@ fn round_robin_pulls_claim_every_retry_before_other_consumers_can_displace_it() 
         assert!(!io.has_pending_io());
     }
 }
+
+#[test]
+fn skewed_polls_cannot_reissue_the_same_logical_reads_forever() {
+    for burst in [2, 3, 32] {
+        let ledger = Ledger::new(8);
+        let budget = SegmentBudget::new(8).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget)));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let mut cx = IoCx::new(&scope, &mut session);
+        let drain = || {
+            if let Some((_, ack)) = io.issue_reads(None, 1).next() {
+                ack.complete(Ok(ledger.read(8)));
+                true
+            } else {
+                false
+            }
+        };
+        let mut waves = ["a", "b"].map(|name| {
+            let wave = cx.submit_fetch([key(&io, name, 8)], Priority::Demand);
+            assert!(drain());
+            Some(wave)
+        });
+        assert!(matches!(
+            waves[0].as_mut().unwrap().poll(),
+            ReadBatchStep::Blocked(_)
+        ));
+        assert!(drain());
+        let mut successes = 0;
+        let mut attempts = 0;
+        for wave in [1, 0].into_iter().cycle().take(24) {
+            for _ in 0..burst {
+                let Some(batch) = &mut waves[wave] else { break };
+                let result = batch.poll();
+                match result {
+                    ReadBatchStep::Ready(result) => {
+                        match result {
+                            Ok(handles) => {
+                                successes += 1;
+                                assert_eq!(handles[0].len(), 8);
+                            }
+                            Err(e) => assert!(e.to_string().contains("memory pressure"), "{e}"),
+                        }
+                        waves[wave] = None;
+                    }
+                    ReadBatchStep::Blocked(_) => {}
+                }
+                if drain() {
+                    attempts += 1;
+                    break;
+                }
+            }
+        }
+        assert!(
+            waves.iter().all(Option::is_none),
+            "burst {burst}, {attempts} reads without termination"
+        );
+        assert!(successes >= if burst <= 3 { 2 } else { 1 });
+        assert_eq!(ledger.charged(), 0);
+        assert!(!io.has_pending_io());
+    }
+}

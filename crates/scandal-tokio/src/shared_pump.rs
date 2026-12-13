@@ -340,6 +340,8 @@ impl SharedIoPump {
                     return Err(vortex_err!("Expected an aggregate scan, got a row batch"));
                 }
                 DriveStep::Yield => {
+                    // The executor can retain this future without polling it.
+                    worker.pause();
                     self.kick();
                     tokio::task::yield_now().await;
                     remaining = COMPUTE_PER_TURN;

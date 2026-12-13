@@ -68,18 +68,58 @@ pub(super) struct Binding {
     // refusing it. No waiter or worker is kept alive by a dependency.
     waits: SmallVec<[Pull; 1]>,
     registration: Registration,
-    retry: Option<SessionId>,
+    retry: Option<Retry>,
     // Last completed-input denial observed by this batch. Older
     // parked workers cannot spend the next pull's right to proceed.
     yielded: u64,
+}
+
+/// Only a claim can spend a retry. Neither a worker change, a driver
+/// pass, nor another slot lost from the same wave starts a new attempt.
+struct Retry {
+    session: SessionId,
+    attempt: u8,
     cutoff: Option<u64>,
+}
+
+impl Retry {
+    // A paused consumer cannot permanently reserve memory. Conversely,
+    // adversarially interleaved pulls can always displace a completed
+    // wave. Bound physical work even in that case.
+    const MAX_ATTEMPTS: u8 = 8;
+
+    fn next(previous: Option<Self>, session: SessionId) -> VortexResult<Self> {
+        let attempt = previous.map_or(1, |r| r.attempt + 1);
+        if attempt > Self::MAX_ATTEMPTS {
+            return Err(vortex_err!(
+                "Host memory pressure repeatedly displaced required input after {} exact retries",
+                Self::MAX_ATTEMPTS
+            ));
+        }
+        Ok(Self {
+            session,
+            attempt,
+            cutoff: None,
+        })
+    }
+
+    // Each later attempt gives the consumer one more pull to claim its
+    // result. Number these opportunities in a single budget-wide order,
+    // so a challenger only needs one watermark across all completed waves.
+    fn yield_until(&mut self, index: &Unclaimed, pull: &Pull) -> Option<u64> {
+        let turns = u64::from(self.attempt);
+        let end = *self
+            .cutoff
+            .get_or_insert_with(|| index.round.fetch_add(turns, Ordering::Relaxed) + turns);
+        (pull.yielded < end).then(|| pull.yielded.max(end - turns) + 1)
+    }
 }
 
 impl Binding {
     // Only reissued host inputs use exact, non-coalesced transfers.
     // One lost slot already commits the wave to another restage.
     fn partial(&self, slots: &[Slot]) -> Option<u64> {
-        self.retry?;
+        self.retry.as_ref()?;
         (slots
             .iter()
             .any(|s| matches!(s, Slot::Filled(req, _) if req.placement().is_host()))
@@ -139,29 +179,22 @@ impl Unclaimed {
             };
             if let Some((io, session, _, contender)) = driver
                 && owner.partial(slots).is_some()
+                && let Some(retry) = &mut owner.retry
             {
                 if batch.remaining.load(Ordering::Acquire) != 0 {
                     if protected.is_none()
                         && std::ptr::eq(batch.scheduler.as_ptr(), io)
-                        && owner
-                            .retry
-                            .is_some_and(|id| session.is_none_or(|s| s == id))
+                        && session.is_none_or(|s| s == retry.session)
                         && owner.pending().any(|(_, w)| w.protect_progress())
                     {
                         protected = Some(BatchSink(weak));
                         continue;
                     }
-                } else if !owner.waits.is_empty() {
-                    // Each competing batch must itself yield and return
-                    // with a fresh pull. Otherwise C can use B's denial
-                    // to take A's result, indefinitely, in round-robin.
-                    let cutoff = *owner.cutoff.get_or_insert_with(|| {
-                        self.round.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
-                    });
-                    if contender.yielded < cutoff {
-                        repoll = repoll.max(cutoff);
-                        continue;
-                    }
+                } else if !owner.waits.is_empty()
+                    && let Some(next) = retry.yield_until(self, contender)
+                {
+                    repoll = repoll.max(next);
+                    continue;
                 }
             }
             for slot in slots {
@@ -221,7 +254,7 @@ impl ReadBatch {
         self.bind(index, None);
     }
 
-    fn bind(&self, index: &Arc<Unclaimed>, retry: Option<SessionId>) {
+    fn bind(&self, index: &Arc<Unclaimed>, retry: Option<Retry>) {
         let key = {
             let mut waves = index.waves.lock();
             let key = waves.last_key_value().map_or(0, |(&k, _)| k + 1);
@@ -239,7 +272,6 @@ impl ReadBatch {
             registration,
             retry,
             yielded: 0,
-            cutoff: None,
         });
     }
 
@@ -274,6 +306,7 @@ impl ReadBatch {
             return Ok(Claim::Ready(delivered, hints));
         }
         let binding = binding.ok_or_else(|| vortex_err!("reclaimed public batch"))?;
+        let retry = Retry::next(binding.retry, id)?;
         let mut bytes = 0u64;
         let mut retained = 0usize;
         for slot in &mut slots {
@@ -290,7 +323,7 @@ impl ReadBatch {
         }
         let batch =
             Self::stage_ordered(&self.0.scheduler, submits, slots.into_iter()).with_hints(hints);
-        batch.bind(&binding.registration.index, Some(id));
+        batch.bind(&binding.registration.index, Some(retry));
         Ok(Claim::Restaged {
             batch,
             retained,
