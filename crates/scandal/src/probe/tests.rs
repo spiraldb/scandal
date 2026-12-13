@@ -16,9 +16,15 @@ use crate::plan::{ColMask, FieldId, Plan};
 use crate::scan::worker::WORKER_SESSION;
 
 type Row = (i64, Option<i64>);
-const ROWS: [Row; 4] = [(1, Some(91)), (1, Some(37)), (3, Some(25)), (5, Some(44))];
-const KEYS: [i64; 5] = [5, 1, 2, 1, 6];
-const IDS: [u64; 5] = [3, 0, 7, 0, 1];
+const ROWS: [Row; 5] = [
+    (1, Some(91)),
+    (1, Some(37)),
+    (3, Some(25)),
+    (5, Some(44)),
+    (7, None),
+];
+const KEYS: [i64; 5] = [5, 1, 2, 1, 4];
+const IDS: [u64; 6] = [3, 0, 7, 0, 1, 4];
 
 fn check_point(
     plan: Arc<Plan>,
@@ -30,6 +36,15 @@ fn check_point(
     probe.push_wave(ProbeWave::from_global_row_ids(IDS))?;
     probe.push_wave(ProbeWave::from_scalar_keys(KEYS))?;
     probe.finish();
+    let mut next_wave = || {
+        for _ in 0..64 {
+            match probe.step()? {
+                PointProbeProgress::Yield => continue,
+                step => return Ok(step),
+            }
+        }
+        vortex_bail!("point probe stalled: {live:?}")
+    };
 
     for by_key in [false, true] {
         let len = if by_key { KEYS.len() } else { IDS.len() };
@@ -48,7 +63,7 @@ fn check_point(
                 }
             }
         }
-        let PointProbeProgress::Batch(batch) = probe.step()? else {
+        let PointProbeProgress::Batch(batch) = next_wave()? else {
             vortex_bail!("expected a resident point wave");
         };
         assert_eq!(batch.wave_len, len);
@@ -68,7 +83,7 @@ fn check_point(
         expected.sort_unstable();
         assert_eq!(actual, expected, "{live:?}, key wave {by_key}");
     }
-    assert!(matches!(probe.step()?, PointProbeProgress::Done));
+    assert!(matches!(next_wave()?, PointProbeProgress::Done));
     Ok(())
 }
 
