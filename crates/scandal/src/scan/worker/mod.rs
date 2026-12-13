@@ -65,6 +65,7 @@ use crate::compile::{
 };
 use crate::host::HostScanTelemetry;
 use crate::io::read_batch::InputPull;
+use crate::io::read_batch::unclaimed::Claim;
 use crate::io::{IoIntent, IoRequest, IoSession, Priority, ReadBatch};
 use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
 use crate::morsel::ConjunctEwmaTable;
@@ -902,6 +903,9 @@ impl Worker {
         }
         for slot in &self.slots {
             if let PipelineSlot::PendingIo { pending: io, .. } = slot {
+                if io.batch.is_ready() && self.await_delivery_head(io) {
+                    continue;
+                }
                 pending.push(io.batch.waiter()?.register_scoped(bridge.clone())?);
             }
         }
@@ -920,6 +924,9 @@ impl Worker {
     /// instead of awaiting this worker. The next poll rechecks all inputs.
     pub fn pause(&mut self) {
         self.end_park();
+        if self.input_pull.is_some() && self.deque.flags().2 {
+            self.shared.steal_pool.notify_one();
+        }
     }
 
     fn end_park(&mut self) {
@@ -1129,7 +1136,7 @@ impl Worker {
                 .shared
                 .output
                 .order_buffer()
-                .filter(|_| self.shared.frontier.uses_prefix())
+                .filter(|_| self.input_pull.is_some() || self.shared.frontier.uses_prefix())
                 .map(|ob| ob.progress_waiter());
 
             let polled_progress = self.poll_slots()?;
@@ -1171,8 +1178,13 @@ impl Worker {
                         };
                         return Ok(Some(Step::Compute(self.issuer.issue(work))));
                     }
-                    StealableSlot::PendingIo { pending, .. } => {
-                        self.complete_pending_io(*pending)?;
+                    StealableSlot::PendingIo {
+                        pending, est_bytes, ..
+                    } => {
+                        if let Some(pull) = &self.input_pull {
+                            pending.batch.handoff(pull);
+                        }
+                        self.accept_ready_io(*pending, est_bytes)?;
                         let _ = self.flush_io_if_dirty();
                         continue;
                     }
@@ -1258,6 +1270,15 @@ impl Worker {
                 .steal_pool
                 .ready_peer(&self.deque, &mut self.steal_victim_hint)
             {
+                continue;
+            }
+            if let Some(pull) = &self.input_pull
+                && let Some((pending, est_bytes)) = self.shared.steal_pool.adopt_idle(&self.deque)
+            {
+                pending.batch.handoff(pull);
+                self.stats.steals += 1;
+                self.slots
+                    .push(PipelineSlot::PendingIo { pending, est_bytes });
                 continue;
             }
             let steal_waiter = self.shared.steal_pool.waiter_at(steal_epoch);
@@ -1712,38 +1733,51 @@ impl Worker {
         )
     }
 
-    fn complete_pending_io(&mut self, mut pending: PendingIo) -> VortexResult<()> {
-        let payload = pending.batch.claim()?;
-        let mut entries = pending.carried_bufs.into_placed_entries();
-        entries.extend(payload.delivered);
-        if let Some(first) = payload.missing.first() {
-            let IoIntent::Fetch(priority) = first.intent else {
-                unreachable!("payload is required")
-            };
-            let bytes = reads::ReadDependencies::bytes(&payload.missing);
-            let batch = ReadBatch::stage(
-                &mut self.io_session,
-                priority,
-                payload
-                    .missing
-                    .iter()
-                    .map(|r| (r.target, r.placement(), r.scope_retain())),
-            );
-            if let Some(pull) = &self.input_pull {
-                batch.bind_pull(pull, None);
-            }
-            self.io_dirty = true;
-            pending.state.record_storage_bytes_read(bytes);
-            pending.batch = batch.with_hints(payload.hints);
-            pending.carried_bufs = ReadBuffers::from_placed_entries(entries);
-            let estimate = pending
-                .carried_bufs
-                .total_bytes()
-                .saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
-            self.push_pending_io(pending, estimate);
+    // A zero-copy output behind the delivery head can hold the entire
+    // budget while the head still needs input. Leave the later wave
+    // reclaimable in a local slot until the order buffer advances.
+    fn await_delivery_head(&self, pending: &PendingIo) -> bool {
+        self.input_pull.is_some()
+            && self.shared.output.order_buffer().is_some_and(|buffer| {
+                buffer.await_head(pending.state.lease.row_range().start, true)
+            })
+    }
+
+    fn accept_ready_io(&mut self, pending: PendingIo, est_bytes: usize) -> VortexResult<()> {
+        if self.await_delivery_head(&pending) {
+            self.slots
+                .push(PipelineSlot::PendingIo { pending, est_bytes });
             return Ok(());
         }
-        if let Some(ahead) = payload.hints {
+        self.complete_pending_io(pending)
+    }
+
+    fn complete_pending_io(&mut self, mut pending: PendingIo) -> VortexResult<()> {
+        let mut entries = pending.carried_bufs.into_placed_entries();
+        let hints = match pending.batch.claim(&mut self.io_session)? {
+            Claim::Ready(delivered, hints) => {
+                entries.extend(delivered);
+                hints
+            }
+            Claim::Restaged {
+                batch,
+                devices,
+                bytes,
+            } => {
+                entries.extend(devices);
+                self.io_dirty = true;
+                pending.state.record_storage_bytes_read(bytes);
+                pending.batch = batch;
+                pending.carried_bufs = ReadBuffers::from_placed_entries(entries);
+                let estimate = pending
+                    .carried_bufs
+                    .total_bytes()
+                    .saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
+                self.push_pending_io(pending, estimate);
+                return Ok(());
+            }
+        };
+        if let Some(ahead) = hints {
             let mut arrived = 0u64;
             for (key, handle) in ahead.ready() {
                 arrived = arrived.saturating_add(handle.len() as u64);
@@ -1790,7 +1824,7 @@ impl Worker {
                     self.slots.push(ready);
                 }
                 PipelineSlot::PendingIo { pending, est_bytes } => {
-                    if claim && pending.batch.is_ready() {
+                    if claim && pending.batch.is_ready() && !self.await_delivery_head(&pending) {
                         claim = self.input_pull.is_none();
                         progressed = true;
                         if let Err(e) = self.complete_pending_io(pending) {
@@ -1840,9 +1874,9 @@ impl Worker {
             let mut ready_io = Vec::new();
             self.deque
                 .drain_ready_io(&mut ready_io, self.input_pull.is_some());
-            for pending in ready_io {
+            for (pending, est_bytes) in ready_io {
                 progressed = true;
-                self.complete_pending_io(pending)?;
+                self.accept_ready_io(pending, est_bytes)?;
             }
         }
         Ok(progressed)

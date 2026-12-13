@@ -203,7 +203,7 @@ impl WorkerDeque {
     }
 
     /// Pops `PendingIo` slots whose `ReadBatch` has completed so the owner can advance them.
-    pub(crate) fn drain_ready_io(&self, out: &mut Vec<PendingIo>, single: bool) {
+    pub(crate) fn drain_ready_io(&self, out: &mut Vec<(PendingIo, usize)>, single: bool) {
         if self.len.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -219,10 +219,13 @@ impl WorkerDeque {
                     &guard.slots[i],
                     StealableSlot::PendingIo { pending, .. } if pending.batch.is_ready()
                 );
-                if is_ready && let Some(StealableSlot::PendingIo { pending, .. }) = guard.remove(i)
+                if is_ready
+                    && let Some(StealableSlot::PendingIo {
+                        pending, est_bytes, ..
+                    }) = guard.remove(i)
                 {
                     removed += 1;
-                    out.push(*pending);
+                    out.push((*pending, est_bytes));
                     if single {
                         break;
                     }
@@ -478,6 +481,42 @@ impl StealPool {
             }
         }
         false
+    }
+
+    /// Before parking without work, take responsibility for a queued
+    /// dependency whose producer has stopped pulling. Waiting on the pool
+    /// alone cannot make that dependency indispensable to the I/O driver.
+    pub(crate) fn adopt_idle(&self, own: &Arc<WorkerDeque>) -> Option<(PendingIo, usize)> {
+        if self.total_len() == 0 {
+            return None;
+        }
+        let deques = self.deques.read();
+        for peer in deques
+            .iter()
+            .filter(|p| !Arc::ptr_eq(p, own) && !p.is_empty())
+        {
+            let mut guard = peer.state.lock();
+            let Some(index) = guard.slots.iter().position(
+                |s| matches!(s,StealableSlot::PendingIo{pending,..} if pending.batch.can_adopt()),
+            ) else {
+                continue;
+            };
+            let Some(StealableSlot::PendingIo {
+                pending,
+                est_bytes,
+                pool_wake,
+            }) = guard.remove(index)
+            else {
+                unreachable!("selected pending slot")
+            };
+            peer.len.fetch_sub(1, Ordering::Release);
+            drop(guard);
+            drop(deques);
+            drop(pool_wake);
+            self.dec_total(1);
+            return Some((*pending, est_bytes));
+        }
+        None
     }
 
     /// Probes up to `MAX_STEAL_PROBES` peer deques in round-robin starting at `*victim_hint`

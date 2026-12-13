@@ -111,11 +111,8 @@ impl Worker {
                 .iter()
                 .map(|req| (req.target, req.placement(), req.scope_retain())),
         );
-        if let Some(pull) = &self.input_pull {
-            batch.bind_pull(
-                pull,
-                self.shared.scheduler.budget().map(SegmentBudget::unclaimed),
-            );
+        if let (Some(pull), Some(budget)) = (&self.input_pull, self.shared.scheduler.budget()) {
+            batch.bind_pull(pull, budget.unclaimed());
         }
         let ahead = (!reads.optional().is_empty()).then(|| {
             ReadAhead::stage_with_hints(

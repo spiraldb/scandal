@@ -99,6 +99,7 @@ impl IoScheduler {
             let stripe = &shard.sub_shards[sub_idx];
             let mut demand = stripe.demand.lock();
             let mut refund = None;
+            let mut stale = None;
             // Another driver can spend the last credit before admission.
             let mut retry_capacity = true;
             // Count attempts, not just issued reads. A rejection can run
@@ -150,19 +151,21 @@ impl IoScheduler {
                     } else {
                         None
                     };
+                    let recovery = metered && offer.needs_recovery(&demand);
+                    let sponsor = required.as_ref().map(|(_, s)| s);
                     // A funding callback can drain, publish or withdraw on this stripe.
                     self.reconcile(&shard, sub_idx, &demand);
                     drop(demand);
-                    let mut decision = offer.fund(self, budget);
+                    let mut decision = offer.fund(self, budget, recovery, sponsor);
                     // A paused consumer may have unclaimed input even
                     // after every ordinary cache reference has gone.
                     // Refund callbacks run without any scheduler locks.
                     if matches!(decision, Admission::Denied(_))
                         && required.is_some()
                         && offer.seed.key.1.is_host()
-                        && budget.unclaimed().reclaim()
+                        && budget.unclaimed().reclaim(budget)
                     {
-                        decision = offer.fund(self, budget);
+                        decision = offer.fund(self, budget, recovery, sponsor);
                     }
                     demand = stripe.demand.lock();
                     if !offer.valid(&demand, session_filter) {
@@ -199,7 +202,12 @@ impl IoScheduler {
                 } else {
                     Admission::Funded(offer.unmetered())
                 };
+                let mut prepaid = None;
                 let charge = match admission {
+                    Admission::Prepaid(batch, witness) => {
+                        prepaid = Some((batch, witness));
+                        offer.unmetered()
+                    }
                     Admission::Funded(charge) => charge,
                     Admission::Wait => {
                         retry_capacity = false;
@@ -241,12 +249,22 @@ impl IoScheduler {
                     }
                 };
                 match self.try_admit_read(&shard, charge, offer.can_borrow_bytes()) {
-                    Ok(reservation) => out.push(bind(offer.commit(
-                        &mut demand,
-                        &shard,
-                        sub_idx,
-                        reservation,
-                    ))),
+                    Ok(mut reservation) => {
+                        if let Some((batch, witness)) = prepaid {
+                            let Some(permit) = batch.spend(&witness, offer.seed.key.0.len()) else {
+                                restored |= offer.seed.restore(&mut demand);
+                                stale = Some(reservation);
+                                break;
+                            };
+                            reservation.attach(permit);
+                        }
+                        out.push(bind(offer.commit(
+                            &mut demand,
+                            &shard,
+                            sub_idx,
+                            reservation,
+                        )));
+                    }
                     Err(charge) => {
                         restored |= offer.seed.restore(&mut demand);
                         refund = Some(charge);
@@ -257,6 +275,9 @@ impl IoScheduler {
             let pending = self.reconcile(&shard, sub_idx, &demand);
             drop(demand);
             drop(refund);
+            if let Some(reservation) = stale {
+                drop(reservation.acknowledge(self, Some(&shard)));
+            }
             if retry_capacity && pending {
                 retry_capacity_after_drain = true;
             }

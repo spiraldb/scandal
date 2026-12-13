@@ -71,6 +71,7 @@ impl Seed {
 
 pub(super) enum Admission {
     Funded(ReadCharge),
+    Prepaid(BatchSink, RequiredBy),
     Wait,
     DeclineHint,
     Denied(VortexError),
@@ -177,6 +178,13 @@ impl ReadOffer {
         })
     }
 
+    pub fn needs_recovery(&self, demand: &Demand) -> bool {
+        demand.entries[&self.seed.key]
+            .fetches
+            .iter()
+            .any(|f| matches!(&f.sink,CompletionSink::Batch{batch,..} if batch.recovery()))
+    }
+
     pub fn required_by(&self, demand: &Demand) -> Option<(usize, Sponsor)> {
         demand
             .entries
@@ -185,7 +193,7 @@ impl ReadOffer {
             .iter()
             .enumerate()
             .filter(|(_, f)| matches!(f.priority, Some(Priority::Pioneer | Priority::Demand)))
-            .find_map(|(index, f)| {
+            .filter_map(|(index, f)| {
                 let sponsor = match &f.sink {
                     CompletionSink::Inbox(_, id) => Sponsor::Inbox(f.session_id, *id),
                     CompletionSink::Batch { batch, slot } => {
@@ -194,6 +202,7 @@ impl ReadOffer {
                 };
                 Some((index, sponsor))
             })
+            .min_by_key(|(_, s)| !matches!(s,Sponsor::Batch(b,..) if b.recovery()))
     }
 
     pub fn budget<'a>(&self, scheduler: &'a IoScheduler) -> Option<&'a SegmentBudget> {
@@ -219,7 +228,34 @@ impl ReadOffer {
     /// The physical range is a performance choice. A shortage can strip
     /// neighbors from the offer, never from their own outstanding demand.
     /// Only an indispensable seed can evict cached data or request progress.
-    pub fn fund(&mut self, scheduler: &IoScheduler, budget: &SegmentBudget) -> Admission {
+    pub fn fund(
+        &mut self,
+        scheduler: &IoScheduler,
+        budget: &SegmentBudget,
+        recovery: bool,
+        sponsor: Option<&Sponsor>,
+    ) -> Admission {
+        if recovery {
+            let Some(sponsor) = sponsor else {
+                return Admission::Wait;
+            };
+            if let Sponsor::Batch(batch, _, witness) = sponsor
+                && batch.recovery()
+            {
+                debug_assert_eq!(self.members.len(), 1);
+                let funded = batch.fund_recovery(witness, |bytes| {
+                    scheduler.with_reclaim(bytes, || {
+                        budget.acquire_transfer(bytes, MemoryPlacement::Host, Transfer::Progress)
+                    })
+                });
+                return match funded {
+                    Ok(true) => Admission::Prepaid(batch.clone(), witness.clone()),
+                    Ok(false) => Admission::Wait,
+                    Err(err) => Admission::Denied(err),
+                };
+            }
+        }
+
         let speculative = self.seed.priority == Priority::Prefetch;
         let placement = self.seed.key.1;
         let granted = |permit: SegmentPermit| {

@@ -98,7 +98,7 @@ fn reclaiming_partial_input_keeps_the_original_failure_and_wait_epoch() {
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
     }
     let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
-    batch.bind_pull(&pull, Some(budget.unclaimed()));
+    batch.bind_pull(&pull, budget.unclaimed());
     let mut reads = io.issue_reads(None, 2);
     let (_, a) = reads.next().unwrap();
     let (_, b) = reads.next().unwrap();
@@ -106,13 +106,13 @@ fn reclaiming_partial_input_keeps_the_original_failure_and_wait_epoch() {
     a.complete(Ok(ledger.read(64)));
     // Reclamation disposes only of the first result. Its sibling
     // retains its credit and its failure must reach this exact waiter.
-    assert!(budget.unclaimed().reclaim());
+    assert!(budget.unclaimed().reclaim(&budget));
     assert_eq!(ledger.charged(), 64);
     assert!(!waiting.has_advanced());
     assert_eq!(batch.remaining(), 1);
     b.complete(Err(Arc::new(vortex_err!("injected transport fault"))));
     assert!(waiting.has_advanced());
-    let Err(err) = batch.claim() else {
+    let Err(err) = batch.claim(&mut scope.session()) else {
         panic!("failed wave was replayed")
     };
     assert!(err.to_string().contains("injected transport fault"));
@@ -161,14 +161,14 @@ fn denial_from_an_earlier_pull_cannot_reject_a_new_wait() {
     );
     scope.flush(&mut direct);
     let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
-    batch.bind_pull(&pull, Some(budget.unclaimed()));
+    batch.bind_pull(&pull, budget.unclaimed());
     assert_eq!(io.issue_reads(None, 1).len(), 0);
     let mut done = Vec::new();
     assert_eq!(direct.poll_completions(&mut done), 1);
     assert!(done[0].result.is_err());
     assert!(!batch.is_ready());
     assert_eq!(io.issue_reads(None, 1).len(), 0);
-    assert!(batch.claim().is_err());
+    assert!(batch.claim(&mut scope.session()).is_err());
     assert!(!io.has_pending_io());
     pull.pause();
 }

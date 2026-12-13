@@ -57,8 +57,9 @@ mod runtime_suite {
     use vortex_array::arrays::{PrimitiveArray, StructArray};
     use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::validity::Validity;
     use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
-    use vortex_buffer::{Alignment, ByteBuffer};
+    use vortex_buffer::{Alignment, Buffer, ByteBuffer};
     use vortex_error::{SharedVortexResult, VortexResult, vortex_ensure, vortex_err};
 
     /// Exact atomic [`HostMemoryAccountant`] verifying hard ceiling, peak usage, zero underflow, and `0 B` final state.
@@ -1032,6 +1033,171 @@ mod runtime_suite {
             assert_eq!(accountant.reserved_bytes(), 0);
             assert_eq!(accountant.underflows(), 0);
             assert!(matches!(owner.step()?, Progress::Done));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn idle_peer_takes_an_unfunded_dependency_from_a_paused_owner() -> VortexResult<()> {
+        const CAP: usize = 16384;
+        let accountant = StrictHostAccountant::new(CAP);
+        let rt = ScanRuntime::builder()
+            .with_memory_budget_bytes(2 * CAP)
+            .with_accountant(accountant.clone())
+            .with_io_limits(IoLimits::new(2 * CAP, 2))
+            .build();
+        let obj = rt.register_memory_object(
+            ObjectSpec::object_storage("adopt", Some((2 * CAP) as u64)),
+            encode_i64_payload(0, 4096),
+        );
+        let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
+        let scan = rt.open_scan(plan, bp, OrderMode::Unordered)?;
+        let mut owner = scan.worker();
+        assert!(matches!(owner.step()?, Progress::Blocked(_)));
+        let io = rt.scheduler();
+        let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+        assert_eq!(read.read, ByteRead::range(0, CAP as u32));
+        owner.pause();
+        ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+        assert_eq!(accountant.reserved_bytes(), CAP);
+        let mut peer = scan.worker();
+        assert!(matches!(peer.step()?, Progress::Blocked(_)));
+        let (read, ack) = io
+            .issue_reads(None, 1)
+            .next()
+            .expect("peer must activate the unfunded slot");
+        assert_eq!(read.read, ByteRead::range(CAP as u64, CAP as u32));
+        ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+        let Progress::Batch(batch) = peer.step()? else {
+            panic!("peer lost the adopted work")
+        };
+        let mut out = Vec::new();
+        extract_struct_i64(batch, &mut scan.session().create_execution_ctx(), &mut out)?;
+        assert_eq!(out, (2048..4096).collect::<Vec<_>>());
+        scan.cancel();
+        drop((owner, peer));
+        assert_eq!(accountant.reserved_bytes(), 0);
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct AliasLeaf(Arc<RawI64MorselLeaf>);
+
+    impl LeafNode for AliasLeaf {
+        fn row_count(&self) -> u64 {
+            self.0.row_count()
+        }
+        fn dtype(&self) -> &DType {
+            self.0.dtype()
+        }
+        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+            self.0.reads(rows, out);
+        }
+        fn decode(
+            &self,
+            rows: &RowSet,
+            bufs: &ReadBuffers,
+            _: &mut EvalCx<'_>,
+        ) -> VortexResult<ArrayRef> {
+            let mut requests = Vec::new();
+            self.reads(rows, &mut requests);
+            let handle = bufs.get(&requests[0].target).unwrap();
+            let buf = Buffer::<i64>::from_byte_buffer(handle.as_host().clone());
+            assert_eq!(rows.len(), self.row_count());
+            Ok(PrimitiveArray::new(buf, Validity::NonNullable).into_array())
+        }
+    }
+
+    #[test]
+    fn a_later_zero_copy_payload_yields_credit_to_the_delivery_head() -> VortexResult<()> {
+        const ROWS: usize = 2048;
+        const CAP: usize = ROWS * 8;
+        const PARTS: usize = 8;
+        for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
+            let accountant = StrictHostAccountant::new(CAP);
+            let rt = ScanRuntime::builder()
+                .with_memory_budget_bytes(2 * CAP)
+                .with_accountant(accountant.clone())
+                .with_io_limits(IoLimits::new(CAP, 1))
+                .build();
+            let obj = rt.register_memory_object(
+                ObjectSpec::nvme("ordered", Some((PARTS * CAP) as u64)),
+                encode_i64_payload(0, PARTS * ROWS),
+            );
+            let dtype = DType::struct_(
+                [(
+                    "val",
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                )],
+                Nullability::NonNullable,
+            );
+            let parts = (0..PARTS)
+                .map(|i| {
+                    let leaf = RawI64MorselLeaf::new(obj, (i * CAP) as u64, ROWS as u64);
+                    let fields = Arc::new(SingleI64Table {
+                        dtype: dtype.clone(),
+                        col: Arc::new(Plan::Leaf(Arc::new(AliasLeaf(leaf)))),
+                    });
+                    Arc::new(Plan::Struct {
+                        row_count: ROWS as u64,
+                        fields,
+                    })
+                })
+                .collect();
+            let plan = Plan::from_partitions(dtype.clone(), parts);
+            let scan = rt.open_scan(plan, Arc::new(Blueprint::project_all(&dtype, None)), order)?;
+            let mut head = scan.worker();
+            let mut later = scan.worker();
+            let io = rt.scheduler();
+            assert!(matches!(head.step()?, Progress::Blocked(_)));
+            assert!(matches!(later.step()?, Progress::Blocked(_)));
+            let (read, ack) = io
+                .issue_reads(Some(later.session_id()), 1)
+                .next()
+                .expect("admit later input first");
+            let start = if order == OrderMode::Reverse {
+                (PARTS - 1) * CAP
+            } else {
+                0
+            };
+            assert_ne!(read.read, ByteRead::range(start as u64, CAP as u32));
+            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            assert!(matches!(later.step()?, Progress::Blocked(_)));
+            assert_eq!(accountant.reserved_bytes(), CAP);
+            let mut out = Vec::new();
+            let mut ctx = scan.session().create_execution_ctx();
+            let mut done = [false; 2];
+            for _ in 0..128 {
+                for (idx, worker) in [&mut head, &mut later].into_iter().enumerate() {
+                    if done[idx] {
+                        continue;
+                    }
+                    match worker.step()? {
+                        Progress::Batch(array) => extract_struct_i64(array, &mut ctx, &mut out)?,
+                        Progress::Done => done[idx] = true,
+                        Progress::Yield | Progress::Blocked(_) => {}
+                    }
+                }
+                if done == [true, true] {
+                    break;
+                }
+                if let Some((read, ack)) = io.issue_reads(None, 1).next() {
+                    ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                }
+            }
+            assert_eq!(
+                done,
+                [true, true],
+                "{order:?} stalled at {} rows",
+                out.len()
+            );
+            let mut expected = (0..(PARTS * ROWS) as i64).collect::<Vec<_>>();
+            if order == OrderMode::Reverse {
+                expected.reverse();
+            }
+            assert_eq!(out, expected);
+            assert_eq!(accountant.reserved_bytes(), 0);
+            assert_eq!(accountant.underflows(), 0);
         }
         Ok(())
     }
