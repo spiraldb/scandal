@@ -277,7 +277,7 @@ impl IoScheduler {
                     group.physical_read,
                     key,
                     &mut entry,
-                    result.is_ok().then_some(len),
+                    result.as_ref().ok().map(|read| (len, read)),
                     retry,
                     group.speculative_span && !conflict,
                 ) {

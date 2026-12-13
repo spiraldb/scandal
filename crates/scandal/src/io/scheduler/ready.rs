@@ -95,6 +95,14 @@ impl Ready {
 }
 
 impl IoScheduler {
+    /// A host must keep a driver available for every queued seed, including
+    /// those parked until another host returns its object slot. An in-flight
+    /// read alone already has a driver and needs no additional pump.
+    #[must_use]
+    pub fn has_queued_io(&self) -> bool {
+        !self.ready.directory.lock().stripes.is_empty()
+    }
+
     /// The seed mask is a directory of potential work, including stripes
     /// blocked on object credit. Publish it before the slot-release handshake.
     pub(super) fn reconcile(

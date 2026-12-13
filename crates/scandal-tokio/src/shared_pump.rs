@@ -193,7 +193,7 @@ impl Drop for GenerationGuard {
         drop(retired);
         // A concurrent kick may have observed this generation before it died.
         // Never try to restart on the runtime that's currently shutting down.
-        if (pump.scheduler.has_formable_io() || pump.telemetry.tasks.load(Ordering::Acquire) != 0)
+        if (pump.scheduler.has_queued_io() || pump.telemetry.tasks.load(Ordering::Acquire) != 0)
             && let Ok(rt) = fallback_runtime()
         {
             pump.start_on(rt.handle()).notify_one();
@@ -378,7 +378,7 @@ impl SharedIoPump {
         }
         if self.io_driver.is_synchronous() {
             self.drive_inline_sync(INLINE_SYNC_KICK_BUDGET, session_id);
-            if !self.scheduler.has_formable_io() {
+            if !self.scheduler.has_queued_io() {
                 return;
             }
         }
@@ -528,7 +528,7 @@ impl SharedIoPump {
         }
         if self.active_partitions() != 0
             || self.telemetry.tasks.load(Ordering::Acquire) != 0
-            || self.scheduler.has_formable_io()
+            || self.scheduler.has_queued_io()
         {
             return false;
         }
@@ -1353,6 +1353,39 @@ mod tests {
         let mut completions = Vec::new();
         assert_eq!(session.poll_completions(&mut completions), 1);
         assert!(completions[0].result.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_kick_drives_an_object_parked_behind_another_host() -> VortexResult<()> {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let object = scheduler.register(ObjectSpec::new(
+            ObjectIdentity::named("mem://parked"),
+            1,
+            None,
+            Some(128),
+        ));
+        let driver = Arc::new(MemoryObjectDriver::new());
+        driver.insert(object, Bytes::from_static(&[7; 128]));
+        let pump = SharedIoPump::new(Arc::clone(&scheduler), driver);
+        let scope = scheduler.scope();
+        let submit = |at| {
+            let mut requests = ReadBatchBuilder::default();
+            requests.add_fetch(ReadTarget::new(object, ByteRead::range(at, 64)));
+            scope.submit_batch(&mut scope.session(), requests, Priority::Demand)
+        };
+        let first = submit(0);
+        let (_, ack) = scheduler.issue_owned_reads(None, 1).next().unwrap();
+        let second = submit(64);
+        assert!(!scheduler.has_formable_io());
+        pump.kick();
+        tokio::task::yield_now().await;
+        drop(ack);
+        let handles = timeout(Duration::from_secs(2), second.wait())
+            .await
+            .map_err(|e| vortex_err!("parked demand missed the slot release: {e}"))??;
+        assert_eq!(handles[0].as_host().as_slice(), &[7; 64]);
+        assert!(first.wait().await.is_err());
         Ok(())
     }
 

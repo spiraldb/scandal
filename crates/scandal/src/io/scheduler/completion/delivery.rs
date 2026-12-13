@@ -39,36 +39,42 @@ impl Deliveries {
         members: &[DemandKey],
         read: &ReadResult,
     ) -> bool {
-        let ByteRead::Range { offset: start, .. } = physical else {
-            return false;
-        };
         let host = read.bytes.as_host();
         debug_assert!(host.is_empty() || physical.alignment().is_ptr_aligned(host.as_ptr()));
         !demand.accepts_backing(physical, members, host.len())
             || members.iter().any(|key| {
-                let Some(entry) = demand.entries.get(key) else {
-                    return false;
-                };
-                let ByteRead::Range { offset, len, .. } = key.0 else {
-                    return false;
-                };
-                if !physical.covers(key.0, host.len()) {
-                    return false;
-                }
-                let Some(alignment) = entry.required_alignment() else {
-                    return false;
-                };
-                if len == 0 || physical.preserves_alignment(key.0.with_alignment(alignment)) {
-                    return false;
-                }
-                // Weakly labelled bytes may already satisfy the new request.
-                // An uncovered member belongs to the short-read error path.
-                offset
-                    .checked_sub(start)
-                    .and_then(|at| usize::try_from(at).ok())
-                    .and_then(|at| host.as_slice().get(at..))
-                    .is_some_and(|bytes| !alignment.is_ptr_aligned(bytes.as_ptr()))
+                physical.covers(key.0, host.len())
+                    && demand
+                        .entries
+                        .get(key)
+                        .and_then(DemandEntry::required_alignment)
+                        .is_some_and(|alignment| {
+                            !Self::aligned(read, physical, key.0.with_alignment(alignment))
+                        })
             })
+    }
+
+    /// Test the actual address for a covered member. A weaker label may
+    /// already satisfy a late join. Suffixes have no alignment requirement.
+    fn aligned(read: &ReadResult, physical: ByteRead, member: ByteRead) -> bool {
+        let (
+            ByteRead::Range { offset: start, .. },
+            ByteRead::Range {
+                offset,
+                len,
+                alignment,
+            },
+        ) = (physical, member)
+        else {
+            return true;
+        };
+        len == 0
+            || physical.preserves_alignment(member)
+            || offset
+                .checked_sub(start)
+                .and_then(|at| usize::try_from(at).ok())
+                .and_then(|at| read.bytes.as_host().as_slice().get(at..))
+                .is_some_and(|bytes| alignment.is_ptr_aligned(bytes.as_ptr()))
     }
 
     /// Decide the recipients before committing any scope or cache interest.
@@ -79,11 +85,11 @@ impl Deliveries {
         physical: ByteRead,
         key: DemandKey,
         entry: &mut DemandEntry,
-        returned: Option<usize>,
+        returned: Option<(usize, &ReadResult)>,
         retry: bool,
         mixed: bool,
     ) -> Option<Priority> {
-        let covered = returned.is_some_and(|n| physical.covers(key.0, n));
+        let covered = returned.is_some_and(|(n, _)| physical.covers(key.0, n));
         if retry && covered {
             let required = entry.live_priority().filter(|p| *p != Priority::Prefetch);
             if required.is_none() {
@@ -91,15 +97,23 @@ impl Deliveries {
             }
             return required;
         }
-        if covered && physical.len() > key.0.len() && self.hard_limit {
-            let (declined, live) = std::mem::take(&mut entry.fetches)
-                .into_iter()
-                .partition(|f| {
-                    f.extent != Extent::Flexible
-                        && f.priority.is_none_or(|p| p == Priority::Prefetch)
-                });
-            entry.fetches = live;
-            self.decline(declined);
+        if covered
+            && self.hard_limit
+            && let Some((_, read)) = returned
+        {
+            let reject = |f: &FetchWaiter| {
+                f.priority.is_none_or(|p| p == Priority::Prefetch)
+                    && ((physical.len() > key.0.len() && f.extent != Extent::Flexible)
+                        || (key.1.is_host()
+                            && !Self::aligned(read, physical, key.0.with_alignment(f.alignment))))
+            };
+            if entry.fetches.iter().any(reject) {
+                let (declined, live) = std::mem::take(&mut entry.fetches)
+                    .into_iter()
+                    .partition(reject);
+                entry.fetches = live;
+                self.decline(declined);
+            }
         }
         if mixed || (covered && entry.has_retry()) {
             self.isolate_required(physical, covered, key, entry)
