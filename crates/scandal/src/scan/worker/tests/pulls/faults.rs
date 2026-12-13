@@ -74,7 +74,7 @@ fn bare_handle_and_workers_can_retire_in_either_order() -> VortexResult<()> {
     Ok(())
 }
 
-struct Panic;
+pub(super) struct Panic;
 impl Wake for Panic {
     fn wake(self: Arc<Self>) {
         panic!("injected unwind during delivery")
@@ -96,5 +96,23 @@ fn a_panicking_completion_wake_cannot_publish_a_truncated_success() -> VortexRes
     drop(owner);
     assert!(scan.worker().step().is_err());
     assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn a_rejected_ticket_cannot_poison_the_receiver_on_unwind() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::default());
+    let (_source, mut owner, foreign) = progress::load(&io, "foreign")?;
+    let (target, mut receiver, own) = progress::load(&io, "own")?;
+    let foreign = foreign.execute()?;
+    let own = own.execute()?;
+    let Step::Blocked(wait) = owner.poll()? else {
+        panic!("expected parked issuer")
+    };
+    let _listener = wait.register_scoped(Waker::from(Arc::new(Panic))).unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| receiver.complete(foreign))).is_err());
+    assert!(owner.poll().is_err());
+    assert!(!target.is_cancelled());
+    assert_eq!(receiver.complete(own)?.unwrap().len(), 4);
     Ok(())
 }

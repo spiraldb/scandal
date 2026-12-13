@@ -104,6 +104,9 @@ on entry and returns capacity only after handing off unfinished work. Use
 participant leave, core cancels any backlog. A bare scan supports manual
 replacement workers until the caller cancels or drops it. An empty frontier
 alone says nothing about work held by a worker or a host computation.
+Merge each scalar partial before retiring its worker. Use `scan.is_drained()`
+to check for successful completion after all workers retire. A worker reaching
+EOF can still have peers with outstanding computations.
 
 Tokio pump activity keeps the transport available during a pull. A dormant
 partition needs no pump task. When a host suspends a worker after a cooperative

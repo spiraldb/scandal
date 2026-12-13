@@ -1,10 +1,12 @@
 //! Progress rights and physical bytes have different retirement points.
+use super::faults::Panic;
 use super::*;
 use crate::budget::{BudgetAcquire, BudgetIntent};
 use crate::plan::{FieldMask, NestedNode};
 use crate::scan::steal::StealableSlot;
 use crate::scan::worker::dispatch::PLANNING_QUANTUM;
 use crate::scan::{ComputeWork, Worker};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub(super) fn payload(io: &IoScheduler, name: &'static str) -> Arc<Plan> {
     let target = ReadTarget::new(
@@ -174,7 +176,12 @@ fn a_peer_limit_retires_speculation_before_late_acknowledgment() -> VortexResult
     assert!(wait.has_advanced());
     assert!(acquire().is_err());
     assert_eq!(ceiling.0.load(Ordering::SeqCst), 8);
-    drop(held);
+    let late = held.execute()?;
+    let _listener = pool
+        .waiter()
+        .register_scoped(Waker::from(Arc::new(Panic)))
+        .unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| first.complete(late))).is_err());
     assert!(matches!(first.step()?, Progress::Done));
     assert!(!scan.is_cancelled());
     drop(delivered);

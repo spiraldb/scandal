@@ -42,7 +42,7 @@ use crate::native_io::DuckDbIo;
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
 use crate::scan_v3::V3TableScan;
-use crate::scan_v3::V3TableWorker;
+use crate::scan_v3::V3WorkerHandle;
 use crate::scan_v3::default_io_limits;
 use crate::scan_v3::is_remote_path;
 use crate::table_function::BindState;
@@ -210,26 +210,21 @@ fn ensure_whole_files(global: &GlobalState) -> VortexResult<()> {
     Ok(())
 }
 
-/// Per-thread state for a table scan: one Scan v3 [`V3TableWorker`] kept across files.
+/// Per-thread state for a table scan: one Scan v3 [`V3WorkerHandle`] kept across files.
 pub(crate) struct TableLocalState {
-    worker: V3TableWorker,
+    worker: Option<V3WorkerHandle>,
     exporter: Option<ArrayExporter>,
     ctx: Option<ExecutionCtx>,
     cache: ConversionCache,
-    agg_finished: bool,
 }
 
 /// Creates a per-thread worker attached to the table-wide scan. Performs no I/O.
 pub(crate) fn table_scan_init_local(global: &TableGlobalState) -> TableLocalState {
-    if !global.global.aggregates.is_empty() {
-        global.global.aggregate_state.lock().active_threads += 1;
-    }
     TableLocalState {
-        worker: global.scan.worker(),
+        worker: Some(global.scan.worker()),
         exporter: None,
         ctx: Some(SESSION.create_execution_ctx()),
         cache: ConversionCache::default(),
-        agg_finished: false,
     }
 }
 
@@ -240,27 +235,32 @@ pub(crate) fn table_scan_scan(
     chunk: &mut DataChunkRef,
     waiting: Waiting<'_>,
 ) -> VortexResult<ReaderScan> {
+    let Some(worker) = &mut local.worker else {
+        return Ok(ReaderScan::Finished);
+    };
     if !global.global.aggregates.is_empty() {
-        if local.agg_finished {
-            return Ok(ReaderScan::Finished);
-        }
-        return match global.scan.next_array(&mut local.worker, waiting) {
+        return match global.scan.next_array(worker, waiting) {
             Polled::Ready(Some(res)) => {
                 drop(res?);
                 Ok(ReaderScan::HaveMoreOutput)
             }
             Polled::Blocked(wait) => Ok(ReaderScan::Blocked(wait)),
             Polled::Ready(None) => {
-                local.agg_finished = true;
-                let mut worker_agg = local.worker.take_agg_state()?;
-                {
-                    let mut agg_guard = global.global.aggregate_state.lock();
-                    if let Some(combined) = agg_guard.v3_agg_state.as_mut() {
-                        combined.merge_from(&mut worker_agg)?;
+                // Publish the partial before surrendering membership. Any
+                // worker observing a drained scan now sees every contribution.
+                let merged = worker.take_agg_state().and_then(|mut partial| {
+                    let mut agg = global.global.aggregate_state.lock();
+                    if let Some(combined) = agg.v3_agg_state.as_mut() {
+                        combined.merge_from(&mut partial)?;
                     }
-                    agg_guard.active_threads = agg_guard.active_threads.saturating_sub(1);
+                    Ok(())
+                });
+                if let Err(err) = merged {
+                    global.scan.cancel();
+                    return Err(err);
                 }
-                if finalize_scan(&global.global, chunk)? {
+                local.worker = None;
+                if global.scan.is_drained() && finalize_scan(&global.global, chunk)? {
                     Ok(ReaderScan::HaveMoreOutput)
                 } else {
                     Ok(ReaderScan::Finished)
@@ -273,8 +273,11 @@ pub(crate) fn table_scan_scan(
         if local.cache.len() > MAX_CACHED_CONVERSIONS {
             local.cache.clear();
         }
-        let array = match global.scan.next_array(&mut local.worker, waiting) {
-            Polled::Ready(None) => return Ok(ReaderScan::Finished),
+        let array = match global.scan.next_array(worker, waiting) {
+            Polled::Ready(None) => {
+                local.worker = None;
+                return Ok(ReaderScan::Finished);
+            }
             Polled::Ready(Some(res)) => {
                 let array = res?;
                 if array.is_empty() {

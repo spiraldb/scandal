@@ -266,6 +266,16 @@ impl<T: RunState> Drop for Partition<T> {
                 "aggregate partition dropped before it returned its partial state".into(),
             ));
         }
+        if self.run.failure.get().is_none()
+            && self
+                .run
+                .state()
+                .is_some_and(|state| state.scan().is_cancelled())
+        {
+            let _ = self.fail(DataFusionError::Execution(
+                "scan stopped before delivery".into(),
+            ));
+        }
         let mut claims = self.execution.0.lock();
         claims.delivered |= self.delivered;
         claims.completed |= matches!(self.disposition, Disposition::Complete);
@@ -277,7 +287,7 @@ impl<T: RunState> Drop for Partition<T> {
         // EOF is local to one worker. A later drop can still hand private
         // slots back to the frontier. Conversely a consumer may take the
         // last batch and drop its stream without ever polling EOF.
-        let abandoned = state.is_some_and(|state| !state.scan().is_exhausted())
+        let abandoned = state.is_some_and(|state| !state.scan().is_drained())
             && self.run.failure.get().is_none();
         if abandoned && claims.delivered && claims.count < claims.claimed.len() {
             // An unseen local LIMIT partition can still resume this work.

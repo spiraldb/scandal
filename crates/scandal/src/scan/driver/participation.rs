@@ -16,6 +16,18 @@ use crate::sync::Callbacks;
 pub struct ScanParticipant(Arc<Scan>);
 
 impl Scan {
+    /// Successful completion after all workers have handed back their work.
+    /// Dormant participants may still attach a worker to observe EOF.
+    /// Unlike [`Self::is_exhausted`], private work rules out completion.
+    #[must_use]
+    pub fn is_drained(&self) -> bool {
+        let members = self.work.steal_pool.members.read();
+        members.deques.is_empty()
+            && self.work.frontier.is_exhausted()
+            && self.work.queued_delivery() == 0
+            && !self.is_cancelled()
+    }
+
     /// Reserve participation before publishing a lazy partition or a shared run.
     pub fn participate(self: &Arc<Self>) -> ScanParticipant {
         let mut members = self.work.steal_pool.members.write();
