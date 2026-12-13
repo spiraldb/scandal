@@ -38,7 +38,6 @@ use crate::io::{
     ObjectSpec, PhysicalRead, Priority, ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
 };
 use crate::kernel::CoalesceConfig;
-use crate::morsel::CanonicalSlots;
 use crate::plan::ListMapping;
 use crate::plan::{
     AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DeleteSource,
@@ -551,10 +550,10 @@ fn ephemeral_lazy_dicts_with_colliding_share_id_never_aba_and_bound_cache_size()
         .collect();
     assert_eq!(got, expected);
     assert!(
-        worker.bindings.dict_filter_cache.len()
+        worker.bindings.dictionaries.len()
             <= super::super::compute::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES,
         "dict_filter_cache len ({}) exceeded MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES ({})",
-        worker.bindings.dict_filter_cache.len(),
+        worker.bindings.dictionaries.len(),
         super::super::compute::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES,
     );
     Ok(())
@@ -2104,12 +2103,10 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
     assert!(!bp.should_canonicalize_dict_field(FieldId(1)));
     assert!(bp.should_canonicalize_dict_field(FieldId(0)));
 
-    let canonical_slots = Arc::new(CanonicalSlots::new());
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan =
         Scan::builder_with_scheduler(root_plan, ScanSpec::new(bp), sched, OrderMode::RowOrdered)?
             .with_session(session.clone())
-            .with_canonical_slots(Arc::clone(&canonical_slots))
             .start();
 
     let mut worker = scan.worker();
@@ -2118,6 +2115,10 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
     loop {
         match worker.step()? {
             Progress::Batch(b) => {
+                if got_lens.is_empty() {
+                    assert_eq!(worker.bindings.dictionaries.values.len(), 0);
+                    assert_eq!(worker.bindings.dictionaries.values.eval_len(), 1);
+                }
                 let st = b.as_::<vortex_array::arrays::Struct>();
                 let len_col = st.unmasked_field(1);
                 assert!(
@@ -2133,17 +2134,8 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
         }
     }
 
+    assert!(worker.bindings.dictionaries.values.is_empty());
     assert_eq!(got_lens, expected_lens);
-    assert_eq!(
-        canonical_slots.len(),
-        0,
-        "Dict::values must NOT be canonicalized into VarBinView when only byte_length is projected!"
-    );
-    assert_eq!(
-        canonical_slots.eval_len(),
-        1,
-        "Evaluated inner(values) must be cached once in CanonicalSlots across all 8 morsels!"
-    );
     assert_eq!(
         byte_len_calls.load(Ordering::Relaxed),
         1,
@@ -4435,15 +4427,22 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
     let url_fp = FieldPath::from_name("a").push("b").push("url");
     assert!(!bp.should_canonicalize_dict_path(&url_fp));
 
-    let canonical_slots = Arc::new(CanonicalSlots::new());
     let scan = Scan::builder(concat_plan, ScanSpec::new(bp), OrderMode::RowOrdered)?
         .with_session(session.clone())
-        .with_canonical_slots(Arc::clone(&canonical_slots))
         .start();
-    let (batches, _) = collect_all_batches(&scan)?;
+    let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut got_lens = Vec::new();
-    for b in batches {
+    loop {
+        let b = match worker.step()? {
+            Progress::Batch(batch) => batch,
+            Progress::Yield | Progress::Blocked(_) => continue,
+            Progress::Done => break,
+        };
+        if got_lens.is_empty() {
+            assert_eq!(worker.bindings.dictionaries.values.len(), 0);
+            assert_eq!(worker.bindings.dictionaries.values.eval_len(), 1);
+        }
         let st = b.as_::<vortex_array::arrays::Struct>();
         let len_col = st.unmasked_field(1);
         assert!(
@@ -4466,8 +4465,6 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
         "slot_for_path col_cache must reuse filtered DictArray in Project without re-decoding codes!"
     );
     assert_eq!(unused_decodes.load(Ordering::Relaxed), 0);
-    assert_eq!(canonical_slots.len(), 0);
-    assert_eq!(canonical_slots.eval_len(), 1);
     assert_eq!(byte_len_calls.load(Ordering::Relaxed), 1);
 
     // Part B: Nullable enclosing struct `a` (`validity = [true, false, true, false]`) where
@@ -6014,13 +6011,12 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
         None,
         Emit::Project(root().bind(&dt)?),
     ));
-    let shared_slots = Arc::new(CanonicalSlots::new());
-    let scan = Scan::builder(plan, ScanSpec::new(bp), OrderMode::RowOrdered)?
-        .with_canonical_slots(Arc::clone(&shared_slots))
-        .start();
+    let scan = Scan::builder(plan, ScanSpec::new(bp), OrderMode::RowOrdered)?.start();
     let mut w = scan.worker();
 
-    // Populate dict_filter_cache & canonical_slots on chunk 0:
+    let bindings = Arc::clone(&w.shared.bindings);
+    let shared_slots = &bindings.dictionaries.values;
+    // Populate dictionary values on chunk 0:
     let _first = loop {
         match w.poll()? {
             Step::Batch(b) => break b,
@@ -6036,10 +6032,18 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
     };
     assert!(!shared_slots.is_empty());
 
+    let Step::Compute(held) = w.poll()? else {
+        panic!("expected outstanding projection")
+    };
     // `Scan::cancel()` MUST immediately purge `OrderBuffer`, `canonical_slots`, `dict_filter_cache`, and `io_scope`!
     scan.cancel();
     assert!(scan.is_cancelled());
     assert!(shared_slots.is_empty());
+    assert!(w.complete(held.execute()?)?.is_none());
+    assert!(
+        shared_slots.is_empty(),
+        "late decode repopulated closed cache"
+    );
     assert!(matches!(w.poll()?, Step::Done));
     Ok(())
 }
@@ -6500,6 +6504,7 @@ mod offload;
 mod partitions;
 mod preclaim;
 mod ranked;
+mod retirement;
 
 mod list_access;
 mod pruned_pages;

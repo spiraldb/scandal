@@ -15,22 +15,8 @@ impl Worker {
         let values_key = DictValuesKey::from_values_plan(values_plan);
         let cur_gen = self.conjunct_dyn_gen(c_idx);
         self.bindings
-            .dict_filter_cache
+            .dictionaries
             .get(&(share_id, values_key, c_idx), cur_gen)
-    }
-
-    pub(super) fn insert_dict_filter_cache(
-        &mut self,
-        share_id: ShareId,
-        values_plan: &Arc<Plan>,
-        c_idx: usize,
-        dyn_gen: u64,
-        cached: CachedDictFilter,
-    ) {
-        let values_key = DictValuesKey::from_values_plan(values_plan);
-        self.bindings
-            .dict_filter_cache
-            .insert((share_id, values_key, c_idx), dyn_gen, cached);
     }
 
     #[inline]

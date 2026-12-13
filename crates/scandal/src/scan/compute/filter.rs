@@ -427,7 +427,7 @@ pub(crate) fn apply_dict_codes_filter(
                 && !values_arr.is_canonical()
                 && !CanonicalSlots::should_sparse_take(surv, values_arr.len())
             {
-                values_arr = runtime.bindings.canonical_slots.get_or_insert_with(
+                values_arr = runtime.bindings.dictionaries.values.get_or_insert_with(
                     share_id,
                     &values_arr,
                     |v| {
@@ -461,7 +461,7 @@ pub(crate) fn apply_dict_codes_filter(
             && !values_arr.is_canonical()
             && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())
         {
-            values_arr = runtime.bindings.canonical_slots.get_or_insert_with(
+            values_arr = runtime.bindings.dictionaries.values.get_or_insert_with(
                 share_id,
                 &values_arr,
                 |v| {

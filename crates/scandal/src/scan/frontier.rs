@@ -484,6 +484,10 @@ impl Frontier {
         Some((work, self.hold(&mut state)))
     }
 
+    pub(super) fn publishing(self: &Arc<Self>) -> DiscoveryHold {
+        self.hold(&mut self.state.lock())
+    }
+
     fn hold(self: &Arc<Self>, state: &mut FrontierState) -> DiscoveryHold {
         state.discovering += 1;
         DiscoveryHold(Arc::downgrade(self))

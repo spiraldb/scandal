@@ -318,7 +318,7 @@ impl Scan {
     /// Returns the scan's shared [`ConjunctEwmaTable`].
     #[must_use]
     pub fn ewma(&self) -> &Arc<ConjunctEwmaTable> {
-        &self.work.ewma
+        &self.work.bindings.ewma
     }
 
     /// Returns the [`VortexSession`] configured on this `Scan`.

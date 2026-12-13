@@ -214,7 +214,7 @@ impl ReadyCompute {
                 let values_key = DictValuesKey::from_values_plan(&values_plan);
                 let cached_hit = runtime
                     .bindings
-                    .dict_filter_cache
+                    .dictionaries
                     .get(&(share_id, values_key.clone(), c_idx), gen_before);
                 let cached = if let Some(hit) = cached_hit {
                     hit
@@ -240,11 +240,10 @@ impl ReadyCompute {
                         val_mask,
                         dyn_gen: gen_before,
                     };
-                    runtime.bindings.dict_filter_cache.insert(
-                        (share_id, values_key, c_idx),
-                        gen_before,
-                        cached.clone(),
-                    );
+                    runtime
+                        .bindings
+                        .dictionaries
+                        .insert((share_id, values_key, c_idx), cached.clone());
                     cached
                 };
                 if matches!(cached.val_mask, Mask::Values(_))
@@ -365,9 +364,7 @@ impl ReadyCompute {
                     top_col,
                     ancestor_validities,
                     codes_plan,
-                    values_plan,
                     share_id,
-                    gen_before,
                     cached,
                     bufs,
                 }
@@ -1235,7 +1232,7 @@ fn run_sync_filter_loop(
                 crate::compile::DictPushdownEligibility::Eligible(_)
             )
             && let Some((target_path, _)) = &next_conjunct.single_path_expr
-            && let Some(cached) = runtime.bindings.dict_filter_cache.get(
+            && let Some(cached) = runtime.bindings.dictionaries.get(
                 &(*share_id, DictValuesKey::from_values_plan(values), next_c),
                 0,
             )

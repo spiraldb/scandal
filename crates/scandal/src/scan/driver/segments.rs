@@ -45,6 +45,16 @@ impl ByteWeighted for DeliveryBatch {
 }
 
 impl DeliveryBatch {
+    pub(super) fn is_terminal(&self) -> bool {
+        !matches!(
+            self,
+            Self::Page {
+                terminal: false,
+                ..
+            }
+        )
+    }
+
     pub(in crate::scan) fn claim(&mut self, remaining: u64, max_rows: usize) -> Portion<Self> {
         let Self::Page {
             array,

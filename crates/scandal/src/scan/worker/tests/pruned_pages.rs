@@ -100,6 +100,55 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             decoded,
         )
     };
+    // Two independently completed suffix parents can satisfy the rest
+    // of LIMIT after the head arrives. No single batch has to cover it.
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        let mut children = vec![
+            parent(0, 2).0,
+            parent(2, 1).0,
+            parent(3, 1).0,
+            parent(4, 1).0,
+        ];
+        if mode == OrderMode::Reverse {
+            children.reverse();
+        }
+        let scan = Scan::builder(
+            Plan::from_partitions(dtype.clone(), children),
+            ScanSpec::new(bp.clone()),
+            mode,
+        )?
+        .with_row_limit(4)
+        .with_chunking(Chunking::Aligned { max_rows: 2 })
+        .start();
+        let mut worker = scan.worker();
+        let mut held = Vec::new();
+        for _ in 0..32 {
+            let Step::Compute(work) = worker.poll()? else {
+                break;
+            };
+            match work.row_start() {
+                0 | 3 => held.push(work),
+                _ => assert!(worker.complete(work.execute()?)?.is_none()),
+            }
+        }
+        assert_eq!(held.len(), 2);
+        let first = held.remove(0);
+        assert_eq!(first.row_start(), 0);
+        assert!(worker.complete(first.execute()?)?.is_none());
+        let first = loop {
+            match worker.step()? {
+                Progress::Yield => continue,
+                Progress::Batch(arr) => break arr,
+                other => panic!("head did not complete {other:?}"),
+            }
+        };
+        assert_eq!(first.len(), 2);
+        drop(held);
+        drop(worker);
+        let (tail, _) = collect_all_batches(&scan)?;
+        assert_eq!(tail.iter().map(ArrayRef::len).sum::<usize>(), 2);
+        assert!(!scan.is_cancelled());
+    }
     let pass =
         gt_eq(root(), lit(0_i64)).bind(&DType::Primitive(PType::I64, Nullability::NonNullable))?;
     let filtered = Arc::new(Blueprint::compile_emit(

@@ -134,7 +134,7 @@ pub(super) struct DecodeBindings<'a> {
 impl<'a> DecodeBindings<'a> {
     pub(super) fn scan(runtime: &'a LeaseRuntime) -> Self {
         Self {
-            canonical_slots: &runtime.bindings.canonical_slots,
+            canonical_slots: &runtime.bindings.dictionaries.values,
             blueprint: Some(&runtime.bindings.blueprint),
         }
     }

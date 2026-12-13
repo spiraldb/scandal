@@ -56,7 +56,10 @@ fn empty_tail_wakes_at_the_boundary_without_a_following_batch() {
         panic!("missing the segment tail");
     };
     drop(buffer.guard(2..3));
-    assert!(!waiter.has_advanced());
+    assert!(waiter.has_advanced());
+    let OrderedStep::Blocked(waiter) = delivery.pop_next(&buffer).unwrap() else {
+        panic!("partially retired segment escaped");
+    };
     drop(buffer.guard(3..13));
     assert!(waiter.has_advanced());
     let OrderedStep::Batch { range, payload, .. } = delivery.pop_next(&buffer).unwrap() else {

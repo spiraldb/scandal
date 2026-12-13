@@ -77,9 +77,8 @@ use crate::scan::compute::ComputeTask;
 use crate::scan::driver::DeliveryBatch;
 use crate::scan::planner::expansion::DeleteAction;
 use crate::split::WindowedPlan;
-use crate::sync::{OrderBuffer, OrderedStep, WaitQueue, Waiter};
+use crate::sync::{OrderBuffer, OrderedStep, WaitQueue, WaitRegistration, Waiter};
 
-pub(crate) use super::compute::SharedDictFilterCache;
 use super::compute::{
     CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, Computed, DecodedOutput,
     DictValuesKey, DriveStep, Issuer, LeaseBindings, LeaseRuntime, LeaseState, NestedCacheKey,
@@ -377,6 +376,7 @@ pub struct Worker {
     slots: Vec<PipelineSlot>,
     wake_queue: WaitQueue,
     wake_bridge: Arc<WorkerWakeBridge>,
+    park: SmallVec<[WaitRegistration; 4]>,
     /// LIFO stack of claimed `PartitionRun`s: top is the deepest active run (e.g. current file's
     /// chunks for DFS low-memory execution); bottom is the outer run (e.g. multi-file `Lazy`
     /// table list, enabling 1-ahead footer overlap without losing DFS locality).
@@ -449,20 +449,13 @@ impl Worker {
             io_session,
             io_dirty: false,
             scheduling: RunScheduler::default(),
-            bindings: Arc::new(LeaseBindings {
-                blueprint: Arc::clone(work.request.blueprint()),
-                canonical_slots: Arc::clone(&work.canonical_slots),
-                ewma: Arc::clone(&work.ewma),
-                dict_filter_cache: Arc::clone(&work.dict_filter_cache),
-                row_idx_offset: work.options.row_idx_offset,
-                segment_ends: work.output.segments().map(|s| Arc::clone(s.ends())),
-                session: session.clone(),
-            }),
+            bindings: Arc::clone(&work.bindings),
             expected_workers: work.options.expected_workers,
             flushed_telemetry: HostScanTelemetry::default(),
             slots: Vec::with_capacity(4),
             wake_queue,
             wake_bridge,
+            park: SmallVec::new(),
             local_runs: Vec::with_capacity(2),
             ready_batches: VecDeque::new(),
             stats: WorkerStats::default(),
@@ -796,6 +789,7 @@ impl Worker {
     }
 
     fn poll_turn(&mut self) -> VortexResult<Option<Step>> {
+        self.end_park();
         let mut step = if !self.shared.needs_input() {
             None
         } else if self.fold_turn == FoldTurn::Driving && self.issuer.pending() {
@@ -847,17 +841,46 @@ impl Worker {
 
     // Arm the same wake queue used for I/O parks. Completing host work
     // can make progress even when the worker is blocked on another input.
-    fn wait_for_compute(&self) -> Option<Step> {
+    fn wait_for_compute(&mut self) -> Option<Step> {
         let waiter = self.wake_queue.waiter();
         let frontier = &self.shared.frontier;
         let shared = frontier.waiter_at(frontier.epoch());
         if !self.shared.needs_input() {
             return Some(Step::Done);
         }
-        if shared.register(Waker::from(Arc::clone(&self.wake_bridge))) {
+        self.park_on(waiter, [shared]).map(Step::Blocked)
+    }
+
+    // Arm a single wait transaction. A failed registration or a wake
+    // during setup drops every subscription from this attempt.
+    fn park_on(
+        &mut self,
+        local: Waiter,
+        dependencies: impl IntoIterator<Item = Waiter>,
+    ) -> Option<Waiter> {
+        let bridge = Waker::from(Arc::clone(&self.wake_bridge));
+        let mut pending = SmallVec::new();
+        for waiter in dependencies {
+            pending.push(waiter.register_scoped(bridge.clone())?);
+        }
+        for slot in &self.slots {
+            if let PipelineSlot::PendingIo { pending: io, .. } = slot {
+                pending.push(io.batch.waiter()?.register_scoped(bridge.clone())?);
+            }
+        }
+        if local.has_advanced() {
             return None;
         }
-        Some(Step::Blocked(waiter))
+        debug_assert!(self.park.is_empty());
+        self.park = pending;
+        Some(local)
+    }
+
+    fn end_park(&mut self) {
+        if !self.park.is_empty() {
+            self.park.clear();
+            self.wake_queue.notify_all();
+        }
     }
 
     /// A failed input operation can race successful LIMIT or cancellation.
@@ -1180,19 +1203,13 @@ impl Worker {
                         }
                         // A retiring peer may transfer an outstanding footer
                         // without advancing the ordered output boundary.
-                        let bridge = Waker::from(Arc::clone(&self.wake_bridge));
-                        if waiter.register(bridge.clone())
-                            || steal_waiter.register(bridge.clone())
-                            || self
-                                .shared
-                                .frontier
-                                .waiter_at(frontier_epoch)
-                                .register(bridge)
-                            || wake_waiter.has_advanced()
+                        let frontier = self.shared.frontier.waiter_at(frontier_epoch);
+                        if let Some(wait) =
+                            self.park_on(wake_waiter, [waiter, steal_waiter, frontier])
                         {
-                            continue;
+                            return Ok(Some(Step::Blocked(wait)));
                         }
-                        return Ok(Some(Step::Blocked(wake_waiter)));
+                        continue;
                     }
                     OrderedStep::Done => return Ok(Some(Step::Done)),
                 }
@@ -1209,18 +1226,10 @@ impl Worker {
                 return Ok(Some(Step::Done));
             }
             let wake_waiter = self.wake_queue.waiter_at(wake_epoch);
-            let bridge = Waker::from(Arc::clone(&self.wake_bridge));
-            if steal_waiter.register(bridge.clone())
-                || self
-                    .shared
-                    .frontier
-                    .waiter_at(frontier_epoch)
-                    .register(bridge)
-                || wake_waiter.has_advanced()
-            {
-                continue;
+            let frontier = self.shared.frontier.waiter_at(frontier_epoch);
+            if let Some(wait) = self.park_on(wake_waiter, [steal_waiter, frontier]) {
+                return Ok(Some(Step::Blocked(wait)));
             }
-            return Ok(Some(Step::Blocked(wake_waiter)));
         }
     }
 
@@ -1280,23 +1289,10 @@ impl Worker {
                 top_col,
                 ancestor_validities,
                 codes_plan,
-                values_plan,
                 share_id,
-                gen_before,
                 cached,
                 bufs,
             } => {
-                let c_idx = order[step];
-                let gen_after = self.conjunct_dyn_gen(c_idx);
-                if gen_before == gen_after {
-                    self.insert_dict_filter_cache(
-                        share_id,
-                        &values_plan,
-                        c_idx,
-                        gen_before,
-                        cached.clone(),
-                    );
-                }
                 if self.revalidate_satisfaction(&mut state.satisfaction) {
                     state.lease.live_rows = active_rows;
                     self.rerun_invalidated_dynamic_filter(state, &bufs)?;
@@ -1603,7 +1599,7 @@ impl Worker {
     /// Builds a single [`Waiter`] that fires as soon as ANY active local or stealable deque slot
     /// makes progress. Returns `None` if a slot already became ready during registration.
     fn build_blocked_waiter(
-        &self,
+        &mut self,
         worker_waiter: Waiter,
         steal_waiter: Waiter,
         frontier_epoch: u64,
@@ -1629,35 +1625,16 @@ impl Worker {
         if worker_waiter.has_advanced() {
             return None;
         }
-        let bridge_waker = Waker::from(Arc::clone(&self.wake_bridge));
-        if prefix_waiter.is_some_and(|waiter| waiter.register(bridge_waker.clone())) {
+        if has_deque && self.deque.has_any_ready() {
             return None;
         }
-        if self
-            .shared
-            .frontier
-            .waiter_at(frontier_epoch)
-            .register(bridge_waker.clone())
-        {
-            return None;
-        }
-        if has_deque && (self.deque.has_any_ready() || steal_waiter.register(bridge_waker.clone()))
-        {
-            return None;
-        }
-        for slot in &self.slots {
-            if let PipelineSlot::PendingIo { pending, .. } = slot {
-                let w = pending.batch.waiter()?;
-                if w.register(bridge_waker.clone()) {
-                    return None;
-                }
-            }
-        }
-        if worker_waiter.has_advanced() {
-            None
-        } else {
-            Some(worker_waiter)
-        }
+        let frontier = self.shared.frontier.waiter_at(frontier_epoch);
+        self.park_on(
+            worker_waiter,
+            std::iter::once(frontier)
+                .chain(prefix_waiter.cloned())
+                .chain(has_deque.then_some(steal_waiter)),
+        )
     }
 
     fn complete_pending_io(&mut self, mut pending: PendingIo) -> VortexResult<()> {
@@ -2014,6 +1991,14 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.issuer.retire();
+        // The last deque removal can synchronously wake a peer. Keep
+        // discovery live until transferred work is visible on the frontier.
+        let publication = (!self.deque.is_empty()
+            || !self.slots.is_empty()
+            || !self.ready_batches.is_empty()
+            || !self.local_runs.is_empty())
+        .then(|| self.shared.frontier.publishing());
+        self.end_park();
         self.flush_telemetry();
         let preserve_work = self.shared.needs_input();
         if preserve_work && !self.ready_batches.is_empty() {
@@ -2054,6 +2039,7 @@ impl Drop for Worker {
                 self.shared.frontier.notify_waiters();
             }
         }
+        drop(publication);
         self.release_all_slots();
         self.shared.steal_pool.unregister(&self.deque);
         self.fold_turn
@@ -2064,6 +2050,7 @@ impl Drop for Worker {
         if self.shared.active_workers.fetch_sub(1, Ordering::AcqRel) == 1
             && self.shared.frontier.is_drained(&self.shared.active_workers)
         {
+            self.shared.bindings.dictionaries.close();
             self.shared.io_scope.clear();
         }
     }

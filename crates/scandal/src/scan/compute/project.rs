@@ -513,7 +513,7 @@ pub(crate) fn eval_expr_with_dict_pushdown(
         && let Some(dict) = target_arr.as_opt::<Dict>()
         && Blueprint::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable())
     {
-        let mut eval_values = runtime.bindings.canonical_slots.eval_or_insert_with(
+        let mut eval_values = runtime.bindings.dictionaries.values.eval_or_insert_with(
             dict.values(),
             &col_expr,
             |raw_vals| {

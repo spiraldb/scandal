@@ -35,7 +35,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::compile::Blueprint;
-use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
+use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId};
 use crate::sync::Waiter;
 
@@ -53,8 +53,8 @@ pub(crate) use self::filter::{
 #[cfg(test)]
 pub(crate) use self::lease_state::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES;
 pub(crate) use self::lease_state::{
-    CachedDictFilter, DictValuesKey, LeaseState, NestedCacheKey, PendingNestedNode,
-    PendingResultCacheMeta, PlanPath, PlanStep, ShardedDictFilterCache, SharedDictFilterCache,
+    CachedDictFilter, DictValuesKey, DictionaryCache, LeaseState, NestedCacheKey,
+    PendingNestedNode, PendingResultCacheMeta, PlanPath, PlanStep,
 };
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
 pub(crate) use self::project::{
@@ -212,9 +212,8 @@ pub(crate) struct LeaseRuntime {
 /// Clone one handle per dispatch, keeping immutable bindings separate from live generations.
 pub(crate) struct LeaseBindings {
     pub(crate) blueprint: Arc<Blueprint>,
-    pub(crate) canonical_slots: Arc<CanonicalSlots>,
     pub(crate) ewma: Arc<ConjunctEwmaTable>,
-    pub(crate) dict_filter_cache: SharedDictFilterCache,
+    pub(crate) dictionaries: DictionaryCache,
     pub(crate) row_idx_offset: u64,
     pub(crate) segment_ends: Option<Arc<[u64]>>,
     pub(crate) session: VortexSession,
@@ -381,9 +380,7 @@ pub(crate) enum ComputeOutcome {
         top_col: FieldId,
         ancestor_validities: Vec<Arc<Plan>>,
         codes_plan: Arc<Plan>,
-        values_plan: Arc<Plan>,
         share_id: ShareId,
-        gen_before: u64,
         cached: CachedDictFilter,
         bufs: ReadBuffers,
     },

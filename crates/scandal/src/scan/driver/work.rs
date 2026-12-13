@@ -13,11 +13,11 @@ use vortex_session::VortexSession;
 use crate::format::ScanRequest;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoScheduler, IoScope, ObjectBinding};
-use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
+use crate::morsel::ConjunctEwmaTable;
 use crate::scan::agg::PartialWindow;
+use crate::scan::compute::LeaseBindings;
 use crate::scan::frontier::Frontier;
 use crate::scan::steal::StealPool;
-use crate::scan::worker::SharedDictFilterCache;
 
 use super::{OutputControl, ScanOptions};
 use crate::scan::scheduling::observe::Observer;
@@ -29,7 +29,6 @@ pub(super) struct WorkConfig {
     pub(super) object_binding: Option<Arc<dyn ObjectBinding>>,
     pub(super) options: ScanOptions,
     pub(super) session: Option<VortexSession>,
-    pub(super) canonical_slots: Option<Arc<CanonicalSlots>>,
     pub(super) ewma: Option<Arc<ConjunctEwmaTable>>,
 }
 
@@ -48,9 +47,7 @@ pub(in crate::scan) struct Work {
     pub(in crate::scan) steal_pool: Arc<StealPool>,
     pub(in crate::scan) scheduler: Arc<IoScheduler>,
     pub(in crate::scan) io_scope: Arc<IoScope>,
-    pub(in crate::scan) canonical_slots: Arc<CanonicalSlots>,
-    pub(in crate::scan) dict_filter_cache: SharedDictFilterCache,
-    pub(in crate::scan) ewma: Arc<ConjunctEwmaTable>,
+    pub(in crate::scan) bindings: Arc<LeaseBindings>,
     pub(in crate::scan) telemetry: Arc<SharedScanTelemetry>,
     stop: OnceLock<Mutex<Stop>>,
     pub(in crate::scan) active_workers: AtomicUsize,
@@ -80,11 +77,10 @@ impl Work {
         if self.stop.get().is_some() {
             return false;
         }
-        if !self
-            .output
-            .order_buffer()
-            .map_or_else(|| self.output.is_done(), |buffer| buffer.input_done())
-        {
+        if !self.output.order_buffer().map_or_else(
+            || self.output.is_done(),
+            |buffer| buffer.input_done(super::DeliveryBatch::is_terminal),
+        ) {
             return true;
         }
         if self.stop.set(Mutex::new(Stop::InputClosed)).is_ok() {
@@ -93,6 +89,7 @@ impl Work {
             }
             // All ordered slices live in the shared buffer. The frontier
             // holds only unclaimed work and unordered, unclaimed output.
+            self.bindings.dictionaries.close();
             self.frontier.cancel();
             self.io_scope.cancel_group();
             self.steal_pool.notify_all();
@@ -141,8 +138,7 @@ impl Work {
         if let Some(ob) = self.output.order_buffer() {
             ob.cancel();
         }
-        self.canonical_slots.clear();
-        self.dict_filter_cache.clear();
+        self.bindings.dictionaries.close();
         self.frontier.cancel();
         self.steal_pool.notify_all();
     }
@@ -167,9 +163,14 @@ impl Work {
             steal_pool: StealPool::new(),
             scheduler,
             io_scope,
-            canonical_slots: config.canonical_slots.unwrap_or_default(),
-            dict_filter_cache: Arc::new(crate::scan::compute::ShardedDictFilterCache::new()),
-            ewma: config.ewma.unwrap_or_default(),
+            bindings: Arc::new(LeaseBindings {
+                blueprint: Arc::clone(request.blueprint()),
+                dictionaries: Default::default(),
+                ewma: config.ewma.unwrap_or_default(),
+                row_idx_offset: options.row_idx_offset,
+                segment_ends: output.segments().map(|s| Arc::clone(s.ends())),
+                session: request.session().clone(),
+            }),
             telemetry: Arc::new(SharedScanTelemetry::new()),
             stop: OnceLock::new(),
             active_workers: AtomicUsize::new(0),

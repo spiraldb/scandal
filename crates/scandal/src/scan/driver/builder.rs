@@ -15,7 +15,7 @@ use crate::cache::ScanKvCache;
 use crate::format::{IndexProbeCounters, KeepOpened, PrunedZones, ScanRequest, ScanSpec};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
-use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
+use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{Chunking, Plan};
 use crate::sync::{OrderBuffer, RowLimit};
 
@@ -143,12 +143,6 @@ impl ScanBuilder {
     /// Cache opened file metadata in the host for this execution.
     pub fn with_keep_opened(mut self, cache: Arc<dyn KeepOpened>) -> Self {
         self.keep_opened = Some(cache);
-        self
-    }
-
-    /// Share canonical dictionary values across file partitions.
-    pub fn with_canonical_slots(mut self, slots: Arc<CanonicalSlots>) -> Self {
-        self.config.canonical_slots = Some(slots);
         self
     }
 
