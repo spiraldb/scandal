@@ -52,7 +52,7 @@ Instead, ScanDAL separates **one shared columnar execution core** from a **finit
 │                        ColumnCache, Dict share, ListPack, Project / Agg     │
 │  • I/O & Coordination: IoScheduler, IoSession, IoScope, SegmentBudget       │
 │                        (Detach-on-Retain + Pioneer), FlightTable, Waiter,   │
-│                        OrderBuffer + RAII SpanGuard, ScanRuntime            │
+│                        OrderBuffer + explicit spans, ScanRuntime            │
 └──────────────────┬───────────────────────────┬──────────────────────────────┘
                    │                           │
      ┌─────────────▼─────────────┐ ┌───────────▼────────────┐ ┌───────────────┐
@@ -215,8 +215,8 @@ impl ScanBuilder {
 }
 
 impl Scan {
-    pub fn open(plan: Arc<Plan>, request: impl Into<Arc<ScanRequest>>, order_mode: OrderMode) -> Self;
-    pub fn builder(plan: Arc<Plan>, request: impl Into<Arc<ScanRequest>>, order_mode: OrderMode) -> ScanBuilder;
+    pub fn open(plan: Arc<Plan>, spec: ScanSpec, order_mode: OrderMode) -> VortexResult<Self>;
+    pub fn builder(plan: Arc<Plan>, spec: ScanSpec, order_mode: OrderMode) -> VortexResult<ScanBuilder>;
     pub fn splitter(plan: Arc<Plan>, n: usize) -> Splitter;
     pub fn worker(&self) -> Worker;
     pub fn scheduler(&self) -> &Arc<IoScheduler>;
@@ -324,7 +324,15 @@ Each claimed visit holds the right to publish descendants until it retires, publ
 
 `PartitionRun` maps a claim to a physical child. The child validates the layout boundaries before a proof can skip materialization. `Placement` distinguishes an unresolved extent, positions local to a subtree, and positions traceable to the root. Only the last can bind a root sidecar. Retained evidence and row IDs use forward coordinates. A ranked window keeps its owner's origin. Ordered admission, sparse gaps and retirement use delivery ranges derived from placement. Reverse order reflects those ranges and reverses each delivered batch. A pruned child retires its original span, even if expansion returns zero rows.
 
-For ordered delivery the frontier holds one next ordinal per open run alongside ready visits, keyed by delivery start. A claim publishes its successor from the current validated end and any proven gap before materialization. Workers can overlap reads while the earliest outstanding row stays reachable under backpressure. This rule applies with and without a limit. Independent runs can instead split on steal. A lazy node declares its physical boundary through `LazyLayout`. An opaque directory holds a temporary grant until it publishes independently admitted children. A file descriptor and the file it opens share one grant with all in-file work. A directory's conservative `may_open_files` hint can reserve a slot before materialization. It cannot revoke the parent file's grant or start a new lifetime at an arbitrary split.
+For ordered delivery the frontier holds one next ordinal per open run alongside ready visits, keyed by delivery start. A claim publishes its successor from the current validated end and any proven gap before materialization. Workers can overlap reads while the earliest outstanding row stays reachable under backpressure. This rule applies with and without a limit. Independent runs can instead split on steal. A lazy node declares its physical boundary through `LazyLayout`. A directory holds temporary capacity until it publishes independently admitted children. An opaque operation retains its grant through payload execution. A file descriptor and the file it opens share one grant with all in-file work. A directory's conservative `may_open_files` hint can reserve a slot before materialization. It cannot revoke the parent file's grant or start a new lifetime at an arbitrary split.
+
+A split run holds its file grant and speculative scope only while it has outstanding claims. The last claim takes both. A retired cursor cannot keep either alive. Exact empty children retire before materialization, and adjacent empty intervals in the reorder buffer coalesce.
+
+### Compute ownership and delivery
+
+Internal work can move between workers until dispatch. At dispatch a worker issues a unique ticket. Executing the work moves its ticket into the result. Only the issuing worker can accept it. A worker cannot finish while required tickets are outstanding. An independent reduction can pipeline several computations. A sequential fold must wait for its prefix. A host can use `Worker::poll` and `complete` for offload or `drive` and the `before_compute` hook for inline execution. Losing a required ticket or retiring its issuer fails the execution and wakes peers. Explicit cancellation and a satisfied LIMIT permit discarding unnecessary work.
+
+An ordered region retires when the worker commits its batch or explicitly proves the interval empty. Dropping a suspended operation publishes nothing. Paged UNNEST tracks a delivery prefix separately from its physical retry cursor because a parent can span several pages. Retiring workers return undispatched work, uncollected aggregate contributions and committed output slices to the frontier.
 
 ### Stage 4. Incremental evidence and execution
 
@@ -363,10 +371,7 @@ From inspecting PR [`#12594` (`ngates/io-scheduler`)](https://github.com/vortex-
 - **Leave Behind**: V2 `ScanDriver` (`vortex-scan/src/execution/driver.rs`, spawning Tokio per-chunk tasks + `mpsc` + `ordered` full-scan buffering) and `VTable`/`PlanSlots`.
 
 ### 4.2 Relaxed Segment-Only `SegmentBudget` & `IoLimits`
-Tracking **only in-use and cached raw segments** removes decoded-array accounting deadlocks while keeping RSS bounded:
-- **`in_use_bytes`**: Segments currently in flight or actively referenced (plus buffered `OrderBuffer` segments in `RowOrdered`).
-- **`cached_bytes`**: LRU-evictable retained segments (footers, zone maps, dictionaries, Puffin DVs, ORC blocks, `EntryState::Held`).
-- **3 Simple Guarantees**: (1) Single Global Pioneer (lowest `(row_start, depth)`) evicts `cached_bytes` and can overshoot to prevent deadlocks, while `Prefetch` declines above 75%; (2) **Detach-on-Retain** prevents 4,000× slice pinning in `Held` / `SegmentCache` / host caches; (3) **`Chunking::Aligned { max_rows }`** slices giant compressed outputs before canonicalization.
+The scheduler reserves transfer capacity through host acknowledgement. A file grant limits concurrent discovery and descendant work. Neither measure establishes a bound on all live memory. Completed input batches, array slices and ordered output can retain backing allocations after a transfer has released its reservation. The scheduler also maintains cache charges and estimates ordered output weight. These categories can overlap. Raw backing allocations, host cache expansion and exported arrays require independent accounting before a hard memory bound can be claimed.
 
 | Storage Preset | `IoLimits.in_flight_bytes` (BDP) | `CoalesceConfig.distance` | `CoalesceConfig.max_size` | Execution Notes |
 |---|---|---|---|---|
@@ -401,7 +406,7 @@ The table records the design targets. The shipped presets are `CoalesceConfig::{
 | ID | Sev | Domain | Verified Failure Mode (`vortex-data/vortex` refs) | Hardened Zero-Format-Change Fix |
 |---|---|---|---|---|
 | **R1** | **FATAL** | Concurrency | Worker 2 hitting `FlightTable`, empty `Frontier`, or budget stall has 0 local reads → ClickHouse hangs; DuckDB `native_io.rs` sleeps in `10ms` `Latch` loop; bolted `KeyStream` bloats `Scan`. | Shared Core + 3 access patterns (`Scan` `Step`/`Progress`, `Probe::Sorted` `SortedProbeProgress`, `Merge` `MergeProgress`); waiter-refcounted `FlightTable` (`vortex-io/src/segments/slot.rs:88`); epoch-checked `Waiter::register(waker)`. |
-| **R2** | **FATAL** | Concurrency | Dense `seq: u64` breaks in `RowOrdered` under out-of-order `Scout`, 0-row pruned morsels lacking tombstones, micro-subdivision, and premature `AtomicRowLimit` decrements. | Key `OrderBuffer` by `Range<u64>`; RAII `SpanGuard` emits `Empty(Range<u64>)` on prune/drop; decrement `RowLimit` strictly at `next_expected_row`. |
+| **R2** | **FATAL** | Concurrency | Dense `seq: u64` breaks in `RowOrdered` under out-of-order `Scout`, 0-row pruned morsels lacking tombstones, micro-subdivision, and premature `AtomicRowLimit` decrements. | Key `OrderBuffer` by `Range<u64>`; publish empty intervals only for proven skips, decrement `RowLimit` strictly at `next_expected_row`. |
 | **R3** | **FATAL** | Budget | Budgeting arbitrary decompressed `ArrayRef`s (`CORE_2026_08_3` lacks uncompressed sizes — `vortex-file/src/tests.rs:1897`) creates cross-pool deadlocks; `32 × 4 MiB` per-worker floors deadlock small budgets. | **Relaxed Segment-Only `SegmentBudget`** (`in_use_bytes` + `cached_bytes`); Global Pioneer evicts cache; `Prefetch` declines `> 75%`; `Chunking::Aligned { max_rows }` caps huge runs. |
 | **R4** | **FATAL** | Memory | Verified in `vortex-io/src/segments/read/request.rs:214`, `vortex-buffer/src/buffer.rs:490`, `vortex-cuda/src/device_buffer.rs:48`, unbounded `vortex-duckdb/src/exporter/cache.rs:19-33`, & `EntryState::Held` (`#12594`): retaining a 4 KiB slice pins 16 MiB! | **Detach-on-Retain** (`slice.len() * 4 < backing.capacity()`) before retaining in `EntryState::Held`, `SegmentCache`, or LRU-capped host caches; compact `VarBinView < 50%`. |
 | **R5** | **FATAL** | Formats | Parquet lacks offsets/validity segments, `num_values != N_elem`, and `OffsetIndex` uses `0..N_parent`; ORC `RowIndex` seeks 10K-parent strides directly. | Keep `ListPack` for Vortex; add `ShreddedPack` (Parquet) and `OrcGroup` (`NestedNode`) strictly in `0..N_parent`, sharing Dremel offsets via `ColumnCache`. |

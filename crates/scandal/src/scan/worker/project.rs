@@ -40,7 +40,6 @@ impl Worker {
         {
             let residual = projection == Projection::Decode;
             if self.plan_aggregate_inputs(&mut state, residual)? {
-                let _ = state.span_guard.take();
                 return Ok(());
             }
             if let Some(inputs) = &mut state.aggregate_inputs {
@@ -133,7 +132,7 @@ impl Worker {
             bufs,
         )? {
             let est_bytes = bufs.total_bytes();
-            let work = ComputeWork::new(
+            let work = ReadyCompute::new(
                 true,
                 self.lease_runtime(),
                 state,

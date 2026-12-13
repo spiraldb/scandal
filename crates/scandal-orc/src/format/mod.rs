@@ -101,7 +101,7 @@ impl OrcFile {
 
 impl LazyNode for OrcFile {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn is_reusable_metadata(&self) -> bool {

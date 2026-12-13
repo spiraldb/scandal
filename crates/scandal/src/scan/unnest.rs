@@ -37,10 +37,9 @@ use crate::plan::{
 };
 
 use super::compute::{
-    DecodedOutput, LeaseRuntime, LeaseState, PlanPath, apply_bound_with_row_idx,
-    decode_plan_at_plan_path, decode_plan_with_masks, eval_expr_with_dict_pushdown,
-    execute_projected_array, expr_contains_row_idx, narrow_active_rows, resolve_path_in_struct_ref,
-    subset_positional_mask,
+    LeaseRuntime, LeaseState, PlanPath, apply_bound_with_row_idx, decode_plan_at_plan_path,
+    decode_plan_with_masks, eval_expr_with_dict_pushdown, execute_projected_array,
+    expr_contains_row_idx, narrow_active_rows, resolve_path_in_struct_ref, subset_positional_mask,
 };
 
 mod offsets;
@@ -946,7 +945,7 @@ pub(crate) fn execute_unnest_decode(
     mut final_plan: UnnestFinalPlan,
     bufs: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<DecodedOutput> {
+) -> VortexResult<Option<ArrayRef>> {
     let (Some(spec), Some(cu)) = (
         runtime.bindings.blueprint.unnest_spec().cloned(),
         runtime.bindings.blueprint.compiled_unnest().cloned(),
@@ -956,7 +955,7 @@ pub(crate) fn execute_unnest_decode(
 
     let n = final_plan.total_unnested_rows;
     if n == 0 {
-        return Ok(DecodedOutput::Empty);
+        return Ok(None);
     }
 
     // 1. Assemble the `N`-row unnested element column (only if `elem_project_masks` is non-empty!).
@@ -1387,7 +1386,7 @@ fn finish_unnest_virtual_row(
     spec: &UnnestSpec,
     runtime: &LeaseRuntime,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<DecodedOutput> {
+) -> VortexResult<Option<ArrayRef>> {
     // Evaluate both expressions against the same physical parents. The
     // post-filter sees the original runs and projection sees the survivors.
     let parent_ids = LazyCell::new(|| {
@@ -1417,7 +1416,7 @@ fn finish_unnest_virtual_row(
             .to_mask_fill_null_false(exec_ctx)?;
         let surv = post_mask.true_count();
         if surv == 0 {
-            return Ok(DecodedOutput::Empty);
+            return Ok(None);
         }
         if surv < virtual_row.len() {
             let (filtered, new_ends, run_keep_mask) = filter_virtual_row_preserving_run_end(
@@ -1476,9 +1475,9 @@ fn finish_unnest_virtual_row(
     };
 
     if out_arr.is_empty() {
-        Ok(DecodedOutput::Empty)
+        Ok(None)
     } else {
-        Ok(DecodedOutput::Project(out_arr))
+        Ok(Some(out_arr))
     }
 }
 
@@ -1770,7 +1769,7 @@ pub(crate) fn execute_unnest_on_decoded_batch(
     parent_base: u64,
     runtime: &LeaseRuntime,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<DecodedOutput> {
+) -> VortexResult<Option<ArrayRef>> {
     let (Some(spec), Some(cu)) = (
         runtime.bindings.blueprint.unnest_spec().cloned(),
         runtime.bindings.blueprint.compiled_unnest().cloned(),
@@ -1782,7 +1781,7 @@ pub(crate) fn execute_unnest_on_decoded_batch(
 
     let m = decoded.len();
     if m == 0 {
-        return Ok(DecodedOutput::Empty);
+        return Ok(None);
     }
 
     let (list_arr, ancestor_valid_bits) =
@@ -1921,7 +1920,7 @@ pub(crate) fn execute_unnest_on_decoded_batch(
     }
 
     if cum_rows == 0 {
-        return Ok(DecodedOutput::Empty);
+        return Ok(None);
     }
     let total_len = usize::try_from(cum_rows)
         .map_err(|_| vortex_err!("unnested row count {cum_rows} exceeds usize"))?;

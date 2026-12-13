@@ -314,7 +314,7 @@ impl Worker {
                 .context
                 .placement
                 .check_discovery(&visit.plan, files)?;
-            visit.context.grant = None;
+            visit.context.resources.file = None;
             visit.plan = files.clone();
             self.bind_placement(&mut visit.context, visit.selection.is_some(), &visit.plan)?;
             self.shared.frontier.publish(visit, None);

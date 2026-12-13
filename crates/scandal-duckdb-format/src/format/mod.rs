@@ -225,7 +225,7 @@ fn falsifies(
 
 impl LazyNode for DuckDbFile {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn is_reusable_metadata(&self) -> bool {

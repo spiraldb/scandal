@@ -333,7 +333,7 @@ struct SummarizableLazyNode {
 
 impl LazyNode for SummarizableLazyNode {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn row_count(&self) -> u64 {

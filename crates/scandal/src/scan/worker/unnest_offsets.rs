@@ -6,6 +6,95 @@ use super::*;
 use crate::compile::evidence::CompiledProof;
 
 impl Worker {
+    /// Publishing a parent interval is separate from consuming a physical
+    /// page. A single parent may span several pages in either direction.
+    pub(super) fn complete_unnest_page(
+        &mut self,
+        mut state: LeaseState,
+        target: super::unnest::UnnestListTarget,
+        next_offsets: super::unnest::UnnestOffsetsPlan,
+        page: Option<ArrayRef>,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if self.shared.cancelled.load(Ordering::Acquire) || self.shared.output.is_done() {
+            return Ok(None);
+        }
+        let reverse = self.shared.output.is_reverse_rows();
+        if self.planner.has_any_dynamic_conjunct() {
+            state.unnest_resume = Some(next_offsets.resume_point(reverse));
+        }
+        let mut ready = None;
+        let mut limited = None;
+        if let Some(ob) = self.shared.output.order_buffer().cloned() {
+            let rows = state.lease.row_range();
+            let remaining = state.remaining_delivery();
+            let boundary = next_offsets
+                .next_parent_offset(reverse, rows.end - rows.start)
+                .map(|offset| rows.start + offset)
+                .filter(|&end| remaining.start < end && end < remaining.end);
+            let at_head = remaining.start == ob.next_expected_row();
+            if let Some(arr) = page {
+                if boundary.is_none()
+                    && at_head
+                    && !self.shared.output.has_row_limit()
+                    && state.pending_unnest_subpages.is_empty()
+                {
+                    // The head may stream a split parent without advancing its
+                    // delivery position until the final slice is known.
+                    ready = Some(self.in_delivery_order(arr)?);
+                } else {
+                    state.pending_unnest_subpages.push(arr);
+                }
+            }
+            if let Some(end) = boundary {
+                let chunks = mem::take(&mut state.pending_unnest_subpages);
+                if chunks.is_empty() {
+                    self.shared.output.mark_pruned(remaining.start..end);
+                } else {
+                    let combined = LeaseState::combine_unnest_pages(chunks, reverse)?;
+                    self.stage_folded_batch(remaining.start..end, combined)?;
+                }
+                state.commit_parents(end);
+            } else if at_head
+                && ob.row_limit().initial_limit().is_some_and(|limit| {
+                    state
+                        .pending_unnest_subpages
+                        .iter()
+                        .map(|arr| arr.len() as u64)
+                        .sum::<u64>()
+                        >= limit
+                })
+            {
+                self.finish_terminal_empty_unnest(state)?;
+                return self.try_pop_ordered_batch();
+            }
+        } else if let Some(arr) = page {
+            if self.shared.output.has_row_limit() {
+                self.stage_emitted_chunks(arr, None)?;
+                limited = self.pop_ready_batch()?;
+            } else {
+                ready = Some(arr);
+            }
+        }
+
+        if !self.shared.output.is_done() {
+            self.after_unnest_offsets_resolved(state, target, next_offsets, &ReadBuffers::empty())?;
+            if !self.has_ready_unlock() {
+                self.flush_io_if_dirty();
+            }
+        }
+        if let Some(arr) = ready {
+            if self.ready_batches.is_empty() && arr.len() <= self.unnest_chunk_max_rows() {
+                return Ok(Some(arr));
+            }
+            self.stage_emitted_chunks(arr, None)?;
+            return self.pop_ready_batch();
+        }
+        if limited.is_some() {
+            return Ok(limited);
+        }
+        self.try_pop_ordered_batch()
+    }
+
     pub(super) fn start_unnest_offsets_phase(
         &mut self,
         state: LeaseState,
@@ -39,7 +128,7 @@ impl Worker {
         bufs: ReadBuffers,
     ) -> VortexResult<()> {
         let est_bytes = bufs.total_bytes();
-        let work = ComputeWork::new(
+        let work = ReadyCompute::new(
             true,
             self.lease_runtime(),
             state,
@@ -58,8 +147,7 @@ impl Worker {
             let chunks = mem::take(&mut state.pending_unnest_subpages);
             let batch =
                 LeaseState::combine_unnest_pages(chunks, self.shared.output.is_reverse_rows())?;
-            let span_guard = state.span_guard.take();
-            return self.stage_folded_batch(state.lease.row_range(), span_guard, batch);
+            return self.stage_folded_batch(state.remaining_delivery(), batch);
         }
         self.prune_lease(state);
         Ok(())
@@ -190,7 +278,7 @@ impl Worker {
         // Resume remaining pages through compute completion so a run of
         // immediately available proofs consumes bounded worker turns.
         if elem_rows.is_empty() {
-            let work = ComputeWork::new(
+            let work = ReadyCompute::new(
                 true,
                 self.lease_runtime(),
                 state,

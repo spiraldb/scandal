@@ -268,7 +268,8 @@ pub(crate) fn execute_decode_lease(
             runtime.row_idx_base(&state.lease),
             runtime,
             exec_ctx,
-        ),
+        )
+        .map(|arr| arr.map_or(DecodedOutput::Empty, DecodedOutput::Project)),
         Emit::Aggregate(_) => {
             vortex_bail!("Unexpected Emit::Aggregate in non-aggregate decode_lease")
         }

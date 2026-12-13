@@ -52,6 +52,13 @@ pub(in crate::scan) struct Work {
 }
 
 impl Work {
+    /// Latch the first cause before closing admission and waking peers.
+    pub(in crate::scan) fn fail(&self, err: VortexError) -> VortexError {
+        let cause = self.failure.get_or_init(|| err).clone();
+        self.cancel();
+        cause
+    }
+
     pub(in crate::scan) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.telemetry.mark_cancelled_early();

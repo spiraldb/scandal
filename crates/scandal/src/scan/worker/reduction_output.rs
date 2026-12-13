@@ -5,7 +5,6 @@ use super::*;
 use crate::scan::agg::SelectorScratch;
 use crate::scan::compute::PendingResultCacheMeta;
 use crate::scan::frontier::SourcePosition;
-use crate::sync::SpanGuard;
 
 pub(super) enum ReductionOutput {
     Accumulate,
@@ -37,27 +36,21 @@ type CacheWrite = Option<(PendingResultCacheMeta, u64)>;
 impl Worker {
     // Sequential prefixes move exclusively through FoldOwner. Independent
     // contributions travel with the same handoff as unfinished operations.
-    pub(super) fn retire_partial(&mut self) -> Option<RetiredFold> {
+    pub(super) fn retire_partial(&mut self) -> Option<ScanAggState> {
         match self.fold_turn {
-            FoldTurn::Independent { outstanding, .. } if outstanding != 0 => {
-                Some(RetiredFold::Abandoned)
-            }
             FoldTurn::Independent {
                 contributed: true, ..
             }
             | FoldTurn::Finished { contributed: true }
                 if self.reduction.window().is_none() =>
             {
-                Some(RetiredFold::Partial(std::mem::take(&mut self.agg_state)))
+                Some(std::mem::take(&mut self.agg_state))
             }
             _ => None,
         }
     }
 
-    pub(super) fn resume_partial(&mut self, fold: RetiredFold) -> VortexResult<()> {
-        let RetiredFold::Partial(mut partial) = fold else {
-            vortex_error::vortex_bail!("Aggregate worker retired with outstanding computation");
-        };
+    pub(super) fn resume_partial(&mut self, mut partial: ScanAggState) -> VortexResult<()> {
         self.agg_state.merge_from(&mut partial)?;
         self.fold_turn.contributed();
         Ok(())
@@ -106,15 +99,5 @@ impl Worker {
             self.push_ready_batch(batch);
         }
         Ok(())
-    }
-
-    pub(super) fn retire_aggregate(
-        &self,
-        rows: Range<u64>,
-        guard: Option<SpanGuard<DeliveryBatch>>,
-    ) {
-        if guard.is_none() {
-            self.shared.output.mark_pruned(rows);
-        }
     }
 }

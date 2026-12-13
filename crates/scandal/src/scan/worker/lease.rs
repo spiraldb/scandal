@@ -6,12 +6,7 @@ use crate::scan::planner::fields::FieldDemand;
 
 impl Worker {
     pub(super) fn prune_lease(&self, state: LeaseState) {
-        // A guarded range advances ordered output when its guard drops.
-        if let Some(guard) = state.span_guard {
-            drop(guard);
-        } else {
-            self.shared.output.mark_pruned(state.lease.row_range());
-        }
+        self.shared.output.mark_pruned(state.remaining_delivery());
     }
 
     pub(super) fn start_payload(
@@ -41,10 +36,6 @@ impl Worker {
         }
         let mut state = LeaseState::new(lease, satisfaction);
         state.pending_result_cache = cache;
-        if let Some(ob) = self.shared.output.order_buffer() {
-            state.span_guard = Some(ob.guard(state.lease.row_range()));
-        }
-
         if !state.lease.lease_evidence.aggregates.shared() {
             // A full-query tuple would count previously folded slots twice.
             state.pending_result_cache = None;

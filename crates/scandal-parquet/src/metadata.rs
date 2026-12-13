@@ -1062,7 +1062,7 @@ impl ParquetLazyFileNode {
 
 impl LazyNode for ParquetLazyFileNode {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn has_exact_row_count(&self) -> bool {

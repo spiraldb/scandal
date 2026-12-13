@@ -406,7 +406,7 @@ struct Manifest(Arc<Plan>);
 
 impl LazyNode for Manifest {
     fn layout(&self) -> crate::plan::LazyLayout<'_> {
-        crate::plan::LazyLayout::Directory(None)
+        crate::plan::LazyLayout::Directory
     }
 
     fn row_count(&self) -> u64 {

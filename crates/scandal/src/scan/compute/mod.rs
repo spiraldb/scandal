@@ -7,6 +7,9 @@
 
 mod decode;
 mod execute;
+mod issued;
+pub(super) use issued::Issuer;
+pub use issued::{ComputeResult, ComputeWork};
 mod fields;
 mod filter;
 mod lease_state;
@@ -26,16 +29,15 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, FieldPath};
-use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::compile::Blueprint;
 use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
 use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId};
-use crate::scan::driver::DeliveryBatch;
-use crate::sync::{SpanGuard, Waiter};
+use crate::sync::Waiter;
 
 use super::frontier::Lease;
 use super::planner::fold::AggregateInputs;
@@ -103,7 +105,8 @@ pub enum DriveStep {
 
 /// Minimal host execution hooks for [`super::Worker::drive`].
 ///
-/// Hosts can bound a turn, submit I/O, or offload [`ComputeWork`] onto a custom CPU/GPU pool.
+/// Hosts can bound a turn or submit I/O. Use [`super::Worker::poll`] and
+/// [`super::Worker::complete`] directly to offload work to a compute pool.
 pub trait WorkerExecutor {
     /// Maximum compute units in one drive call. Dedicated threads can run until
     /// output or a dependency returns control. Cooperative hosts use a finite budget.
@@ -116,13 +119,9 @@ pub trait WorkerExecutor {
     /// is emitted with formable lookahead reads staged.
     fn kick_io(&mut self) {}
 
-    /// Runs a pure-CPU [`ComputeWork`] unit. Defaults to inline execution reusing `exec_ctx`.
-    fn execute_compute(
-        &mut self,
-        work: ComputeWork,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ComputeResult> {
-        work.execute_with(exec_ctx)
+    /// Charge the next inline computation against the host's turn budget.
+    fn before_compute(&mut self) -> VortexResult<()> {
+        Ok(())
     }
 }
 
@@ -144,17 +143,14 @@ pub(super) struct ComputeWorkInner {
     pub(super) kind: ComputeKind,
 }
 
-/// Concrete, `Send`, zero-I/O CPU work unit emitted by [`super::Worker::poll`].
-///
-/// Internal stages (filter evaluation, dict pushdown, dynamic filter, list offset compaction,
-/// terminal projection/aggregate decode) stay private inside `scandal`.
-pub struct ComputeWork {
+/// Unissued work can be queued, revalidated, handed off or stolen.
+pub(crate) struct ReadyCompute {
     unlocks_io: bool,
     row_start: u64,
     pub(super) inner: ComputeTask,
 }
 
-impl fmt::Debug for ComputeWork {
+impl fmt::Debug for ReadyCompute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ComputeWork")
             .field("unlocks_io", &self.unlocks_io)
@@ -163,7 +159,7 @@ impl fmt::Debug for ComputeWork {
     }
 }
 
-impl ComputeWork {
+impl ReadyCompute {
     #[inline]
     pub(crate) fn new(
         unlocks_io: bool,
@@ -201,16 +197,9 @@ impl ComputeWork {
     }
 }
 
-/// Opaque result returned by [`ComputeWork::execute`] and consumed by [`super::Worker::complete`].
-pub struct ComputeResult {
+pub(super) struct Computed {
     pub(super) grant: Option<super::frontier::LazyScoutPermit>,
     pub(crate) outcome: Box<ComputeOutcome>,
-}
-
-impl fmt::Debug for ComputeResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ComputeResult").finish_non_exhaustive()
-    }
 }
 
 /// Per-dispatch snapshot. Dynamic generations must follow the work even when stolen.
@@ -369,11 +358,10 @@ pub(crate) enum DecodedOutput {
 pub(crate) enum ComputeOutcome {
     Partial {
         batch: ArrayRef,
-        next: Option<(ComputeWork, usize)>,
+        next: Option<(ReadyCompute, usize)>,
     },
     Pruned {
         row_range: Range<u64>,
-        span_guard: Option<SpanGuard<DeliveryBatch>>,
         kv_empty_filter: Option<PendingResultCacheMeta>,
         result_cache: Option<PendingResultCacheMeta>,
     },
@@ -424,21 +412,14 @@ pub(crate) enum ComputeOutcome {
         final_plan: UnnestFinalPlan,
         bufs: ReadBuffers,
     },
-    UnnestPageContinue {
+    UnnestPage {
         state: LeaseState,
         target: UnnestListTarget,
         next_offsets: UnnestOffsetsPlan,
-    },
-    UnnestPageDecoded {
-        state: LeaseState,
-        target: UnnestListTarget,
-        next_offsets: UnnestOffsetsPlan,
-        next_uncompleted_parent: Option<u64>,
-        output: DecodedOutput,
+        output: Option<ArrayRef>,
     },
     Decoded {
         row_range: Range<u64>,
-        span_guard: Option<SpanGuard<DeliveryBatch>>,
         output: DecodedOutput,
         result_cache: Option<PendingResultCacheMeta>,
     },

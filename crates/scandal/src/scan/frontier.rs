@@ -139,7 +139,7 @@ impl Visit {
     }
 
     fn needs_grant(&self) -> bool {
-        self.context.grant.is_none() && self.plan.requires_file_grant()
+        self.context.resources.file.is_none() && self.plan.requires_file_grant()
     }
 
     pub(crate) fn rows(&self) -> Cow<'_, RowSet> {
@@ -323,7 +323,7 @@ impl Frontier {
     }
 
     pub(crate) fn retry_open(&self, mut work: Visit) {
-        work.context.grant = None;
+        work.context.resources.file = None;
         self.queue(work, RegionStep::RetryOpen, None);
     }
 
@@ -338,7 +338,7 @@ impl Frontier {
         }
         // A live grant must never wait behind a visit needing that grant.
         // When multiple grants exist, prefer completed opens to retries.
-        let admitted = work.context.grant.is_some();
+        let admitted = work.context.resources.file.is_some();
         let selected =
             work.selection.is_some() && (self.lazy_scout_limit() == usize::MAX || !needs_grant);
         let entry = ReadyVisit {
@@ -377,7 +377,7 @@ impl Frontier {
                         .rev()
                         .take(PriorityOrder::WINDOW)
                         .take_while(|other| {
-                            other.work.context.grant.is_none()
+                            other.work.context.resources.file.is_none()
                                 && other
                                     .rank
                                     .as_ref()
@@ -459,7 +459,7 @@ impl Frontier {
         let permit = self.reserve(visit.needs_grant, false)?;
         let mut work = queue.pop_front()?.work;
         if let Some(grant) = permit {
-            work.context.grant = Some(grant);
+            work.context.resources.file = Some(grant);
         }
         Some((work, self.hold(&mut state)))
     }
@@ -680,7 +680,7 @@ mod tests {
 
     impl LazyNode for DummyLazyFile {
         fn layout(&self) -> LazyLayout<'_> {
-            LazyLayout::File
+            LazyLayout::Opaque
         }
 
         fn visit_summary(&self, _: &AggRequest, _: usize) -> Option<Scalar> {
@@ -749,7 +749,10 @@ mod tests {
                 })));
                 let context = RegionContext {
                     placement: Placement::root(start, crate::plan::RowDomain::Exact(16), false),
-                    grant: frontier.reserve(true, false).unwrap(),
+                    resources: super::admission::RegionResources {
+                        file: frontier.reserve(true, false).unwrap(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 };
                 frontier.publish(

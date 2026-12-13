@@ -98,7 +98,7 @@ struct Directory(Arc<Plan>);
 
 impl LazyNode for Directory {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Directory(Some(&self.0))
+        LazyLayout::ResidentDirectory(&self.0)
     }
 
     fn row_count(&self) -> u64 {

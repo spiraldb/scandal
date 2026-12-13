@@ -213,7 +213,7 @@ struct WindowedFile {
 
 impl LazyNode for WindowedFile {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn has_exact_row_count(&self) -> bool {

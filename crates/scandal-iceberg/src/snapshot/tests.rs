@@ -1,14 +1,24 @@
 use std::sync::Arc;
 
+use bytes::Bytes;
 use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
-use scandal::io::{IoLimits, IoScheduler};
+use scandal::io::{
+    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectSpec, Priority,
+    ReadResult, ReadTarget,
+};
 use scandal::plan::{
     ConstantLeaf, IoCx, LazyNode, Plan, PreloadedDeletes, RowSequence, RowSet, bound,
 };
+use scandal::plan::{EvalCx, LeafNode, ReadBuffers};
+use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
 use scandal::split::WindowedPlan;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
+use vortex_array::{ArrayRef, IntoArray};
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{DataFileEntry, IcebergSnapshotNode, ManifestContent};
@@ -76,5 +86,119 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
     let all = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)))
         .into_request(scandal::compile::EvidenceEvaluator::default_session());
     assert_eq!(snapshot.expand(&all, &mut io).await?.row_count(), 8);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct PayloadByte(ReadTarget, DType);
+
+impl LeafNode for PayloadByte {
+    fn row_count(&self) -> u64 {
+        1
+    }
+    fn dtype(&self) -> &DType {
+        &self.1
+    }
+    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
+        out.push(IoRequest {
+            request_id: IoRequestId(0),
+            target: self.0,
+            intent: IoIntent::Fetch(Priority::Demand),
+        });
+    }
+    fn decode(&self, _: &RowSet, bufs: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+        let Some(buf) = bufs.get(&self.0) else {
+            vortex_bail!("missing snapshot payload")
+        };
+        Ok(PrimitiveArray::from_iter([buf.as_host()[0]]).into_array())
+    }
+}
+
+#[test]
+fn snapshot_grant_covers_payload_until_retirement_or_cancel() -> VortexResult<()> {
+    for cancel in [false, true] {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
+        let objects =
+            ["mem://a", "mem://b"].map(|name| scheduler.register(ObjectSpec::nvme(name, Some(1))));
+        let snapshots = objects.map(|object| {
+            let target = ReadTarget::new(object, ByteRead::range(0, 1));
+            let file = DataFileEntry {
+                row_count: 1,
+                min_key: None,
+                max_key: None,
+                delete_source: None,
+                data_plan: Arc::new(Plan::Leaf(Arc::new(PayloadByte(target, dtype.clone())))),
+            };
+            Arc::new(Plan::Lazy(Arc::new(IcebergSnapshotNode::new(
+                dtype.clone(),
+                vec![ManifestContent::Data],
+                vec![file],
+            ))))
+        });
+        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        let scan = Scan::builder_with_scheduler(
+            Plan::from_partitions(dtype, snapshots.into()),
+            spec,
+            Arc::clone(&scheduler),
+            OrderMode::Unordered,
+        )?
+        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+        .start();
+        let mut workers = [scan.worker(), scan.worker()];
+        let mut seen = Vec::new();
+        let mut rows = 0;
+        for _ in 0..2 {
+            let mut pending = Vec::new();
+            for turn in 0..16 {
+                for worker in &mut workers {
+                    if let Progress::Batch(batch) = worker.step()? {
+                        rows += batch.len();
+                    }
+                }
+                if turn == 4 {
+                    workers[0] = scan.worker();
+                }
+                let mut reads = Vec::new();
+                scheduler.take_reads(2, &mut reads);
+                pending.extend(reads);
+            }
+            assert_eq!(pending.len(), 1);
+            assert_eq!(scan.admission().active_file_count, 1);
+            let read = &pending[0];
+            assert!(objects.contains(&read.object) && !seen.contains(&read.object));
+            seen.push(read.object);
+            if cancel {
+                scan.cancel();
+                for worker in &mut workers {
+                    assert!(matches!(worker.step()?, Progress::Done));
+                }
+                assert_eq!(scan.admission().active_file_count, 0);
+            }
+            scheduler.complete(
+                read.id,
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::from(Bytes::from_static(&[7]))),
+                    None,
+                )),
+            );
+            if cancel {
+                break;
+            }
+        }
+        for _ in 0..16 {
+            for worker in &mut workers {
+                if let Progress::Batch(batch) = worker.step()? {
+                    rows += batch.len();
+                }
+            }
+        }
+        let mut extra = Vec::new();
+        scheduler.take_reads(2, &mut extra);
+        assert!(extra.is_empty());
+        assert_eq!(rows, if cancel { 0 } else { 2 });
+        assert_eq!(scan.admission().active_file_count, 0);
+        assert!(scan.is_exhausted());
+    }
     Ok(())
 }

@@ -398,7 +398,7 @@ impl Worker {
             if let Some(rc) = state.pending_result_cache.take() {
                 self.maybe_enqueue_array_result_cache(rc, &batch);
             }
-            self.stage_folded_batch(lease.row_range(), state.span_guard.take(), batch)?;
+            self.stage_folded_batch(lease.row_range(), batch)?;
             return Ok(true);
         }
         state.pending_result_cache = None;

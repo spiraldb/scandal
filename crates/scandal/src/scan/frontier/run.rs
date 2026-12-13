@@ -83,7 +83,7 @@ pub struct PartitionRun {
     window: Option<Box<RankedWindow>>,
     selection: Option<Arc<Selection>>,
     pub(super) retained_evidence: RegionContext,
-    pub(super) grant: Option<Arc<Mutex<admission::RunGrant>>>,
+    pub(super) claims: Option<Arc<Mutex<admission::RunClaims>>>,
 }
 
 impl PartitionRun {
@@ -131,7 +131,7 @@ impl PartitionRun {
             window: None,
             selection: None,
             retained_evidence: context,
-            grant: None,
+            claims: None,
         }
     }
 
@@ -155,7 +155,7 @@ impl PartitionRun {
                 .with_selection(lease.live_rows.clone(), lease.has_opaque_deletes)?;
             let run = run.rank_window(Some(order), Some(hints), WindowStage::Initial);
             if run.ranked() {
-                return Ok(Some(run.share_grant()));
+                return Ok(Some(run.share_resources()));
             }
         }
         Ok(None)
@@ -164,7 +164,7 @@ impl PartitionRun {
     pub(crate) fn bind_region(mut self, priority: Option<&PriorityOrder>) -> Self {
         let hints = self.retained_evidence.hints.take();
         self.rank_window(priority, hints, WindowStage::Initial)
-            .share_grant()
+            .share_resources()
     }
 
     fn rank_window(
@@ -228,7 +228,7 @@ impl PartitionRun {
         self.window.is_some()
     }
 
-    pub(super) fn grant_count(&self) -> usize {
+    pub(super) fn claim_count(&self) -> usize {
         self.cursor.remaining() + self.window.as_ref().map_or(0, |w| w.tail.len())
     }
 
@@ -260,7 +260,7 @@ impl PartitionRun {
             selection: self.selection.clone(),
             satisfaction: self.satisfaction.clone(),
             retained_evidence: self.retained_evidence.clone(),
-            grant: self.grant.clone(),
+            claims: self.claims.clone(),
             ..*self
         }
     }
@@ -484,6 +484,9 @@ impl PartitionRun {
         // invalid span unclaimed so only a required visit reports it.
         let span = sequence.known_span(physical).ok()?;
         let placement = self.placement().child(span).ok()?;
+        if placement.count() == Some(0) {
+            return None;
+        }
         if node.has_exact_row_count()
             && placement
                 .count()

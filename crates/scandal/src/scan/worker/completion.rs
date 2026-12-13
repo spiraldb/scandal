@@ -35,6 +35,7 @@ impl Worker {
                                 &mut active_rows,
                                 &mut state.satisfaction,
                             ) {
+                                self.prune_lease(state);
                                 return Ok(true);
                             }
                         }

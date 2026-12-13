@@ -153,7 +153,7 @@ impl OutputControl {
     #[inline]
     pub(crate) fn mark_pruned(&self, row_range: Range<u64>) {
         if let Self::RowOrdered { buffer, .. } = self {
-            drop(buffer.guard(row_range));
+            buffer.guard(row_range).emit_empty();
         }
     }
 }
@@ -417,6 +417,8 @@ impl Scan {
 
     /// Returns `true` when the scan is cancelled or has no queued frontier items, active scouts,
     /// unclaimed `PartitionRun` chunks, or stealable worker slots.
+    /// This queue snapshot excludes private worker state and host computations.
+    /// Drive participating workers to completion before collecting results.
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
         self.is_cancelled()

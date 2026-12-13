@@ -44,7 +44,7 @@ struct Footer {
 
 impl LazyNode for Footer {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn is_reusable_metadata(&self) -> bool {
@@ -123,7 +123,7 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
         .now_or_never()
         .expect("resident footer")?;
     assert_eq!(footer.expansions.load(Ordering::Relaxed), 0);
-    assert!(matches!(opened.layout(), crate::plan::LazyLayout::File));
+    assert!(matches!(opened.layout(), crate::plan::LazyLayout::Opaque));
     assert_eq!(opened.dtype(), &table);
     let filter = eq(col("a"), lit(8_i64)).bind(&table)?;
     let request = ScanSpec::new(Arc::new(Blueprint::project_all(&table, Some(filter)))).with_needs(

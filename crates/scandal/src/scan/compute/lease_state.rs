@@ -15,10 +15,8 @@ use crate::plan::{
     ColMask, Field, FieldId, FieldMask, FieldMaskOps, LeafNode, NestedNode, PinnedArcKey, Plan,
     ReadBuffers, RowSet, ShareId,
 };
-use crate::scan::driver::DeliveryBatch;
 use crate::scan::frontier::{Lease, SatisfactionVec};
 use crate::scan::unnest::UnnestResume;
-use crate::sync::SpanGuard;
 
 use super::SelectionState;
 use super::fields::ProjectedFields;
@@ -260,7 +258,9 @@ pub(crate) struct LeaseState {
     pub(crate) lease: Lease,
     pub(crate) aggregate_inputs: Option<Box<super::AggregateInputs>>,
     pub(crate) satisfaction: SatisfactionVec,
-    pub(crate) span_guard: Option<SpanGuard<DeliveryBatch>>,
+    /// Only paged UNNEST can publish a prefix before the lease finishes.
+    /// Delivery order can be the reverse of physical parent order.
+    delivered_parents: u64,
     pub(crate) selection: SelectionState,
     pub(crate) evaluated_col_evidence: FxHashSet<(usize, FieldPath, u64)>,
     pub(crate) unnest_resume: Option<UnnestResume>,
@@ -281,12 +281,24 @@ pub(crate) struct LeaseState {
 }
 
 impl LeaseState {
+    pub(crate) fn remaining_delivery(&self) -> std::ops::Range<u64> {
+        let rows = self.lease.row_range();
+        debug_assert!(self.delivered_parents <= rows.end - rows.start);
+        rows.start + self.delivered_parents..rows.end
+    }
+
+    pub(crate) fn commit_parents(&mut self, end: u64) {
+        let remaining = self.remaining_delivery();
+        debug_assert!(end > remaining.start && end < remaining.end);
+        self.delivered_parents = end - self.lease.row_range().start;
+    }
+
     #[must_use]
     pub(crate) fn new(lease: Lease, satisfaction: SatisfactionVec) -> Self {
         Self {
             lease,
             satisfaction,
-            span_guard: None,
+            delivered_parents: 0,
             selection: SelectionState::default(),
             evaluated_col_evidence: FxHashSet::default(),
             unnest_resume: None,

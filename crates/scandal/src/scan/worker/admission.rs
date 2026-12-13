@@ -103,9 +103,9 @@ impl Worker {
             };
             self.advance_window(&claim.run);
             let task = self.open_metadata(Arc::clone(&claim.node), true);
-            let context = claim
-                .run
-                .child_context(claim.physical, claim.placement, claim.grant);
+            let mut context = claim.run.child_context(claim.physical, claim.placement);
+            debug_assert!(context.resources.file.is_none());
+            context.resources.file = claim.grant;
             let visit = Visit::whole(
                 Arc::new(Plan::Lazy(claim.node)),
                 claim.run.satisfaction.clone(),
@@ -160,10 +160,9 @@ impl Worker {
         };
         self.advance_window(run);
         let child = run.child(i)?;
-        let provisional = permit.is_some();
-        let mut context = run.child_context(child.physical, child.placement, permit);
-        let mut satisfaction = run.satisfaction.clone();
-        let mut selection = child.selection(&mut context, &mut satisfaction)?;
+        // A provisional reservation belongs to the claim until the physical
+        // boundary is known. The run can only supply an inherited grant.
+        let mut context = run.child_context(child.physical, child.placement);
         if self.shared.output.order_buffer().is_some() {
             let mut next = child.placement.delivery().end;
             if let Some(gap) = run.gap_after(i) {
@@ -173,6 +172,13 @@ impl Worker {
             }
             self.shared.frontier.advance_prefix(run, next);
         }
+        // Exact empty seams retire the ordinal. An estimate of zero
+        // remains discoverable, including below a known nonempty seam.
+        if child.placement.count() == Some(0) {
+            return Ok(true);
+        }
+        let mut satisfaction = run.satisfaction.clone();
+        let mut selection = child.selection(&mut context, &mut satisfaction)?;
         if !self.recheck_region(&mut context, &mut selection)? {
             self.shared.output.mark_pruned(child.placement.delivery());
             return Ok(true);
@@ -190,8 +196,11 @@ impl Worker {
         });
         let plan = child.materialize(query.as_deref())?;
         self.bind_placement(&mut context, selection.is_some(), &plan)?;
-        if provisional && !plan.requires_file_grant() {
-            context.grant = None;
+        if let Some(grant) = permit
+            && plan.requires_file_grant()
+        {
+            debug_assert!(context.resources.file.is_none());
+            context.resources.file = Some(grant);
         }
         self.advance_visit(
             Visit {

@@ -71,9 +71,9 @@ impl Worker {
                             // its children, even a singleton behind a mask.
                             if matches!(
                                 visit.plan.lazy_layout(),
-                                Some(crate::plan::LazyLayout::Directory(_))
+                                Some(crate::plan::LazyLayout::Directory)
                             ) {
-                                visit.context.grant = None;
+                                visit.context.resources.file = None;
                             }
                             Ok(plan)
                         });
@@ -211,7 +211,7 @@ impl Worker {
                         active_rows
                     };
                     if next_active.is_empty() {
-                        let _ = state.span_guard.take();
+                        self.prune_lease(state);
                         return Ok(true);
                     }
                     if self.revalidate_satisfaction(&mut state.satisfaction) {

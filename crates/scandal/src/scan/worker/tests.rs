@@ -436,7 +436,7 @@ struct EphemeralDictLazyNode {
 
 impl LazyNode for EphemeralDictLazyNode {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn has_exact_row_count(&self) -> bool {
@@ -569,7 +569,7 @@ struct IoBlockingLazy {
 
 impl LazyNode for IoBlockingLazy {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn row_count(&self) -> u64 {
@@ -1092,7 +1092,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
 
     impl LazyNode for LazyFile {
         fn layout(&self) -> LazyLayout<'_> {
-            LazyLayout::File
+            LazyLayout::Opaque
         }
 
         fn row_count(&self) -> u64 {
@@ -2313,7 +2313,7 @@ struct QueryRecordingLazyFile {
 
 impl LazyNode for QueryRecordingLazyFile {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn has_exact_row_count(&self) -> bool {
@@ -6498,6 +6498,7 @@ fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexRes
 mod aggregate_order;
 mod boundaries;
 mod deferred;
+mod offload;
 mod partitions;
 mod preclaim;
 mod ranked;

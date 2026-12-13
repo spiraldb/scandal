@@ -374,7 +374,7 @@ struct File {
 
 impl LazyNode for File {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn has_exact_row_count(&self) -> bool {
@@ -570,7 +570,7 @@ struct Unopened;
 
 impl LazyNode for Unopened {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn row_count(&self) -> u64 {

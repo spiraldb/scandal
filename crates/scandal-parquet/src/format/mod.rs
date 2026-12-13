@@ -166,7 +166,7 @@ impl ParquetFile {
 
 impl LazyNode for ParquetFile {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn is_reusable_metadata(&self) -> bool {

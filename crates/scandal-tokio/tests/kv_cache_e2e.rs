@@ -785,7 +785,7 @@ mod kv_cache_e2e_suite {
 
     impl LazyNode for CountingLazyNode {
         fn layout(&self) -> LazyLayout<'_> {
-            LazyLayout::File
+            LazyLayout::Opaque
         }
 
         fn row_count(&self) -> u64 {

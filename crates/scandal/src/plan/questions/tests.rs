@@ -19,7 +19,7 @@ struct File(RowDomain, ZoneAnswers);
 
 impl LazyNode for File {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn row_count(&self) -> u64 {

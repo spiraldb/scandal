@@ -69,7 +69,7 @@ impl Worker {
             return offer;
         }
         let mut requests = Vec::new();
-        let mut can_overlap = context.speculative.is_none();
+        let mut can_overlap = context.resources.speculative.is_none();
         let (mut data, columns) = match input {
             FilterInput::Root(_, columns) => (plan, columns),
             FilterInput::Field { data, can_race } => {

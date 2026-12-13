@@ -63,10 +63,7 @@ impl Plan {
         match self {
             Self::RowSequence(seq) => seq.may_open_files(),
             Self::Deleted { data, .. } | Self::Indexed { data, .. } => data.may_open_files(),
-            Self::Lazy(node) => match node.layout() {
-                LazyLayout::Directory(Some(files)) => files.may_open_files(),
-                layout => layout.needs_grant(),
-            },
+            Self::Lazy(node) => node.layout().needs_grant(),
             _ => false,
         }
     }

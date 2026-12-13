@@ -725,7 +725,7 @@ impl VortexLazyTableFile {
 
 impl LazyNode for VortexLazyTableFile {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn has_exact_row_count(&self) -> bool {

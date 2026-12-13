@@ -29,19 +29,17 @@ impl Worker {
     /// A resident directory is available before any projection. Its
     /// descriptors must describe the same input as the parent.
     pub(super) fn directory(node: &dyn LazyNode) -> VortexResult<Option<&Arc<Plan>>> {
-        let LazyLayout::Directory(layout) = node.layout() else {
+        let LazyLayout::ResidentDirectory(files) = node.layout() else {
             return Ok(None);
         };
-        if let Some(files) = layout
-            && files.dtype() != node.dtype()
-        {
+        if files.dtype() != node.dtype() {
             vortex_bail!(
                 "directory changed its declared type from {} to {}",
                 node.dtype(),
                 files.dtype()
             );
         }
-        Ok(layout)
+        Ok(Some(files))
     }
 
     pub(super) fn open_metadata(
@@ -72,9 +70,7 @@ impl Worker {
                             file.dtype()
                         );
                     }
-                    if !matches!(file.layout(), LazyLayout::File | LazyLayout::InFile) {
-                        vortex_bail!("metadata discovery must return the opened file");
-                    }
+                    file.layout().validate_opened()?;
                     Ok(Arc::new(Plan::Lazy(file)))
                 })
             },
@@ -264,7 +260,7 @@ impl Worker {
 
     pub(super) fn queue_decode(&mut self, state: LeaseState, bufs: ReadBuffers, kind: ComputeKind) {
         let est_bytes = bufs.total_bytes();
-        let work = ComputeWork::new(false, self.lease_runtime(), state, bufs, kind);
+        let work = ReadyCompute::new(false, self.lease_runtime(), state, bufs, kind);
         self.push_ready_compute(work, est_bytes);
     }
 }

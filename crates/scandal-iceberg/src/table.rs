@@ -72,7 +72,7 @@ impl IcebergTable {
 
 impl LazyNode for IcebergTable {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Directory(Some(&self.files))
+        LazyLayout::ResidentDirectory(&self.files)
     }
 
     fn has_exact_row_count(&self) -> bool {

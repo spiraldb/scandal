@@ -36,7 +36,9 @@ pub struct ScanOptions {
     pub evidence_policy: EvidencePolicy,
     /// Optional shared sans-IO KV cache (`None` default, zero overhead when disabled).
     pub kv_cache: Option<Arc<ScanKvCache>>,
-    /// Maximum number of concurrent `Plan::Lazy` scouts per worker (`1` default).
+    /// Per-worker target for concurrent lazy opens (one by default).
+    /// An inherited tail cannot block progress on the next required row.
+    /// Use the scan-wide file limit for a hard bound across handoffs.
     ///
     /// Increasing this value allows high-RTT object stores to overlap metadata opens across
     /// multiple lazy files/partitions simultaneously.
@@ -141,7 +143,7 @@ impl ScanOptions {
         self
     }
 
-    /// Sets the maximum number of concurrent `Plan::Lazy` scouts per worker (`>= 1`, default `1`).
+    /// Sets the per-worker target for concurrent lazy opens (`>= 1`, default `1`).
     #[must_use]
     pub const fn with_max_concurrent_lazy_scouts(mut self, max_scouts: usize) -> Self {
         self.max_concurrent_lazy_scouts = if max_scouts == 0 { 1 } else { max_scouts };

@@ -43,7 +43,7 @@ impl Worker {
                 if reduction.residual.is_empty() {
                     let range = visit.context.placement.delivery();
                     if let Some(batch) = reduction.batch {
-                        self.stage_folded_batch(range, None, batch)?;
+                        self.stage_folded_batch(range, batch)?;
                     } else {
                         self.shared.output.mark_pruned(range);
                     }

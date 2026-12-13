@@ -200,12 +200,9 @@ impl UnopenedFile {
         // how to look up an existing identity on the scheduler.
         io.bind_object(object)?;
         let file = format.open(object, io).await?;
-        if !matches!(file.layout(), LazyLayout::File | LazyLayout::InFile) {
-            vortex_bail!(
-                "format did not return an opened file for {}",
-                object.identity.location
-            );
-        }
+        file.layout()
+            .validate_opened()
+            .map_err(|err| vortex_err!("{}: {err}", object.identity.location))?;
         self.schema
             .resolve(&self.dtype, file, keep.map(|keep| (keep, object)))
             .map_err(|err| vortex_err!("{}: {err}", object.identity.location))

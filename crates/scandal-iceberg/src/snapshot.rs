@@ -398,7 +398,9 @@ impl IcebergSnapshotNode {
 
 impl LazyNode for IcebergSnapshotNode {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Directory(None)
+        // This adapter opens all surviving files inside expand_inner.
+        // Retain capacity for the resulting payloads as a single operation.
+        LazyLayout::Opaque
     }
 
     fn has_exact_row_count(&self) -> bool {

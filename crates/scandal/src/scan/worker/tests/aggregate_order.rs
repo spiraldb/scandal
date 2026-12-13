@@ -553,10 +553,12 @@ fn abandoned_compute_cannot_publish_a_truncated_sum() -> VortexResult<()> {
         .chain([checked_sum_scan(vec![singleton(1), singleton(2)])])
     {
         let mut owner = scan.worker();
-        assert!(matches!(owner.poll()?, Step::Compute(_)));
-        drop(owner);
-        assert!(scan.has_unclaimed_work());
-        assert!(scan.unclaimed_work() >= 1);
+        let Step::Compute(work) = owner.poll()? else {
+            panic!("missing computation")
+        };
+        drop(work);
+        assert!(scan.is_cancelled());
+        assert!(owner.poll().is_err());
         assert!(scan.worker().poll().is_err());
         assert!(scan.is_cancelled());
         assert!(!scan.has_unclaimed_work());
@@ -593,11 +595,7 @@ fn final_prefix_remains_available_until_collected() -> VortexResult<()> {
 
 struct RejectCompute;
 impl crate::scan::WorkerExecutor for RejectCompute {
-    fn execute_compute(
-        &mut self,
-        _: crate::scan::ComputeWork,
-        _: &mut ExecutionCtx,
-    ) -> VortexResult<crate::scan::ComputeResult> {
+    fn before_compute(&mut self) -> VortexResult<()> {
         vortex_error::vortex_bail!("injected host failure")
     }
 }

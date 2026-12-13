@@ -111,7 +111,7 @@ struct EstimatedTable(Arc<Plan>, DType);
 
 impl LazyNode for EstimatedTable {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Directory(None)
+        LazyLayout::Opaque
     }
 
     fn row_count(&self) -> u64 {

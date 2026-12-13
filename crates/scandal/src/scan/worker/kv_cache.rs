@@ -547,7 +547,11 @@ impl Worker {
             }
             KvLookupContinuation::LeaseResult { mut state, meta } => {
                 if let Some(bytes) = hit_opt
-                    && self.try_apply_cached_scan_output_lease(&mut state, bytes)?
+                    && self.try_apply_cached_visit(
+                        state.remaining_delivery(),
+                        &state.lease.lease_evidence.position,
+                        bytes,
+                    )?
                 {
                     return Ok(());
                 }
@@ -574,19 +578,14 @@ impl Worker {
                         .unwrap_or(0);
                     self.bindings.ewma.record(c_idx, 0, 100, sel_ppm);
                     if next_rows.is_empty() {
-                        let row_range = state.lease.row_range();
-                        let span_guard = state.span_guard.take();
+                        let row_range = state.remaining_delivery();
                         let result_cache = state.pending_result_cache.take();
                         drop(carried_bufs);
                         drop(state);
                         if let Some(rc) = result_cache {
                             self.maybe_enqueue_empty_result_cache(rc);
                         }
-                        if let Some(guard) = span_guard {
-                            drop(guard);
-                        } else {
-                            self.shared.output.mark_pruned(row_range);
-                        }
+                        self.shared.output.mark_pruned(row_range);
                         return Ok(());
                     }
                     if next_rows.len() < prev_len {
@@ -669,41 +668,7 @@ impl Worker {
         let Ok(arr) = decode_array(bytes, &expected_dt, self.shared.request.session()) else {
             return Ok(false);
         };
-        self.stage_folded_batch(row_range, None, arr)?;
-        Ok(true)
-    }
-
-    fn try_apply_cached_scan_output_lease(
-        &mut self,
-        state: &mut LeaseState,
-        bytes: ByteBuffer,
-    ) -> VortexResult<bool> {
-        if self.planner.request.blueprint().is_aggregate() {
-            let position = state
-                .lease
-                .lease_evidence
-                .position
-                .at_row(state.lease.row_range().start);
-            if !self.try_fold_cached_aggregate(&position, bytes)? {
-                return Ok(false);
-            }
-            if let Some(guard) = state.span_guard.take() {
-                drop(guard);
-            } else {
-                self.shared.output.mark_pruned(state.lease.row_range());
-            }
-            return Ok(true);
-        }
-
-        let Some(expected_dt) = self.planner.request.blueprint().expected_output_dtype() else {
-            return Ok(false);
-        };
-        let Ok(arr) = decode_array(bytes, &expected_dt, self.shared.request.session()) else {
-            return Ok(false);
-        };
-        let span_guard = state.span_guard.take();
-        let row_range = state.lease.row_range();
-        self.stage_folded_batch(row_range, span_guard, arr)?;
+        self.stage_folded_batch(row_range, arr)?;
         Ok(true)
     }
 

@@ -169,7 +169,7 @@ impl IcebergDataFile {
 
 impl LazyNode for IcebergDataFile {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn has_exact_row_count(&self) -> bool {

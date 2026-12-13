@@ -28,7 +28,7 @@ struct Piece {
 
 impl LazyNode for Piece {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn has_exact_row_count(&self) -> bool {
@@ -79,7 +79,7 @@ impl Pieces {
 
 impl LazyNode for Pieces {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Directory(None)
+        LazyLayout::Directory
     }
 
     fn row_count(&self) -> u64 {
@@ -285,7 +285,7 @@ struct DeferredFile(Piece, Mutex<Option<oneshot::Receiver<()>>>);
 
 impl LazyNode for DeferredFile {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn row_count(&self) -> u64 {

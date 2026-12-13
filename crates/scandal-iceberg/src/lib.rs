@@ -209,7 +209,7 @@ mod tests {
 
         impl LazyNode for RecordingLazyFile {
             fn layout(&self) -> LazyLayout<'_> {
-                LazyLayout::File
+                LazyLayout::Opaque
             }
 
             fn row_count(&self) -> u64 {

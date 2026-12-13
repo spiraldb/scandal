@@ -29,7 +29,7 @@ struct PrunedFile {
 
 impl LazyNode for PrunedFile {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn row_count(&self) -> u64 {

@@ -104,7 +104,13 @@ pub(crate) struct RegionContext {
     /// within this particular visit when a dynamic proof advances.
     pub(crate) visit_offset: u64,
     pub(super) hints: Option<Arc<super::visits::ZoneHints>>,
-    pub(crate) grant: Option<LazyScoutPermit>,
+    pub(crate) resources: RegionResources,
+}
+
+/// Ownership moves with execution. A traversal cursor can outlive its claims.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RegionResources {
+    pub(crate) file: Option<LazyScoutPermit>,
     /// Retain a racing filter page only until its region is pruned or consumed.
     pub(crate) speculative: Option<Arc<crate::io::IoScope>>,
 }
@@ -131,7 +137,7 @@ impl RegionContext {
                 if !root_deletes
                     && (matches!(
                         node.layout(),
-                        LazyLayout::Descriptor(_) | LazyLayout::Directory(Some(_))
+                        LazyLayout::Descriptor(_) | LazyLayout::ResidentDirectory(_)
                     )) =>
             {
                 return;
@@ -153,57 +159,52 @@ impl RegionContext {
 /// A split shares the outstanding claim count. Stale cursors may outlive
 /// their last claim, so the final child takes the run's reference.
 #[derive(Debug)]
-pub(super) struct RunGrant {
+pub(super) struct RunClaims {
     remaining: usize,
-    grant: Option<LazyScoutPermit>,
+    resources: RegionResources,
 }
 
 impl PartitionRun {
-    pub(super) fn share_grant(mut self) -> Self {
-        // Every split under a file shares its grant. The directory's
-        // pre-materialization hint cannot create or revoke file ownership.
-        let permit = self.retained_evidence.grant.take();
-        self.grant = permit.map(|grant| {
-            Arc::new(Mutex::new(RunGrant {
-                remaining: self.grant_count(),
-                grant: Some(grant),
-            }))
-        });
+    pub(super) fn share_resources(mut self) -> Self {
+        let resources = std::mem::take(&mut self.retained_evidence.resources);
+        let remaining = self.claim_count();
+        if remaining != 0 && (resources.file.is_some() || resources.speculative.is_some()) {
+            self.claims = Some(Arc::new(Mutex::new(RunClaims {
+                remaining,
+                resources,
+            })));
+        }
         self
     }
 
-    pub(crate) fn child_context(
-        &self,
-        physical: usize,
-        placement: Placement,
-        permit: Option<LazyScoutPermit>,
-    ) -> RegionContext {
+    pub(crate) fn child_context(&self, physical: usize, placement: Placement) -> RegionContext {
         let mut context = self.retained_evidence.clone();
         context.partitioned = true;
         context.position.descend(physical);
         context.placement = placement;
-        context.grant = match &self.grant {
-            None => permit,
-            Some(shared) => {
-                let mut run = shared.lock();
-                debug_assert!(permit.is_none() && run.remaining > 0);
-                run.remaining -= 1;
-                if run.remaining == 0 {
-                    run.grant.take()
-                } else {
-                    run.grant.clone()
-                }
-            }
-        };
+        if let Some(shared) = &self.claims {
+            let mut claims = shared.lock();
+            debug_assert!(claims.remaining > 0);
+            claims.remaining -= 1;
+            context.resources = if claims.remaining == 0 {
+                std::mem::take(&mut claims.resources)
+            } else {
+                claims.resources.clone()
+            };
+        }
         context
     }
 
     pub(crate) fn needs_admission(&self) -> bool {
-        self.grant.is_none() && self.is_lazy_parent
+        self.is_lazy_parent
+            && self
+                .claims
+                .as_ref()
+                .is_none_or(|c| c.lock().resources.file.is_none())
     }
 
     pub(super) fn needs_grant(&self, idx: usize) -> bool {
-        self.grant.is_none()
+        self.needs_admission()
             && match self.source.children() {
                 None => false,
                 Some(RowSequence::Stored(children)) => {

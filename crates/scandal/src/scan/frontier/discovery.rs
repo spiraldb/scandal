@@ -232,6 +232,7 @@ mod tests {
     use vortex_error::{VortexResult, vortex_bail};
 
     use super::{DiscoveryClaim, Frontier, PartitionRun, RowSequence};
+    use crate::io::{IoLimits, IoScheduler};
     use crate::plan::{PartitionIndex, PartitionSource, Plan, RowSet, ScanQuery, SeekGranularity};
 
     #[derive(Debug)]
@@ -277,25 +278,56 @@ mod tests {
         };
         let mut reverse = reverse;
         reverse.retained_evidence.position = context.position.clone();
-        let later = reverse.child_context(reverse.physical_index(0), Default::default(), None);
-        let earlier = reverse.child_context(reverse.physical_index(1), Default::default(), None);
+        let later = reverse.child_context(reverse.physical_index(0), Default::default());
+        let earlier = reverse.child_context(reverse.physical_index(1), Default::default());
         assert!(earlier.partitioned);
         assert_eq!(
             later.position,
             run(context)
-                .child_context(last, Default::default(), None)
+                .child_context(last, Default::default())
                 .position
         );
         let first_file = run(earlier);
         let second_file = run(later);
-        let a = first_file
-            .child_context(last, Default::default(), None)
-            .position;
-        let b = second_file
-            .child_context(0, Default::default(), None)
-            .position;
+        let a = first_file.child_context(last, Default::default()).position;
+        let b = second_file.child_context(0, Default::default()).position;
         assert!(a.at_row(0) < a.at_row(u64::MAX));
         assert!(a.at_row(u64::MAX) < b.at_row(0));
+    }
+
+    #[test]
+    fn exhausted_split_cursors_hold_neither_file_nor_speculative_scope() {
+        let frontier = Frontier::new();
+        frontier.set_lazy_scout_limit(1);
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let scope = Arc::new(scheduler.scope());
+        let retained = Arc::downgrade(&scope);
+        let (mut run, _) = PartitionRun::from_sequence(
+            0,
+            &RowSequence::OnDemand(Arc::new(SparseDirectory)),
+            false,
+            SeekGranularity::Row,
+        )
+        .with_selection(RowSet::from_indices(vec![0, 1_u64 << 32]), false)
+        .unwrap();
+        run.retained_evidence.resources.speculative = Some(scope);
+        run.retained_evidence.resources.file = frontier.reserve(true, false).unwrap();
+        let run = run.bind_region(None);
+        let stolen = run.split(run.cursor.try_split().unwrap());
+        let claim = |r: &PartitionRun| {
+            let ordinal = r.cursor.claim_next().unwrap();
+            r.child_context(r.physical_index(ordinal), r.placement())
+        };
+        drop(claim(&stolen));
+        assert!(retained.upgrade().is_some());
+        assert!(frontier.reserve(true, false).is_none());
+        let last = claim(&run);
+        assert!(retained.upgrade().is_some());
+        assert!(frontier.reserve(true, false).is_none());
+        drop(last);
+        assert!(retained.upgrade().is_none());
+        assert_eq!(frontier.lazy_scout_counts(), (0, 1));
+        drop((run, stolen));
     }
 
     #[test]

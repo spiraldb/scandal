@@ -238,6 +238,31 @@ struct OrderBufferState<T> {
     exhausted: bool,
 }
 
+impl<T> OrderBufferState<T> {
+    /// A stalled pioneer can be followed by arbitrarily many pruned
+    /// children. Store one interval per gap between actual payloads.
+    fn queue(&mut self, span: OrderedSpan<T>) {
+        let OrderedSpan::Empty(mut gap) = span else {
+            self.ready.insert(span.range().start, span);
+            return;
+        };
+        // Commits do not overlap. At most one adjacent gap on either
+        // side can touch this interval, even in reverse delivery.
+        if let Some(OrderedSpan::Empty(right)) = self.ready.get(&gap.end) {
+            let end = right.end;
+            self.ready.remove(&gap.end);
+            gap.end = end;
+        }
+        if let Some((_, OrderedSpan::Empty(left))) = self.ready.range_mut(..gap.start).next_back()
+            && left.end == gap.start
+        {
+            left.end = gap.end;
+        } else {
+            self.ready.insert(gap.start, OrderedSpan::Empty(gap));
+        }
+    }
+}
+
 struct OrderBufferInner<T> {
     state: Mutex<OrderBufferState<T>>,
     limit: RowLimit,
@@ -247,7 +272,7 @@ struct OrderBufferInner<T> {
 
 /// Interval-keyed reorder buffer for `OrderMode::RowOrdered` (`R2`, `R20`, `S0`).
 ///
-/// Keyed by non-overlapping `Range<u64>` start ordinals so out-of-order `Scout` expansions,
+/// Keyed by non-overlapping `Range<u64>` start ordinals so out-of-order lazy expansions,
 /// `Cursor` bisections, and 0-row pruned morsels seamlessly advance `next_expected_row` without
 /// dense sequence counter gaps. Enforces a configurable non-Pioneer `reorder_ceiling_bytes`
 /// backpressure gate while always admitting the Pioneer (`row_start <= next_expected_row`) for
@@ -616,7 +641,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                 } else {
                     let touches_frontier = range.start <= guard.next_expected_row;
                     guard.buffered_bytes = guard.buffered_bytes.saturating_add(byte_weight);
-                    guard.ready.insert(range.start, span);
+                    guard.queue(span);
                     // Opportunistically compute speculative cutoff when queued batches from
                     // next_expected_row already satisfy remaining_limit.
                     Self::maybe_tighten_speculative_cutoff(&guard, &inner.limit);
@@ -821,6 +846,31 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
 
     use super::{OrderBuffer, OrderedStep};
+
+    #[test]
+    fn empty_suffixes_cost_one_gap_and_preserve_limit_and_wakeup() {
+        let buf: OrderBuffer<&'static str> = OrderBuffer::new(4097, Some(2));
+        let OrderedStep::Blocked(waiter) = buf.pop_next() else {
+            panic!("no prefix yet")
+        };
+        buf.guard(4095..4096).emit_batch(1, "second", 16);
+        for i in (2049..4095).rev().chain(1..2048) {
+            drop(buf.guard(i..i + 1));
+        }
+        assert_eq!(buf.queued_spans(), 3);
+        assert_eq!(buf.buffered_bytes(), 16);
+        buf.guard(0..1).emit_batch(1, "first", 8);
+        assert!(waiter.has_advanced());
+        assert_eq!(buf.row_limit().speculative_cutoff_row(), u64::MAX);
+        drop(buf.guard(2048..2049));
+        assert_eq!(buf.queued_spans(), 3);
+        assert_eq!(buf.row_limit().speculative_cutoff_row(), 4096);
+        for expected in ["first", "second"] {
+            assert!(matches!(buf.pop_next(),OrderedStep::Batch{payload,..} if payload==expected));
+        }
+        assert!(matches!(buf.pop_next(), OrderedStep::Done));
+        assert_eq!((buf.queued_spans(), buf.buffered_bytes()), (0, 0));
+    }
 
     #[test]
     fn out_of_order_splits_pruned_drops_and_strict_row_limit() {

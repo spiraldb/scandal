@@ -157,7 +157,7 @@ impl Alternative {
             return;
         }
         let scheduler = &work.scheduler;
-        if region.speculative.is_some() {
+        if region.resources.speculative.is_some() {
             return;
         }
         // A peer can start this page after pricing, consuming the last
@@ -199,7 +199,7 @@ impl Alternative {
             *self.state.lock() = State::Spent;
         }
         scope.flush(&mut session);
-        region.speculative = Some(Arc::new(scope));
+        region.resources.speculative = Some(Arc::new(scope));
         if joining {
             return;
         }

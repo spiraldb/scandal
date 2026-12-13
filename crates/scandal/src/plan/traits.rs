@@ -2068,33 +2068,40 @@ pub trait FileDiscovery: Send + Sync + fmt::Debug {
 /// of the number, representation and depth of the partitions it reveals.
 #[derive(Debug, Clone, Copy)]
 pub enum LazyLayout<'a> {
-    /// One file, including all work required to read it.
-    File,
+    /// A self-contained file or opaque operation. Its grant covers the
+    /// entire result, including refinements exposed by later expansion.
+    Opaque,
     /// One file with a separate, query-independent metadata operation.
     /// Opening the descriptor continues the same file.
     Descriptor(&'a dyn FileDiscovery),
-    /// Independent files. A resident layout must carry the same physical
-    /// coordinates, restrictions and deletes. Otherwise expansion discovers
-    /// the children and releases directory capacity before their admission.
-    Directory(Option<&'a Arc<Plan>>),
+    /// Expansion publishes independently admitted children. An adapter that
+    /// eagerly opens the files itself must instead declare an opaque operation.
+    Directory,
+    /// A directory already in memory in the same physical domain, with all
+    /// restrictions and deletes. Direct expansion without this shortcut is
+    /// opaque, as it may already have opened the files.
+    ResidentDirectory(&'a Arc<Plan>),
     /// A refinement within a file. Inherits the file's lifetime.
     InFile,
 }
 
 impl LazyLayout<'_> {
     pub(crate) fn needs_grant(self) -> bool {
-        matches!(
-            self,
-            Self::File | Self::Descriptor(_) | Self::Directory(None)
-        )
+        !matches!(self, Self::InFile)
     }
 
-    /// A wrapper that adapts expansion must also adapt the schema and positions
-    /// of any physical shortcut before exposing it. Keep only the boundary.
+    pub(crate) fn validate_opened(self) -> VortexResult<()> {
+        if !matches!(self, Self::Opaque) {
+            vortex_bail!("metadata discovery must return a self-contained file");
+        }
+        Ok(())
+    }
+
+    /// Wrappers adapt expansion. Raw metadata and directory shortcuts have
+    /// the wrong schema or coordinates until the wrapper adapts them too.
     pub(crate) fn wrapped(self) -> Self {
         match self {
-            Self::Descriptor(_) => Self::File,
-            Self::Directory(_) => Self::Directory(None),
+            Self::Descriptor(_) | Self::ResidentDirectory(_) => Self::Opaque,
             other => other,
         }
     }

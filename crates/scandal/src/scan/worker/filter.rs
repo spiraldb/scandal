@@ -96,6 +96,7 @@ impl Worker {
                     self.bindings
                         .ewma
                         .record_dynamic_selectivity(c_idx, cur_gen, 0);
+                    self.prune_lease(state);
                     return Ok(());
                 }
             }
@@ -103,6 +104,7 @@ impl Worker {
                 io_candidates.push(candidate);
             }
             if active_rows.is_empty() {
+                self.prune_lease(state);
                 return Ok(());
             }
         }
@@ -172,6 +174,7 @@ impl Worker {
                     self.bindings
                         .ewma
                         .record_dynamic_selectivity(c_idx, cur_gen, 0);
+                    self.prune_lease(state);
                     return Ok(());
                 }
             }
@@ -299,7 +302,7 @@ impl Worker {
                             matched,
                         );
                         if active_rows.is_empty() {
-                            let _ = state.span_guard.take();
+                            self.prune_lease(state);
                             return Ok(());
                         }
                         if self.revalidate_satisfaction(&mut state.satisfaction) {
@@ -339,6 +342,7 @@ impl Worker {
                         return Ok(());
                     }
                     if active_rows.is_empty() {
+                        self.prune_lease(state);
                         return Ok(());
                     }
                     if state
@@ -659,7 +663,7 @@ impl Worker {
                 }
                 if has_ready_list {
                     let est_bytes = carried.total_bytes();
-                    let work = ComputeWork::new(
+                    let work = ReadyCompute::new(
                         true,
                         self.lease_runtime(),
                         state,
@@ -679,7 +683,7 @@ impl Worker {
                     return Ok(());
                 }
 
-                // Hand pure-CPU filter decode + evaluation back to the host as `ComputeWork`!
+                // Hand pure-CPU filter decode + evaluation back to the host as `ReadyCompute`!
                 let kv_store_meta = self.build_filter_bitmap_store_meta(
                     &state,
                     c_idx,
@@ -688,7 +692,7 @@ impl Worker {
                     filter_req_bytes,
                 );
                 let est_bytes = carried.total_bytes();
-                let work = ComputeWork::new(
+                let work = ReadyCompute::new(
                     true,
                     self.lease_runtime(),
                     state,
@@ -750,7 +754,7 @@ impl Worker {
         }
         let gen_before = self.conjunct_dyn_gen(c_idx);
         let est_bytes = bufs.total_bytes();
-        let work = ComputeWork::new(
+        let work = ReadyCompute::new(
             true,
             self.lease_runtime(),
             state,
@@ -802,6 +806,7 @@ impl Worker {
                     .ewma
                     .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
             }
+            self.prune_lease(state);
             return Ok(());
         }
         let root_dtype = state.lease.plan.dtype();
@@ -892,7 +897,7 @@ impl Worker {
             );
         }
         let est_bytes = carried.total_bytes();
-        let work = ComputeWork::new(
+        let work = ReadyCompute::new(
             true,
             self.lease_runtime(),
             state,

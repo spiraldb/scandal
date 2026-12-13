@@ -828,7 +828,7 @@ struct CountingManifestNode {
 
 impl LazyNode for CountingManifestNode {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Directory(None)
+        LazyLayout::Directory
     }
 
     fn has_exact_row_count(&self) -> bool {
@@ -1103,7 +1103,7 @@ struct TwoRttLazyNode {
 
 impl LazyNode for TwoRttLazyNode {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn has_exact_row_count(&self) -> bool {

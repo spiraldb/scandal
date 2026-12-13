@@ -131,9 +131,9 @@ impl Worker {
                 break;
             };
             let after = self.pipeline();
-            if after.work.pending_count <= pipeline.work.pending_count {
-                *fuel -= 1;
-            }
+            // Every successful claim spends one transition, even if it
+            // leaves outstanding work for the host to drive.
+            *fuel -= 1;
             self.scheduling.offered(&mut turn, source, pipeline, after);
             progressed = true;
             pipeline = after;

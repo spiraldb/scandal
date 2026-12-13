@@ -20,18 +20,18 @@ use crate::scan::planner::fields::FieldDemand;
 use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolve_unnest_offsets};
 
 use super::{
-    CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeTask, ComputeWork,
-    ComputeWorkInner, DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, ReadGoal,
+    CachedDictFilter, ComputeKind, ComputeOutcome, ComputeTask, ComputeWorkInner, Computed,
+    DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, ReadGoal, ReadyCompute,
     apply_dict_codes_filter, cache_remaining_filter_cols, compute_live_slots, decode_column_plan,
     decode_plan_at_plan_path, eval_conjunct_mask, eval_dict_values_mask, execute_decode_lease,
     masks_for_plan, narrow_active_rows, resolve_ready_lists, resolve_ready_lists_at_plan_path,
     should_use_full_span, subset_positional_mask,
 };
 
-impl ComputeWork {
-    /// Executes this pure-CPU work unit (zero I/O, zero blocking) and returns a [`ComputeResult`]
+impl ReadyCompute {
+    /// Executes this pure-CPU work unit (zero I/O, zero blocking) and returns a [`Computed`]
     /// to pass back to [`crate::scan::Worker::complete`].
-    pub fn execute(self) -> VortexResult<ComputeResult> {
+    pub(super) fn execute(self) -> VortexResult<Computed> {
         let session = match &self.inner {
             ComputeTask::Lease(work) => &work.runtime.bindings.session,
             ComputeTask::Partial(work) => &work.bindings.session,
@@ -41,7 +41,7 @@ impl ComputeWork {
     }
 
     /// Executes this pure-CPU work unit reusing an existing [`ExecutionCtx`].
-    pub fn execute_with(self, exec_ctx: &mut ExecutionCtx) -> VortexResult<ComputeResult> {
+    pub(super) fn execute_with(self, exec_ctx: &mut ExecutionCtx) -> VortexResult<Computed> {
         let ComputeWorkInner {
             runtime,
             mut state,
@@ -52,7 +52,7 @@ impl ComputeWork {
             ComputeTask::Partial(work) => return work.execute(self.row_start, exec_ctx),
         };
 
-        let grant = state.lease.lease_evidence.grant.clone();
+        let grant = state.lease.lease_evidence.resources.file.clone();
         let outcome = match kind {
             ComputeKind::FilterStep {
                 order,
@@ -85,15 +85,13 @@ impl ComputeWork {
                         .is_some_and(|b| b.value() != Some(true))
                     {
                         runtime.record_conjunct_ewma(c_idx, 100, 0);
-                        let row_range = state.lease.row_range();
-                        let span_guard = state.span_guard.take();
+                        let row_range = state.remaining_delivery();
                         drop(bufs);
                         drop(state);
-                        return Ok(ComputeResult {
+                        return Ok(Computed {
                             grant,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 row_range,
-                                span_guard,
                                 kv_empty_filter: None,
                                 result_cache: None,
                             }),
@@ -162,7 +160,7 @@ impl ComputeWork {
                         {
                             drop(bufs);
                             drop(state);
-                            return Ok(ComputeResult {
+                            return Ok(Computed {
                                 grant,
                                 outcome: Box::new(outcome),
                             });
@@ -178,27 +176,23 @@ impl ComputeWork {
                             kv_filter_bitmap,
                         }
                     } else {
-                        let row_range = state.lease.row_range();
-                        let span_guard = state.span_guard.take();
+                        let row_range = state.remaining_delivery();
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
                         drop(state);
                         ComputeOutcome::Pruned {
                             row_range,
-                            span_guard,
                             kv_empty_filter: kv_store_meta,
                             result_cache,
                         }
                     }
                 } else {
-                    let row_range = state.lease.row_range();
-                    let span_guard = state.span_guard.take();
+                    let row_range = state.remaining_delivery();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Pruned {
                         row_range,
-                        span_guard,
                         kv_empty_filter: kv_store_meta,
                         result_cache,
                     }
@@ -331,12 +325,12 @@ impl ComputeWork {
                                 {
                                     drop(bufs);
                                     drop(state);
-                                    return Ok(ComputeResult {
+                                    return Ok(Computed {
                                         grant,
                                         outcome: Box::new(outcome),
                                     });
                                 }
-                                return Ok(ComputeResult {
+                                return Ok(Computed {
                                     grant,
                                     outcome: Box::new(ComputeOutcome::FilterStep {
                                         state,
@@ -349,16 +343,14 @@ impl ComputeWork {
                                 });
                             }
                         }
-                        let row_range = state.lease.row_range();
-                        let span_guard = state.span_guard.take();
+                        let row_range = state.remaining_delivery();
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
                         drop(state);
-                        return Ok(ComputeResult {
+                        return Ok(Computed {
                             grant,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 row_range,
-                                span_guard,
                                 kv_empty_filter: None,
                                 result_cache,
                             }),
@@ -451,7 +443,7 @@ impl ComputeWork {
                         {
                             drop(bufs);
                             drop(state);
-                            return Ok(ComputeResult {
+                            return Ok(Computed {
                                 grant,
                                 outcome: Box::new(outcome),
                             });
@@ -467,27 +459,23 @@ impl ComputeWork {
                             kv_filter_bitmap,
                         }
                     } else {
-                        let row_range = state.lease.row_range();
-                        let span_guard = state.span_guard.take();
+                        let row_range = state.remaining_delivery();
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
                         drop(state);
                         ComputeOutcome::Pruned {
                             row_range,
-                            span_guard,
                             kv_empty_filter: kv_store_meta,
                             result_cache,
                         }
                     }
                 } else {
-                    let row_range = state.lease.row_range();
-                    let span_guard = state.span_guard.take();
+                    let row_range = state.remaining_delivery();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Pruned {
                         row_range,
-                        span_guard,
                         kv_empty_filter: kv_store_meta,
                         result_cache,
                     }
@@ -584,22 +572,19 @@ impl ComputeWork {
                     .into_array();
                     DecodedOutput::Project(st)
                 };
-                let row_range = state.lease.row_range();
-                let span_guard = state.span_guard.take();
+                let row_range = state.remaining_delivery();
                 let result_cache = state.pending_result_cache.take();
                 drop(bufs);
                 drop(state);
                 ComputeOutcome::Decoded {
                     row_range,
-                    span_guard,
                     output: decoded,
                     result_cache,
                 }
             }
             ComputeKind::DecodeLease => {
                 let decoded = execute_decode_lease(&mut state, &runtime, &bufs, exec_ctx)?;
-                let row_range = state.lease.row_range();
-                let span_guard = state.span_guard.take();
+                let row_range = state.remaining_delivery();
                 let result_cache = state.pending_result_cache.take();
                 // Drop `bufs` and per-lease caches immediately so `SegmentBudget` permits return
                 // right when CPU decode completes!
@@ -607,7 +592,6 @@ impl ComputeWork {
                 drop(state);
                 ComputeOutcome::Decoded {
                     row_range,
-                    span_guard,
                     output: decoded,
                     result_cache,
                 }
@@ -619,14 +603,12 @@ impl ComputeWork {
                 let offsets_plan =
                     resolve_unnest_offsets(&mut state, &runtime, &target, &spec, &bufs, exec_ctx)?;
                 if offsets_plan.raw_elem_rows.is_empty() && !offsets_plan.has_any_synth_null {
-                    let row_range = state.lease.row_range();
-                    let span_guard = state.span_guard.take();
+                    let row_range = state.remaining_delivery();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Decoded {
                         row_range,
-                        span_guard,
                         output: DecodedOutput::Empty,
                         result_cache,
                     }
@@ -696,7 +678,8 @@ impl ComputeWork {
                 } else if let Some(next_offsets) = rem_offsets {
                     state.finish_unnest_page();
                     drop(bufs);
-                    ComputeOutcome::UnnestPageContinue {
+                    ComputeOutcome::UnnestPage {
+                        output: None,
                         state,
                         target,
                         next_offsets: *next_offsets,
@@ -704,17 +687,15 @@ impl ComputeWork {
                 } else {
                     let output = flush_terminal_unnest_output(
                         &mut state,
-                        DecodedOutput::Empty,
+                        None,
                         runtime.bindings.reverse_row_count.is_some(),
                     )?;
-                    let row_range = state.lease.row_range();
-                    let span_guard = state.span_guard.take();
+                    let row_range = state.remaining_delivery();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Decoded {
                         row_range,
-                        span_guard,
                         output,
                         result_cache,
                     }
@@ -769,17 +750,12 @@ impl ComputeWork {
                 )?;
                 if let Some(next_offsets) = rem_offsets {
                     state.pending_result_cache = None;
-                    let next_uncompleted_parent = next_offsets.next_parent_offset(
-                        runtime.bindings.reverse_row_count.is_some(),
-                        state.lease.row_range().end - state.lease.row_range().start,
-                    );
                     state.finish_unnest_page();
                     drop(bufs);
-                    ComputeOutcome::UnnestPageDecoded {
+                    ComputeOutcome::UnnestPage {
                         state,
                         target,
                         next_offsets: *next_offsets,
-                        next_uncompleted_parent,
                         output: decoded,
                     }
                 } else {
@@ -788,14 +764,12 @@ impl ComputeWork {
                         decoded,
                         runtime.bindings.reverse_row_count.is_some(),
                     )?;
-                    let row_range = state.lease.row_range();
-                    let span_guard = state.span_guard.take();
+                    let row_range = state.remaining_delivery();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Decoded {
                         row_range,
-                        span_guard,
                         output,
                         result_cache,
                     }
@@ -803,7 +777,7 @@ impl ComputeWork {
             }
         };
 
-        Ok(ComputeResult {
+        Ok(Computed {
             grant,
             outcome: Box::new(outcome),
         })
@@ -812,14 +786,14 @@ impl ComputeWork {
 
 fn flush_terminal_unnest_output(
     state: &mut LeaseState,
-    tail: DecodedOutput,
+    tail: Option<ArrayRef>,
     reverse: bool,
 ) -> VortexResult<DecodedOutput> {
     if state.pending_unnest_subpages.is_empty() {
-        return Ok(tail);
+        return Ok(tail.map_or(DecodedOutput::Empty, DecodedOutput::Project));
     }
     let mut chunks = mem::take(&mut state.pending_unnest_subpages);
-    if let DecodedOutput::Project(arr) = tail
+    if let Some(arr) = tail
         && !arr.is_empty()
     {
         chunks.push(arr);
@@ -1531,12 +1505,10 @@ fn try_chain_decode_lease(
     }
     state.lease.live_rows = active_rows.clone();
     let decoded = execute_decode_lease(state, runtime, bufs, exec_ctx)?;
-    let row_range = state.lease.row_range();
-    let span_guard = state.span_guard.take();
+    let row_range = state.remaining_delivery();
     let result_cache = state.pending_result_cache.take();
     Ok(Some(ComputeOutcome::Decoded {
         row_range,
-        span_guard,
         output: decoded,
         result_cache,
     }))

@@ -166,7 +166,7 @@ impl VortexFileNode {
 
 impl LazyNode for VortexFileNode {
     fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::File
+        LazyLayout::Opaque
     }
 
     fn is_reusable_metadata(&self) -> bool {
