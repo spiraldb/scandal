@@ -218,7 +218,8 @@ impl Interest {
     }
 }
 
-/// An absent permit means unlimited caching. A failed acquisition yields no grant.
+/// An absent permit means an already paid alias or unlimited caching.
+/// A failed acquisition yields no grant.
 struct Grant(Option<CachedPermit>);
 
 impl Grant {

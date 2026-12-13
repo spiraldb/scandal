@@ -295,17 +295,17 @@ impl IoScheduler {
                 retry_capacity_after_drain = true;
             }
         }
-        // All losing interests close during the turn. Wake their owners
-        // together so synchronous retries cannot monopolize this drain.
-        rejected.notify(Some(self));
-        // A concurrent grant may have returned while a provisional
-        // ticket was out of the directory. Preserve the budget epoch.
-        if restored
+        // A competing pump can be parked for a lone hint, with no
+        // subscriber to signal its departure. Taking or declining the last
+        // seed retires that obligation. A restored offer may also have
+        // missed a competing release while it was outside the directory.
+        rejected.driver_changed |= !self.needs_driver()
+            || restored
             || (retry_capacity_after_drain && self.in_flight_reads() == 0)
-            || (waiting_for_memory && memory.is_some_and(|w| w.has_advanced()))
-        {
-            self.notify_driver();
-        }
+            || (waiting_for_memory && memory.is_some_and(|w| w.has_advanced()));
+        // Wake once after closing all losing interests. A synchronous retry
+        // cannot extend the turn that rejected its predecessor.
+        rejected.notify(Some(self));
 
         out.len() - start_len
     }

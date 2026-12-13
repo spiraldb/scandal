@@ -143,6 +143,32 @@ impl Wake for Retry {
 }
 
 #[test]
+fn another_driver_can_retire_after_the_last_hint_leaves_the_queue() {
+    for decline in [false, true] {
+        let limits = IoLimits::new(if decline { 1 } else { 64 }, 1);
+        let io = Arc::new(IoScheduler::new(limits, None));
+        let object = io.register(ObjectSpec::nvme("hint", Some(64)));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let _ = session.submit(
+            ReadTarget::new(object, ByteRead::range(0, 8)),
+            IoIntent::Prefetch,
+        );
+        scope.flush(&mut session);
+        let parked = io.driver_waiter();
+        assert!(io.needs_driver());
+        let reads = io.issue_reads(None, 1);
+        assert_eq!(reads.len(), usize::from(!decline));
+        // No subscriber exists to wake the parked host. A successful
+        // transfer belongs entirely to this driver until acknowledgement.
+        assert!(!io.needs_driver());
+        assert!(parked.has_advanced());
+        drop(reads);
+        assert_eq!(io.in_flight_reads(), 0);
+    }
+}
+
+#[test]
 fn session_pricing_cannot_hide_another_sessions_required_refusal() {
     let host = Arc::new(Limited::default());
     let io = Arc::new(IoScheduler::new(
