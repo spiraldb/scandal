@@ -156,7 +156,7 @@ impl IoScheduler {
                     let mut decision = if recovery && required.is_none() {
                         Admission::Wait
                     } else {
-                        offer.fund(self, budget)
+                        offer.fund(budget)
                     };
                     let mut protected = None;
                     if matches!(decision, Admission::Denied(_))
@@ -169,7 +169,7 @@ impl IoScheduler {
                         let (released, owner) = budget.unclaimed().reclaim(budget, driver);
                         protected = owner;
                         if released {
-                            decision = offer.fund(self, budget);
+                            decision = offer.fund(budget);
                         }
                         // A consumer may have claimed the very last slot,
                         // or a refund callback may have delivered a new one.

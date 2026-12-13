@@ -245,7 +245,7 @@ impl IoScheduler {
                 let _ = Callbacks::invoke(|| drop((rejected, result)));
                 return;
             }
-            let had_cache = demand.has_host_cache();
+            let previous_weight = demand.retained;
             for (index, key) in group.members.into_iter().enumerate() {
                 let Some(mut entry) = demand.entries.remove(&key) else {
                     continue;
@@ -284,19 +284,24 @@ impl IoScheduler {
                 }
                 let held = retention
                     .as_mut()
-                    .is_some_and(|cache| cache.publish_member(self, index, key, &mut entry));
+                    .is_some_and(|cache| cache.publish_member(index, &mut entry));
                 if !fetches.is_empty() {
                     deliveries.push(key.0, &entry, fetches);
                 }
                 if held {
-                    demand.held_host_count += usize::from(key.1.is_host());
+                    if key.1.is_host()
+                        && let EntryState::Held { buffer, .. } = &entry.state
+                    {
+                        demand.retained += buffer.len();
+                    }
                     demand.entries.insert(key, entry);
                 }
             }
             if let Some(cache) = &mut retention {
                 cache.publish_slab(self, &mut demand);
             }
-            self.cache_transition(&shard, sub_idx, had_cache, demand.has_host_cache());
+            self.retained
+                .update(&shard, sub_idx, previous_weight, demand.retained);
             self.reconcile(&shard, sub_idx, &demand);
         }
         let settlement = deliveries.settle(self, group.physical_read, result);
@@ -334,32 +339,24 @@ impl IoScheduler {
             for index in stripes {
                 let sub = &shard.sub_shards[index];
                 let mut demand = sub.demand.lock();
-                let had_cache = demand.has_host_cache();
+                let previous_weight = demand.retained;
                 let keys: SmallVec<[DemandKey; 1]> = match exact {
                     Some(key) => smallvec![key],
                     None => demand.entries.keys().copied().collect(),
                 };
-                let mut dropped_held_bytes = 0usize;
                 for key in keys {
-                    let (changed, freed_host, lost_consumers) =
+                    let (changed, lost_consumers) =
                         Self::withdraw(&mut demand, key, &mut settlement.deferred, |entry| {
                             entry.remove_scope(scope_id, &mut settlement.cancelled)
                         });
                     settlement.orphaned |= lost_consumers;
                     settlement.driver_changed |= changed;
-                    if freed_host > 0 {
-                        dropped_held_bytes = dropped_held_bytes.saturating_add(freed_host);
-                    }
                 }
                 self.reconcile(&shard, index, &demand);
-                if dropped_held_bytes > 0 {
-                    self.held_host_bytes
-                        .0
-                        .fetch_sub(dropped_held_bytes, Ordering::Relaxed);
-                }
                 settlement.driver_changed |=
                     self.withdraw_slabs(&mut demand, scope_id, None, &mut settlement.deferred);
-                self.cache_transition(&shard, index, had_cache, demand.has_host_cache());
+                self.retained
+                    .update(&shard, index, previous_weight, demand.retained);
             }
         }
     }
@@ -403,7 +400,9 @@ impl IoScheduler {
         };
         let bytes = &host.as_slice()[range];
         let grant = if host.alignment() < alignment || !alignment.is_ptr_aligned(bytes.as_ptr()) {
-            self.with_reclaim(bytes.len(), || budget.reserve_copy(bytes.len()).map(Some))
+            budget
+                .reserve_copy(bytes.len())
+                .map(Some)
                 .map_err(Arc::new)?
         } else if retain
             && budget.accountant().is_none()

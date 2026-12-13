@@ -1,8 +1,6 @@
 //! Optional retention is a two-phase transaction. The snapshot owns no interests.
 //! Grants are provisional until publication rechecks the live demand entries.
 
-use std::sync::atomic::Ordering;
-
 use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
@@ -231,13 +229,7 @@ impl Retention {
     }
 
     // Traverse the sorted grants once. A withdrawn grant stays here until unlock.
-    pub(super) fn publish_member(
-        &mut self,
-        scheduler: &IoScheduler,
-        index: usize,
-        key: DemandKey,
-        entry: &mut DemandEntry,
-    ) -> bool {
+    pub(super) fn publish_member(&mut self, index: usize, entry: &mut DemandEntry) -> bool {
         while self
             .held
             .get(self.next)
@@ -258,14 +250,6 @@ impl Retention {
         let Some(held) = state.take() else {
             return false;
         };
-        if key.1 == MemoryPlacement::Host
-            && let EntryState::Held { buffer, .. } = &held
-        {
-            scheduler
-                .held_host_bytes
-                .0
-                .fetch_add(buffer.len(), Ordering::Relaxed);
-        }
         entry.state = held;
         true
     }
@@ -303,16 +287,8 @@ impl Retention {
                 }
             }
         }
-        if released > 0 {
-            scheduler
-                .gap_slab_bytes
-                .0
-                .fetch_sub(released, Ordering::Relaxed);
-        }
-        scheduler
-            .gap_slab_bytes
-            .0
-            .fetch_add(slab.buffer.len(), Ordering::Relaxed);
+        demand.retained -= released;
+        demand.retained += slab.buffer.len();
         slabs.push_back(slab);
     }
 }

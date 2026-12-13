@@ -18,6 +18,8 @@ use crate::sync::{WaitQueue, Waiter};
 
 mod backing;
 mod pool;
+mod reclaim;
+pub(crate) use reclaim::Reclaimable;
 
 use backing::HostPool;
 pub(crate) use backing::{Publication, guard_host};
@@ -145,6 +147,7 @@ impl Default for DevicePool {
 struct SegmentBudgetInner {
     unclaimed: Arc<Unclaimed>,
     host: Arc<HostPool>,
+    caches: Mutex<Vec<std::sync::Weak<dyn Reclaimable>>>,
     aux_evictor: RwLock<Option<AuxCacheEvictor>>,
     device_pools: Arc<RwLock<FxHashMap<DeviceId, DevicePool>>>,
     pioneers: Mutex<PioneerRegistry>,
@@ -295,7 +298,8 @@ impl SegmentBudget {
             inner: Arc::new(SegmentBudgetInner {
                 unclaimed: Arc::default(),
                 host: HostPool::new(capacity_bytes, None),
-                aux_evictor: RwLock::new(None),
+                caches: Mutex::default(),
+                aux_evictor: RwLock::default(),
                 device_pools: Arc::default(),
                 pioneers: Mutex::new(PioneerRegistry {
                     active: BTreeMap::new(),
@@ -320,7 +324,8 @@ impl SegmentBudget {
             inner: Arc::new(SegmentBudgetInner {
                 unclaimed: Arc::default(),
                 host: HostPool::new(self.capacity_bytes(), Some(accountant)),
-                aux_evictor: RwLock::new(self.inner.aux_evictor.read().clone()),
+                caches: Mutex::default(),
+                aux_evictor: RwLock::default(),
                 device_pools: Arc::clone(&self.inner.device_pools),
                 pioneers: Mutex::new(PioneerRegistry {
                     active: BTreeMap::new(),
@@ -611,19 +616,11 @@ impl SegmentBudget {
         placement: MemoryPlacement,
         overshoot: impl FnOnce() -> Option<Claim>,
     ) -> VortexResult<bool> {
-        let mut claim = Claim::Demand;
-        let mut attempt = self.reserve(bytes, placement, claim);
+        let mut attempt = self.reserve_required(bytes, placement, Claim::Demand);
         if matches!(attempt, Ok(false))
             && let Some(progress) = overshoot()
         {
-            claim = progress;
-            attempt = self.reserve(bytes, placement, claim);
-        }
-        // Only a refusal by the external host can be helped by returning
-        // auxiliary buffers. They do not spend this pool's soft limit.
-        if attempt.is_err() && placement == MemoryPlacement::Host && self.evict_aux_cache(bytes) > 0
-        {
-            attempt = self.reserve(bytes, placement, claim);
+            attempt = self.reserve_required(bytes, placement, progress);
         }
         match attempt {
             Ok(granted) => Ok(granted),
@@ -639,11 +636,7 @@ impl SegmentBudget {
 
     /// Bypass soft capacity, evicting auxiliary buffers on hard host pressure.
     fn try_force_reserve_for(&self, bytes: usize, placement: MemoryPlacement) -> VortexResult<()> {
-        let mut attempt = self.reserve(bytes, placement, Claim::Pioneer);
-        if attempt.is_err() && self.evict_aux_cache(bytes) > 0 {
-            attempt = self.reserve(bytes, placement, Claim::Pioneer);
-        }
-        match attempt {
+        match self.reserve_required(bytes, placement, Claim::Pioneer) {
             Ok(true) => Ok(()),
             Ok(false) => Err(vortex_err!("segment reservation overflow")),
             Err(denied) => Err(denied.error),
@@ -784,11 +777,7 @@ impl SegmentBudget {
     /// Hold both grants simultaneously and surface a hard refusal.
     pub(crate) fn reserve_copy(&self, bytes: usize) -> VortexResult<CachedPermit> {
         let _callbacks = self.accountant().map(|_| Callbacks::enter());
-        let mut attempt = self.reserve(bytes, MemoryPlacement::Host, Claim::Copy);
-        if attempt.is_err() && self.evict_aux_cache(bytes) > 0 {
-            attempt = self.reserve(bytes, MemoryPlacement::Host, Claim::Copy);
-        }
-        match attempt {
+        match self.reserve_required(bytes, MemoryPlacement::Host, Claim::Copy) {
             Ok(true) => Ok(CachedPermit {
                 inner: Arc::clone(&self.inner),
                 bytes,

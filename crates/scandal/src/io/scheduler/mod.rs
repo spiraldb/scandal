@@ -18,7 +18,6 @@ pub(super) use settlement::Settlement;
 mod tests;
 mod withdrawal;
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -32,7 +31,7 @@ use crate::budget::SegmentBudget;
 use crate::io::object::{ObjectId, ObjectIdentity, ObjectSpec};
 use crate::io::scope::{IoScope, ScopeId};
 use crate::io::session::{IoSession, SessionId};
-use crate::io::types::{ByteRead, IoLimits, MemoryPlacement, PhysicalReadId};
+use crate::io::types::{ByteRead, IoLimits, PhysicalReadId};
 use crate::kernel::ObjectLatencyProfile;
 use crate::sync::{WaitQueue, Waiter};
 
@@ -201,15 +200,13 @@ pub struct IoScheduler {
     budget: Option<SegmentBudget>,
     registry: RwLock<Registry>,
     shards: ShardIndex,
-    cached_stripes: Mutex<BTreeSet<(ObjectId, usize)>>,
+    retained: Arc<reclaim::Retained>,
     retired_reads: Mutex<HashMap<PhysicalReadId, ReadReservation, FxBuildHasher>>,
     ready: ready::Ready,
     forming_reads: PaddedUsize,
     in_flight_reads: PaddedUsize,
     pending_fetches: Arc<PaddedUsize>,
     in_flight_bytes: PaddedUsize,
-    gap_slab_bytes: PaddedUsize,
-    held_host_bytes: PaddedUsize,
     next_owner_id: AtomicU64,
     active_sessions: Arc<AtomicUsize>,
     driver_queue: WaitQueue,
@@ -238,24 +235,26 @@ impl IoScheduler {
     /// Creates a new `IoScheduler` governed by `limits` and optional [`SegmentBudget`].
     #[must_use]
     pub fn new(limits: IoLimits, budget: Option<SegmentBudget>) -> Self {
+        let retained = Arc::new(reclaim::Retained::default());
+        if let Some(pool) = &budget {
+            pool.register_cache(&retained);
+        }
         Self {
             limits,
             budget,
+            retained,
             registry: RwLock::new(Registry {
                 by_id: HashMap::with_hasher(FxBuildHasher),
                 by_identity: HashMap::with_hasher(FxBuildHasher),
                 next_id: 1,
             }),
             shards: ShardIndex::default(),
-            cached_stripes: Mutex::default(),
             retired_reads: Mutex::new(HashMap::with_hasher(FxBuildHasher)),
             ready: ready::Ready::default(),
             forming_reads: PaddedUsize(AtomicUsize::new(0)),
             in_flight_reads: PaddedUsize(AtomicUsize::new(0)),
             pending_fetches: Arc::new(PaddedUsize(AtomicUsize::new(0))),
             in_flight_bytes: PaddedUsize(AtomicUsize::new(0)),
-            gap_slab_bytes: PaddedUsize(AtomicUsize::new(0)),
-            held_host_bytes: PaddedUsize(AtomicUsize::new(0)),
             next_owner_id: AtomicU64::new(1),
             active_sessions: Arc::new(AtomicUsize::new(0)),
             driver_queue: WaitQueue::new(),
@@ -518,13 +517,13 @@ impl IoScheduler {
         // that pinned the slot sees either the live group or a retired demand.
         let mut orphaned = false;
         let mut removed_seeds = false;
-        let mut drained_slab_bytes = 0usize;
-        let mut drained_held_bytes = 0usize;
+
         for (sub_idx, sub) in shard.sub_shards.iter().enumerate() {
             let mut demand = sub.demand.lock();
             demand.retired = true;
-            self.cache_transition(&shard, sub_idx, demand.has_host_cache(), false);
-            demand.held_host_count = 0;
+            rejected.driver_changed |= demand.retained != 0;
+            self.retained
+                .update(&shard, sub_idx, std::mem::take(&mut demand.retained), 0);
             removed_seeds |= !demand.seeds.is_empty();
             let slabs = std::mem::take(&mut demand.gap_slabs);
             let entries = std::mem::take(&mut demand.entries);
@@ -542,16 +541,10 @@ impl IoScheduler {
             drop(demand);
             // Cached permits can wake a host that reenters complete(). Settle
             // them only after the ID handoff and outside every demand lock.
-            let slabs: usize = slabs
-                .into_iter()
-                .map(|s| {
-                    let len = s.buffer.len();
-                    rejected.deferred.slab(s);
-                    len
-                })
-                .sum();
-            let mut held = 0usize;
-            for (k, entry) in entries {
+            for slab in slabs {
+                rejected.deferred.slab(slab);
+            }
+            for (_, entry) in entries {
                 if !entry.fetches.is_empty() {
                     rejected.reject(entry.fetches, Arc::clone(&unreg_err));
                 }
@@ -559,30 +552,13 @@ impl IoScheduler {
                     buffer, _permit, ..
                 } = entry.state
                 {
-                    if k.1 == MemoryPlacement::Host {
-                        held = held.saturating_add(buffer.len());
-                    }
                     rejected.deferred.buffer(buffer, _permit);
                 }
             }
-            drained_slab_bytes = drained_slab_bytes.saturating_add(slabs);
-            drained_held_bytes = drained_held_bytes.saturating_add(held);
         }
         self.shards.publish(id, None);
-
-        if drained_slab_bytes > 0 {
-            self.gap_slab_bytes
-                .0
-                .fetch_sub(drained_slab_bytes, Ordering::Relaxed);
-        }
-        if drained_held_bytes > 0 {
-            self.held_host_bytes
-                .0
-                .fetch_sub(drained_held_bytes, Ordering::Relaxed);
-        }
         rejected.orphaned |= orphaned;
-        rejected.driver_changed |=
-            removed_seeds || drained_slab_bytes > 0 || drained_held_bytes > 0;
+        rejected.driver_changed |= removed_seeds;
         rejected.finish(Some(self));
         true
     }

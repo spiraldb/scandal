@@ -58,13 +58,6 @@ impl IoScheduler {
         }
     }
 
-    pub(super) fn retained_host_bytes(&self) -> usize {
-        self.gap_slab_bytes
-            .0
-            .load(Ordering::Relaxed)
-            .saturating_add(self.held_host_bytes.0.load(Ordering::Relaxed))
-    }
-
     /// Samples live admission for diagnostics. The snapshot can span concurrent transitions.
     /// This visits registered objects and locks only seeded sub-shards, so sample explicitly
     /// outside the dispatch and polling loops.
@@ -101,7 +94,7 @@ impl IoScheduler {
             queued_bytes,
             submitted_reads: self.in_flight_reads(),
             submitted_bytes: self.in_flight_bytes(),
-            retained_bytes: self.retained_host_bytes(),
+            retained_bytes: self.retained.bytes(),
         }
     }
 }

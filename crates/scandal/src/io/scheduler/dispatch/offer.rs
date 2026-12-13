@@ -253,7 +253,7 @@ impl ReadOffer {
     /// The physical range is a performance choice. A shortage can strip
     /// neighbors from the offer, never from their own outstanding demand.
     /// Only an indispensable seed can evict cached data or request progress.
-    pub fn fund(&mut self, scheduler: &IoScheduler, budget: &SegmentBudget) -> Admission {
+    pub fn fund(&mut self, budget: &SegmentBudget) -> Admission {
         let speculative = self.seed.priority == Priority::Prefetch;
         let placement = self.seed.key.1;
         let granted = |permit: SegmentPermit| {
@@ -281,12 +281,7 @@ impl ReadOffer {
         } else {
             Transfer::Required
         };
-        let acquire = || budget.acquire_transfer(bytes, placement, intent);
-        let mut result = if !speculative && placement.is_host() {
-            scheduler.with_reclaim(bytes, acquire)
-        } else {
-            acquire()
-        };
+        let mut result = budget.acquire_transfer(bytes, placement, intent);
         if let Ok(Some(permit)) = result {
             return granted(permit);
         }

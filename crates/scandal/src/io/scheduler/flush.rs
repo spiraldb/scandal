@@ -138,7 +138,7 @@ impl IoScheduler {
                 let mut dispatch_changed = false;
                 {
                     let mut demand = live_demand;
-                    let had_cache = demand.has_host_cache();
+                    let previous_weight = demand.retained;
                     let has_coalesce = shard.spec.coalesce.is_some();
                     demand.entries.reserve(run_len);
 
@@ -194,7 +194,7 @@ impl IoScheduler {
                         };
 
                         let Demand {
-                            held_host_count,
+                            retained,
                             entries,
                             wanted_ranges,
                             seeds,
@@ -236,10 +236,7 @@ impl IoScheduler {
                                 } = held
                                 {
                                     if placement.is_host() {
-                                        *held_host_count -= 1;
-                                        self.held_host_bytes
-                                            .0
-                                            .fetch_sub(buffer.len(), Ordering::Relaxed);
+                                        *retained -= buffer.len();
                                     }
                                     settlement.deferred.buffer(buffer, _permit);
                                 }
@@ -271,10 +268,7 @@ impl IoScheduler {
                                                     && entry.retainers[0].consumed_by(scope_id)));
                                         if should_evict_held {
                                             if placement == MemoryPlacement::Host {
-                                                *held_host_count -= 1;
-                                                self.held_host_bytes
-                                                    .0
-                                                    .fetch_sub(buf_clone.len(), Ordering::Relaxed);
+                                                *retained -= buf_clone.len();
                                             }
                                             settlement.deferred.entry(entries.remove(&d_key));
                                         } else {
@@ -381,7 +375,8 @@ impl IoScheduler {
                             );
                         }
                     }
-                    self.cache_transition(shard, sub_idx, had_cache, demand.has_host_cache());
+                    self.retained
+                        .update(shard, sub_idx, previous_weight, demand.retained);
                     if dispatch_changed {
                         settlement.driver_changed |= self.reconcile(shard, sub_idx, &demand);
                     }

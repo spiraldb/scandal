@@ -35,11 +35,11 @@ pub(super) type BatchDeliveries =
 pub(super) struct DeferredCacheDrops(SmallVec<[(BufferHandle, Option<CachedPermit>); 2]>);
 
 impl DeferredCacheDrops {
-    pub(super) fn dispose(self, scheduler: Option<&super::IoScheduler>) {
+    pub(super) fn dispose(self, budget: Option<&crate::budget::SegmentBudget>) {
         // A synchronous refund can drive another read before this list
         // finishes dropping. Its later refunds are still in progress.
         let _turn = if self.0.len() > 1 {
-            scheduler.and_then(|io| io.budget()?.consumer_turn())
+            budget.and_then(|b| b.consumer_turn())
         } else {
             None
         };
@@ -326,7 +326,7 @@ impl CoalescedSlab {
 pub(super) struct Demand {
     /// Set under the demand lock before draining, including for flushes that pinned the old shard.
     pub(super) retired: bool,
-    pub(super) held_host_count: usize,
+    pub(super) retained: usize,
     pub(super) next_read_seq: u32,
     pub(super) entries: HashMap<DemandKey, DemandEntry, FxBuildHasher>,
     /// Only coalescing objects index positional reads. Membership changes
@@ -348,7 +348,7 @@ impl Demand {
     pub(super) fn new() -> Self {
         Self {
             retired: false,
-            held_host_count: 0,
+            retained: 0,
             next_read_seq: 1,
             entries: HashMap::with_hasher(FxBuildHasher),
             wanted_ranges: BTreeSet::new(),
@@ -356,11 +356,6 @@ impl Demand {
             in_flight: HashMap::with_hasher(FxBuildHasher),
             gap_slabs: VecDeque::new(),
         }
-    }
-
-    #[inline]
-    pub(super) fn has_host_cache(&self) -> bool {
-        self.held_host_count != 0 || !self.gap_slabs.is_empty()
     }
 
     pub(super) fn remove_wanted(&mut self, (read, placement): DemandKey) {
@@ -564,29 +559,25 @@ impl Demand {
     }
 
     /// Evicts retained `gap_slabs` (first) and `EntryState::Held` Host slices up to `target_bytes`.
-    /// Returns `(total_freed_bytes, freed_gap_slab_bytes)`.
     pub(super) fn evict_held_host_bytes(
         &mut self,
         target_bytes: usize,
         retired: &mut DeferredCacheDrops,
-    ) -> (usize, usize) {
-        if target_bytes == 0 {
-            return (0, 0);
-        }
-        let mut freed_slabs = 0usize;
-        while freed_slabs < target_bytes {
+    ) {
+        let target = self.retained.saturating_sub(target_bytes);
+        while self.retained > target {
             let Some(slab) = self.gap_slabs.pop_front() else {
                 break;
             };
-            freed_slabs = freed_slabs.saturating_add(slab.buffer.len());
+            self.retained -= slab.buffer.len();
             retired.slab(slab);
         }
-        let mut freed = freed_slabs;
-        if freed >= target_bytes {
-            return (freed, freed_slabs);
+        if self.retained <= target {
+            return;
         }
         let mut held_keys: SmallVec<[DemandKey; 8]> = SmallVec::new();
-        let mut planned_reclaim = freed;
+        let mut planned_reclaim = 0usize;
+        let target_bytes = self.retained - target;
         for (&key, entry) in &self.entries {
             if key.1 == MemoryPlacement::Host
                 && let EntryState::Held { buffer, .. } = &entry.state
@@ -601,11 +592,9 @@ impl Demand {
         for key in held_keys {
             let removed = self.entries.remove(&key);
             if let Some(EntryState::Held { buffer, .. }) = removed.as_ref().map(|e| &e.state) {
-                self.held_host_count -= 1;
-                freed = freed.saturating_add(buffer.len());
+                self.retained -= buffer.len();
             }
             retired.entry(removed);
         }
-        (freed, freed_slabs)
     }
 }

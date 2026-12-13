@@ -107,7 +107,7 @@ impl Settlement {
         }
         // Disposal-only aliases leave before the publishing producer
         // retires. They cannot justify rejecting an unrelated hard claim.
-        std::mem::take(&mut self.deferred).dispose(scheduler);
+        std::mem::take(&mut self.deferred).dispose(scheduler.and_then(IoScheduler::budget));
     }
 
     pub(in crate::io) fn finish(mut self, scheduler: Option<&IoScheduler>) {

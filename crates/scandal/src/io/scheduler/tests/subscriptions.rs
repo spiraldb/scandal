@@ -91,7 +91,7 @@ fn handoff_and_first_error_preserve_credit_until_transport_ack() {
     let bytes = BufferHandle::new_host(ByteBuffer::full(7, 64));
     io.complete(reads[1].id, Ok(ReadResult::new(bytes, None)));
     assert_eq!(io.in_flight_bytes(), 0);
-    assert_eq!(io.held_host_bytes.0.load(Ordering::Acquire), 0);
+    assert_eq!(io.retained.bytes(), 0);
 }
 
 #[test]

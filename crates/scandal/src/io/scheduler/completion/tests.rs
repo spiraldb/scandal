@@ -62,7 +62,7 @@ fn cache_grant_rechecks_registration_and_new_waiters() {
         assert!(matches!(original.poll(), ReadBatchStep::Ready(Err(_))));
         assert_eq!(scheduler.take_reads(1, &mut Vec::new()), 0);
         assert_eq!(scheduler.admission().retained_bytes, 0);
-        assert!(scheduler.cached_stripes.lock().is_empty());
+        assert!(scheduler.retained.is_empty());
         if !unregister {
             assert_eq!(budget.resident_bytes(), 64);
             assert_eq!(host.charged.load(Ordering::Relaxed), 64);
@@ -190,7 +190,7 @@ fn sparse_retained_delivery_outlives_the_slab_without_pinning_it() {
         drop(scope);
         assert_eq!(budget.external_cached_bytes(), 0);
         assert_eq!(scheduler.admission().retained_bytes, 0);
-        assert!(scheduler.cached_stripes.lock().is_empty());
+        assert!(scheduler.retained.is_empty());
         assert!(!(start..start + 64).contains(&retained.as_host().as_ptr().addr()));
         assert_eq!(retained.as_host().as_slice(), vec![5; size as usize]);
     }
