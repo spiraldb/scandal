@@ -1,6 +1,7 @@
 //! Sans-IO request, priority, coalescing, and completion types (`R4`, `R12`, `R19`).
 
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
@@ -154,6 +155,36 @@ impl ByteRead {
     #[must_use]
     pub const fn suffix(len: u32) -> Self {
         Self::Suffix { len }
+    }
+
+    /// File coordinates of a complete response, clipped to the known
+    /// extent. An unresolved suffix has no absolute cache address.
+    #[must_use]
+    pub fn response_range(self, extent: Option<u64>) -> Option<Range<u64>> {
+        match self {
+            Self::Range { offset, len, .. } => {
+                let end = offset
+                    .saturating_add(u64::from(len))
+                    .min(extent.unwrap_or(u64::MAX));
+                Some(offset.min(end)..end)
+            }
+            Self::Suffix { len } => extent.map(|end| end.saturating_sub(u64::from(len))..end),
+        }
+    }
+
+    /// Positional reads may supply a prefix covering only some of the
+    /// coalesced members. A suffix must end exactly at the reported EOF.
+    pub(crate) fn accepts(self, len: usize, extent: Option<u64>) -> bool {
+        if len > self.len() || extent == Some(u64::MAX) {
+            return false;
+        }
+        self.response_range(extent).is_none_or(|range| {
+            let expected = range.end - range.start;
+            match self {
+                Self::Range { .. } => len as u64 <= expected,
+                Self::Suffix { .. } => len as u64 == expected,
+            }
+        })
     }
 
     /// Resolve a suffix against one snapshot of the physical extent. Callers

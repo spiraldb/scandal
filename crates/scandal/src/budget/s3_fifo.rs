@@ -485,6 +485,15 @@ pub struct S3FifoCache<K, V> {
     pinned_cap_bytes: usize,
 }
 
+impl<K, V> Drop for S3FifoCache<K, V> {
+    fn drop(&mut self) {
+        // The weak pressure index can no longer see these entries.
+        // Protect the entire drain, including inline refund callbacks.
+        let _refunds = self.budget.as_ref().and_then(SegmentBudget::consumer_turn);
+        drop(std::mem::take(&mut self.shards));
+    }
+}
+
 impl<K: fmt::Debug, V> fmt::Debug for S3FifoCache<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("S3FifoCache")

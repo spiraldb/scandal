@@ -59,7 +59,6 @@ impl<'a> BlockKeys<'a> {
 /// Both drivers make the same lookup, expansion and publication decisions.
 /// The async driver can additionally consult the persistent block cache.
 struct ReadThrough<'a> {
-    router: &'a RuntimeIoRouter,
     request: &'a PhysicalRead,
     keys: BlockKeys<'a>,
     size: Option<u64>,
@@ -103,24 +102,13 @@ impl<'a> ReadThrough<'a> {
             .zip(rtt)
             .map(|((kv, _), cost)| (kv.as_ref(), cost));
         Self {
-            router,
             request,
             keys,
-            size: meta.known_size,
+            size: meta
+                .known_size
+                .or_else(|| router.scheduler.upgrade()?.object_len(request.object)),
             cache,
             kv,
-        }
-    }
-
-    fn range(&self, size: Option<u64>) -> Option<Range<u64>> {
-        match self.request.read {
-            ByteRead::Range { offset, len, .. } => {
-                let end = offset
-                    .saturating_add(u64::from(len))
-                    .min(size.unwrap_or(u64::MAX));
-                Some(offset.min(end)..end)
-            }
-            ByteRead::Suffix { len } => size.map(|n| n.saturating_sub(u64::from(len))..n),
         }
     }
 
@@ -142,7 +130,7 @@ impl<'a> ReadThrough<'a> {
 
     // Async preflight must leave misses uncounted until the real lookup.
     fn lookup(&self, preflight: bool) -> Option<Blocks> {
-        let range = self.range(self.size)?;
+        let range = self.request.read.response_range(self.size)?;
         let first = range.start / self.keys.block_size;
         let past = if range.is_empty() {
             first
@@ -234,7 +222,7 @@ impl<'a> ReadThrough<'a> {
     ) -> Option<Expansion<'s>> {
         let scheduler = scheduler?;
         let size = self.size?;
-        let range = self.range(Some(size))?;
+        let range = self.request.read.response_range(Some(size))?;
         if range.is_empty() {
             return None;
         }
@@ -276,13 +264,12 @@ impl<'a> ReadThrough<'a> {
             )));
         }
         let size = self.size.or(read.object_len);
-        if self.size.is_none()
-            && let Some(len) = size
-        {
-            self.router
-                .record_known_size(self.request.object, self.keys.generation, len);
+        // Extent discovery belongs to the scheduler. The router can use a
+        // complete, well-formed response to cache its own addressed bytes.
+        if size == Some(u64::MAX) {
+            return Err(Arc::new(vortex_err!("invalid object length")));
         }
-        let Some(range) = self.range(size) else {
+        let Some(range) = self.request.read.response_range(size) else {
             return Ok(read);
         };
         let Some(host) = read.bytes.as_host_opt() else {
@@ -366,10 +353,15 @@ impl RuntimeIoRouter {
         }
         let scheduler = self.scheduler.upgrade();
         let mut request = pr.clone();
-        let expansion = plan.expand(scheduler.as_deref(), &mut request);
+        if let Some(extra) = plan.expand(scheduler.as_deref(), &mut request)
+            && let Some(Ok(response)) = drv.execute_read_sync(request)
+            && let Ok(hit) = plan.publish(response, Some(extra))
+        {
+            return Some(Ok(hit));
+        }
         Some(
-            drv.execute_read_sync(request)?
-                .and_then(|response| plan.publish(response, expansion)),
+            drv.execute_read_sync(pr.clone())?
+                .and_then(|response| plan.publish(response, None)),
         )
     }
 
@@ -396,9 +388,16 @@ impl RuntimeIoRouter {
             }
             let local = self.scheduler.upgrade();
             let mut request = pr.clone();
-            let expansion = plan.expand(scheduler.or(local.as_deref()), &mut request);
-            let response = drv.execute_read_with_scheduler(request, scheduler).await?;
-            plan.publish(response, expansion)
+            if let Some(extra) = plan.expand(scheduler.or(local.as_deref()), &mut request)
+                && let Ok(response) = drv.execute_read_with_scheduler(request, scheduler).await
+                && let Ok(hit) = plan.publish(response, Some(extra))
+            {
+                return Ok(hit);
+            }
+            let response = drv
+                .execute_read_with_scheduler(pr.clone(), scheduler)
+                .await?;
+            plan.publish(response, None)
         })
     }
 }

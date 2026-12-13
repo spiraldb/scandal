@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
-use vortex_buffer::Alignment;
 use vortex_error::SharedVortexResult;
 
 use super::super::Settlement;
@@ -18,21 +17,19 @@ use super::{IoScheduler, SliceUse};
 
 type Waiters = SmallVec<[FetchWaiter; 2]>;
 
-enum Member {
-    Held(BufferHandle),
-    Slice {
-        read: ByteRead,
-        alignment: Alignment,
-        retain: bool,
-    },
-}
-
-#[derive(Default)]
 pub(super) struct Deliveries {
-    members: SmallVec<[(Member, Waiters); 2]>,
+    hard_limit: bool,
+    members: SmallVec<[(ByteRead, SliceUse, Waiters); 2]>,
 }
 
 impl Deliveries {
+    pub(super) fn new(scheduler: &IoScheduler) -> Self {
+        Self {
+            hard_limit: scheduler.budget().is_some_and(|b| b.accountant().is_some()),
+            members: SmallVec::new(),
+        }
+    }
+
     /// A speculative neighbor can extend a physical read past the available
     /// bytes, or shift its base relative to a late device subscriber. Only
     /// retry the required waiters that cannot consume the original result.
@@ -87,17 +84,18 @@ impl Deliveries {
     }
 
     pub(super) fn push(&mut self, read: ByteRead, entry: &DemandEntry, fetches: Waiters) {
-        // The fetches have moved out. Only scopes retaining this member remain.
-        // Slab hits and refused grants still need detached sparse deliveries.
-        let member = match &entry.state {
-            EntryState::Held { buffer, .. } => Member::Held(buffer.clone()),
-            _ => Member::Slice {
-                read,
-                alignment: read.alignment(),
-                retain: entry.has_consumers(),
-            },
+        // A cache grant is independently reclaimable. Deliver from the
+        // transfer so a later required copy can evict any optional member.
+        let usage = if !self.hard_limit
+            && let EntryState::Held { buffer, .. } = &entry.state
+        {
+            SliceUse::Detached(buffer.clone())
+        } else if entry.has_consumers() {
+            SliceUse::Retained
+        } else {
+            SliceUse::Transient
         };
-        self.members.push((member, fetches));
+        self.members.push((read, usage, fetches));
     }
 
     pub(super) fn settle(
@@ -107,28 +105,13 @@ impl Deliveries {
         result: SharedVortexResult<ReadResult>,
     ) -> Settlement {
         let mut settlement = Settlement::default();
-        for (source, waiters) in self.members {
-            let member = match (source, &result) {
-                (_, Err(err)) => Err(Arc::clone(err)),
-                (Member::Held(buffer), _) => Ok(buffer),
-                (
-                    Member::Slice {
-                        read,
-                        alignment,
-                        retain,
-                    },
-                    Ok(ok),
-                ) => scheduler.slice_member(
-                    &ok.bytes,
-                    physical,
-                    read,
-                    alignment,
-                    if retain {
-                        SliceUse::Retained
-                    } else {
-                        SliceUse::Transient
-                    },
-                ),
+        let mut optional = SmallVec::<[(FetchWaiter, BufferHandle); 2]>::new();
+        for (read, usage, waiters) in self.members {
+            let member = match &result {
+                Err(err) => Err(Arc::clone(err)),
+                Ok(ok) => {
+                    scheduler.slice_member(&ok.bytes, physical, read, read.alignment(), usage)
+                }
             };
             // One copy for the strongest live sponsor. A stronger
             // optional join may only spend spare credit.
@@ -157,12 +140,23 @@ impl Deliveries {
                         Some((alignment, upgraded)) if *alignment >= fetch.alignment => {
                             upgraded.clone()
                         }
+                        _ if !buf.is_on_device() => {
+                            debug_assert!(fetch.priority.is_none_or(|p| p == Priority::Prefetch));
+                            optional.push((fetch, buf.clone()));
+                            continue;
+                        }
                         _ => scheduler.aligned_handle(buf, fetch.alignment, fetch.priority),
                     },
                 };
                 settlement.push(fetch, delivery);
             }
             let _ = Callbacks::invoke(|| drop(member));
+        }
+        // Optional copies can spend only what remains after every
+        // required member of this physical response has been funded.
+        for (fetch, buf) in optional {
+            let delivery = scheduler.aligned_handle(&buf, fetch.alignment, fetch.priority);
+            settlement.push(fetch, delivery);
         }
         let _ = Callbacks::invoke(|| drop(result));
         settlement.drain(Some(scheduler));

@@ -1288,7 +1288,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let obj = sched.register(ObjectSpec::nvme(
         "mem://prio_compute.vortex",
-        Some(256 * 1024),
+        Some(3_004_096),
     ));
 
     // Two chunks far apart so each chunk's filter and payload reads are distinct PhysicalReads:

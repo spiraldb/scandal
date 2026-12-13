@@ -354,15 +354,6 @@ impl RuntimeIoRouter {
     fn lookup_route(&self, id: ObjectId) -> Option<RegisteredRoute> {
         self.routes.read().active.get(&id).cloned()
     }
-
-    pub(super) fn record_known_size(&self, id: ObjectId, generation: u64, total_size: u64) {
-        if let Some(route) = self.routes.write().active.get_mut(&id)
-            && route.meta.generation == generation
-            && route.meta.known_size.is_none()
-        {
-            route.meta.known_size = Some(total_size);
-        }
-    }
 }
 
 impl HostIoDriver for RuntimeIoRouter {

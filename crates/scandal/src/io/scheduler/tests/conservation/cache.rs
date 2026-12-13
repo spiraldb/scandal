@@ -93,41 +93,68 @@ fn replacing_the_accountant_never_reclaims_the_original_pools_cache() {
 
 #[test]
 fn clearing_a_paid_index_cannot_deny_a_waiter_between_two_refunds() {
-    struct Retry(Arc<IoScheduler>);
+    struct Retry(
+        Arc<IoScheduler>,
+        Arc<Ledger>,
+        Mutex<Option<crate::sync::WaitRegistration>>,
+    );
     impl Wake for Retry {
         fn wake(self: Arc<Self>) {
-            assert_eq!(self.0.issue_reads(None, 1).len(), 0);
+            // Re-arm once to catch the interval between the end of the
+            // first backing's own turn and retirement of the second.
+            if self.1.charged() != 0 {
+                assert_eq!(self.0.issue_reads(None, 1).len(), 0);
+                let mut second = self.2.lock();
+                if second.is_none() {
+                    *second = self
+                        .0
+                        .budget()
+                        .unwrap()
+                        .waiter()
+                        .register_scoped(Waker::from(self.clone()));
+                }
+            }
         }
     }
-    let ledger = Ledger::new(128);
-    let budget = SegmentBudget::new(256).with_accountant(ledger.clone());
-    let cache = S3FifoCache::for_pool(256, 0, 64, &budget);
-    for item in [1u8, 2] {
-        let grant = cache.reserve_item(64).unwrap();
-        let bytes = grant.attach_host(ByteBuffer::full(item, 64)).unwrap();
-        assert!(cache.insert(item, bytes, 64, CacheTier::Data));
+    for implicit in [false, true] {
+        let ledger = Ledger::new(128);
+        let budget = SegmentBudget::new(256).with_accountant(ledger.clone());
+        let cache = S3FifoCache::for_pool(256, 0, 64, &budget);
+        for item in [1u8, 2] {
+            let grant = cache.reserve_item(64).unwrap();
+            let bytes = grant.attach_host(ByteBuffer::full(item, 64)).unwrap();
+            assert!(cache.insert(item, bytes, 64, CacheTier::Data));
+        }
+        assert_eq!(ledger.charged(), 128);
+        let io = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
+        let scope = io.scope();
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch(key(&io, "independent", 128));
+        let next = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+        let first = budget.waiter();
+        let _reg = first
+            .register_scoped(Waker::from(Arc::new(Retry(
+                io.clone(),
+                ledger.clone(),
+                Mutex::default(),
+            ))))
+            .unwrap();
+        if implicit {
+            drop(cache)
+        } else {
+            cache.clear()
+        }
+        assert!(first.has_advanced());
+        assert!(!next.is_ready());
+        assert_eq!(ledger.charged(), 0);
+        let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+        ack.complete(Ok(ledger.read(128)));
+        assert!(matches!(next.poll(), ReadBatchStep::Ready(Ok(_))));
+        assert_eq!(ledger.charged(), 0);
     }
-    assert_eq!(ledger.charged(), 128);
-    let io = Arc::new(IoScheduler::new(
-        IoLimits::unlimited(),
-        Some(budget.clone()),
-    ));
-    let scope = io.scope();
-    let mut b = ReadBatchBuilder::default();
-    b.add_fetch(key(&io, "independent", 128));
-    let next = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
-    let first = budget.waiter();
-    let _reg = first
-        .register_scoped(Waker::from(Arc::new(Retry(io.clone()))))
-        .unwrap();
-    cache.clear();
-    assert!(first.has_advanced());
-    assert!(!next.is_ready());
-    assert_eq!(ledger.charged(), 0);
-    let (_, ack) = io.issue_reads(None, 1).next().unwrap();
-    ack.complete(Ok(ledger.read(128)));
-    assert!(matches!(next.poll(), ReadBatchStep::Ready(Ok(_))));
-    assert_eq!(ledger.charged(), 0);
 }
 
 #[test]
@@ -179,5 +206,59 @@ fn optional_alignment_cannot_displace_another_schedulers_cache() {
             drop((scope, subscriber, peer_scope));
             assert_eq!(ledger.charged(), 0);
         }
+    }
+}
+
+#[test]
+fn optional_copies_cannot_spend_a_sibling_members_required_credit() {
+    for (same_member, reverse) in [(false, false), (false, true), (true, false)] {
+        let len = if same_member { 8 } else { 16 };
+        let ledger = Ledger::new(len + 8);
+        let budget = SegmentBudget::new(32).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+        let owner = io.scope();
+        let obj = io.register(ObjectSpec::nvme("siblings", Some(16)));
+        let first = ReadTarget::new(obj, ByteRead::range(0, 8));
+        let last = ReadTarget::new(obj, ByteRead::range((len - 8) as u64, 8));
+        let mut reads = ReadBatchBuilder::default();
+        reads.add_fetch(first);
+        if !same_member {
+            reads.add_fetch(last);
+        }
+        let wave = owner.submit_batch(&mut owner.session(), reads, Priority::Demand);
+        let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+        assert_eq!(read.read.len(), len);
+        let (first, last) = if reverse {
+            (last, first)
+        } else {
+            (first, last)
+        };
+        let hint = owner.speculative_child();
+        let mut optional = ReadBatchBuilder::default();
+        optional.add_fetch(first.with_alignment(Alignment::new(8)));
+        let listener = hint.submit_batch(&mut hint.session(), optional, Priority::Demand);
+        let retain = io.scope();
+        if same_member {
+            let mut session = retain.session();
+            let _ = session.submit(first.with_alignment(Alignment::new(8)), IoIntent::Prefetch);
+            retain.flush(&mut session);
+        }
+        let mut required = ReadBatchBuilder::default();
+        let align = Alignment::new(16);
+        required.add_fetch(last.with_alignment(align));
+        let required = owner.submit_batch(&mut owner.session(), required, Priority::Demand);
+        let host = ByteBuffer::copy_from_aligned(vec![3; len + 1], align).slice_unaligned(1..);
+        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(host), None)));
+        let ReadBatchStep::Ready(Ok(out)) = required.poll() else {
+            panic!("required copy lost to optional listener")
+        };
+        assert!(out[0].is_aligned_to(align));
+        assert!(matches!(wave.poll(), ReadBatchStep::Ready(Ok(_))));
+        assert_eq!(
+            matches!(listener.poll(), ReadBatchStep::Ready(Ok(_))),
+            same_member
+        );
+        drop((out, owner, hint, retain));
+        assert_eq!(ledger.charged(), 0);
     }
 }

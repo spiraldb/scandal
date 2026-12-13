@@ -29,6 +29,7 @@ use super::{IoScheduler, ObjectShard};
 /// A cached member charged by its own size must own its backing allocation.
 /// A delivery paid for by the whole slab can share it until consumed.
 enum SliceUse {
+    Detached(BufferHandle),
     Transient,
     Retained,
     Independent,
@@ -156,12 +157,7 @@ impl IoScheduler {
             let mismatch = device_result == Some(group.placement.is_host());
             // An invalid response cannot establish a file extent.
             let supplied = result.as_ref().ok().and_then(|r| r.object_len);
-            let short_suffix = |extent: Option<u64>| {
-                matches!(group.physical_read, ByteRead::Suffix { .. })
-                    && extent.is_some_and(|total| {
-                        (len as u64) < total.min(group.physical_read.len() as u64)
-                    })
-            };
+            let valid = |extent| group.physical_read.accepts(len, extent);
             let mut conflict = false;
             let invalid = if measured.is_none() {
                 Some(vortex_err!("device measurement failed"))
@@ -169,13 +165,8 @@ impl IoScheduler {
                 Some(vortex_err!(
                     "host returned a buffer on the wrong memory placement"
                 ))
-            } else if len > group.physical_read.len() {
-                Some(vortex_err!("read returned more than its admitted range"))
-            } else if short_suffix(supplied) {
-                Some(vortex_err!(
-                    "short suffix for registered object {:?}",
-                    object_id
-                ))
+            } else if !valid(supplied) {
+                Some(vortex_err!("invalid response extent for {:?}", object_id))
             } else if supplied.is_some_and(|size| !shard.accept_length(size)) {
                 conflict = true;
                 Some(vortex_err!(
@@ -187,8 +178,7 @@ impl IoScheduler {
             };
             let extent = shard.object_len();
             let invalid = invalid.or_else(|| {
-                short_suffix(extent)
-                    .then(|| vortex_err!("short suffix for registered object {:?}", object_id))
+                (!valid(extent)).then(|| vortex_err!("invalid response extent for {:?}", object_id))
             });
             let interest = result.as_ref().ok().and_then(|_| {
                 // A short range can fail a required member. No cache transaction
@@ -236,7 +226,7 @@ impl IoScheduler {
             )),
             _ => None,
         };
-        let mut deliveries = Deliveries::default();
+        let mut deliveries = Deliveries::new(self);
         let mut superseded = super::demand::DeferredCacheDrops::default();
         {
             let mut demand = self.retained.edit(
@@ -310,9 +300,10 @@ impl IoScheduler {
 
             self.reconcile(&shard, sub_idx, &demand);
         }
-        let settlement = deliveries.settle(self, group.physical_read, result);
+        // No provisional cache grant may compete with required fan-out.
         drop(retention);
         drop(superseded);
+        let settlement = deliveries.settle(self, group.physical_read, result);
         let _ = Callbacks::invoke(|| drop(rejected));
         drop(ack);
         // A synchronous wake can immediately consume the final alias.
@@ -450,6 +441,9 @@ impl IoScheduler {
         alignment: Alignment,
         usage: SliceUse,
     ) -> SharedVortexResult<BufferHandle> {
+        if let SliceUse::Detached(buffer) = usage {
+            return Ok(buffer);
+        }
         let parent_len = parent.len();
         let range = match (phys_read, member) {
             (

@@ -1163,6 +1163,129 @@ mod runtime_suite {
         }
     }
 
+    #[derive(Debug)]
+    struct FaultyBlock {
+        synchronous: bool,
+        first: Option<(usize, u64)>,
+        calls: AtomicUsize,
+        accountant: Arc<StrictHostAccountant>,
+    }
+
+    impl FaultyBlock {
+        fn read(&self, request: PhysicalRead) -> SharedVortexResult<ReadResult> {
+            let (len, size) = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert_eq!(request.read.len(), 8);
+                self.first
+                    .ok_or_else(|| Arc::new(vortex_err!("injected wide read error")))?
+            } else {
+                assert_eq!(self.accountant.reserved_bytes(), request.read.len());
+                (request.read.len(), 8)
+            };
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(17, len)),
+                Some(size),
+            ))
+        }
+    }
+    impl HostIoDriver for FaultyBlock {
+        fn is_synchronous(&self) -> bool {
+            self.synchronous
+        }
+        fn execute_read_sync(
+            &self,
+            request: PhysicalRead,
+        ) -> Option<SharedVortexResult<ReadResult>> {
+            self.synchronous.then(|| self.read(request))
+        }
+        fn execute_read<'a>(
+            &'a self,
+            request: PhysicalRead,
+        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+            Box::pin(async move { self.read(request) })
+        }
+        fn drive_sync(&self, _: &IoScheduler, _: usize) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn only_an_accepted_response_can_teach_the_router_an_extent() {
+        block_on_rt(async {
+            for synchronous in [false, true] {
+                for first in [None, Some((5, 8)), Some((8, 6)), Some((8, u64::MAX))] {
+                    for discovery in [false, true] {
+                        let accountant = StrictHostAccountant::new(16);
+                        let rt = ScanRuntime::builder()
+                            .with_memory_budget_bytes(16)
+                            .with_accountant(accountant.clone())
+                            .with_io_limits(IoLimits::new(8, 1))
+                            .with_block_cache_tiered(16, 16, 8)
+                            .build();
+                        let io = rt.scheduler();
+                        let driver = Arc::new(FaultyBlock {
+                            synchronous,
+                            first,
+                            calls: AtomicUsize::default(),
+                            accountant: accountant.clone(),
+                        });
+                        let id = rt.register_custom_object(
+                            ObjectSpec::new(
+                                ObjectIdentity::versioned("discovery", "v"),
+                                1,
+                                None,
+                                (!discovery).then_some(8),
+                            ),
+                            driver.clone(),
+                        );
+                        let scope = io.scope();
+                        for attempt in 0..=usize::from(discovery) {
+                            let mut b = ReadBatchBuilder::default();
+                            let target = if discovery {
+                                ByteRead::suffix(8)
+                            } else {
+                                ByteRead::range(3, 1)
+                            };
+                            b.add_fetch(ReadTarget::new(id, target));
+                            let batch =
+                                scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+                            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+                            let result = if synchronous {
+                                rt.io_router().execute_read_sync(read).unwrap()
+                            } else {
+                                rt.io_router()
+                                    .execute_read_with_scheduler(read, Some(io))
+                                    .await
+                            };
+                            assert_eq!(io.in_flight_bytes(), target.len());
+                            ack.complete(result);
+                            if discovery && attempt == 0 {
+                                assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+                                assert_eq!(io.object_len(id), None);
+                            } else {
+                                let ReadBatchStep::Ready(Ok(out)) = batch.poll() else {
+                                    panic!("exact read did not recover")
+                                };
+                                assert_eq!(out[0].as_host().as_slice(), vec![17; target.len()]);
+                                assert_eq!(io.object_len(id), Some(8));
+                            }
+                            if attempt == 0 {
+                                assert_eq!(
+                                    rt.block_cache_resident_bytes(),
+                                    0,
+                                    "sync={synchronous} discovery={discovery} response={first:?}"
+                                );
+                            }
+                            let _ = rt.clear_caches();
+                            scope.clear();
+                            assert_eq!(accountant.reserved_bytes(), 0);
+                        }
+                        assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
+                    }
+                }
+            }
+        })
+    }
+
     #[test]
     fn block_expansion_charges_one_slot_and_only_the_live_extents() -> VortexResult<()> {
         block_on_rt(async {
