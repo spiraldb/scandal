@@ -1,4 +1,4 @@
-//! Per-object `Demand` state machine, priority seed rings, and bidirectional range coalescing.
+//! Per-object `Demand` state machine, ordered seed index, and bidirectional range coalescing.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
@@ -20,6 +20,7 @@ use crate::io::types::{
 };
 
 use super::reservation::ReadReservation;
+use super::seeds::{Seeds, Ticket};
 
 pub(super) type DemandKey = (ByteRead, MemoryPlacement);
 pub(super) type SessionDeliveries = SmallVec<[(SessionId, Arc<SessionInbox>, Vec<Completion>); 2]>;
@@ -59,7 +60,7 @@ pub(super) type ImmediateHit = (
 /// Explicit lifecycle state of a logical [`ByteRead`] entry inside an `ObjectShard` (`AGENTS.md` #3).
 pub(super) enum EntryState {
     /// Queued in `Demand`, optionally seeded in `Demand::seeds` at `(Priority, seq)`.
-    Wanted { seed_key: Option<(Priority, u64)> },
+    Wanted { seed_key: Option<Ticket> },
     /// Merged into an active `PhysicalRead` currently dispatched to the external I/O driver.
     InFlight,
     /// Previously fetched via coalescing (`Announce`/`Prefetch`); detached slice retained until consumed or scope-dropped (`R4`, `S9`).
@@ -281,9 +282,7 @@ pub(super) struct Demand {
     /// A seed reissued after a mixed read failed stays out of this index
     /// so it can neither gather neighbors nor be gathered by another seed.
     pub(super) wanted_ranges: BTreeSet<(MemoryPlacement, u64, u32)>,
-    pub(super) seeds: [VecDeque<(u64, DemandKey)>; 3],
-    /// Number of consecutive times the current head seed was bypassed by a smaller read.
-    pub(super) head_bypass_count: usize,
+    pub(super) seeds: Seeds,
     pub(super) in_flight: HashMap<u32, InFlightGroup, FxBuildHasher>,
     /// Budget-accounted, scope-bound cache of recently completed coalesced reads that bridged
     /// inter-member gaps. Eliminates Wave-2 re-reads of gap bytes (e.g. `Dict` codes or sibling
@@ -301,8 +300,7 @@ impl Demand {
             next_read_seq: 1,
             entries: HashMap::with_hasher(FxBuildHasher),
             wanted_ranges: BTreeSet::new(),
-            seeds: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
-            head_bypass_count: 0,
+            seeds: Seeds::default(),
             in_flight: HashMap::with_hasher(FxBuildHasher),
             gap_slabs: VecDeque::new(),
         }
@@ -311,117 +309,6 @@ impl Demand {
     #[inline]
     pub(super) fn has_host_cache(&self) -> bool {
         self.held_host_count != 0 || !self.gap_slabs.is_empty()
-    }
-
-    pub(super) fn has_seeds(&self) -> bool {
-        !self.seeds[0].is_empty() || !self.seeds[1].is_empty() || !self.seeds[2].is_empty()
-    }
-
-    #[inline]
-    pub(super) fn peek_seed(&mut self) -> Option<(Priority, u64, DemandKey)> {
-        for priority in [Priority::Pioneer, Priority::Demand, Priority::Prefetch] {
-            let queue = &mut self.seeds[priority as usize];
-            while let Some(&(sequence, key)) = queue.front() {
-                if self.entries.get(&key).is_some_and(|entry| {
-                    matches!(
-                        entry.state, EntryState::Wanted { seed_key: Some(token) }
-                            if token == (priority, sequence)
-                    )
-                }) {
-                    return Some((priority, sequence, key));
-                }
-                queue.pop_front();
-            }
-        }
-        None
-    }
-
-    /// Bounded out-of-order lookahead window for admitting smaller reads when the head
-    /// read exceeds remaining byte credits.
-    pub(super) const LOOKAHEAD_WINDOW: usize = 16;
-    /// Maximum number of times the head read may be bypassed before we stop bypassing
-    /// and wait for byte credits to drain for it.
-    pub(super) const MAX_HEAD_BYPASSES: usize = 8;
-
-    #[inline]
-    pub(super) fn peek_fitting_seed(
-        &mut self,
-        max_bytes: Option<usize>,
-    ) -> Option<(Priority, usize, u64, DemandKey)> {
-        let (head_prio, head_seq, head_key) = self.peek_seed()?;
-        let Some(limit) = max_bytes else {
-            self.head_bypass_count = 0;
-            return Some((head_prio, 0, head_seq, head_key));
-        };
-        if head_prio == Priority::Pioneer || head_key.0.len() <= limit {
-            self.head_bypass_count = 0;
-            return Some((head_prio, 0, head_seq, head_key));
-        }
-        if self.head_bypass_count >= Self::MAX_HEAD_BYPASSES {
-            return None;
-        }
-        let mut scanned = 0usize;
-        let prios: &[Priority] = if head_prio == Priority::Demand {
-            &[Priority::Demand, Priority::Prefetch]
-        } else {
-            &[Priority::Prefetch]
-        };
-        for &prio in prios {
-            let skip = usize::from(prio == head_prio);
-            for (idx, &(seq, k)) in self.seeds[prio as usize].iter().enumerate().skip(skip) {
-                if scanned >= Self::LOOKAHEAD_WINDOW {
-                    return None;
-                }
-                scanned += 1;
-                if let Some(e) = self.entries.get(&k)
-                    && matches!(
-                        e.state,
-                        EntryState::Wanted {
-                            seed_key: Some((p, s))
-                        } if p == prio && s == seq
-                    )
-                    && k.0.len() <= limit
-                {
-                    self.head_bypass_count += 1;
-                    return Some((prio, idx, seq, k));
-                }
-            }
-        }
-        None
-    }
-
-    #[inline]
-    pub(super) fn pop_seed_front(&mut self, prio: Priority) {
-        let _ = self.seeds[prio as usize].pop_front();
-    }
-
-    #[inline]
-    pub(super) fn peek_seed_for_session(
-        &self,
-        session_id: SessionId,
-    ) -> Option<(Priority, usize, u64, DemandKey)> {
-        let prios = [Priority::Pioneer, Priority::Demand, Priority::Prefetch];
-        for prio in prios {
-            for (idx, &(seq, k)) in self.seeds[prio as usize].iter().enumerate() {
-                if let Some(e) = self.entries.get(&k)
-                    && matches!(
-                        e.state,
-                        EntryState::Wanted {
-                            seed_key: Some((p, s))
-                        } if p == prio && s == seq
-                    )
-                    && e.seeds_for(session_id)
-                {
-                    return Some((prio, idx, seq, k));
-                }
-            }
-        }
-        None
-    }
-
-    #[inline]
-    pub(super) fn pop_seed_at(&mut self, prio: Priority, idx: usize) {
-        let _ = self.seeds[prio as usize].remove(idx);
     }
 
     pub(super) fn remove_wanted(&mut self, (read, placement): DemandKey) {
@@ -607,6 +494,12 @@ impl Demand {
         for &m in members {
             if let Some(m_entry) = self.entries.get_mut(&m) {
                 speculative_span |= members.len() > 1 && !m_entry.has_required_seed();
+                if let EntryState::Wanted {
+                    seed_key: Some(ticket),
+                } = m_entry.state
+                {
+                    self.seeds.remove(ticket);
+                }
                 m_entry.state = EntryState::InFlight;
             }
         }

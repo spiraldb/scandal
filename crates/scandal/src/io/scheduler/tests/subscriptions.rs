@@ -111,6 +111,7 @@ fn last_drop_racing_publication_cannot_leave_a_live_seed() {
             scope.flush(&mut session);
         });
         assert_eq!(io.pending_fetches.0.load(Ordering::Acquire), 0);
+        assert!(!io.has_formable_io());
         assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
     }
 }
@@ -274,8 +275,14 @@ fn shared_wave_conserves_slots_and_physical_credit_across_failures() {
                         }
                         if stage == 0 {
                             scope.flush(&mut session);
-                            io.take_reads(3, &mut issued);
                             let expected = pending[0] | pending[1];
+                            let snapshot = io.admission();
+                            assert_eq!(snapshot.queued_reads, expected.count_ones() as usize);
+                            assert_eq!(snapshot.queued_bytes, expected.count_ones() as usize * 32);
+                            assert_eq!(io.has_formable_io(), expected != 0);
+                            io.take_reads(3, &mut issued);
+                            assert_eq!(io.admission().queued_reads, 0);
+                            assert!(!io.has_formable_io());
                             assert_eq!(issued.len(), expected.count_ones() as usize);
                             for (i, obj) in objects.iter().enumerate() {
                                 assert_eq!(

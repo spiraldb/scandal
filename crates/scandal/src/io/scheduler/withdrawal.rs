@@ -127,9 +127,14 @@ impl IoScheduler {
                         settlement.driver_changed |= self.withdraw_slabs(
                             &mut demand,
                             scope,
-                            Some((read, placement)),
+                            // A suffix slab may have been published between
+                            // choosing the stripe and acquiring its lock.
+                            Some((read.resolve_suffix(shard.object_len()), placement)),
                             &mut settlement.deferred,
                         );
+                    }
+                    if released {
+                        self.reconcile(&shard, stripe, &demand, true);
                     }
                     self.cache_transition(&shard, stripe, had_cache, demand.has_host_cache());
                     freed_bytes = freed_bytes.saturating_add(freed);
@@ -205,23 +210,21 @@ impl IoScheduler {
                     }
                     unused
                 }
-                EntryState::Wanted { seed_key } => {
-                    // Only downgrade a live seed. A previously declined hint
-                    // stays passive until a new subscriber requests it.
-                    if let Some((priority, sequence)) = *seed_key {
-                        let live = entry.live_priority();
-                        if live != Some(priority) {
-                            changed = true;
-                            entry.state = EntryState::Wanted {
-                                seed_key: live.map(|next| {
-                                    demand.seeds[next as usize].push_back((sequence, key));
-                                    (next, sequence)
-                                }),
-                            };
-                        }
+                EntryState::Wanted {
+                    seed_key: Some((priority, _)),
+                } => {
+                    // A declined hint stays passive until a new sponsor arrives.
+                    let old = *priority;
+                    let live = entry.live_priority();
+                    if live != Some(old)
+                        && let EntryState::Wanted { seed_key } = &mut entry.state
+                    {
+                        changed = true;
+                        demand.seeds.replace(seed_key, key, live);
                     }
                     unused
                 }
+                EntryState::Wanted { seed_key: None } => unused,
                 EntryState::InFlight => {
                     orphaned = was_active && !entry.needs_flight();
                     false

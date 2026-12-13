@@ -11,7 +11,7 @@ use vortex_error::{SharedVortexResult, vortex_err};
 use crate::budget::DetachPolicy;
 use crate::io::object::ObjectId;
 use crate::io::scope::ScopeId;
-use crate::io::types::{ByteRead, PhysicalReadId, Priority, ReadResult};
+use crate::io::types::{ByteRead, PhysicalReadId, ReadResult};
 
 mod delivery;
 mod retention;
@@ -104,14 +104,11 @@ impl IoScheduler {
         if let Some(shard) = shard
             && shard.slots.available(shard)
         {
-            let seeded = shard.seeded_mask.load(Ordering::Acquire);
-            let pioneer = shard.pioneer_mask.load(Ordering::Acquire) & seeded;
-            for mut mask in [pioneer, seeded & !pioneer] {
-                while mask != 0 {
-                    let index = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    self.enqueue_formable(shard, index);
-                }
+            let mut mask = shard.seeded_mask.load(Ordering::Acquire);
+            while mask != 0 {
+                let index = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                self.revisit(shard, index);
             }
         }
         if self.may_have_waiting_demand(1) {
@@ -164,7 +161,7 @@ impl IoScheduler {
                 && extent.is_some_and(|total| {
                     (len as u64) < total.min(group.physical_read.len() as u64)
                 });
-            let interest = result.as_ref().ok().and_then(|read| {
+            let interest = result.as_ref().ok().and_then(|_| {
                 // A short range can fail a required member. No cache transaction
                 // may refund the grant before settlement of such failures.
                 if conflict
@@ -180,12 +177,9 @@ impl IoScheduler {
                         return None;
                     }
                 }
-                Interest::snapshot(
-                    &group,
-                    &demand,
-                    len,
-                    read.object_len.or_else(|| shard.object_len()),
-                )
+                // The same extent must govern validation, stripe and cache
+                // identity even if a sibling publishes a length concurrently.
+                Interest::snapshot(&group, &demand, len, extent)
             });
             (group, interest, conflict, short_suffix)
         };
@@ -230,7 +224,6 @@ impl IoScheduler {
                 return;
             }
             let had_cache = demand.has_host_cache();
-            let mut reissued = false;
             for (index, key) in group.members.into_iter().enumerate() {
                 let Some(mut entry) = demand.entries.remove(&key) else {
                     continue;
@@ -249,13 +242,10 @@ impl IoScheduler {
                         &mut entry,
                     )
                 {
-                    let seq = self.next_seed_seq.0.fetch_add(1, Ordering::Relaxed);
                     entry.state = EntryState::Wanted {
-                        seed_key: Some((priority, seq)),
+                        seed_key: Some(demand.seeds.insert(key, priority)),
                     };
-                    demand.seeds[priority as usize].push_back((seq, key));
                     demand.entries.insert(key, entry);
-                    reissued = true;
                     continue;
                 }
                 if let Some(cache) = &mut retention {
@@ -283,15 +273,7 @@ impl IoScheduler {
                 cache.publish_slab(self, &mut demand);
             }
             self.cache_transition(&shard, sub_idx, had_cache, demand.has_host_cache());
-            shard.update_seed_masks(
-                sub_idx,
-                demand.has_seeds(),
-                !demand.seeds[Priority::Pioneer as usize].is_empty(),
-            );
-            // Pair publication with a racing slot release, as in dispatch.
-            if reissued && shard.slots.should_requeue(&shard) {
-                self.enqueue_formable(&shard, sub_idx);
-            }
+            self.reconcile(&shard, sub_idx, &demand, true);
         }
         let settlement = deliveries.settle(group.physical_read, result);
         let owner = owner.or_else(|| reservation.and_then(|r| r.release(self)));
@@ -338,6 +320,7 @@ impl IoScheduler {
                         dropped_held_bytes = dropped_held_bytes.saturating_add(freed_host);
                     }
                 }
+                self.reconcile(&shard, index, &demand, true);
                 if dropped_held_bytes > 0 {
                     self.held_host_bytes
                         .0

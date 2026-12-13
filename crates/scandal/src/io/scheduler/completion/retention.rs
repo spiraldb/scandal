@@ -173,6 +173,8 @@ impl Retention {
         let Some(slab) = &mut self.slab else {
             return;
         };
+        // A suffix slab's end is the extent used to validate its stripe.
+        let read = read.resolve_suffix(Some(slab.end));
         for fetch in &entry.fetches {
             if !slab.sessions.contains(&fetch.session_id) {
                 slab.sessions.push(fetch.session_id);

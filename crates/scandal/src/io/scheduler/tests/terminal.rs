@@ -1,8 +1,13 @@
 //! Observe the external scheduling and accounting boundary during retirement.
 
+use crate::io::MemoryPlacement;
+use crate::io::read_batch::ReadBatch;
+use crate::io::session::Destination;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Wake, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
@@ -362,4 +367,72 @@ fn declined_seed_cannot_dispatch_its_sibling_during_the_same_drain() {
         )),
     );
     assert!(matches!(peer.poll(), ReadBatchStep::Ready(Ok(_))));
+}
+
+#[test]
+fn an_independent_poller_cannot_claim_failure_during_sibling_withdrawal() {
+    for abandon in [false, true] {
+        let io = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let targets = ["issued", "queued"].map(|name| {
+            ReadTarget::new(
+                io.register(ObjectSpec::nvme(name, Some(32))),
+                ByteRead::range(0, 32),
+            )
+        });
+        let mut batch = Some(ReadBatch::stage(
+            &mut session,
+            Priority::Demand,
+            targets
+                .into_iter()
+                .map(|target| (target, MemoryPlacement::Host, false)),
+        ));
+        let Destination::Batch(sink, _) = &session.submits[0].1 else {
+            unreachable!()
+        };
+        let sink = sink.clone();
+        scope.flush(&mut session);
+        let mut reads = Vec::new();
+        assert_eq!(io.take_reads(1, &mut reads), 1);
+        let issued = reads[0].id;
+        let sibling = targets
+            .into_iter()
+            .find(|t| t.object != reads[0].object)
+            .expect("other target");
+        let shard = io.shard(sibling.object).expect("sibling object");
+        let held = shard.sub_shards[shard.sub_shard_for_read(sibling.read)]
+            .demand
+            .lock();
+        let driver = Arc::clone(&io);
+        let completion = thread::spawn(move || {
+            driver.complete(issued, Err(Arc::new(vortex_err!("read failed"))))
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sink.is_live() {
+            assert!(Instant::now() < deadline, "failure did not close the wave");
+            thread::yield_now();
+        }
+        let ReadBatchStep::Blocked(waiter) = batch.as_ref().expect("consumer").poll() else {
+            panic!("failure exposed before logical withdrawal")
+        };
+        let wake = Arc::new(CheckClosed {
+            scheduler: io.clone(),
+            woke: AtomicBool::new(false),
+        });
+        let _subscription = waiter
+            .register_scoped(Waker::from(wake.clone()))
+            .expect("park");
+        if abandon {
+            drop(batch.take());
+        }
+        assert!(!wake.woke.load(Ordering::Acquire));
+        drop(held);
+        completion.join().expect("driver");
+        assert!(wake.woke.load(Ordering::Acquire));
+        assert!(!io.has_live_io());
+        if let Some(batch) = batch {
+            assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+        }
+    }
 }

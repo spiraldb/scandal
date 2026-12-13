@@ -53,16 +53,7 @@ impl IoScheduler {
 
         // Batch consecutive submissions to the same stripe.
         if !session.flushing.is_empty() {
-            let fetch_cnt = session
-                .flushing
-                .iter()
-                .filter(|(r, dst)| dst.live() && r.intent.delivers_completion())
-                .count();
-            if fetch_cnt > 0 {
-                session
-                    .flushed_fetches
-                    .fetch_add(fetch_cnt, Ordering::Release);
-            }
+            let mut fetch_cnt = 0;
             let mut immediate_hits: SmallVec<[ImmediateHit; 4]> = SmallVec::new();
 
             let mut idx = 0;
@@ -110,7 +101,8 @@ impl IoScheduler {
                         vortex_err!("Unregistered ObjectId {:?}", obj_id)
                     });
                     for (req, batch_opt) in session.flushing[run_start..run_end].iter_mut() {
-                        if req.intent.delivers_completion() {
+                        if req.intent.delivers_completion() && batch_opt.live() {
+                            fetch_cnt += 1;
                             immediate_hits.push((
                                 req.request_id,
                                 batch_opt.take_batch(),
@@ -121,7 +113,7 @@ impl IoScheduler {
                     continue;
                 };
 
-                let mut shard_has_seeds = false;
+                let mut added_seed = false;
                 {
                     let mut demand = live_demand;
                     let had_cache = demand.has_host_cache();
@@ -136,6 +128,7 @@ impl IoScheduler {
                             continue;
                         }
                         let req = *req_ref;
+                        fetch_cnt += usize::from(req.intent.delivers_completion());
                         let placement = req.placement();
                         let may_seed = scope.admission != FetchAdmission::ExistingOnly;
                         if !may_seed && !req.intent.delivers_completion() {
@@ -183,7 +176,6 @@ impl IoScheduler {
                         };
 
                         let Demand {
-                            in_flight,
                             held_host_count,
                             entries,
                             wanted_ranges,
@@ -278,15 +270,8 @@ impl IoScheduler {
                                             Some((old_prio, _)) => new_prio < old_prio,
                                         };
                                         if should_upgrade {
-                                            let seq = self
-                                                .next_seed_seq
-                                                .0
-                                                .fetch_add(1, Ordering::Relaxed);
-                                            let key = (new_prio, seq);
-                                            seeds[new_prio as usize].push_back((seq, d_key));
-                                            *seed_key = Some(key);
-                                            shard_has_seeds =
-                                                in_flight.len() < shard.spec.concurrency;
+                                            seeds.replace(seed_key, d_key, Some(new_prio));
+                                            added_seed = true;
                                         }
                                     }
                                 }
@@ -322,11 +307,8 @@ impl IoScheduler {
                             }
 
                             let seed_key = seed_priority.map(|prio| {
-                                let seq = self.next_seed_seq.0.fetch_add(1, Ordering::Relaxed);
-                                let key = (prio, seq);
-                                seeds[prio as usize].push_back((seq, d_key));
-                                shard_has_seeds = in_flight.len() < shard.spec.concurrency;
-                                key
+                                added_seed = true;
+                                seeds.insert(d_key, prio)
                             });
 
                             let mut fetches = SmallVec::new();
@@ -357,19 +339,17 @@ impl IoScheduler {
                         }
                     }
                     self.cache_transition(shard, sub_idx, had_cache, demand.has_host_cache());
-                    shard.update_seed_masks(
-                        sub_idx,
-                        demand.has_seeds(),
-                        !demand.seeds[Priority::Pioneer as usize].is_empty(),
-                    );
-                }
-
-                if shard_has_seeds {
-                    self.enqueue_formable(shard, sub_idx);
-                    settlement.driver_changed = true;
+                    if added_seed {
+                        settlement.driver_changed |= self.reconcile(shard, sub_idx, &demand, true);
+                    }
                 }
             }
 
+            if fetch_cnt != 0 {
+                session
+                    .flushed_fetches
+                    .fetch_add(fetch_cnt, Ordering::Release);
+            }
             session.flushing.clear();
 
             for (req_id, batch_slot, res) in immediate_hits {

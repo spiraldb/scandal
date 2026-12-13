@@ -45,7 +45,7 @@ impl IoScheduler {
         max: usize,
         out: &mut Vec<PhysicalRead>,
     ) -> usize {
-        if max == 0 || self.formable_len.0.load(Ordering::Acquire) == 0 {
+        if max == 0 || self.ready.len() == 0 {
             return 0;
         }
         struct FormingGuard<'a>(&'a AtomicUsize);
@@ -61,9 +61,9 @@ impl IoScheduler {
 
         // For session-scoped drains (`take_reads_for_session`), snapshot the formable shards
         // instead of popping them so a sibling worker's concurrent drain never observes a
-        // transient `formable_len == 0` while its own seeds remain queued on the same shard.
+        // transient `ready.len() == 0` while its own seeds remain queued on the same shard.
         let mut scoped_shards = if session_filter.is_some() {
-            self.snapshot_formable()
+            self.ready.snapshot()
         } else {
             SmallVec::new()
         }
@@ -71,7 +71,7 @@ impl IoScheduler {
         let mut spins_remaining = if session_filter.is_some() {
             scoped_shards.len()
         } else {
-            self.formable_len.0.load(Ordering::Acquire)
+            self.ready.len()
         };
 
         // An unavailable high-priority seed must not consume every turn of
@@ -93,7 +93,7 @@ impl IoScheduler {
                 };
                 s
             } else {
-                let Some(s) = self.pop_formable() else {
+                let Some(s) = self.ready.pop() else {
                     break;
                 };
                 s
@@ -122,7 +122,7 @@ impl IoScheduler {
                     shard.spec.coalesce,
                     self,
                 ) else {
-                    retry_capacity = demand.has_seeds() && remaining.is_some();
+                    retry_capacity = !demand.seeds.is_empty() && remaining.is_some();
                     break;
                 };
                 // Idle progress credit exists only to unblock a consumer.
@@ -134,7 +134,8 @@ impl IoScheduler {
                 {
                     Admission::DeclineHint
                 } else if let Some(budget) = offer.budget(self) {
-                    // Host callbacks can change demand while this lock is free.
+                    // A funding callback can drain, publish or withdraw on this stripe.
+                    self.reconcile(&shard, sub_idx, &demand, session_filter.is_some());
                     drop(demand);
                     let decision = offer.fund(self, budget);
                     demand = stripe.demand.lock();
@@ -169,6 +170,7 @@ impl IoScheduler {
                             Self::decline_hint(&mut demand, key, &mut settlement);
                         }
                         // An error can withdraw the very next candidate.
+                        self.reconcile(&shard, sub_idx, &demand, session_filter.is_some());
                         drop(demand);
                         settlement.finish(Some(self));
                         demand = stripe.demand.lock();
@@ -186,17 +188,10 @@ impl IoScheduler {
                     }
                 }
             }
-            // Coalesced or cancelled tickets can outlive their entries.
-            let pending = demand.peek_seed().is_some();
-            shard.update_seed_masks(
-                sub_idx,
-                pending,
-                !demand.seeds[Priority::Pioneer as usize].is_empty(),
-            );
-            if session_filter.is_some() && !pending {
-                self.remove_formable_if_present(&shard, sub_idx);
-            }
-            if pending && shard.slots.should_requeue(&shard) {
+            let pending = !demand.seeds.is_empty();
+            if self.reconcile(&shard, sub_idx, &demand, session_filter.is_some())
+                && session_filter.is_none()
+            {
                 parked.push((Arc::clone(&shard), sub_idx));
             }
             drop(demand);
@@ -206,9 +201,7 @@ impl IoScheduler {
             }
         }
         for (shard, index) in parked {
-            if shard.seeded_mask.load(Ordering::Acquire) & (1 << index) != 0 {
-                self.enqueue_formable(&shard, index);
-            }
+            self.revisit(&shard, index);
         }
         // Another driver may have observed the grant return while these
         // stripes were off queue and gone back to sleep on the new epoch.

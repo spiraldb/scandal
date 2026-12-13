@@ -198,8 +198,128 @@ fn discovery_never_retains_unreachable_or_short_suffix_bytes() {
             let hit = scope.submit_batch(&mut scope.session(), again, Priority::Demand);
             assert!(matches!(hit.poll(), ReadBatchStep::Ready(Ok(_))));
             assert_eq!(io.take_reads(1, &mut reads), 0);
+            let mut session = scope.session();
+            session.release(ReadTarget::new(object, ByteRead::range(64, 64)));
+            scope.flush(&mut session);
+            assert_eq!(io.admission().retained_bytes, 0);
         }
         drop(scope);
         assert_eq!(budget.external_cached_bytes(), 0);
     }
+}
+
+#[test]
+fn repricing_a_provisional_offer_does_not_restore_the_departed_ticket() {
+    for scoped in [true, false] {
+        let host = Arc::new(Host::default());
+        let budget = SegmentBudget::new(1024).with_accountant(host.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let object = io.register(ObjectSpec::nvme("ticket", Some(32)));
+        let submit = |session: &mut crate::io::IoSession, priority| {
+            let mut b = ReadBatchBuilder::default();
+            b.add_fetch(ReadTarget::new(object, ByteRead::range(0, 32)));
+            scope.submit_batch(session, b, priority)
+        };
+        let live = submit(&mut session, Priority::Demand);
+        for _ in 0..32 {
+            drop(submit(&mut session, Priority::Pioneer));
+            assert_eq!(io.admission().queued_reads, 1);
+        }
+        let pioneer = submit(&mut session, Priority::Pioneer);
+        let take = |out: &mut Vec<_>| {
+            if scoped {
+                io.take_reads_for_session(session.id(), 1, out)
+            } else {
+                io.take_reads(1, out)
+            }
+        };
+        *host.on_grant.lock() = Some(Box::new(move || drop(pioneer)));
+        let mut reads = Vec::new();
+        assert_eq!(take(&mut reads), 0);
+        assert_eq!(host.charged.load(Ordering::Relaxed), 0);
+        assert_eq!(io.admission().queued_reads, 1);
+        assert_eq!(take(&mut reads), 1);
+        assert_eq!(reads[0].priority, Priority::Demand);
+        assert!(!io.has_formable_io());
+        io.complete(reads[0].id, Err(Arc::new(vortex_err!("injected"))));
+        assert!(matches!(live.poll(), ReadBatchStep::Ready(Err(_))));
+        assert_eq!(host.charged.load(Ordering::Relaxed), 0);
+        assert!(!io.has_pending_io());
+    }
+}
+
+#[test]
+fn a_priority_change_reorders_a_queued_stripe_without_a_cleanup_drain() {
+    for demote in [false, true] {
+        for scoped in [false, true] {
+            let io = Arc::new(IoScheduler::default());
+            let scope = io.scope();
+            let mut session = scope.session();
+            let first = io.register(ObjectSpec::nvme("first", Some(32)));
+            let second = io.register(ObjectSpec::nvme("second", Some(32)));
+            let mut submit = |object, priority| {
+                let mut b = ReadBatchBuilder::default();
+                b.add_fetch(ReadTarget::new(object, ByteRead::range(0, 32)));
+                scope.submit_batch(&mut session, b, priority)
+            };
+            let first_batch = submit(first, Priority::Demand);
+            let second_batch = submit(second, Priority::Demand);
+            let mut promoted = Some(submit(second, Priority::Pioneer));
+            if demote {
+                drop(promoted.take());
+            }
+            let mut reads = Vec::new();
+            if scoped {
+                assert_eq!(io.take_reads_for_session(session.id(), 1, &mut reads), 1);
+            } else {
+                assert_eq!(io.take_reads(1, &mut reads), 1);
+            }
+            assert_eq!(reads[0].object, if demote { first } else { second });
+            drop((first_batch, second_batch, promoted));
+            assert!(!io.has_formable_io());
+            assert!(io.retire_if_unused(reads[0].id));
+            io.complete(reads[0].id, Err(Arc::new(vortex_err!("retired"))));
+            assert!(!io.has_pending_io());
+        }
+    }
+}
+
+#[test]
+fn a_callback_publishing_into_a_global_drain_does_not_leave_false_readiness() {
+    let host = Arc::new(Host::default());
+    let budget = SegmentBudget::new(1024).with_accountant(host.clone());
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+    let scope = Arc::new(io.scope());
+    let object = io.register(ObjectSpec::nvme("reenter", Some(64)));
+    let mut b = ReadBatchBuilder::default();
+    b.add_fetch(ReadTarget::new(object, ByteRead::range(0, 32)));
+    let first = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let other = scope.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    *host.on_grant.lock() = Some(Box::new(move || {
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch(ReadTarget::new(object, ByteRead::range(32, 32)));
+        let batch = other.submit_batch(&mut other.session(), b, Priority::Demand);
+        tx.send(batch).expect("handoff");
+    }));
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(2, &mut reads), 2);
+    let second = rx.try_recv().expect("reentrant batch");
+    assert!(!io.has_formable_io());
+    for read in reads {
+        io.complete(
+            read.id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(7, 32)),
+                None,
+            )),
+        );
+    }
+    assert!(!io.has_pending_io());
+    for batch in [first, second] {
+        assert!(matches!(batch.poll(),ReadBatchStep::Ready(Ok(values)) if values.len()==1));
+    }
+    assert_eq!(host.charged.load(Ordering::Acquire), 0);
 }

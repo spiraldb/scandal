@@ -20,7 +20,6 @@ pub(super) struct Seed {
     pub key: DemandKey,
     pub priority: Priority,
     sequence: u64,
-    position: usize,
 }
 
 impl Seed {
@@ -34,8 +33,9 @@ impl Seed {
     /// ticket while the executor was obtaining memory.
     pub fn restore(self, demand: &mut Demand) {
         if self.is_current(demand) {
-            let queue = &mut demand.seeds[self.priority as usize];
-            queue.insert(self.position.min(queue.len()), (self.sequence, self.key));
+            demand
+                .seeds
+                .restore((self.priority, self.sequence), self.key);
         }
     }
 }
@@ -62,9 +62,11 @@ impl ReadOffer {
         coalesce: Option<CoalesceConfig>,
         scheduler: &IoScheduler,
     ) -> Option<Self> {
-        let (priority, position, sequence, key) = match session {
-            Some(id) => demand.peek_seed_for_session(id),
-            None => demand.peek_fitting_seed(remaining),
+        let ((priority, sequence), key) = match session {
+            Some(id) => demand
+                .seeds
+                .first_matching(|key| demand.entries[&key].seeds_for(id)),
+            None => demand.seeds.fitting(remaining),
         }?;
         let (read, placement) = key;
         let limit = if priority == Priority::Pioneer {
@@ -80,13 +82,8 @@ impl ReadOffer {
             key,
             priority,
             sequence,
-            position,
         };
-        if position == 0 {
-            demand.pop_seed_front(priority);
-        } else {
-            demand.pop_seed_at(priority, position);
-        }
+        demand.seeds.remove((priority, sequence));
 
         let (read, members) = match read {
             ByteRead::Suffix { .. } => (read, vec![key]),

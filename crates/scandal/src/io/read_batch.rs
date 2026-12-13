@@ -31,7 +31,7 @@ impl BatchSink {
     pub(super) fn is_live(&self) -> bool {
         self.0
             .upgrade()
-            .is_some_and(|batch| batch.remaining.load(Ordering::Acquire) != 0)
+            .is_some_and(|batch| matches!(batch.wave.lock().output, Outcome::Slots(_)))
     }
 
     pub(super) fn ptr_addr(&self) -> usize {
@@ -117,9 +117,12 @@ impl BatchState {
                             hints: None,
                         },
                     );
-                    self.remaining.store(0, Ordering::Release);
+                    // Failed closes further publication under the wave lock.
+                    // Independent pollers can see the error only after this
+                    // wave's subscriptions have left the demand tables.
                     drop(wave);
                     self.retire(retired, settlement);
+                    self.remaining.store(0, Ordering::Release);
                     return true;
                 }
                 Ok(buffer) => buffer,
@@ -162,6 +165,11 @@ impl Drop for ReadBatch {
         // A producer can still be delivering a sibling. Close publication
         // before walking the stripes so that a delayed flush cannot revive it.
         let mut wave = self.0.wave.lock();
+        // The producer that installed Failed owns retirement and its wake,
+        // even when the consumer disappears during withdrawal.
+        if matches!(wave.output, Outcome::Failed(_)) {
+            return;
+        }
         let retired = std::mem::replace(
             &mut *wave,
             Wave {
