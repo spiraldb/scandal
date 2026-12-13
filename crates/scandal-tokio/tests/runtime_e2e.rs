@@ -2239,7 +2239,9 @@ mod runtime_suite {
                 .await
                 .map_err(|e| vortex_err!("{e}"))?;
             assert_eq!(eof_res.bytes.as_host().len(), 100 * 1024);
-            assert_eq!(runtime.block_cache_misses() - misses_pre_eof, 3);
+            // A single unresolved block requires the original read. No
+            // additional cache probes are issued for its remaining spans.
+            assert_eq!(runtime.block_cache_misses() - misses_pre_eof, 1);
             assert_eq!(runtime.block_cache_resident_bytes(), (256 + 100) * 1024);
             assert_eq!(
                 accountant.reserved_bytes(),

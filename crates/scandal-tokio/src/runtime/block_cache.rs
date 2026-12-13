@@ -72,23 +72,18 @@ struct ReadThrough<'a> {
 struct Fill {
     range: Range<u64>,
     out: ByteBufferMut,
-    missing: Vec<u64>,
+    blocks: Range<u64>,
 }
 
 impl Fill {
     fn copy(&mut self, span: &Range<u64>, bytes: &[u8]) -> Option<()> {
-        let dst = overlap(&self.range, span)?;
-        let src = overlap(span, &self.range)?;
         self.out
-            .as_mut_slice()
-            .get_mut(dst)?
-            .copy_from_slice(bytes.get(src)?);
+            .extend_from_slice(bytes.get(overlap(span, &self.range)?)?);
         Some(())
     }
 
     fn finish(self, size: Option<u64>) -> Option<ReadResult> {
-        self.missing
-            .is_empty()
+        (self.out.len() as u64 == self.range.end - self.range.start)
             .then(|| ReadResult::new(BufferHandle::new_host(self.out.freeze()), size))
     }
 }
@@ -167,30 +162,35 @@ impl<'a> ReadThrough<'a> {
             return None;
         }
         let len = usize::try_from(range.end - range.start).ok()?;
-        let mut fill = Fill {
+        Some(Fill {
             range,
-            out: ByteBufferMut::zeroed_aligned(len, self.request.read.alignment()),
-            missing: Vec::new(),
-        };
-        for b in first..past {
+            out: ByteBufferMut::with_capacity_aligned(len, self.request.read.alignment()),
+            blocks: first..past,
+        })
+    }
+
+    // Stop at the first unresolved block. Neither the number of cache
+    // misses nor the block size requires another allocation.
+    fn next_miss(&self, fill: &mut Fill, preflight: bool) -> Option<u64> {
+        while let Some(b) = fill.blocks.next() {
             let key = self.keys.key(b);
-            let cached = if preflight {
-                Some(self.cache?.get_if_present(&key)?)
-            } else {
-                self.cache.and_then(|c| c.get(&key))
-            };
-            if let Some(hit) = cached {
-                fill.copy(&self.block(b, self.size), hit.as_slice())?;
-            } else {
-                fill.missing.push(b);
-            }
+            let cached = self.cache.and_then(|c| {
+                if preflight {
+                    c.get_if_present(&key)
+                } else {
+                    c.get(&key)
+                }
+            });
+            let Some(hit) = cached else { return Some(b) };
+            fill.copy(&self.block(b, self.size), hit.as_slice())?;
         }
-        Some(fill)
+        None
     }
 
     async fn cached(&self, scheduler: Option<&IoScheduler>) -> Option<ReadResult> {
         let mut fill = self.lookup(false)?;
-        if fill.missing.is_empty() {
+        let mut missing = self.next_miss(&mut fill, false);
+        if missing.is_none() {
             return fill.finish(self.size);
         }
         let (kv, object_rtt_ns) = self.kv?;
@@ -202,7 +202,7 @@ impl<'a> ReadThrough<'a> {
         }) {
             return None;
         }
-        for b in std::mem::take(&mut fill.missing) {
+        while let Some(b) = missing {
             let key = self.keys.key(b);
             let RuntimeBlockKey::Versioned(token) = key else {
                 return None;
@@ -211,7 +211,7 @@ impl<'a> ReadThrough<'a> {
             let bytes = usize::try_from(span.end - span.start).ok()?;
             // One backend value at a time. A backend may return a view into
             // a larger private allocation. Never import that owner into L1.
-            let _grant = match scheduler.and_then(IoScheduler::budget) {
+            let grant = match scheduler.and_then(IoScheduler::budget) {
                 Some(pool) => Some(pool.try_reserve_cached_external(bytes)?),
                 None => match self.cache {
                     Some(cache) => Some(cache.reserve(bytes)?),
@@ -226,6 +226,9 @@ impl<'a> ReadThrough<'a> {
             if let Some(cache) = self.cache {
                 cache.copy(key, hit.as_slice(), self.tier(b, self.size));
             }
+            drop(hit);
+            drop(grant);
+            missing = self.next_miss(&mut fill, false);
         }
         fill.finish(self.size)
     }
@@ -374,7 +377,10 @@ impl RuntimeIoRouter {
     ) -> Option<SharedVortexResult<ReadResult>> {
         let plan = ReadThrough::new(self, &pr, meta, block_size, Some(cache));
         // A synchronous lookup has no backend and can only inspect L1.
-        if let Some(hit) = plan.lookup(meta.is_async).and_then(|f| f.finish(plan.size)) {
+        if let Some(mut fill) = plan.lookup(meta.is_async)
+            && plan.next_miss(&mut fill, meta.is_async).is_none()
+            && let Some(hit) = fill.finish(plan.size)
+        {
             return Some(Ok(hit));
         }
         if meta.is_async {

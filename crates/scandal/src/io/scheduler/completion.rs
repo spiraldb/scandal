@@ -126,6 +126,14 @@ impl IoScheduler {
     /// (`slice_len * 4 < parent_len`, `R4`, `S9`) when retaining into `EntryState::Held` and
     /// delivering completions in batched per-session calls (`R12`, `S2`).
     pub fn complete(&self, id: PhysicalReadId, result: SharedVortexResult<ReadResult>) {
+        self.complete_measured(id, result);
+    }
+
+    pub(crate) fn complete_measured(
+        &self,
+        id: PhysicalReadId,
+        result: SharedVortexResult<ReadResult>,
+    ) -> usize {
         let object_id = id.object();
         let read_seq = id.read_seq();
         let sub_idx = (read_seq as usize) & (super::NUM_SUB_SHARDS - 1);
@@ -137,7 +145,7 @@ impl IoScheduler {
 
         let Some(shard) = self.shard(object_id) else {
             self.complete_retired(id, result);
-            return;
+            return 0;
         };
 
         let stripe = &shard.sub_shards[sub_idx];
@@ -152,7 +160,7 @@ impl IoScheduler {
             let Some(group) = demand.in_flight.remove(&read_seq) else {
                 drop(demand);
                 self.complete_retired(id, result);
-                return;
+                return 0;
             };
             let mismatch = device_result == Some(group.placement.is_host());
             // An invalid response cannot establish a file extent.
@@ -250,7 +258,7 @@ impl IoScheduler {
                 drop(demand);
                 drop(retention);
                 let _ = Callbacks::invoke(|| drop((retired, result)));
-                return;
+                return 0;
             }
 
             // Recheck the complete set after unlocked cache admission.
@@ -323,6 +331,7 @@ impl IoScheduler {
             .and_then(|_| self.budget()?.consumer_turn());
         drop(publication);
         settlement.notify(Some(self));
+        len
     }
 
     pub(in crate::io) fn drop_scope(

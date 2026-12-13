@@ -72,10 +72,14 @@ impl<S: Deref<Target = IoScheduler>> ReadAck<S> {
     }
 
     /// Deliver exactly one result to the original scheduler and physical ID.
-    pub fn complete(mut self, result: SharedVortexResult<ReadResult>) {
+    /// Returns the payload length observed during settlement, or zero when
+    /// no payload was measured. A device buffer is measured only by the scheduler.
+    pub fn complete(mut self, result: SharedVortexResult<ReadResult>) -> usize {
         // A wake may reenter the scheduler or unwind.
         if let Some(id) = self.id.take() {
-            self.scheduler.complete(id, result);
+            self.scheduler.complete_measured(id, result)
+        } else {
+            0
         }
     }
 }

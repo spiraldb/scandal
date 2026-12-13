@@ -161,9 +161,12 @@ impl MemoryObjectDriver {
 
     /// Inserts an in-memory object buffer for `id`.
     pub fn insert(&self, id: ObjectId, data: Bytes) {
-        self.objects
+        // A foreign owner may reenter the registry when its last alias goes.
+        let old = self
+            .objects
             .write()
             .insert(id, (data, Arc::new(ObjectCounter::default())));
+        drop(old);
     }
 
     /// Removes the in-memory object buffer bound to `id`, dropping its backing [`Bytes`] outside the lock.
@@ -301,7 +304,8 @@ impl LocalFileDriver {
 
     /// Registers an already-opened `Arc<File>` with known `file_len` under `id`.
     pub fn insert(&self, id: ObjectId, file: Arc<File>, file_len: u64) {
-        self.files.write().insert(id, (file, file_len));
+        let old = self.files.write().insert(id, (file, file_len));
+        drop(old);
     }
 
     /// Unregisters `id`, dropping its `Arc<File>` handle outside the lock so the OS file descriptor
@@ -549,7 +553,33 @@ mod tests {
         PhysicalRead, PhysicalReadId, Priority, ReadResult, ReadTarget,
     };
 
-    use super::{HostIoDriver, LocalFileDriver};
+    use super::{Bytes, HostIoDriver, LocalFileDriver, MemoryObjectDriver};
+    use std::sync::Weak;
+
+    #[test]
+    fn retired_memory_owners_can_observe_the_new_mapping() {
+        struct Owner(Weak<MemoryObjectDriver>, ObjectId);
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                b"old"
+            }
+        }
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                let driver = self.0.upgrade().unwrap();
+                let objects = driver
+                    .objects
+                    .try_read()
+                    .expect("retired inside registry write");
+                assert_eq!(objects[&self.1].0.as_ref(), b"new");
+            }
+        }
+        let driver = Arc::new(MemoryObjectDriver::new());
+        let id = IoScheduler::default().register(ObjectSpec::nvme("replacement", Some(3)));
+        driver.insert(id, Bytes::from_owner(Owner(Arc::downgrade(&driver), id)));
+        driver.insert(id, Bytes::from_static(b"new"));
+        assert!(driver.unregister(id));
+    }
 
     #[derive(Debug)]
     struct PendingDriver;

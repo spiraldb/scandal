@@ -39,9 +39,9 @@ const INLINE_SYNC_KICK_BUDGET: usize = 32;
 pub struct IoPumpMetrics {
     /// Number of worker demand wakeups serviced by the pump.
     pub pump_wakes: u64,
-    /// Total `PhysicalRead` GETs dispatched through `HostIoDriver`.
+    /// Scheduler reads dispatched to the driver, including cache hits.
     pub physical_gets: u64,
-    /// Total bytes transferred across completed `PhysicalRead`s.
+    /// Returned payload bytes. Storage widening below the driver is excluded.
     pub bytes_read: u64,
     /// Peak concurrent `PhysicalRead`s simultaneously in flight inside the pump.
     pub max_in_flight_reads: usize,
@@ -630,10 +630,8 @@ impl PumpRead {
     }
 
     fn complete(self, result: SharedVortexResult<ReadResult>) {
-        self.task
-            .0
-            .record_bytes(result.as_ref().map_or(0, |r| r.bytes.len()));
-        self.ack.complete(result);
+        let bytes = self.ack.complete(result);
+        self.task.0.record_bytes(bytes);
     }
 }
 
