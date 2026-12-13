@@ -34,6 +34,17 @@ pub(super) type BatchDeliveries =
 pub(super) struct DeferredCacheDrops(SmallVec<[(BufferHandle, Option<CachedPermit>); 2]>);
 
 impl DeferredCacheDrops {
+    pub(super) fn dispose(self, scheduler: Option<&super::IoScheduler>) {
+        // A synchronous refund can drive another read before this list
+        // finishes dropping. Its later refunds are still in progress.
+        let _turn = if self.0.len() > 1 {
+            scheduler.and_then(|io| io.budget()?.consumer_turn())
+        } else {
+            None
+        };
+        drop(self);
+    }
+
     pub(super) fn buffer(&mut self, buffer: BufferHandle, permit: Option<CachedPermit>) {
         self.0.push((buffer, permit));
     }

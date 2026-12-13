@@ -75,7 +75,7 @@ impl Settlement {
 
     /// A withdrawn sponsor can invalidate another operation. Follow those
     /// edges iteratively. Each batch can retire its owned slots only once.
-    pub(super) fn drain(&mut self) {
+    pub(super) fn drain(&mut self, scheduler: Option<&IoScheduler>) {
         while !self.cancelled.is_empty() || !self.batches.is_empty() {
             if !self.cancelled.is_empty() {
                 let cancelled = std::mem::take(&mut self.cancelled);
@@ -100,12 +100,12 @@ impl Settlement {
         }
         // Disposal-only aliases leave before the publishing producer
         // retires. They cannot justify rejecting an unrelated hard claim.
-        drop(std::mem::take(&mut self.deferred));
+        std::mem::take(&mut self.deferred).dispose(scheduler);
     }
 
     pub(in crate::io) fn finish(mut self, scheduler: Option<&IoScheduler>) {
         let _callbacks = Callbacks::enter();
-        self.drain();
+        self.drain(scheduler);
         self.notify(scheduler);
     }
 

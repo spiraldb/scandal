@@ -124,12 +124,6 @@ pub(super) struct Acknowledging<'a> {
 }
 
 impl ReadReservation {
-    pub(super) fn attach(&mut self, permit: SegmentPermit) {
-        debug_assert!(self.charge.permit.is_none());
-        debug_assert_eq!(permit.bytes(), self.charge.bytes);
-        self.charge.permit = Some(permit);
-    }
-
     pub(super) fn acknowledge<'a>(
         self,
         scheduler: &'a IoScheduler,

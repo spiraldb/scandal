@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Weak};
 
+use crate::sync::Callbacks;
 use bytes::Bytes;
 use vortex_buffer::ByteBuffer;
 
@@ -56,6 +57,7 @@ struct Credit {
 
 impl Drop for Credit {
     fn drop(&mut self) {
+        let _callbacks = Callbacks::enter();
         self.host.release(self.bytes, true);
         if let Some(inner) = self.budget.upgrade() {
             let _ = inner.queue.notify_all();

@@ -277,7 +277,6 @@ impl Pool {
         accountant: Option<&dyn HostMemoryAccountant>,
     ) {
         if let Some(host) = accountant {
-            let _callbacks = Callbacks::enter();
             let mut balance = self.balance.lock();
             if cached {
                 self.cached.fetch_sub(bytes, Ordering::Release);

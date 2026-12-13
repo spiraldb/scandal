@@ -327,7 +327,9 @@ impl Stream for ScanArrayStream {
                     }
                 }
                 Ok(DriveStep::Yield) => {
-                    worker.pause();
+                    if !this.pending_batches.is_empty() {
+                        worker.pause();
+                    }
                     this.pump.kick();
                     if let Some(batch) = this.flush_pending() {
                         this.yield_next = true;

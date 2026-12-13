@@ -26,6 +26,14 @@ pub(super) enum Sponsor {
 }
 
 impl Sponsor {
+    pub fn replayable(&self) -> bool {
+        matches!(self, Self::Batch(_, _, RequiredBy::Pull(..)))
+    }
+
+    pub fn owns(&self, owner: &BatchSink) -> bool {
+        matches!(self,Self::Batch(batch,..) if batch.ptr_addr()==owner.ptr_addr())
+    }
+
     pub fn same_pull(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Inbox(a, x), Self::Inbox(b, y)) => a == b && x == y,
@@ -71,7 +79,6 @@ impl Seed {
 
 pub(super) enum Admission {
     Funded(ReadCharge),
-    Prepaid(BatchSink, RequiredBy),
     Wait,
     DeclineHint,
     Denied(VortexError),
@@ -185,14 +192,21 @@ impl ReadOffer {
             .any(|f| matches!(&f.sink,CompletionSink::Batch{batch,..} if batch.recovery()))
     }
 
-    pub fn required_by(&self, demand: &Demand) -> Option<(usize, Sponsor)> {
+    pub fn required_by(
+        &self,
+        demand: &Demand,
+        session: Option<SessionId>,
+    ) -> Option<(usize, Sponsor)> {
         demand
             .entries
             .get(&self.seed.key)?
             .fetches
             .iter()
             .enumerate()
-            .filter(|(_, f)| matches!(f.priority, Some(Priority::Pioneer | Priority::Demand)))
+            .filter(|(_, f)| {
+                session.is_none_or(|id| id == f.session_id)
+                    && matches!(f.priority, Some(Priority::Pioneer | Priority::Demand))
+            })
             .filter_map(|(index, f)| {
                 let sponsor = match &f.sink {
                     CompletionSink::Inbox(_, id) => Sponsor::Inbox(f.session_id, *id),
@@ -202,7 +216,14 @@ impl ReadOffer {
                 };
                 Some((index, sponsor))
             })
-            .min_by_key(|(_, s)| !matches!(s,Sponsor::Batch(b,..) if b.recovery()))
+            // A shared dependency of the oldest incomplete retry must
+            // be priced for that same pull even when it subscribed last.
+            .min_by_key(|(_, s)| match s {
+                Sponsor::Batch(_, _, RequiredBy::Pull(_, partial)) => {
+                    (true, partial.unwrap_or(u64::MAX))
+                }
+                _ => (false, 0),
+            })
     }
 
     pub fn budget<'a>(&self, scheduler: &'a IoScheduler) -> Option<&'a SegmentBudget> {
@@ -228,34 +249,7 @@ impl ReadOffer {
     /// The physical range is a performance choice. A shortage can strip
     /// neighbors from the offer, never from their own outstanding demand.
     /// Only an indispensable seed can evict cached data or request progress.
-    pub fn fund(
-        &mut self,
-        scheduler: &IoScheduler,
-        budget: &SegmentBudget,
-        recovery: bool,
-        sponsor: Option<&Sponsor>,
-    ) -> Admission {
-        if recovery {
-            let Some(sponsor) = sponsor else {
-                return Admission::Wait;
-            };
-            if let Sponsor::Batch(batch, _, witness) = sponsor
-                && batch.recovery()
-            {
-                debug_assert_eq!(self.members.len(), 1);
-                let funded = batch.fund_recovery(witness, |bytes| {
-                    scheduler.with_reclaim(bytes, || {
-                        budget.acquire_transfer(bytes, MemoryPlacement::Host, Transfer::Progress)
-                    })
-                });
-                return match funded {
-                    Ok(true) => Admission::Prepaid(batch.clone(), witness.clone()),
-                    Ok(false) => Admission::Wait,
-                    Err(err) => Admission::Denied(err),
-                };
-            }
-        }
-
+    pub fn fund(&mut self, scheduler: &IoScheduler, budget: &SegmentBudget) -> Admission {
         let speculative = self.seed.priority == Priority::Prefetch;
         let placement = self.seed.key.1;
         let granted = |permit: SegmentPermit| {

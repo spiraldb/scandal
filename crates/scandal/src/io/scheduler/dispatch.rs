@@ -99,7 +99,6 @@ impl IoScheduler {
             let stripe = &shard.sub_shards[sub_idx];
             let mut demand = stripe.demand.lock();
             let mut refund = None;
-            let mut stale = None;
             // Another driver can spend the last credit before admission.
             let mut retry_capacity = true;
             // Count attempts, not just issued reads. A rejection can run
@@ -147,25 +146,35 @@ impl IoScheduler {
                     // host was pricing an earlier wave. Revalidate below.
                     let metered = budget.accountant().is_some();
                     let required = if metered {
-                        offer.required_by(&demand)
+                        offer.required_by(&demand, session_filter)
                     } else {
                         None
                     };
                     let recovery = metered && offer.needs_recovery(&demand);
-                    let sponsor = required.as_ref().map(|(_, s)| s);
-                    // A funding callback can drain, publish or withdraw on this stripe.
                     self.reconcile(&shard, sub_idx, &demand);
                     drop(demand);
-                    let mut decision = offer.fund(self, budget, recovery, sponsor);
-                    // A paused consumer may have unclaimed input even
-                    // after every ordinary cache reference has gone.
-                    // Refund callbacks run without any scheduler locks.
+                    let mut decision = if recovery && required.is_none() {
+                        Admission::Wait
+                    } else {
+                        offer.fund(self, budget)
+                    };
+                    let mut protected = None;
                     if matches!(decision, Admission::Denied(_))
-                        && required.is_some()
+                        && let Some((_, sponsor)) = &required
                         && offer.seed.key.1.is_host()
-                        && budget.unclaimed().reclaim(budget)
                     {
-                        decision = offer.fund(self, budget, recovery, sponsor);
+                        let driver = sponsor.replayable().then_some((self, session_filter));
+                        let (released, owner) = budget.unclaimed().reclaim(budget, driver);
+                        protected = owner;
+                        if released {
+                            decision = offer.fund(self, budget);
+                            if matches!(decision, Admission::Denied(_)) {
+                                // A refund may have re-entered and delivered
+                                // more payloads. Reassess on a fresh snapshot.
+                                decision = Admission::Wait;
+                                restored = true;
+                            }
+                        }
                     }
                     demand = stripe.demand.lock();
                     if !offer.valid(&demand, session_filter) {
@@ -179,35 +188,36 @@ impl IoScheduler {
                         }
                         break;
                     }
-                    if metered && matches!(decision, Admission::Denied(_)) {
-                        match offer.required_by(&demand) {
-                            None => Admission::Wait,
-                            Some((index, now))
-                                if required.is_some_and(|(_, was)| was.same_pull(&now)) =>
-                            {
-                                refusing = Some(index);
-                                decision
-                            }
-                            Some(_) => {
-                                // This pull may have kicked the driver while
-                                // its ticket was temporarily off the queue.
-                                restored |= offer.seed.restore(&mut demand);
-                                invalidated.insert((object, sub_idx));
-                                break;
+                    if metered && matches!(decision, Admission::Denied(_) | Admission::Wait) {
+                        let current = offer.required_by(&demand, session_filter);
+                        let changed = match (&required, &current) {
+                            (Some((_, a)), Some((_, b))) => !a.same_pull(b),
+                            (None, None) => false,
+                            _ => true,
+                        };
+                        if changed {
+                            // A new pull may have kicked the driver while
+                            // its ticket was temporarily off the queue.
+                            restored |= offer.seed.restore(&mut demand);
+                            invalidated.insert((object, sub_idx));
+                            break;
+                        }
+                        if matches!(decision, Admission::Denied(_)) {
+                            refusing = current
+                                .filter(|(_, s)| {
+                                    protected.as_ref().is_none_or(|owner| s.owns(owner))
+                                })
+                                .map(|(i, _)| i);
+                            if refusing.is_none() {
+                                decision = Admission::Wait;
                             }
                         }
-                    } else {
-                        decision
                     }
+                    decision
                 } else {
                     Admission::Funded(offer.unmetered())
                 };
-                let mut prepaid = None;
                 let charge = match admission {
-                    Admission::Prepaid(batch, witness) => {
-                        prepaid = Some((batch, witness));
-                        offer.unmetered()
-                    }
                     Admission::Funded(charge) => charge,
                     Admission::Wait => {
                         retry_capacity = false;
@@ -243,21 +253,13 @@ impl IoScheduler {
                         // An error can withdraw the very next candidate.
                         self.reconcile(&shard, sub_idx, &demand);
                         drop(demand);
-                        rejected.drain();
+                        rejected.drain(Some(self));
                         demand = stripe.demand.lock();
                         continue;
                     }
                 };
                 match self.try_admit_read(&shard, charge, offer.can_borrow_bytes()) {
-                    Ok(mut reservation) => {
-                        if let Some((batch, witness)) = prepaid {
-                            let Some(permit) = batch.spend(&witness, offer.seed.key.0.len()) else {
-                                restored |= offer.seed.restore(&mut demand);
-                                stale = Some(reservation);
-                                break;
-                            };
-                            reservation.attach(permit);
-                        }
+                    Ok(reservation) => {
                         out.push(bind(offer.commit(
                             &mut demand,
                             &shard,
@@ -275,9 +277,6 @@ impl IoScheduler {
             let pending = self.reconcile(&shard, sub_idx, &demand);
             drop(demand);
             drop(refund);
-            if let Some(reservation) = stale {
-                drop(reservation.acknowledge(self, Some(&shard)));
-            }
             if retry_capacity && pending {
                 retry_capacity_after_drain = true;
             }

@@ -42,11 +42,11 @@ impl BatchSink {
     pub(super) fn required_by(&self) -> Option<RequiredBy> {
         let batch = self.0.upgrade()?;
         let wave = batch.wave.lock();
-        if !matches!(wave.output, Outcome::Slots(_)) {
+        let Outcome::Slots(slots) = &wave.output else {
             return None;
-        }
+        };
         match &wave.worker {
-            Some(worker) => worker.required_by(),
+            Some(worker) => worker.required_by(slots),
             None => Some(RequiredBy::Direct),
         }
     }
@@ -206,7 +206,10 @@ impl Drop for ReadBatch {
         drop(wave);
         // A successful result can still own hints. Retire them before
         // releasing filled slots whose backing owners can run the driver.
-        if pending || retired.hints.is_some() {
+        if pending
+            || retired.hints.is_some()
+            || matches!(&retired.output,Outcome::Slots(s) if s.len()>1)
+        {
             let mut settlement = Settlement::default();
             self.0.retire(retired, &mut settlement);
             if pending {

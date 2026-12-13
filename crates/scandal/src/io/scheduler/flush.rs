@@ -47,7 +47,7 @@ impl IoScheduler {
             |entry, cancelled| entry.remove_scope(scope_id, cancelled),
         );
         // Old releases close staged siblings before this flush can publish them.
-        settlement.drain();
+        settlement.drain(Some(self));
 
         // Batch consecutive submissions to the same stripe.
         if !session.flushing.is_empty() {

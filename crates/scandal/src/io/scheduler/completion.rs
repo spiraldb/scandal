@@ -259,9 +259,13 @@ impl IoScheduler {
                 // ordinary dispatch. Without a range index entry this seed
                 // must run alone, so its next result is terminal.
                 if !conflict
-                    && group.speculative_span
+                    && (group.speculative_span
+                        || (publication.is_some()
+                            && group.physical_read.len() > key.0.len()
+                            && self.budget().is_some_and(|b| b.accountant().is_some())))
                     && let Some(priority) = deliveries.isolate_required(
                         group.physical_read,
+                        group.speculative_span,
                         result.is_ok().then_some(len),
                         key,
                         &mut entry,
@@ -302,11 +306,14 @@ impl IoScheduler {
         let settlement = deliveries.settle(self, group.physical_read, result);
         drop(retention);
         drop(ack);
-        // Queued continuations are runnable for a waiting thief even
-        // after the original worker stopped pulling. Publish every wake
-        // before classifying their backing as resident.
-        settlement.notify(Some(self));
+        // A synchronous wake can immediately consume the final alias.
+        // Bridge the transition with runnable interest, so no producer
+        // copy survives into the consumer's wake.
+        let _handoff = publication
+            .as_ref()
+            .and_then(|_| self.budget()?.consumer_turn());
         drop(publication);
+        settlement.notify(Some(self));
     }
 
     pub(in crate::io) fn drop_scope(

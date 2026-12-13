@@ -154,6 +154,7 @@ impl SegmentBudgetInner {
         if bytes == 0 {
             return;
         }
+        let _callbacks = Callbacks::enter();
         match placement {
             MemoryPlacement::Host => self.host.release(bytes, cached),
             MemoryPlacement::Device(dev) => {
@@ -206,7 +207,30 @@ impl Drop for ConsumerTurn {
 pub(crate) struct InputWait {
     wake: Arc<WaitQueue>,
     budget: SegmentBudget,
+    progress: std::sync::atomic::AtomicBool,
     ready: OnceLock<ConsumerTurn>,
+}
+
+impl InputWait {
+    pub(crate) fn waiter(&self) -> Waiter {
+        self.wake.waiter()
+    }
+    pub(crate) fn invalidate(&self) {
+        let _ = self.wake.notify_all();
+    }
+
+    pub(crate) fn protect_progress(&self) {
+        self.progress
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn release_progress(&self) {
+        if self
+            .progress
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = self.budget.inner.queue.notify_all();
+        }
+    }
 }
 
 impl Wake for InputWait {
@@ -235,6 +259,7 @@ impl SegmentBudget {
             Arc::new(InputWait {
                 wake: Arc::clone(wake),
                 budget: self.clone(),
+                progress: Default::default(),
                 ready: OnceLock::new(),
             })
         })
@@ -309,7 +334,7 @@ impl SegmentBudget {
     fn evict_aux_cache(&self, target_bytes: usize) -> usize {
         let evictor_opt = self.inner.aux_evictor.read().clone();
         match evictor_opt {
-            Some(evict) => evict(target_bytes),
+            Some(evict) => Callbacks::invoke(|| evict(target_bytes)).unwrap_or(0),
             None => 0,
         }
     }

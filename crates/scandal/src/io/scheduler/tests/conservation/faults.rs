@@ -106,7 +106,7 @@ fn reclaiming_partial_input_keeps_the_original_failure_and_wait_epoch() {
     a.complete(Ok(ledger.read(64)));
     // Reclamation disposes only of the first result. Its sibling
     // retains its credit and its failure must reach this exact waiter.
-    assert!(budget.unclaimed().reclaim(&budget));
+    assert!(budget.unclaimed().reclaim(&budget, None).0);
     assert_eq!(ledger.charged(), 64);
     assert!(!waiting.has_advanced());
     assert_eq!(batch.remaining(), 1);
@@ -326,5 +326,68 @@ fn coalescing_preserves_paid_alignment_and_empty_members_pin_nothing() {
         };
         drop(out.remove(0));
         assert_eq!(ledger.charged(), 0);
+    }
+}
+
+#[test]
+fn eviction_unwind_cannot_lose_the_seed_or_its_subscriber() {
+    let ledger = Ledger::new(4);
+    let budget = SegmentBudget::new(16).with_accountant(ledger.clone());
+    budget.set_aux_evictor(Arc::new(|_| panic!("failed eviction")));
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+    let scope = io.scope();
+    let object = io.register(ObjectSpec::nvme("evict", Some(8)));
+    let submit = |len| {
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch(ReadTarget::new(object, ByteRead::range(0, len)));
+        scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+    };
+    let refused = submit(8);
+    assert!(catch_unwind(AssertUnwindSafe(|| io.issue_reads(None, 1))).is_err());
+    assert!(matches!(refused.poll(), ReadBatchStep::Ready(Err(_))));
+    assert!(!io.has_live_io());
+    let accepted = submit(4);
+    let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+    ack.complete(Ok(ledger.read(4)));
+    assert!(matches!(accepted.poll(), ReadBatchStep::Ready(Ok(_))));
+    assert_eq!(ledger.charged(), 0);
+}
+
+#[test]
+fn refund_unwind_advances_the_epoch_even_after_export() {
+    #[derive(Debug)]
+    struct FailingShrink(Arc<Ledger>);
+    impl HostMemoryAccountant for FailingShrink {
+        fn try_grow(&self, n: usize) -> VortexResult<()> {
+            self.0.try_grow(n)
+        }
+        fn shrink(&self, n: usize) {
+            self.0.shrink(n);
+            panic!("injected after refund")
+        }
+    }
+    for export in [true, false] {
+        let ledger = Ledger::new(8);
+        let budget = SegmentBudget::new(8).with_accountant(Arc::new(FailingShrink(ledger.clone())));
+        let permit = budget
+            .acquire_transfer(
+                8,
+                MemoryPlacement::Host,
+                crate::budget::segment_budget::Transfer::Required,
+            )
+            .unwrap()
+            .unwrap();
+        let owner: Box<dyn std::any::Any> = if export {
+            let (buf, pin) = permit.publish(ByteBuffer::copy_from([2; 8]));
+            drop(pin);
+            Box::new(buf)
+        } else {
+            Box::new(permit)
+        };
+        let waiter = budget.waiter();
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(owner))).is_err());
+        assert_eq!(ledger.charged(), 0);
+        assert_eq!(budget.total_bytes(), 0);
+        assert!(waiter.has_advanced());
     }
 }

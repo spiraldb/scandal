@@ -102,7 +102,7 @@ impl IoScheduler {
                     .fetch_sub(released - slabs, Ordering::Relaxed);
             }
             drop(demand);
-            drop(retired);
+            retired.dispose(Some(self));
             removed = removed.saturating_add(released);
             if removed >= bytes {
                 break;

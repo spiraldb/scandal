@@ -5,41 +5,35 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 use vortex_error::{VortexResult, vortex_err};
 
 use super::{BatchSink, BatchState, Outcome, PlacedBuffer, ReadBatch, Slot};
+use crate::budget::SegmentBudget;
 use crate::budget::segment_budget::InputWait;
-use crate::budget::{SegmentBudget, SegmentPermit};
+use crate::io::scheduler::IoScheduler;
 use crate::io::scheduler::ReadAhead;
+use crate::io::session::SessionId;
 use crate::io::{IoIntent, IoSession, ReadDependencies};
 
 /// A metered worker can stage reads between pulls. Its pending waves
 /// all depend on the same host wait. A new wait has a new identity, even
 /// when it is for the same bytes on the same worker.
 #[derive(Default)]
-pub(crate) struct InputPull(Mutex<Option<Parked>>);
-
-struct Parked {
-    wait: Arc<InputWait>,
-    // Only the recovery keys that have not been admitted spend this
-    // balance. Ending the pull releases any unspent credit.
-    reserve: Option<(Weak<BatchState>, SegmentPermit)>,
-}
+pub(crate) struct InputPull(Mutex<Option<Arc<InputWait>>>);
 
 impl InputPull {
     pub(crate) fn park(&self, wait: Arc<InputWait>) {
         let mut current = self.0.lock();
         debug_assert!(current.is_none());
-        *current = Some(Parked {
-            wait,
-            reserve: None,
-        });
+        *current = Some(wait);
     }
 
     pub(crate) fn pause(&self) {
         let old = self.0.lock().take();
-        drop(old);
+        if let Some(wait) = old {
+            wait.release_progress();
+        }
     }
 }
 
@@ -48,14 +42,14 @@ impl InputPull {
 #[derive(Clone)]
 pub(in crate::io) enum RequiredBy {
     Direct,
-    Pull(Weak<InputWait>),
+    Pull(Weak<InputWait>, Option<u64>),
 }
 
 impl RequiredBy {
     pub(in crate::io) fn same_pull(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Direct, Self::Direct) => true,
-            (Self::Pull(a), Self::Pull(b)) => a.ptr_eq(b),
+            (Self::Pull(a, x), Self::Pull(b, y)) => a.ptr_eq(b) && x == y,
             _ => false,
         }
     }
@@ -64,11 +58,11 @@ impl RequiredBy {
 /// Each index belongs to the pool whose grants these waves can return.
 /// It never owns the wave, its buffers or a worker.
 #[derive(Default)]
-pub(crate) struct Unclaimed(Mutex<FxHashMap<usize, Weak<BatchState>>>);
+pub(crate) struct Unclaimed(Mutex<BTreeMap<u64, Weak<BatchState>>>);
 
 struct Registration {
     index: Arc<Unclaimed>,
-    key: usize,
+    key: u64,
 }
 
 impl Drop for Registration {
@@ -80,64 +74,79 @@ impl Drop for Registration {
 pub(super) struct Binding {
     pull: Arc<InputPull>,
     registration: Registration,
-    retry: bool,
-}
-
-impl Drop for Binding {
-    fn drop(&mut self) {
-        let unused = {
-            let mut active = self.pull.0.lock();
-            active.as_mut().and_then(|p| {
-                p.reserve
-                    .take_if(|(owner, _)| owner.as_ptr().addr() == self.registration.key)
-            })
-        };
-        drop(unused);
-    }
+    retry: Option<SessionId>,
 }
 
 impl Binding {
-    pub(super) fn required_by(&self) -> Option<RequiredBy> {
-        self.pull
-            .0
-            .lock()
-            .as_ref()
-            .map(|wait| RequiredBy::Pull(Arc::downgrade(&wait.wait)))
+    // Only reissued host inputs use exact, non-coalesced transfers.
+    // One lost slot already commits the wave to another restage.
+    fn partial(&self, slots: &[Slot]) -> Option<u64> {
+        self.retry?;
+        (slots.iter().any(|s| matches!(s, Slot::Filled(..)))
+            && !slots.iter().any(|s| matches!(s, Slot::Reclaimed(_))))
+        .then_some(self.registration.key)
+    }
+
+    pub(super) fn required_by(&self, slots: &[Slot]) -> Option<RequiredBy> {
+        let wait = Arc::downgrade(self.pull.0.lock().as_ref()?);
+        Some(RequiredBy::Pull(wait, self.partial(slots)))
     }
 }
 
 impl Unclaimed {
-    /// Take a finite snapshot. Refund callbacks may immediately drive another
-    /// scan, retire a batch, or claim input on another worker.
-    pub(crate) fn reclaim(&self, budget: &SegmentBudget) -> bool {
-        // While disposing of the snapshot an early refund can wake a
-        // driver synchronously. The other refunds must remain visible.
-        let _refunding = budget.consumer_turn();
+    /// Preserve the oldest intact partial retry that this driver can
+    /// finish. A non-replayable consumer can displace even that wave.
+    /// No balance is held for unfinished requests.
+    pub(in crate::io) fn reclaim(
+        &self,
+        budget: &SegmentBudget,
+        driver: Option<(&IoScheduler, Option<SessionId>)>,
+    ) -> (bool, Option<BatchSink>) {
         let candidates: Vec<_> = self.0.lock().values().cloned().collect();
         let mut retired = Vec::new();
+        let mut protected = None;
         for weak in candidates {
             let Some(batch) = weak.upgrade() else {
                 continue;
             };
             let mut wave = batch.wave.lock();
-            let Some(owner) = &wave.worker else { continue };
-            if owner.retry && owner.required_by().is_some() {
-                continue;
-            }
-            let Outcome::Slots(slots) = &mut wave.output else {
+            let super::Wave {
+                worker: Some(owner),
+                output: Outcome::Slots(slots),
+                ..
+            } = &mut *wave
+            else {
                 continue;
             };
+            if protected.is_none()
+                && let Some((io, session)) = driver
+                && std::ptr::eq(batch.scheduler.as_ptr(), io)
+                && owner
+                    .retry
+                    .is_some_and(|id| session.is_none_or(|s| s == id))
+                && batch.remaining.load(Ordering::Acquire) > 0
+                && owner.partial(slots).is_some()
+                && let Some(wait) = owner.pull.0.lock().as_ref()
+            {
+                wait.protect_progress();
+                protected = Some(BatchSink(weak));
+                continue;
+            }
             for slot in slots {
                 if let Slot::Filled(req, _) = slot
                     && req.placement().is_host()
                 {
                     let req = *req;
-                    let previous = std::mem::replace(slot, Slot::Reclaimed(req));
-                    retired.push(previous);
+                    retired.push(std::mem::replace(slot, Slot::Reclaimed(req)));
                 }
             }
         }
-        !retired.is_empty()
+        let released = !retired.is_empty();
+        if released {
+            let _refunding = budget.consumer_turn();
+            drop(retired);
+        }
+        (released, protected)
     }
 }
 
@@ -156,16 +165,20 @@ impl ReadBatch {
         let wave = self.0.wave.lock();
         wave.worker
             .as_ref()
-            .is_some_and(|owner| owner.required_by().is_none())
+            .is_some_and(|owner| owner.pull.0.lock().is_none())
     }
 
     pub(crate) fn bind_pull(&self, pull: &Arc<InputPull>, index: &Arc<Unclaimed>) {
-        self.bind(pull, index, false);
+        self.bind(pull, index, None);
     }
 
-    fn bind(&self, pull: &Arc<InputPull>, index: &Arc<Unclaimed>, retry: bool) {
-        let key = Arc::as_ptr(&self.0).addr();
-        index.0.lock().insert(key, Arc::downgrade(&self.0));
+    fn bind(&self, pull: &Arc<InputPull>, index: &Arc<Unclaimed>, retry: Option<SessionId>) {
+        let key = {
+            let mut waves = index.0.lock();
+            let key = waves.last_key_value().map_or(0, |(&k, _)| k + 1);
+            waves.insert(key, Arc::downgrade(&self.0));
+            key
+        };
         let registration = Registration {
             index: Arc::clone(index),
             key,
@@ -180,8 +193,20 @@ impl ReadBatch {
     }
 
     pub(crate) fn handoff(&self, pull: &Arc<InputPull>) {
-        if let Some(worker) = &mut self.0.wave.lock().worker {
-            worker.pull = Arc::clone(pull);
+        let previous = {
+            let mut wave = self.0.wave.lock();
+            let Some(binding) = &mut wave.worker else {
+                return;
+            };
+            if Arc::ptr_eq(&binding.pull, pull) {
+                return;
+            }
+            let previous = binding.pull.0.lock().clone();
+            binding.pull = Arc::clone(pull);
+            previous
+        };
+        if let Some(wait) = previous {
+            wait.release_progress();
         }
     }
 
@@ -222,7 +247,11 @@ impl ReadBatch {
                 .map(|r| (r.target, r.placement(), r.scope_retain())),
         )
         .with_hints(hints);
-        batch.bind(&binding.pull, &binding.registration.index, true);
+        batch.bind(
+            &binding.pull,
+            &binding.registration.index,
+            Some(session.id()),
+        );
         Ok(Claim::Restaged {
             batch,
             devices: delivered,
@@ -233,90 +262,13 @@ impl ReadBatch {
 
 impl BatchSink {
     pub(in crate::io) fn recovery(&self) -> bool {
-        self.0
-            .upgrade()
-            .is_some_and(|batch| batch.wave.lock().worker.as_ref().is_some_and(|b| b.retry))
-    }
-
-    /// Reserve the unfinished set as one transaction. Physical admission
-    /// splits the balance only after the seed is revalidated. A concurrent
-    /// pull or callback can withdraw the attempt before installation.
-    pub(in crate::io) fn fund_recovery(
-        &self,
-        witness: &RequiredBy,
-        acquire: impl FnOnce(usize) -> VortexResult<Option<SegmentPermit>>,
-    ) -> VortexResult<bool> {
-        let Some(batch) = self.0.upgrade() else {
-            return Ok(false);
-        };
-        let (pull, needed) = {
-            let wave = batch.wave.lock();
-            let Some(owner) = &wave.worker else {
-                return Ok(false);
-            };
-            if !owner
-                .required_by()
-                .is_some_and(|now| witness.same_pull(&now))
-            {
-                return Ok(false);
-            }
-            if let Some((key, _)) = owner
-                .pull
-                .0
+        self.0.upgrade().is_some_and(|batch| {
+            batch
+                .wave
                 .lock()
-                .as_ref()
-                .and_then(|p| p.reserve.as_ref())
-            {
-                return Ok(key.ptr_eq(&self.0));
-            }
-            let Outcome::Slots(slots) = &wave.output else {
-                return Ok(false);
-            };
-            let needed = slots
-                .iter()
-                .filter_map(Slot::pending)
-                .try_fold(0usize, |n, (target, _)| n.checked_add(target.read.len()))
-                .ok_or_else(|| vortex_err!("recovery input size overflow"))?;
-            (Arc::clone(&owner.pull), needed)
-        };
-        let Some(permit) = acquire(needed)? else {
-            return Ok(false);
-        };
-        let wave = batch.wave.lock();
-        if !matches!(wave.output, Outcome::Slots(_))
-            || !wave
                 .worker
                 .as_ref()
-                .is_some_and(|binding| Arc::ptr_eq(&binding.pull, &pull))
-            || batch.remaining.load(Ordering::Acquire) == 0
-        {
-            return Ok(false);
-        }
-        let mut current = pull.0.lock();
-        let Some(parked) = current.as_mut() else {
-            return Ok(false);
-        };
-        if !witness.same_pull(&RequiredBy::Pull(Arc::downgrade(&parked.wait))) {
-            return Ok(false);
-        }
-        if let Some((key, _)) = &parked.reserve {
-            return Ok(key.ptr_eq(&self.0));
-        }
-        parked.reserve = Some((self.0.clone(), permit));
-        Ok(true)
-    }
-
-    /// Called only after physical admission under the demand lock.
-    pub(in crate::io) fn spend(&self, witness: &RequiredBy, bytes: usize) -> Option<SegmentPermit> {
-        let batch = self.0.upgrade()?;
-        let wave = batch.wave.lock();
-        let owner = wave.worker.as_ref()?;
-        let mut active = owner.pull.0.lock();
-        let current = active.as_mut()?;
-        if !witness.same_pull(&RequiredBy::Pull(Arc::downgrade(&current.wait))) {
-            return None;
-        }
-        let (key, grant) = current.reserve.as_mut()?;
-        (key.ptr_eq(&self.0) && grant.bytes() >= bytes).then(|| grant.split(bytes))
+                .is_some_and(|b| b.retry.is_some())
+        })
     }
 }

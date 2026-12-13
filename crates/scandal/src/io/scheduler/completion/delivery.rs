@@ -9,6 +9,7 @@ use vortex_buffer::Alignment;
 use vortex_error::SharedVortexResult;
 
 use super::super::Settlement;
+use crate::io::session::CompletionSink;
 use crate::io::types::{ByteRead, Priority, ReadResult};
 
 use super::super::demand::{DemandEntry, DemandKey, EntryState, FetchWaiter};
@@ -37,6 +38,7 @@ impl Deliveries {
     pub(super) fn isolate_required(
         &mut self,
         physical: ByteRead,
+        speculative: bool,
         returned: Option<usize>,
         key: DemandKey,
         entry: &mut DemandEntry,
@@ -50,15 +52,23 @@ impl Deliveries {
         // Joining the exact requested transfer makes its error terminal.
         // A device subscriber requiring a stronger alignment never joined
         // a usable transfer, even if the byte ranges happen to be identical.
+        if !covered && !speculative {
+            return None;
+        }
         if covered || key.0 == physical {
             let compatible = |fetch: &FetchWaiter| {
-                physical.preserves_alignment(key.0.with_alignment(fetch.alignment))
+                if key.1.is_host() {
+                    // A retry joining an older slab must not pin more
+                    // than its own key. Ordinary subscribers can use it.
+                    physical.len() <= key.0.len()
+                        || !matches!(&fetch.sink,CompletionSink::Batch{batch,..} if batch.recovery())
+                } else {
+                    physical.preserves_alignment(key.0.with_alignment(fetch.alignment))
+                }
             };
-            if key.1.is_host()
-                || !entry.fetches.iter().any(|fetch| {
-                    fetch.priority.is_some_and(|p| p != Priority::Prefetch) && !compatible(fetch)
-                })
-            {
+            if !entry.fetches.iter().any(|fetch| {
+                fetch.priority.is_some_and(|p| p != Priority::Prefetch) && !compatible(fetch)
+            }) {
                 return None;
             }
             let (ready, retry): (Waiters, Waiters) = std::mem::take(&mut entry.fetches)
@@ -146,7 +156,7 @@ impl Deliveries {
                 settlement.push(fetch, delivery);
             }
         }
-        settlement.drain();
+        settlement.drain(Some(scheduler));
         settlement
     }
 }
