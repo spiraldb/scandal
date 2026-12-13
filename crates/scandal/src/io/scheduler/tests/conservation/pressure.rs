@@ -1,7 +1,7 @@
 //! The reference ledger counts actual host allocations. Only issued
 //! reads and their surviving aliases should spend host credit.
 use super::*;
-use crate::io::read_batch::unclaimed::Claim;
+use crate::io::read_batch::unclaimed::{Claim, ParkedPulls};
 use crate::io::{IoSession, ReadBatch};
 
 fn worker_wave(session: &mut IoSession, keys: &[ReadTarget]) -> ReadBatch {
@@ -349,4 +349,74 @@ fn recovery_uses_the_resolved_key_and_never_pins_a_late_slab() {
     assert_eq!(out[1].0.0, y);
     drop(out);
     assert_eq!(ledger.charged(), 0);
+}
+
+#[test]
+fn a_denial_separates_old_and_new_pulls_across_a_shared_group() {
+    for two_parked in [true, false] {
+        let ledger = Ledger::new(8);
+        let budget = SegmentBudget::new(8).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget.clone())));
+        let scope = io.scope();
+        let pull = || budget.input_wait(&Arc::new(WaitQueue::new()));
+        let mut one = scope.session();
+        let mut two = scope.session();
+        let key = |name| {
+            ReadTarget::new(
+                io.register(ObjectSpec::nvme(name, Some(8))),
+                ByteRead::range(0, 8),
+            )
+        };
+        let first = worker_wave(&mut one, &[key("incumbent")]);
+        scope.flush(&mut one);
+        let complete = |session: &IoSession| {
+            let (_, ack) = io
+                .issue_reads(Some(session.id()), 1)
+                .next()
+                .expect("funded");
+            ack.complete(Ok(ledger.read(8)));
+        };
+        complete(&one);
+        assert!(budget.reclaim_unclaimed(None, || false).0);
+        let ready = claim_retry(first, &mut one);
+        scope.flush(&mut one);
+        let owner = pull();
+        ready.sponsor(&owner);
+        complete(&one);
+        owner.invalidate();
+
+        let contender = worker_wave(&mut two, &[key("contender")]);
+        let peer = worker_wave(&mut one, &[key("peer")]);
+        scope.flush(&mut two);
+        scope.flush(&mut one);
+        let old = pull();
+        let simultaneous = pull();
+        let group = ParkedPulls::new(&old);
+        assert!(contender.sponsor_payload(&old, Some(&group)));
+        if two_parked {
+            assert!(peer.sponsor_payload(&old, Some(&group)));
+            assert!(group.join(&simultaneous));
+        }
+        // A complete retry gets its chance even if several drivers try
+        // to fund a different session first.
+        assert_eq!(io.issue_reads(Some(two.id()), 1).len(), 0);
+        assert!(!old.pending());
+        if two_parked {
+            assert_eq!(io.issue_reads(Some(two.id()), 1).len(), 0);
+            assert!(!simultaneous.pending());
+        }
+        assert_eq!(ledger.charged(), 8);
+        let later = pull();
+        assert!(!group.join(&later));
+        assert!(contender.sponsor(&later));
+        // The peer still owns this group. One re-registration must prune
+        // expired waits for the whole group, even if the peer stays idle.
+        assert_eq!(Arc::weak_count(&old), 0);
+        assert_eq!(Arc::weak_count(&simultaneous), 0);
+        complete(&two);
+        assert!(matches!(contender.claim(&mut two), Ok(Claim::Ready(..))));
+        drop((peer, ready));
+        assert_eq!(ledger.charged(), 0);
+        assert!(!io.has_pending_io());
+    }
 }

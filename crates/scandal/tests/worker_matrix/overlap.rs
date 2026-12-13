@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use scandal::Waiter;
+use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
 use scandal::io::{
@@ -250,7 +251,18 @@ impl Trial {
         max: u64,
         peer_max: Option<u64>,
     ) -> VortexResult<(usize, usize)> {
-        let io = Arc::new(IoScheduler::new(LIMITS, None));
+        Self::run_with(host, workers, stride, max, peer_max, None)
+    }
+
+    fn run_with(
+        host: Host,
+        workers: usize,
+        stride: u64,
+        max: u64,
+        peer_max: Option<u64>,
+        budget: Option<SegmentBudget>,
+    ) -> VortexResult<(usize, usize)> {
+        let io = Arc::new(IoScheduler::new(LIMITS, budget));
         let (scan, objects) =
             Self::scan::<VISITS>(&io, workers, stride, max, peer_max, false, PAGE)?;
         let name = match host {
@@ -431,4 +443,9 @@ fn disjoint_reads() -> VortexResult<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn concurrent(host: Host, workers: usize, budget: SegmentBudget) -> VortexResult<usize> {
+    let (_, waves) = Trial::run_with(host, workers, 32 << 20, 0, None, Some(budget))?;
+    Ok(waves)
 }

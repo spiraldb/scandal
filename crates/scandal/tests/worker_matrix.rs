@@ -558,6 +558,9 @@ mod payload;
 #[path = "worker_matrix/segments.rs"]
 mod segments;
 
+#[path = "worker_matrix/coordination.rs"]
+mod coordination;
+
 #[path = "worker_matrix/overlap.rs"]
 mod overlap;
 
