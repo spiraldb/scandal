@@ -115,8 +115,8 @@ pub use plan::traits::{
     ZoneSelection,
 };
 pub use plan::{
-    Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowSpan, ScanQuery,
-    UnnestNullHandling, UnnestSpec,
+    Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowRestriction, RowSpan,
+    ScanQuery, UnnestNullHandling, UnnestSpec,
 };
 #[cfg(feature = "probe")]
 pub use probe::{

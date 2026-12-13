@@ -34,6 +34,7 @@ impl Plan {
         match self {
             Self::Leaf(_) | Self::Empty { .. } => false,
             Self::WithFileMetadata { data, .. }
+            | Self::Selected { data, .. }
             | Self::Deleted { data, .. }
             | Self::Indexed { data, .. } => data.may_require_nested_stage(),
             Self::RowSequence(seq) => seq.may_require_nested_stage(),
@@ -49,6 +50,7 @@ impl Plan {
         match self {
             Self::Lazy(node) => Some(node.layout()),
             Self::WithFileMetadata { data, .. }
+            | Self::Selected { data, .. }
             | Self::Deleted { data, .. }
             | Self::Indexed { data, .. } => data.lazy_layout(),
             _ => None,
@@ -66,6 +68,7 @@ impl Plan {
         match self {
             Self::RowSequence(seq) => seq.may_open_files(),
             Self::WithFileMetadata { data, .. }
+            | Self::Selected { data, .. }
             | Self::Deleted { data, .. }
             | Self::Indexed { data, .. } => data.may_open_files(),
             Self::Lazy(node) => node.layout().needs_file_permit(),

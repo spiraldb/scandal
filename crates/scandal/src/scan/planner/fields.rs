@@ -191,6 +191,7 @@ fn plan_contains_list_or_lazy(plan: &Plan) -> bool {
         Plan::Leaf(_) | Plan::Nested(_) | Plan::Empty { .. } => false,
         Plan::WithFileMetadata { data, .. }
         | Plan::Indexed { data, .. }
+        | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => plan_contains_list_or_lazy(data),
         Plan::Dict { codes, values, .. } => {
             plan_contains_list_or_lazy(codes) || plan_contains_list_or_lazy(values)

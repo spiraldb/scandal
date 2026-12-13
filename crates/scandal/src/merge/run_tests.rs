@@ -199,8 +199,11 @@ impl PartitionIndex for PrunedRun {
 #[test]
 fn sparse_merge_preserves_physical_deletes_across_pruned_partitions() -> VortexResult<()> {
     let run = Arc::new(Plan::Deleted {
-        data: Plan::from_partition_source(Arc::new(PrunedRun)),
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![0, 4]))),
+        data: Arc::new(Plan::Selected {
+            data: Plan::from_partition_source(Arc::new(PrunedRun)),
+            restriction: crate::RowRestriction::Include(RowSet::from_indices(vec![0, 1, 3, 5])),
+        }),
+        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..1))),
     });
     let other = ConstantLeaf::new(Scalar::from(3_i64), 1).into_plan();
     let mut merge = Merge::<i64>::open_runs(

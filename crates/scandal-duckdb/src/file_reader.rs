@@ -308,17 +308,22 @@ pub(crate) fn bind_reader_scan(
     max_threads: usize,
 ) -> VortexResult<V3FileScan> {
     let extent = metadata.row_count();
-    let (plan, spec, count) = match rows {
-        FileRows::All => (Plan::Lazy(metadata), spec, extent),
-        FileRows::Some(deletes) => {
-            let count = extent.saturating_sub(deletes.deleted().len());
-            (Plan::Lazy(metadata), spec.with_deletes(deletes), count)
+    let (plan, count) = match rows {
+        FileRows::All => (Plan::Lazy(metadata), extent),
+        FileRows::Some(rows) => {
+            let count = rows.len();
+            (
+                Plan::Selected {
+                    data: Arc::new(Plan::Lazy(metadata)),
+                    restriction: scandal::RowRestriction::Include(rows),
+                },
+                count,
+            )
         }
         FileRows::None => (
             Plan::Empty {
                 dtype: metadata.dtype().clone(),
             },
-            spec,
             0,
         ),
     };

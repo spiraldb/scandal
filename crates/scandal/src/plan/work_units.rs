@@ -14,6 +14,7 @@ impl Plan {
             Self::RowSequence(seq) => seq.region_count(),
             Self::WithFileMetadata { data, .. }
             | Self::Indexed { data, .. }
+            | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.work_units(),
             Self::Empty { .. } => 0,
             Self::Lazy(_) => 1,
@@ -33,6 +34,7 @@ impl Plan {
             Self::Lazy(_) => true,
             Self::WithFileMetadata { data, .. }
             | Self::Indexed { data, .. }
+            | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.has_lazy_nodes(),
             Self::RowSequence(RowSequence::Stored(children)) => children.has_lazy_nodes(),
             // A partition can expose more work without opening another file.

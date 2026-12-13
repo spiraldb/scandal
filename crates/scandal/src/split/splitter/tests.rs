@@ -31,6 +31,7 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
         plan: Arc::clone(&plan),
         pending_deletes: Some(Arc::new(Positions(RowSet::from_ranges([4..5, 9..10])))),
         deleted: None,
+        restriction: None,
         estimated_rows: 10,
     };
     let mut slots = Vec::new();
@@ -64,6 +65,58 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
             splits.iter().map(|split| split.estimated_rows).sum::<u64>(),
             1
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn query_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> VortexResult<()> {
+    let data = RowIdLeaf::new(0, 10).into_plan();
+    let query = RowSet::from_indices(vec![0, 1, 3, 5, 7, 9]);
+    for restriction in [
+        crate::RowRestriction::Include(query.clone()),
+        crate::RowRestriction::Exclude(RowSet::from_range(0..10).difference(&query)),
+    ] {
+        let root = Arc::new(Plan::Selected {
+            data: Arc::new(Plan::Deleted {
+                data: Arc::clone(&data),
+                deletes: Arc::new(Positions(RowSet::from_indices(vec![3, 7]))),
+            }),
+            restriction: restriction.clone(),
+        });
+        let mut splitter = Splitter::new(root, 2).with_respect_seek_granularity(false);
+        let SplitProgress::Done(parts) = splitter.step()? else {
+            vortex_bail!("unexpected pending delete")
+        };
+        assert_eq!(splitter.stats().deleted_rows, 2);
+        assert_eq!(splitter.stats().delete_sources_resolved, 1);
+        assert_eq!(splitter.stats().pruned_rows, 4);
+        assert_eq!(parts.len(), 2);
+        for (part, range) in parts.iter().zip([0..2, 2..10]) {
+            assert_eq!(part.row_range, range);
+            assert_eq!(part.estimated_rows, 2);
+            let Plan::Selected {
+                data,
+                restriction: local,
+            } = part.plan.as_ref()
+            else {
+                vortex_bail!("lost query provenance")
+            };
+            assert_eq!(
+                local,
+                &restriction.local(crate::RowSpan::new(range.clone()))
+            );
+            assert_eq!(data.row_count(), range.end - range.start);
+            if range.start != 0 {
+                let Plan::Deleted { deletes, .. } = data.as_ref() else {
+                    vortex_bail!("lost stored deletes")
+                };
+                let crate::PreloadedDeletes::Excluded(mask) = deletes.preloaded() else {
+                    vortex_bail!("expected resolved deletes")
+                };
+                assert_eq!(mask, &RowSet::from_indices(vec![1, 5]));
+            }
+        }
     }
     Ok(())
 }

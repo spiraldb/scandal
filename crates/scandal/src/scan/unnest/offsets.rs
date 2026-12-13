@@ -73,9 +73,10 @@ pub(crate) fn try_resolve_unnest_list_target(
                 .chain(validity.iter())
                 .chain(ancestor_validities.iter().map(|(_, plan)| plan))
                 .any(|p| {
-                    ReadGoal::Collect.needs_stage(p, &[FieldMask::All]) || plan_contains_deleted(p)
+                    ReadGoal::Collect.needs_stage(p, &[FieldMask::All])
+                        || plan_contains_restriction(p)
                 })
-                || plan_contains_deleted(elements)
+                || plan_contains_restriction(elements)
             {
                 return Ok(None);
             }
@@ -99,17 +100,17 @@ fn peel_wrappers(mut plan: Arc<Plan>) -> Arc<Plan> {
     plan
 }
 
-fn plan_contains_deleted(plan: &Plan) -> bool {
+fn plan_contains_restriction(plan: &Plan) -> bool {
     match plan {
-        Plan::Deleted { .. } => true,
+        Plan::Selected { .. } | Plan::Deleted { .. } => true,
         Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
-            plan_contains_deleted(data)
+            plan_contains_restriction(data)
         }
         Plan::Dict { codes, values, .. } => {
-            plan_contains_deleted(codes) || plan_contains_deleted(values)
+            plan_contains_restriction(codes) || plan_contains_restriction(values)
         }
         Plan::RowSequence(crate::plan::RowSequence::Stored(children)) => {
-            children.iter().any(|c| plan_contains_deleted(c))
+            children.iter().any(|c| plan_contains_restriction(c))
         }
         Plan::List {
             mapping,
@@ -119,9 +120,9 @@ fn plan_contains_deleted(plan: &Plan) -> bool {
         } => {
             mapping
                 .columns()
-                .any(|column| plan_contains_deleted(column))
-                || plan_contains_deleted(elements)
-                || validity.as_deref().is_some_and(plan_contains_deleted)
+                .any(|column| plan_contains_restriction(column))
+                || plan_contains_restriction(elements)
+                || validity.as_deref().is_some_and(plan_contains_restriction)
         }
         _ => false,
     }

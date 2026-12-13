@@ -193,7 +193,7 @@ fn indexed_zones(plan: &Arc<Plan>) -> VortexResult<Vec<Zone>> {
                     walk(&seq.materialize(idx, None)?, next_row, out)?;
                 }
             }
-            Plan::Deleted { data, .. } => walk(data, next_row, out)?,
+            Plan::Selected { data, .. } | Plan::Deleted { data, .. } => walk(data, next_row, out)?,
             Plan::Indexed { data, evidence } => {
                 let start = *next_row;
                 *next_row += data.row_count();

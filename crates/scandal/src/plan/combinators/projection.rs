@@ -178,6 +178,10 @@ impl SchemaProjection {
                     }),
                 }))
             }
+            Plan::Selected { data, restriction } => Ok(Arc::new(Plan::Selected {
+                data: self.apply(data)?,
+                restriction: restriction.clone(),
+            })),
             Plan::Deleted { data, deletes } => Ok(Arc::new(Plan::Deleted {
                 data: self.apply(data)?,
                 deletes: Arc::clone(deletes),

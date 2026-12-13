@@ -12,8 +12,8 @@ use scandal::ScanQuery;
 use scandal::format::ScanRequest;
 use scandal::io::{IoIntent, IoRequest, Priority};
 use scandal::plan::{
-    DeleteSource, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, PartitionIndex,
-    PartitionSource, Plan, ReadPreview, RowSet,
+    FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, PartitionIndex, PartitionSource, Plan,
+    ReadPreview, RowRestriction, RowSet,
 };
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -39,26 +39,6 @@ pub(super) struct RowGroups {
     pub(super) relevant_leaves: Option<Arc<[usize]>>,
     pub(super) projected_leaves: Option<Arc<[usize]>>,
     pub(super) next_share_id: Arc<AtomicU64>,
-}
-
-#[derive(Debug)]
-pub(super) struct StaticLiveRowsDeleteSource {
-    pub(super) live: RowSet,
-}
-
-impl DeleteSource for StaticLiveRowsDeleteSource {
-    fn preloaded(&self) -> scandal::plan::PreloadedDeletes<'_> {
-        scandal::plan::PreloadedDeletes::Included(&self.live)
-    }
-
-    fn fetch_deleted(
-        &self,
-        surviving: &RowSet,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<RowSet>> {
-        let deleted = surviving.difference(&self.live);
-        Box::pin(async move { Ok(deleted) })
-    }
 }
 
 #[derive(Debug)]
@@ -204,19 +184,22 @@ impl RowGroups {
         // Once a range has been published it cannot shrink. Worker evidence
         // narrows those rows without renumbering them.
         let filters = self.builder.page_filters.as_deref().unwrap_or_default();
-        let (partial_live_opt, rg_zone_cache) = if refined || filters.is_empty() {
+        let (candidate_rows, rg_zone_cache) = if refined || filters.is_empty() {
             (None, Default::default())
         } else {
             let zones = self.zones(rg_idx, metadata, schema);
-            let live = zones.prune_pages_sync(filters)?;
-            if live.is_empty() {
+            let candidates = zones.prune_pages_sync(filters)?;
+            if candidates.is_empty() {
                 return Ok(Arc::new(Plan::Empty {
                     dtype: schema.vortex_dtype().clone(),
                 }));
             }
-            ((live.len() < rg_rows).then_some(live), zones.shared_cache())
+            (
+                (candidates.len() < rg_rows).then_some(candidates),
+                zones.shared_cache(),
+            )
         };
-        let compact = partial_live_opt
+        let compact = candidate_rows
             .as_ref()
             .filter(|_| self.positions.len() == 1);
         let windows = self.builder.compute_row_group_windows(
@@ -323,10 +306,10 @@ impl RowGroups {
         } else {
             Plan::try_from_partitions(schema.vortex_dtype().clone(), win_plans)?
         };
-        if let Some(live) = partial_live_opt.filter(|_| self.positions.len() > 1) {
-            return Ok(Arc::new(Plan::Deleted {
+        if let Some(candidates) = candidate_rows.filter(|_| self.positions.len() > 1) {
+            return Ok(Arc::new(Plan::Selected {
                 data: rg_plan,
-                deletes: Arc::new(StaticLiveRowsDeleteSource { live }),
+                restriction: RowRestriction::Include(candidates),
             }));
         }
         Ok(rg_plan)

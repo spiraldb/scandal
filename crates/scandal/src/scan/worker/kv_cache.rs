@@ -221,7 +221,9 @@ impl Worker {
         subtree_context: &SubtreeContext,
     ) -> Option<PendingResultCacheMeta> {
         let _ = self.kv_cache.as_ref()?;
-        if !self.cacheable_lazy_result(lazy, subtree_context) || self.shared.output.has_row_limit()
+        if subtree_context.query_restricted
+            || !self.cacheable_lazy_result(lazy, subtree_context)
+            || self.shared.output.has_row_limit()
         {
             return None;
         }
@@ -270,6 +272,7 @@ impl Worker {
                 .shared
                 .bindings
                 .crosses_segment(&state.lease.row_range())
+            || lease.subtree_context.query_restricted
             || state.lease.has_opaque_deletes
         {
             return Ok(false);

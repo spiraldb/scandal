@@ -83,6 +83,7 @@ impl FileEntry {
                 RowSpan::new(0..self.row_count),
                 0,
                 rows,
+                None,
                 &mut Vec::new(),
                 &mut Vec::new(),
             )?;
@@ -107,6 +108,7 @@ impl FileEntry {
         let mut inner = child.as_ref();
         while let Plan::Indexed { data, .. }
         | Plan::WithFileMetadata { data, .. }
+        | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } = inner
         {
             inner = data;
@@ -119,34 +121,55 @@ impl FileEntry {
 
     /// `span` is file-relative, `rows` is local to this node. Keep each
     /// ancestor's origin until we reach the terminal chunk.
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         &mut self,
         plan: &Arc<Plan>,
         span: RowSpan,
         depth: usize,
         rows: &RowSet,
+        candidates: Option<RowSet>,
         zones: &mut Vec<(Arc<dyn EvidenceSource>, u64)>,
         deletes: &mut Vec<(Arc<dyn DeleteSource>, u64)>,
     ) -> VortexResult<()> {
         let range = span.rows();
         match plan.as_ref() {
             Plan::WithFileMetadata { data, .. } => {
-                self.visit(data, span, depth, rows, zones, deletes)?;
+                self.visit(data, span, depth, rows, candidates, zones, deletes)?;
             }
             Plan::Indexed { data, evidence } => {
                 if !evidence.zone_bounds().covers_plan(data) {
-                    return self.visit(data, span, depth, rows, zones, deletes);
+                    return self.visit(data, span, depth, rows, candidates, zones, deletes);
                 }
                 zones.push((Arc::clone(evidence), range.start));
-                self.visit(data, span, depth, rows, zones, deletes)?;
+                self.visit(data, span, depth, rows, candidates, zones, deletes)?;
                 zones.pop();
+            }
+            Plan::Selected { data, restriction } => {
+                let count = restriction.validate(data)?;
+                let current = candidates.unwrap_or_else(|| RowSet::from_range(0..count));
+                let candidates = restriction.apply(&current);
+                // The wave determines which children to open. The chunk cache
+                // must retain every candidate for subsequent waves.
+                let requested = rows.intersect(&candidates);
+                if !requested.is_empty() {
+                    self.visit(
+                        data,
+                        span,
+                        depth,
+                        &requested,
+                        Some(candidates),
+                        zones,
+                        deletes,
+                    )?;
+                }
             }
             Plan::Deleted {
                 data,
                 deletes: source,
             } => {
                 deletes.push((Arc::clone(source), range.start));
-                self.visit(data, span, depth, rows, zones, deletes)?;
+                self.visit(data, span, depth, rows, candidates, zones, deletes)?;
                 deletes.pop();
             }
             Plan::RowSequence(sequence) if !plan.is_proven_empty() => {
@@ -159,7 +182,18 @@ impl FileEntry {
                             self.resolve_deferred(&part, depth, child_span.rows().start)?
                         }
                     };
-                    self.visit(&child, child_span, depth + 1, &part.rows, zones, deletes)?;
+                    let local = candidates
+                        .as_ref()
+                        .map(|rows| part.span.local_selection(rows));
+                    self.visit(
+                        &child,
+                        child_span,
+                        depth + 1,
+                        &part.rows,
+                        local,
+                        zones,
+                        deletes,
+                    )?;
                 }
             }
             _ => {
@@ -178,6 +212,7 @@ impl FileEntry {
                             .collect(),
                         cached_col_bounds: FxHashMap::default(),
                         resolved_deleted: None,
+                        candidates,
                     });
                     index
                 });
@@ -245,7 +280,10 @@ impl Probe {
     pub(super) fn resolve_row_address(&self, addr: RowAddress) -> Option<(usize, usize, u64)> {
         let (fi, row) = self.file_address(addr)?;
         let file = &self.files[fi];
-        let ci = if file.complete && file.spans.len() == 1 && file.chunks.len() == 1 {
+        let ci = if file.complete
+            && file.chunks.len() == 1
+            && file.chunks[0].local_range == (0..file.row_count)
+        {
             0
         } else {
             file.span_at(row)?.chunk?
@@ -253,9 +291,13 @@ impl Probe {
         let chunk = &file.chunks[ci];
         let local = row - chunk.local_range.start;
         if chunk
-            .resolved_deleted
+            .candidates
             .as_ref()
-            .is_some_and(|del| del.contains(local))
+            .is_some_and(|rows| !rows.contains(local))
+            || chunk
+                .resolved_deleted
+                .as_ref()
+                .is_some_and(|del| del.contains(local))
         {
             return None;
         }

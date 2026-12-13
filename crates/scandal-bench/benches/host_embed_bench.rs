@@ -2662,6 +2662,7 @@ fn collect_leaf_requests(
         }
         Plan::WithFileMetadata { data, .. }
         | Plan::Indexed { data, .. }
+        | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => {
             collect_leaf_requests(data, cols, out)?;
         }

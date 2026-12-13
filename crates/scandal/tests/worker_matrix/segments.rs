@@ -30,6 +30,10 @@ fn ordered_groups_survive_independent_partitioning_and_filtering() -> VortexResu
                 24..26,
             ]))),
         });
+        let plan = Arc::new(Plan::Selected {
+            data: plan,
+            restriction: scandal::RowRestriction::Include(RowSet::from_ranges([0..21, 23..31])),
+        });
         let keep = or(lt(root(), lit(7_u64)), gt(root(), lit(14_u64))).bind(&ID)?;
         let request = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, Some(keep))));
         for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
@@ -37,8 +41,8 @@ fn ordered_groups_survive_independent_partitioning_and_filtering() -> VortexResu
                 vec![0, 1],
                 vec![5, 6],
                 vec![15, 19],
-                vec![20, 21],
-                vec![22, 23, 26, 27, 28, 29, 30],
+                vec![20],
+                vec![23, 26, 27, 28, 29, 30],
             ];
             if mode == OrderMode::Reverse {
                 expected.reverse();

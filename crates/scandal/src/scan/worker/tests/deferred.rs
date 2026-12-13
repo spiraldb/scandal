@@ -326,3 +326,63 @@ fn empty_seams_share_no_opening_rights_with_the_pioneer() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[derive(Debug)]
+struct SparseSplit(Arc<Plan>);
+impl PartitionSource for SparseSplit {
+    fn region_count(&self) -> usize {
+        3
+    }
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
+    }
+    fn dtype(&self) -> &DType {
+        self.0.dtype()
+    }
+    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        assert_ne!(idx, 1, "a skipped child was opened");
+        Ok(Arc::clone(&self.0))
+    }
+}
+impl PartitionIndex for SparseSplit {
+    fn row_count(&self) -> u64 {
+        12
+    }
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        let start = idx as u64 * 4;
+        start..start + 4
+    }
+}
+
+#[test]
+fn split_preserves_row_addresses_across_omitted_children() -> VortexResult<()> {
+    let data = Plan::from_partition_source(Arc::new(SparseSplit(leaf(&[1, 2, 3, 4]))));
+    let blueprint =
+        Blueprint::compile_emit(None, Emit::Project(test_row_idx_expr().bind(data.dtype())?));
+    let root = Arc::new(Plan::Selected {
+        data,
+        restriction: crate::RowRestriction::Include(RowSet::from_indices(vec![0, 8])),
+    });
+    let crate::split::SplitProgress::Done(mut splits) = Scan::splitter(root, 1).step()? else {
+        panic!("unexpected I/O")
+    };
+    assert_eq!(splits.len(), 1);
+    let split = splits.remove(0);
+    assert_eq!(split.row_range, 0..12);
+    assert_eq!(split.estimated_rows, 2);
+    let request = ScanSpec::new(Arc::new(blueprint));
+    for (order, expected) in [
+        (OrderMode::RowOrdered, [0, 8]),
+        (OrderMode::Reverse, [8, 0]),
+    ] {
+        let scan = Scan::open(Arc::clone(&split.plan), request.clone(), order)?;
+        let (batches, _) = collect_all_batches(&scan)?;
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let mut ids = Vec::new();
+        for batch in batches {
+            ids.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>());
+        }
+        assert_eq!(ids, expected);
+    }
+    Ok(())
+}

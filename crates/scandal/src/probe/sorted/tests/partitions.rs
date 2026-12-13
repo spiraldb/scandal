@@ -99,14 +99,14 @@ fn pruned_partitions_preserve_physical_deletes_and_zone_bounds() -> VortexResult
     ];
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for deletes in masks {
-        let plan = Arc::new(Plan::Deleted {
-            data: Arc::clone(&data),
-            deletes,
+        let plan = Arc::new(Plan::Selected {
+            data: Arc::new(Plan::Deleted {
+                data: Arc::clone(&data),
+                deletes,
+            }),
+            restriction: crate::RowRestriction::Exclude(RowSet::from_range(8..9)),
         });
-        for (mode, expected) in [
-            (MatchMode::Include, vec![3, 8]),
-            (MatchMode::Exclude, vec![9]),
-        ] {
+        for (mode, expected) in [(MatchMode::Include, vec![3]), (MatchMode::Exclude, vec![9])] {
             let spans = [2_u32, 6, 8]
                 .into_iter()
                 .map(|start| {

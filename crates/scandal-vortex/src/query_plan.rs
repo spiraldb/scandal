@@ -13,13 +13,13 @@ use std::sync::atomic::AtomicU64;
 
 use futures::future::BoxFuture;
 use rustc_hash::{FxHashMap, FxHashSet};
-use scandal::cache::{CanonicalFingerprint, PlanCacheIdentity};
+use scandal::cache::PlanCacheIdentity;
 use scandal::compile::Blueprint;
 use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::kernel::RowSet;
 use scandal::plan::{
-    AggRequest, DeleteSource, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx,
-    LazyLayout, LazyNode, MetadataRequest, Plan, ScanQuery, ValueBound, ZoneSelection,
+    AggRequest, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx, LazyLayout,
+    LazyNode, MetadataRequest, Plan, RowRestriction, ScanQuery, ValueBound, ZoneSelection,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -59,100 +59,58 @@ pub fn builtin_lowerer_registry() -> &'static VortexLowererRegistry {
     &BUILTIN_REGISTRY
 }
 
-/// Static [`DeleteSource`] adapting a precomputed deleted-row or kept-row [`RowSet`] over a scan
-/// window.
-#[derive(Debug)]
-enum SelectionDeleteSource {
-    Deleted(RowSet),
-    Keep(RowSet),
-}
-
-impl DeleteSource for SelectionDeleteSource {
-    fn preloaded(&self) -> scandal::plan::PreloadedDeletes<'_> {
-        match self {
-            Self::Deleted(deleted) => scandal::plan::PreloadedDeletes::Excluded(deleted),
-            Self::Keep(keep) => scandal::plan::PreloadedDeletes::Included(keep),
-        }
-    }
-
-    fn fetch_deleted(
-        &self,
-        surviving: &RowSet,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'static, VortexResult<RowSet>> {
-        let deleted = match self {
-            Self::Deleted(deleted) => deleted.clone(),
-            Self::Keep(keep) => surviving.difference(keep),
-        };
-        Box::pin(async move { Ok(deleted) })
-    }
-
-    fn cache_digest(&self) -> Option<[u8; 32]> {
-        Some(match self {
-            Self::Deleted(deleted) => CanonicalFingerprint::delete_rowset_digest(deleted, false),
-            Self::Keep(keep) => CanonicalFingerprint::delete_rowset_digest(keep, true),
-        })
-    }
-}
-
-/// Result of converting a Vortex [`Selection`] over a row window into a Scan v3 delete/keep summary.
-#[derive(Debug)]
-pub enum SelectionDeletes {
-    /// Every row in the window is selected; no [`Plan::Deleted`] wrapper is needed.
-    KeepAll,
-    /// Every row in the window is excluded; the scan can short-circuit to empty immediately.
+/// Query candidates in the local physical positions of a Vortex window.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WindowSelection {
+    All,
     Empty,
-    /// Sparse surviving row indices in window-relative coordinates (`0..window_len`), avoiding an
-    /// $O(N)$ negated bitmap allocation on multi-million-row files (e.g. DuckDB/DataFusion Top-K
-    /// late materialization via `Selection::IncludeByIndex`).
-    Keep(RowSet),
-    /// Only a subset of rows is selected; wrap the lowered plan with [`Plan::Deleted`] using these
-    /// window-relative deleted row indices.
-    Deleted(RowSet),
+    Restricted(RowRestriction),
 }
 
-impl SelectionDeletes {
-    /// Returns `true` if every row in the window is kept with no selection wrapper needed.
+impl WindowSelection {
     #[must_use]
-    pub const fn is_keep_all(&self) -> bool {
-        matches!(self, Self::KeepAll)
+    pub const fn is_all(&self) -> bool {
+        matches!(self, Self::All)
     }
 }
 
-/// Converts a Vortex [`Selection`] over `active_range` into a [`SelectionDeletes`] summary.
+/// Converts a Vortex [`Selection`] over `active_range` into a [`WindowSelection`] summary.
 #[must_use]
-pub fn selection_to_deletes(selection: &Selection, active_range: &Range<u64>) -> SelectionDeletes {
+pub fn window_selection(selection: &Selection, active_range: &Range<u64>) -> WindowSelection {
     if active_range.is_empty() {
-        return SelectionDeletes::Empty;
+        return WindowSelection::Empty;
     }
     match selection {
-        Selection::All => SelectionDeletes::KeepAll,
+        Selection::All => WindowSelection::All,
         Selection::IncludeByIndex(indices) => {
             let slice = indices.as_ref();
             let lo = slice.partition_point(|&idx| idx < active_range.start);
             let hi = slice.partition_point(|&idx| idx < active_range.end);
             if lo >= hi {
-                return SelectionDeletes::Empty;
+                return WindowSelection::Empty;
             }
             let win_len = active_range.end - active_range.start;
             let count = u64::try_from(hi - lo).unwrap_or(u64::MAX);
             if count == win_len {
-                return SelectionDeletes::KeepAll;
+                return WindowSelection::All;
             }
             let local: Vec<u64> = slice[lo..hi]
                 .iter()
                 .map(|&idx| idx - active_range.start)
                 .collect();
-            SelectionDeletes::Keep(RowSet::from_indices(local))
+            WindowSelection::Restricted(RowRestriction::Include(RowSet::from_indices(local)))
         }
         _ => {
             let keep = selection.row_mask(active_range).mask().clone();
             if keep.all_false() {
-                SelectionDeletes::Empty
+                WindowSelection::Empty
             } else if keep.all_true() {
-                SelectionDeletes::KeepAll
+                WindowSelection::All
             } else {
-                SelectionDeletes::Deleted(RowSet::from_mask(0, keep.not()))
+                WindowSelection::Restricted(RowRestriction::Exclude(RowSet::from_mask(
+                    0,
+                    keep.not(),
+                )))
             }
         }
     }
@@ -167,16 +125,16 @@ impl VortexLowerCx {
         layout: &LayoutRef,
         query: Arc<ScanQuery>,
         row_range: Option<Range<u64>>,
-        selection: SelectionDeletes,
+        selection: WindowSelection,
         shared_state: Arc<VortexSharedState>,
     ) -> VortexResult<Arc<Plan>> {
-        if matches!(selection, SelectionDeletes::Empty) || query.is_empty() {
+        if matches!(selection, WindowSelection::Empty) || query.is_empty() {
             return Ok(Arc::new(Plan::Empty {
                 dtype: layout.dtype().clone(),
             }));
         }
         let window = row_range.filter(|r| r.start != 0 || r.end < layout.row_count());
-        let query = if window.is_some() || !selection.is_keep_all() {
+        let query = if window.is_some() || !selection.is_all() {
             Arc::new(Arc::unwrap_or_clone(query).with_row_restriction())
         } else {
             query
@@ -188,23 +146,13 @@ impl VortexLowerCx {
             .with_split_cols(split_cols)
             .with_scan_query(Some(query))
             .with_window_and_state(window, shared_state);
-        let mut plan = cx.lower(layout)?;
-        match selection {
-            SelectionDeletes::KeepAll | SelectionDeletes::Empty => {}
-            SelectionDeletes::Deleted(deleted) => {
-                plan = Arc::new(Plan::Deleted {
-                    data: plan,
-                    deletes: Arc::new(SelectionDeleteSource::Deleted(deleted)),
-                });
+        let data = cx.lower(layout)?;
+        Ok(match selection {
+            WindowSelection::Restricted(restriction) => {
+                Arc::new(Plan::Selected { data, restriction })
             }
-            SelectionDeletes::Keep(keep) => {
-                plan = Arc::new(Plan::Deleted {
-                    data: plan,
-                    deletes: Arc::new(SelectionDeleteSource::Keep(keep)),
-                });
-            }
-        }
-        Ok(plan)
+            WindowSelection::All | WindowSelection::Empty => data,
+        })
     }
 
     /// Prepare a context for a file opened with the built-in layout registry.
@@ -651,8 +599,8 @@ impl VortexLazyTableFile {
         let active_range = self.row_range.as_ref().map_or(0..file_rows, |r| {
             r.start.min(file_rows)..r.end.min(file_rows)
         });
-        let selection = selection_to_deletes(&self.selection, &active_range);
-        let whole = active_range == (0..file_rows) && selection.is_keep_all();
+        let selection = window_selection(&self.selection, &active_range);
+        let whole = active_range == (0..file_rows) && selection.is_all();
         let needs_evidence = query.needs_evidence();
 
         let shared_state = if let Some(shared) = &self.shared_state {
@@ -785,20 +733,11 @@ impl LazyNode for VortexLazyTableFile {
         let active = self.row_range.as_ref().map_or(0..file_rows, |r| {
             r.start.min(file_rows)..r.end.min(file_rows)
         });
-        let mut id = PlanCacheIdentity::new("vortex", object, active.clone());
-        match selection_to_deletes(&self.selection, &active) {
-            SelectionDeletes::KeepAll => {}
-            SelectionDeletes::Empty => return None,
-            SelectionDeletes::Deleted(deleted) => {
-                id = id.with_delete_digest(CanonicalFingerprint::delete_rowset_digest(
-                    &deleted, false,
-                ));
-            }
-            SelectionDeletes::Keep(keep) => {
-                id = id.with_delete_digest(CanonicalFingerprint::delete_rowset_digest(&keep, true));
-            }
+        // The persisted delete digest describes stored visibility only.
+        if !matches!(self.selection, Selection::All) || active.is_empty() {
+            return None;
         }
-        Some(id)
+        Some(PlanCacheIdentity::new("vortex", object, active))
     }
 
     fn expand<'a>(
@@ -855,8 +794,8 @@ mod tests {
     };
     use scandal::kernel::RowSet;
     use scandal::plan::{
-        AggRequest, AggregateFnVTableExt, ColMask, DeleteSource, FieldId, LazyNode,
-        MetadataRequest, NumericalAggregateOpts, Plan, ValueBound,
+        AggRequest, AggregateFnVTableExt, ColMask, FieldId, LazyNode, MetadataRequest,
+        NumericalAggregateOpts, Plan, RowRestriction, ValueBound,
     };
     use scandal::scan::{OrderMode, PriorityOrder, Progress, Scan};
     use vortex_array::aggregate_fn::fns::min::Min;
@@ -883,7 +822,7 @@ mod tests {
     use vortex_scan::{DataSource, ScanRequest};
     use vortex_session::VortexSession;
 
-    use super::{SelectionDeleteSource, SelectionDeletes, VortexLazyTableFile, VortexLowerCx};
+    use super::{VortexLazyTableFile, VortexLowerCx, WindowSelection, window_selection};
     use crate::{ObjectStoreIoPump, VortexPlanBuilder, VortexSharedState};
 
     fn test_session() -> VortexSession {
@@ -1048,7 +987,7 @@ mod tests {
                             .into_request(scandal::compile::EvidenceEvaluator::default_session())
                             .query_for(&root_dt),
                         None,
-                        SelectionDeletes::KeepAll,
+                        WindowSelection::All,
                         shared_state,
                     )?;
             let scan = Scan::builder_with_scheduler(
@@ -1272,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn vortex_cache_identity_and_selection_delete_digest_invariants() -> VortexResult<()> {
+    fn vortex_cache_identity_declines_query_selections() -> VortexResult<()> {
         vx_block_on(|handle| async {
             let session = test_session().with_handle(handle);
             let total_rows = 24_576_i64;
@@ -1357,15 +1296,7 @@ mod tests {
             assert_ne!(win0_a.fingerprint_bytes(), win1_a.fingerprint_bytes());
             assert_ne!(win0_a.fingerprint_bytes(), win0_v2.fingerprint_bytes());
 
-            // 3. `SelectionDeleteSource::cache_digest()` changes when deleted/kept rows change,
-            //    and the table retains each physical file’s selection-specific cache identity.
-            let del_1 = SelectionDeleteSource::Deleted(RowSet::from_indices(vec![1, 5]));
-            let del_2 = SelectionDeleteSource::Deleted(RowSet::from_indices(vec![1, 6]));
-            let keep_1 = SelectionDeleteSource::Keep(RowSet::from_indices(vec![1, 5]));
-            assert_ne!(del_1.cache_digest(), del_2.cache_digest());
-            assert_ne!(del_1.cache_digest(), keep_1.cache_digest());
-            assert!(del_1.cache_digest().is_some());
-
+            // 3. Restricted files decline result reuse before opening.
             let vxf = session.open_options().open_buffer(bytes.clone())?;
             let root_dt = vxf.dtype().clone();
             let lazy_a = Arc::new(
@@ -1393,14 +1324,8 @@ mod tests {
                         ))?),
                     ),
             );
-            let id_lazy_a = lazy_a
-                .cache_identity()
-                .ok_or_else(|| vortex_error::vortex_err!("missing lazy_a cache_identity"))?;
-            let id_lazy_b = lazy_b
-                .cache_identity()
-                .ok_or_else(|| vortex_error::vortex_err!("missing lazy_b cache_identity"))?;
-            assert_ne!(id_lazy_a.fingerprint_bytes(), id_lazy_b.fingerprint_bytes());
-
+            assert!(lazy_a.cache_identity().is_none());
+            assert!(lazy_b.cache_identity().is_none());
             // Both selections start at row 2. The file minimum is still a lower bound
             // on the selected values, but using it for their exact minimum would be wrong.
             let key = col("k").bind(&root_dt)?;
@@ -1414,7 +1339,7 @@ mod tests {
             else {
                 vortex_error::vortex_bail!("expected a stored table sequence");
             };
-            for (child, identity) in children.iter().zip([id_lazy_a, id_lazy_b]) {
+            for child in children.iter() {
                 assert!(child.exact_summary(&min).is_none());
                 assert!(child.value_bound(&lower).is_none());
                 let Plan::Lazy(file) = child.as_ref() else {
@@ -1424,13 +1349,25 @@ mod tests {
                     file.ranking_hint(&MetadataRequest::Bound(lower.clone()), 1),
                     Some(Scalar::from(0_i64).into_nullable())
                 );
-                let actual = child
-                    .cache_identity()
-                    .ok_or_else(|| vortex_error::vortex_err!("missing file identity"))?;
-                assert_eq!(actual.fingerprint_bytes(), identity.fingerprint_bytes());
+                assert!(child.cache_identity().is_none());
             }
 
             Ok(())
         })
+    }
+
+    #[test]
+    fn selection_polarity_and_origin_survive_windowing() -> VortexResult<()> {
+        let indices = StrictSortedBuffer::try_new(Buffer::from_iter([1_u64, 100, 103, 111]))?;
+        let local = RowSet::from_indices(vec![0, 3]);
+        assert_eq!(
+            window_selection(&Selection::IncludeByIndex(indices.clone()), &(100..110)),
+            WindowSelection::Restricted(RowRestriction::Include(local.clone()))
+        );
+        assert_eq!(
+            window_selection(&Selection::ExcludeByIndex(indices), &(100..110)),
+            WindowSelection::Restricted(RowRestriction::Exclude(local))
+        );
+        Ok(())
     }
 }

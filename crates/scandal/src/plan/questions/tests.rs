@@ -172,6 +172,13 @@ fn restricted_partitions_preserve_bounds_but_invalidate_exact_extrema() -> Vorte
         Some(Scalar::from(7_i64).into_nullable())
     );
     assert_eq!(right.exact_summary(&min), None);
+    let selected = Plan::Selected {
+        data: Arc::clone(&left),
+        restriction: crate::RowRestriction::Exclude(RowSet::from_range(1..2)),
+    };
+    assert!(selected.exact_summary(&min).is_none());
+    assert!(selected.exact_summary(&AggRequest::row_count()).is_none());
+    assert_eq!(selected.value_bound(&lower), left.value_bound(&lower));
     let restricted = Arc::new(Plan::Deleted {
         data: left,
         deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![0]))),

@@ -21,7 +21,9 @@ mod partitions;
 mod pieces;
 mod preload_deletes;
 mod projection;
+mod restriction;
 mod runs;
+pub use restriction::RowRestriction;
 mod sequence;
 #[cfg(all(test, feature = "probe"))]
 pub(crate) mod test_rows;
@@ -204,6 +206,13 @@ pub enum Plan {
         all_values_referenced: bool,
         share_id: ShareId,
     },
+    /// Query candidates in the child's physical coordinate system. The
+    /// restriction never proves a predicate or compacts the physical extent.
+    Selected {
+        data: Arc<Plan>,
+        restriction: RowRestriction,
+    },
+    /// Stored visibility, independent of whether the source lists live or deleted rows.
     Deleted {
         data: Arc<Plan>,
         deletes: Arc<dyn DeleteSource>,
@@ -227,10 +236,10 @@ pub enum Plan {
 
 impl Plan {
     /// Whether physical zone statistics cover the same rows as this plan. Deferred
-    /// children can introduce deletes, so let them expand before folding a zone.
+    /// children can introduce restrictions or deletes, so let them expand before folding a zone.
     pub(crate) fn preserves_physical_rows(&self) -> bool {
         match self {
-            Self::Deleted { .. } | Self::Lazy(_) => false,
+            Self::Selected { .. } | Self::Deleted { .. } | Self::Lazy(_) => false,
             Self::RowSequence(RowSequence::OnDemand(source)) => source.preserves_physical_rows(),
             Self::WithFileMetadata { data, .. } | Self::Indexed { data, .. } => {
                 data.preserves_physical_rows()
@@ -282,6 +291,7 @@ impl Plan {
             Self::RowSequence(seq) => seq.domain().exact_count().is_some(),
             Self::WithFileMetadata { data, .. }
             | Self::Indexed { data, .. }
+            | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.has_exact_row_count(),
             Self::Dict { codes, .. } => codes.has_exact_row_count(),
             Self::Struct { .. }
@@ -313,6 +323,7 @@ impl Plan {
             Self::RowSequence(seq) => seq.row_count(),
             Self::WithFileMetadata { data, .. }
             | Self::Indexed { data, .. }
+            | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.row_count(),
             Self::Dict { codes, .. } => codes.row_count(),
             Self::Nested(node) => node.row_count(),
@@ -331,6 +342,7 @@ impl Plan {
             Self::Struct { fields, .. } => fields.dtype(),
             Self::WithFileMetadata { data, .. }
             | Self::Indexed { data, .. }
+            | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.dtype(),
             Self::Nested(node) => node.dtype(),
             Self::Lazy(node) => node.dtype(),
@@ -345,6 +357,7 @@ impl Plan {
     /// - `Indexed` and `WithFileMetadata` delegate to `data.cache_identity()`.
     /// - `Deleted` fails closed unless **both** `data.cache_identity()` and `deletes.cache_digest()`
     ///   return `Some`, folding the delete digest into [`crate::cache::PlanCacheIdentity::with_delete_digest`].
+    /// - Query restrictions have no persisted cache identity.
     /// - Multi-file `RowSequence`, `Dict`, `List`, and `Nested` return `None`.
     #[must_use]
     pub fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
@@ -360,7 +373,8 @@ impl Plan {
                 let del_digest = deletes.cache_digest()?;
                 Some(base.with_delete_digest(del_digest))
             }
-            Self::RowSequence(_)
+            Self::Selected { .. }
+            | Self::RowSequence(_)
             | Self::Dict { .. }
             | Self::List { .. }
             | Self::Nested(_)

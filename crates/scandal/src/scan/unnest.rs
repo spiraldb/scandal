@@ -343,7 +343,9 @@ pub(crate) fn prune_elem_zones<'a>(
                     prune_elem_zones(data, cur_rows, elem_conjuncts, io, exec_ctx).await?;
                 Ok((next_rows, pruned_zones + sub_pruned))
             }
-            Plan::WithFileMetadata { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Selected { data, .. }
+            | Plan::Deleted { data, .. } => {
                 prune_elem_zones(data, elem_rows, elem_conjuncts, io, exec_ctx).await
             }
             Plan::Struct { .. } => {
@@ -769,6 +771,7 @@ fn collect_parent_reads_with_orig_cache(
     }
     if let Plan::Indexed { data, .. }
     | Plan::WithFileMetadata { data, .. }
+    | Plan::Selected { data, .. }
     | Plan::Deleted { data, .. } = plan
     {
         return collect_parent_reads_with_orig_cache(
@@ -1001,6 +1004,7 @@ fn decode_parent_plan_with_orig_cache(
     let mut cur = plan;
     while let Plan::Indexed { data, .. }
     | Plan::WithFileMetadata { data, .. }
+    | Plan::Selected { data, .. }
     | Plan::Deleted { data, .. } = cur
     {
         cur = data;

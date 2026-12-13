@@ -119,7 +119,15 @@ fn parent_contains_preserves_siblings_across_layouts_and_limits() -> VortexResul
         ListMapping::Offsets(metadata([0_u32, 2, 4, 6, 9, 9, 9])),
         metadata([4_u64, 2, 0, 1, 0, 1, 1, 1, 2]),
     );
-    for (layout, plan) in [("views", views), ("offsets", offsets)] {
+    let selected = Arc::new(Plan::Selected {
+        data: Arc::clone(&views),
+        restriction: crate::RowRestriction::Exclude(RowSet::from_range(2..3)),
+    });
+    for (layout, plan, excluded) in [
+        ("views", views, None),
+        ("offsets", offsets, None),
+        ("selected views", selected, Some(2)),
+    ] {
         for selection in [
             Selection::All,
             Selection::Contains,
@@ -129,6 +137,7 @@ fn parent_contains_preserves_siblings_across_layouts_and_limits() -> VortexResul
             let (spec, output) = selection.compile(plan.dtype())?;
             for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
                 let mut expected = selection.expected(&parents);
+                expected.retain(|(id, _)| Some(*id) != excluded);
                 if order == OrderMode::Reverse {
                     expected.reverse();
                 }

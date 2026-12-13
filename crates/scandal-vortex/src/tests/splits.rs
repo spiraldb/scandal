@@ -17,7 +17,7 @@ use scandal::plan::{
     ColMask, Field, FieldId, FieldMask, Lambda, Plan, RowSequence, list_transform,
 };
 
-use crate::SelectionDeletes;
+use crate::WindowSelection;
 use crate::query_plan::global_next_share_id;
 use crate::splits::compute_struct_morsel_windows;
 use crate::{
@@ -296,7 +296,7 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
         &root,
         qplan.query_for(&root_dt),
         None,
-        SelectionDeletes::KeepAll,
+        WindowSelection::All,
         Arc::new(VortexSharedState::new()),
     )?;
     match lowered.as_ref() {

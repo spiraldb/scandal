@@ -55,6 +55,7 @@ impl Preview {
             }
             Plan::WithFileMetadata { data, .. }
             | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => {
                 self.visit(data, rows, masks)?;
             }

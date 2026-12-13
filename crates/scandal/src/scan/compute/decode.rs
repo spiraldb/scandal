@@ -322,6 +322,14 @@ pub(super) fn decode_selection(
             let field_names: FieldNames = names.into_iter().collect();
             Ok(StructArray::try_new(field_names, cols, len, validity)?.into_array())
         }
+        Plan::Selected { data, restriction }
+            if {
+                restriction.validate(data)?;
+                restriction.apply(rows).len() != rows.len()
+            } =>
+        {
+            vortex_bail!("Nested query selection cannot shift positions within a column")
+        }
         Plan::Deleted { deletes, .. }
             if !matches!(
                 DeleteAction::choose(deletes.preloaded(), rows),
@@ -332,6 +340,7 @@ pub(super) fn decode_selection(
         }
         Plan::WithFileMetadata { data, .. }
         | Plan::Indexed { data, .. }
+        | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => decode_selection(
             state,
             runtime,

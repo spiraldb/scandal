@@ -102,6 +102,20 @@ impl Worker {
                     ));
                     return Ok(());
                 }
+                Plan::Selected { data, restriction } => {
+                    let count = restriction.validate(data)?;
+                    let selection = subtree.selection.get_or_insert_with(|| SubtreeSelection {
+                        live_rows: RowSet::from_range(0..count),
+                        has_opaque_deletes: false,
+                    });
+                    selection.live_rows = restriction.apply(&selection.live_rows);
+                    if selection.live_rows.is_empty() {
+                        self.shared.output.mark_pruned(range);
+                        return Ok(());
+                    }
+                    subtree.subtree_context.query_restricted = true;
+                    subtree.plan = Arc::clone(data);
+                }
                 Plan::Deleted { data, deletes } => {
                     let count = match subtree.subtree_context.row_placement.count() {
                         Some(rows) => rows,

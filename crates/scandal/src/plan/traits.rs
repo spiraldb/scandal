@@ -2641,7 +2641,7 @@ pub enum PreloadedDeletes<'a> {
     Lazy,
     /// Pre-loaded set of **deleted** (excluded) row ordinals.
     Excluded(&'a RowSet),
-    /// Pre-loaded set of **surviving** (included) row ordinals (e.g. sparse `IncludeByIndex`),
+    /// Pre-loaded set of **surviving** (included) row ordinals after stored deletes,
     /// avoiding $O(N)$ complement bitmaps across multi-million-row plans.
     Included(&'a RowSet),
 }
@@ -2656,7 +2656,7 @@ pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
         surviving: &'a RowSet,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>>;
-    /// Optional 32-byte digest identifying this deletion vector / selection for KV cache keys.
+    /// Optional 32-byte digest identifying this stored visibility mask for KV cache keys.
     ///
     /// Returning `None` (the default) fails closed on `Plan::Deleted::cache_identity()`, preventing
     /// un-fingerprinted delete masks from ever matching cached results.

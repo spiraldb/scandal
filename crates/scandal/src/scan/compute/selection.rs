@@ -250,6 +250,7 @@ impl SelectionState {
             }
             Plan::WithFileMetadata { data, .. }
             | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => {
                 self.collect_inputs(blueprint, data, rows, masks, plan_path, cur_path, out)
             }
