@@ -13,7 +13,7 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::runtime::{Builder as TokioBuilder, Handle as TokioHandle, RuntimeFlavor};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
@@ -158,6 +158,9 @@ impl SharedPumpTelemetry {
 }
 
 struct ActiveBgWorker {
+    // An inline miss belongs to this generation before its first poll.
+    // The same task set owns every asynchronous transfer after that.
+    pending: Vec<(PhysicalRead, PumpRead)>,
     stop: Arc<AtomicBool>,
     notify: Arc<Notify>,
     abort: Option<AbortHandle>,
@@ -184,9 +187,10 @@ impl Drop for GenerationGuard {
         {
             return;
         }
-        bg.active = None;
+        let retired = bg.active.take();
         pump.has_active_bg.store(false, Ordering::Release);
         drop(bg);
+        drop(retired);
         // A concurrent kick may have observed this generation before it died.
         // Never try to restart on the runtime that's currently shutting down.
         if (pump.scheduler.has_formable_io() || pump.telemetry.tasks.load(Ordering::Acquire) != 0)
@@ -200,7 +204,6 @@ impl Drop for GenerationGuard {
 #[derive(Default)]
 struct BgState {
     active: Option<ActiveBgWorker>,
-    fallback_reads: Vec<ReadTask>,
     // The leases keep each Scan allocation live for as long as its address is in the map.
     scan_leases: FxHashMap<usize, usize>,
     permanently_closed: bool,
@@ -417,12 +420,8 @@ impl SharedIoPump {
                 }
             }
             if !fallback.is_empty() {
-                // The pending PumpTasks keep this generation active through handoff.
-                let notify = self.ensure_background_started();
-                for (pr, guard) in fallback {
-                    self.dispatch_async_fallback(pr, guard);
-                }
-                notify.notify_one();
+                let generation = self.ensure_background_started();
+                self.handoff(&generation, fallback);
                 break;
             }
         }
@@ -432,41 +431,20 @@ impl SharedIoPump {
         executed
     }
 
-    fn dispatch_async_fallback(self: &Arc<Self>, pr: PhysicalRead, guard: PumpRead) {
-        match pump_runtime(self.executor.as_ref()) {
-            Ok(handle) => self.dispatch_fallback_on(pr, guard, handle),
-            Err(e) => guard.complete(Err(Arc::new(e))),
-        }
-    }
-
-    fn dispatch_fallback_on(&self, pr: PhysicalRead, guard: PumpRead, handle: &TokioHandle) {
-        let drv = Arc::clone(&self.io_driver);
-        // A synchronous route can turn async after kick inspected the router. These
-        // tasks belong to the same lifetime as reads started in the background loop.
-        let id = pr.id;
-        // Publish the abort handle before handing over the read. Even if spawn
-        // drops the task immediately, completion runs outside the lifecycle lock.
-        let (send, receive) = oneshot::channel::<PumpRead>();
-        let task = handle.spawn(async move {
-            let Ok(guard) = receive.await else {
+    fn handoff(&self, generation: &Arc<Notify>, mut reads: Vec<(PhysicalRead, PumpRead)>) {
+        {
+            let mut bg = self.bg.lock();
+            let Some(active) = bg
+                .active
+                .as_mut()
+                .filter(|a| Arc::ptr_eq(&a.notify, generation))
+            else {
+                // Stop won the race. Drop acknowledgements after unlocking.
                 return;
             };
-            // Scope release may have raced the handoff from inline dispatch.
-            if !guard.ack.scheduler().retire_if_unused(id) {
-                guard.execute(drv, pr).await;
-            }
-        });
-        let mut bg = self.bg.lock();
-        if bg.permanently_closed {
-            return;
+            active.pending.append(&mut reads);
         }
-        bg.fallback_reads.retain(|read| !read.handle.is_finished());
-        bg.fallback_reads.push(ReadTask {
-            id,
-            handle: task.abort_handle(),
-        });
-        drop(bg);
-        let _ = send.send(guard);
+        generation.notify_one();
     }
 
     fn ensure_background_started(self: &Arc<Self>) -> Arc<Notify> {
@@ -502,6 +480,7 @@ impl SharedIoPump {
         let notify = Arc::new(Notify::new());
         self.active_notify.store(Arc::clone(&notify));
         bg.active = Some(ActiveBgWorker {
+            pending: Vec::new(),
             stop: Arc::clone(&stop),
             notify: Arc::clone(&notify),
             abort: None,
@@ -567,15 +546,11 @@ impl SharedIoPump {
         let mut bg = self.bg.lock();
         bg.permanently_closed |= permanent;
         self.has_active_bg.store(false, Ordering::Release);
-        let reads = mem::take(&mut bg.fallback_reads);
         let active = bg.active.take();
         if let Some(worker) = &active {
             worker.stop.store(true, Ordering::Release);
         }
         drop(bg);
-        for read in reads {
-            read.handle.abort();
-        }
         if let Some(worker) = active {
             worker.notify.notify_one();
             if let Some(abort) = worker.abort {
@@ -665,7 +640,6 @@ impl Drop for PumpTask {
     }
 }
 
-#[derive(Clone)]
 struct ReadTask {
     id: PhysicalReadId,
     handle: AbortHandle,
@@ -689,6 +663,17 @@ impl ReadTask {
 }
 
 struct AbortOnDrop(Vec<ReadTask>);
+
+impl AbortOnDrop {
+    fn start(&mut self, driver: &Arc<dyn HostIoDriver>, pr: PhysicalRead, guard: PumpRead) {
+        let id = pr.id;
+        let read = guard.execute(Arc::clone(driver), pr);
+        self.0.push(ReadTask {
+            id,
+            handle: tokio::spawn(read).abort_handle(),
+        });
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -724,6 +709,25 @@ async fn run_pump_loop(
         // A permit held outside the scheduler can be the last obstacle to
         // dispatch. Its release advances only the budget epoch.
         let budget_waiter = sched.budget().map(SegmentBudget::waiter);
+        let pending = pump.upgrade().and_then(|owner| {
+            let mut bg = owner.bg.lock();
+            bg.active
+                .as_mut()
+                .filter(|active| Arc::ptr_eq(stop, &active.stop))
+                .map(|active| mem::take(&mut active.pending))
+        });
+        let Some(pending) = pending else {
+            break;
+        };
+        if spawned.0.len() >= next_prune {
+            spawned.0.retain(|h| !h.handle.is_finished());
+            next_prune = (spawned.0.len() * 2).max(MAX_PUMP_DRAIN_BATCH);
+        }
+        for (pr, guard) in pending {
+            if !sched.retire_if_unused(pr.id) {
+                spawned.start(&driver, pr, guard);
+            }
+        }
         let sync_driver = driver.is_synchronous();
         let batch_cap = if sync_driver {
             INLINE_SYNC_TAKE_BATCH
@@ -743,15 +747,10 @@ async fn run_pump_loop(
             }
             for (pr, ack) in reads {
                 let guard = PumpRead::new(ack, &telem);
-                let id = pr.id;
                 if sync_driver && let Some(res) = driver.execute_read_sync(pr.clone()) {
                     guard.complete(res);
                 } else {
-                    let read = guard.execute(Arc::clone(&driver), pr);
-                    spawned.0.push(ReadTask {
-                        id,
-                        handle: tokio::spawn(read).abort_handle(),
-                    });
+                    spawned.start(&driver, pr, guard);
                 }
             }
         }
@@ -763,12 +762,6 @@ async fn run_pump_loop(
         if orphan_epoch != epoch {
             orphan_epoch = epoch;
             ReadTask::cancel_unused(&mut spawned.0, &sched);
-            if let Some(owner) = pump.upgrade() {
-                // Keep originals registered for shutdown, but never acquire a
-                // demand lock while holding the pump's lifecycle lock.
-                let mut fallback = owner.bg.lock().fallback_reads.clone();
-                ReadTask::cancel_unused(&mut fallback, &sched);
-            }
         }
         if telem.active_partitions.load(Ordering::Acquire) == 0
             && telem.tasks.load(Ordering::Acquire) == 0
@@ -1276,6 +1269,40 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_handoff_cannot_cross_a_stopped_generation() -> VortexResult<()> {
+        let rt = TokioBuilder::new_current_thread()
+            .build()
+            .map_err(|e| vortex_err!("{e}"))?;
+        let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let obj = sched.register(ObjectSpec::nvme("handoff", Some(64)));
+        let pump = SharedIoPump::new(Arc::clone(&sched), Arc::new(MemoryObjectDriver::new()));
+        let scope = sched.scope();
+        let mut session = scope.session();
+        let _ = session.submit(
+            ReadTarget::new(obj, ByteRead::range(0, 64)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+        scope.flush(&mut session);
+        let (read, ack) = sched
+            .issue_owned_reads(None, 1)
+            .next()
+            .ok_or_else(|| vortex_err!("missing read"))?;
+        let pending = vec![(read, PumpRead::new(ack, &pump.telemetry))];
+        let old = pump.start_on(rt.handle());
+        pump.stop_background_nonblocking();
+        let current = pump.start_on(rt.handle());
+        assert!(!Arc::ptr_eq(&old, &current));
+        pump.handoff(&old, pending);
+        assert_eq!(sched.in_flight_reads(), 0);
+        assert_eq!(pump.telemetry.tasks.load(Ordering::Acquire), 0);
+        let mut completions = Vec::new();
+        assert_eq!(session.poll_completions(&mut completions), 1);
+        assert!(completions[0].result.is_err());
+        pump.shutdown();
+        Ok(())
+    }
+
+    #[test]
     fn fallback_cancelled_before_first_poll_releases_submission() -> VortexResult<()> {
         let rt = TokioBuilder::new_current_thread()
             .build()
@@ -1295,7 +1322,8 @@ mod tests {
             .next()
             .ok_or_else(|| vortex_err!("read not issued"))?;
         assert_eq!(sched.admission().submitted_bytes, 64);
-        pump.dispatch_fallback_on(pr, PumpRead::new(ack, &pump.telemetry), rt.handle());
+        let generation = pump.start_on(rt.handle());
+        pump.handoff(&generation, vec![(pr, PumpRead::new(ack, &pump.telemetry))]);
         drop(rt);
         assert_eq!(sched.admission().submitted_bytes, 0);
         assert_eq!(pump.telemetry.tasks.load(Ordering::Acquire), 0);
