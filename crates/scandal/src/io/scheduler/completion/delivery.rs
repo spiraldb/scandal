@@ -17,15 +17,15 @@ use super::{IoScheduler, SliceUse};
 type Waiters = SmallVec<[FetchWaiter; 2]>;
 
 pub(super) struct Deliveries {
-    hard_limit: bool,
+    paid_host: bool,
     settlement: Settlement,
     members: SmallVec<[(ByteRead, SliceUse, Waiters); 2]>,
 }
 
 impl Deliveries {
-    pub(super) fn new(scheduler: &IoScheduler) -> Self {
+    pub(super) fn new(paid_host: bool) -> Self {
         Self {
-            hard_limit: scheduler.budget().is_some_and(|b| b.accountant().is_some()),
+            paid_host,
             settlement: Settlement::default(),
             members: SmallVec::new(),
         }
@@ -98,21 +98,30 @@ impl Deliveries {
             return required;
         }
         if covered
-            && self.hard_limit
+            && self.paid_host
             && let Some((_, read)) = returned
         {
-            let reject = |f: &FetchWaiter| {
-                f.priority.is_none_or(|p| p == Priority::Prefetch)
-                    && ((physical.len() > key.0.len() && f.extent != Extent::Flexible)
-                        || (key.1.is_host()
-                            && !Self::aligned(read, physical, key.0.with_alignment(f.alignment))))
-            };
-            if entry.fetches.iter().any(reject) {
-                let (declined, live) = std::mem::take(&mut entry.fetches)
-                    .into_iter()
-                    .partition(reject);
-                entry.fetches = live;
-                self.decline(declined);
+            // A subscriber may request a private copy, but that grants no
+            // cache rights on the original. Only the unlocked delivery path
+            // may attempt the copy, using spare credit if the pool permits.
+            let mut copies = Waiters::new();
+            let mut declined = Waiters::new();
+            let mut i = 0;
+            while i < entry.fetches.len() {
+                let f = &entry.fetches[i];
+                if f.priority.is_some_and(|p| p != Priority::Prefetch) {
+                    i += 1;
+                } else if physical.len() > key.0.len() && f.extent != Extent::Flexible {
+                    declined.push(entry.fetches.swap_remove(i));
+                } else if !Self::aligned(read, physical, key.0.with_alignment(f.alignment)) {
+                    copies.push(entry.fetches.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            self.decline(declined);
+            if !copies.is_empty() {
+                self.members.push((key.0, SliceUse::Transient, copies));
             }
         }
         if mixed || (covered && entry.has_retry()) {
@@ -172,11 +181,11 @@ impl Deliveries {
     }
 
     pub(super) fn push(&mut self, read: ByteRead, entry: &DemandEntry, fetches: Waiters) {
-        // Keep optional grants revocable under a hard limit. An exported
-        // alias can outlive both the subscriber and the cache index.
-        let usage = if !self.hard_limit
-            && let EntryState::Held { buffer, .. } = &entry.state
-        {
+        // A paid transfer is the source whose alignment and backing
+        // were validated. A detached cache copy can have a weaker alignment.
+        let usage = if self.paid_host {
+            SliceUse::Transient
+        } else if let EntryState::Held { buffer, .. } = &entry.state {
             SliceUse::Detached(buffer.clone())
         } else if entry.has_consumers() {
             SliceUse::Retained

@@ -234,6 +234,7 @@ impl IoScheduler {
                 }
                 EntryState::Wanted { seed_key: None } => unused,
                 EntryState::InFlight => {
+                    changed = entry.fetches.len() != subscribers;
                     orphaned = was_active && !entry.needs_flight();
                     false
                 }

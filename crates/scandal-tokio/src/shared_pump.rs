@@ -193,7 +193,7 @@ impl Drop for GenerationGuard {
         drop(retired);
         // A concurrent kick may have observed this generation before it died.
         // Never try to restart on the runtime that's currently shutting down.
-        if (pump.scheduler.has_queued_io() || pump.telemetry.tasks.load(Ordering::Acquire) != 0)
+        if (pump.scheduler.needs_driver() || pump.telemetry.tasks.load(Ordering::Acquire) != 0)
             && let Ok(rt) = fallback_runtime()
         {
             pump.start_on(rt.handle()).notify_one();
@@ -378,7 +378,7 @@ impl SharedIoPump {
         }
         if self.io_driver.is_synchronous() {
             self.drive_inline_sync(INLINE_SYNC_KICK_BUDGET, session_id);
-            if !self.scheduler.has_queued_io() {
+            if !self.scheduler.needs_driver() {
                 return;
             }
         }
@@ -528,7 +528,7 @@ impl SharedIoPump {
         }
         if self.active_partitions() != 0
             || self.telemetry.tasks.load(Ordering::Acquire) != 0
-            || self.scheduler.has_queued_io()
+            || self.scheduler.needs_driver()
         {
             return false;
         }
@@ -1357,6 +1357,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_kick_covers_a_shared_flight_until_its_final_delivery() -> VortexResult<()> {
+        for retry in [true, false] {
+            let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+            let object = io.register(ObjectSpec::nvme("mixed", Some(64)));
+            let driver = Arc::new(MemoryObjectDriver::new());
+            driver.insert(object, Bytes::from_static(&[7; 64]));
+            let pump = SharedIoPump::new(Arc::clone(&io), driver);
+            let first = io.scope();
+            let second = io.scope();
+            let key = ReadTarget::new(object, ByteRead::range(32, 32));
+            let mut reads = ReadBatchBuilder::default();
+            reads.add_announce(ReadTarget::new(object, ByteRead::range(0, 32)));
+            reads.add_fetch(key);
+            let batch = first.submit_batch(&mut first.session(), reads, Priority::Demand);
+            let (read, ack) = io
+                .issue_owned_reads(None, 1)
+                .next()
+                .ok_or_else(|| vortex_err!("missing mixed transfer"))?;
+            assert_eq!(read.read.len(), 64);
+            let mut join = ReadBatchBuilder::default();
+            join.add_fetch(key);
+            let late = second.submit_batch(&mut second.session(), join, Priority::Demand);
+            assert!(!io.has_formable_io());
+            pump.kick();
+            if retry {
+                ack.complete(Err(Arc::new(vortex_err!("wider transfer unavailable"))));
+            } else {
+                ack.complete(Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::full(7, 64)),
+                    None,
+                )));
+            }
+            timeout(Duration::from_secs(2), async {
+                for response in [late, batch] {
+                    assert_eq!(response.wait().await?[0].as_host().as_slice(), &[7; 32]);
+                }
+                while pump.is_background_active() {
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, vortex_error::VortexError>(())
+            })
+            .await
+            .map_err(|e| vortex_err!("shared delivery or idle retirement stalled: {e}"))??;
+            assert_eq!(pump.metrics().physical_gets, u64::from(retry));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn single_kick_drives_an_object_parked_behind_another_host() -> VortexResult<()> {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let object = scheduler.register(ObjectSpec::new(
@@ -1375,7 +1424,10 @@ mod tests {
             scope.submit_batch(&mut scope.session(), requests, Priority::Demand)
         };
         let first = submit(0);
-        let (_, ack) = scheduler.issue_owned_reads(None, 1).next().unwrap();
+        let (_, ack) = scheduler
+            .issue_owned_reads(None, 1)
+            .next()
+            .ok_or_else(|| vortex_err!("the first host did not receive its read"))?;
         let second = submit(64);
         assert!(!scheduler.has_formable_io());
         pump.kick();

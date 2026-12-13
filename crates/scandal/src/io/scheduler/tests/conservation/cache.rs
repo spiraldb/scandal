@@ -212,34 +212,46 @@ fn optional_alignment_cannot_displace_another_schedulers_cache() {
 
 #[test]
 fn a_declined_late_subscriber_cannot_retain_the_required_transfer() {
-    for passive in [false, true] {
-        let ledger = Ledger::new(8);
-        let budget = SegmentBudget::new(32).with_accountant(ledger.clone());
-        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
-        let owner = io.scope();
-        let weak = key(&io, "required", 8);
-        let mut reads = ReadBatchBuilder::default();
-        reads.add_fetch(weak);
-        let required = owner.submit_batch(&mut owner.session(), reads, Priority::Demand);
-        let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+    for hard in [true, false] {
+        for passive in [false, true] {
+            let ledger = Ledger::new(8);
+            let budget = if hard {
+                SegmentBudget::new(32).with_accountant(ledger.clone())
+            } else {
+                SegmentBudget::new(16)
+            };
+            let _occupied = (!hard).then(|| budget.try_force_acquire(8).unwrap());
+            let io = Arc::new(IoScheduler::new(
+                IoLimits::unlimited(),
+                Some(budget.clone()),
+            ));
+            let owner = io.scope();
+            let weak = key(&io, "required", 8);
+            let mut reads = ReadBatchBuilder::default();
+            reads.add_fetch(weak);
+            let required = owner.submit_batch(&mut owner.session(), reads, Priority::Demand);
+            let (_, ack) = io.issue_reads(None, 1).next().unwrap();
 
-        let subscriber = if passive {
-            owner.subscribing_child()
-        } else {
-            owner.speculative_child()
-        };
-        let align = Alignment::new(8);
-        let mut reads = ReadBatchBuilder::default();
-        reads.add_fetch_retained(weak.with_alignment(align), true);
-        let optional = subscriber.submit_batch(&mut subscriber.session(), reads, Priority::Demand);
-        let original =
-            ByteBuffer::copy_from_preferred_aligned([1; 9], align, None).slice_unaligned(1..);
-        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(original), None)));
-        assert!(matches!(optional.poll(), ReadBatchStep::Ready(Err(_))));
-        assert!(matches!(required.poll(), ReadBatchStep::Ready(Ok(_))));
-        assert_eq!(io.admission().retained_bytes, 0);
-        assert_eq!(ledger.charged(), 0);
-        drop(subscriber);
+            let subscriber = if passive {
+                owner.subscribing_child()
+            } else {
+                owner.speculative_child()
+            };
+            let align = Alignment::new(8);
+            let mut reads = ReadBatchBuilder::default();
+            reads.add_fetch_retained(weak.with_alignment(align), true);
+            let optional =
+                subscriber.submit_batch(&mut subscriber.session(), reads, Priority::Demand);
+            let original =
+                ByteBuffer::copy_from_preferred_aligned([1; 9], align, None).slice_unaligned(1..);
+            ack.complete(Ok(ReadResult::new(BufferHandle::new_host(original), None)));
+            assert!(matches!(optional.poll(), ReadBatchStep::Ready(Err(_))));
+            assert!(matches!(required.poll(), ReadBatchStep::Ready(Ok(_))));
+            assert_eq!(io.admission().retained_bytes, 0);
+            assert_eq!(ledger.charged(), 0);
+            assert_eq!(budget.total_bytes(), if hard { 0 } else { 8 });
+            drop(subscriber);
+        }
     }
 }
 

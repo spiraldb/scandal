@@ -42,6 +42,10 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
         let (tx, rx) = mpsc::channel();
         let callback = Arc::clone(&sched);
         *host.on_grant.lock() = Some(Box::new(move || {
+            // A competing pump kicked from the host callback cannot
+            // retire while a provisional offer owns the only ticket.
+            assert!(!callback.has_formable_io());
+            assert!(callback.needs_driver());
             let shard = callback.shard(object).unwrap_or_else(|| unreachable!());
             for stripe in &shard.sub_shards {
                 assert!(stripe.demand.try_lock().is_some());

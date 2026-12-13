@@ -244,7 +244,7 @@ impl IoScheduler {
             )),
             _ => None,
         };
-        let mut deliveries = Deliveries::new(self);
+        let mut deliveries = Deliveries::new(publication.is_some());
         let mut superseded = super::demand::DeferredCacheDrops::default();
         {
             let mut demand = self.retained.edit(

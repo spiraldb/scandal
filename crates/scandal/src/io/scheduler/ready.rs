@@ -95,12 +95,12 @@ impl Ready {
 }
 
 impl IoScheduler {
-    /// A host must keep a driver available for every queued seed, including
-    /// those parked until another host returns its object slot. An in-flight
-    /// read alone already has a driver and needs no additional pump.
+    /// A live subscriber can require a retry, even while another driver
+    /// prices or performs its read. Queued hints also need a driver, including
+    /// those parked on object slots. Orphaned transfers own their own ack.
     #[must_use]
-    pub fn has_queued_io(&self) -> bool {
-        !self.ready.directory.lock().stripes.is_empty()
+    pub fn needs_driver(&self) -> bool {
+        self.has_live_io() || !self.ready.directory.lock().stripes.is_empty()
     }
 
     /// The seed mask is a directory of potential work, including stripes
