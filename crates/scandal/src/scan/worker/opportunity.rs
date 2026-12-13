@@ -17,15 +17,6 @@ pub(super) enum FilterInput<'a> {
     Field { data: &'a Plan, can_race: bool },
 }
 
-impl Work {
-    pub(super) fn evidence_peers(&self) -> usize {
-        self.active_workers
-            .load(Ordering::Relaxed)
-            .max(self.options.expected_workers)
-            .max(1)
-    }
-}
-
 impl Worker {
     // Match the bound input by name and type, not by query ordinal. A bare
     // root, nested access or references to multiple physical fields make
@@ -214,7 +205,7 @@ impl Worker {
         }
         offer.profile = profile.unwrap_or_else(ObjectLatencyProfile::in_memory);
         if offer.overlap.is_some() {
-            offer.price_race(&self.shared.scheduler, Some(self.shared.evidence_peers()));
+            offer.price_race(&self.shared.scheduler, Some(self.shared.peers()));
         }
         if offer.profile.is_high_latency() {
             offer.independent_work =

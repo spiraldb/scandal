@@ -18,6 +18,8 @@ use crate::scan::group_by::group_by_field_names;
 use crate::scan::planner::fields::FieldDemand;
 use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolve_unnest_offsets};
 
+use super::apply_residual_filters_to_decoded;
+use super::decode::decode_plan_with_cols;
 use super::{
     CachedDictFilter, ComputeKind, ComputeOutcome, ComputeTask, ComputeWorkInner, Computed,
     DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, ReadGoal, ReadyCompute,
@@ -531,13 +533,41 @@ impl ReadyCompute {
                     kv_filter_bitmap: None,
                 }
             }
-            ComputeKind::ResolveProjectLists { masks } => {
+            ComputeKind::FilterParents { columns, target } => {
+                let plan = Arc::clone(&state.lease.plan);
+                let mut rows = state.lease.live_rows.clone();
+                let mut parents = decode_plan_with_cols(
+                    &mut state, &runtime, &plan, &rows, &bufs, &columns, exec_ctx,
+                )?;
+                if apply_residual_filters_to_decoded(
+                    &mut state,
+                    &runtime,
+                    &mut parents,
+                    &mut rows,
+                    exec_ctx,
+                )? {
+                    state.lease.live_rows = rows;
+                    state.finish_unnest_page();
+                    ComputeOutcome::ParentsFiltered {
+                        state,
+                        target,
+                        bufs,
+                    }
+                } else {
+                    ComputeOutcome::Pruned {
+                        row_range: state.lease.row_range(),
+                        kv_empty_filter: None,
+                        result_cache: state.pending_result_cache.take(),
+                    }
+                }
+            }
+            ComputeKind::ResolveProjectLists { masks, input } => {
                 let plan = Arc::clone(&state.lease.plan);
                 let rows = state.lease.live_rows.clone();
                 let _ = resolve_ready_lists(
                     &mut state, &runtime, &plan, &rows, &masks, true, &bufs, exec_ctx,
                 )?;
-                ComputeOutcome::ProjectListsResolved { state, bufs }
+                ComputeOutcome::ProjectListsResolved { state, bufs, input }
             }
             ComputeKind::DecodeDistinctDictValues {
                 values_plan,

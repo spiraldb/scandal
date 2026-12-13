@@ -4,7 +4,7 @@
 //! grants and retained bytes through the execution's scope.
 
 use parking_lot::Mutex;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use vortex_error::VortexError;
 
@@ -57,6 +57,13 @@ pub(in crate::scan) struct Work {
 }
 
 impl Work {
+    pub(in crate::scan) fn peers(&self) -> usize {
+        self.active_workers
+            .load(Ordering::Relaxed)
+            .max(self.options.expected_workers)
+            .max(1)
+    }
+
     pub(in crate::scan) fn cancelled(&self) -> bool {
         self.stop
             .get()

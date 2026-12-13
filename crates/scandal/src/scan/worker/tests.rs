@@ -550,10 +550,10 @@ fn ephemeral_lazy_dicts_with_colliding_share_id_never_aba_and_bound_cache_size()
         .collect();
     assert_eq!(got, expected);
     assert!(
-        worker.bindings.dictionaries.len()
+        worker.shared.bindings.dictionaries.len()
             <= super::super::compute::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES,
         "dict_filter_cache len ({}) exceeded MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES ({})",
-        worker.bindings.dictionaries.len(),
+        worker.shared.bindings.dictionaries.len(),
         super::super::compute::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES,
     );
     Ok(())
@@ -2116,8 +2116,8 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
         match worker.step()? {
             Progress::Batch(b) => {
                 if got_lens.is_empty() {
-                    assert_eq!(worker.bindings.dictionaries.values.len(), 0);
-                    assert_eq!(worker.bindings.dictionaries.values.eval_len(), 1);
+                    assert_eq!(worker.shared.bindings.dictionaries.values.len(), 0);
+                    assert_eq!(worker.shared.bindings.dictionaries.values.eval_len(), 1);
                 }
                 let st = b.as_::<vortex_array::arrays::Struct>();
                 let len_col = st.unmasked_field(1);
@@ -2134,7 +2134,7 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
         }
     }
 
-    assert!(worker.bindings.dictionaries.values.is_empty());
+    assert!(worker.shared.bindings.dictionaries.values.is_empty());
     assert_eq!(got_lens, expected_lens);
     assert_eq!(
         byte_len_calls.load(Ordering::Relaxed),
@@ -2244,6 +2244,7 @@ impl DynamicExpressionSource for EvolvingDynamicSource {
         let mode = *self.mode.lock();
         let expr = match mode {
             0 => lit(true),
+            3 => crate::plan::list_contains(get_item("0", root()), lit(3_i64)),
             1 => and(
                 gt_eq(get_item("0", root()), lit(200_i64)),
                 lt_eq(get_item("0", root()), lit(299_i64)),
@@ -4440,8 +4441,8 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
             Progress::Done => break,
         };
         if got_lens.is_empty() {
-            assert_eq!(worker.bindings.dictionaries.values.len(), 0);
-            assert_eq!(worker.bindings.dictionaries.values.eval_len(), 1);
+            assert_eq!(worker.shared.bindings.dictionaries.values.len(), 0);
+            assert_eq!(worker.shared.bindings.dictionaries.values.eval_len(), 1);
         }
         let st = b.as_::<vortex_array::arrays::Struct>();
         let len_col = st.unmasked_field(1);
@@ -5789,9 +5790,16 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
             false,
             vec![9, 8, 4, 3, 2, 1, 0],
         ),
-        // A nested predicate may need residual evaluation on a later generation.
-        // The entire parent batch is already decoded before its first chunk leaves.
-        (OrderMode::RowOrdered, 5, [250, 400], true, (0..7).collect()),
+        // A residual on an unrelated nested field must preserve the list cursor.
+        (OrderMode::RowOrdered, 5, [250, 400], true, (0..5).collect()),
+        (
+            OrderMode::Reverse,
+            5,
+            [400, 250],
+            true,
+            (5..10).rev().collect(),
+        ),
+        (OrderMode::RowOrdered, 5, [400, 250], true, vec![0, 1, 5, 6]),
     ] {
         let end = if split == 2 {
             4

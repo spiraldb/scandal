@@ -160,26 +160,19 @@ impl Worker {
         &self,
         task: &mut NodeTask<Option<VortexResult<RowSet>>>,
     ) -> VortexResult<(Poll<Option<RowSet>>, bool)> {
-        let mut progressed = false;
         let waker = Waker::from(Arc::clone(&self.wake_bridge));
         let mut cx = Context::from_waker(&waker);
-        loop {
-            let waiter = self.wake_queue.waiter();
-            if let Poll::Ready(outcome) = task.poll(&mut cx) {
-                return Ok((Poll::Ready(outcome.transpose()?), true));
-            }
-            let has_io = task.flushed_fetches() > 0 || self.shared.scheduler.has_pending_io();
-            if waiter.has_advanced() {
-                progressed = true;
-                continue;
-            }
-            if !has_io {
-                vortex_bail!(
-                    "NestedNode::eval_filter returned Poll::Pending with zero I/O submitted or in flight"
-                );
-            }
-            return Ok((Poll::Pending, progressed));
+        let waiter = self.wake_queue.waiter();
+        if let Poll::Ready(outcome) = task.poll(&mut cx) {
+            return Ok((Poll::Ready(outcome.transpose()?), true));
         }
+        let has_io = task.flushed_fetches() > 0 || self.shared.scheduler.has_pending_io();
+        if !has_io && !waiter.has_advanced() {
+            vortex_bail!(
+                "NestedNode::eval_filter returned Poll::Pending with zero I/O submitted or in flight"
+            );
+        }
+        Ok((Poll::Pending, waiter.has_advanced()))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -199,7 +192,8 @@ impl Worker {
         } else {
             matched
         };
-        self.bindings
+        self.shared
+            .bindings
             .ewma
             .record(c_idx, next_active.len(), active_rows.len().max(1), 0);
         if let Some(slot) = state.satisfaction.get_mut(c_idx) {

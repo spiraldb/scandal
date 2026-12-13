@@ -307,3 +307,62 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
     }
     Ok(())
 }
+
+#[test]
+fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        let item = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let dtype = DType::List(Arc::new(item.clone()), Nullability::NonNullable);
+        let plan = Arc::new(Plan::List {
+            row_count: 1,
+            dtype: dtype.clone(),
+            mapping: ListMapping::Offsets(
+                TrackingLeaf::new(PrimitiveArray::from_iter([0_u32, 5]).into_array()).0,
+            ),
+            elements: TrackingLeaf::new(PrimitiveArray::from_iter(0_i64..5).into_array()).0,
+            validity: None,
+        });
+        let source = Arc::new(EvolvingDynamicSource {
+            generation: AtomicU64::new(0),
+            mode: Mutex::new(0),
+        });
+        let predicate = DynamicExpression.try_new_bound_expr(
+            DynamicExpressionOptions::new(source.clone() as Arc<dyn DynamicExpressionSource>),
+            [root().bind(&dtype)?],
+        )?;
+        let spec = UnnestSpec::new(FieldPath::root(), root().bind(&item)?);
+        let bp = Blueprint::compile_emit(Some(predicate), Emit::unnest(spec));
+        let scan = Scan::builder(plan, ScanSpec::new(Arc::new(bp)), mode)?
+            .with_row_limit(4)
+            .with_chunking(Chunking::Aligned { max_rows: 2 })
+            .start();
+        let mut worker = scan.worker();
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        let mut values = Vec::new();
+        for _ in 0..64 {
+            match worker.step()? {
+                Progress::Batch(batch) => {
+                    if values.is_empty() {
+                        *source.mode.lock() = 3;
+                        source.generation.store(1, Ordering::Release);
+                    }
+                    values.extend_from_slice(
+                        batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+                    );
+                }
+                Progress::Yield => {}
+                Progress::Blocked(_) => panic!("stalled list"),
+                Progress::Done => break,
+            }
+        }
+        assert_eq!(
+            values,
+            if mode == OrderMode::Reverse {
+                vec![4, 3, 2, 1]
+            } else {
+                vec![0, 1, 2, 3]
+            }
+        );
+    }
+    Ok(())
+}

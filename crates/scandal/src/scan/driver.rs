@@ -395,8 +395,8 @@ impl Scan {
     #[must_use]
     pub fn has_unclaimed_work(&self) -> bool {
         !self.is_cancelled()
-            && (self.work.frontier.has_unclaimed_work()
-                || self.work.steal_pool.total_len() > 0
+            && (self.work.steal_pool.total_len() > 0
+                || self.work.frontier.has_unclaimed_work()
                 || self.queued_delivery() > 0)
     }
 
@@ -422,8 +422,8 @@ impl Scan {
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
         self.is_cancelled()
-            || (self.work.frontier.is_exhausted()
-                && self.work.steal_pool.total_len() == 0
+            || (self.work.steal_pool.total_len() == 0
+                && self.work.frontier.is_exhausted()
                 && self.queued_delivery() == 0)
     }
 

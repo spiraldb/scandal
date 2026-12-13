@@ -182,7 +182,7 @@ impl Worker {
             row_count: meta.rows_scanned,
             has_version_token: meta.has_version_token,
         };
-        (!self.bindings.crosses_segment(range) && kv.should_lookup(&ctx)).then(|| kv.clone())
+        (!self.shared.bindings.crosses_segment(range) && kv.should_lookup(&ctx)).then(|| kv.clone())
     }
 
     pub(super) fn lookup_visit(
@@ -263,7 +263,10 @@ impl Worker {
             && lease.row_range() == (0..lease.plan.row_count())
             && lease.live_rows.len() == lease.plan.row_count();
         if !self.cacheable_result(Some(lease.live_rows.len()), whole_input)
-            || self.bindings.crosses_segment(&state.lease.row_range())
+            || self
+                .shared
+                .bindings
+                .crosses_segment(&state.lease.row_range())
             || state.lease.has_opaque_deletes
         {
             return Ok(false);
@@ -490,21 +493,16 @@ impl Worker {
         let waker = Waker::from(Arc::clone(&self.wake_bridge));
         let mut cx = Context::from_waker(&waker);
 
-        loop {
-            let waiter = self.wake_queue.waiter();
-            match pending.fut.as_mut().poll(&mut cx) {
-                Poll::Pending => {
-                    if waiter.has_advanced() {
-                        continue;
-                    }
-                    self.slots
-                        .push(PipelineSlot::PendingKv { pending, est_bytes });
-                    return Ok(false);
-                }
-                Poll::Ready(hit_opt) => {
-                    self.on_kv_lookup_ready(pending.continuation, hit_opt)?;
-                    return Ok(true);
-                }
+        let waiter = self.wake_queue.waiter();
+        match pending.fut.as_mut().poll(&mut cx) {
+            Poll::Pending => {
+                self.slots
+                    .push(PipelineSlot::PendingKv { pending, est_bytes });
+                Ok(waiter.has_advanced())
+            }
+            Poll::Ready(hit_opt) => {
+                self.on_kv_lookup_ready(pending.continuation, hit_opt)?;
+                Ok(true)
             }
         }
     }
@@ -576,7 +574,7 @@ impl Worker {
                         .saturating_mul(1_000_000)
                         .checked_div(prev_len)
                         .unwrap_or(0);
-                    self.bindings.ewma.record(c_idx, 0, 100, sel_ppm);
+                    self.shared.bindings.ewma.record(c_idx, 0, 100, sel_ppm);
                     if next_rows.is_empty() {
                         let row_range = state.lease.row_range();
                         let result_cache = state.pending_result_cache.take();

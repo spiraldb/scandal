@@ -165,7 +165,7 @@ impl Worker {
         };
         let Some(selectivity) = order
             .get(*step)
-            .and_then(|&idx| self.bindings.ewma.selectivity_ppm(idx, 0))
+            .and_then(|&idx| self.shared.bindings.ewma.selectivity_ppm(idx, 0))
         else {
             return;
         };

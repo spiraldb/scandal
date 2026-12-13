@@ -107,8 +107,9 @@ impl Worker {
         *active_rows = decision.rows;
         if active_rows.is_empty() && decision.dynamic_pruned != 0 {
             let generation = self.conjunct_dyn_gen(c_idx);
-            self.bindings.ewma.record(c_idx, 0, 100, 0);
-            self.bindings
+            self.shared.bindings.ewma.record(c_idx, 0, 100, 0);
+            self.shared
+                .bindings
                 .ewma
                 .record_dynamic_selectivity(c_idx, generation, 0);
         }

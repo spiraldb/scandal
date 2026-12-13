@@ -2,7 +2,6 @@
 //! The frontier rechecks ownership at claim time because a peer may win a race.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use vortex_error::VortexResult;
 
 use super::{LazyStep, PendingNode, PipelineSlot, Worker};
@@ -52,19 +51,15 @@ impl Worker {
         pipeline
     }
 
-    pub(super) fn peers(&self) -> usize {
-        self.shared
-            .active_workers
-            .load(Ordering::Relaxed)
-            .max(self.expected_workers)
-            .max(1)
-    }
-
     pub(super) fn resources(&self) -> Resources {
         let headroom = self.shared.scheduler.prefetch_headroom_bytes();
         Resources {
             headroom,
-            share: headroom / self.peers().max(self.shared.scheduler.active_sessions()),
+            share: headroom
+                / self
+                    .shared
+                    .peers()
+                    .max(self.shared.scheduler.active_sessions()),
             file_slots: self.max_concurrent_lazy_scouts,
         }
     }
@@ -102,8 +97,9 @@ impl Worker {
                             && self.stats.fused_single_rtt_morsels == 0
                             && self.late_mat_gate.mode == LateMaterializationMode::Adaptive
                             && !conjuncts.is_empty()
-                            && (0..conjuncts.len())
-                                .all(|idx| self.bindings.ewma.selectivity_ppm(idx, 0).is_none())
+                            && (0..conjuncts.len()).all(|idx| {
+                                self.shared.bindings.ewma.selectivity_ppm(idx, 0).is_none()
+                            })
                     });
                 match decision {
                     Ok(admission) => admission,

@@ -71,6 +71,7 @@ impl Worker {
                 {
                     let cur_gen = self.conjunct_dyn_gen(c_idx);
                     if self
+                        .shared
                         .bindings
                         .ewma
                         .should_skip_advisory_dynamic(c_idx, cur_gen)

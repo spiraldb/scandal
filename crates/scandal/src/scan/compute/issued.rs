@@ -94,6 +94,8 @@ impl Drop for Ticket {
 
 /// A pure CPU operation issued by [`crate::scan::Worker::poll`]. Return
 /// its result to the same worker. Losing required work fails the scan.
+/// On a local execution error poll the issuing worker for the scan outcome.
+/// A concurrent LIMIT can close input while committed output remains.
 #[must_use]
 pub struct ComputeWork {
     ticket: Ticket,

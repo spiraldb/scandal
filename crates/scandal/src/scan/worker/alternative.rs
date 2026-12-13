@@ -66,7 +66,7 @@ impl Alternative {
         if matches!(*self.state.lock(), State::Spent | State::Submitted(..)) {
             return None;
         }
-        Some(self.owner.upgrade()?.evidence_peers())
+        Some(self.owner.upgrade()?.peers())
     }
 
     /// A resolved operation always wins a tie, including its error. On data
@@ -177,7 +177,7 @@ impl Alternative {
                 return;
             };
             if idle.issued != 0
-                || Opportunity::room(scheduler, read, work.evidence_peers(), 1, profile).is_none()
+                || Opportunity::room(scheduler, read, work.peers(), 1, profile).is_none()
             {
                 return;
             }

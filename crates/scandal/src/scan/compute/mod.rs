@@ -40,6 +40,7 @@ use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, R
 use crate::sync::Waiter;
 
 use super::frontier::Lease;
+use super::planner::fields::ProjectInput;
 use super::planner::fold::AggregateInputs;
 use super::unnest::{UnnestFinalPlan, UnnestListTarget, UnnestOffsetsPlan};
 
@@ -312,7 +313,12 @@ pub(crate) enum ComputeKind {
         filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
         col_needs_full: Vec<bool>,
     },
+    FilterParents {
+        columns: crate::plan::ColMask,
+        target: Box<UnnestListTarget>,
+    },
     ResolveProjectLists {
+        input: ProjectInput,
         masks: Vec<FieldMask>,
     },
     DecodeDistinctDictValues {
@@ -384,8 +390,14 @@ pub(crate) enum ComputeOutcome {
         cached: CachedDictFilter,
         bufs: ReadBuffers,
     },
+    ParentsFiltered {
+        state: LeaseState,
+        target: Box<UnnestListTarget>,
+        bufs: ReadBuffers,
+    },
     ProjectListsResolved {
         state: LeaseState,
+        input: ProjectInput,
         bufs: ReadBuffers,
     },
     UnnestOffsetsResolved {

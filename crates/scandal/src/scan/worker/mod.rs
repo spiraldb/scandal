@@ -76,14 +76,15 @@ use crate::scan::agg::PartialWindow;
 use crate::scan::compute::ComputeTask;
 use crate::scan::driver::DeliveryBatch;
 use crate::scan::planner::expansion::DeleteAction;
+use crate::scan::planner::fields::ProjectInput;
 use crate::split::WindowedPlan;
 use crate::sync::{OrderBuffer, OrderedStep, WaitQueue, WaitRegistration, Waiter};
 
 use super::compute::{
     CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, Computed, DecodedOutput,
-    DictValuesKey, DriveStep, Issuer, LeaseBindings, LeaseRuntime, LeaseState, NestedCacheKey,
-    PendingNestedNode, PlanPath, ReadGoal, ReadyCompute, Step, WorkerExecutor,
-    col_mask_contains_path, masks_for_plan, peel_dict_plan, resolve_path_in_plan,
+    DictValuesKey, DriveStep, Issuer, LeaseRuntime, LeaseState, NestedCacheKey, PendingNestedNode,
+    PlanPath, ReadGoal, ReadyCompute, Step, WorkerExecutor, col_mask_contains_path, masks_for_plan,
+    peel_dict_plan, resolve_path_in_plan,
 };
 use super::driver::{OutputControl, PriorityOrder, Progress, Work};
 use super::frontier::{
@@ -264,7 +265,7 @@ enum LeasePhase {
         target: super::unnest::UnnestListTarget,
         final_plan: super::unnest::UnnestFinalPlan,
     },
-    Project,
+    Project(ProjectInput),
 }
 
 #[derive(Debug)]
@@ -370,8 +371,6 @@ pub struct Worker {
     io_session: IoSession,
     io_dirty: bool,
     scheduling: RunScheduler,
-    bindings: Arc<LeaseBindings>,
-    expected_workers: usize,
     flushed_telemetry: HostScanTelemetry,
     slots: Vec<PipelineSlot>,
     wake_queue: WaitQueue,
@@ -449,8 +448,6 @@ impl Worker {
             io_session,
             io_dirty: false,
             scheduling: RunScheduler::default(),
-            bindings: Arc::clone(&work.bindings),
-            expected_workers: work.options.expected_workers,
             flushed_telemetry: HostScanTelemetry::default(),
             slots: Vec::with_capacity(4),
             wake_queue,
@@ -476,7 +473,7 @@ impl Worker {
             self.shared.request.session(),
             &mut self.exec_ctx,
             |idx, generation| {
-                self.bindings.ewma.advance_dyn_gen(idx, generation);
+                self.shared.bindings.ewma.advance_dyn_gen(idx, generation);
             },
         );
     }
@@ -505,12 +502,15 @@ impl Worker {
                         }
                     }
                     Some(false) | None => {
-                        self.bindings
+                        self.shared
+                            .bindings
                             .ewma
                             .record(c_idx, 0, state.lease.live_rows.len(), 0);
-                        self.bindings
-                            .ewma
-                            .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
+                        self.shared.bindings.ewma.record_dynamic_selectivity(
+                            c_idx,
+                            cached.dyn_gen,
+                            0,
+                        );
                         self.shared.output.mark_pruned(state.lease.row_range());
                         return false;
                     }
@@ -523,7 +523,7 @@ impl Worker {
     #[inline]
     fn lease_runtime(&self) -> LeaseRuntime {
         LeaseRuntime {
-            bindings: Arc::clone(&self.bindings),
+            bindings: Arc::clone(&self.shared.bindings),
             conjunct_dyn_gens: self.planner.current_dyn_gens_arc(),
         }
     }
@@ -631,7 +631,7 @@ impl Worker {
     /// Returns the `ConjunctEwmaTable`.
     #[must_use]
     pub fn ewma(&self) -> &Arc<ConjunctEwmaTable> {
-        &self.bindings.ewma
+        &self.shared.bindings.ewma
     }
 
     /// Returns a snapshot of `WorkerStats`.
@@ -798,7 +798,12 @@ impl Worker {
             .fold_turn
             .before_poll(&self.shared.frontier, &mut self.agg_state)
         {
-            Some(step)
+            match step {
+                Step::Blocked(turnover) => self
+                    .park_on(self.wake_queue.waiter(), [turnover])
+                    .map(Step::Blocked),
+                done => Some(done),
+            }
         } else {
             let polled = self.poll_inner();
             let mut step = self.settle_input(polled)?.flatten();
@@ -1049,6 +1054,13 @@ impl Worker {
         self.agg_state.check_valid()?;
 
         loop {
+            // A format can self-wake until the host drives a read. Bound
+            // retries as well as admissions with the same turn budget.
+            if fuel == 0 {
+                self.flush_io_if_dirty();
+                return Ok(None);
+            }
+            fuel -= 1;
             if !self.shared.needs_input() {
                 return Ok(None);
             }
@@ -1316,8 +1328,31 @@ impl Worker {
                 }
                 Ok(None)
             }
-            ComputeOutcome::ProjectListsResolved { state, bufs } => {
-                self.finish_project_io(state, &bufs, true)?;
+            ComputeOutcome::ParentsFiltered {
+                mut state,
+                target,
+                bufs,
+            } => {
+                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                    self.rerun_invalidated_dynamic_filter(state, &bufs)?;
+                } else {
+                    self.start_unnest_offsets_phase(state, *target, &bufs)?;
+                }
+                if !self.has_ready_unlock() {
+                    self.flush_io_if_dirty();
+                }
+                Ok(None)
+            }
+            ComputeOutcome::ProjectListsResolved {
+                mut state,
+                input,
+                bufs,
+            } => {
+                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                    self.rerun_invalidated_dynamic_filter(state, &bufs)?;
+                } else {
+                    self.project_columns(state, input, &bufs, true)?;
+                }
                 if !self.has_ready_unlock() {
                     self.flush_io_if_dirty();
                 }
@@ -1400,7 +1435,7 @@ impl Worker {
                     {
                         let (work, est_bytes) = ReadyCompute::partial(
                             row_range.start,
-                            Arc::clone(&self.bindings),
+                            Arc::clone(&self.shared.bindings),
                             Arc::clone(window),
                             agg_arr,
                             result.grant,
@@ -1830,7 +1865,7 @@ impl Worker {
             self.prune_lease(state);
             return Ok(());
         }
-        let order = self.bindings.ewma.ordered_conjuncts_with_priors(
+        let order = self.shared.bindings.ewma.ordered_conjuncts_with_priors(
             self.planner.request.blueprint().conjuncts.len(),
             0,
             &self.planner.request.blueprint().conjunct_priors,
@@ -1970,12 +2005,12 @@ impl Worker {
                 }
                 self.finish_unnest_project_io(state, target, final_plan, &bufs, false)
             }
-            LeasePhase::Project => {
+            LeasePhase::Project(input) => {
                 let mut state = state;
                 if self.revalidate_satisfaction(&mut state.satisfaction) {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
-                self.finish_project_io(state, &bufs, false)
+                self.project_columns(state, input, &bufs, false)
             }
         }
     }

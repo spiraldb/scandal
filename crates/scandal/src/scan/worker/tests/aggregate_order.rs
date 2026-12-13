@@ -428,6 +428,14 @@ fn checked_sum_finishes_both_lazy_siblings_before_resident_suffix() -> VortexRes
     panic!("nested checked sum failed to finish")
 }
 
+#[derive(Default)]
+struct FoldWake(std::sync::atomic::AtomicBool);
+impl std::task::Wake for FoldWake {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[test]
 fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
     let scan = checked_sum_scan(vec![singleton(i64::MAX), singleton(1), singleton(-1)]);
@@ -436,11 +444,27 @@ fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
     let Step::Compute(first) = owner.poll()? else {
         panic!("expected resident prefix computation");
     };
+    for _ in 0..8 {
+        let mut idle = scan.worker();
+        let Step::Blocked(wait) = idle.poll()? else {
+            panic!("checked fold already owned")
+        };
+        let host = Arc::new(FoldWake::default());
+        assert!(!wait.register(host.clone().into()));
+        drop(idle);
+        assert_eq!(
+            Arc::strong_count(&host),
+            1,
+            "retired peer retained its host"
+        );
+    }
     // Reducing [1, -1] separately would yield zero and hide MAX + 1.
     assert!(matches!(owner.poll()?, Step::Blocked(_)));
     let Step::Blocked(turnover) = peer.poll()? else {
         panic!("peer overtook outstanding checked sum")
     };
+    let host = Arc::new(FoldWake::default());
+    assert!(!turnover.register(host.clone().into()));
     assert!(owner.complete(first.execute()?)?.is_none());
     assert!(
         !turnover.has_advanced(),
@@ -448,6 +472,7 @@ fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
     );
     assert_sum_overflow(finish_pair(owner, peer, false));
     assert!(turnover.has_advanced());
+    assert!(host.0.load(std::sync::atomic::Ordering::Acquire));
     Ok(())
 }
 

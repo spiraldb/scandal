@@ -25,7 +25,7 @@ impl Worker {
             && !self.shared.frontier.has_discovery()
             && turn.local_share_used(
                 visits,
-                self.peers(),
+                self.shared.peers(),
                 self.scheduling.rtt_ns > 0
                     && self.scheduling.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion,
             )

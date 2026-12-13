@@ -142,3 +142,72 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
     assert_eq!(rows, 8);
     Ok(())
 }
+
+#[derive(Debug)]
+struct BusyFile(Arc<Plan>, ReadTarget);
+impl LazyNode for BusyFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+    fn row_count(&self) -> u64 {
+        1
+    }
+    fn dtype(&self) -> &DType {
+        self.0.dtype()
+    }
+    fn expand<'a>(
+        &'a self,
+        _: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let batch = io.submit_fetch([self.1], Priority::Demand);
+        let mut polls = 0;
+        Box::pin(std::future::poll_fn(move |cx| {
+            polls += 1;
+            assert!(
+                polls < 1024,
+                "worker never returned control to the I/O driver"
+            );
+            match batch.poll() {
+                ReadBatchStep::Blocked(_) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                ReadBatchStep::Ready(result) => Poll::Ready(
+                    result
+                        .map(|_| self.0.clone())
+                        .map_err(|e| vortex_error::vortex_err!("{e}")),
+                ),
+            }
+        }))
+    }
+}
+
+#[test]
+fn self_waking_file_yields_to_its_io_driver() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::default());
+    let target = ReadTarget::new(
+        io.register(ObjectSpec::nvme("mem://busy", Some(4))),
+        ByteRead::range(0, 4),
+    );
+    let plan = Arc::new(Plan::Lazy(Arc::new(BusyFile(
+        TrackingLeaf::new(PrimitiveArray::from_iter([10_i64]).into_array()).0,
+        target,
+    ))));
+    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+    let scan = Scan::builder_with_scheduler(plan, spec, io.clone(), OrderMode::Unordered)?.start();
+    let mut worker = scan.worker();
+    assert!(matches!(worker.step()?, Progress::Yield));
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(1, &mut reads), 1);
+    io.complete(
+        reads[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::zeroed(4)),
+            None,
+        )),
+    );
+    assert!(matches!(worker.step()?, Progress::Batch(_)));
+    assert!(matches!(worker.step()?, Progress::Done));
+    Ok(())
+}
