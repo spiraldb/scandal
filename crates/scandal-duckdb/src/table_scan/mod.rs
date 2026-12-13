@@ -183,7 +183,7 @@ pub(crate) fn table_scan_init_global(
     let plan = layout.plan(request, OrderMode::Unordered)?;
     let mut builder = plan
         .builder(Arc::clone(io.scheduler()))
-        .with_keep_opened(table.table.clone())
+        .with_keep_opened(Arc::<TableFiles>::clone(&table.table))
         .with_session(SESSION.clone());
     if io.has_remote_objects() {
         let budget = io.scheduler().limits().concurrency.max(1);
