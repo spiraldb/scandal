@@ -124,3 +124,47 @@ fn factory_reentry_close_and_encoding_growth_cannot_overcommit_the_sink() {
     assert_eq!((sink.pending_jobs(), sink.pending_bytes()), (0, 0));
     assert_eq!(stats.writes_dropped_full.load(Ordering::SeqCst), 4);
 }
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn scoped_writer_retirement_cancels_a_stalled_put_and_preserves_shared_queue() {
+    for cancel_shutdown in [false, true] {
+        let backend = Arc::new(Backend::default());
+        let cache = crate::cache::ScanKvCache::new(backend.clone());
+        let sink = cache.write_sink();
+        let stats = cache.stats_ref();
+        let guard = cache
+            .spawn_scoped_background_writer_with_concurrency(&tokio::runtime::Handle::current(), 1);
+        assert!(sink.try_enqueue(raw(8), stats));
+        for _ in 0..32 {
+            if backend.0.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(backend.0.load(Ordering::SeqCst), 1);
+        if cancel_shutdown {
+            let mut shutdown = Box::pin(guard.shutdown());
+            assert!(futures::poll!(&mut shutdown).is_pending());
+            drop(shutdown);
+        } else {
+            drop(guard);
+        }
+        for _ in 0..32 {
+            if sink.pending_jobs() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!((sink.pending_jobs(), sink.pending_bytes()), (0, 0));
+        assert!(!sink.is_closed());
+        let next = cache.spawn_scoped_background_writer(&tokio::runtime::Handle::current());
+        for _ in 0..2 {
+            assert!(sink.try_enqueue(raw(8), stats));
+        }
+        next.shutdown().await;
+        assert_eq!(backend.0.load(Ordering::SeqCst), 3);
+        assert_eq!((sink.pending_jobs(), sink.pending_bytes()), (0, 0));
+        assert_eq!(stats.writes_completed.load(Ordering::SeqCst), 1);
+    }
+}

@@ -289,14 +289,16 @@ impl ScanKvCache {
         max_concurrency: usize,
     ) -> CacheWriterGuard {
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop);
+        let owner = Arc::downgrade(&stop);
         let sink = Arc::clone(&self.write_sink);
         let sink_guard = Arc::clone(&self.write_sink);
         let backend = Arc::clone(&self.backend);
         let stats = Arc::clone(&self.stats);
         let task = handle.spawn(async move {
-            CacheWriteDriver::run_until(sink, backend, stats, max_concurrency, Some(stop_clone))
-                .await;
+            CacheWriteDriver::drive(sink, backend, stats, max_concurrency, move || {
+                owner.upgrade().map(|flag| flag.load(Ordering::Acquire))
+            })
+            .await;
         });
         CacheWriterGuard::new(stop, sink_guard, task)
     }

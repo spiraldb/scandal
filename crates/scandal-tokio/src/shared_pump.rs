@@ -206,7 +206,6 @@ struct BgState {
     active: Option<ActiveBgWorker>,
     // The leases keep each Scan allocation live for as long as its address is in the map.
     scan_leases: FxHashMap<usize, usize>,
-    permanently_closed: bool,
 }
 
 /// Multi-partition shared `IoScheduler` -> [`HostIoDriver`] pump with RAII partition-lease lifecycle.
@@ -218,6 +217,7 @@ pub struct SharedIoPump {
     /// `Notify` of the current background generation, read lock-free on every [`Self::kick`].
     active_notify: ArcSwap<Notify>,
     has_active_bg: AtomicBool,
+    permanently_closed: AtomicBool,
     bg: Mutex<BgState>,
 }
 
@@ -256,6 +256,7 @@ impl SharedIoPump {
 
             active_notify: ArcSwap::from_pointee(Notify::new()),
             has_active_bg: AtomicBool::new(false),
+            permanently_closed: AtomicBool::new(false),
             bg: Mutex::new(BgState::default()),
         })
     }
@@ -372,6 +373,9 @@ impl SharedIoPump {
     }
 
     fn kick_inner(self: &Arc<Self>, session_id: Option<scandal::io::SessionId>) {
+        if self.permanently_closed.load(Ordering::Acquire) {
+            return;
+        }
         if self.io_driver.is_synchronous() {
             self.drive_inline_sync(INLINE_SYNC_KICK_BUDGET, session_id);
             if !self.scheduler.has_formable_io() {
@@ -401,7 +405,7 @@ impl SharedIoPump {
             return 0;
         }
         let mut executed = 0;
-        while executed < max_reads {
+        while executed < max_reads && !self.permanently_closed.load(Ordering::Acquire) {
             let batch_limit = (max_reads - executed).min(INLINE_SYNC_TAKE_BATCH);
             let reads = self.scheduler.issue_owned_reads(session_id, batch_limit);
             if reads.len() == 0 {
@@ -411,6 +415,9 @@ impl SharedIoPump {
             // survive. A panic then retires the whole unsubmitted tail.
             let mut fallback = Vec::new();
             for (pr, ack) in reads {
+                if self.permanently_closed.load(Ordering::Acquire) {
+                    break;
+                }
                 executed += 1;
                 let guard = PumpRead::new(ack, &self.telemetry);
                 if let Some(res) = self.io_driver.execute_read_sync(pr.clone()) {
@@ -470,7 +477,7 @@ impl SharedIoPump {
 
     fn start_on(self: &Arc<Self>, handle: &TokioHandle) -> Arc<Notify> {
         let mut bg = self.bg.lock();
-        if bg.permanently_closed {
+        if self.permanently_closed.load(Ordering::Acquire) {
             return self.active_notify.load_full();
         }
         if let Some(existing) = &bg.active {
@@ -544,7 +551,9 @@ impl SharedIoPump {
 
     fn stop(&self, permanent: bool) {
         let mut bg = self.bg.lock();
-        bg.permanently_closed |= permanent;
+        if permanent {
+            self.permanently_closed.store(true, Ordering::Release);
+        }
         self.has_active_bg.store(false, Ordering::Release);
         let active = bg.active.take();
         if let Some(worker) = &active {
@@ -724,6 +733,9 @@ async fn run_pump_loop(
             next_prune = (spawned.0.len() * 2).max(MAX_PUMP_DRAIN_BATCH);
         }
         for (pr, guard) in pending {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             if !sched.retire_if_unused(pr.id) {
                 spawned.start(&driver, pr, guard);
             }
@@ -735,7 +747,7 @@ async fn run_pump_loop(
             MAX_PUMP_DRAIN_BATCH
         };
 
-        loop {
+        while !stop.load(Ordering::Acquire) {
             telem.consume_wake_lag();
             let reads = sched.issue_owned_reads(None, batch_cap);
             if reads.len() == 0 {
@@ -746,6 +758,9 @@ async fn run_pump_loop(
                 next_prune = (spawned.0.len() * 2).max(MAX_PUMP_DRAIN_BATCH);
             }
             for (pr, ack) in reads {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let guard = PumpRead::new(ack, &telem);
                 if sync_driver && let Some(res) = driver.execute_read_sync(pr.clone()) {
                     guard.complete(res);
@@ -1299,6 +1314,16 @@ mod tests {
         assert_eq!(session.poll_completions(&mut completions), 1);
         assert!(completions[0].result.is_err());
         pump.shutdown();
+        let _ = session.submit(
+            ReadTarget::new(obj, ByteRead::range(0, 64)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+        scope.flush(&mut session);
+        pump.kick_for_session(session.id());
+        pump.kick();
+        assert_eq!(sched.admission().queued_reads, 1);
+        assert_eq!(sched.in_flight_reads(), 0);
+        assert!(!pump.is_background_active());
         Ok(())
     }
 

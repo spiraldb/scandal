@@ -181,6 +181,10 @@ impl CacheWriteSink {
         Ok(true)
     }
 
+    pub(super) fn take_pending(&self) -> VecDeque<Pending> {
+        std::mem::take(&mut self.queue.lock().ready)
+    }
+
     pub(super) fn pop_next(&self) -> Option<Pending> {
         self.queue.lock().ready.pop_front()
     }

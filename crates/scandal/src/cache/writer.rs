@@ -133,14 +133,13 @@ use sink::Pending;
 
 /// RAII guard for a scoped background [`CacheWriteDriver`] task (e.g. owned by a [`crate::runtime::ScanRuntime`]).
 ///
-/// Dropping this guard signals the spawned driver loop to drain any currently queued writes and
-/// exit cleanly **without** calling [`CacheWriteSink::close`], so other runtimes or future scans
-/// sharing the same [`super::ScanKvCache`] remain able to enqueue writes!
+/// Dropping this guard aborts in-flight puts and leaves the shared sink open.
+/// Use [`CacheWriterGuard::shutdown`] to drain a snapshot of pending writes.
 #[cfg(feature = "tokio")]
 pub struct CacheWriterGuard {
     stop: Arc<AtomicBool>,
     sink: Arc<CacheWriteSink>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 #[cfg(feature = "tokio")]
@@ -159,28 +158,22 @@ impl CacheWriterGuard {
         sink: Arc<CacheWriteSink>,
         task: tokio::task::JoinHandle<()>,
     ) -> Self {
-        Self {
-            stop,
-            sink,
-            task: Some(task),
-        }
+        Self { stop, sink, task }
     }
 
     /// Signals the background writer to drain pending writes and exit, awaiting completion.
     pub async fn shutdown(mut self) {
         self.stop.store(true, Ordering::Release);
         self.sink.notify_waiters();
-        if let Some(handle) = self.task.take() {
-            let _ = handle.await;
-        }
+        // Retain the abort right if the caller cancels shutdown.
+        let _ = (&mut self.task).await;
     }
 }
 
 #[cfg(feature = "tokio")]
 impl Drop for CacheWriterGuard {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.sink.notify_waiters();
+        self.task.abort();
     }
 }
 
@@ -209,18 +202,42 @@ impl CacheWriteDriver {
         max_concurrency: usize,
         stop: Option<Arc<AtomicBool>>,
     ) {
+        Self::drive(sink, backend, stats, max_concurrency, move || {
+            Some(
+                stop.as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire)),
+            )
+        })
+        .await;
+    }
+
+    // A scoped owner can vanish even if a producer and backend keep this
+    // task continuously runnable. Observe cancellation between completions.
+    pub(super) async fn drive(
+        sink: Arc<CacheWriteSink>,
+        backend: Arc<dyn KvCache>,
+        stats: Arc<KvCacheStats>,
+        max_concurrency: usize,
+        stop: impl Fn() -> Option<bool>,
+    ) {
+        let mut tail = None;
         let limit = max_concurrency.max(1);
         let mut inflight = FuturesUnordered::new();
         loop {
             // Observe closure before the final pop. Commit and close
             // serialize on the same lock. A wake covers later commits.
             let waiter = sink.waiter();
-            let stopping = sink.is_closed()
-                || stop
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::Acquire));
+            let Some(drain) = stop() else { return };
+            if drain && tail.is_none() {
+                tail = Some(sink.take_pending());
+            }
+            let stopping = sink.is_closed() || tail.is_some();
             while inflight.len() < limit {
-                let Some(item) = sink.pop_next() else { break };
+                let next = match &mut tail {
+                    Some(jobs) => jobs.pop_front(),
+                    None => sink.pop_next(),
+                };
+                let Some(item) = next else { break };
                 inflight.push(Self::execute_one(item, backend.as_ref(), stats.as_ref()));
             }
             if inflight.is_empty() {
