@@ -51,7 +51,7 @@ fn unnest_resumes_many_fully_pruned_pages_of_one_view() -> VortexResult<()> {
         }),
     });
     let bp = Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec)));
-    let scan = Scan::builder(plan, ScanRequest::new(bp), OrderMode::RowOrdered)
+    let scan = Scan::builder(plan, ScanSpec::new(bp), OrderMode::RowOrdered)?
         .with_chunking(Chunking::Aligned { max_rows: 1 })
         .start();
     let (batches, stats) = collect_all_batches(&scan)?;

@@ -13,7 +13,7 @@ use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::compile::Blueprint;
-use scandal::format::{ScanNeeds, ScanRequest};
+use scandal::format::{ScanNeeds, ScanRequest, ScanSpec};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{FieldMask, FieldPath, IoCx, LazyNode, Plan, col, eq, gt_eq, lit};
 use scandal_parquet::{ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
@@ -70,11 +70,12 @@ fn expand(
 ) -> VortexResult<(Arc<Plan>, usize)> {
     expand_query(
         node,
-        ScanRequest::new(Arc::new(Blueprint::compile_masks(
+        ScanSpec::new(Arc::new(Blueprint::compile_masks(
             node.dtype(),
             None,
             &[FieldMask::All],
-        )?)),
+        )?))
+        .into_request(scandal::compile::EvidenceEvaluator::default_session()),
         scheduler,
         file,
     )
@@ -168,11 +169,12 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
     let (sched, id) = scheduler_with(None);
     let node =
         ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I32), ParquetSession::new());
-    let query = ScanRequest::new(Arc::new(Blueprint::compile_masks(
+    let query = ScanSpec::new(Arc::new(Blueprint::compile_masks(
         node.dtype(),
         None,
         &[FieldMask::Exact(FieldPath::from_name("v"))],
-    )?));
+    )?))
+    .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, _) = expand_query(&node, query, &sched, &file)?;
     assert_eq!(plan.row_count(), ROWS as u64);
 
@@ -180,11 +182,12 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
     let (sched, id) = scheduler_with(None);
     let node =
         ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I32), ParquetSession::new());
-    let query = ScanRequest::new(Arc::new(Blueprint::compile_masks(
+    let query = ScanSpec::new(Arc::new(Blueprint::compile_masks(
         node.dtype(),
         None,
         &[FieldMask::Exact(FieldPath::from_name("id"))],
-    )?));
+    )?))
+    .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let err = expand_query(&node, query, &sched, &file).map(|_| ());
     assert!(
         err.as_ref()
@@ -200,19 +203,28 @@ fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()>
     let (sched, id) = scheduler_with(None);
     let dtype = table_dtype(PType::I64);
     let filter = gt_eq(col("id"), lit(ROWS / 2)).bind(&dtype)?;
-    let query = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))));
+    let query = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))));
     let node = ParquetLazyFileNode::with_unknown_len(id, dtype, ParquetSession::new());
 
     // The first row group cannot match. Dropping it would shift the second
     // group's file ordinals under an enclosing delete mask.
-    let (pruned, _) = expand_query(&node, query.clone(), &sched, &file)?;
+    let (pruned, _) = expand_query(
+        &node,
+        query
+            .clone()
+            .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+        &sched,
+        &file,
+    )?;
     assert_eq!(pruned.row_count(), ROWS as u64 / 2);
     let (aligned, _) = expand_query(
         &node,
-        query.with_needs(ScanNeeds {
-            row_address: true,
-            ..ScanNeeds::default()
-        }),
+        query
+            .with_needs(ScanNeeds {
+                row_address: true,
+                ..ScanNeeds::default()
+            })
+            .into_request(scandal::compile::EvidenceEvaluator::default_session()),
         &sched,
         &file,
     )?;
@@ -240,7 +252,8 @@ fn preloaded_footer_defers_bloom_and_page_reads() -> VortexResult<()> {
     let (sched, id) = scheduler_with(Some(len));
     let dtype = table_dtype(PType::I64);
     let filter = eq(col("id"), lit(42_i64)).bind(&dtype)?;
-    let query = ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))));
+    let query = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))))
+        .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let node = ParquetLazyFileNode::with_preloaded_footer(
         id,
         len,

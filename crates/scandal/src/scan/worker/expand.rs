@@ -24,7 +24,7 @@ impl Worker {
         range: &Range<u64>,
         context: &RegionContext,
     ) -> VortexResult<()> {
-        if self.planner.request.needs.row_address || !context.evidence.is_empty() {
+        if self.planner.request.needs().row_address || !context.evidence.is_empty() {
             plan.check_extent(range.end - range.start)?;
         }
         Ok(())
@@ -32,7 +32,7 @@ impl Worker {
 
     pub(super) fn expand_scout(
         &mut self,
-        scout: Scout,
+        mut scout: Scout,
         mut satisfaction: SatisfactionVec,
         mut retained_evidence: RegionContext,
         is_lookahead: bool,
@@ -70,6 +70,7 @@ impl Worker {
             return Ok(());
         }
 
+        retained_evidence.bind_index(&mut scout.plan, self.planner.request.deletes().is_some());
         match scout.plan.as_ref() {
             Plan::Empty { .. } => {
                 self.shared.output.mark_pruned(scout.row_range);
@@ -90,6 +91,7 @@ impl Worker {
                     let child = seq
                         .discover(0, Some(&query))
                         .inspect_err(|_| self.shared.frontier.finish_scout())?;
+                    retained_evidence.descend_index(seq, 0);
                     self.shared.frontier.push_scout_with_context(
                         Scout {
                             row_range: seq.domain().visit_range(scout.row_range, &child),
@@ -207,7 +209,7 @@ impl Worker {
                 // Neither the node's summary nor its cache identity includes
                 // deletes supplied by the caller at expansion time.
                 let pending_deletes =
-                    self.planner.request.deletes.is_some() && self.is_lazy_root(lazy);
+                    self.planner.request.deletes().is_some() && self.is_lazy_root(lazy);
                 if !pending_deletes && lazy.discovery().is_some() {
                     let speculative = is_lookahead && self.shared.output.order_buffer().is_none();
                     let pending = PendingNode::ScoutLazy {
@@ -308,7 +310,10 @@ impl Worker {
                     self.shared.frontier.finish_scout();
                     return Ok(());
                 }
-                if !pending_deletes && let Some(files) = lazy.file_layout() {
+                if !pending_deletes
+                    && let Some(files) = Self::directory(lazy.as_ref())
+                        .inspect_err(|_| self.shared.frontier.finish_scout())?
+                {
                     // A directory can resolve an unplaced lazy node without
                     // going through the pending expansion path.
                     let row_range = scout.plan.row_domain().visit_range(scout.row_range, files);

@@ -43,7 +43,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use roaring::RoaringTreemap;
 use scandal::compile::Blueprint;
-use scandal::format::{OrderedScanHint, ScanNeeds, ScanRequest, ScanTuning};
+use scandal::format::{OrderedScanHint, ScanNeeds, ScanSpec, ScanTuning};
 use scandal::host::HostIoDriver;
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::merge::{CombineMode, Merge, MergeProgress};
@@ -750,16 +750,18 @@ async fn bench_semi_join_parquet(
                     session,
                 )?;
                 let blueprint = Blueprint::compile(file.dtype(), None, proj_mask.clone())?;
-                let request = ScanRequest::new(Arc::new(blueprint)).with_needs(ScanNeeds {
-                    ordered: Some(OrderedScanHint {
-                        column: FieldId(0),
-                        descending: false,
-                        verify_within_zones: false,
-                        fine_zones: true,
-                    }),
-                    finest_zones: vec![FieldId(0)],
-                    ..ScanNeeds::default()
-                });
+                let request = ScanSpec::new(Arc::new(blueprint))
+                    .with_needs(ScanNeeds {
+                        ordered: Some(OrderedScanHint {
+                            column: FieldId(0),
+                            descending: false,
+                            verify_within_zones: false,
+                            fine_zones: true,
+                        }),
+                        finest_zones: vec![FieldId(0)],
+                        ..ScanNeeds::default()
+                    })
+                    .into_request(scandal::compile::EvidenceEvaluator::default_session());
                 let plan = file.expand(&request, &mut io_cx).await?;
                 Ok::<_, vortex::error::VortexError>((plan, spans))
             };
@@ -1057,10 +1059,10 @@ async fn bench_full_scan_vortex(
         let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        ));
+        )?);
         let got_rows = run_scan_workers(
             scan,
             &scheduler,
@@ -1139,10 +1141,12 @@ async fn bench_full_scan_parquet(
                 let mut io_cx = IoCx::new(&scope, &mut sess);
                 let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
                 let blueprint = Blueprint::compile(file.dtype(), None, proj_mask.clone())?;
-                let request = ScanRequest::new(Arc::new(blueprint)).with_tuning(ScanTuning {
-                    target_morsel_rows: Some(65_536),
-                    ..ScanTuning::default()
-                });
+                let request = ScanSpec::new(Arc::new(blueprint))
+                    .with_tuning(ScanTuning {
+                        target_morsel_rows: Some(65_536),
+                        ..ScanTuning::default()
+                    })
+                    .into_request(scandal::compile::EvidenceEvaluator::default_session());
                 file.expand(&request, &mut io_cx).await
             };
             drive_generic_io_future(
@@ -1177,10 +1181,10 @@ async fn bench_full_scan_parquet(
         let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        ));
+        )?);
         let got_rows = run_scan_workers(
             scan,
             &scheduler,
@@ -2117,10 +2121,10 @@ async fn bench_puffin_dv_vortex_nvme(
         let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
         let scan = Arc::new(Scan::open_with_scheduler(
             deleted_plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        ));
+        )?);
         let got_rows = run_scan_workers(
             scan,
             &scheduler,
@@ -2297,7 +2301,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         // Drive `Splitter` with `Blueprint(l_shipdate >= 10400)`: prunes 9 of 10 data files BEFORE touching DVs!
         let mut splitter = Scan::splitter(root_plan, 4)
             .with_scheduler(Arc::clone(&scheduler))
-            .with_request(scandal::format::ScanRequest::new(Arc::clone(&bp)));
+            .with_spec(scandal::format::ScanSpec::new(Arc::clone(&bp)));
         let dummy_nvme = Arc::new(AtomicU64::new(0));
         #[cfg(unix)]
         let empty_fds: Vec<(ObjectId, Arc<File>, u64)> = Vec::new();
@@ -2325,10 +2329,10 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         let field = build_arrow_target_field_fast(vx_session, &dt, &[0, 1, 2])?;
         let scan = Arc::new(Scan::open_with_scheduler(
             surv_root,
-            ScanRequest::new(Arc::clone(&bp)),
+            ScanSpec::new(Arc::clone(&bp)),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        ));
+        )?);
         // Execute against multi-object S3 store:
         let live_rows =
             run_multi_obj_cloud_scan(scan, &scheduler, &store, &by_id_path, vx_session, field, 4)
@@ -2610,10 +2614,12 @@ async fn open_vortex_plan(
     io: &mut IoCx<'_>,
 ) -> vortex::error::VortexResult<(vortex_file::Footer, Arc<Plan>)> {
     let node = VortexFileNode::open(spec, session.clone(), io).await?;
-    let request = full_request(node.dtype())?.with_tuning(ScanTuning {
-        target_morsel_rows,
-        ..ScanTuning::default()
-    });
+    let request = full_request(node.dtype())?
+        .with_tuning(ScanTuning {
+            target_morsel_rows,
+            ..ScanTuning::default()
+        })
+        .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let plan = node.expand(&request, io).await?;
     Ok((node.footer().clone(), plan))
 }

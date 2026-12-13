@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! What a DuckDB query asks of each file it scans, as the declarative [`ScanRequest`] every
-//! format plans from.
+//! Query requirements compiled for a DuckDB scan.
 //!
 //! DuckDB pushes a projection (or aggregates, or an unnest) and a filter into the scan; `init_global`
 //! compiles them into one blueprint. The request derives pruning predicates from it. DuckDB
@@ -12,7 +11,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal::format::{ScanNeeds, ScanRequest, ScanTuning};
+use scandal::format::{ScanNeeds, ScanSpec, ScanTuning};
 use scandal::kernel::RowSet;
 use scandal::plan::DynamicExprUpdates;
 use scandal::plan::FieldId;
@@ -26,7 +25,7 @@ use crate::table_function::GlobalState;
 impl GlobalState {
     /// The request each file of this V3 scan is planned from, for a scan that `expected_workers`
     /// DuckDB threads run, over files in object storage when `remote`.
-    pub(crate) fn file_scan_request(&self, expected_workers: usize, remote: bool) -> ScanRequest {
+    pub(crate) fn scan_spec(&self, expected_workers: usize, remote: bool) -> ScanSpec {
         let blueprint = Arc::clone(
             self.v3_blueprint
                 .as_ref()
@@ -55,7 +54,7 @@ impl GlobalState {
             zone_aggregation: blueprint.is_aggregate(),
             ..ScanTuning::default()
         };
-        ScanRequest::new(blueprint)
+        ScanSpec::new(blueprint)
             .with_needs(needs)
             .with_tuning(tuning)
     }

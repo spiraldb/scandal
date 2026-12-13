@@ -30,7 +30,7 @@ pub(super) struct DeferredPath {
     source: Arc<dyn EvidenceSource>,
     bounds: ZoneBounds,
     data: Arc<Plan>,
-    zones: EvidenceCost,
+    zones: Option<EvidenceCost>,
     binding: EvidenceBinding,
     generation: Option<u64>,
     nullable_parent: bool,
@@ -92,7 +92,7 @@ impl Worker {
         state: &mut LeaseState,
         active_rows: &mut RowSet,
     ) -> VortexResult<Option<DeferredPath>> {
-        let bp = &self.planner.request.blueprint;
+        let bp = self.planner.request.blueprint();
         let bp_count = bp.conjuncts.len();
         let Some((path, _)) = &bp.conjuncts[c_idx].single_path_expr else {
             return Ok(None);
@@ -131,7 +131,7 @@ impl Worker {
             return Ok(None);
         }
         let zones = evidence.zone_stat_cost();
-        if zones == EvidenceCost::InMemory {
+        if zones == Some(EvidenceCost::InMemory) {
             let mut result = EvidenceProgress::new(bounds.len(), bp_count);
             let mut batch = ProofBatch::new(
                 evidence.as_ref(),
@@ -218,8 +218,10 @@ impl Worker {
                 continue;
             };
             bytes = bytes.saturating_add(plan.deferred_bytes().unwrap_or(0));
-            let progress =
-                EvidenceProgress::new(bounds.len(), self.planner.request.blueprint.conjuncts.len());
+            let progress = EvidenceProgress::new(
+                bounds.len(),
+                self.planner.request.blueprint().conjuncts.len(),
+            );
             let task = self.evidence_task(
                 source,
                 &bounds,
@@ -242,7 +244,7 @@ impl Worker {
         binding: EvidenceBinding,
         source: &Arc<dyn EvidenceSource>,
         lease: &Lease,
-        zone_cost: EvidenceCost,
+        zone_cost: Option<EvidenceCost>,
     ) -> EvidencePlan {
         let prepared = if binding.can_prepare {
             self.planner.get_or_prepare_index(source, idx)
@@ -322,10 +324,10 @@ impl Worker {
             // Pure projection needs neither a rejection vector nor a live
             // mask. Ranking can consult a sparse subset of the facts later.
             return Ok(Acquisition::Ready(
-                self.planner.request.blueprint.is_reduction().then(|| {
+                self.planner.request.blueprint().is_reduction().then(|| {
                     EvidenceProgress::new(
                         bounds.len(),
-                        self.planner.request.blueprint.conjuncts.len(),
+                        self.planner.request.blueprint().conjuncts.len(),
                     )
                 }),
             ));
@@ -333,7 +335,7 @@ impl Worker {
         let data = lease.plan.as_ref();
         let live_rows = &lease.live_rows;
         self.refresh_all_dynamic_proofs();
-        let n = self.planner.request.blueprint.conjuncts.len();
+        let n = self.planner.request.blueprint().conjuncts.len();
         let mut progress = EvidenceProgress::new(bounds.len(), n);
         let mut batch = ProofBatch::new(
             source.as_ref(),
@@ -342,7 +344,7 @@ impl Worker {
                 || self
                     .planner
                     .request
-                    .blueprint
+                    .blueprint()
                     .conjuncts
                     .first()
                     .is_some_and(|c| c.satisfy_proof.is_some() && c.falsify_proof.is_some()),
@@ -356,7 +358,7 @@ impl Worker {
             else {
                 continue;
             };
-            if zone_cost == EvidenceCost::InMemory {
+            if zone_cost == Some(EvidenceCost::InMemory) {
                 self.consume_resident_proofs(idx, &mut binding, &mut batch, &mut progress)?;
                 if progress.exhausted() {
                     return Ok(Acquisition::Ready(Some(progress)));
@@ -401,7 +403,7 @@ impl Worker {
             || Arc::clone(&self.shared.io_scope),
             |_| Arc::new(self.shared.io_scope.child()),
         );
-        let session = self.shared.session.clone();
+        let session = self.shared.request.session().clone();
         let observer = self.shared.observer.clone();
         let node = NodeTask::new_in_scope(
             evidence,

@@ -182,7 +182,7 @@ impl Planner {
     ) -> Option<EvidenceBinding> {
         scope.bind(
             idx,
-            &self.request.blueprint.conjuncts[idx],
+            &self.request.blueprint().conjuncts[idx],
             self.proofs.get(idx).and_then(Option::as_ref),
             satisfaction,
         )

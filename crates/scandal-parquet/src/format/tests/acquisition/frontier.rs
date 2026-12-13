@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_array::UInt64Array;
 use bytes::Bytes;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
 use scandal::plan::{ColMask, FieldId, LazyNode, Plan, bound};
 use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions};
@@ -38,10 +38,10 @@ fn run(
         .with_late_materialization_mode(LateMaterializationMode::AlwaysLate);
     let scan = Scan::builder_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(file))),
-        ScanRequest::new(Arc::new(query)),
+        ScanSpec::new(Arc::new(query)),
         scheduler,
         OrderMode::RowOrdered,
-    )
+    )?
     .with_options(options)
     .with_session(ParquetSession::new())
     .start();

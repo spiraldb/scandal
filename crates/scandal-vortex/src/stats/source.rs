@@ -294,15 +294,15 @@ impl EvidenceSource for VortexZoneSource {
         }
     }
 
-    fn zone_stat_cost(&self) -> EvidenceCost {
+    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
         if self.cached_stats_table.get().is_some() {
-            return EvidenceCost::InMemory;
+            return Some(EvidenceCost::InMemory);
         }
         let Some(sl) = &self.stats_layout else {
-            return EvidenceCost::InMemory;
+            return Some(EvidenceCost::InMemory);
         };
         let Some(&seg_id) = sl.segment_ids().first() else {
-            return EvidenceCost::InMemory;
+            return Some(EvidenceCost::InMemory);
         };
         if self
             .shared_state
@@ -313,15 +313,15 @@ impl EvidenceSource for VortexZoneSource {
                 .get_preloaded_for_object(self.object_id, *seg_id)
                 .is_some()
         {
-            return EvidenceCost::InMemory;
+            return Some(EvidenceCost::InMemory);
         }
         let idx = usize::try_from(*seg_id).unwrap_or(usize::MAX);
-        match self.segment_map.get(idx) {
+        Some(match self.segment_map.get(idx) {
             Some(spec) => EvidenceCost::IoIndex {
                 estimated_bytes: usize::try_from(spec.length).unwrap_or(usize::MAX),
             },
             None => EvidenceCost::InMemory,
-        }
+        })
     }
 
     fn bind_zone_stat(

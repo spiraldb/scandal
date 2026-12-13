@@ -29,7 +29,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use rustc_hash::FxHashMap;
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::format::{FileFormat, ScanNeeds, ScanTuning};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
@@ -265,10 +265,10 @@ fn execute_scan_rows(
 ) -> VortexResult<Vec<(i64, String, f64)>> {
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(blueprint),
+        ScanSpec::new(blueprint),
         scheduler,
         OrderMode::RowOrdered,
-    );
+    )?;
     let mut workers: Vec<_> = (0..num_workers.max(1)).map(|_| scan.worker()).collect();
     let mut batches = Vec::new();
 
@@ -588,7 +588,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
 
     let mut splitter = Scan::splitter(plan, 4)
         .with_scheduler(Arc::clone(&scheduler))
-        .with_request(ScanRequest::new(Arc::clone(&bp)))
+        .with_spec(ScanSpec::new(Arc::clone(&bp)))
         .with_child_sources([
             "f0.vortex",
             "f1.parquet",
@@ -778,7 +778,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
 
     let mut splitter = Scan::splitter(plan, 3)
         .with_scheduler(Arc::clone(&scheduler))
-        .with_request(ScanRequest::new(Arc::clone(&bp)));
+        .with_spec(ScanSpec::new(Arc::clone(&bp)));
     let (splits, _) = drive_splitter(&mut splitter, &mut store)?;
 
     assert_eq!(
@@ -987,7 +987,7 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
 
     let mut splitter = Scan::splitter(zoned_plan, 4)
         .with_scheduler(Arc::clone(&sched))
-        .with_request(ScanRequest::new(Arc::clone(&bp)));
+        .with_spec(ScanSpec::new(Arc::clone(&bp)));
     let (splits, _) = drive_splitter(&mut splitter, &mut store)?;
     assert_eq!(splitter.stats().pruned_rows, 500);
     assert_eq!(splits.len(), 4);
@@ -1231,7 +1231,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
 
     let mut splitter = Scan::splitter(root, 4)
         .with_scheduler(Arc::clone(&sched))
-        .with_request(ScanRequest::new(Arc::new(Blueprint::compile(
+        .with_spec(ScanSpec::new(Arc::new(Blueprint::compile(
             &table_dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
@@ -1276,7 +1276,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     let bp_neg_zero = Arc::new(Blueprint::project_all(&dt, Some(pred_neg_zero)));
     let mut sp_nz = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
-        .with_request(ScanRequest::new(bp_neg_zero));
+        .with_spec(ScanSpec::new(bp_neg_zero));
     let (nz_splits, _) = drive_splitter(&mut sp_nz, &mut store)?;
     assert_eq!(
         nz_splits.len(),
@@ -1295,7 +1295,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     let bp_neq = Arc::new(Blueprint::project_all(&dt, Some(pred_neq)));
     let mut sp_neq = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
-        .with_request(ScanRequest::new(bp_neq));
+        .with_spec(ScanSpec::new(bp_neq));
     let (neq_splits, _) = drive_splitter(&mut sp_neq, &mut store)?;
     assert_eq!(
         neq_splits.len(),
@@ -1309,7 +1309,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     let bp_gt = Arc::new(Blueprint::project_all(&dt, Some(pred_gt)));
     let mut sp_gt = Scan::splitter(float_zoned, 2)
         .with_scheduler(Arc::clone(&sched))
-        .with_request(ScanRequest::new(bp_gt));
+        .with_spec(ScanSpec::new(bp_gt));
     let (gt_splits, _) = drive_splitter(&mut sp_gt, &mut store)?;
     assert!(
         gt_splits.is_empty(),

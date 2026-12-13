@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::plan::{
     ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan,
@@ -244,12 +244,14 @@ impl Path {
             )),
         };
         let scan = root.map(|root| {
-            let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, filter.clone())));
+            let request = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, filter.clone())));
 
             if prefix {
-                Scan::builder(root, request, OrderMode::RowOrdered).with_row_limit(LIMIT)
+                Scan::builder(root, request, OrderMode::RowOrdered)
+                    .expect("valid scan")
+                    .with_row_limit(LIMIT)
             } else {
-                Scan::builder(root, request, OrderMode::Unordered)
+                Scan::builder(root, request, OrderMode::Unordered).expect("valid scan")
             }
             .with_expected_workers(workers)
             .start()

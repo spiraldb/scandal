@@ -43,24 +43,15 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::TryStreamExt;
 use rustc_hash::FxHashMap;
-use scandal::ScanQuery;
 use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
-use scandal::format::{PlanPart, ScanNeeds, ScanRequest, ScanTuning};
-use scandal::io::{CoalesceConfig, IoRequest, ReadTarget};
-use scandal::plan::{
-    AggRequest, ColMask, EvalCx, Field as VxField, FieldMask, FieldMaskOps, FieldPath, FieldTable,
-    IoCx, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowSequence, RowSet,
-    SeekGranularity,
-};
+use scandal::format::{PlanPart, ScanNeeds, ScanSpec, ScanTuning};
+use scandal::io::{CoalesceConfig, ReadTarget};
+use scandal::plan::{ColMask, FieldPath, IoCx};
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
-use vortex_array::arrays::PrimitiveArray;
+use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType, StructFields};
-use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
-use vortex_error::{VortexResult, vortex_err};
 
 use super::sorted_input::SortedInput;
 use crate::exec::{ScandalExec, reconcile_batch};
@@ -802,230 +793,6 @@ fn remap_expr_slots(
     rebind_columns(expr, target_schema, |slot| slot_map.get(&slot).copied()).ok()
 }
 
-// --- Zero-I/O virtual row number `Plan` wrappers for Phase-1 scans ---
-
-pub(crate) fn extend_dtype_with_row_address(dtype: &DType) -> DType {
-    let DType::Struct(sf, nullability) = dtype else {
-        return dtype.clone();
-    };
-    let mut names: Vec<FieldName> = sf.names().iter().cloned().collect();
-    let mut types: Vec<DType> = sf.fields().collect();
-    names.push(FieldName::from(ROW_ADDR_ROW_IDX_COL));
-    types.push(DType::Primitive(PType::U64, Nullability::NonNullable));
-    DType::Struct(
-        StructFields::new(FieldNames::from(names), types),
-        *nullability,
-    )
-}
-
-/// Wraps `plan`, the table's rows from `first_row` on, with each row's table row number.
-pub(crate) fn wrap_plan_with_row_address(
-    plan: Arc<Plan>,
-    first_row: u64,
-) -> VortexResult<Arc<Plan>> {
-    if !plan.has_exact_row_count() {
-        return Err(vortex_err!(
-            "row addresses require exact physical positions"
-        ));
-    }
-    if plan.row_count() == 0 {
-        // Nothing to address, so no piece to carry the extended type.
-        return Ok(Arc::new(Plan::Empty {
-            dtype: extend_dtype_with_row_address(plan.dtype()),
-        }));
-    }
-    plan.map_pieces(|piece, at| wrap_piece_with_row_address(piece, first_row + at))
-}
-
-fn wrap_piece_with_row_address(piece: Arc<Plan>, base_row: u64) -> VortexResult<Arc<Plan>> {
-    match piece.as_ref() {
-        Plan::RowSequence(RowSequence::OnDemand(seq)) => {
-            let ext_dtype = extend_dtype_with_row_address(seq.dtype());
-            Ok(Plan::from_partition_source(Arc::new(RowAddressSequence {
-                inner: Arc::clone(seq),
-                extended_dtype: ext_dtype,
-                base_row,
-            })))
-        }
-        Plan::Indexed { data, evidence } => Ok(Arc::new(Plan::Indexed {
-            data: wrap_plan_with_row_address(Arc::clone(data), base_row)?,
-            evidence: Arc::clone(evidence),
-        })),
-        Plan::Deleted { data, deletes } => Ok(Arc::new(Plan::Deleted {
-            data: wrap_plan_with_row_address(Arc::clone(data), base_row)?,
-            deletes: Arc::clone(deletes),
-        })),
-        Plan::Struct { row_count, fields } => {
-            let base_nfields = fields
-                .dtype()
-                .as_struct_fields_opt()
-                .map_or(0, StructFields::nfields);
-            let ext_dtype = extend_dtype_with_row_address(fields.dtype());
-            Ok(Arc::new(Plan::Struct {
-                row_count: *row_count,
-                fields: Arc::new(RowAddressFieldTable {
-                    inner: Arc::clone(fields),
-                    extended_dtype: ext_dtype,
-                    base_nfields,
-                    base_row,
-                    row_count: *row_count,
-                }),
-            }))
-        }
-        Plan::Leaf(_) | Plan::Empty { .. } if piece.is_proven_empty() => {
-            Ok(Arc::new(Plan::Empty {
-                dtype: extend_dtype_with_row_address(piece.dtype()),
-            }))
-        }
-        _ => Err(vortex_err!(
-            "Unsupported root Plan variant for row-address wrapping"
-        )),
-    }
-}
-
-#[derive(Debug)]
-struct RowAddressSequence {
-    inner: Arc<dyn PartitionSource>,
-    extended_dtype: DType,
-    base_row: u64,
-}
-
-impl PartitionSource for RowAddressSequence {
-    fn may_open_files(&self) -> bool {
-        self.inner.may_open_files()
-    }
-
-    fn region_count(&self) -> usize {
-        self.inner.region_count()
-    }
-
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
-        self.inner.positions()
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.extended_dtype
-    }
-
-    fn partition_summaries(
-        &self,
-        request: &AggRequest,
-        ordinals: &[usize],
-    ) -> Option<Vec<Option<Scalar>>> {
-        // The appended virtual address has no physical column statistics.
-        if !request.is_row_count() {
-            request.physical_field(self.inner.dtype())?;
-        }
-        self.inner.partition_summaries(request, ordinals)
-    }
-
-    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        let r = self
-            .positions()
-            .ok_or_else(|| vortex_err!("row addresses require exact physical positions"))?
-            .child_row_range(idx);
-        let stripped_query =
-            query.map(|q| q.clone().without_virtual_field_mask(ROW_ADDR_ROW_IDX_COL));
-        let child = self.inner.materialize(idx, stripped_query.as_ref())?;
-        wrap_plan_with_row_address(child, self.base_row + r.start)
-    }
-}
-
-#[derive(Debug)]
-struct RowAddressFieldTable {
-    inner: Arc<dyn FieldTable>,
-    extended_dtype: DType,
-    base_nfields: usize,
-    base_row: u64,
-    row_count: u64,
-}
-
-impl FieldTable for RowAddressFieldTable {
-    fn dtype(&self) -> &DType {
-        &self.extended_dtype
-    }
-
-    fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
-        self.inner.validity()
-    }
-
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let selected = FieldMaskOps::resolve_struct_indices(&self.extended_dtype, masks);
-        let inner_masks: Vec<FieldMask> = masks
-            .iter()
-            .filter(|m| !mask_targets_virtual_row_addr(m))
-            .cloned()
-            .collect();
-        let mut out = if inner_masks.is_empty() {
-            Vec::new()
-        } else {
-            self.inner.fields(&inner_masks)?
-        };
-        let row_idx_idx = self.base_nfields;
-        if selected.contains(&row_idx_idx) {
-            out.push((
-                row_idx_idx,
-                Arc::new(Plan::Leaf(Arc::new(RowIdxU64Leaf {
-                    base_row: self.base_row,
-                    row_count: self.row_count,
-                    dtype: DType::Primitive(PType::U64, Nullability::NonNullable),
-                }))),
-            ));
-        }
-        Ok(out)
-    }
-}
-
-fn mask_targets_virtual_row_addr(mask: &FieldMask) -> bool {
-    let (FieldMask::Exact(fp) | FieldMask::Prefix(fp)) = mask else {
-        return false;
-    };
-    matches!(
-        fp.parts().first(),
-        Some(VxField::Name(n))
-            if n.as_ref() == ROW_ADDR_ROW_IDX_COL
-    )
-}
-
-#[derive(Debug)]
-struct RowIdxU64Leaf {
-    base_row: u64,
-    row_count: u64,
-    dtype: DType,
-}
-
-impl LeafNode for RowIdxU64Leaf {
-    fn row_count(&self) -> u64 {
-        self.row_count
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn seekable_granularity(&self) -> SeekGranularity {
-        SeekGranularity::Row
-    }
-
-    fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
-
-    fn decode(
-        &self,
-        rows: &RowSet,
-        _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
-    ) -> VortexResult<ArrayRef> {
-        let cap = usize::try_from(rows.len()).unwrap_or(0);
-        let mut vals = Vec::with_capacity(cap);
-        for run in rows.to_runs_vec() {
-            for r in run {
-                vals.push(self.base_row.saturating_add(r));
-            }
-        }
-        Ok(PrimitiveArray::from_iter(vals).into_array())
-    }
-}
-
 /// Plans the pieces holding the winners, preserving each piece's physical row domain.
 async fn plan_for_row_addresses(
     source: &ScandalExec,
@@ -1035,7 +802,7 @@ async fn plan_for_row_addresses(
 ) -> DFResult<Vec<PlanPart>> {
     let plan = source.table().plan();
     let blueprint = Blueprint::compile(plan.dtype(), None, projection).map_err(vortex_to_df_err)?;
-    let request = ScanRequest::new(Arc::new(blueprint))
+    let request = ScanSpec::new(Arc::new(blueprint))
         .with_needs(ScanNeeds {
             row_address: true,
             ..ScanNeeds::default()
@@ -1043,7 +810,8 @@ async fn plan_for_row_addresses(
         .with_tuning(ScanTuning {
             random_access: true,
             ..ScanTuning::default()
-        });
+        })
+        .into_request(source.vortex_session());
     let scope = host.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);

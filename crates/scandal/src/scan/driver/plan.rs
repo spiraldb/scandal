@@ -13,20 +13,15 @@ use crate::scan::frontier::{
     Frontier, PartitionRun, RegionContext, SatisfactionVec, Scout, SourcePosition,
 };
 
-use super::builder::RequestSource;
 use super::{OrderMode, PriorityOrder, Scan, ScanBuilder};
 
 /// A query over one immutable physical snapshot. Clones share expressions
 /// (including live dynamic inputs) and metadata. Execution state is allocated
 /// at start. Construct a new plan for independent dynamic inputs.
-///
-/// The request's counters are execution bindings. Enabling probes here requests
-/// fresh counters for each start, readable through [`Scan::index_probes`].
 #[derive(Clone, Debug)]
 pub struct ScanPlan {
     shape: ScanShape,
     spec: Arc<ScanSpec>,
-    probe_indexes: bool,
 }
 
 /// Traversal constraints shared by reusable and already-opened roots. Only
@@ -53,30 +48,27 @@ impl Emit {
     }
 }
 
-impl ScanRequest {
-    /// Establish the same positional contract for reusable and direct roots.
-    pub(crate) fn bind_root(&mut self, root: &Plan, order: OrderMode) -> Result<(), &'static str> {
-        if self.is_region() {
-            return Err("cannot start a root scan from a narrowed format view");
-        }
+impl ScanSpec {
+    /// Establish the positional contract on the original physical domain.
+    pub(crate) fn validate_root(&mut self, root: &Plan, order: OrderMode) -> VortexResult<()> {
         if let Some((_, aggs)) = self.blueprint.group_by()
             && aggs.iter().any(|req| req.partial_dtype().is_none())
         {
-            return Err("grouped aggregates require a mergeable Vortex state type");
+            vortex_bail!("grouped aggregates require a mergeable Vortex state type");
         }
         if self.deletes.is_some() && !matches!(root, Plan::Lazy(_)) {
-            return Err("file-relative deletes require an unexpanded file root");
+            vortex_bail!("file-relative deletes require an unexpanded file root");
         }
         if self.needs.row_address
             || matches!(order, OrderMode::RowOrdered | OrderMode::Reverse)
             || self.blueprint.emit.depends_on_row_idx()
         {
             if !root.has_exact_row_count() {
-                return Err(
-                    "positional scans require exact physical row counts; open file metadata first",
+                vortex_bail!(
+                    "positional scans require exact physical row counts; open file metadata first"
                 );
             }
-            self.spec.needs.row_address = true;
+            self.needs.row_address = true;
         }
         Ok(())
     }
@@ -86,23 +78,14 @@ impl Layout {
     /// Bind a query without opening files or reserving host resources.
     /// Positional order requires exact input boundaries. File-relative deletes
     /// belong on a single file or its enclosing table node.
-    pub fn plan(
-        &self,
-        request: impl Into<Arc<ScanRequest>>,
-        order_mode: OrderMode,
-    ) -> VortexResult<ScanPlan> {
-        let mut request = Arc::unwrap_or_clone(request.into());
-        if request.deletes.is_some() && self.file_count() != 1 {
+    pub fn plan(&self, mut spec: ScanSpec, order_mode: OrderMode) -> VortexResult<ScanPlan> {
+        if spec.deletes.is_some() && self.file_count() != 1 {
             vortex_bail!("file-relative deletes require a single file layout");
         }
-        if let Err(message) = request.bind_root(self.root(), order_mode) {
-            vortex_bail!("{message}");
-        }
-        let probe_indexes = request.index_probes.is_some();
+        spec.validate_root(self.root(), order_mode)?;
         Ok(ScanPlan {
             shape: ScanShape::new(Arc::clone(self.root()), order_mode),
-            spec: Arc::new(request.spec),
-            probe_indexes,
+            spec: Arc::new(spec),
         })
     }
 }
@@ -114,32 +97,9 @@ impl ScanPlan {
         self.shape.root.row_domain()
     }
 
-    /// Limit emitted rows. Reductions retain their full input.
-    #[must_use]
-    pub const fn with_row_limit(mut self, limit: u64) -> Self {
-        self.shape.requested_limit = Some(limit);
-        self
-    }
-
-    /// Prefer promising children when the query permits arbitrary order.
-    #[must_use]
-    pub fn with_priority_order(mut self, order: PriorityOrder) -> Self {
-        if self.shape.order_mode == OrderMode::Unordered {
-            self.shape.priority_order = Some(order);
-        }
-        self
-    }
-
     /// Configure one execution without capturing dynamic inputs or opening files.
     pub fn builder(&self, scheduler: Arc<IoScheduler>) -> ScanBuilder {
-        ScanBuilder::new(
-            self.shape.clone(),
-            RequestSource::Reusable {
-                spec: Arc::clone(&self.spec),
-                probe_indexes: self.probe_indexes,
-            },
-            scheduler,
-        )
+        ScanBuilder::new(self.shape.clone(), Arc::clone(&self.spec), scheduler)
     }
 
     /// Start one execution against the host's scheduler.
@@ -159,10 +119,17 @@ impl ScanShape {
         }
     }
 
-    pub(super) fn frontier(&self, request: &ScanRequest) -> Arc<Frontier> {
-        let bp = &request.blueprint;
+    pub(super) fn frontier(
+        &self,
+        request: &ScanRequest,
+        index: Option<Arc<dyn crate::plan::RegionIndex>>,
+    ) -> Arc<Frontier> {
+        let bp = request.blueprint();
         let reduction = bp.is_reduction();
         let mut context = RegionContext::default();
+        if let Some(index) = index {
+            context.offer_index(index, &self.root);
+        }
         if bp.needs_source_positions() {
             context.position = SourcePosition::root();
         }

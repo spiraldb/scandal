@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{
     BoundExpression, EvalCx, EvidenceCost, EvidenceSource, FieldId, FieldMask, FieldTable,
@@ -282,8 +282,8 @@ fn trial(
     };
     let plan = with_fallback(first, manifest);
     let filter = gt(root(), lit(0_u64)).bind(&ID)?;
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));
-    let scan = Scan::builder_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));
+    let scan = Scan::builder_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)?
         .with_options(ScanOptions::new().with_evidence_policy(policy))
         .with_row_limit(1)
         .start();
@@ -435,13 +435,13 @@ fn negative_probe_races_only_one_resident_filter_read() -> VortexResult<()> {
                     data,
                     evidence: Arc::new(PositiveIndex(index)),
                 });
-                let request = ScanRequest::new(Arc::new(blueprint));
+                let request = ScanSpec::new(Arc::new(blueprint));
                 let scan = Scan::builder_with_scheduler(
                     plan,
                     request,
                     Arc::clone(&io),
                     OrderMode::RowOrdered,
-                )
+                )?
                 .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive))
                 .start();
                 let task = drive(scan.worker(), io, index, page, 0, late, false);
@@ -469,10 +469,10 @@ fn a_resident_key_never_waits_for_an_optional_remote_index() -> VortexResult<()>
         });
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(Arc::new(Blueprint::project_all(&ID, Some(filter.clone())))),
+            ScanSpec::new(Arc::new(Blueprint::project_all(&ID, Some(filter.clone())))),
             Arc::clone(&io),
             OrderMode::Unordered,
-        );
+        )?;
         let trace = run_trace(
             host,
             drive(

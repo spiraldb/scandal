@@ -223,7 +223,7 @@ impl LazyNode for DuckDbLazyRowGroup {
         request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        if request.deletes.is_some() {
+        if request.deletes().is_some() {
             return Box::pin(async {
                 vortex_error::vortex_bail!(
                     "DuckDB lazy plans cannot apply an external file delete mask"
@@ -364,7 +364,7 @@ impl LazyNode for DuckDbLazyTable {
         request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        if request.deletes.is_some() {
+        if request.deletes().is_some() {
             return Box::pin(async {
                 vortex_error::vortex_bail!(
                     "DuckDB lazy plans cannot apply an external file delete mask"

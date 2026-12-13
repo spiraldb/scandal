@@ -10,7 +10,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use scandal::SegmentBudget;
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::LateMaterializationMode;
 use scandal::plan::{ListMapping, PartitionIndex, PartitionSource, Plan, RowIdLeaf, ScanQuery};
@@ -80,10 +80,10 @@ fn read_boundary(
     let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::new(IoScheduler::new(IoLimits::unlimited(), budget)),
         OrderMode::RowOrdered,
-    )
+    )?
     .with_session(session.clone())
     .with_late_materialization_mode(mode)
     .start();

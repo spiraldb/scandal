@@ -156,6 +156,7 @@ fn test_scan_parquet_and_vortex_with_projection_and_limit() {
             ScandalStatus::Ok
         );
 
+        scandal_table_free(tbl);
         let reader = RecordBatchStreamReader::try_new(ffi_stream).unwrap();
         assert_eq!(reader.schema().fields().len(), 2);
         let mut total_rows = 0usize;
@@ -165,8 +166,6 @@ fn test_scan_parquet_and_vortex_with_projection_and_limit() {
             total_rows += b.num_rows();
         }
         assert_eq!(total_rows, 50);
-
-        scandal_table_free(tbl);
     }
 
     scandal_runtime_free(rt);
@@ -382,6 +381,7 @@ fn test_probe_random_row_ids() {
         ScandalStatus::Ok
     );
 
+    scandal_table_free(tbl);
     let row_ids = [5u64, 42, 99];
     let mut ffi_arr = FFI_ArrowArray::empty();
     let mut ffi_schema = FFI_ArrowSchema::empty();
@@ -409,7 +409,6 @@ fn test_probe_random_row_ids() {
     assert_eq!(ids.values(), &[5, 42, 99]);
 
     scandal_probe_free(probe);
-    scandal_table_free(tbl);
     scandal_runtime_free(rt);
 }
 

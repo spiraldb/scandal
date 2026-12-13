@@ -24,7 +24,7 @@ impl Expansion {
         // Keep the schema that gave these masks their ordinals. A file
         // projection replaces it with its physical schema before opening.
         source.spec.table_dtype.get_or_insert_with(|| dtype.clone());
-        source.open = OpenPredicates::snapshot(&source.blueprint);
+        source.open = OpenPredicates::snapshot(&source.spec.blueprint, request.session());
         let query = source.root_demand(dtype);
         Self {
             source: Arc::new(source),
@@ -33,7 +33,7 @@ impl Expansion {
     }
 
     pub(crate) fn root_dtype<'a>(&'a self, physical: &'a DType) -> &'a DType {
-        self.source.table_dtype.as_ref().unwrap_or(physical)
+        self.source.spec.table_dtype.as_ref().unwrap_or(physical)
     }
 
     pub(crate) fn residual(&self, proofs: &ResidualConjuncts<'_>, restricted: bool) -> Region {

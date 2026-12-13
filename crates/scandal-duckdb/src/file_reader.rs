@@ -5,8 +5,14 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
+use crate::native_io::DuckDbIo;
+use crate::scan_request::FileRows;
+use crate::table_scan::file_spec;
 use futures::FutureExt;
 use object_store::registry::ObjectStoreRegistry;
+use scandal::format::ScanSpec;
+use scandal::plan::{LazyNode, Plan};
+use scandal::scan::{OrderMode, Scan};
 use url::Url;
 use vortex::array::ArrayRef;
 use vortex::array::VortexSessionExecute as _;
@@ -224,7 +230,8 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
             "pushed aggregate input schema changed after binding, replan the query"
         );
     }
-    if file.can_skip(&global.filter, global.layout_pruning)? {
+    // V3 submits the entire root. Only the legacy readers pre-prune here.
+    if !global.scan_v3 && file.can_skip(&global.filter, global.layout_pruning)? {
         // DuckDB releases a skipped file under the global lock. Here only the
         // file-local lock is held, so drop the scan state now.
         file.scan_state = None;
@@ -244,9 +251,8 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
         let metadata =
             vortex_file_node(&state.path, state.file.footer(), &*state.scan_file.segments)?;
         let rows = global.filter.file_rows(metadata.row_count());
-        let request = global.file_scan_request(global.max_threads, is_remote_path(&state.path));
-        let scan =
-            V3FileScan::try_new(metadata, &state.path, io, request, rows, global.max_threads)?;
+        let request = global.scan_spec(global.max_threads, is_remote_path(&state.path));
+        let scan = bind_reader_scan(metadata, &state.path, io, request, rows, global.max_threads)?;
         if state.v3.set(scan).is_err() {
             vortex_panic!("file initialized twice");
         }
@@ -289,6 +295,44 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
     file.total_splits = splits.len();
     file.splits = splits;
     Ok(false)
+}
+
+/// Translate DuckDB's per-reader selection into one physical root. Keep
+/// its object registration alive without planning any children here.
+pub(crate) fn bind_reader_scan(
+    metadata: Arc<dyn LazyNode>,
+    path: &str,
+    io: DuckDbIo,
+    spec: ScanSpec,
+    rows: FileRows,
+    max_threads: usize,
+) -> VortexResult<V3FileScan> {
+    let extent = metadata.row_count();
+    let (plan, spec, count) = match rows {
+        FileRows::All => (Plan::Lazy(metadata), spec, extent),
+        FileRows::Some(deletes) => {
+            let count = extent.saturating_sub(deletes.deleted().len());
+            (Plan::Lazy(metadata), spec.with_deletes(deletes), count)
+        }
+        FileRows::None => (
+            Plan::Empty {
+                dtype: metadata.dtype().clone(),
+            },
+            spec,
+            0,
+        ),
+    };
+    let registration = (count > 0).then(|| io.register_object(file_spec(path)));
+    let scan = Scan::builder_with_scheduler(
+        Arc::new(plan),
+        spec,
+        Arc::clone(io.scheduler()),
+        OrderMode::Unordered,
+    )?
+    .with_session(SESSION.clone())
+    .with_expected_workers(max_threads)
+    .start();
+    Ok(V3FileScan::new(scan, io, registration, count))
 }
 
 /// The V2 scan of the file's rows that the scan's row range and selection keep.

@@ -10,7 +10,7 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
 use crate::compile::Blueprint;
-use crate::format::{ScanNeeds, ScanRequest, ScanTuning};
+use crate::format::{ScanNeeds, ScanRequest, ScanSpec, ScanTuning};
 use crate::io::{IoLimits, IoScheduler};
 use crate::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
 
@@ -43,7 +43,7 @@ impl LazyNode for PrunedFile {
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.seen
             .lock()
-            .push((request.needs.clone(), request.tuning.clone()));
+            .push((request.needs().clone(), request.tuning().clone()));
         request.record_pruned(self.static_zones, self.dynamic_zones);
         ready(Ok(Arc::new(Plan::Empty {
             dtype: self.dtype.clone(),
@@ -75,11 +75,11 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
         target_morsel_rows: Some(64),
         ..ScanTuning::default()
     };
-    let request = ScanRequest::new(Arc::new(Blueprint::compile(&dtype, None, ColMask::all())?))
+    let request = ScanSpec::new(Arc::new(Blueprint::compile(&dtype, None, ColMask::all())?))
         .with_needs(needs.clone())
         .with_tuning(tuning.clone());
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let scan = Scan::open_with_scheduler(plan, request, scheduler, OrderMode::Unordered);
+    let scan = Scan::open_with_scheduler(plan, request, scheduler, OrderMode::Unordered)?;
 
     let mut worker = scan.worker();
     let mut rows = 0;

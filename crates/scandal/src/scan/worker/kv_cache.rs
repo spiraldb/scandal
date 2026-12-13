@@ -84,7 +84,7 @@ impl Worker {
     // A checked sum may hide intermediate overflow after a prefix. Only
     // the entire input can reuse its state without a concatenation proof.
     fn cacheable_result(&self, rows: Option<u64>, whole_input: bool) -> bool {
-        let bp = &self.planner.request.blueprint;
+        let bp = self.planner.request.blueprint();
         (!bp.is_aggregate() || self.planner.request.can_concatenate_all() || whole_input)
             && self
                 .reduction
@@ -135,7 +135,7 @@ impl Worker {
     /// (`row_idx_offset + row_range.start`), which varies with global scan position and therefore
     /// bypasses location-independent Tier-2 `ScanResult` caching.
     pub(super) fn emit_depends_on_global_row_idx(&self) -> bool {
-        self.planner.request.blueprint.emit.depends_on_row_idx()
+        self.planner.request.blueprint().emit.depends_on_row_idx()
     }
 
     /// Builds the unsatisfied static conjunct slice for Tier-2 `scan_result_key`, returning `None`
@@ -146,7 +146,14 @@ impl Worker {
         satisfaction: &[ConjunctSatisfaction],
     ) -> Option<Vec<BoundExpression>> {
         let mut out = Vec::new();
-        for (idx, conj) in self.planner.request.blueprint.conjuncts.iter().enumerate() {
+        for (idx, conj) in self
+            .planner
+            .request
+            .blueprint()
+            .conjuncts
+            .iter()
+            .enumerate()
+        {
             match satisfaction.get(idx) {
                 Some(ConjunctSatisfaction::All) => {}
                 Some(ConjunctSatisfaction::AllAtGen(_))
@@ -196,13 +203,13 @@ impl Worker {
         let root_dt = self
             .planner
             .request
-            .blueprint
+            .blueprint()
             .root_dtype()
             .unwrap_or_else(|| lazy.dtype());
         let Some(key) = CanonicalFingerprint::scan_result_key(
             &plan_id,
             &unsatisfied,
-            &self.planner.request.blueprint,
+            self.planner.request.blueprint(),
             root_dt,
         ) else {
             return Ok(false);
@@ -271,13 +278,13 @@ impl Worker {
         let root_dt = self
             .planner
             .request
-            .blueprint
+            .blueprint()
             .root_dtype()
             .unwrap_or_else(|| lazy.dtype());
         let key = CanonicalFingerprint::scan_result_key(
             &plan_id,
             &unsatisfied,
-            &self.planner.request.blueprint,
+            self.planner.request.blueprint(),
             root_dt,
         )?;
         let object_rtt_ns = self.resolve_object_rtt_ns(&plan_id, None);
@@ -339,13 +346,13 @@ impl Worker {
         let root_dt = self
             .planner
             .request
-            .blueprint
+            .blueprint()
             .root_dtype()
             .unwrap_or_else(|| state.lease.plan.dtype());
         let Some(key) = CanonicalFingerprint::scan_result_key(
             &plan_id,
             &unsatisfied,
-            &self.planner.request.blueprint,
+            self.planner.request.blueprint(),
             root_dt,
         ) else {
             return Ok(false);
@@ -419,12 +426,12 @@ impl Worker {
         let root_dt = self
             .planner
             .request
-            .blueprint
+            .blueprint()
             .root_dtype()
             .unwrap_or_else(|| state.lease.plan.dtype());
         let pred_key = CanonicalFingerprint::conjunct_key(
             &base_plan_id,
-            &self.planner.request.blueprint.conjuncts[c_idx].eval,
+            &self.planner.request.blueprint().conjuncts[c_idx].eval,
             root_dt,
         )?;
         let object_rtt_ns = self.resolve_object_rtt_ns(&base_plan_id, Some(&state.lease.plan));
@@ -477,12 +484,12 @@ impl Worker {
         let root_dt = self
             .planner
             .request
-            .blueprint
+            .blueprint()
             .root_dtype()
             .unwrap_or_else(|| state.lease.plan.dtype());
         let Some(pred_key) = CanonicalFingerprint::conjunct_key(
             &base_plan_id,
-            &self.planner.request.blueprint.conjuncts[c_idx].eval,
+            &self.planner.request.blueprint().conjuncts[c_idx].eval,
             root_dt,
         ) else {
             return Ok(false);
@@ -663,7 +670,7 @@ impl Worker {
     // A result key covers every measure for the entire selection. A typed
     // null is a partial state, but an absent slot leaves work to do.
     fn is_complete_aggregate_result(&self, partials: &[Option<Scalar>]) -> bool {
-        partials.len() == self.planner.request.blueprint.aggregates().len()
+        partials.len() == self.planner.request.blueprint().aggregates().len()
             && partials.iter().all(Option::is_some)
     }
 
@@ -672,11 +679,12 @@ impl Worker {
         position: &SourcePosition,
         bytes: ByteBuffer,
     ) -> VortexResult<bool> {
-        let requests = self.planner.request.blueprint.aggregates();
+        let requests = self.planner.request.blueprint().aggregates();
         let Some(dtypes) = ScanAggState::expected_partial_dtypes(requests) else {
             return Ok(false);
         };
-        let Ok(partials) = decode_aggregate_partials(bytes, &dtypes, &self.shared.session) else {
+        let Ok(partials) = decode_aggregate_partials(bytes, &dtypes, self.shared.request.session())
+        else {
             return Ok(false);
         };
         // Validate before folding even the first slot. A miss retries the
@@ -699,7 +707,7 @@ impl Worker {
         position: &SourcePosition,
         bytes: ByteBuffer,
     ) -> VortexResult<bool> {
-        if self.planner.request.blueprint.is_aggregate() {
+        if self.planner.request.blueprint().is_aggregate() {
             if !self.try_fold_cached_aggregate(&position.at_row(row_range.start), bytes)? {
                 return Ok(false);
             }
@@ -707,10 +715,10 @@ impl Worker {
             return Ok(true);
         }
 
-        let Some(expected_dt) = self.planner.request.blueprint.expected_output_dtype() else {
+        let Some(expected_dt) = self.planner.request.blueprint().expected_output_dtype() else {
             return Ok(false);
         };
-        let Ok(arr) = decode_array(bytes, &expected_dt, &self.shared.session) else {
+        let Ok(arr) = decode_array(bytes, &expected_dt, self.shared.request.session()) else {
             return Ok(false);
         };
         self.stage_folded_batch(row_range, None, arr)?;
@@ -722,7 +730,7 @@ impl Worker {
         state: &mut LeaseState,
         bytes: ByteBuffer,
     ) -> VortexResult<bool> {
-        if self.planner.request.blueprint.is_aggregate() {
+        if self.planner.request.blueprint().is_aggregate() {
             let position = state
                 .lease
                 .lease_evidence
@@ -741,10 +749,10 @@ impl Worker {
             return Ok(true);
         }
 
-        let Some(expected_dt) = self.planner.request.blueprint.expected_output_dtype() else {
+        let Some(expected_dt) = self.planner.request.blueprint().expected_output_dtype() else {
             return Ok(false);
         };
-        let Ok(arr) = decode_array(bytes, &expected_dt, &self.shared.session) else {
+        let Ok(arr) = decode_array(bytes, &expected_dt, self.shared.request.session()) else {
             return Ok(false);
         };
         let span_guard = state.span_guard.take();
@@ -804,7 +812,7 @@ impl Worker {
             has_version_token: meta.has_version_token,
         };
         let arr_cloned = arr.clone();
-        let session = self.shared.session.clone();
+        let session = self.shared.request.session().clone();
         let _ = kv.maybe_enqueue_write(&candidate, move || CacheWritePayload::Array {
             array: arr_cloned,
             session,
@@ -818,7 +826,7 @@ impl Worker {
         };
         match meta.key.namespace {
             CacheNamespace::AggregatePartial => {
-                let reqs = self.planner.request.blueprint.aggregates();
+                let reqs = self.planner.request.blueprint().aggregates();
                 let Ok(empty_state) = ScanAggState::try_new(reqs) else {
                     return;
                 };
@@ -828,7 +836,7 @@ impl Worker {
                 self.maybe_enqueue_agg_partials_cache(meta, partials, 0);
             }
             CacheNamespace::ScanResult => {
-                let empty_arr = match self.planner.request.blueprint.expected_output_dtype() {
+                let empty_arr = match self.planner.request.blueprint().expected_output_dtype() {
                     Some(dt) => match &dt {
                         vortex_array::dtype::DType::Struct(sf, nullability) => {
                             let mut cols = Vec::with_capacity(sf.nfields());
@@ -892,7 +900,7 @@ impl Worker {
         }
         let payload = CacheWritePayload::AggregatePartials {
             partials,
-            session: self.shared.session.clone(),
+            session: self.shared.request.session().clone(),
         };
         let candidate = CacheStoreCandidate {
             namespace: CacheNamespace::AggregatePartial,

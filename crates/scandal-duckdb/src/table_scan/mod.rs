@@ -24,6 +24,7 @@ use ::vortex::error::vortex_bail;
 use ::vortex::error::vortex_err;
 use ::vortex::scan::selection::Selection;
 use scandal::io::IoScheduler;
+use scandal::scan::OrderMode;
 
 pub(crate) use self::files::TableFiles;
 pub(crate) use self::files::file_spec;
@@ -171,7 +172,7 @@ pub(crate) fn table_scan_init_global(
         .max(1);
 
     ensure_whole_files(&global)?;
-    let request = global.file_scan_request(expected_workers, table.bind.is_remote);
+    let request = global.scan_spec(expected_workers, table.bind.is_remote);
     // Registration: each file's object maps to the file on DuckDB's `FileSystem` for the scan.
     let registered = table
         .paths
@@ -179,14 +180,20 @@ pub(crate) fn table_scan_init_global(
         .map(|path| io.register_object(file_spec(path)))
         .collect();
     let layout = table.table.layout(&table.paths)?;
-    let scan = V3TableScan::open(
-        &layout,
-        Arc::clone(&table.table),
-        registered,
-        io,
-        request,
-        expected_workers,
-    )?;
+    let plan = layout.plan(request, OrderMode::Unordered)?;
+    let mut builder = plan
+        .builder(Arc::clone(io.scheduler()))
+        .with_keep_opened(Arc::<TableFiles>::clone(&table.table))
+        .with_session(SESSION.clone());
+    if io.has_remote_objects() {
+        let budget = io.scheduler().limits().concurrency.max(1);
+        builder = builder.map_options(|options| {
+            options
+                .with_max_concurrent_lazy_scouts(budget.min(2))
+                .with_max_scan_lazy_scouts(budget)
+        });
+    }
+    let scan = V3TableScan::new(builder.start(), registered, io);
     Ok(TableGlobalState {
         global,
         scan,

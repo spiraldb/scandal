@@ -43,9 +43,9 @@ impl Worker {
 
     pub(super) fn start_filter_then_project(&mut self, state: LeaseState) -> VortexResult<()> {
         let order = self.bindings.ewma.ordered_conjuncts_with_priors(
-            self.planner.request.blueprint.conjuncts.len(),
+            self.planner.request.blueprint().conjuncts.len(),
             0,
-            &self.planner.request.blueprint.conjunct_priors,
+            &self.planner.request.blueprint().conjunct_priors,
         );
         let active_rows = state.lease.live_rows.clone();
         if order.len() > 1 && matches!(state.lease.plan.as_ref(), Plan::Struct { .. }) {
@@ -64,7 +64,7 @@ impl Worker {
         let Plan::Struct { .. } = plan.as_ref() else {
             return self.advance_filter_step(state, order, 0, active_rows, &ReadBuffers::empty());
         };
-        let bp = Arc::clone(&self.planner.request.blueprint);
+        let bp = Arc::clone(self.planner.request.blueprint());
         let mut io_candidates = Vec::new();
 
         // Pass 1: evaluate all in-memory zone maps synchronously (0 I/O, 0 task allocs).
@@ -139,7 +139,7 @@ impl Worker {
         if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
             return Ok(());
         }
-        let bp = Arc::clone(&self.planner.request.blueprint);
+        let bp = Arc::clone(self.planner.request.blueprint());
         let decode_cols = FieldDemand::payload(&bp, &state.lease);
 
         while step < order.len() {
@@ -450,7 +450,7 @@ impl Worker {
                         let val_rows = values_plan.dictionary_value_rows()?;
                         let mut val_reqs = Vec::new();
                         state.collect_reads(
-                            &self.planner.request.blueprint,
+                            self.planner.request.blueprint(),
                             &values_plan,
                             &val_rows,
                             &mut val_reqs,
@@ -530,7 +530,7 @@ impl Worker {
                         {
                             let field_plan_path = PlanPath::root_field(id.0);
                             state.collect_reads_at_plan_path(
-                                &self.planner.request.blueprint,
+                                self.planner.request.blueprint(),
                                 child,
                                 full_rs,
                                 child_masks,
@@ -566,7 +566,7 @@ impl Worker {
                     {
                         let field_plan_path = PlanPath::root_field(id.0);
                         state.collect_reads_at_plan_path(
-                            &self.planner.request.blueprint,
+                            self.planner.request.blueprint(),
                             child,
                             target_rows,
                             child_masks,
@@ -579,7 +579,7 @@ impl Worker {
                 if let Some(vp) = &root_validity_plan {
                     let val_plan_path = PlanPath::root_validity();
                     state.collect_reads_at_plan_path(
-                        &self.planner.request.blueprint,
+                        self.planner.request.blueprint(),
                         vp,
                         &eval_rows,
                         &[FieldMask::All],
@@ -630,7 +630,7 @@ impl Worker {
                     if !state.selection.col_cache.has(slot, target_rows)
                         && (!is_partial || !state.selection.col_cache.has(slot, &active_rows))
                         && state.has_ready_unresolved_lists_at_plan_path(
-                            &self.planner.request.blueprint,
+                            self.planner.request.blueprint(),
                             child,
                             target_rows,
                             child_masks,
@@ -646,7 +646,7 @@ impl Worker {
                 if !has_ready_list
                     && let Some(vp) = &root_validity_plan
                     && state.has_ready_unresolved_lists_at_plan_path(
-                        &self.planner.request.blueprint,
+                        self.planner.request.blueprint(),
                         vp,
                         &eval_rows,
                         &[FieldMask::All],
@@ -787,7 +787,7 @@ impl Worker {
         cached: CachedDictFilter,
         bufs: &ReadBuffers,
     ) -> VortexResult<()> {
-        let bp = Arc::clone(&self.planner.request.blueprint);
+        let bp = Arc::clone(self.planner.request.blueprint());
         let c_idx = order[step];
         let is_dyn = self
             .planner
@@ -834,14 +834,14 @@ impl Worker {
         }
         let mut codes_reqs = Vec::new();
         state.collect_reads(
-            &self.planner.request.blueprint,
+            self.planner.request.blueprint(),
             &codes_plan,
             &active_rows,
             &mut codes_reqs,
         )?;
         for val_plan in &ancestor_validities {
             state.collect_reads(
-                &self.planner.request.blueprint,
+                self.planner.request.blueprint(),
                 val_plan,
                 &active_rows,
                 &mut codes_reqs,
@@ -957,7 +957,7 @@ impl Worker {
         dict_codes: Option<(&Arc<Plan>, &[Arc<Plan>])>,
         reads: &mut ReadDependencies,
     ) -> bool {
-        if self.planner.request.blueprint.is_unnest()
+        if self.planner.request.blueprint().is_unnest()
             || reads.required().is_empty()
             || state.late_mat_recorded
         {
@@ -1048,7 +1048,7 @@ impl Worker {
             }
             let next_masks = masks_for_plan(
                 &state.lease.plan,
-                &self.planner.request.blueprint.conjuncts[next_c].filter_cols,
+                &self.planner.request.blueprint().conjuncts[next_c].filter_cols,
             );
             if ReadGoal::Decode.needs_stage(&state.lease.plan, &next_masks) {
                 if !state.late_mat_recorded {
@@ -1065,7 +1065,7 @@ impl Worker {
         // hops across multi-conjunct filters (`f0 -> f1 -> f2`) at negligible byte cost!
         let mut extra_filter_raw = Vec::new();
         let mut extra_payload_raw = Vec::new();
-        let blueprint = &self.planner.request.blueprint;
+        let blueprint = self.planner.request.blueprint();
         if let Some((codes_plan, ancestor_validities)) = dict_codes {
             ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
                 state.collect_reads(blueprint, codes_plan, active_rows, out)?;

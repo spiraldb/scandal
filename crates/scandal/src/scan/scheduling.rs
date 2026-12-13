@@ -166,7 +166,7 @@ impl EvidencePlan {
         // still yield while an unrelated index remains cold.
         let zones = self.zone_bytes.is_some();
         let cost = if zones {
-            Some(source.zone_stat_cost())
+            source.zone_stat_cost()
         } else if let Some(IndexProbe::Direct(predicate)) = &self.index {
             source.index_cost(predicate)
         } else {

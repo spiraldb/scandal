@@ -27,7 +27,7 @@ use crate::shared_pump::PartitionLease;
 use scandal::budget::{S3FifoStats, SegmentBudget};
 use scandal::cache::{CacheWriterGuard, ScanKvCache};
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::host::HostIoDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
@@ -186,7 +186,6 @@ pub struct ScanRuntime {
     kv_writer_guard: Option<CacheWriterGuard>,
     io_router: Arc<RuntimeIoRouter>,
     pump: Arc<SharedIoPump>,
-    sentinel_scan: Arc<Scan>,
     registrations: Registrations,
     io_limits: IoLimits,
 }
@@ -307,21 +306,20 @@ impl ScanRuntime {
     /// metadata/footer discovery even when sibling scan streams finish concurrently.
     #[must_use]
     pub fn acquire_io_guard(&self) -> RuntimeIoGuard {
-        let mut lease = self.pump.acquire_lease(Arc::clone(&self.sentinel_scan));
-        lease.mark_completed_cleanly();
-        RuntimeIoGuard { _lease: lease }
+        RuntimeIoGuard {
+            _lease: self.pump.acquire_activity(None),
+        }
     }
 
     /// Opens a [`Scan`] wired directly onto this runtime's shared [`IoScheduler`], [`SegmentBudget`],
     /// and optional [`ScanKvCache`].
-    #[must_use]
     pub fn open_scan(
         &self,
         plan: Arc<Plan>,
         blueprint: Arc<Blueprint>,
         order_mode: OrderMode,
-    ) -> Scan {
-        self.scan_builder(plan, blueprint, order_mode).start()
+    ) -> vortex_error::VortexResult<Scan> {
+        Ok(self.scan_builder(plan, blueprint, order_mode)?.start())
     }
 
     /// Configures a scan with this runtime's scheduler and optional cache.
@@ -330,17 +328,17 @@ impl ScanRuntime {
         plan: Arc<Plan>,
         blueprint: Arc<Blueprint>,
         order_mode: OrderMode,
-    ) -> ScanBuilder {
+    ) -> vortex_error::VortexResult<ScanBuilder> {
         let mut builder = Scan::builder_with_scheduler(
             plan,
-            ScanRequest::new(blueprint),
+            ScanSpec::new(blueprint),
             Arc::clone(&self.scheduler),
             order_mode,
-        );
+        )?;
         if let Some(kv) = &self.kv_cache {
             builder = builder.with_kv_cache(Arc::clone(kv));
         }
-        builder
+        Ok(builder)
     }
 
     /// Registers a local file onto the shared [`IoScheduler`] and `pread` [`RuntimeIoRouter`],

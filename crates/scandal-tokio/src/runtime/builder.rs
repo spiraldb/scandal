@@ -6,21 +6,16 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::runtime::Handle as TokioHandle;
-use vortex_array::dtype::DType;
 
 use crate::SharedIoPump;
 use crate::shared_pump::pump_runtime;
 use scandal::budget::{HostMemoryAccountant, S3FifoCache, SegmentBudget};
 use scandal::cache::ScanKvCache;
-use scandal::compile::Blueprint;
 use scandal::host::HostIoDriver;
 use scandal::io::{IoLimits, IoScheduler};
-use scandal::plan::Plan;
-use scandal::scan::{OrderMode, Scan};
 
 use super::router::RuntimeIoRouter;
 use super::{DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES, DEFAULT_RUNTIME_BUDGET_BYTES, ScanRuntime};
-use scandal::format::ScanRequest;
 
 #[derive(Clone, Debug)]
 struct BlockCacheConfig {
@@ -259,15 +254,6 @@ impl ScanRuntimeBuilder {
             self.tokio_handle,
         );
 
-        let empty_plan = Arc::new(Plan::Empty { dtype: DType::Null });
-        let empty_bp = Arc::new(Blueprint::project_all(&DType::Null, None));
-        let sentinel_scan = Arc::new(Scan::open_with_scheduler(
-            empty_plan,
-            ScanRequest::new(empty_bp),
-            Arc::clone(&scheduler),
-            OrderMode::Unordered,
-        ));
-
         let (block_cache, block_size_bytes) = match block_cache_pair {
             Some((c, b)) => (Some(c), Some(b)),
             None => (None, None),
@@ -282,7 +268,6 @@ impl ScanRuntimeBuilder {
             kv_writer_guard: writer_guard,
             io_router,
             pump,
-            sentinel_scan,
             registrations: Arc::new(Mutex::new(FxHashMap::default())),
             io_limits: self.io_limits,
         })

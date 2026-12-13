@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{FieldId, FieldMask, FieldMaskOps, FieldTable, Plan, and, col, gt, lit};
 use scandal::scan::{EvidenceAction, EvidenceEvent, EvidenceSkip, OrderMode, Scan, Step};
@@ -78,10 +78,10 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
     });
     let scan = Scan::open_with_scheduler(
         if at_root { indexed(table) } else { table },
-        ScanRequest::new(Arc::new(query)),
+        ScanSpec::new(Arc::new(query)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
-    );
+    )?;
     let mut worker = scan.worker();
     let dispatch = |target: ReadTarget| {
         let mut reads = Vec::new();
@@ -181,10 +181,10 @@ fn independent_field_probes_cannot_both_claim_the_same_speculative_slot() -> Vor
             row_count: 1,
             fields: Arc::new(Keys { dtype, children }),
         }),
-        ScanRequest::new(Arc::new(query)),
+        ScanSpec::new(Arc::new(query)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
-    )
+    )?
     .with_evidence_observer(move |event| {
         let _ = tx.send(event);
     })

@@ -145,7 +145,7 @@ impl OrcFile {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<FilePlan>> {
         // Stripes are not placed in file rows when planned, so outside deletes cannot be sliced.
-        if request.deletes.is_some() {
+        if request.deletes().is_some() {
             return async { vortex_bail!("ORC files cannot apply deletes from outside the file") }
                 .boxed();
         }

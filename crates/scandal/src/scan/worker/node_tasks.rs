@@ -25,6 +25,22 @@ impl Worker {
             .is_some_and(|root| Arc::ptr_eq(root, lazy))
     }
 
+    /// A resident directory is available before any projection. Its
+    /// descriptors must describe the same input as the parent.
+    pub(super) fn directory(node: &dyn LazyNode) -> VortexResult<Option<&Arc<Plan>>> {
+        let layout = node.file_layout();
+        if let Some(files) = layout
+            && files.dtype() != node.dtype()
+        {
+            vortex_bail!(
+                "directory changed its declared type from {} to {}",
+                node.dtype(),
+                files.dtype()
+            );
+        }
+        Ok(layout)
+    }
+
     pub(super) fn open_metadata(
         &self,
         lazy: Arc<dyn LazyNode>,
@@ -75,7 +91,19 @@ impl Worker {
             lazy,
             request,
             Arc::clone(&self.shared.io_scope),
-            |node, q, io_cx| node.expand(q, io_cx),
+            |node, q, io_cx| {
+                Box::pin(async move {
+                    let plan = node.expand(q, io_cx).await?;
+                    if !plan.is_proven_empty() && !q.accepts_expansion(node.dtype(), plan.dtype()) {
+                        vortex_bail!(
+                            "expanded root changed its declared type from {} to {}",
+                            node.dtype(),
+                            plan.dtype()
+                        );
+                    }
+                    Ok(plan)
+                })
+            },
         )
     }
 
@@ -190,7 +218,7 @@ impl Worker {
         let args = UnnestElemZonesTaskArgs {
             elem_rows,
             elem_conjuncts,
-            session: self.shared.session.clone(),
+            session: self.shared.request.session().clone(),
         };
         NodeTask::new_in_scope(
             elem_plan,

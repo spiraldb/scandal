@@ -13,30 +13,20 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use scandal::budget::SegmentBudget;
-use scandal::format::{Layout, PrunedZones, ScanRequest};
 use scandal::io::IoLimits;
-use scandal::plan::IoCx;
-use scandal::plan::LazyNode;
-use scandal::plan::Plan;
-use scandal::scan::OrderMode;
 use scandal::scan::Scan;
 use scandal::scan::ScanAggState;
-use scandal::scan::ScanOptions;
 use scandal::scan::Worker;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::error::VortexResult;
 
-use crate::SESSION;
 use crate::formats::release_thread_caches;
 use crate::native_io::DuckDbIo;
 use crate::native_io::Polled;
 use crate::native_io::RegisteredObject;
 use crate::native_io::Waiting;
 use crate::native_io::WorkerWaitState;
-use crate::scan_request::FileRows;
-use crate::table_scan::TableFiles;
-use crate::table_scan::file_spec;
 
 /// A joined V3 worker handle that releases its one-shot pending-claimer token on first step or
 /// drop so extra DuckDB threads stop joining as soon as all frontier units are covered.
@@ -121,7 +111,6 @@ pub(crate) struct V3FileScan {
     rows_emitted: AtomicU64,
     initial_unit_hint: usize,
     max_workers: usize,
-    has_lazy: bool,
     joined_workers: AtomicUsize,
     pending_claimers: Arc<AtomicUsize>,
     scout_expanded: AtomicBool,
@@ -135,133 +124,33 @@ impl Drop for V3FileScan {
 }
 
 impl V3FileScan {
-    /// Plans the file at `path`, whose format opened `metadata`, for `request` with the rows
-    /// `rows` keeps, and opens a [`Scan`] of it that reads through `io` with up to `max_threads`
-    /// DuckDB threads.
-    ///
-    /// The file is planned here, before any thread joins, so its parallelism is known up front;
-    /// only a scan its metadata answers alone stays lazy.
-    pub(crate) fn try_new(
-        metadata: Arc<dyn LazyNode>,
-        path: &str,
+    /// DuckDB asks for worker admission before the first poll. The scan
+    /// supplies an initial estimate and reports actual ready work thereafter.
+    pub(crate) fn new(
+        scan: Scan,
         io: DuckDbIo,
-        request: ScanRequest,
-        rows: FileRows,
-        max_threads: usize,
-    ) -> VortexResult<Self> {
-        let file_rows = metadata.row_count();
-        let (request, total_rows) = match rows {
-            FileRows::All => (request, file_rows),
-            FileRows::Some(deletes) => {
-                let kept = file_rows.saturating_sub(deletes.deleted().len());
-                (request.with_deletes(deletes), kept)
-            }
-            FileRows::None => {
-                let empty_plan = Arc::new(Plan::Empty {
-                    dtype: metadata.dtype().clone(),
-                });
-                return Ok(Self::finished(empty_plan, &request, io));
-            }
-        };
-        let registered_object = io.register_object(file_spec(path));
-        // The zones the file prunes as it is planned here count in the scan's telemetry, with
-        // those any node it leaves lazy prunes later.
-        let request = Arc::new(request.with_pruned(Arc::new(PrunedZones::default())));
-        // The file is planned now, unless the scan folds it from its metadata alone.
-        let (plan, request) = if request.folds_from(metadata.as_ref()) {
-            (Arc::new(Plan::Lazy(metadata)), request)
-        } else {
-            let scheduler = Arc::clone(io.scheduler());
-            let scope = scheduler.scope();
-            let mut session = scope.session();
-            let mut cx = IoCx::new(&scope, &mut session);
-            let expanded = io.block_on(metadata.expand(&request, &mut cx))?;
-            (
-                expanded,
-                Arc::new(Arc::unwrap_or_clone(request).after_file_expansion()),
-            )
-        };
-
-        let max_workers = max_threads.max(1);
-        let has_lazy = plan.has_lazy_nodes();
-        let initial_unit_hint = if total_rows == 0 {
-            0
-        } else {
-            plan.work_units().max(1)
-        };
-        let expected_workers = if has_lazy {
-            max_workers
-        } else {
-            initial_unit_hint.min(max_workers).max(1)
-        };
-        let scout_expanded = !has_lazy && (plan.starts_fanned_out() || initial_unit_hint <= 1);
-
-        let scan = Arc::new(
-            Scan::builder_with_scheduler(
-                plan,
-                request,
-                Arc::clone(io.scheduler()),
-                OrderMode::Unordered,
-            )
-            .with_session(SESSION.clone())
-            .with_expected_workers(expected_workers)
-            .start(),
-        );
-        Ok(Self {
-            scan,
+        registered_object: Option<RegisteredObject>,
+        total_rows: u64,
+    ) -> Self {
+        let initial_unit_hint = scan.initial_work_units();
+        let max_workers = scan.expected_workers();
+        Self {
+            scan: Arc::new(scan),
             io,
-            _registered_object: Some(registered_object),
+            _registered_object: registered_object,
             total_rows,
             rows_emitted: AtomicU64::new(0),
             initial_unit_hint,
             max_workers,
-            has_lazy,
             joined_workers: AtomicUsize::new(0),
             pending_claimers: Arc::new(AtomicUsize::new(0)),
-            scout_expanded: AtomicBool::new(scout_expanded),
+            scout_expanded: AtomicBool::new(false),
             exhausted: AtomicBool::new(total_rows == 0),
-        })
-    }
-
-    /// A scan of `plan`, which has no rows.
-    fn finished(plan: Arc<Plan>, request: &ScanRequest, io: DuckDbIo) -> Self {
-        let scan = Arc::new(
-            Scan::builder_with_scheduler(
-                plan,
-                request.clone(),
-                Arc::clone(io.scheduler()),
-                OrderMode::Unordered,
-            )
-            .with_session(SESSION.clone())
-            .with_expected_workers(1)
-            .start(),
-        );
-        Self {
-            scan,
-            io,
-            _registered_object: None,
-            total_rows: 0,
-            rows_emitted: AtomicU64::new(0),
-            initial_unit_hint: 0,
-            max_workers: 1,
-            has_lazy: false,
-            joined_workers: AtomicUsize::new(0),
-            pending_claimers: Arc::new(AtomicUsize::new(0)),
-            scout_expanded: AtomicBool::new(true),
-            exhausted: AtomicBool::new(true),
         }
     }
 
-    /// Joins a new work-stealing worker to this file while work remains.
-    ///
-    /// When a filter or aggregate wraps the file's multi-chunk plan in `Plan::Indexed` or
-    /// `Plan::Deleted`, `Scan::unclaimed_work()` starts at `1` (the unexpanded root scout) and
-    /// drops to `0` while Thread 0 reads zone maps. Allow up to `min(initial_unit_hint, max_workers)`
-    /// workers to join while `!scan.is_exhausted()` so `reader_try_initialize_scan` never
-    /// prematurely retires the file; single-morsel non-lazy files (`initial_unit_hint == 1`)
-    /// remain capped at 1 worker, while `Plan::Lazy` plans lift their cap to `max_workers` as soon
-    /// as expansion exposes more than 1 unclaimed work unit. Once expanded, extra threads stop
-    /// joining as soon as `pending_claimers` covers `unclaimed_work()`.
+    /// Admit workers against the estimate during discovery, then against
+    /// available work less claims that have not yet reached their first poll.
     pub(crate) fn try_join_worker(&self) -> Option<V3WorkerHandle> {
         if self.exhausted.load(Ordering::Acquire) {
             return None;
@@ -275,7 +164,7 @@ impl V3FileScan {
         }
 
         let expanded = self.scout_expanded.load(Ordering::Acquire);
-        let worker_cap = if self.has_lazy && expanded {
+        let worker_cap = if expanded {
             self.max_workers
         } else {
             self.initial_unit_hint.min(self.max_workers)
@@ -323,7 +212,7 @@ impl V3FileScan {
 
         Some(V3WorkerHandle {
             worker: self.scan.worker(),
-            exec_ctx: ExecutionCtx::new(SESSION.clone()),
+            exec_ctx: ExecutionCtx::new(self.scan.session().clone()),
             wait_state: WorkerWaitState::default(),
             pending_claim: Some(Arc::clone(&self.pending_claimers)),
         })
@@ -391,43 +280,11 @@ impl Drop for V3TableScan {
 }
 
 impl V3TableScan {
-    /// Bind the query and attach DuckDB's metadata cache to this execution.
-    /// Workers open deferred files on demand through `io`.
-    pub(crate) fn open(
-        layout: &Layout,
-        cache: Arc<TableFiles>,
-        registered_objects: Vec<RegisteredObject>,
-        io: DuckDbIo,
-        request: ScanRequest,
-        expected_workers: usize,
-    ) -> VortexResult<Self> {
-        let plan = layout.plan(request, OrderMode::Unordered)?;
-        let initial_units = layout.root().work_units().max(1);
-        // Local reads run inline. Remote directory runs share the host's allowance,
-        // so a worker can overlap two opens even when other workers are idle.
-        let mut options = ScanOptions::new();
-        if io.has_remote_objects() {
-            let budget = io.scheduler().limits().concurrency.max(1);
-            if layout.file_count() > 1 {
-                options = options
-                    .with_max_concurrent_lazy_scouts(budget.min(2))
-                    .with_max_scan_lazy_scouts(budget);
-            } else {
-                options = options.with_max_concurrent_lazy_scouts(
-                    (budget / expected_workers.max(1)).clamp(1, 2),
-                );
-            }
-        }
-        let scan = Arc::new(
-            plan.builder(Arc::clone(io.scheduler()))
-                .with_keep_opened(cache)
-                .with_options(options)
-                .with_session(SESSION.clone())
-                .with_expected_workers(expected_workers.max(1))
-                .start(),
-        );
-        Ok(Self {
-            scan,
+    /// Hold the resources that must outlive all worker handles.
+    pub(crate) fn new(scan: Scan, registered_objects: Vec<RegisteredObject>, io: DuckDbIo) -> Self {
+        let initial_units = scan.initial_work_units().max(1);
+        Self {
+            scan: Arc::new(scan),
             io,
             _registered_objects: registered_objects,
             initial_units,
@@ -435,14 +292,14 @@ impl V3TableScan {
             completed_batches: AtomicUsize::new(0),
             max_progress_bps: AtomicUsize::new(0),
             exhausted: AtomicBool::new(false),
-        })
+        }
     }
 
     /// Creates a new work-stealing [`V3TableWorker`] attached to this table-wide scan.
     pub(crate) fn worker(&self) -> V3TableWorker {
         V3TableWorker {
             worker: self.scan.worker(),
-            exec_ctx: ExecutionCtx::new(SESSION.clone()),
+            exec_ctx: ExecutionCtx::new(self.scan.session().clone()),
             wait_state: WorkerWaitState::default(),
         }
     }
@@ -509,7 +366,7 @@ mod tests {
     use std::thread;
 
     use scandal::compile::Blueprint;
-    use scandal::format::ScanRequest;
+    use scandal::format::ScanSpec;
     use scandal::format::ScanTuning;
     use scandal::io::ByteRead;
     use scandal::io::IoLimits;
@@ -543,6 +400,7 @@ mod tests {
     use super::is_remote_path;
     use crate::RUNTIME;
     use crate::SESSION;
+    use crate::file_reader::bind_reader_scan;
     use crate::formats::ScandalFormat;
     use crate::formats::vortex_file_node;
     use crate::native_io::DuckDbIo;
@@ -617,10 +475,10 @@ mod tests {
         filter: Option<BoundExpression>,
         projection: BoundExpression,
         workers: usize,
-    ) -> ScanRequest {
+    ) -> ScanSpec {
         let blueprint =
             Blueprint::compile_emit_with_session(filter, Emit::Project(projection), &SESSION);
-        ScanRequest::new(Arc::new(blueprint)).with_tuning(ScanTuning {
+        ScanSpec::new(Arc::new(blueprint)).with_tuning(ScanTuning {
             expected_workers: workers,
             ..ScanTuning::default()
         })
@@ -636,7 +494,7 @@ mod tests {
         let projection =
             optimize_and_bind(pack([("a", col("a"))], dtype.nullability()), &dtype).unwrap();
         let multi_scan = |workers| {
-            V3FileScan::try_new(
+            bind_reader_scan(
                 vortex_file_node(
                     &multi_path,
                     multi_file.footer(),
@@ -719,7 +577,7 @@ mod tests {
         // A single-morsel tiny file (`1_000` rows) must remain capped at 1 worker.
         let (tiny_tmp, tiny_file) = write_test_file(1_000);
         let tiny_path = tiny_tmp.path().to_string_lossy().into_owned();
-        let tiny_v3 = V3FileScan::try_new(
+        let tiny_v3 = bind_reader_scan(
             vortex_file_node(
                 &tiny_path,
                 tiny_file.footer(),
@@ -778,8 +636,17 @@ mod tests {
         let layout = table.layout(&paths).unwrap();
         assert_eq!(layout.dtype(), &dtype);
         assert!(!layout.root().has_exact_row_count());
-        let table_scan =
-            V3TableScan::open(&layout, Arc::clone(&table), registered, io, request, 4).unwrap();
+        let table_scan = V3TableScan::new(
+            layout
+                .plan(request, OrderMode::Unordered)
+                .unwrap()
+                .builder(Arc::clone(io.scheduler()))
+                .with_keep_opened(Arc::<TableFiles>::clone(&table))
+                .with_session(SESSION.clone())
+                .start(),
+            registered,
+            io,
+        );
 
         let mut worker = table_scan.worker();
         let mut prev_progress = table_scan.progress();
@@ -879,7 +746,7 @@ mod tests {
 
         // 1. Dropping `V3FileScan` must unregister its `ObjectId` from the shared `IoScheduler`.
         let io = test_duckdb_io(4);
-        let v3_scan = V3FileScan::try_new(
+        let v3_scan = bind_reader_scan(
             vortex_file_node(&path, file.footer(), &*file.scan_file().segments).unwrap(),
             &path,
             io.clone(),
@@ -914,6 +781,7 @@ mod tests {
                 Arc::clone(lazy_io.scheduler()),
                 OrderMode::Unordered,
             )
+            .unwrap()
             .with_session(SESSION.clone())
             .with_expected_workers(4)
             .start(),
@@ -926,7 +794,6 @@ mod tests {
             rows_emitted: AtomicU64::new(0),
             initial_unit_hint: 1,
             max_workers: 4,
-            has_lazy: true,
             joined_workers: AtomicUsize::new(0),
             pending_claimers: Arc::new(AtomicUsize::new(0)),
             scout_expanded: AtomicBool::new(false),

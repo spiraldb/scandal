@@ -58,6 +58,10 @@ impl Worker {
         }
 
         loop {
+            state.lease.lease_evidence.bind_index(
+                &mut state.lease.plan,
+                self.planner.request.deletes().is_some(),
+            );
             let cur_plan = Arc::clone(&state.lease.plan);
             if !state.lease.row_range.is_empty() && cur_plan.is_proven_empty() {
                 self.prune_lease(state);
@@ -136,8 +140,8 @@ impl Worker {
                         self.prune_lease(state);
                         return Ok(());
                     }
-                    if !(self.planner.request.deletes.is_some() && self.is_lazy_root(lazy))
-                        && let Some(files) = lazy.file_layout()
+                    if !(self.planner.request.deletes().is_some() && self.is_lazy_root(lazy))
+                        && let Some(files) = Self::directory(lazy.as_ref())?
                     {
                         files.check_extent(lazy.row_count())?;
                         state.lease.plan = Arc::clone(files);
@@ -162,6 +166,7 @@ impl Worker {
                             true,
                             &state.lease.lease_evidence.aggregates,
                         );
+                        state.lease.lease_evidence.descend_index(seq, 0);
                         state.lease.plan = seq.materialize(0, Some(&runtime_query))?;
                         continue;
                     }
@@ -207,9 +212,16 @@ impl Worker {
             return Ok(());
         }
         if !self.shared.output.has_row_limit()
-            && !self.planner.request.blueprint.uses_zone_aggregates()
+            && !self.planner.request.blueprint().uses_zone_aggregates()
         {
-            for (c_idx, conj) in self.planner.request.blueprint.conjuncts.iter().enumerate() {
+            for (c_idx, conj) in self
+                .planner
+                .request
+                .blueprint()
+                .conjuncts
+                .iter()
+                .enumerate()
+            {
                 if conj.is_advisory_dynamic()
                     && state.satisfaction.get(c_idx).is_none_or(|s| !s.is_all())
                 {

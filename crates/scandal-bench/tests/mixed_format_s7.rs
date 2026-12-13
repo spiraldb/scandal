@@ -22,7 +22,7 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use scandal::compile::Blueprint;
 use scandal::compile::ZoneStats;
-use scandal::format::{ScanRequest, ScanTuning};
+use scandal::format::{ScanSpec, ScanTuning};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -330,10 +330,11 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         Plan::from_partitions(struct_dtype, vec![vx_plan, pq_plan, ice_plan, orc_plan]);
     let scan = Scan::open_with_scheduler(
         combined_plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
-    );
+    )
+    .expect("valid scan");
     let mut w = scan.worker();
     let mut collected = Vec::new();
     let mut ctx = ExecutionCtx::new(session);
@@ -414,10 +415,11 @@ fn s3_nullable_vortex_struct_validity_propagation() {
     let bp = Arc::new(Blueprint::project_all(vx_plan.dtype(), None));
     let scan = Scan::open_with_scheduler(
         vx_plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
-    );
+    )
+    .expect("valid scan");
     let mut w = scan.worker();
     let mut ctx = ExecutionCtx::new(session);
     let mut batches = Vec::new();

@@ -297,8 +297,15 @@ impl SharedIoPump {
     /// Acquires an RAII [`PartitionLease`] for one sibling partition stream.
     #[must_use]
     pub(crate) fn acquire_lease(self: &Arc<Self>, scan: Arc<Scan>) -> PartitionLease {
+        self.acquire_activity(Some(scan))
+    }
+
+    /// Metadata discovery keeps the pump alive without claiming a scan.
+    pub(crate) fn acquire_activity(self: &Arc<Self>, scan: Option<Arc<Scan>>) -> PartitionLease {
         let mut bg = self.bg.lock();
-        *bg.scan_leases.entry(Arc::as_ptr(&scan).addr()).or_default() += 1;
+        if let Some(owner) = &scan {
+            *bg.scan_leases.entry(Arc::as_ptr(owner).addr()).or_default() += 1;
+        }
         self.telemetry
             .active_partitions
             .fetch_add(1, Ordering::AcqRel);
@@ -837,7 +844,7 @@ async fn run_pump_loop(
 /// share this pump without participating in this scan's cancellation decision.
 pub(crate) struct PartitionLease {
     pump: Arc<SharedIoPump>,
-    scan: Arc<Scan>,
+    scan: Option<Arc<Scan>>,
     completed_cleanly: bool,
     released: bool,
 }
@@ -853,26 +860,30 @@ impl PartitionLease {
         }
         self.released = true;
         let mut bg = self.pump.bg.lock();
-        let key = Arc::as_ptr(&self.scan).addr();
-        let last_for_scan = match bg.scan_leases.entry(key) {
-            Entry::Occupied(mut entry) if *entry.get() > 1 => {
-                *entry.get_mut() -= 1;
-                false
+        let last_for_scan = self.scan.as_ref().is_some_and(|scan| {
+            match bg.scan_leases.entry(Arc::as_ptr(scan).addr()) {
+                Entry::Occupied(mut entry) if *entry.get() > 1 => {
+                    *entry.get_mut() -= 1;
+                    false
+                }
+                Entry::Occupied(entry) => {
+                    entry.remove();
+                    true
+                }
+                Entry::Vacant(_) => unreachable!("released an unregistered lease"),
             }
-            Entry::Occupied(entry) => {
-                entry.remove();
-                true
-            }
-            Entry::Vacant(_) => unreachable!("released an unregistered lease"),
-        };
+        });
         let prev = self
             .pump
             .telemetry
             .active_partitions
             .fetch_sub(1, Ordering::AcqRel);
         drop(bg);
-        if last_for_scan && !self.completed_cleanly {
-            self.scan.cancel();
+        if last_for_scan
+            && !self.completed_cleanly
+            && let Some(scan) = &self.scan
+        {
+            scan.cancel();
         }
         if prev == 1 {
             self.pump.active_notify.load().notify_one();
@@ -909,7 +920,7 @@ mod tests {
     use crate::SharedIoPump;
     use scandal::budget::SegmentBudget;
     use scandal::compile::Blueprint;
-    use scandal::format::ScanRequest;
+    use scandal::format::ScanSpec;
     use scandal::host::{HostIoDriver, MemoryObjectDriver};
     use scandal::io::{
         ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead,
@@ -949,13 +960,14 @@ mod tests {
         }
     }
 
-    fn scan_on(scheduler: &Arc<IoScheduler>) -> Arc<Scan> {
-        Arc::new(Scan::open_with_scheduler(
+    fn scan_on(scheduler: &Arc<IoScheduler>) -> VortexResult<Arc<Scan>> {
+        Scan::open_with_scheduler(
             ConstantLeaf::null(DType::Null, 1).into_plan(),
-            ScanRequest::new(Arc::new(Blueprint::project_all(&DType::Null, None))),
+            ScanSpec::new(Arc::new(Blueprint::project_all(&DType::Null, None))),
             Arc::clone(scheduler),
             OrderMode::Unordered,
-        ))
+        )
+        .map(Arc::new)
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1026,7 +1038,7 @@ mod tests {
                 let scope = scheduler.scope();
                 let mut session = scope.session();
                 first.block_on(async {
-                    let _lease = pump.acquire_lease(scan_on(&scheduler));
+                    let _lease = pump.acquire_lease(scan_on(&scheduler)?);
                     let _ = session.submit(
                         ReadTarget::new(object, ByteRead::range(0, 64)),
                         IoIntent::Fetch(Priority::Demand),
@@ -1043,7 +1055,7 @@ mod tests {
                 // The first runtime will never be driven again. Keep the live
                 // demand and finish its read from an independent runtime.
                 runtime()?.block_on(async {
-                    let _lease = pump.acquire_lease(scan_on(&scheduler));
+                    let _lease = pump.acquire_lease(scan_on(&scheduler)?);
                     pump.kick();
                     driver.finish.notify_one();
                     let mut completions = Vec::new();
@@ -1072,7 +1084,7 @@ mod tests {
     fn cancelled_generation_before_first_poll_does_not_absorb_the_next_kick() -> VortexResult<()> {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let pump = SharedIoPump::new(Arc::clone(&scheduler), Arc::new(GatedDriver::default()));
-        let _lease = pump.acquire_lease(scan_on(&scheduler));
+        let _lease = pump.acquire_lease(scan_on(&scheduler)?);
         let rt = TokioBuilder::new_current_thread()
             .build()
             .map_err(|e| vortex_err!("tokio runtime: {e}"))?;
@@ -1107,7 +1119,7 @@ mod tests {
                 session
             };
 
-            let first = pump.acquire_lease(scan_on(&scheduler));
+            let first = pump.acquire_lease(scan_on(&scheduler)?);
             // Run the orphan sweep on the test thread for a deterministic
             // release + rejoin sequence before the sweep gets another turn.
             pump.start_on(&tokio::runtime::Handle::current());
@@ -1121,7 +1133,7 @@ mod tests {
             drop(first_session);
             drop(first_scope);
             drop(first);
-            let second = pump.acquire_lease(scan_on(&scheduler));
+            let second = pump.acquire_lease(scan_on(&scheduler)?);
             let second_scope = scheduler.scope();
             let mut session = issue(&second_scope);
             driver.finish.notify_one();
@@ -1145,10 +1157,11 @@ mod tests {
 
             // Start another read, then release its final scope after both
             // leases have departed. The driver will never complete it itself.
-            let scan = scan_on(&scheduler);
+            let scan = scan_on(&scheduler)?;
             let lease = pump.acquire_lease(Arc::clone(&scan));
             let sibling = pump.acquire_lease(Arc::clone(&scan));
-            let unrelated = pump.acquire_lease(scan_on(&scheduler));
+            let unrelated = pump.acquire_lease(scan_on(&scheduler)?);
+            let metadata = pump.acquire_activity(None);
             let scope = scheduler.scope();
             let _session = issue(&scope);
             timeout(Duration::from_secs(2), driver.started.notified())
@@ -1159,6 +1172,8 @@ mod tests {
             drop(sibling);
             assert!(scan.is_cancelled());
             drop(unrelated);
+            assert_eq!(pump.active_partitions(), 1);
+            drop(metadata);
             tokio::task::yield_now().await;
             assert_eq!(scheduler.in_flight_reads(), 1);
             drop(scope);

@@ -11,6 +11,32 @@ use crate::compile::QueryMasks;
 use crate::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, SchemaProjection};
 
 impl ScanRequest {
+    /// An expansion preserves its declared schema, including the ordinals of
+    /// omitted fields. A format may replace an undemanded column with Null.
+    #[must_use]
+    pub fn accepts_expansion(&self, declared: &DType, expanded: &DType) -> bool {
+        if expanded == declared {
+            return true;
+        }
+        let (DType::Struct(input, nulls), DType::Struct(output, actual)) = (declared, expanded)
+        else {
+            return false;
+        };
+        if actual != nulls || input.names() != output.names() {
+            return false;
+        }
+        let columns = self.physical_columns();
+        input
+            .fields()
+            .zip(output.fields())
+            .enumerate()
+            .all(|(i, (before, after))| {
+                before == after
+                    || (matches!(after, DType::Null)
+                        && !columns.contains_in_dtype(FieldId(i), declared))
+            })
+    }
+
     /// Expand an opened file as rows of the declared table. This is the
     /// boundary for directories and table formats with per-file schemas.
     /// A rejected schema cannot supply even a metadata-only answer.
@@ -48,9 +74,9 @@ impl ScanRequest {
     pub fn physical_columns(&self) -> ColMask {
         match &self.region {
             Some(view) => {
-                QueryMasks::masks_to_col_mask(view.field_masks(), self.table_dtype.as_ref())
+                QueryMasks::masks_to_col_mask(view.field_masks(), self.spec.table_dtype.as_ref())
             }
-            _ => self.blueprint.masks().total_cols.clone(),
+            _ => self.spec.blueprint.masks().total_cols.clone(),
         }
     }
 
@@ -61,7 +87,8 @@ impl ScanRequest {
         projection: &SchemaProjection,
     ) -> VortexResult<Self> {
         let query = self.query_for(table);
-        let mut child = self.clone().with_materialized_fields();
+        let mut child = self.clone();
+        child.spec.require_field_tables = true;
         let ids = |columns: &mut Vec<FieldId>| {
             *columns = columns
                 .iter()

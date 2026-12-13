@@ -13,6 +13,7 @@ use arrow_select::concat::concat_batches;
 use scandal::host::HostIoDriver;
 use scandal::io::IoScheduler;
 use scandal::{ColMask, PointProbeProgress, Probe, ProbeWave};
+use scandal_tokio::runtime::ObjectLease;
 use vortex::VortexSessionDefault;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::ExecuteArrowExt;
@@ -32,6 +33,7 @@ pub struct ScandalProbe {
     schema: SchemaRef,
     col_perm: Vec<usize>,
     is_identity_perm: bool,
+    _route: ObjectLease,
 }
 
 /// Opens a `Probe::Random` handle on `table` with optional column projection.
@@ -70,20 +72,27 @@ pub extern "C" fn scandal_probe_open(
         let rt = unsafe { &*runtime };
         // SAFETY: `table` is non-null and valid.
         let tbl = unsafe { &*table };
+        let route = tbl.bind(rt)?;
         // SAFETY: `projected_cols` and `num_cols` are validated inside `parse_projection`.
         let parsed = unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
         let proj = parsed.col_mask.unwrap_or_else(ColMask::all);
 
         let scheduler = Arc::clone(rt.inner.scheduler());
-        let probe = Probe::open(Arc::clone(&tbl.plan), proj, Arc::clone(&scheduler));
+        let session = VortexSession::default();
+        let probe = Probe::open(
+            tbl.probe_plan(proj.clone(), &session)?,
+            proj,
+            Arc::clone(&scheduler),
+        );
         let handle = ScandalProbe {
             probe,
             scheduler,
             io_driver: rt.io_driver(),
-            session: VortexSession::default(),
+            session,
             schema: parsed.projected_schema,
             col_perm: parsed.col_perm,
             is_identity_perm: parsed.is_identity_perm,
+            _route: route,
         };
         // SAFETY: `out_probe` was checked non-null.
         unsafe { *out_probe = Box::into_raw(Box::new(handle)) };

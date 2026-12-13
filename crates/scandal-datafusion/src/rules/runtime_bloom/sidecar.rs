@@ -5,22 +5,15 @@ use datafusion::common::{DataFusionError, Result as DFResult};
 use futures::future::BoxFuture;
 use parquet::bloom_filter::Sbbf;
 use rustc_hash::FxHashMap;
-use scandal::ScanQuery;
 use scandal::compile::MembershipClause;
-use scandal::compile::evidence::ZoneFacts;
 use scandal::format::IndexProbeCounters;
 use scandal::plan::{
-    AggRequest, AggregateFnRef, BoundExpression, EvidenceCost, EvidenceSource, FieldId,
-    IndexEvidence, IoCx, PartitionIndex, PartitionSource, Plan, RowSequence, RowSet, ZoneBounds,
-    ZoneSelection, ZoneStatRequest,
+    BoundExpression, EvidenceCost, EvidenceSource, FieldId, IndexEvidence, IoCx, RegionIndex,
+    RowSet, ZoneBounds,
 };
-use std::convert::Infallible;
 use std::ops::Range;
 use std::sync::Arc;
-use vortex::mask::Mask;
-use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 mod values;
@@ -278,229 +271,46 @@ impl BoundSidecar {
             })
             .collect()
     }
+}
 
-    pub(crate) fn attach(self: &Arc<Self>, plan: Arc<Plan>, rows: &Range<u64>) -> Arc<Plan> {
-        // A part that planned fewer rows has lost the table coordinates needed here.
-        if plan.row_domain().exact_count() != Some(rows.end - rows.start)
-            || !self.index.has_filters_over(rows.clone())
-        {
-            return plan;
+impl RegionIndex for BoundSidecar {
+    fn bind(self: Arc<Self>, rows: Range<u64>) -> Option<Arc<dyn EvidenceSource>> {
+        if rows.is_empty() || !self.index.has_filters_over(rows.clone()) {
+            return None;
         }
-        self.wrap(&plan, rows.start)
-    }
-
-    /// `plan`, placed at the table's row `first_row`, its pieces wrapped.
-    fn wrap(self: &Arc<Self>, plan: &Arc<Plan>, first_row: u64) -> Arc<Plan> {
-        let Ok(wrapped) = plan
-            .map_pieces(|piece, at| Ok::<_, Infallible>(self.wrap_piece(piece, first_row + at)));
-        wrapped
-    }
-
-    fn wrap_piece(self: &Arc<Self>, piece: Arc<Plan>, first_row: u64) -> Arc<Plan> {
-        match piece.as_ref() {
-            Plan::RowSequence(RowSequence::OnDemand(seq)) => {
-                Plan::from_partition_source(Arc::new(VortexBloomSequence {
-                    inner: Arc::clone(seq),
-                    first_row,
-                    bloom: Arc::clone(self),
-                }))
-            }
-            Plan::Deleted { data, deletes } => Arc::new(Plan::Deleted {
-                data: self.wrap(data, first_row),
-                deletes: Arc::clone(deletes),
-            }),
-            Plan::Indexed { data, evidence } => Arc::new(Plan::Indexed {
-                data: Arc::clone(data),
-                evidence: Arc::new(self.evidence(
-                    Some(Arc::clone(evidence)),
-                    evidence.zone_bounds(),
-                    first_row..first_row + data.row_count(),
-                )),
-            }),
-            Plan::Struct { row_count, .. } => {
-                let bounds = ZoneBounds::Fixed {
-                    zone_len: self.index.zone_rows,
-                    row_count: *row_count,
-                };
-                let rows = first_row..first_row + row_count;
-                Arc::new(Plan::Indexed {
-                    evidence: Arc::new(self.evidence(None, bounds, rows)),
-                    data: piece,
-                })
-            }
-            _ => piece,
-        }
-    }
-
-    fn evidence(
-        self: &Arc<Self>,
-        inner: Option<Arc<dyn EvidenceSource>>,
-        fallback_bounds: ZoneBounds,
-        rows: Range<u64>,
-    ) -> VortexBloomEvidenceSource {
-        VortexBloomEvidenceSource {
-            inner,
-            fallback_bounds,
-            sidecar: Arc::clone(self),
+        Some(Arc::new(VortexBloomEvidenceSource {
+            sidecar: self,
             rows,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct VortexBloomSequence {
-    inner: Arc<dyn PartitionSource>,
-    /// The table row the sequence's first row sits at.
-    first_row: u64,
-    bloom: Arc<BoundSidecar>,
-}
-
-impl PartitionSource for VortexBloomSequence {
-    fn partition_summaries(
-        &self,
-        request: &AggRequest,
-        ordinals: &[usize],
-    ) -> Option<Vec<Option<Scalar>>> {
-        self.inner.partition_summaries(request, ordinals)
-    }
-
-    fn may_open_files(&self) -> bool {
-        self.inner.may_open_files()
-    }
-
-    fn region_count(&self) -> usize {
-        self.inner.region_count()
-    }
-
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
-        self.inner.positions()
-    }
-
-    fn dtype(&self) -> &DType {
-        self.inner.dtype()
-    }
-
-    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        let child = self.inner.materialize(idx, query)?;
-        let Some(positions) = self.positions() else {
-            return Ok(child);
-        };
-        let rows = positions.child_row_range(idx);
-        if child.row_domain().exact_count() != Some(rows.end - rows.start) {
-            return Ok(child);
-        }
-        Ok(self.bloom.wrap(&child, self.first_row + rows.start))
+        }))
     }
 }
 
 #[derive(Debug)]
 struct VortexBloomEvidenceSource {
-    inner: Option<Arc<dyn EvidenceSource>>,
-    fallback_bounds: ZoneBounds,
     sidecar: Arc<BoundSidecar>,
-    /// The table rows the evidence's data covers.
     rows: Range<u64>,
 }
 
 impl EvidenceSource for VortexBloomEvidenceSource {
+    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
+        None
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
-        match &self.inner {
-            Some(src) => src.zone_bounds(),
-            None => self.fallback_bounds.clone(),
-        }
-    }
-
-    fn visit_bounds(&self, req: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
-        self.inner.as_ref()?.visit_bounds(req, zones)
-    }
-
-    fn resident_zone_facts(
-        &self,
-        input: Option<&BoundExpression>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
-        match &self.inner {
-            Some(source) => source.resident_zone_facts(input),
-            None => Ok(None),
-        }
-    }
-
-    fn bind_zone_stat<'a>(
-        &'a self,
-        input: &'a BoundExpression,
-        agg: &'a AggregateFnRef,
-        stat_dtype: &'a DType,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        match &self.inner {
-            Some(src) => src.bind_zone_stat(input, agg, stat_dtype, io),
-            None => Box::pin(async { Ok(None) }),
-        }
-    }
-
-    fn bind_zone_stats<'a>(
-        &'a self,
-        requests: &'a [ZoneStatRequest<'a>],
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
-        match &self.inner {
-            Some(source) => source.bind_zone_stats(requests, io),
-            None => Box::pin(async move { Ok(vec![None; requests.len()]) }),
-        }
-    }
-
-    fn try_cached_proof(&self, proof: &BoundExpression, bounds: &ZoneBounds) -> Option<Mask> {
-        self.inner
-            .as_ref()
-            .and_then(|src| src.try_cached_proof(proof, bounds))
-    }
-
-    fn eval_proof_cached<'a>(
-        &'a self,
-        proof: &'a BoundExpression,
-        bounds: &'a ZoneBounds,
-        io: &'a mut IoCx<'_>,
-        ctx: &'a mut vortex_array::ExecutionCtx,
-    ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
-        self.inner
-            .as_ref()
-            .and_then(|src| src.eval_proof_cached(proof, bounds, io, ctx))
-    }
-
-    fn eval_aggregate<'a>(
-        &'a self,
-        req: &'a AggRequest,
-        live_zones: &'a ZoneSelection,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        match &self.inner {
-            Some(src) => src.eval_aggregate(req, live_zones, io),
-            None => {
-                let n = live_zones.selected_count();
-                Box::pin(async move { Ok(vec![None; n]) })
+        let start = self.rows.start;
+        let mut zones = Vec::new();
+        let mut next = start;
+        for zone in self.sidecar.index.zones_over(self.rows.clone()) {
+            if next < zone.rows.start {
+                zones.push(next - start..zone.rows.start - start);
             }
+            zones.push(zone.rows.start - start..zone.rows.end - start);
+            next = zone.rows.end;
         }
-    }
-
-    fn eval_aggregates<'a>(
-        &'a self,
-        requests: &'a [AggRequest],
-        zones: &'a ZoneSelection,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
-        match &self.inner {
-            Some(source) => source.eval_aggregates(requests, zones, io),
-            None => {
-                Box::pin(
-                    async move { Ok(vec![vec![None; zones.selected_count()]; requests.len()]) },
-                )
-            }
+        if next < self.rows.end {
+            zones.push(next - start..self.rows.end - start);
         }
-    }
-
-    fn zone_stat_cost(&self) -> EvidenceCost {
-        self.inner
-            .as_ref()
-            .map_or(EvidenceCost::InMemory, |s| s.zone_stat_cost())
+        ZoneBounds::Ragged(zones.into())
     }
 
     fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
@@ -533,7 +343,6 @@ impl EvidenceSource for VortexBloomEvidenceSource {
         if clauses.is_empty() || self.rows.is_empty() {
             return Box::pin(async { Ok(IndexEvidence::Unknown) });
         }
-        self.sidecar.counters.record_probe();
 
         // The data's rows that no zone's filters rule out, in the data's own rows; rows no range
         // covers survive.
@@ -542,6 +351,12 @@ impl EvidenceSource for VortexBloomEvidenceSource {
         let mut next = start;
         let mut pruned_zones = 0_u64;
         for zone in self.sidecar.index.zones_over(self.rows.clone()) {
+            if clauses
+                .iter()
+                .any(|(id, _)| zone.range.columns.contains_key(id))
+            {
+                self.sidecar.counters.record_probe();
+            }
             if zone.falsified_by(&clauses) {
                 surviving.push(next - start..zone.rows.start - start);
                 next = zone.rows.end;

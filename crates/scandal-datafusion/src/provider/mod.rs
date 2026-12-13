@@ -1078,7 +1078,7 @@ mod tests {
             .ok_or("expected attached kv_cache")?;
         assert!(Arc::ptr_eq(attached_kv, &kv));
 
-        let opened = scandal_exec.open_plan_with_zone_cols(&[]).await?;
+        let opened = scandal_exec.open_plan_with_zone_cols(&[])?;
         let ids: Vec<PlanCacheIdentity> = opened
             .expanded_parts()
             .await?

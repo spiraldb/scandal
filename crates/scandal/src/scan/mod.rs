@@ -44,7 +44,7 @@ mod tests {
     use vortex_expr::{and, col, eq, gt_eq, lit, root};
 
     use crate::compile::{Blueprint, ZoneStats};
-    use crate::format::ScanRequest;
+    use crate::format::ScanSpec;
     use crate::io::{
         ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, ObjectSpec, Priority,
         ReadResult, ReadTarget,
@@ -188,9 +188,10 @@ mod tests {
         });
         let scan = Scan::open(
             dummy_plan,
-            ScanRequest::new(Arc::clone(&bp)),
+            ScanSpec::new(Arc::clone(&bp)),
             OrderMode::RowOrdered,
-        );
+        )
+        .expect("valid scan");
         let obj = scan.scheduler().register(ObjectSpec::new(
             ObjectIdentity::named("mem://test.bin"),
             192,
@@ -201,7 +202,8 @@ mod tests {
         let s0 = make_struct(obj, 100);
         let s1 = make_struct(obj, 100);
         let real_plan = Plan::from_partitions(struct_dtype, vec![s0, s1]);
-        let scan = Scan::open(real_plan, ScanRequest::new(bp), OrderMode::RowOrdered);
+        let scan =
+            Scan::open(real_plan, ScanSpec::new(bp), OrderMode::RowOrdered).expect("valid scan");
         let _obj = scan.scheduler().register(ObjectSpec::new(
             ObjectIdentity::named("mem://test2.bin"),
             192,
@@ -317,7 +319,8 @@ mod tests {
         });
         let filter = eq(root(), lit(999_i32)).bind(&i32_dtype).expect("bind");
         let bp = Arc::new(Blueprint::project_all(&i32_dtype, Some(filter)));
-        let scan = Scan::open(indexed, ScanRequest::new(bp), OrderMode::Unordered);
+        let scan =
+            Scan::open(indexed, ScanSpec::new(bp), OrderMode::Unordered).expect("valid scan");
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         loop {
@@ -366,7 +369,8 @@ mod tests {
         let plan = Plan::from_partitions(i32_dtype.clone(), children);
         let bp = Arc::new(Blueprint::project_all(&i32_dtype, None));
         let scan =
-            Scan::open_with_scheduler(plan, ScanRequest::new(bp), scheduler, OrderMode::RowOrdered);
+            Scan::open_with_scheduler(plan, ScanSpec::new(bp), scheduler, OrderMode::RowOrdered)
+                .expect("valid scan");
 
         let mut workers = [scan.worker(), scan.worker(), scan.worker(), scan.worker()];
         let mut total_rows = 0usize;
@@ -493,7 +497,7 @@ mod tests {
             )
             .expect("compile"),
         );
-        let scan = Scan::open(plan, ScanRequest::new(bp), OrderMode::RowOrdered);
+        let scan = Scan::open(plan, ScanSpec::new(bp), OrderMode::RowOrdered).expect("valid scan");
         let mut w = scan.worker();
         loop {
             match w.step().expect("step") {
@@ -594,7 +598,8 @@ mod tests {
             .expect("compile"),
         );
         let scan =
-            Scan::open_with_scheduler(plan, ScanRequest::new(bp), scheduler, OrderMode::RowOrdered);
+            Scan::open_with_scheduler(plan, ScanSpec::new(bp), scheduler, OrderMode::RowOrdered)
+                .expect("valid scan");
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         let mut emitted = Vec::new();
@@ -670,14 +675,11 @@ mod tests {
             .collect();
         let plan = Plan::from_partitions(dtype.clone(), children);
         let bp = Arc::new(Blueprint::project_all(&dtype, None));
-        let scan = Scan::builder_with_scheduler(
-            plan,
-            ScanRequest::new(bp),
-            scheduler,
-            OrderMode::RowOrdered,
-        )
-        .with_row_limit(100)
-        .start();
+        let scan =
+            Scan::builder_with_scheduler(plan, ScanSpec::new(bp), scheduler, OrderMode::RowOrdered)
+                .expect("valid scan")
+                .with_row_limit(100)
+                .start();
         let mut workers: Vec<crate::scan::Worker> = (0..4).map(|_| scan.worker()).collect();
         let mut phys_reads = Vec::new();
         let mut total_rows = 0usize;
@@ -821,10 +823,11 @@ mod tests {
         let bp = Arc::new(Blueprint::compile_aggregates(None, aggs.clone()));
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        );
+        )
+        .expect("valid scan");
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         for _ in 0..32 {
@@ -866,10 +869,11 @@ mod tests {
         let bp_b = Arc::new(Blueprint::compile_aggregates(None, aggs));
         let scan_b = Scan::open_with_scheduler(
             plan_b,
-            ScanRequest::new(bp_b),
+            ScanSpec::new(bp_b),
             Arc::clone(&scheduler_b),
             OrderMode::Unordered,
-        );
+        )
+        .expect("valid scan");
         let mut wb = scan_b.worker();
         let mut reads_b = Vec::new();
         for _ in 0..32 {
@@ -988,10 +992,11 @@ mod tests {
         );
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        );
+        )
+        .expect("valid scan");
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         let mut batches = Vec::new();

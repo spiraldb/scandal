@@ -155,7 +155,7 @@ mod tests {
 
     use super::EqSet;
     use crate::compile::{Blueprint, CompiledConjunct, ZoneStats};
-    use crate::format::ScanRequest;
+    use crate::format::ScanSpec;
     use crate::io::{MetadataCache, ObjectIdentity};
     use crate::plan::{
         EvidenceCost, EvidenceSource, IndexEvidence, IoCx, LazyNode, Plan, PreparedIndex,
@@ -280,7 +280,9 @@ mod tests {
         assert_eq!(empty.dtype(), &dt);
         assert!(empty.cache_identity().is_none());
 
-        let q = ScanRequest::new(Arc::new(Blueprint::project_all(&dt, None))).query_for(&dt);
+        let q = ScanSpec::new(Arc::new(Blueprint::project_all(&dt, None)))
+            .into_request(crate::compile::EvidenceEvaluator::default_session())
+            .query_for(&dt);
         assert!(q.compaction_allowed());
         assert!(
             !Arc::unwrap_or_clone(q.clone())
@@ -385,12 +387,15 @@ mod tests {
     fn lazy_node_prune_hook_decides_before_expand() {
         let dt = test_schema();
         let node = PrunableLazy(dt.clone());
-        let empty_q = ScanRequest::new(Arc::new(Blueprint::project_all(&dt, None))).query_for(&dt);
+        let empty_q = ScanSpec::new(Arc::new(Blueprint::project_all(&dt, None)))
+            .into_request(crate::compile::EvidenceEvaluator::default_session())
+            .query_for(&dt);
         assert_eq!(node.prune(&empty_q), PruneDecision::Keep);
-        let filtered_q = ScanRequest::new(Arc::new(Blueprint::project_all(
+        let filtered_q = ScanSpec::new(Arc::new(Blueprint::project_all(
             &dt,
             Some(eq(col("id"), lit(1i32)).bind(&dt).unwrap()),
         )))
+        .into_request(crate::compile::EvidenceEvaluator::default_session())
         .query_for(&dt);
         assert_eq!(node.prune(&filtered_q), PruneDecision::Prune);
     }

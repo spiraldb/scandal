@@ -26,7 +26,7 @@ impl EvidenceBinding {
     /// index, which can also establish an exact row selection.
     pub(in crate::scan) fn plan_acquisition(
         mut self,
-        zones: EvidenceCost,
+        zones: Option<EvidenceCost>,
         index: Option<EvidenceCost>,
         prepared: Option<Arc<dyn PreparedIndex>>,
         trace: Option<BindingTrace<'_>>,
@@ -34,7 +34,7 @@ impl EvidenceBinding {
     ) -> EvidencePlan {
         let offer = std::cell::LazyCell::new(|| opportunity(&self.predicate, &self.columns));
         let price = || *offer;
-        let zones = (self.falsify.is_some() || self.satisfy.is_some()).then_some(zones);
+        let zones = zones.filter(|_| self.falsify.is_some() || self.satisfy.is_some());
         let mut index_action = EvidenceAction::choose(index, price);
         let mut zone_action = EvidenceAction::choose(zones, price);
         if let EvidenceAction::Defer { estimated_bytes } = zone_action
@@ -89,7 +89,7 @@ impl EvidenceBinding {
 
     pub(in crate::scan) fn plan_path(
         self,
-        zones: EvidenceCost,
+        zones: Option<EvidenceCost>,
         trace: Option<BindingTrace<'_>>,
         index_cost: impl FnOnce(&BoundExpression) -> Option<EvidenceCost>,
         opportunity: impl FnOnce() -> Opportunity,
@@ -131,7 +131,7 @@ mod tests {
             .bind(0, conjunct, None, &[])
             .unwrap()
             .plan_path(
-                zones,
+                Some(zones),
                 None,
                 |expr| {
                     assert_eq!(expr, predicate);
@@ -157,7 +157,12 @@ mod tests {
         .bind(0, conjunct, None, &[])
         .unwrap();
         let only_map = binding
-            .plan_path(deferred, None, |_| None, || Opportunity::test(4096, false))
+            .plan_path(
+                Some(deferred),
+                None,
+                |_| None,
+                || Opportunity::test(4096, false),
+            )
             .unwrap();
         assert!(only_map.index.is_none());
         assert!(only_map.falsify.is_some());

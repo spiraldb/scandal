@@ -2327,6 +2327,16 @@ pub struct ZoneStatRequest<'a> {
     pub stat_dtype: &'a DType,
 }
 
+/// Evidence supplied in the physical row domain of the root plan. Core
+/// binds a source only for a verified span, as that region becomes ready.
+/// Binding must be synchronous and must not read payloads or enumerate the
+/// rest of the root. Return None for uncovered regions. Source coordinates
+/// start at zero within the supplied range.
+pub trait RegionIndex: Send + Sync + fmt::Debug + 'static {
+    /// Describe evidence for precisely these absolute physical rows.
+    fn bind(self: Arc<Self>, rows: Range<u64>) -> Option<Arc<dyn EvidenceSource>>;
+}
+
 pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     /// Supports both fixed Vortex `zone_len` and ragged Parquet `ColumnIndex` page spans.
     fn zone_bounds(&self) -> ZoneBounds;
@@ -2465,8 +2475,10 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Cost to acquire statistics for this source. Resident stats require no I/O.
-    fn zone_stat_cost(&self) -> EvidenceCost {
-        EvidenceCost::InMemory
+    /// Index-only sources return None. They cannot be retained as
+    /// statistics for rechecking a later predicate generation.
+    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
+        Some(EvidenceCost::InMemory)
     }
 
     /// Opt in to index lookups after file schema projection. Both cost and

@@ -16,7 +16,7 @@ impl Worker {
         bufs: &ReadBuffers,
         reads: &mut ReadDependencies,
     ) {
-        if self.planner.request.blueprint.is_unnest()
+        if self.planner.request.blueprint().is_unnest()
             || self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::AlwaysLate
         {
             return;
@@ -28,7 +28,7 @@ impl Worker {
         let mut candidates = Vec::new();
         if state
             .collect_speculative_list_candidates(
-                &self.planner.request.blueprint,
+                self.planner.request.blueprint(),
                 &state.lease.plan,
                 &state.lease.live_rows,
                 needed_cols,
@@ -169,7 +169,7 @@ impl Worker {
         else {
             return;
         };
-        let blueprint = &self.planner.request.blueprint;
+        let blueprint = self.planner.request.blueprint();
         let mut reqs = Vec::new();
         let demand_count = reads.requests().len();
         if selectivity > 0

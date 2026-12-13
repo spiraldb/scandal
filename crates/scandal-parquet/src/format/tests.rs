@@ -16,7 +16,7 @@ use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::Blueprint;
-use scandal::format::{ScanNeeds, ScanRequest, ScanTuning, ZoneGrain};
+use scandal::format::{ScanNeeds, ScanSpec, ScanTuning, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, Plan, RowSequence, bound};
@@ -140,10 +140,12 @@ impl File {
             Some(filter),
             ColMask::from_indices(vec![FieldId(1)]),
         )?;
-        let request = ScanRequest::new(Arc::new(blueprint)).with_tuning(ScanTuning {
-            expected_workers: 4,
-            ..ScanTuning::default()
-        });
+        let request = ScanSpec::new(Arc::new(blueprint))
+            .with_tuning(ScanTuning {
+                expected_workers: 4,
+                ..ScanTuning::default()
+            })
+            .into_request(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
@@ -159,7 +161,7 @@ impl File {
     /// count and the reads planning took.
     fn plan_row_addresses(&self, file: &ParquetFile) -> VortexResult<(usize, usize)> {
         let blueprint = Blueprint::compile(file.dtype(), None, ColMask::all())?;
-        let request = ScanRequest::new(Arc::new(blueprint))
+        let request = ScanSpec::new(Arc::new(blueprint))
             .with_needs(ScanNeeds {
                 row_address: true,
                 ..ScanNeeds::default()
@@ -167,7 +169,8 @@ impl File {
             .with_tuning(ScanTuning {
                 random_access: true,
                 ..ScanTuning::default()
-            });
+            })
+            .into_request(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
@@ -212,10 +215,12 @@ fn expansion_exposes_page_answers_only_for_their_file_domain() -> VortexResult<(
             let dtype = file.dtype();
             let filter = lower.map(|v| bound::gt_eq(bound::col("k", dtype.clone()), bound::lit(v)));
             let query = Blueprint::compile(dtype, filter, ColMask::all())?;
-            let request = ScanRequest::new(Arc::new(query)).with_needs(ScanNeeds {
-                finest_zones: vec![FieldId(0)],
-                ..ScanNeeds::default()
-            });
+            let request = ScanSpec::new(Arc::new(query))
+                .with_needs(ScanNeeds {
+                    finest_zones: vec![FieldId(0)],
+                    ..ScanNeeds::default()
+                })
+                .into_request(scandal::compile::EvidenceEvaluator::default_session());
             let scope = fixture.scheduler.scope();
             let mut session = scope.session();
             let mut io = IoCx::new(&scope, &mut session);

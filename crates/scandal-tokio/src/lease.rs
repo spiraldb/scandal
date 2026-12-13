@@ -324,11 +324,10 @@ mod tests {
         let plan = RowIdLeaf::new(0, 9).into_plan();
         let dtype = plan.dtype().clone();
         let request =
-            scandal::format::ScanRequest::new(Arc::new(Blueprint::project_all(&dtype, None)));
+            scandal::format::ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
         let scan = Arc::new(
-            Scan::builder(plan, request, OrderMode::RowOrdered)
-                .with_output_segments([3, 2, 4].into_iter())?
-                .start(),
+            Scan::builder(plan, request, OrderMode::RowOrdered)?
+                .start_segments([3, 2, 4].into_iter())?,
         );
         let pump = SharedIoPump::new(
             Arc::clone(scan.scheduler()),
@@ -377,12 +376,18 @@ mod tests {
             Arc::clone(&scheduler),
             Arc::<StalledFirstRead>::clone(&driver),
         );
-        let scan = Arc::new(Scan::open_with_scheduler(
-            scandal::plan::ConstantLeaf::null(DType::Null, 10).into_plan(),
-            scandal::format::ScanRequest::new(Arc::new(Blueprint::project_all(&DType::Null, None))),
-            Arc::clone(&scheduler),
-            OrderMode::Unordered,
-        ));
+        let scan = Arc::new(
+            Scan::open_with_scheduler(
+                scandal::plan::ConstantLeaf::null(DType::Null, 10).into_plan(),
+                scandal::format::ScanSpec::new(Arc::new(Blueprint::project_all(
+                    &DType::Null,
+                    None,
+                ))),
+                Arc::clone(&scheduler),
+                OrderMode::Unordered,
+            )
+            .expect("valid scan"),
+        );
         let shared = SharedScanLease::new(Arc::clone(&scan)).with_pump(Arc::clone(&pump));
         let mut stream = ScanArrayStream::new(Arc::clone(&scan), Arc::clone(&pump), DType::Null)
             .with_stream_lease(shared.acquire());
@@ -463,12 +468,15 @@ mod tests {
 
         let plan = scandal::plan::ConstantLeaf::null(DType::Null, 100).into_plan();
         let bp = Arc::new(Blueprint::project_all(&DType::Null, None));
-        let scan = Arc::new(Scan::open_with_scheduler(
-            plan,
-            scandal::format::ScanRequest::new(bp),
-            Arc::clone(&sched),
-            OrderMode::Unordered,
-        ));
+        let scan = Arc::new(
+            Scan::open_with_scheduler(
+                plan,
+                scandal::format::ScanSpec::new(bp),
+                Arc::clone(&sched),
+                OrderMode::Unordered,
+            )
+            .expect("valid scan"),
+        );
 
         let (shared, mut leases) =
             SharedScanLease::pre_leased(Arc::clone(&scan), 2, Some(Arc::clone(&pump)));

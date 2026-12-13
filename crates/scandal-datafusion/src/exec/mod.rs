@@ -25,9 +25,12 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::compile::Blueprint;
-use scandal::format::{PrunedZones, ScanRequest, ScanTuning};
-use scandal::plan::{ColMask, FieldId, FieldMask, FieldPath, Plan};
+use scandal::format::{ScanSpec, ScanTuning};
+use scandal::plan::{ColMask, FieldId, FieldMask, Plan};
 use scandal::scan::ScanAdmission;
+use scandal::scan::{OrderMode, Scan};
+use vortex_expr::{col, pack};
+use vortex_layout::layouts::row_idx::row_idx;
 
 use vortex_array::dtype::DType;
 use vortex_session::VortexSession;
@@ -43,10 +46,8 @@ use crate::provider::{
 
 // Combined `scandal` worker telemetry and `SharedIoPump` I/O wake-lag diagnostics for a [`ScandalExec`].
 
-mod announce;
 pub mod arrow_stream;
 pub(crate) mod execution;
-mod open_file;
 mod opened_plan;
 mod shared;
 mod stream;
@@ -54,9 +55,7 @@ mod stream;
 mod tests;
 mod traversal;
 
-use announce::*;
-use open_file::FilePlanner;
-use opened_plan::{OpenedPlan, ScanInput};
+use opened_plan::OpenedPlan;
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ScanStreams, SharedScanState};
 pub(crate) use stream::reconcile_batch;
@@ -590,23 +589,22 @@ impl ScandalExec {
 
     /// Plans the table for one scan with per-zone statistics for `extra_zone_cols`.
     #[cfg(test)]
-    pub(crate) async fn open_plan_with_zone_cols(
+    pub(crate) fn open_plan_with_zone_cols(
         &self,
         extra_zone_cols: &[FieldId],
     ) -> DFResult<OpenedPlan> {
-        self.open_plan_with_zone_cols_and_dyn_pruning(
+        self.bind_scan(
             extra_zone_cols,
             &[],
             self.output_partitions,
             &OpenTimeDynamicPruning::default(),
             None,
         )
-        .await
     }
 
     /// Plans the table for one scan of a blueprint `compile_bp` compiles (e.g. `Emit::GroupBy`
     /// or `Emit::Unnest`), forwarding `extra_dict_cols` into Parquet dict pushdown.
-    pub(crate) async fn open_plan_for_custom_blueprint<F>(
+    pub(crate) fn open_plan_for_custom_blueprint<F>(
         &self,
         extra_zone_cols: &[FieldId],
         extra_dict_cols: &[FieldId],
@@ -617,17 +615,16 @@ impl ScandalExec {
     where
         F: Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync,
     {
-        self.open_plan_with_zone_cols_and_dyn_pruning(
+        self.bind_scan(
             extra_zone_cols,
             extra_dict_cols,
             workers,
             open_dyn,
             Some(&compile_bp),
         )
-        .await
     }
 
-    async fn open_plan_with_zone_cols_and_dyn_pruning(
+    fn bind_scan(
         &self,
         extra_zone_cols: &[FieldId],
         extra_dict_cols: &[FieldId],
@@ -645,16 +642,7 @@ impl ScandalExec {
             zone_cols.extend_from_slice(rb.monitored_cols());
         }
         let needs = self.traversal.needs(zone_cols, self.with_row_address);
-        let zone_cols = &needs.dynamic_zone_cols;
-        let with_row_addr = self.with_row_address;
-        let preserve_sidecar_zones = self.config.vortex_bloom_index.is_some();
-
-        let base_table_dtype = self.table.plan().dtype();
-        let scan_dtype = if with_row_addr {
-            crate::rules::topk_probe::extend_dtype_with_row_address(base_table_dtype)
-        } else {
-            base_table_dtype.clone()
-        };
+        let scan_dtype = self.table.plan().dtype().clone();
 
         let mut all_preds = self.pushed_predicates.clone();
         for dyn_expr in &self.dynamic_filters {
@@ -668,12 +656,8 @@ impl ScandalExec {
                 all_preds.push(pred);
             }
         }
-        let mut proj_ids: Vec<FieldId> = self.projection.iter().copied().map(FieldId).collect();
-        if with_row_addr {
-            let n_tbl = self.table_schema.fields().len();
-            proj_ids.push(FieldId(n_tbl));
-        }
-        let proj_mask = ColMask::from_indices(proj_ids);
+        let proj_mask =
+            ColMask::from_indices(self.projection.iter().copied().map(FieldId).collect());
         let is_static_unmasked = custom_compile_bp.is_none()
             && all_preds.len() == self.pushed_predicates.len()
             && self.nested_field_masks.is_none();
@@ -684,7 +668,28 @@ impl ScandalExec {
             }
             let filter =
                 PushedPredicate::bind_conjunction(&all_preds, dtype).map_err(vortex_to_df_err)?;
-            let compiled = if let Some(ref masks) = self.nested_field_masks {
+            let compiled = if self.with_row_address {
+                // A table address is an output expression. Its input is the
+                // original schema, including in a deferred partition.
+                let mut columns = self.projection.clone();
+                columns.sort_unstable();
+                columns.dedup();
+                let mut fields = columns
+                    .into_iter()
+                    .map(|i| {
+                        let name = self.table_schema.field(i).name().as_str();
+                        (name, col(name))
+                    })
+                    .collect::<Vec<_>>();
+                fields.push((crate::rules::topk_probe::ROW_ADDR_ROW_IDX_COL, row_idx()));
+                pack(fields, dtype.nullability()).bind(dtype).map(|expr| {
+                    Blueprint::compile_emit_with_session(
+                        filter,
+                        scandal::plan::Emit::Project(expr),
+                        &self.vortex_session,
+                    )
+                })
+            } else if let Some(ref masks) = self.nested_field_masks {
                 Blueprint::compile_masks(dtype, filter, masks)
             } else {
                 Blueprint::compile(dtype, filter, proj_mask.clone())
@@ -704,27 +709,6 @@ impl ScandalExec {
             compile()?
         };
 
-        let pruned = Arc::new(PrunedZones::default());
-
-        let mut open_cols = blueprint.masks().total_cols.clone();
-        if !zone_cols.is_empty() {
-            if let Some(existing) = open_cols.indices() {
-                let mut merged = existing.to_vec();
-                merged.extend_from_slice(zone_cols);
-                open_cols = ColMask::from_indices(merged);
-            } else if let Some(existing_masks) = open_cols.field_masks() {
-                let mut merged_masks = existing_masks.to_vec();
-                for &zf in zone_cols {
-                    if let Some(field) = self.table_schema.fields().get(zf.0) {
-                        merged_masks.push(FieldMask::Prefix(FieldPath::from_name(
-                            field.name().as_str(),
-                        )));
-                    }
-                }
-                open_cols = ColMask::from_masks(merged_masks);
-            }
-        }
-
         let coalesce =
             if self.with_row_address && self.config.coalesce.is_none() && self.storage.is_local() {
                 Some(scandal::io::CoalesceConfig::point_probe())
@@ -734,27 +718,16 @@ impl ScandalExec {
         // Coalescing controls which address gaps the host can bridge. Use
         // the same backend classification as scheduler limits for defaults.
         let local = self.storage.is_local();
-        let _rt_guard = self.config.runtime.as_ref().map(|rt| rt.acquire_io_guard());
         let io = self.storage.io(&self.config, coalesce);
-        if open_dyn.always_false {
-            let empty_plan = Arc::new(Plan::Empty { dtype: scan_dtype });
-            let pruned_est = if self.total_rows == 0 {
-                0
-            } else {
-                self.total_rows.div_ceil(8192).max(1)
-            };
-            pruned.record(0, pruned_est);
-            return Ok(OpenedPlan {
-                input: ScanInput::Direct(empty_plan),
-                request: Arc::new(ScanRequest::new(blueprint).with_pruned(pruned)),
-                open_cols,
-                io,
-            });
-        }
-
-        io.bind_custom_plan(&self.table)?;
-        let mut file_request = ScanRequest::new(blueprint)
-            .with_pruned(pruned)
+        let root = if open_dyn.always_false {
+            Arc::new(Plan::Empty {
+                dtype: scan_dtype.clone(),
+            })
+        } else {
+            io.bind_custom_plan(&self.table)?;
+            Arc::clone(self.table.plan())
+        };
+        let spec = ScanSpec::new(blueprint)
             .with_table_dtype(scan_dtype.clone())
             .with_needs(needs)
             .with_tuning(ScanTuning {
@@ -766,143 +739,71 @@ impl ScandalExec {
                 zone_aggregation: false,
                 dict_cols: extra_dict_cols.to_vec(),
             });
-        if with_row_addr {
-            // The row-address adapter annotates field tables synchronously.
-            file_request = file_request.with_materialized_fields();
-        }
-        if let Some(attachment) = &self.runtime_bloom {
-            file_request = file_request.with_index_probes(attachment.index_probes());
-        }
-        let sidecar = self.config.vortex_bloom_index.as_ref().map(|index| {
-            let counters = file_request.index_probes.get_or_insert_with(Arc::default);
-            Arc::new(BoundSidecar::new(
-                Arc::clone(index),
-                scan_dtype.clone(),
-                Arc::clone(counters),
-            ))
-        });
-        let file_request = Arc::new(file_request);
-        let footer_budget = self.config.lazy_footer_concurrency.max(1);
-        // Only adapters that annotate individual parts need to expand the
-        // directory up front. The core chooses visits for best-first scans.
-        if sidecar.is_none()
-            && !with_row_addr
-            && let Some(root) = self.table.incremental_root()
-        {
-            return Ok(OpenedPlan {
-                input: ScanInput::Directory {
-                    root: Arc::clone(root),
-                    footer_budget,
-                },
-                request: file_request,
-                open_cols,
-                io,
-            });
-        }
-        let planner =
-            FilePlanner::new(Arc::clone(&file_request), footer_budget).with_sidecar(sidecar);
-        let all_file_plans = planner.plan(self.table.plan(), &io).await?;
-        let mut live_file_plans: Vec<Arc<Plan>> = all_file_plans
-            .into_iter()
-            .filter(|p| !p.is_proven_empty())
-            .collect();
-        let root_plan = if live_file_plans.is_empty() {
-            Arc::new(Plan::Empty {
-                dtype: scan_dtype.clone(),
-            })
-        } else if live_file_plans.len() == 1
-            && let Some(only) = live_file_plans.pop()
-        {
-            only
+        let order = if custom_compile_bp.is_some() {
+            OrderMode::Unordered
         } else {
-            // Keep file order for checked reductions. Interleaving morsels
-            // changes which intermediate sums can overflow.
-            let children = if file_request.blueprint().is_reduction() {
-                live_file_plans
-            } else if self.output_ordering().is_some() {
-                flatten_multi_file_morsels(live_file_plans, false)
-            } else if !preserve_sidecar_zones {
-                flatten_multi_file_morsels(live_file_plans, !local && self.limit.is_none())
-            } else {
-                live_file_plans
-            };
-            Plan::try_from_partitions(scan_dtype.clone(), children).map_err(vortex_to_df_err)?
+            self.order_mode()
         };
-
-        if root_plan.dtype() != &scan_dtype {
-            return Err(DataFusionError::Plan(format!(
-                "table expanded to {}, expected {scan_dtype}",
-                root_plan.dtype()
+        let budget = self.config.lazy_footer_concurrency.max(1);
+        #[cfg(test)]
+        let request = spec.clone().into_request(&self.vortex_session);
+        let mut builder = Scan::builder_with_scheduler(
+            Arc::clone(&root),
+            spec,
+            Arc::clone(io.scheduler()),
+            order,
+        )
+        .map_err(vortex_to_df_err)?
+        .with_object_binding(io.binding())
+        .with_session(self.vortex_session.clone())
+        .map_options(|options| {
+            options
+                .with_max_concurrent_lazy_scouts(budget)
+                .with_max_scan_lazy_scouts(budget)
+        });
+        if let Some(kv) = self.kv_cache() {
+            builder = builder.with_kv_cache(Arc::clone(kv));
+        }
+        let mut counters = self
+            .runtime_bloom
+            .as_ref()
+            .map(|attachment| attachment.index_probes());
+        if let Some(index) = &self.config.vortex_bloom_index {
+            builder = builder.with_region_index(Arc::new(BoundSidecar::new(
+                Arc::clone(index),
+                scan_dtype,
+                Arc::clone(counters.get_or_insert_with(Arc::default)),
             )));
         }
-
+        if let Some(counters) = counters {
+            builder = builder.with_index_probes(counters);
+        }
         Ok(OpenedPlan {
-            input: ScanInput::Direct(root_plan),
-            request: file_request,
-            open_cols,
+            builder,
             io,
+            #[cfg(test)]
+            root,
+            #[cfg(test)]
+            request,
         })
     }
 
-    async fn init_shared_state(&self) -> DFResult<SharedScanState> {
+    fn init_shared_state(&self) -> DFResult<SharedScanState> {
         let open_dyn = extract_open_time_dynamic_pruning(&self.dynamic_filters);
-        let opened = self
-            .open_plan_with_zone_cols_and_dyn_pruning(
-                &[],
-                &[],
-                self.output_partitions,
-                &open_dyn,
-                None,
-            )
-            .await?;
-        let root_plan = opened.input.root();
-        let open_cols = &opened.open_cols;
-        let should_announce = matches!(opened.input, ScanInput::Direct(_))
-            && !self.storage.is_local()
-            && self.limit.is_none()
-            && self.runtime_bloom.is_none()
-            && self.config.vortex_bloom_index.is_none()
-            && match self.traversal {
-                Traversal::Unordered => true,
-                Traversal::BestFirst(..) => self.dynamic_filters.is_empty(),
-                Traversal::Ordered(_) => false,
-            };
-        let should_cloud_prefetch_all = should_announce
-            && !open_dyn.has_unresolved
-            && opened.request.blueprint().conjuncts().is_empty()
-            && self.config.runtime.is_none()
-            && self.config.segment_budget_bytes.is_none();
-        let announce_scope = if should_announce {
-            let scope = opened.io.scope();
-            let staged = announce_generic_plan_reads(
-                root_plan,
-                open_cols,
-                &scope,
-                should_cloud_prefetch_all,
-            )
-            .unwrap_or(0);
-            if should_cloud_prefetch_all && staged > 0 {
-                opened.io.pump.kick();
-            }
-            Some(scope)
-        } else {
-            None
-        };
-
-        let mut builder = opened.scan_builder(self, self.order_mode())?;
-        if let Some(counts) = self.traversal.segment_rows()
-            && !opened.input.root().is_proven_empty()
-        {
-            builder = builder
-                .with_output_segments(counts.iter().copied())
-                .map_err(vortex_to_df_err)?;
-        }
+        let opened = self.bind_scan(&[], &[], self.output_partitions, &open_dyn, None)?;
+        let mut builder = opened.builder;
         if let Some(lim) = self.limit {
             builder = builder.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
         }
-        let scan = Arc::new(builder.start());
-
-        Ok(SharedScanState::new(scan, opened.io, announce_scope))
+        let scan = match self.traversal.segment_rows() {
+            Some(counts) if !open_dyn.always_false && !self.table.plan().is_proven_empty() => {
+                builder
+                    .start_segments(counts.iter().copied())
+                    .map_err(vortex_to_df_err)?
+            }
+            _ => builder.start(),
+        };
+        Ok(SharedScanState::new(Arc::new(scan), opened.io))
     }
 }
 
@@ -1204,7 +1105,7 @@ impl ExecutionPlan for ScandalExec {
             Arc::clone(&projected_schema),
             || {
                 let exec = Arc::clone(self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())));
-                async move { exec.init_shared_state().await }
+                async move { exec.init_shared_state() }
             },
             move |batch| {
                 let batch = reconcile_batch(batch, &projected_schema, &col_perm, is_identity_perm)?;

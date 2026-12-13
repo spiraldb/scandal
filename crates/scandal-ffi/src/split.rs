@@ -6,13 +6,14 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use scandal::{Split, SplitProgress, Splitter};
+use scandal::{Plan, Split, SplitProgress, Splitter};
 
 use crate::error::{ScandalError, ScandalStatus, ffi_guard, ffi_void_guard};
 use crate::table::ScandalTable;
 
 /// Opaque collection of balanced table splits.
 pub struct ScandalSplits {
+    pub(crate) root: Arc<Plan>,
     pub(crate) splits: Vec<Split>,
 }
 
@@ -71,7 +72,12 @@ pub extern "C" fn scandal_table_split(
         };
 
         // SAFETY: `out_splits` was checked non-null.
-        unsafe { *out_splits = Box::into_raw(Box::new(ScandalSplits { splits })) };
+        unsafe {
+            *out_splits = Box::into_raw(Box::new(ScandalSplits {
+                root: Arc::clone(&tbl.plan),
+                splits,
+            }))
+        };
         Ok(())
     })
 }

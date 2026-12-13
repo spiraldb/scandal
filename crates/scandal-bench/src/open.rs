@@ -1,5 +1,5 @@
-//! Opening a file the way a host does: through its [`FileFormat`], then planning the opened node
-//! for a [`ScanRequest`].
+//! Inspecting physical layout through the format API in a benchmark
+//! with a [`ScanSpec`].
 //!
 //! Benches that look at a plan before scanning it (its morsels, its zones, a deletion vector
 //! sliced over it) expand the node here; those that only scan it hand [`Plan::Lazy`] of the node
@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanRequest, ScanTuning};
+use scandal::format::{FileFormat, ScanSpec, ScanTuning};
 use scandal::io::ObjectSpec;
 use scandal::plan::{ColMask, IoCx, LazyNode, Plan};
 use vortex::dtype::DType;
@@ -19,11 +19,12 @@ use vortex::error::VortexResult;
 pub async fn open_planned(
     format: &dyn FileFormat,
     object: &ObjectSpec,
-    request: impl FnOnce(&DType) -> VortexResult<ScanRequest>,
+    request: impl FnOnce(&DType) -> VortexResult<ScanSpec>,
     io: &mut IoCx<'_>,
 ) -> VortexResult<(Arc<dyn LazyNode>, Arc<Plan>)> {
     let node = format.open(object, io).await?;
-    let request = request(node.dtype())?;
+    let request =
+        request(node.dtype())?.into_request(scandal::compile::EvidenceEvaluator::default_session());
     let plan = node.expand(&request, io).await?;
     Ok((node, plan))
 }
@@ -46,8 +47,8 @@ pub async fn open_full(
 }
 
 /// A request for every row of every column of `dtype`.
-pub fn full_request(dtype: &DType) -> VortexResult<ScanRequest> {
-    Ok(ScanRequest::new(Arc::new(Blueprint::compile(
+pub fn full_request(dtype: &DType) -> VortexResult<ScanSpec> {
+    Ok(ScanSpec::new(Arc::new(Blueprint::compile(
         dtype,
         None,
         ColMask::all(),

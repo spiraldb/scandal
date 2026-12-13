@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use super::{Frontier, FrontierWork, PartitionRun, RetainedEvidence};
-use crate::plan::RowSequence;
+use crate::plan::{Plan, RegionIndex, RowSequence, RowSpan};
 use crate::scan::planner::fold::AggregateDemand;
 use crate::sync::WaitQueue;
 
@@ -93,6 +93,9 @@ impl SourcePosition {
 /// Only the evidence vector determines whether proofs need revalidation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RegionContext {
+    // Only an unbroken chain of validated physical spans can carry this
+    // offer. A scheduling range is never a substitute for placement.
+    pub(super) index: Option<(Arc<dyn RegionIndex>, RowSpan)>,
     pub(crate) aggregates: AggregateDemand,
     pub(crate) position: SourcePosition,
     /// A physical child may have its own exact extent without covering the scan.
@@ -108,8 +111,54 @@ pub(crate) struct RegionContext {
 }
 
 impl RegionContext {
+    pub(crate) fn offer_index(&mut self, index: Arc<dyn RegionIndex>, root: &Plan) {
+        self.index = root
+            .row_domain()
+            .exact_count()
+            .map(|n| (index, RowSpan::new(0..n)));
+    }
+
+    pub(crate) fn descend_index(&mut self, seq: &RowSequence, child: usize) {
+        self.index = self.index.take().and_then(|(index, parent)| {
+            if seq.domain().exact_count() != Some(parent.row_count()) {
+                return None;
+            }
+            // This offer is optional. Demand discovery reports invalid seams.
+            let local = seq.known_span(child).ok()??;
+            Some((index, RowSpan::new(parent.to_parent(local.rows()))))
+        });
+    }
+
+    /// Transparent wrappers keep their physical domain even when they
+    /// restrict the live selection. Bind once at the first compacting
+    /// expansion or terminal, after crossing any directory boundaries.
+    pub(crate) fn bind_index(&mut self, plan: &mut Arc<Plan>, root_deletes: bool) {
+        let Some((_, span)) = &self.index else { return };
+        match plan.as_ref() {
+            Plan::RowSequence(_) | Plan::Indexed { .. } | Plan::Deleted { .. } => return,
+            Plan::Lazy(node)
+                if !root_deletes
+                    && (node.discovery().is_some() || node.file_layout().is_some()) =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        let placed = plan.row_domain().exact_count() == Some(span.row_count());
+        if let Some((index, span)) = self.index.take()
+            && placed
+            && let Some(evidence) = index.bind(span.rows())
+        {
+            *plan = Arc::new(Plan::Indexed {
+                data: Arc::clone(plan),
+                evidence,
+            });
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.aggregates.shared()
+        self.index.is_none()
+            && self.aggregates.shared()
             && !self.partitioned
             && self.position.path.is_none()
             && self.evidence.is_empty()
@@ -156,7 +205,11 @@ impl PartitionRun {
     ) -> RegionContext {
         let mut context = self.retained_evidence.clone();
         context.partitioned = true;
-        context.position.descend(self.physical_index(ordinal));
+        let physical = self.physical_index(ordinal);
+        context.position.descend(physical);
+        if let Some(seq) = self.source.children() {
+            context.descend_index(seq, physical);
+        }
         context.grant = match &self.grant {
             None => permit,
             Some(shared) => {

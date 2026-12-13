@@ -10,7 +10,7 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use crate::compile::{Blueprint, EvidenceEvaluator};
-use crate::format::ScanRequest;
+use crate::format::ScanSpec;
 use crate::plan::{
     Chunking, ConstantLeaf, Emit, FieldMaskOps, FieldTable, Lambda, ListMapping, Plan, RowIdLeaf,
     RowSet, UnnestNullHandling, UnnestSpec, ZoneBounds, col, get_item, is_null, list_contains,
@@ -136,7 +136,7 @@ fn overlapping_views_replay_selected_elements_in_parent_order_across_pages() -> 
             expected.reverse();
         }
         for max_rows in [1, 3, 5, 8] {
-            let scan = Scan::builder(Arc::clone(&plan), ScanRequest::new(Arc::clone(&bp)), order)
+            let scan = Scan::builder(Arc::clone(&plan), ScanSpec::new(Arc::clone(&bp)), order)?
                 .with_chunking(Chunking::Aligned { max_rows })
                 .start();
             let mut worker = scan.worker();
@@ -203,7 +203,7 @@ fn root_views_project_element_fields_instead_of_parent_fields() -> VortexResult<
         masks.elem_project_masks,
         [FieldMask::Exact(FieldPath::from_name("x"))]
     );
-    let scan = Scan::builder(views, ScanRequest::new(bp), OrderMode::RowOrdered)
+    let scan = Scan::builder(views, ScanSpec::new(bp), OrderMode::RowOrdered)?
         .with_chunking(Chunking::Aligned { max_rows: 3 })
         .start();
     let mut worker = scan.worker();
@@ -288,13 +288,9 @@ fn preserve_nulls_distinguishes_a_null_struct_from_a_null_list() -> VortexResult
             }
             let bp = Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec)));
             assert!(bp.compiled_unnest().unwrap().masks.parent_masks.is_empty());
-            let scan = Scan::builder(
-                Arc::clone(&plan),
-                ScanRequest::new(bp),
-                OrderMode::RowOrdered,
-            )
-            .with_chunking(Chunking::Aligned { max_rows: 3 })
-            .start();
+            let scan = Scan::builder(Arc::clone(&plan), ScanSpec::new(bp), OrderMode::RowOrdered)?
+                .with_chunking(Chunking::Aligned { max_rows: 3 })
+                .start();
             let mut worker = scan.worker();
             let mut actual = Vec::new();
             loop {

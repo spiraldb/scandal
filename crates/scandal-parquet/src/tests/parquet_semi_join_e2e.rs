@@ -31,7 +31,7 @@ use crate::{
     ParquetStatsExtractor,
 };
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::{FileFormat, OrderedScanHint, ScanNeeds, ScanRequest, ScanTuning};
+use scandal::format::{FileFormat, OrderedScanHint, ScanNeeds, ScanSpec, ScanTuning};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx};
@@ -147,20 +147,21 @@ fn measure_full_parquet_scan_io(
     let (file, mut total_io) =
         drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut io_cx))?;
     let bp = Arc::new(Blueprint::compile(file.dtype(), None, proj)?);
-    let request = ScanRequest::new(Arc::clone(&bp)).with_tuning(ScanTuning {
+    let request = ScanSpec::new(Arc::clone(&bp)).with_tuning(ScanTuning {
         target_morsel_rows: Some(PAGE_ROWS as u64),
         ..ScanTuning::default()
     });
+    let request = request.into_request(EvidenceEvaluator::default_session());
     let (planned, plan_io) =
         drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut io_cx))?;
     total_io.add(plan_io.gets, plan_io.bytes);
 
     let scan = Scan::open_with_scheduler(
         planned,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    );
+    )?;
     let mut worker = scan.worker();
     let mut rows = 0usize;
 
@@ -216,7 +217,7 @@ fn open_with_spans<K: ProbeKey>(
         None => ColMask::all(),
     };
     let blueprint = Blueprint::compile(file.dtype(), None, read_cols)?;
-    let request = ScanRequest::new(Arc::new(blueprint)).with_needs(ScanNeeds {
+    let request = ScanSpec::new(Arc::new(blueprint)).with_needs(ScanNeeds {
         ordered: Some(OrderedScanHint {
             column: key_col,
             descending: order.direction == SortDirection::Descending,
@@ -226,6 +227,7 @@ fn open_with_spans<K: ProbeKey>(
         finest_zones: vec![key_col],
         ..ScanNeeds::default()
     });
+    let request = request.into_request(EvidenceEvaluator::default_session());
     let (planned, plan_io) =
         drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut io_cx))?;
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());

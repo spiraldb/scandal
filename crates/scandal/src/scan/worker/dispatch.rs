@@ -97,7 +97,7 @@ impl Worker {
                 let decision = self
                     .scheduling
                     .choose(&turn, pipeline, demand, resources, || {
-                        let conjuncts = &self.planner.request.blueprint.conjuncts;
+                        let conjuncts = &self.planner.request.blueprint().conjuncts;
                         self.stats.late_mat_morsels > 0
                             && self.stats.fused_single_rtt_morsels == 0
                             && self.late_mat_gate.mode == LateMaterializationMode::Adaptive

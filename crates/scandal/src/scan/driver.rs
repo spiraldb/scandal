@@ -11,7 +11,7 @@ use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
 use crate::compile::Blueprint;
-use crate::format::ScanRequest;
+use crate::format::ScanSpec;
 use crate::host::HostScanTelemetry;
 use crate::io::{IoAdmission, IoIntent, IoRequest, IoScheduler};
 use crate::kernel::LateMatCostGate;
@@ -19,6 +19,7 @@ use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{Chunking, Plan};
 use crate::split::Splitter;
 use crate::sync::{OrderBuffer, RowLimit, Waiter};
+use vortex_error::VortexResult;
 
 use super::worker::Worker;
 
@@ -208,32 +209,19 @@ impl Scan {
     /// Default emitted batch chunking (`Aligned { max_rows: 65_536 }`).
     pub const DEFAULT_CHUNKING: Chunking = Chunking::Aligned { max_rows: 65_536 };
 
-    /// Opens a `Scan` of `plan` for `request` with a default `IoScheduler`.
-    #[must_use]
-    pub fn open(
-        plan: Arc<Plan>,
-        request: impl Into<Arc<ScanRequest>>,
-        order_mode: OrderMode,
-    ) -> Self {
-        Self::builder(plan, request, order_mode).start()
+    /// Validate a direct root and start it on a default scheduler.
+    pub fn open(plan: Arc<Plan>, spec: ScanSpec, order_mode: OrderMode) -> VortexResult<Self> {
+        Ok(Self::builder(plan, spec, order_mode)?.start())
     }
 
-    /// Opens a `Scan` of `plan` for `request` using an existing `IoScheduler`.
-    ///
-    /// The scan runs `request`'s blueprint, and every lazy node it expands, however late, is
-    /// expanded for `request`: the plan's root node gets it whole, every node below it without
-    /// its deletes, each with the query narrowed to the node. The zones the request's nodes
-    /// prune, while the host planned them or while the scan expands them, count in
-    /// [`Self::telemetry`]. Invalid positional or delete bindings are reported on
-    /// the first worker poll. Use [`crate::format::Layout::plan`] for eager validation.
-    #[must_use]
+    /// Validate a direct root and start it on the supplied scheduler.
     pub fn open_with_scheduler(
         plan: Arc<Plan>,
-        request: impl Into<Arc<ScanRequest>>,
+        spec: ScanSpec,
         scheduler: Arc<IoScheduler>,
         order_mode: OrderMode,
-    ) -> Self {
-        Self::builder_with_scheduler(plan, request, scheduler, order_mode).start()
+    ) -> VortexResult<Self> {
+        Ok(Self::builder_with_scheduler(plan, spec, scheduler, order_mode)?.start())
     }
 
     /// Returns the active [`ScanOptions`] configured on this [`Scan`].
@@ -266,6 +254,25 @@ impl Scan {
         self.work.options.expected_workers
     }
 
+    /// Initial concurrency estimate for hosts that must admit workers
+    /// before the first poll. Use resident partition counts when available.
+    /// An unopened root with an exact extent can estimate batches without
+    /// expanding any children. This estimate is never a correctness bound.
+    #[must_use]
+    pub fn initial_work_units(&self) -> usize {
+        let root = &self.shape.root;
+        let units = root.work_units();
+        if units == 1
+            && root.has_lazy_nodes()
+            && let Some(rows) = root.row_domain().exact_count()
+        {
+            return usize::try_from(rows)
+                .unwrap_or(usize::MAX)
+                .div_ceil(self.chunking().max_rows());
+        }
+        units
+    }
+
     /// Returns the scan's requested row limit, if any.
     #[must_use]
     pub const fn requested_limit(&self) -> Option<u64> {
@@ -277,7 +284,7 @@ impl Scan {
     pub fn has_dynamic_filters(&self) -> bool {
         self.work
             .request
-            .blueprint
+            .blueprint()
             .dyn_updates()
             .iter()
             .any(Option::is_some)
@@ -317,7 +324,7 @@ impl Scan {
     /// Returns the [`VortexSession`] configured on this `Scan`.
     #[must_use]
     pub fn session(&self) -> &VortexSession {
-        &self.work.session
+        self.work.request.session()
     }
 
     /// Creates a `Splitter` to partition `plan` into `n` distributed splits.
@@ -479,7 +486,7 @@ impl Scan {
     /// Returns the `Blueprint`.
     #[must_use]
     pub fn blueprint(&self) -> &Arc<Blueprint> {
-        &self.work.request.blueprint
+        self.work.request.blueprint()
     }
 
     /// Returns the root `Plan`.

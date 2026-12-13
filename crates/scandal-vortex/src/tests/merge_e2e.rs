@@ -66,7 +66,7 @@ use crate::{
     VortexCompositeMergeExt, VortexMergeExt, VortexPassthroughWriter, VortexPlanBuilder, VortexRun,
 };
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::host::MemoryObjectDriver;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
@@ -342,10 +342,10 @@ fn materialize_passthrough_for_oracle(
     let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(scheduler),
         OrderMode::RowOrdered,
-    );
+    )?;
     let mut w = scan.worker();
     let mut all_rows = Vec::new();
     loop {
@@ -429,10 +429,10 @@ fn measure_full_3file_scan_io(
         let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(bp),
+            ScanSpec::new(bp),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
-        );
+        )?;
         let mut w = scan.worker();
         loop {
             match w.step()? {

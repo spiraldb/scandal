@@ -11,10 +11,10 @@ use std::task::{Context, Poll, Waker};
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_schema::SchemaRef;
 use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanNeeds, ScanRequest};
+use scandal::format::{FileFormat, ScanNeeds, ScanSpec};
 use scandal::host::HostIoDriver;
 use scandal::io::IoScheduler;
-use scandal::plan::{ColMask, FieldId};
+use scandal::plan::ColMask;
 use scandal::{IoCx, Plan};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_tokio::ScanRuntime;
@@ -34,7 +34,7 @@ pub struct ScandalTable {
     pub(crate) plan: Arc<Plan>,
     pub(crate) schema: SchemaRef,
     pub(crate) io_driver: Arc<dyn HostIoDriver>,
-    pub(crate) _object_lease: ObjectLease,
+    object_lease: ObjectLease,
     pub(crate) _file_size: u64,
     pub(crate) runtime: Arc<ScanRuntime>,
 }
@@ -69,8 +69,44 @@ where
     }
 }
 
-/// Opens the file at `path` through `format` and plans every row of every column, with per-zone
-/// evidence on each, ready for splitting, scanning, or probing.
+impl ScandalTable {
+    /// An execution may outlive the table handle. Object identifiers are
+    /// meaningful only in the runtime which registered the physical root.
+    pub(crate) fn bind(&self, rt: &ScandalRuntime) -> FfiResult<ObjectLease> {
+        if !Arc::ptr_eq(&self.runtime, &rt.inner) {
+            return Err((
+                ScandalStatus::InvalidArg,
+                "table belongs to a different runtime".to_owned(),
+            ));
+        }
+        Ok(self.object_lease.clone())
+    }
+
+    /// Random probes need a fully addressable physical plan. Scans and splits
+    /// perform their own projection-aware discovery on the original metadata.
+    pub(crate) fn probe_plan(
+        &self,
+        projection: ColMask,
+        session: &VortexSession,
+    ) -> FfiResult<Arc<Plan>> {
+        let scheduler = self.runtime.scheduler();
+        let scope = scheduler.scope();
+        let mut io_session = scope.session();
+        let mut io = IoCx::new(&scope, &mut io_session);
+        drive_future_sync(scheduler, self.io_driver.as_ref(), async {
+            let blueprint = Blueprint::compile(self.plan.dtype(), None, projection)?;
+            let request = ScanSpec::new(Arc::new(blueprint))
+                .with_needs(ScanNeeds {
+                    row_address: true,
+                    ..ScanNeeds::default()
+                })
+                .into_request(session);
+            self.plan.expand_files(&request, &mut io, 1).await
+        })
+    }
+}
+
+/// Retain the opened metadata until the consumer supplies its query.
 fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiResult<ScandalTable> {
     let (object_lease, file_size) = rt.register_path(path)?;
     let io_driver = rt.io_driver();
@@ -85,23 +121,12 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
     let mut io_session = scope.session();
     let plan = {
         let mut io_cx = IoCx::new(&scope, &mut io_session);
-        let fut = async {
-            let node = format.open(&spec, &mut io_cx).await?;
-            let blueprint = Blueprint::compile(node.dtype(), None, ColMask::all())?;
-            // Splits, scans and probes all reuse this plan, and probes prune zones by whatever
-            // columns they look up: keep per-zone evidence on every column.
-            let fields = node
-                .dtype()
-                .as_struct_fields_opt()
-                .map_or(0, |f| f.nfields());
-            let needs = ScanNeeds {
-                dynamic_zone_cols: (0..fields).map(FieldId).collect(),
-                ..ScanNeeds::default()
-            };
-            let request = ScanRequest::new(Arc::new(blueprint)).with_needs(needs);
-            node.expand(&request, &mut io_cx).await
-        };
-        drive_future_sync(scheduler, io_driver.as_ref(), fut)?
+        let node = drive_future_sync(
+            scheduler,
+            io_driver.as_ref(),
+            format.open(&spec, &mut io_cx),
+        )?;
+        Arc::new(Plan::Lazy(node))
     };
 
     let arrow_schema = vortex_arrow::ArrowSessionExt::arrow(&VortexSession::default())
@@ -117,7 +142,7 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
         plan,
         schema: Arc::new(arrow_schema),
         io_driver,
-        _object_lease: object_lease,
+        object_lease,
         _file_size: file_size,
         runtime: Arc::clone(&rt.inner),
     })

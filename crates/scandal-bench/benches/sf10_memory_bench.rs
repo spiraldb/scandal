@@ -49,7 +49,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanRequest, ScanTuning};
+use scandal::format::{FileFormat, ScanSpec, ScanTuning};
 use scandal::host::LocalFileDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
@@ -1005,7 +1005,7 @@ async fn run_direct_segment_budget_suite(
                 } else {
                     Arc::new(scandal_vortex::VortexFormat::new(vx_session.clone()))
                 };
-                let request = ScanRequest::new(Arc::clone(&blueprint)).with_tuning(ScanTuning {
+                let request = ScanSpec::new(Arc::clone(&blueprint)).with_tuning(ScanTuning {
                     target_morsel_rows: Some(65_536),
                     ..ScanTuning::default()
                 });
@@ -1033,10 +1033,10 @@ async fn run_direct_segment_budget_suite(
                 let scan = Arc::new(
                     Scan::builder_with_scheduler(
                         root_plan,
-                        ScanRequest::new(blueprint),
+                        ScanSpec::new(blueprint),
                         Arc::clone(&scheduler),
                         OrderMode::Unordered,
-                    )
+                    )?
                     .with_session(vx_session.clone())
                     .start(),
                 );

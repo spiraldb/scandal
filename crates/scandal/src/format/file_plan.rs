@@ -63,8 +63,8 @@ impl FilePlan {
         request: &ScanRequest,
         file: impl FnOnce() -> Arc<dyn LazyNode>,
     ) -> Self {
-        if request.needs.finest_zones.is_empty()
-            || request.deletes.is_some()
+        if request.needs().finest_zones.is_empty()
+            || request.deletes().is_some()
             || !self.plan.has_exact_row_count()
         {
             return self;
@@ -101,12 +101,12 @@ impl SchemaProjection {
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
         if let Plan::Lazy(zones) = plan.as_ref()
-            && !request.needs.finest_zones.is_empty()
+            && !request.needs().finest_zones.is_empty()
         {
             let data = zones.expand(request, io).await?;
             let projected = self.apply(&data)?;
             if !request.allows_open_pruning()
-                && request.deletes.is_none()
+                && request.deletes().is_none()
                 && zones.has_exact_row_count()
                 && projected.has_exact_row_count()
                 && zones.row_count() == projected.row_count()

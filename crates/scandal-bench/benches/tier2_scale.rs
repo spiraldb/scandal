@@ -38,7 +38,7 @@ use parquet::basic::Compression;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::Blueprint;
-use scandal::format::{ScanRequest, ScanTuning};
+use scandal::format::{ScanSpec, ScanTuning};
 use scandal::host::HostIoDriver;
 use scandal::io::ReadBatchBuilder;
 use scandal::plan::LazyNode;
@@ -1469,10 +1469,12 @@ async fn run_single_scandal_parquet(
                 Some(bp) => Arc::clone(bp),
                 None => Arc::new(Blueprint::compile(file.dtype(), None, proj_mask.clone())?),
             };
-            let request = ScanRequest::new(blueprint).with_tuning(ScanTuning {
-                target_morsel_rows: morsel_target,
-                ..ScanTuning::default()
-            });
+            let request = ScanSpec::new(blueprint)
+                .with_tuning(ScanTuning {
+                    target_morsel_rows: morsel_target,
+                    ..ScanTuning::default()
+                })
+                .into_request(scandal::compile::EvidenceEvaluator::default_session());
             file.expand(&request, &mut io_cx).await
         };
         drive_open_future(
@@ -1494,10 +1496,10 @@ async fn run_single_scandal_parquet(
     if let QueryMode::LineitemZeroIoAgg { expected_count } = mode {
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(blueprint),
+            ScanSpec::new(blueprint),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        ));
+        )?);
         let mut w = scan.worker();
         loop {
             match w.step()? {
@@ -1575,10 +1577,10 @@ async fn run_single_scandal_parquet(
 
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(blueprint),
+        ScanSpec::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    ));
+    )?);
 
     let stop_prefetch = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
@@ -2069,10 +2071,12 @@ async fn run_single_scandal_vortex(
                 None => Arc::new(Blueprint::compile(node.dtype(), None, proj_mask.clone())?),
             };
             // Object storage favours whole zones per morsel over the default target.
-            let request = ScanRequest::new(blueprint).with_tuning(ScanTuning {
-                coarse_morsels: is_cloud,
-                ..ScanTuning::default()
-            });
+            let request = ScanSpec::new(blueprint)
+                .with_tuning(ScanTuning {
+                    coarse_morsels: is_cloud,
+                    ..ScanTuning::default()
+                })
+                .into_request(scandal::compile::EvidenceEvaluator::default_session());
             let plan = node.expand(&request, &mut io_cx).await?;
             Ok::<_, vortex::error::VortexError>((node.footer().clone(), plan))
         });
@@ -2120,10 +2124,10 @@ async fn run_single_scandal_vortex(
     if let QueryMode::LineitemZeroIoAgg { expected_count } = mode {
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanRequest::new(blueprint),
+            ScanSpec::new(blueprint),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
-        ));
+        )?);
         let mut w = scan.worker();
         loop {
             match w.step()? {
@@ -2157,10 +2161,10 @@ async fn run_single_scandal_vortex(
     let effective_workers = num_workers.max(1).min(count_plan_morsels(&plan).max(1));
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(blueprint),
+        ScanSpec::new(blueprint),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    ));
+    )?);
 
     let mut run_metrics = if let Some(local_fd) = opened_local_fd {
         run_vx_nvme_scan(

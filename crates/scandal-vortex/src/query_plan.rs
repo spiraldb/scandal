@@ -791,7 +791,7 @@ impl LazyNode for VortexLazyTableFile {
         request: &'a scandal::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        if request.deletes.is_some() {
+        if request.deletes().is_some() {
             return Box::pin(async {
                 vortex_error::vortex_bail!(
                     "Vortex selection plans cannot apply an external file delete mask"
@@ -1014,12 +1014,15 @@ mod tests {
             }
 
             let shared_state = Arc::new(VortexSharedState::new());
-            let request = scandal::format::ScanRequest::new(bp_a);
+            let request = scandal::format::ScanSpec::new(bp_a);
             let plan =
                 VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
                     .lower_selected(
                         vxf.footer().layout(),
-                        request.query_for(&root_dt),
+                        request
+                            .clone()
+                            .into_request(scandal::compile::EvidenceEvaluator::default_session())
+                            .query_for(&root_dt),
                         None,
                         SelectionDeletes::KeepAll,
                         shared_state,
@@ -1029,7 +1032,7 @@ mod tests {
                 request,
                 Arc::clone(&scheduler),
                 OrderMode::Unordered,
-            )
+            )?
             .with_session(session.clone())
             .with_expected_workers(4)
             .start();
@@ -1158,10 +1161,10 @@ mod tests {
                 )?);
                 let scan = Scan::builder_with_scheduler(
                     Arc::clone(&plan),
-                    scandal::format::ScanRequest::new(Arc::clone(&bp)),
+                    scandal::format::ScanSpec::new(Arc::clone(&bp)),
                     Arc::clone(&scheduler),
                     OrderMode::Unordered,
-                )
+                )?
                 .with_session(session.clone())
                 .with_priority_order(priority.with_external_feedback())
                 .with_expected_workers(4)

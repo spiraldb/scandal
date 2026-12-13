@@ -10,7 +10,7 @@ use vortex_error::VortexResult;
 
 use super::{CountKept, int};
 use crate::compile::Blueprint;
-use crate::format::{Directory, FileFormat, ScanNeeds, ScanRequest};
+use crate::format::{Directory, FileFormat, ScanNeeds, ScanRequest, ScanSpec};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::plan::{FieldId, IoCx, LazyNode, Plan, RowSet, col, eq, lit};
 use crate::split::ResolvedDeleteSource;
@@ -65,8 +65,8 @@ impl LazyNode for Footer {
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let view = self.expansions.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(request.needs.dynamic_zone_cols, [FieldId(1)]);
-        assert_eq!(request.deletes.is_some(), view == 1);
+        assert_eq!(request.needs().dynamic_zone_cols, [FieldId(1)]);
+        assert_eq!(request.deletes().is_some(), view == 1);
         assert_eq!(
             request.query_for(&self.dtype).compaction_allowed(),
             view == 0
@@ -121,16 +121,19 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
     assert!(opened.discovery().is_none());
     assert_eq!(opened.dtype(), &table);
     let filter = eq(col("a"), lit(8_i64)).bind(&table)?;
-    let request = ScanRequest::new(Arc::new(Blueprint::project_all(&table, Some(filter))))
-        .with_needs(ScanNeeds {
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&table, Some(filter)))).with_needs(
+        ScanNeeds {
             dynamic_zone_cols: vec![FieldId(0)],
             ..Default::default()
-        });
+        },
+    );
     let deleted = request
         .clone()
         .with_deletes(Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
             2..5,
         ))));
+    let deleted = deleted.into_request(crate::compile::EvidenceEvaluator::default_session());
+    let request = request.into_request(crate::compile::EvidenceEvaluator::default_session());
     let restricted = deleted.for_file(&table, true);
     for view in [&request, &deleted, &restricted] {
         let parts = opened

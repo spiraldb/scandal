@@ -59,7 +59,7 @@ use crate::{
     VortexSortedProbeExt,
 };
 use scandal::compile::Blueprint;
-use scandal::format::ScanRequest;
+use scandal::format::ScanSpec;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult};
 use scandal::kernel::{
     CompositeKeySpec, NullsOrder, RowKey, SortDirection, SortKeyColumn, SortOrder, ZoneKeySpan,
@@ -221,10 +221,10 @@ fn measure_full_scan_io(
     let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_cols)?);
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanRequest::new(bp),
+        ScanSpec::new(bp),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
-    );
+    )?;
     let mut worker = scan.worker();
     let mut total_rows = 0usize;
     loop {
