@@ -23,9 +23,7 @@ impl ProbeCache {
         if !req.placement().is_host() {
             return None;
         }
-        self.index
-            .get(&req.target)
-            .filter(|buf| buf.is_aligned_to(req.alignment()))
+        self.host(&req.target)
     }
 
     fn retain(&self, entries: &[PlacedBuffer], pinned: &FxHashSet<ReadTarget>) {

@@ -23,7 +23,7 @@ impl ProbeCache {
     /// Default data and dictionary capacities shared by both probe drivers.
     #[must_use]
     pub fn for_scheduler(scheduler: &Arc<IoScheduler>) -> Self {
-        Self::new(scheduler, 32 << 20, 8 << 20)
+        Self::for_block_size(scheduler, 32 << 20, 8 << 20, 256 << 10)
     }
 
     /// Create a read cache with byte limits for data and structural inputs.
@@ -70,6 +70,14 @@ impl ProbeCache {
         Ok(())
     }
 
+    // ReadTarget equality ignores alignment. A cached interior slice can
+    // satisfy one consumer while another needs an aligned transfer.
+    pub(super) fn host(&self, target: &ReadTarget) -> Option<BufferHandle> {
+        self.index
+            .get(target)
+            .filter(|buf| buf.is_aligned_to(target.read.alignment()))
+    }
+
     /// Read structural inputs in caller order. Only misses require a transfer.
     /// Validate hits too, since a previous probe may have read the same range as data.
     pub async fn read_pinned<T>(
@@ -83,7 +91,7 @@ impl ProbeCache {
         let mut missing = Vec::new();
         let mut items = Vec::with_capacity(targets.len());
         for &target in targets {
-            let hit = self.index.get(&target);
+            let hit = self.host(&target);
             if hit.is_none() {
                 missing.push(target);
             }
@@ -111,5 +119,50 @@ impl ProbeCache {
         }
         self.index.insert_batch(insert);
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{ByteRead, ObjectSpec, ReadResult};
+    use std::task::{Context, Poll, Waker};
+    use vortex_buffer::{Alignment, ByteBuffer};
+
+    #[test]
+    fn an_interior_hit_must_meet_the_structural_read_alignment() -> VortexResult<()> {
+        let io = Arc::new(IoScheduler::default());
+        let object = io.register(ObjectSpec::nvme("slab", Some(32)));
+        let cache = ProbeCache::new(&io, 0, 64);
+        let weak = ReadTarget::new(object, ByteRead::range(1, 8));
+        let align = Alignment::of::<u64>();
+        let strict = ReadTarget::new(object, ByteRead::range_aligned(1, 8, align));
+        let kind = PinnedKind::ZoneMap;
+        let slice = BufferHandle::new_host(ByteBuffer::zeroed(9).slice(1..9));
+        assert!(!slice.is_aligned_to(align));
+        assert!(cache.index.insert(weak, slice, 8, CacheTier::Pinned(kind)));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let mut cx = IoCx::new(&scope, &mut session);
+        for cold in [true, false] {
+            let targets = [strict];
+            let mut future = Box::pin(
+                cache.read_pinned(&mut cx, &targets, kind, |_, b| Ok(b.is_aligned_to(align))),
+            );
+            let mut task = Context::from_waker(Waker::noop());
+            if cold {
+                assert!(future.as_mut().poll(&mut task).is_pending());
+                let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+                ack.complete(Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::zeroed(8)),
+                    None,
+                )));
+            }
+            let Poll::Ready(result) = future.as_mut().poll(&mut task) else {
+                panic!("unexpected cache miss")
+            };
+            assert_eq!(result?, [true]);
+        }
+        Ok(())
     }
 }

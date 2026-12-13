@@ -19,7 +19,7 @@ use crate::plan::build_single_row_group_plan;
 /// fetch metadata blocks and lower `RowGroup`s on NVMe vs high-TTFB cloud object storage (`S3` / `GCS`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DuckDbOpenOptions {
-    /// When `true`, `open_with_options` skips eager `free_list` prefetch of `PersistentColumnData`
+    /// When `true` with lazy row groups, `open_with_options` skips eager `free_list` prefetch of `PersistentColumnData`
     /// metadata blocks and fetches only the blocks needed to parse `Catalog` + `RowGroup` pointers.
     pub defer_column_metadata: bool,
     /// When `true`, [`crate::plan::DuckDbPlanBuilder::build`] wraps each non-empty `RowGroup` in
@@ -85,7 +85,12 @@ impl DuckDbOpenOptions {
         }
     }
 
-    /// Sets `defer_column_metadata`.
+    // Synchronous fields have no opportunity to fetch a missing block.
+    pub(crate) const fn defers_columns(self) -> bool {
+        self.lazy_row_groups && self.defer_column_metadata
+    }
+
+    /// Sets `defer_column_metadata`. Eager row groups always load their inputs.
     #[must_use]
     pub const fn with_defer_column_metadata(mut self, defer: bool) -> Self {
         self.defer_column_metadata = defer;

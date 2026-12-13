@@ -186,7 +186,7 @@ impl DuckDbDatabase {
         let header = headers
             .pop()
             .ok_or_else(|| vortex_err!("missing DuckDB header"))?;
-        Discovery::new(header, !options.defer_column_metadata, metered(io))
+        Discovery::new(header, !options.defers_columns(), metered(io))
             .drive(object, options, io, Source::Cache(cache))
             .await
     }
@@ -259,7 +259,7 @@ impl DuckDbDatabase {
                 };
                 (header, tail)
             };
-            Discovery::new(header, !options.defer_column_metadata, metered(io))
+            Discovery::new(header, !options.defers_columns(), metered(io))
                 .drive(object, options, io, Source::Storage(tail))
                 .await
         }

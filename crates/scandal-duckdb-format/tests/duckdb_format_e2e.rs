@@ -1523,6 +1523,43 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         lazy_db.metadata_store().len()
     );
 
+    // A whole-file shortcut used to hide the missing eager dependency.
+    // The same synchronous plan must work when the budget rules it out.
+    assert!(
+        lazy_db
+            .open_random_probe("wide_lazy", ColMask::all(), Arc::clone(&lazy_sched))
+            .is_err()
+    );
+    for pool in [None, Some(scandal::SegmentBudget::new(64 << 20))] {
+        let io = Arc::new(IoScheduler::new(IoLimits::nvme(), pool));
+        let id = io.register(ObjectSpec::nvme("wide", Some(file_len)));
+        let driver = Arc::new(MemoryObjectDriver::new());
+        driver.insert(id, raw_bytes.clone());
+        let scope = io.scope();
+        let mut session = scope.session();
+        let mut cx = IoCx::new(&scope, &mut session);
+        let options = DuckDbOpenOptions::new()
+            .with_defer_column_metadata(true)
+            .with_small_file_single_get_limit(u64::MAX);
+        let db = drive_async_with_driver(
+            &io,
+            driver.as_ref(),
+            DuckDbDatabase::open_with_options(id, options, &mut cx),
+        )?;
+        let plan = db.table_plan("wide_lazy")?;
+        let pred = bound::lt(bound::col("id", dt.clone()), bound::lit(500_i64));
+        let bp = Blueprint::compile(&dt, Some(pred), ColMask::from_indices(vec![FieldId(23)]))?;
+        let batches = execute_scan_parallel(
+            plan,
+            Arc::new(bp),
+            Arc::clone(&io),
+            driver,
+            2,
+            OrderMode::Unordered,
+        )?;
+        assert_eq!(batches.iter().map(|b| b.len()).sum::<usize>(), 500);
+    }
+
     // 3. Verify unopened `DuckDbLazyTable` (`0` GETs before `Scan`, `0` GETs for `COUNT(*)` with
     //    `with_guaranteed_no_deletes(true)`, and exact lazy open + scan on S3 `DuckDbOpenOptions::s3()`)!
     let tbl_sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));

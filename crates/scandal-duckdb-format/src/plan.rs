@@ -359,7 +359,7 @@ pub struct DuckDbDatabase {
     object_id: ObjectId,
     catalog: Arc<DuckDbCatalog>,
     meta_store: Arc<MetadataBlockStore>,
-    options: DuckDbOpenOptions,
+    pub(crate) options: DuckDbOpenOptions,
 }
 
 impl DuckDbDatabase {
