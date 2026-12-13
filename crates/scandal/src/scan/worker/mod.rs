@@ -359,6 +359,14 @@ enum Suspension {
     },
 }
 
+// What would be lost if this host call unwound? A peer can retire
+// speculative input at LIMIT. Only a delivery survives that boundary.
+enum Obligation {
+    None,
+    Input,
+    Delivery,
+}
+
 /// Multi-slot sans-IO scan worker with deterministic RAII `Drop`.
 pub struct Worker {
     steal_victim_hint: usize,
@@ -380,6 +388,7 @@ pub struct Worker {
     /// table list, enabling 1-ahead footer overlap without losing DFS locality).
     local_runs: Vec<Arc<PartitionRun>>,
     ready_batches: VecDeque<ArrayRef>,
+    obligation: Obligation,
     stats: WorkerStats,
     issuer: Issuer,
     fold_turn: FoldTurn,
@@ -449,6 +458,7 @@ impl Worker {
             suspension: None,
             local_runs: Vec::with_capacity(2),
             ready_batches: VecDeque::new(),
+            obligation: Obligation::None,
             stats: WorkerStats::default(),
             reduction: ReductionOutput::new(blueprint, work.partials.clone()),
             agg_state: ScanAggState::new(blueprint.aggregates()),
@@ -769,38 +779,39 @@ impl Worker {
         self.release_all_slots();
     }
 
-    // A synchronous wake can panic after a task has been removed from a
-    // queue but before the host receives the result. Finish bookkeeping,
-    // then fail the run before propagating the original panic. A caller
-    // that catches it cannot silently collect a truncated result.
     fn transition<T>(
         &mut self,
-        owns_batch: fn(&T) -> bool,
         drive: impl FnOnce(&mut Self) -> VortexResult<T>,
     ) -> VortexResult<T> {
-        let mut interrupted = true;
-        match catch_unwind(AssertUnwindSafe(|| {
+        debug_assert!(matches!(self.obligation, Obligation::None));
+        self.obligation = Obligation::Input;
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
             let callbacks = Callbacks::enter();
             let result = drive(self);
-            // After settling the transition only a host-bound batch can
-            // be lost. Offloaded work carries its own abandonment ticket.
-            // A late or foreign completion may wake an unrelated consumer.
-            interrupted = result.as_ref().is_ok_and(owns_batch);
-            // Keep any output in a local until all callbacks have settled.
-            // Unwinding must drop the batch before we leave the transaction.
+            // Offloaded work owns an abandonment ticket. Only a claimed
+            // batch is still ours until the last deferred callback returns.
+            if matches!(self.obligation, Obligation::Input) {
+                self.obligation = Obligation::None;
+            }
             drop(callbacks);
             result
-        })) {
-            Ok(result) => result,
-            Err(panic) => {
-                let _callbacks = Callbacks::enter();
-                if interrupted {
+        }));
+        let obligation = std::mem::replace(&mut self.obligation, Obligation::None);
+        outcome.unwrap_or_else(|panic| {
+            let _callbacks = Callbacks::enter();
+            match obligation {
+                Obligation::None => {}
+                Obligation::Input => {
                     self.shared
-                        .fail(vortex_error::vortex_err!("worker transition panicked"));
+                        .fail_input(vortex_error::vortex_err!("worker input panicked"));
                 }
-                resume_unwind(panic)
+                Obligation::Delivery => {
+                    self.shared
+                        .fail(vortex_error::vortex_err!("worker delivery panicked"));
+                }
             }
-        }
+            resume_unwind(panic)
+        })
     }
 
     /// Non-blocking planning step: advances metadata, `Plan::Lazy` footers, `EvidenceSource`
@@ -810,19 +821,16 @@ impl Worker {
     /// A cooperative turn boundary is reported as an immediately ready waiter.
     /// Hosts using `drive` receive an explicit `DriveStep::Yield`.
     pub fn poll(&mut self) -> VortexResult<Step> {
-        self.transition(
-            |step| matches!(step, Step::Batch(_)),
-            |worker| {
-                let mut turn = worker.begin_turn();
-                let mut step = worker
-                    .poll_turn(true, &mut turn)?
-                    .unwrap_or_else(|| Step::Blocked(Waiter::ready()));
-                if let Step::Compute(work) = &mut step {
-                    work.handoff(&worker.shared, turn);
-                }
-                Ok(step)
-            },
-        )
+        self.transition(|worker| {
+            let mut turn = worker.begin_turn();
+            let mut step = worker
+                .poll_turn(true, &mut turn)?
+                .unwrap_or_else(|| Step::Blocked(Waiter::ready()));
+            if let Step::Compute(work) = &mut step {
+                work.handoff(&worker.shared, turn);
+            }
+            Ok(step)
+        })
     }
 
     // Acquire before disarming a resumed wait. One turn spans all inline
@@ -1022,6 +1030,7 @@ impl Worker {
     }
 
     fn finish_batch(&mut self, batch: ArrayRef) -> VortexResult<Option<ArrayRef>> {
+        self.obligation = Obligation::Delivery;
         if self.shared.needs_input() {
             let lookahead = self.stage_pre_batch_lookahead();
             self.settle_input(lookahead)?;
@@ -1046,7 +1055,7 @@ impl Worker {
     /// `OrderBuffer`. Any follow-up or pre-batch lookahead I/O wave is staged and flushed into
     /// `IoScheduler` before returning so downstream operators overlap CPU with next-wave I/O!
     pub fn complete(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>> {
-        self.transition(Option::is_some, |worker| {
+        self.transition(|worker| {
             let turn = worker.begin_turn();
             let out = worker.complete_turn(result)?;
             if out.is_none() {
@@ -1117,88 +1126,80 @@ impl Worker {
         exec_ctx: &mut ExecutionCtx,
         exec: &mut impl WorkerExecutor,
     ) -> VortexResult<DriveStep> {
-        self.transition(
-            |step| matches!(step, DriveStep::Batch(_)),
-            |worker| {
-                let mut turn = worker.begin_turn();
-                let mut remaining = exec.compute_budget().max(1);
-                loop {
-                    let Some(step) = worker.poll_turn(!exec.has_buffered_output(), &mut turn)?
-                    else {
-                        return Ok(DriveStep::Yield);
-                    };
-                    match step {
-                        Step::Batch(arr) => {
+        self.transition(|worker| {
+            let mut turn = worker.begin_turn();
+            let mut remaining = exec.compute_budget().max(1);
+            loop {
+                let Some(step) = worker.poll_turn(!exec.has_buffered_output(), &mut turn)? else {
+                    return Ok(DriveStep::Yield);
+                };
+                match step {
+                    Step::Batch(arr) => {
+                        if worker.shared.scheduler.has_formable_io() {
+                            exec.kick_io();
+                        }
+                        return Ok(DriveStep::Batch(arr));
+                    }
+                    Step::Compute(work) => {
+                        if worker.shared.scheduler.has_formable_io() {
+                            exec.kick_io();
+                        }
+                        if worker.settle_input(exec.before_compute())?.is_none()
+                            || !worker.shared.needs_input()
+                        {
+                            continue;
+                        }
+                        let Some(res) = worker.settle_input(work.execute_with(exec_ctx))? else {
+                            continue;
+                        };
+                        if let Some(arr) = worker.complete_turn(res)? {
                             if worker.shared.scheduler.has_formable_io() {
                                 exec.kick_io();
                             }
                             return Ok(DriveStep::Batch(arr));
                         }
-                        Step::Compute(work) => {
-                            if worker.shared.scheduler.has_formable_io() {
-                                exec.kick_io();
-                            }
-                            if worker.settle_input(exec.before_compute())?.is_none()
-                                || !worker.shared.needs_input()
-                            {
-                                continue;
-                            }
-                            let Some(res) = worker.settle_input(work.execute_with(exec_ctx))?
-                            else {
-                                continue;
-                            };
-                            if let Some(arr) = worker.complete_turn(res)? {
-                                if worker.shared.scheduler.has_formable_io() {
-                                    exec.kick_io();
-                                }
-                                return Ok(DriveStep::Batch(arr));
-                            }
-                            remaining -= 1;
-                            if remaining == 0 {
-                                let _ = worker.flush_io_if_dirty();
-                                worker.continue_compute(turn);
-                                return Ok(DriveStep::Yield);
-                            }
+                        remaining -= 1;
+                        if remaining == 0 {
+                            let _ = worker.flush_io_if_dirty();
+                            worker.continue_compute(turn);
+                            return Ok(DriveStep::Yield);
                         }
-                        Step::Blocked(waiter) => return Ok(DriveStep::Blocked(waiter)),
-                        Step::Done => return Ok(DriveStep::Done),
                     }
+                    Step::Blocked(waiter) => return Ok(DriveStep::Blocked(waiter)),
+                    Step::Done => return Ok(DriveStep::Done),
                 }
-            },
-        )
+            }
+        })
     }
 
     /// Convenience wrapper running one `poll` + inline `ComputeWork::execute_with` + `complete`
     /// step for simple synchronous callers and tests.
     pub fn step(&mut self) -> VortexResult<Progress> {
-        self.transition(
-            |step| matches!(step, Progress::Batch(_)),
-            |worker| {
-                let mut turn = worker.begin_turn();
-                let Some(step) = worker.poll_turn(true, &mut turn)? else {
-                    return Ok(Progress::Yield);
-                };
-                match step {
-                    Step::Batch(arr) => Ok(Progress::Batch(arr)),
-                    Step::Compute(work) => {
-                        let mut ctx = ExecutionCtx::new(worker.shared.request.session().clone());
-                        let Some(res) = worker.settle_input(work.execute_with(&mut ctx))? else {
-                            return Ok(Progress::Yield);
-                        };
-                        match worker.complete_turn(res)? {
-                            Some(arr) => Ok(Progress::Batch(arr)),
-                            None => {
-                                worker.stats.yields += 1;
-                                worker.continue_compute(turn);
-                                Ok(Progress::Yield)
-                            }
+        self.transition(|worker| {
+            let mut turn = worker.begin_turn();
+            let Some(step) = worker.poll_turn(true, &mut turn)? else {
+                return Ok(Progress::Yield);
+            };
+            match step {
+                Step::Batch(arr) => Ok(Progress::Batch(arr)),
+                Step::Compute(work) => {
+                    let mut ctx = ExecutionCtx::new(worker.shared.request.session().clone());
+                    let Some(res) = worker.settle_input(work.execute_with(&mut ctx))? else {
+                        return Ok(Progress::Yield);
+                    };
+                    match worker.complete_turn(res)? {
+                        Some(arr) => Ok(Progress::Batch(arr)),
+                        None => {
+                            worker.stats.yields += 1;
+                            worker.continue_compute(turn);
+                            Ok(Progress::Yield)
                         }
                     }
-                    Step::Blocked(waiter) => Ok(Progress::Blocked(waiter)),
-                    Step::Done => Ok(Progress::Done),
                 }
-            },
-        )
+                Step::Blocked(waiter) => Ok(Progress::Blocked(waiter)),
+                Step::Done => Ok(Progress::Done),
+            }
+        })
     }
 
     fn poll_inner(&mut self) -> VortexResult<Option<Step>> {
@@ -1663,6 +1664,7 @@ impl Worker {
                     self.abort_early();
                     return Ok(None);
                 }
+                self.obligation = Obligation::Delivery;
                 if rem.load(Ordering::Acquire) == 0 {
                     self.shared.needs_input();
                 }
@@ -1690,6 +1692,9 @@ impl Worker {
         &mut self,
         buffer: &OrderBuffer<DeliveryBatch>,
     ) -> VortexResult<OrderedStep<ArrayRef>> {
+        // Both segmented drain and slicing can unwind after advancing
+        // the shared prefix. They own delivery throughout the operation.
+        self.obligation = Obligation::Delivery;
         let step = if let Some(segments) = self.shared.output.segments() {
             segments.pop_next(buffer)
         } else {
@@ -1712,6 +1717,9 @@ impl Worker {
                 OrderedStep::Done => Ok(OrderedStep::Done),
             }
         };
+        if !matches!(step, Ok(OrderedStep::Batch { .. })) {
+            self.obligation = Obligation::Input;
+        }
         step.map_err(|err| self.shared.fail(err))
     }
 

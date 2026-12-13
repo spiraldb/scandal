@@ -139,8 +139,16 @@ fn stealing_the_only_continuation_transfers_progress_with_its_input() -> VortexR
     Ok(())
 }
 
-#[test]
-fn a_peer_limit_retires_speculation_before_late_acknowledgment() -> VortexResult<()> {
+struct Race {
+    scan: Scan,
+    first: Worker,
+    peer: Worker,
+    held: ComputeWork,
+    pool: SegmentBudget,
+    ceiling: Arc<Ceiling>,
+}
+
+fn race() -> VortexResult<Race> {
     let ceiling = Arc::new(Ceiling(AtomicUsize::new(0), 8));
     let pool = SegmentBudget::new(16).with_accountant(ceiling.clone());
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool.clone())));
@@ -164,6 +172,65 @@ fn a_peer_limit_retires_speculation_before_late_acknowledgment() -> VortexResult
     let Step::Compute(held) = first.poll()? else {
         panic!("missing first offload")
     };
+    Ok(Race {
+        scan,
+        first,
+        peer,
+        held,
+        pool,
+        ceiling,
+    })
+}
+
+struct Interrupted<'a> {
+    first: &'a mut Worker,
+    held: Option<ComputeWork>,
+    delivered: Option<ArrayRef>,
+}
+
+impl WorkerExecutor for Interrupted<'_> {
+    fn before_compute(&mut self) -> VortexResult<()> {
+        self.delivered = self.first.complete(self.held.take().unwrap().execute()?)?;
+        panic!("speculation interrupted after peer delivery")
+    }
+}
+
+#[test]
+fn a_speculative_unwind_cannot_revoke_a_peer_delivery() -> VortexResult<()> {
+    let Race {
+        scan,
+        mut first,
+        mut peer,
+        held,
+        ceiling,
+        ..
+    } = race()?;
+    let mut exec = Interrupted {
+        first: &mut first,
+        held: Some(held),
+        delivered: None,
+    };
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    assert!(catch_unwind(AssertUnwindSafe(|| peer.drive(&mut ctx, &mut exec))).is_err());
+    assert_eq!(exec.delivered.unwrap().len(), 1);
+    assert!(matches!(first.step()?, Progress::Done));
+    assert!(matches!(peer.step()?, Progress::Done));
+    drop((first, peer));
+    assert!(scan.is_drained()?);
+    assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn a_peer_limit_retires_speculation_before_late_acknowledgment() -> VortexResult<()> {
+    let Race {
+        scan,
+        mut first,
+        mut peer,
+        held,
+        pool,
+        ceiling,
+    } = race()?;
     let Step::Compute(winner) = peer.poll()? else {
         panic!("missing peer offload")
     };
