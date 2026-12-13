@@ -345,7 +345,7 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
                     continue;
                 }
                 // Force transient byte-budget evictions across shards between every worker step
-                // to exercise TOCTOU resilience between `VortexFlatLeaf::reads`, `ResolveProjectLists`, and `DecodeLease`.
+                // to exercise TOCTOU resilience between `VortexFlatLeaf::reads`, `ResolveProjectLists`, and `Decode`.
                 for _ in 0..8 {
                     synthetic_seg += 1;
                     shared_state

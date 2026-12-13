@@ -21,41 +21,46 @@ use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolv
 use super::apply_residual_filters_to_decoded;
 use super::decode::decode_plan_with_cols;
 use super::{
-    CachedDictFilter, ComputeKind, ComputeOutcome, ComputeTask, ComputeWorkInner, Computed,
-    DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, ReadGoal, ReadyCompute,
+    CachedDictFilter, ComputeOutcome, ComputeOutput, ComputeSnapshot, ComputeTask, DecodedOutput,
+    DictValuesKey, MorselExecution, MorselOperation, MorselTask, PlanPath, ReadGoal, ReadyCompute,
     apply_dict_codes_filter, cache_remaining_filter_cols, compute_live_slots, decode_column_plan,
-    decode_plan_at_plan_path, eval_conjunct_mask, eval_dict_values_mask, execute_decode_lease,
+    decode_morsel, decode_plan_at_plan_path, eval_conjunct_mask, eval_dict_values_mask,
     masks_for_plan, narrow_active_rows, resolve_ready_lists, resolve_ready_lists_at_plan_path,
     should_use_full_span, subset_positional_mask,
 };
 
 impl ReadyCompute {
-    /// Executes this pure-CPU work unit (zero I/O, zero blocking) and returns a [`Computed`]
-    /// to pass back to [`crate::scan::Worker::complete`].
-    pub(super) fn execute(self) -> VortexResult<Computed> {
-        let session = match &self.inner {
-            ComputeTask::Lease(work) => &work.runtime.bindings.session,
-            ComputeTask::Partial(work) => &work.bindings.session,
+    /// Produce the local [`ComputeOutput`]. The issuing ticket turns it into
+    /// a [`super::ComputeResult`] for [`crate::scan::Worker::complete`].
+    pub(super) fn execute(self) -> VortexResult<ComputeOutput> {
+        let session = match &self.task {
+            ComputeTask::Morsel(work) => &work.snapshot.bindings.session,
+            ComputeTask::AggregatePartial(work) => &work.bindings.session,
         };
         let mut ctx = ExecutionCtx::new(session.clone());
         self.execute_with(&mut ctx)
     }
 
     /// Executes this pure-CPU work unit reusing an existing [`ExecutionCtx`].
-    pub(super) fn execute_with(self, exec_ctx: &mut ExecutionCtx) -> VortexResult<Computed> {
-        let ComputeWorkInner {
-            runtime,
-            mut state,
-            mut bufs,
-            kind,
-        } = match self.inner {
-            ComputeTask::Lease(work) => *work,
-            ComputeTask::Partial(work) => return work.execute(self.row_start, exec_ctx),
+    pub(super) fn execute_with(self, exec_ctx: &mut ExecutionCtx) -> VortexResult<ComputeOutput> {
+        let MorselTask {
+            snapshot,
+            mut execution,
+            mut buffers,
+            operation,
+        } = match self.task {
+            ComputeTask::Morsel(work) => *work,
+            ComputeTask::AggregatePartial(work) => return work.execute(self.row_start, exec_ctx),
         };
 
-        let file_permit = state.lease.subtree_context.resources.file_permit.clone();
-        let outcome = match kind {
-            ComputeKind::FilterStep {
+        let file_permit = execution
+            .morsel
+            .subtree_context
+            .resources
+            .file_permit
+            .clone();
+        let outcome = match operation {
+            MorselOperation::FilterStep {
                 order,
                 step,
                 mut active_rows,
@@ -68,11 +73,11 @@ impl ReadyCompute {
                 use_full_span,
                 kv_store_meta,
             } => {
-                let bp = Arc::clone(&runtime.bindings.blueprint);
+                let bp = Arc::clone(&snapshot.bindings.blueprint);
                 let c_idx = order[step];
                 let conjunct = &bp.conjuncts[c_idx];
                 if !is_partial
-                    && runtime
+                    && snapshot
                         .conjunct_dyn_gens
                         .as_ref()
                         .and_then(|g| g.get(c_idx))
@@ -85,11 +90,11 @@ impl ReadyCompute {
                         .and_then(|s| s.as_bool_opt())
                         .is_some_and(|b| b.value() != Some(true))
                     {
-                        runtime.record_conjunct_ewma(c_idx, 100, 0);
-                        let row_range = state.lease.row_range();
-                        drop(bufs);
-                        drop(state);
-                        return Ok(Computed {
+                        snapshot.record_conjunct_ewma(c_idx, 100, 0);
+                        let row_range = execution.morsel.delivery_row_range();
+                        drop(buffers);
+                        drop(execution);
+                        return Ok(ComputeOutput {
                             file_permit,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 row_range,
@@ -99,10 +104,10 @@ impl ReadyCompute {
                         });
                     }
                 }
-                let decode_cols = &FieldDemand::payload(&bp, &state.lease);
+                let decode_cols = &FieldDemand::payload(&bp, &execution.morsel);
                 let mut survived = execute_single_filter_step(
-                    &mut state,
-                    &runtime,
+                    &mut execution,
+                    &snapshot,
                     &bp,
                     decode_cols,
                     &order,
@@ -115,15 +120,15 @@ impl ReadyCompute {
                     filter_fields,
                     col_needs_full,
                     use_full_span,
-                    &bufs,
+                    &buffers,
                     exec_ctx,
                 )?;
 
                 let mut cur_step = step;
                 if survived {
-                    if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
+                    if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
                         *slot = ConjunctSatisfaction::satisfied_for(
-                            runtime
+                            snapshot
                                 .conjunct_dyn_gens
                                 .as_ref()
                                 .and_then(|g| g.get(c_idx).copied().flatten()),
@@ -131,17 +136,17 @@ impl ReadyCompute {
                     }
 
                     // Synchronous multi-conjunct loop: evaluate subsequent steps whose buffers
-                    // are already present in `bufs` (e.g. from Wave-1 coalescing) without
+                    // are already present in `buffers` (e.g. from Wave-1 coalescing) without
                     // bouncing back through `advance_filter_step`.
                     if kv_store_meta.is_none() {
                         survived = run_sync_filter_loop(
-                            &mut state,
-                            &runtime,
+                            &mut execution,
+                            &snapshot,
                             &bp,
                             &order,
                             &mut cur_step,
                             &mut active_rows,
-                            &mut bufs,
+                            &mut buffers,
                             exec_ctx,
                         )?;
                     }
@@ -150,18 +155,18 @@ impl ReadyCompute {
                             && kv_store_meta.is_none()
                             && !bp.is_aggregate()
                             && !bp.is_unnest()
-                            && let Some(outcome) = try_chain_decode_lease(
-                                &mut state,
-                                &runtime,
+                            && let Some(outcome) = try_chain_morsel_decode(
+                                &mut execution,
+                                &snapshot,
                                 &bp,
                                 &active_rows,
-                                &mut bufs,
+                                &mut buffers,
                                 exec_ctx,
                             )?
                         {
-                            drop(bufs);
-                            drop(state);
-                            return Ok(Computed {
+                            drop(buffers);
+                            drop(execution);
+                            return Ok(ComputeOutput {
                                 file_permit,
                                 outcome: Box::new(outcome),
                             });
@@ -169,18 +174,18 @@ impl ReadyCompute {
                         let kv_filter_bitmap =
                             kv_store_meta.map(|meta| (meta, active_rows.clone()));
                         ComputeOutcome::FilterStep {
-                            state,
+                            execution,
                             order,
                             next_step: cur_step + 1,
                             active_rows,
-                            bufs,
+                            buffers,
                             kv_filter_bitmap,
                         }
                     } else {
-                        let row_range = state.lease.row_range();
-                        let result_cache = state.pending_result_cache.take();
-                        drop(bufs);
-                        drop(state);
+                        let row_range = execution.morsel.delivery_row_range();
+                        let result_cache = execution.pending_result_cache.take();
+                        drop(buffers);
+                        drop(execution);
                         ComputeOutcome::Pruned {
                             row_range,
                             kv_empty_filter: kv_store_meta,
@@ -188,10 +193,10 @@ impl ReadyCompute {
                         }
                     }
                 } else {
-                    let row_range = state.lease.row_range();
-                    let result_cache = state.pending_result_cache.take();
-                    drop(bufs);
-                    drop(state);
+                    let row_range = execution.morsel.delivery_row_range();
+                    let result_cache = execution.pending_result_cache.take();
+                    drop(buffers);
+                    drop(execution);
                     ComputeOutcome::Pruned {
                         row_range,
                         kv_empty_filter: kv_store_meta,
@@ -199,7 +204,7 @@ impl ReadyCompute {
                     }
                 }
             }
-            ComputeKind::DictValues {
+            MorselOperation::DictValues {
                 order,
                 step,
                 active_rows,
@@ -211,10 +216,10 @@ impl ReadyCompute {
                 share_id,
                 gen_before,
             } => {
-                let bp = Arc::clone(&runtime.bindings.blueprint);
+                let bp = Arc::clone(&snapshot.bindings.blueprint);
                 let c_idx = order[step];
                 let values_key = DictValuesKey::from_values_plan(&values_plan);
-                let cached_hit = runtime
+                let cached_hit = snapshot
                     .bindings
                     .dictionaries
                     .get(&(share_id, values_key.clone(), c_idx), gen_before);
@@ -224,11 +229,11 @@ impl ReadyCompute {
                     let conjunct = &bp.conjuncts[c_idx];
                     let val_rows = values_plan.dictionary_value_rows()?;
                     let values_arr = decode_column_plan(
-                        &mut state,
-                        &runtime,
+                        &mut execution,
+                        &snapshot,
                         &values_plan,
                         &val_rows,
-                        &bufs,
+                        &buffers,
                         exec_ctx,
                     )?;
                     let val_len = values_arr.len();
@@ -242,25 +247,25 @@ impl ReadyCompute {
                         val_mask,
                         dyn_gen: gen_before,
                     };
-                    runtime
+                    snapshot
                         .bindings
                         .dictionaries
                         .insert((share_id, values_key, c_idx), cached.clone());
                     cached
                 };
                 if matches!(cached.val_mask, Mask::Values(_))
-                    && state.wave1_fused_filters
-                    && state.kv_probed_conjuncts.is_empty()
-                    && state.pending_result_cache.is_none()
+                    && execution.wave1_fused_filters
+                    && execution.kv_probed_conjuncts.is_empty()
+                    && execution.pending_result_cache.is_none()
                 {
                     let mut active_rows = active_rows.clone();
                     let mut codes_reqs = Vec::new();
-                    let mut codes_ok = state
+                    let mut codes_ok = execution
                         .collect_reads(&bp, &codes_plan, &active_rows, &mut codes_reqs)
                         .is_ok();
                     if codes_ok {
                         for val_plan in &ancestor_validities {
-                            if state
+                            if execution
                                 .collect_reads(&bp, val_plan, &active_rows, &mut codes_reqs)
                                 .is_err()
                             {
@@ -269,13 +274,13 @@ impl ReadyCompute {
                             }
                         }
                     }
-                    if codes_ok && codes_reqs.iter().all(|r| bufs.satisfies_request(r)) {
+                    if codes_ok && codes_reqs.iter().all(|r| buffers.satisfies_request(r)) {
                         for r in &codes_reqs {
-                            let _ = bufs.ensure_subrange_entry(r);
+                            let _ = buffers.ensure_subrange_entry(r);
                         }
                         let mut survived = apply_dict_codes_filter(
-                            &mut state,
-                            &runtime,
+                            &mut execution,
+                            &snapshot,
                             &bp,
                             c_idx,
                             &order,
@@ -287,13 +292,13 @@ impl ReadyCompute {
                             &codes_plan,
                             share_id,
                             cached,
-                            &bufs,
+                            &buffers,
                             exec_ctx,
                         )?;
                         if survived {
-                            if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
+                            if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
                                 *slot = ConjunctSatisfaction::satisfied_for(
-                                    runtime
+                                    snapshot
                                         .conjunct_dyn_gens
                                         .as_ref()
                                         .and_then(|g| g.get(c_idx).copied().flatten()),
@@ -301,53 +306,53 @@ impl ReadyCompute {
                             }
                             let mut cur_step = step;
                             survived = run_sync_filter_loop(
-                                &mut state,
-                                &runtime,
+                                &mut execution,
+                                &snapshot,
                                 &bp,
                                 &order,
                                 &mut cur_step,
                                 &mut active_rows,
-                                &mut bufs,
+                                &mut buffers,
                                 exec_ctx,
                             )?;
                             if survived {
                                 if cur_step + 1 >= order.len()
                                     && !bp.is_aggregate()
                                     && !bp.is_unnest()
-                                    && let Some(outcome) = try_chain_decode_lease(
-                                        &mut state,
-                                        &runtime,
+                                    && let Some(outcome) = try_chain_morsel_decode(
+                                        &mut execution,
+                                        &snapshot,
                                         &bp,
                                         &active_rows,
-                                        &mut bufs,
+                                        &mut buffers,
                                         exec_ctx,
                                     )?
                                 {
-                                    drop(bufs);
-                                    drop(state);
-                                    return Ok(Computed {
+                                    drop(buffers);
+                                    drop(execution);
+                                    return Ok(ComputeOutput {
                                         file_permit,
                                         outcome: Box::new(outcome),
                                     });
                                 }
-                                return Ok(Computed {
+                                return Ok(ComputeOutput {
                                     file_permit,
                                     outcome: Box::new(ComputeOutcome::FilterStep {
-                                        state,
+                                        execution,
                                         order,
                                         next_step: cur_step + 1,
                                         active_rows,
-                                        bufs,
+                                        buffers,
                                         kv_filter_bitmap: None,
                                     }),
                                 });
                             }
                         }
-                        let row_range = state.lease.row_range();
-                        let result_cache = state.pending_result_cache.take();
-                        drop(bufs);
-                        drop(state);
-                        return Ok(Computed {
+                        let row_range = execution.morsel.delivery_row_range();
+                        let result_cache = execution.pending_result_cache.take();
+                        drop(buffers);
+                        drop(execution);
+                        return Ok(ComputeOutput {
                             file_permit,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 row_range,
@@ -358,7 +363,7 @@ impl ReadyCompute {
                     }
                 }
                 ComputeOutcome::DictValues {
-                    state,
+                    execution,
                     order,
                     step,
                     active_rows,
@@ -368,10 +373,10 @@ impl ReadyCompute {
                     codes_plan,
                     share_id,
                     cached,
-                    bufs,
+                    buffers,
                 }
             }
-            ComputeKind::DictCodes {
+            MorselOperation::DictCodes {
                 order,
                 step,
                 mut active_rows,
@@ -383,11 +388,11 @@ impl ReadyCompute {
                 cached,
                 kv_store_meta,
             } => {
-                let bp = Arc::clone(&runtime.bindings.blueprint);
+                let bp = Arc::clone(&snapshot.bindings.blueprint);
                 let c_idx = order[step];
                 let survived = apply_dict_codes_filter(
-                    &mut state,
-                    &runtime,
+                    &mut execution,
+                    &snapshot,
                     &bp,
                     c_idx,
                     &order,
@@ -399,13 +404,13 @@ impl ReadyCompute {
                     &codes_plan,
                     share_id,
                     cached,
-                    &bufs,
+                    &buffers,
                     exec_ctx,
                 )?;
                 if survived {
-                    if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
+                    if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
                         *slot = ConjunctSatisfaction::satisfied_for(
-                            runtime
+                            snapshot
                                 .conjunct_dyn_gens
                                 .as_ref()
                                 .and_then(|g| g.get(c_idx).copied().flatten()),
@@ -415,13 +420,13 @@ impl ReadyCompute {
                     let mut loop_survived = true;
                     if kv_store_meta.is_none() {
                         loop_survived = run_sync_filter_loop(
-                            &mut state,
-                            &runtime,
+                            &mut execution,
+                            &snapshot,
                             &bp,
                             &order,
                             &mut cur_step,
                             &mut active_rows,
-                            &mut bufs,
+                            &mut buffers,
                             exec_ctx,
                         )?;
                     }
@@ -430,18 +435,18 @@ impl ReadyCompute {
                             && kv_store_meta.is_none()
                             && !bp.is_aggregate()
                             && !bp.is_unnest()
-                            && let Some(outcome) = try_chain_decode_lease(
-                                &mut state,
-                                &runtime,
+                            && let Some(outcome) = try_chain_morsel_decode(
+                                &mut execution,
+                                &snapshot,
                                 &bp,
                                 &active_rows,
-                                &mut bufs,
+                                &mut buffers,
                                 exec_ctx,
                             )?
                         {
-                            drop(bufs);
-                            drop(state);
-                            return Ok(Computed {
+                            drop(buffers);
+                            drop(execution);
+                            return Ok(ComputeOutput {
                                 file_permit,
                                 outcome: Box::new(outcome),
                             });
@@ -449,18 +454,18 @@ impl ReadyCompute {
                         let kv_filter_bitmap =
                             kv_store_meta.map(|meta| (meta, active_rows.clone()));
                         ComputeOutcome::FilterStep {
-                            state,
+                            execution,
                             order,
                             next_step: cur_step + 1,
                             active_rows,
-                            bufs,
+                            buffers,
                             kv_filter_bitmap,
                         }
                     } else {
-                        let row_range = state.lease.row_range();
-                        let result_cache = state.pending_result_cache.take();
-                        drop(bufs);
-                        drop(state);
+                        let row_range = execution.morsel.delivery_row_range();
+                        let result_cache = execution.pending_result_cache.take();
+                        drop(buffers);
+                        drop(execution);
                         ComputeOutcome::Pruned {
                             row_range,
                             kv_empty_filter: kv_store_meta,
@@ -468,10 +473,10 @@ impl ReadyCompute {
                         }
                     }
                 } else {
-                    let row_range = state.lease.row_range();
-                    let result_cache = state.pending_result_cache.take();
-                    drop(bufs);
-                    drop(state);
+                    let row_range = execution.morsel.delivery_row_range();
+                    let result_cache = execution.pending_result_cache.take();
+                    drop(buffers);
+                    drop(execution);
                     ComputeOutcome::Pruned {
                         row_range,
                         kv_empty_filter: kv_store_meta,
@@ -479,7 +484,7 @@ impl ReadyCompute {
                     }
                 }
             }
-            ComputeKind::ResolveFilterLists {
+            MorselOperation::ResolveFilterLists {
                 order,
                 step,
                 active_rows,
@@ -489,95 +494,113 @@ impl ReadyCompute {
                 filter_fields,
                 col_needs_full,
             } => {
-                let bp = Arc::clone(&runtime.bindings.blueprint);
+                let bp = Arc::clone(&snapshot.bindings.blueprint);
                 for ((id, child, child_masks), read_full) in
                     filter_fields.iter().zip(col_needs_full)
                 {
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if !state.selection.col_cache.has(slot, target_rows)
-                        && (!is_partial || !state.selection.col_cache.has(slot, &active_rows))
+                    if !execution.decode_cache.col_cache.has(slot, target_rows)
+                        && (!is_partial
+                            || !execution.decode_cache.col_cache.has(slot, &active_rows))
                     {
                         let _ = resolve_ready_lists_at_plan_path(
-                            &mut state,
-                            &runtime,
+                            &mut execution,
+                            &snapshot,
                             child,
                             target_rows,
                             child_masks,
                             &PlanPath::root_field(id.0),
                             false,
-                            &bufs,
+                            &buffers,
                             exec_ctx,
                         )?;
                     }
                 }
                 if let Some(vp) = &root_validity_plan {
                     let _ = resolve_ready_lists_at_plan_path(
-                        &mut state,
-                        &runtime,
+                        &mut execution,
+                        &snapshot,
                         vp,
                         &eval_rows,
                         &[FieldMask::All],
                         &PlanPath::root_validity(),
                         false,
-                        &bufs,
+                        &buffers,
                         exec_ctx,
                     )?;
                 }
                 ComputeOutcome::FilterStep {
-                    state,
+                    execution,
                     order,
                     next_step: step,
                     active_rows,
-                    bufs,
+                    buffers,
                     kv_filter_bitmap: None,
                 }
             }
-            ComputeKind::FilterParents { columns, target } => {
-                let mut rows = state.lease.live_rows.clone();
-                let mut parents =
-                    decode_plan_with_cols(&mut state, &runtime, &rows, &bufs, &columns, exec_ctx)?;
+            MorselOperation::FilterParents { columns, target } => {
+                let mut rows = execution.morsel.live_rows.clone();
+                let mut parents = decode_plan_with_cols(
+                    &mut execution,
+                    &snapshot,
+                    &rows,
+                    &buffers,
+                    &columns,
+                    exec_ctx,
+                )?;
                 if apply_residual_filters_to_decoded(
-                    &mut state,
-                    &runtime,
+                    &mut execution,
+                    &snapshot,
                     &mut parents,
                     &mut rows,
                     exec_ctx,
                 )? {
-                    state.lease.live_rows = rows;
-                    state.finish_unnest_page();
+                    execution.morsel.live_rows = rows;
+                    execution.finish_unnest_page();
                     ComputeOutcome::ParentsFiltered {
-                        state,
+                        execution,
                         target,
-                        bufs,
+                        buffers,
                     }
                 } else {
                     ComputeOutcome::Pruned {
-                        row_range: state.lease.row_range(),
+                        row_range: execution.morsel.delivery_row_range(),
                         kv_empty_filter: None,
-                        result_cache: state.pending_result_cache.take(),
+                        result_cache: execution.pending_result_cache.take(),
                     }
                 }
             }
-            ComputeKind::ResolveProjectLists { masks, input } => {
-                let plan = Arc::clone(&state.lease.plan);
-                let rows = state.lease.live_rows.clone();
+            MorselOperation::ResolveProjectLists { masks, input } => {
+                let plan = Arc::clone(&execution.morsel.plan);
+                let rows = execution.morsel.live_rows.clone();
                 let _ = resolve_ready_lists(
-                    &mut state, &runtime, &plan, &rows, &masks, true, &bufs, exec_ctx,
+                    &mut execution,
+                    &snapshot,
+                    &plan,
+                    &rows,
+                    &masks,
+                    true,
+                    &buffers,
+                    exec_ctx,
                 )?;
-                ComputeOutcome::ProjectListsResolved { state, bufs, input }
+                ComputeOutcome::ProjectListsResolved {
+                    execution,
+                    buffers,
+                    input,
+                }
             }
-            ComputeKind::DecodeDistinctDictValues {
+            MorselOperation::DecodeDistinctDictValues {
                 values_plan,
                 key_dtype,
             } => {
                 let val_rows = values_plan.dictionary_value_rows()?;
                 let mut values_arr = decode_column_plan(
-                    &mut state,
-                    &runtime,
+                    &mut execution,
+                    &snapshot,
                     &values_plan,
                     &val_rows,
-                    &bufs,
+                    &buffers,
                     exec_ctx,
                 )?;
                 if values_arr.dtype() != &key_dtype {
@@ -596,41 +619,47 @@ impl ReadyCompute {
                     .into_array();
                     DecodedOutput::Project(st)
                 };
-                let row_range = state.lease.row_range();
-                let result_cache = state.pending_result_cache.take();
-                drop(bufs);
-                drop(state);
+                let row_range = execution.morsel.delivery_row_range();
+                let result_cache = execution.pending_result_cache.take();
+                drop(buffers);
+                drop(execution);
                 ComputeOutcome::Decoded {
                     row_range,
                     output: decoded,
                     result_cache,
                 }
             }
-            ComputeKind::DecodeLease => {
-                let decoded = execute_decode_lease(&mut state, &runtime, &bufs, exec_ctx)?;
-                let row_range = state.lease.row_range();
-                let result_cache = state.pending_result_cache.take();
-                // Drop `bufs` and per-lease caches immediately so `SegmentBudget` permits return
+            MorselOperation::Decode => {
+                let decoded = decode_morsel(&mut execution, &snapshot, &buffers, exec_ctx)?;
+                let row_range = execution.morsel.delivery_row_range();
+                let result_cache = execution.pending_result_cache.take();
+                // Drop `buffers` and per-morsel caches immediately so `SegmentBudget` permits return
                 // right when CPU decode completes!
-                drop(bufs);
-                drop(state);
+                drop(buffers);
+                drop(execution);
                 ComputeOutcome::Decoded {
                     row_range,
                     output: decoded,
                     result_cache,
                 }
             }
-            ComputeKind::UnnestResolveOffsets { target } => {
-                let Some(spec) = runtime.bindings.blueprint.unnest_spec().cloned() else {
+            MorselOperation::UnnestResolveOffsets { target } => {
+                let Some(spec) = snapshot.bindings.blueprint.unnest_spec().cloned() else {
                     vortex_bail!("Internal error: UnnestResolveOffsets on non-Unnest Blueprint");
                 };
-                let offsets_plan =
-                    resolve_unnest_offsets(&mut state, &runtime, &target, &spec, &bufs, exec_ctx)?;
+                let offsets_plan = resolve_unnest_offsets(
+                    &mut execution,
+                    &snapshot,
+                    &target,
+                    &spec,
+                    &buffers,
+                    exec_ctx,
+                )?;
                 if offsets_plan.raw_elem_rows.is_empty() && !offsets_plan.has_any_synth_null {
-                    let row_range = state.lease.row_range();
-                    let result_cache = state.pending_result_cache.take();
-                    drop(bufs);
-                    drop(state);
+                    let row_range = execution.morsel.delivery_row_range();
+                    let result_cache = execution.pending_result_cache.take();
+                    drop(buffers);
+                    drop(execution);
                     ComputeOutcome::Decoded {
                         row_range,
                         output: DecodedOutput::Empty,
@@ -638,83 +667,83 @@ impl ReadyCompute {
                     }
                 } else {
                     ComputeOutcome::UnnestOffsetsResolved {
-                        state,
+                        execution,
                         target,
                         offsets_plan,
-                        bufs,
+                        buffers,
                     }
                 }
             }
-            ComputeKind::ResolveUnnestElemFilterLists {
+            MorselOperation::ResolveUnnestElemFilterLists {
                 target,
                 offsets_plan,
                 elem_rows,
                 rem_offsets,
             } => {
-                if let Some(cu) = runtime.bindings.blueprint.compiled_unnest() {
+                if let Some(cu) = snapshot.bindings.blueprint.compiled_unnest() {
                     let _ = resolve_ready_lists(
-                        &mut state,
-                        &runtime,
+                        &mut execution,
+                        &snapshot,
                         &target.elements,
                         &elem_rows,
                         &cu.masks.elem_filter_masks,
                         false,
-                        &bufs,
+                        &buffers,
                         exec_ctx,
                     )?;
                 }
                 ComputeOutcome::UnnestElemFilterListsResolved {
-                    state,
+                    execution,
                     target,
                     offsets_plan,
                     elem_rows,
                     rem_offsets,
-                    bufs,
+                    buffers,
                 }
             }
-            ComputeKind::UnnestEvalElemFilter {
+            MorselOperation::UnnestEvalElemFilter {
                 target,
                 offsets_plan,
                 elem_rows,
                 rem_offsets,
             } => {
-                let Some(cu) = runtime.bindings.blueprint.compiled_unnest().cloned() else {
+                let Some(cu) = snapshot.bindings.blueprint.compiled_unnest().cloned() else {
                     vortex_bail!("Internal error: UnnestEvalElemFilter on non-Unnest Blueprint");
                 };
                 let final_opt = eval_unnest_elem_filter(
-                    &mut state,
-                    &runtime,
+                    &mut execution,
+                    &snapshot,
                     &target,
                     &offsets_plan,
                     elem_rows,
                     &cu,
-                    &bufs,
+                    &buffers,
                     exec_ctx,
                 )?;
                 if let Some(mut final_plan) = final_opt {
                     final_plan.remaining_offsets = rem_offsets;
                     ComputeOutcome::UnnestElemFiltered {
-                        state,
+                        execution,
                         target,
                         final_plan,
-                        bufs,
+                        buffers,
                     }
                 } else if let Some(next_offsets) = rem_offsets {
-                    state.pending_result_cache = None;
-                    state.finish_unnest_page();
-                    drop(bufs);
+                    execution.pending_result_cache = None;
+                    execution.finish_unnest_page();
+                    drop(buffers);
                     ComputeOutcome::UnnestPage {
                         output: None,
-                        state,
+                        execution,
                         target,
                         next_offsets: *next_offsets,
                     }
                 } else {
                     let output = DecodedOutput::Empty;
-                    let row_range = state.lease.row_range();
-                    let result_cache = state.pending_result_cache.take();
-                    drop(bufs);
-                    drop(state);
+                    let row_range = execution.morsel.delivery_row_range();
+                    let result_cache = execution.pending_result_cache.take();
+                    drop(buffers);
+                    drop(execution);
                     ComputeOutcome::Decoded {
                         row_range,
                         output,
@@ -722,20 +751,20 @@ impl ReadyCompute {
                     }
                 }
             }
-            ComputeKind::ResolveUnnestProjectLists { target, final_plan } => {
-                if let Some(cu) = runtime.bindings.blueprint.compiled_unnest() {
-                    let root_plan = Arc::clone(&state.lease.plan);
+            MorselOperation::ResolveUnnestProjectLists { target, final_plan } => {
+                if let Some(cu) = snapshot.bindings.blueprint.compiled_unnest() {
+                    let root_plan = Arc::clone(&execution.morsel.plan);
                     if !cu.masks.parent_masks.is_empty()
                         && !final_plan.surviving_parent_rows.is_empty()
                     {
                         let _ = resolve_ready_lists(
-                            &mut state,
-                            &runtime,
+                            &mut execution,
+                            &snapshot,
                             &root_plan,
                             &final_plan.surviving_parent_rows,
                             &cu.masks.parent_masks,
                             true,
-                            &bufs,
+                            &buffers,
                             exec_ctx,
                         )?;
                     }
@@ -743,48 +772,53 @@ impl ReadyCompute {
                         && !final_plan.final_elem_rows.is_empty()
                     {
                         let _ = resolve_ready_lists(
-                            &mut state,
-                            &runtime,
+                            &mut execution,
+                            &snapshot,
                             &target.elements,
                             &final_plan.final_elem_rows,
                             &cu.masks.elem_remaining_project_masks,
                             false,
-                            &bufs,
+                            &buffers,
                             exec_ctx,
                         )?;
                     }
                 }
                 ComputeOutcome::UnnestElemFiltered {
-                    state,
+                    execution,
                     target,
                     final_plan,
-                    bufs,
+                    buffers,
                 }
             }
-            ComputeKind::UnnestDecode {
+            MorselOperation::UnnestDecode {
                 target,
                 mut final_plan,
             } => {
                 let rem_offsets = final_plan.remaining_offsets.take();
                 let decoded = execute_unnest_decode(
-                    &mut state, &runtime, &target, final_plan, &bufs, exec_ctx,
+                    &mut execution,
+                    &snapshot,
+                    &target,
+                    final_plan,
+                    &buffers,
+                    exec_ctx,
                 )?;
                 if let Some(next_offsets) = rem_offsets {
-                    state.pending_result_cache = None;
-                    state.finish_unnest_page();
-                    drop(bufs);
+                    execution.pending_result_cache = None;
+                    execution.finish_unnest_page();
+                    drop(buffers);
                     ComputeOutcome::UnnestPage {
-                        state,
+                        execution,
                         target,
                         next_offsets: *next_offsets,
                         output: decoded,
                     }
                 } else {
                     let output = decoded.map_or(DecodedOutput::Empty, DecodedOutput::Project);
-                    let row_range = state.lease.row_range();
-                    let result_cache = state.pending_result_cache.take();
-                    drop(bufs);
-                    drop(state);
+                    let row_range = execution.morsel.delivery_row_range();
+                    let result_cache = execution.pending_result_cache.take();
+                    drop(buffers);
+                    drop(execution);
                     ComputeOutcome::Decoded {
                         row_range,
                         output,
@@ -794,7 +828,7 @@ impl ReadyCompute {
             }
         };
 
-        Ok(Computed {
+        Ok(ComputeOutput {
             file_permit,
             outcome: Box::new(outcome),
         })
@@ -803,8 +837,8 @@ impl ReadyCompute {
 
 #[expect(clippy::too_many_arguments)]
 fn execute_single_filter_step(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
     bp: &Blueprint,
     decode_cols: &crate::plan::ColMask,
     order: &[usize],
@@ -817,31 +851,31 @@ fn execute_single_filter_step(
     filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
     col_needs_full: Vec<bool>,
     use_full_span: bool,
-    bufs: &ReadBuffers,
+    buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let c_idx = order[step];
     let conjunct = &bp.conjuncts[c_idx];
 
     if use_full_span {
-        let morsel_rows = state.lease.plan.row_count();
+        let morsel_rows = execution.morsel.plan.row_count();
         let morsel_len = usize::try_from(morsel_rows).unwrap_or(0);
         let full_rows = RowSet::from_range(0..morsel_rows);
         let mut eval_cols: Vec<(FieldId, ArrayRef)> = Vec::with_capacity(filter_fields.len());
 
         for (id, child, child_masks) in filter_fields {
             let slot = bp.slot_for_field_id(id);
-            if let Some(full_arr) = state.selection.col_cache.get_full(slot, morsel_rows) {
+            if let Some(full_arr) = execution.decode_cache.col_cache.get_full(slot, morsel_rows) {
                 eval_cols.push((id, full_arr));
                 continue;
             }
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
             let full_arr = decode_plan_at_plan_path(
-                state,
-                runtime,
+                execution,
+                snapshot,
                 &child,
                 &full_rows,
-                bufs,
+                buffers,
                 &child_masks,
                 &PlanPath::root_field(id.0),
                 None,
@@ -849,23 +883,24 @@ fn execute_single_filter_step(
                 exec_ctx,
             )?;
             if is_full_child {
-                let root_dtype = state.lease.plan.dtype();
+                let root_dtype = execution.morsel.plan.dtype();
                 let in_decode = decode_cols.contains_in_dtype(id, root_dtype);
                 let in_later = order[step + 1..].iter().any(|&next_c| {
                     let referenced = bp.conjuncts[next_c]
                         .filter_cols
                         .contains_in_dtype(id, root_dtype);
                     referenced
-                        && state
-                            .conjunct_satisfaction
+                        && execution
+                            .satisfaction_by_slot
                             .get(next_c)
                             .is_none_or(|s| !s.is_all())
                 });
                 if in_decode || in_later {
-                    state
-                        .selection
-                        .col_cache
-                        .insert_full(slot, morsel_rows, full_arr.clone());
+                    execution.decode_cache.col_cache.insert_full(
+                        slot,
+                        morsel_rows,
+                        full_arr.clone(),
+                    );
                 }
             }
             eval_cols.push((id, full_arr));
@@ -875,7 +910,7 @@ fn execute_single_filter_step(
             conjunct,
             &eval_cols,
             morsel_len,
-            state.lease.plan.dtype(),
+            execution.morsel.plan.dtype(),
             None,
             is_struct_root,
             exec_ctx,
@@ -883,23 +918,23 @@ fn execute_single_filter_step(
         let decoded_bytes: u64 = eval_cols.iter().map(|(_, a)| a.nbytes()).sum();
         let cost_ns = (decoded_bytes / 64).max(250);
         if matches!(full_eval_mask, Mask::AllTrue(_)) {
-            runtime.record_conjunct_ewma(c_idx, cost_ns, 1_000_000);
+            snapshot.record_conjunct_ewma(c_idx, cost_ns, 1_000_000);
             return Ok(true);
         }
         if matches!(full_eval_mask, Mask::AllFalse(_))
             && !matches!(
-                state.conjunct_satisfaction.get(c_idx),
+                execution.satisfaction_by_slot.get(c_idx),
                 Some(ConjunctSatisfaction::Partial(_))
             )
         {
-            runtime.record_conjunct_ewma(c_idx, cost_ns, 0);
+            snapshot.record_conjunct_ewma(c_idx, cost_ns, 0);
             return Ok(false);
         }
         let active_mask = active_rows
             .slice_to_mask(0..morsel_rows)
             .unwrap_or_else(|| Mask::new_false(morsel_len));
         let combined = if let Some(ConjunctSatisfaction::Partial(sat_rs)) =
-            state.conjunct_satisfaction.get(c_idx)
+            execution.satisfaction_by_slot.get(c_idx)
         {
             let sat_mask = sat_rs
                 .slice_to_mask(0..morsel_rows)
@@ -914,7 +949,7 @@ fn execute_single_filter_step(
         let sel_ppm = (surv * 1_000_000)
             .checked_div(active_len)
             .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-        runtime.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
+        snapshot.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
 
         if surv == 0 {
             return Ok(false);
@@ -922,29 +957,29 @@ fn execute_single_filter_step(
         if surv < active_len {
             let prev_rows = active_rows.clone();
             *active_rows = RowSet::from_mask(0, Mask::from_buffer(combined));
-            if !state.selection.col_cache.is_empty() {
+            if !execution.decode_cache.col_cache.is_empty() {
                 let live_slots = compute_live_slots(
                     bp,
                     decode_cols,
                     &order[step + 1..],
-                    &state.conjunct_satisfaction,
-                    state.lease.plan.dtype(),
+                    &execution.satisfaction_by_slot,
+                    execution.morsel.plan.dtype(),
                 );
-                if state
-                    .selection
+                if execution
+                    .decode_cache
                     .col_cache
                     .has_live_narrowed(|slot| live_slots.get(slot.0).copied().unwrap_or(false))
                 {
                     let rel_mask = subset_positional_mask(&prev_rows, active_rows);
-                    state.selection.col_cache.narrow_rows_live(
+                    execution.decode_cache.col_cache.narrow_rows_live(
                         &prev_rows,
                         active_rows,
                         &rel_mask,
                         |slot| live_slots.get(slot.0).copied().unwrap_or(false),
                     );
                 } else {
-                    state
-                        .selection
+                    execution
+                        .decode_cache
                         .col_cache
                         .retain_live(|slot| live_slots.get(slot.0).copied().unwrap_or(false));
                 }
@@ -966,8 +1001,8 @@ fn execute_single_filter_step(
         let is_full_child = child_masks.iter().any(FieldMask::matches_all);
         let slot = bp.slot_for_field_id(id);
         let field_plan_path = PlanPath::root_field(id.0);
-        if let Some(full_arr) = state
-            .selection
+        if let Some(full_arr) = execution
+            .decode_cache
             .col_cache
             .get_or_materialize(slot, active_rows)?
         {
@@ -979,11 +1014,11 @@ fn execute_single_filter_step(
             eval_cols.push((id, sub_arr));
         } else if read_full {
             let full_arr = decode_plan_at_plan_path(
-                state,
-                runtime,
+                execution,
+                snapshot,
                 &child,
                 active_rows,
-                bufs,
+                buffers,
                 &child_masks,
                 &field_plan_path,
                 None,
@@ -999,19 +1034,19 @@ fn execute_single_filter_step(
             }
             eval_cols.push((id, sub_arr));
         } else {
-            let sub_arr = if let Some(cached_sub) = state
-                .selection
+            let sub_arr = if let Some(cached_sub) = execution
+                .decode_cache
                 .col_cache
                 .get_or_materialize(slot, eval_rows)?
             {
                 cached_sub
             } else {
                 decode_plan_at_plan_path(
-                    state,
-                    runtime,
+                    execution,
+                    snapshot,
                     &child,
                     eval_rows,
-                    bufs,
+                    buffers,
                     &child_masks,
                     &field_plan_path,
                     None,
@@ -1026,11 +1061,11 @@ fn execute_single_filter_step(
     let root_validity = match root_validity_plan {
         Some(vp) => {
             let val_arr = decode_plan_at_plan_path(
-                state,
-                runtime,
+                execution,
+                snapshot,
                 vp,
                 eval_rows,
-                bufs,
+                buffers,
                 &[FieldMask::All],
                 &PlanPath::root_validity(),
                 None,
@@ -1048,7 +1083,7 @@ fn execute_single_filter_step(
         conjunct,
         &eval_cols,
         eval_len,
-        state.lease.plan.dtype(),
+        execution.morsel.plan.dtype(),
         root_validity,
         is_struct_root,
         exec_ctx,
@@ -1059,7 +1094,7 @@ fn execute_single_filter_step(
     let sel_ppm = (surv_eval_count * 1_000_000)
         .checked_div(eval_len)
         .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-    runtime.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
+    snapshot.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
 
     if !is_partial {
         if surv_eval_count == 0 {
@@ -1068,15 +1103,15 @@ fn execute_single_filter_step(
         if surv_eval_count < eval_len {
             let prev_rows = active_rows.clone();
             *active_rows = narrow_active_rows(&prev_rows, &eval_mask, surv_eval_count);
-            if !state.selection.col_cache.is_empty() {
+            if !execution.decode_cache.col_cache.is_empty() {
                 let live_slots = compute_live_slots(
                     bp,
                     decode_cols,
                     &order[step + 1..],
-                    &state.conjunct_satisfaction,
-                    state.lease.plan.dtype(),
+                    &execution.satisfaction_by_slot,
+                    execution.morsel.plan.dtype(),
                 );
-                state.selection.col_cache.narrow_rows_live(
+                execution.decode_cache.col_cache.narrow_rows_live(
                     &prev_rows,
                     active_rows,
                     &eval_mask,
@@ -1084,8 +1119,8 @@ fn execute_single_filter_step(
                 );
             }
             cache_remaining_filter_cols(
-                state,
-                runtime,
+                execution,
+                snapshot,
                 bp,
                 decode_cols,
                 order,
@@ -1097,8 +1132,8 @@ fn execute_single_filter_step(
             );
         } else {
             cache_remaining_filter_cols(
-                state,
-                runtime,
+                execution,
+                snapshot,
                 bp,
                 decode_cols,
                 order,
@@ -1122,15 +1157,15 @@ fn execute_single_filter_step(
             return Ok(false);
         }
         let keep_mask = subset_positional_mask(active_rows, &new_active);
-        if !state.selection.col_cache.is_empty() {
+        if !execution.decode_cache.col_cache.is_empty() {
             let live_slots = compute_live_slots(
                 bp,
                 decode_cols,
                 &order[step + 1..],
-                &state.conjunct_satisfaction,
-                state.lease.plan.dtype(),
+                &execution.satisfaction_by_slot,
+                execution.morsel.plan.dtype(),
             );
-            state.selection.col_cache.narrow_rows_live(
+            execution.decode_cache.col_cache.narrow_rows_live(
                 active_rows,
                 &new_active,
                 &keep_mask,
@@ -1139,8 +1174,8 @@ fn execute_single_filter_step(
         }
         if !full_decoded_cols.is_empty() {
             cache_remaining_filter_cols(
-                state,
-                runtime,
+                execution,
+                snapshot,
                 bp,
                 decode_cols,
                 order,
@@ -1155,8 +1190,8 @@ fn execute_single_filter_step(
         Ok(true)
     } else {
         cache_remaining_filter_cols(
-            state,
-            runtime,
+            execution,
+            snapshot,
             bp,
             decode_cols,
             order,
@@ -1180,23 +1215,23 @@ fn peel_indexed(plan: &Arc<Plan>) -> Arc<Plan> {
 
 #[expect(clippy::too_many_arguments)]
 fn run_sync_filter_loop(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
     bp: &Blueprint,
     order: &[usize],
     cur_step: &mut usize,
     active_rows: &mut RowSet,
-    bufs: &mut ReadBuffers,
+    buffers: &mut ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
-    let plan_arc = Arc::clone(&state.lease.plan);
+    let plan_arc = Arc::clone(&execution.morsel.plan);
     let Plan::Struct { fields, .. } = plan_arc.as_ref() else {
         return Ok(true);
     };
     if *cur_step + 1 >= order.len()
-        || (!state.wave1_fused_filters && state.selection.col_cache.is_empty())
-        || !state.kv_probed_conjuncts.is_empty()
-        || state.pending_result_cache.is_some()
+        || (!execution.wave1_fused_filters && execution.decode_cache.col_cache.is_empty())
+        || !execution.kv_probed_conjuncts.is_empty()
+        || execution.pending_result_cache.is_some()
     {
         return Ok(true);
     }
@@ -1205,21 +1240,21 @@ fn run_sync_filter_loop(
     if fields.validity()?.is_some() {
         return Ok(true);
     }
-    let decode_cols = &FieldDemand::payload(bp, &state.lease);
+    let decode_cols = &FieldDemand::payload(bp, &execution.morsel);
     let morsel_rows = plan_arc.row_count();
 
     while *cur_step + 1 < order.len() {
         let next_step = *cur_step + 1;
         let next_c = order[next_step];
-        if state
-            .conjunct_satisfaction
+        if execution
+            .satisfaction_by_slot
             .get(next_c)
             .is_some_and(ConjunctSatisfaction::is_all)
         {
             *cur_step = next_step;
             continue;
         }
-        if runtime
+        if snapshot
             .conjunct_dyn_gens
             .as_ref()
             .and_then(|g| g.get(next_c))
@@ -1265,24 +1300,24 @@ fn run_sync_filter_loop(
                 crate::compile::DictPushdownEligibility::Eligible(_)
             )
             && let Some((target_path, _)) = &next_conjunct.single_path_expr
-            && let Some(cached) = runtime.bindings.dictionaries.get(
+            && let Some(cached) = snapshot.bindings.dictionaries.get(
                 &(*share_id, DictValuesKey::from_values_plan(values), next_c),
                 0,
             )
             && matches!(cached.val_mask, Mask::Values(_))
         {
             let mut codes_reqs = Vec::new();
-            if state
+            if execution
                 .collect_reads(bp, codes, active_rows, &mut codes_reqs)
                 .is_ok()
-                && codes_reqs.iter().all(|r| bufs.satisfies_request(r))
+                && codes_reqs.iter().all(|r| buffers.satisfies_request(r))
             {
                 for r in &codes_reqs {
-                    let _ = bufs.ensure_subrange_entry(r);
+                    let _ = buffers.ensure_subrange_entry(r);
                 }
                 let survived = apply_dict_codes_filter(
-                    state,
-                    runtime,
+                    execution,
+                    snapshot,
                     bp,
                     next_c,
                     order,
@@ -1294,16 +1329,16 @@ fn run_sync_filter_loop(
                     codes,
                     *share_id,
                     cached,
-                    bufs,
+                    buffers,
                     exec_ctx,
                 )?;
                 *cur_step = next_step;
                 if !survived {
                     return Ok(false);
                 }
-                if let Some(slot) = state.conjunct_satisfaction.get_mut(next_c) {
+                if let Some(slot) = execution.satisfaction_by_slot.get_mut(next_c) {
                     *slot = ConjunctSatisfaction::satisfied_for(
-                        runtime
+                        snapshot
                             .conjunct_dyn_gens
                             .as_ref()
                             .and_then(|g| g.get(next_c).copied().flatten()),
@@ -1312,14 +1347,14 @@ fn run_sync_filter_loop(
                 continue;
             }
         }
-        let next_eval_rows = state
-            .conjunct_satisfaction
+        let next_eval_rows = execution
+            .satisfaction_by_slot
             .get(next_c)
             .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(active_rows));
         if next_eval_rows.is_empty() {
-            if let Some(slot) = state.conjunct_satisfaction.get_mut(next_c) {
+            if let Some(slot) = execution.satisfaction_by_slot.get_mut(next_c) {
                 *slot = ConjunctSatisfaction::satisfied_for(
-                    runtime
+                    snapshot
                         .conjunct_dyn_gens
                         .as_ref()
                         .and_then(|g| g.get(next_c).copied().flatten()),
@@ -1330,7 +1365,7 @@ fn run_sync_filter_loop(
         }
         let next_is_partial = next_eval_rows.len() < active_rows.len();
         let next_use_full_span = should_use_full_span(
-            state,
+            execution,
             bp,
             next_conjunct,
             true,
@@ -1347,12 +1382,12 @@ fn run_sync_filter_loop(
             let slot = bp.slot_for_field_id(*id);
             if let Some(full_rs) = &full_rows {
                 next_col_needs_full.push(true);
-                if state
-                    .selection
+                if execution
+                    .decode_cache
                     .col_cache
                     .get_full(slot, morsel_rows)
                     .is_none()
-                    && state
+                    && execution
                         .collect_reads_at_plan_path(
                             bp,
                             child,
@@ -1378,9 +1413,9 @@ fn run_sync_filter_loop(
             } else {
                 &next_eval_rows
             };
-            if !state.selection.col_cache.has(slot, target_rows)
-                && (!next_is_partial || !state.selection.col_cache.has(slot, active_rows))
-                && state
+            if !execution.decode_cache.col_cache.has(slot, target_rows)
+                && (!next_is_partial || !execution.decode_cache.col_cache.has(slot, active_rows))
+                && execution
                     .collect_reads_at_plan_path(
                         bp,
                         child,
@@ -1396,15 +1431,15 @@ fn run_sync_filter_loop(
                 break;
             }
         }
-        if !collect_ok || reqs.iter().any(|r| !bufs.satisfies_request(r)) {
+        if !collect_ok || reqs.iter().any(|r| !buffers.satisfies_request(r)) {
             break;
         }
         for r in &reqs {
-            let _ = bufs.ensure_subrange_entry(r);
+            let _ = buffers.ensure_subrange_entry(r);
         }
         let survived = execute_single_filter_step(
-            state,
-            runtime,
+            execution,
+            snapshot,
             bp,
             decode_cols,
             order,
@@ -1417,16 +1452,16 @@ fn run_sync_filter_loop(
             next_filter_fields,
             next_col_needs_full,
             next_use_full_span,
-            bufs,
+            buffers,
             exec_ctx,
         )?;
         *cur_step = next_step;
         if !survived {
             return Ok(false);
         }
-        if let Some(slot) = state.conjunct_satisfaction.get_mut(next_c) {
+        if let Some(slot) = execution.satisfaction_by_slot.get_mut(next_c) {
             *slot = ConjunctSatisfaction::satisfied_for(
-                runtime
+                snapshot
                     .conjunct_dyn_gens
                     .as_ref()
                     .and_then(|g| g.get(next_c).copied().flatten()),
@@ -1436,30 +1471,30 @@ fn run_sync_filter_loop(
     Ok(true)
 }
 
-fn try_chain_decode_lease(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
+fn try_chain_morsel_decode(
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
     bp: &Blueprint,
     active_rows: &RowSet,
-    bufs: &mut ReadBuffers,
+    buffers: &mut ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ComputeOutcome>> {
     if bp.is_aggregate()
         || bp.is_group_by()
         || bp.is_unnest()
-        || !state
-            .conjunct_satisfaction
+        || !execution
+            .satisfaction_by_slot
             .iter()
             .all(ConjunctSatisfaction::is_all)
     {
         return Ok(None);
     }
     let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
-    if !state.wave1_fused_payload {
+    if !execution.wave1_fused_payload {
         let all_cached = decode_cols.indices().is_some_and(|ids| {
             ids.iter().all(|&id| {
-                state
-                    .selection
+                execution
+                    .decode_cache
                     .col_cache
                     .has(bp.slot_for_field_id(id), active_rows)
             })
@@ -1469,32 +1504,32 @@ fn try_chain_decode_lease(
         }
     }
     if ReadGoal::Decode.needs_stage(
-        &state.lease.plan,
-        &masks_for_plan(&state.lease.plan, decode_cols),
+        &execution.morsel.plan,
+        &masks_for_plan(&execution.morsel.plan, decode_cols),
     ) {
         return Ok(None);
     }
     let mut decode_reqs = Vec::new();
-    let decode_ready = state
+    let decode_ready = execution
         .collect_reads_masked(
             bp,
-            &state.lease.plan,
+            &execution.morsel.plan,
             active_rows,
             decode_cols,
             &mut decode_reqs,
         )
         .is_ok()
-        && decode_reqs.iter().all(|r| bufs.satisfies_request(r));
+        && decode_reqs.iter().all(|r| buffers.satisfies_request(r));
     if !decode_ready {
         return Ok(None);
     }
     for r in &decode_reqs {
-        let _ = bufs.ensure_subrange_entry(r);
+        let _ = buffers.ensure_subrange_entry(r);
     }
-    state.lease.live_rows = active_rows.clone();
-    let decoded = execute_decode_lease(state, runtime, bufs, exec_ctx)?;
-    let row_range = state.lease.row_range();
-    let result_cache = state.pending_result_cache.take();
+    execution.morsel.live_rows = active_rows.clone();
+    let decoded = decode_morsel(execution, snapshot, buffers, exec_ctx)?;
+    let row_range = execution.morsel.delivery_row_range();
+    let result_cache = execution.pending_result_cache.take();
     Ok(Some(ComputeOutcome::Decoded {
         row_range,
         output: decoded,

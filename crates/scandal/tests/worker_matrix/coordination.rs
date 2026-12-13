@@ -192,7 +192,7 @@ impl Trial {
         }
         ids.sort_unstable();
         assert!(ids.into_iter().eq(0..batches as u64));
-        assert!(scan.is_exhausted());
+        assert!(scan.shared_work_exhausted());
         let end = io.admission();
         assert_eq!(
             end.queued_reads + end.submitted_reads + end.submitted_bytes,

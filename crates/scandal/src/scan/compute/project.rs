@@ -31,61 +31,62 @@ use crate::scan::unnest::execute_unnest_on_decoded_batch;
 
 use super::decode::{decode_plan_with_cols, rows_only};
 use super::{
-    DecodedOutput, LeaseRuntime, LeaseState, apply_residual_filters_to_decoded, peel_dict_plan,
+    ComputeSnapshot, DecodedOutput, MorselExecution, apply_residual_filters_to_decoded,
+    peel_dict_plan,
 };
 
 fn decode_output_columns(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
-    bufs: &ReadBuffers,
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
+    buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
     rows: &RowSet,
     columns: &ColMask,
 ) -> VortexResult<ArrayRef> {
     // An aggregate owing only cardinality skips even struct validity.
-    if columns.is_empty() && runtime.bindings.blueprint.is_aggregate() {
+    if columns.is_empty() && snapshot.bindings.blueprint.is_aggregate() {
         return rows_only(rows);
     }
-    let plan = &state.lease.plan;
+    let plan = &execution.morsel.plan;
     if !columns.is_empty()
         && (peel_dict_plan(plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
-        && let Some(cached) = state.selection.col_cache.get_or_materialize(
-            runtime.bindings.blueprint.slot_for_field_id(FieldId(0)),
+        && let Some(cached) = execution.decode_cache.col_cache.get_or_materialize(
+            snapshot.bindings.blueprint.slot_for_field_id(FieldId(0)),
             rows,
         )?
     {
         return Ok(cached);
     }
-    decode_plan_with_cols(state, runtime, rows, bufs, columns, exec_ctx)
+    decode_plan_with_cols(execution, snapshot, rows, buffers, columns, exec_ctx)
 }
 
-pub(crate) fn execute_decode_lease(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
-    bufs: &ReadBuffers,
+pub(crate) fn decode_morsel(
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
+    buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<DecodedOutput> {
-    let residual = runtime.needs_residual_filter(state);
-    let live_rows_orig = state.lease.live_rows.clone();
+    let residual = snapshot.needs_residual_filter(execution);
+    let live_rows_orig = execution.morsel.live_rows.clone();
 
-    if runtime.bindings.blueprint.is_aggregate() {
-        let bp = &runtime.bindings.blueprint;
-        let position = state
-            .lease
+    if snapshot.bindings.blueprint.is_aggregate() {
+        let bp = &snapshot.bindings.blueprint;
+        let position = execution
+            .morsel
             .subtree_context
             .position
-            .at_row(state.lease.row_range().start);
+            .at_row(execution.morsel.delivery_row_range().start);
         let mut rows = live_rows_orig;
-        let inputs = state.aggregate_inputs.take();
+        let inputs = execution.aggregate_inputs.take();
         if !residual && let Some(inputs) = inputs {
             let batches = inputs
                 .projections
                 .iter()
                 .map(|projection| {
                     decode_output_columns(
-                        state,
-                        runtime,
-                        bufs,
+                        execution,
+                        snapshot,
+                        buffers,
                         exec_ctx,
                         &projection.rows,
                         &projection.columns,
@@ -109,20 +110,29 @@ pub(crate) fn execute_decode_lease(
         }
         let mut batch = if residual {
             decode_plan_with_cols(
-                state,
-                runtime,
+                execution,
+                snapshot,
                 &rows,
-                bufs,
+                buffers,
                 inputs
                     .as_ref()
                     .map_or(&bp.masks.total_cols, |inputs| &inputs.columns),
                 exec_ctx,
             )?
         } else {
-            decode_output_columns(state, runtime, bufs, exec_ctx, &rows, &bp.masks.agg_cols)?
+            decode_output_columns(
+                execution,
+                snapshot,
+                buffers,
+                exec_ctx,
+                &rows,
+                &bp.masks.agg_cols,
+            )?
         };
         if residual
-            && !apply_residual_filters_to_decoded(state, runtime, &mut batch, &mut rows, exec_ctx)?
+            && !apply_residual_filters_to_decoded(
+                execution, snapshot, &mut batch, &mut rows, exec_ctx,
+            )?
         {
             return Ok(DecodedOutput::Empty);
         }
@@ -148,21 +158,21 @@ pub(crate) fn execute_decode_lease(
         return Ok(DecodedOutput::AggregateBatch(output, position));
     }
 
-    let masks = &runtime.bindings.blueprint.masks;
+    let masks = &snapshot.bindings.blueprint.masks;
     let mut decoded = if residual {
         decode_plan_with_cols(
-            state,
-            runtime,
+            execution,
+            snapshot,
             &live_rows_orig,
-            bufs,
+            buffers,
             &masks.total_cols,
             exec_ctx,
         )?
     } else {
         decode_output_columns(
-            state,
-            runtime,
-            bufs,
+            execution,
+            snapshot,
+            buffers,
             exec_ctx,
             &live_rows_orig,
             &masks.project_cols,
@@ -172,8 +182,8 @@ pub(crate) fn execute_decode_lease(
     let mut live_rows = live_rows_orig;
     if residual
         && !apply_residual_filters_to_decoded(
-            state,
-            runtime,
+            execution,
+            snapshot,
             &mut decoded,
             &mut live_rows,
             exec_ctx,
@@ -182,12 +192,12 @@ pub(crate) fn execute_decode_lease(
         return Ok(DecodedOutput::Empty);
     }
 
-    match runtime.bindings.blueprint.emit().clone() {
+    match snapshot.bindings.blueprint.emit().clone() {
         Emit::Project(proj_expr) => {
             let arr = if is_direct_projection(&proj_expr, decoded.dtype()) {
                 decoded
             } else if expr_contains_row_idx(&proj_expr) {
-                let base = runtime.row_idx_base(&state.lease);
+                let base = snapshot.row_idx_base(&execution.morsel);
                 let mut row_ids = Vec::with_capacity(decoded.len());
                 for run in live_rows.to_runs_vec() {
                     for r in run {
@@ -196,28 +206,31 @@ pub(crate) fn execute_decode_lease(
                 }
                 let row_ids_arr = PrimitiveArray::from_iter(row_ids).into_array();
                 let rebound = rebind_bound_expr(&proj_expr, decoded.dtype())?;
-                let applied = if runtime.bindings.blueprint.has_dict_projection_pushdown() {
+                let applied = if snapshot.bindings.blueprint.has_dict_projection_pushdown() {
                     eval_expr_with_dict_pushdown(
                         &rebound,
                         &decoded,
                         Some(&row_ids_arr),
-                        runtime,
+                        snapshot,
                         exec_ctx,
                     )?
                 } else {
                     apply_bound_with_row_idx(&rebound, &decoded, &row_ids_arr)?
                 };
                 execute_projected_array(applied, exec_ctx)?
-            } else if runtime.bindings.blueprint.has_dict_projection_pushdown() {
+            } else if snapshot.bindings.blueprint.has_dict_projection_pushdown() {
                 let rebound = rebind_bound_expr(&proj_expr, decoded.dtype())?;
                 let applied =
-                    eval_expr_with_dict_pushdown(&rebound, &decoded, None, runtime, exec_ctx)?;
+                    eval_expr_with_dict_pushdown(&rebound, &decoded, None, snapshot, exec_ctx)?;
                 execute_projected_array(applied, exec_ctx)?
             } else {
                 let applied = apply_bound_rebound(decoded, &proj_expr)?;
                 execute_projected_array(applied, exec_ctx)?
             };
-            if runtime.bindings.crosses_segment(&state.lease.row_range()) {
+            if snapshot
+                .bindings
+                .crosses_segment(&execution.morsel.delivery_row_range())
+            {
                 return Ok(DecodedOutput::AcrossSegments(arr, Box::new(live_rows)));
             }
             Ok(DecodedOutput::Project(arr))
@@ -233,13 +246,13 @@ pub(crate) fn execute_decode_lease(
         Emit::Unnest(_) => execute_unnest_on_decoded_batch(
             decoded,
             &live_rows,
-            runtime.row_idx_base(&state.lease),
-            runtime,
+            snapshot.row_idx_base(&execution.morsel),
+            snapshot,
             exec_ctx,
         )
         .map(|arr| arr.map_or(DecodedOutput::Empty, DecodedOutput::Project)),
         Emit::Aggregate(_) => {
-            vortex_bail!("Unexpected Emit::Aggregate in non-aggregate decode_lease")
+            vortex_bail!("Unexpected Emit::Aggregate in non-aggregate decode_morsel")
         }
     }
 }
@@ -474,14 +487,14 @@ pub(crate) fn eval_expr_with_dict_pushdown(
     node: &BoundExpression,
     decoded: &ArrayRef,
     row_ids: Option<&ArrayRef>,
-    runtime: &LeaseRuntime,
+    snapshot: &ComputeSnapshot,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     if let Some((target_arr, col_expr)) = try_resolve_dict_target(node, decoded)
         && let Some(dict) = target_arr.as_opt::<Dict>()
         && Blueprint::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable())
     {
-        let mut eval_values = runtime.bindings.dictionaries.values.eval_or_insert_with(
+        let mut eval_values = snapshot.bindings.dictionaries.values.eval_or_insert_with(
             dict.values(),
             &col_expr,
             |raw_vals| {
@@ -530,7 +543,7 @@ pub(crate) fn eval_expr_with_dict_pushdown(
         let mut children = Vec::with_capacity(node.children().len());
         for child in node.children() {
             children.push(eval_expr_with_dict_pushdown(
-                child, decoded, row_ids, runtime, exec_ctx,
+                child, decoded, row_ids, snapshot, exec_ctx,
             )?);
         }
         return Ok(ScalarFnArray::try_new(sf.clone(), children)?.into_array());

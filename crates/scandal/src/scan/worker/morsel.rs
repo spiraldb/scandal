@@ -5,11 +5,13 @@ use crate::scan::compute::PendingResultCacheMeta;
 use crate::scan::planner::fields::FieldDemand;
 
 impl Worker {
-    pub(super) fn prune_lease(&self, state: LeaseState) {
-        self.shared.output.mark_pruned(state.lease.row_range());
+    pub(super) fn prune_morsel(&self, execution: MorselExecution) {
+        self.shared
+            .output
+            .mark_pruned(execution.morsel.delivery_row_range());
     }
 
-    pub(super) fn start_payload(
+    pub(super) fn start_morsel(
         &mut self,
         subtree: PendingSubtree,
         cache: Option<PendingResultCacheMeta>,
@@ -19,40 +21,46 @@ impl Worker {
         if let Plan::Dict { codes, .. } = subtree.plan.as_ref() {
             codes.require_row_count("dictionary codes")?;
         }
-        let (mut lease, conjunct_satisfaction) = subtree.into_lease();
+        let (mut morsel, satisfaction_by_slot) = subtree.into_morsel();
         if !self.prune_live_rows_with_retained_evidence(
-            &lease.subtree_context.row_placement.physical(),
-            &mut lease.live_rows,
-            &mut lease.subtree_context,
+            &morsel.subtree_context.row_placement.physical(),
+            &mut morsel.live_rows,
+            &mut morsel.subtree_context,
         )? {
-            self.shared.output.mark_pruned(lease.row_range());
+            self.shared.output.mark_pruned(morsel.delivery_row_range());
             return Ok(());
         }
         if let Some(order) = self.priority_order.as_ref()
-            && let Some(run) = PartitionRun::ranked_spans(&mut lease, order)?
+            && let Some(run) = PartitionRun::ranked_spans(&mut morsel, order)?
         {
-            self.adopt_partition_run(Arc::new(run.with_satisfaction(conjunct_satisfaction)));
+            self.adopt_partition_run(Arc::new(run.with_satisfaction(satisfaction_by_slot)));
             return Ok(());
         }
-        let mut state = LeaseState::new(lease, conjunct_satisfaction);
-        state.pending_result_cache = cache;
-        if !state.lease.subtree_context.aggregates.shared() {
+        let mut execution = MorselExecution::new(morsel, satisfaction_by_slot);
+        execution.pending_result_cache = cache;
+        if !execution.morsel.subtree_context.aggregates.shared() {
             // A full-query tuple would count previously folded slots twice.
-            state.pending_result_cache = None;
-        } else if state.pending_result_cache.is_none()
-            && self.try_start_lease_kv_lookup(&mut state)?
+            execution.pending_result_cache = None;
+        } else if execution.pending_result_cache.is_none()
+            && let Some((kv, meta)) = self.morsel_lookup(&mut execution)
         {
+            let active = Self::spawn_kv_lookup(
+                &kv,
+                meta.key,
+                KvLookupContinuation::MorselResult { execution, meta },
+            );
+            self.poll_pending_kv_slot(active, 0)?;
             return Ok(());
         }
 
-        self.continue_lease_after_kv_miss(state)
+        self.continue_morsel_after_kv_miss(execution)
     }
 
-    pub(super) fn continue_lease_after_kv_miss(
+    pub(super) fn continue_morsel_after_kv_miss(
         &mut self,
-        mut state: LeaseState,
+        mut execution: MorselExecution,
     ) -> VortexResult<()> {
-        if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
+        if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
             return Ok(());
         }
         if !self.shared.output.has_row_limit()
@@ -67,8 +75,8 @@ impl Worker {
                 .enumerate()
             {
                 if conj.is_advisory_dynamic()
-                    && state
-                        .conjunct_satisfaction
+                    && execution
+                        .satisfaction_by_slot
                         .get(c_idx)
                         .is_none_or(|s| !s.is_all())
                 {
@@ -78,7 +86,7 @@ impl Worker {
                         .bindings
                         .ewma
                         .should_skip_advisory_dynamic(c_idx, cur_gen)
-                        && let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx)
+                        && let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx)
                     {
                         *slot = ConjunctSatisfaction::AllAtGen(cur_gen);
                     }
@@ -87,12 +95,12 @@ impl Worker {
         }
 
         if FieldDemand::filter_first(
-            &state.lease.plan,
-            self.has_unsatisfied_conjuncts(&state.conjunct_satisfaction),
+            &execution.morsel.plan,
+            self.has_unsatisfied_conjuncts(&execution.satisfaction_by_slot),
         ) {
-            return self.start_filter_then_project(state);
+            return self.start_filter_then_project(execution);
         }
 
-        self.start_project_phase(state, &ReadBuffers::empty())
+        self.start_project_phase(execution, &ReadBuffers::empty())
     }
 }

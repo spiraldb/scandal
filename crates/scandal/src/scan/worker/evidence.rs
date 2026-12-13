@@ -89,7 +89,7 @@ impl Worker {
     pub(super) fn path_evidence(
         &mut self,
         c_idx: usize,
-        state: &mut LeaseState,
+        execution: &mut MorselExecution,
         active_rows: &mut RowSet,
     ) -> VortexResult<Option<DeferredPath>> {
         let bp = self.planner.request.blueprint();
@@ -97,7 +97,7 @@ impl Worker {
         let Some((path, _)) = &bp.conjuncts[c_idx].single_path_expr else {
             return Ok(None);
         };
-        let Some(leaf) = resolve_path_in_plan(&state.lease.plan, path)? else {
+        let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, path)? else {
             return Ok(None);
         };
         let Plan::Indexed { data, evidence } = leaf.leaf_plan.as_ref() else {
@@ -106,7 +106,7 @@ impl Worker {
         let path = path.clone();
         self.refresh_all_dynamic_proofs();
         let generation = self.bound_generation(c_idx);
-        if !state
+        if !execution
             .evaluated_col_evidence
             .insert((c_idx, path, generation.unwrap_or_default()))
         {
@@ -118,15 +118,15 @@ impl Worker {
                 conjunct: c_idx,
                 nullable_parent: leaf.any_ancestor_nullable,
             },
-            &state.conjunct_satisfaction,
+            &execution.satisfaction_by_slot,
         ) else {
             return Ok(None);
         };
         let bounds = evidence.zone_bounds();
         if bounds.is_empty()
             || !bounds.covers_plan(data)
-            || !state.lease.plan.has_exact_row_count()
-            || state.lease.plan.row_count() != data.row_count()
+            || !execution.morsel.plan.has_exact_row_count()
+            || execution.morsel.plan.row_count() != data.row_count()
         {
             return Ok(None);
         }
@@ -144,14 +144,14 @@ impl Worker {
                 &bounds,
                 result,
                 active_rows,
-                &mut state.conjunct_satisfaction,
+                &mut execution.satisfaction_by_slot,
             ) {
                 return Ok(None);
             }
-            FieldDemand::promote_partial(&mut state.conjunct_satisfaction, c_idx, active_rows);
+            FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, c_idx, active_rows);
             if self
                 .planner
-                .residuals(&state.conjunct_satisfaction)
+                .residuals(&execution.satisfaction_by_slot)
                 .covers(c_idx)
             {
                 return Ok(None);
@@ -172,14 +172,14 @@ impl Worker {
     pub(super) fn spawn_path_evidence(
         &self,
         paths: impl IntoIterator<Item = DeferredPath>,
-        state: &mut LeaseState,
+        execution: &mut MorselExecution,
         remaining: &[usize],
         active_rows: &RowSet,
     ) -> Option<(SmallVec<[PreFilterEvidenceTask; 1]>, usize)> {
         for &idx in remaining {
-            FieldDemand::promote_partial(&mut state.conjunct_satisfaction, idx, active_rows);
+            FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, idx, active_rows);
         }
-        let residuals = self.planner.residuals(&state.conjunct_satisfaction);
+        let residuals = self.planner.residuals(&execution.satisfaction_by_slot);
         // One regional page cannot cover a wave of outstanding filters.
         // Independent work can still justify acquiring several proofs together.
         let single_residual = remaining
@@ -210,8 +210,8 @@ impl Worker {
                 |predicate| source.index_cost(predicate),
                 || {
                     self.opportunity(
-                        &state.lease.plan,
-                        &state.lease.subtree_context,
+                        &execution.morsel.plan,
+                        &execution.morsel.subtree_context,
                         active_rows,
                         FilterInput::Field {
                             data: &data,
@@ -360,7 +360,7 @@ impl Worker {
             let Some(mut binding) = self.planner.evidence_binding(
                 idx,
                 EvidenceScope::Root,
-                &subtree.conjunct_satisfaction,
+                &subtree.satisfaction_by_slot,
             ) else {
                 continue;
             };
@@ -447,7 +447,7 @@ impl Worker {
                                 if let Some(observer) = observer {
                                     observer.emit(EvidenceEvent::ZonesEvaluated {
                                         id: plan.decision_id,
-                                        conjunct_satisfaction: false,
+                                        satisfaction_by_slot: false,
                                     });
                                 }
                                 if progress.exhausted_in(bounds) {
@@ -460,7 +460,7 @@ impl Worker {
                                 if let Some(observer) = observer {
                                     observer.emit(EvidenceEvent::ZonesEvaluated {
                                         id: plan.decision_id,
-                                        conjunct_satisfaction: true,
+                                        satisfaction_by_slot: true,
                                     });
                                 }
                                 if progress.proven(idx) {

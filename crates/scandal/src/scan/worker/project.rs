@@ -6,50 +6,50 @@ use crate::scan::planner::fields::{FieldDemand, Projection};
 impl Worker {
     pub(super) fn start_project_phase(
         &mut self,
-        mut state: LeaseState,
-        bufs: &ReadBuffers,
+        mut execution: MorselExecution,
+        buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         if let Some((target, parents)) = FieldDemand::physical_list(
             self.planner.request.blueprint(),
-            &state.lease.plan,
-            self.planner.residuals(&state.conjunct_satisfaction),
+            &execution.morsel.plan,
+            self.planner.residuals(&execution.satisfaction_by_slot),
         )? {
             if let Some(columns) = parents {
-                self.ensure_satisfaction_len(&mut state.conjunct_satisfaction);
+                self.ensure_satisfaction_len(&mut execution.satisfaction_by_slot);
                 return self.project_columns(
-                    state,
+                    execution,
                     ProjectInput::Parents {
                         columns,
                         target: Box::new(target),
                     },
-                    bufs,
+                    buffers,
                     true,
                 );
             }
-            return self.start_unnest_offsets_phase(state, target, bufs);
+            return self.start_unnest_offsets_phase(execution, target, buffers);
         }
         let FieldDemand {
             columns: mut needed_cols,
             projection,
         } = FieldDemand::choose(
             self.planner.request.blueprint(),
-            self.planner.residuals(&state.conjunct_satisfaction),
+            self.planner.residuals(&execution.satisfaction_by_slot),
         );
         if projection == Projection::FoldAggregates
-            || !state.lease.subtree_context.aggregates.shared()
+            || !execution.morsel.subtree_context.aggregates.shared()
         {
             let residual = projection == Projection::Decode;
-            if self.plan_aggregate_inputs(&mut state, residual)? {
+            if self.plan_aggregate_inputs(&mut execution, residual)? {
                 return Ok(());
             }
-            if let Some(inputs) = &mut state.aggregate_inputs {
+            if let Some(inputs) = &mut execution.aggregate_inputs {
                 if residual {
                     // Read and decode the same shared batch across I/O resumes.
                     inputs.columns = self.planner.request.blueprint().masks.with_filters(
                         &inputs.columns,
-                        state.lease.plan.dtype(),
+                        execution.morsel.plan.dtype(),
                         self.planner
-                            .residuals(&state.conjunct_satisfaction)
+                            .residuals(&execution.satisfaction_by_slot)
                             .remaining(),
                     );
                 }
@@ -59,57 +59,56 @@ impl Worker {
         if projection == Projection::RowsOnly
             || (projection == Projection::FoldAggregates && needed_cols.is_empty())
         {
-            self.queue_decode(state, bufs.clone(), ComputeKind::DecodeLease);
+            self.queue_decode(execution, buffers.clone(), MorselOperation::Decode);
             return Ok(());
         }
         match projection {
             Projection::Decode | Projection::RowsOnly | Projection::FoldAggregates => {}
             Projection::FoldGroups => {
-                if self.try_fold_struct_indexed_group_by(&mut state)? {
+                if self.try_fold_struct_indexed_group_by(&mut execution)? {
                     return Ok(());
                 }
                 if let Some((values_plan, key_dtype)) = FieldDemand::distinct_values(
                     self.planner.request.blueprint(),
-                    &state.lease.plan,
-                    state.lease.live_rows.len(),
+                    &execution.morsel.plan,
+                    execution.morsel.live_rows.len(),
                 )? {
                     return self.start_distinct_dict_values_phase(
-                        state,
+                        execution,
                         values_plan,
                         key_dtype,
-                        bufs,
+                        buffers,
                     );
                 }
             }
         }
 
-        self.project_columns(state, ProjectInput::Output(needed_cols), bufs, true)
+        self.project_columns(execution, ProjectInput::Output(needed_cols), buffers, true)
     }
 
     pub(super) fn project_columns(
         &mut self,
-        state: LeaseState,
+        execution: MorselExecution,
         input: ProjectInput,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
         check_missing_reads: bool,
     ) -> VortexResult<()> {
         let needed_cols = input.columns();
-        let masks = masks_for_plan(&state.lease.plan, needed_cols);
-        if state.has_ready_unresolved_lists(
+        let masks = masks_for_plan(&execution.morsel.plan, needed_cols);
+        if execution.has_ready_unresolved_lists(
             self.planner.request.blueprint(),
-            &state.lease.plan,
-            &state.lease.live_rows,
+            &execution.morsel.plan,
+            &execution.morsel.live_rows,
             &masks,
             true,
-            bufs,
+            buffers,
         )? {
-            let est_bytes = bufs.total_bytes();
+            let est_bytes = buffers.total_bytes();
             let work = ReadyCompute::new(
-                true,
-                self.lease_runtime(),
-                state,
-                bufs.clone(),
-                ComputeKind::ResolveProjectLists { masks, input },
+                self.compute_snapshot(),
+                execution,
+                buffers.clone(),
+                MorselOperation::ResolveProjectLists { masks, input },
             );
             self.push_ready_compute(work, est_bytes);
             return Ok(());
@@ -118,73 +117,82 @@ impl Worker {
         if check_missing_reads {
             let mut reqs = Vec::new();
             let bp = self.planner.request.blueprint();
-            if let Some(inputs) = &state.aggregate_inputs
+            if let Some(inputs) = &execution.aggregate_inputs
                 && !self
                     .planner
-                    .residuals(&state.conjunct_satisfaction)
+                    .residuals(&execution.satisfaction_by_slot)
                     .any_remaining()
             {
                 for projection in &inputs.projections {
                     if projection.columns.is_empty() {
                         continue;
                     }
-                    state.collect_reads_masked(
+                    execution.collect_reads_masked(
                         bp,
-                        &state.lease.plan,
+                        &execution.morsel.plan,
                         &projection.rows,
                         &projection.columns,
                         &mut reqs,
                     )?;
                 }
             } else {
-                state.collect_reads_masked(
+                execution.collect_reads_masked(
                     bp,
-                    &state.lease.plan,
-                    &state.lease.live_rows,
+                    &execution.morsel.plan,
+                    &execution.morsel.live_rows,
                     needed_cols,
                     &mut reqs,
                 )?;
             }
             if !reqs.is_empty() {
-                let (carried, mut missing) = bufs.prepare_reads(reqs);
+                let (carried, mut missing) = buffers.prepare_reads(reqs);
                 if missing.is_empty() {
-                    return self.project_columns(state, input, &carried, false);
+                    return self.project_columns(execution, input, &carried, false);
                 }
                 self.maybe_append_speculative_list_reads(
-                    &state,
+                    &execution,
                     needed_cols,
                     &carried,
                     &mut missing,
                 );
-                return self.submit_io(state, LeasePhase::Project(input), missing, carried);
+                return self.submit_io(
+                    execution,
+                    MorselResumePoint::Project(input),
+                    missing,
+                    carried,
+                );
             }
         }
 
         let mut uncached_nested = Vec::new();
-        state.collect_uncached_nested_nodes(
+        execution.collect_uncached_nested_nodes(
             self.planner.request.blueprint(),
-            &state.lease.plan,
-            &state.lease.live_rows,
+            &execution.morsel.plan,
+            &execution.morsel.live_rows,
             &masks,
             true,
             &mut uncached_nested,
         )?;
         if !uncached_nested.is_empty() {
-            return self.submit_nested(state, bufs, uncached_nested, LeasePhase::Project(input));
+            return self.submit_nested(
+                execution,
+                buffers,
+                uncached_nested,
+                MorselResumePoint::Project(input),
+            );
         }
         match input {
             ProjectInput::Output(_) => {
-                self.queue_decode(state, bufs.clone(), ComputeKind::DecodeLease)
+                self.queue_decode(execution, buffers.clone(), MorselOperation::Decode)
             }
             ProjectInput::Parents { columns, target } => {
                 let work = ReadyCompute::new(
-                    true,
-                    self.lease_runtime(),
-                    state,
-                    bufs.clone(),
-                    ComputeKind::FilterParents { columns, target },
+                    self.compute_snapshot(),
+                    execution,
+                    buffers.clone(),
+                    MorselOperation::FilterParents { columns, target },
                 );
-                self.push_ready_compute(work, bufs.total_bytes());
+                self.push_ready_compute(work, buffers.total_bytes());
             }
         }
         Ok(())
@@ -192,24 +200,24 @@ impl Worker {
 
     fn start_distinct_dict_values_phase(
         &mut self,
-        state: LeaseState,
+        execution: MorselExecution,
         values_plan: Arc<Plan>,
         key_dtype: DType,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         let val_rows = values_plan.dictionary_value_rows()?;
         let mut reqs = Vec::new();
-        state.collect_reads(
+        execution.collect_reads(
             self.planner.request.blueprint(),
             &values_plan,
             &val_rows,
             &mut reqs,
         )?;
-        let (carried, missing) = bufs.prepare_reads(reqs);
+        let (carried, missing) = buffers.prepare_reads(reqs);
         if !missing.is_empty() {
             return self.submit_io(
-                state,
-                LeasePhase::DistinctDictValues {
+                execution,
+                MorselResumePoint::DistinctDictValues {
                     values_plan,
                     key_dtype,
                 },
@@ -217,19 +225,19 @@ impl Worker {
                 carried,
             );
         }
-        self.finish_distinct_dict_values_io(state, values_plan, key_dtype, &carried)
+        self.finish_distinct_dict_values_io(execution, values_plan, key_dtype, &carried)
     }
 
     pub(super) fn finish_distinct_dict_values_io(
         &mut self,
-        state: LeaseState,
+        execution: MorselExecution,
         values_plan: Arc<Plan>,
         key_dtype: DType,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         let val_rows = values_plan.dictionary_value_rows()?;
         let mut uncached_nested = Vec::new();
-        state.collect_uncached_nested_nodes(
+        execution.collect_uncached_nested_nodes(
             self.planner.request.blueprint(),
             &values_plan,
             &val_rows,
@@ -239,19 +247,19 @@ impl Worker {
         )?;
         if !uncached_nested.is_empty() {
             return self.submit_nested(
-                state,
-                bufs,
+                execution,
+                buffers,
                 uncached_nested,
-                LeasePhase::DistinctDictValues {
+                MorselResumePoint::DistinctDictValues {
                     values_plan,
                     key_dtype,
                 },
             );
         }
         self.queue_decode(
-            state,
-            bufs.clone(),
-            ComputeKind::DecodeDistinctDictValues {
+            execution,
+            buffers.clone(),
+            MorselOperation::DecodeDistinctDictValues {
                 values_plan,
                 key_dtype,
             },

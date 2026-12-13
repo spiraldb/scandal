@@ -31,7 +31,7 @@ fn stolen_children_inherit_only_their_physical_proofs() {
             for peer in peers {
                 while let Some(ordinal) = peer.cursor.claim_next() {
                     let child = peer.child(ordinal).unwrap();
-                    let mut proofs = peer.conjunct_satisfaction.clone();
+                    let mut proofs = peer.satisfaction_by_slot.clone();
                     let selection = child
                         .selection(&mut Default::default(), &mut proofs)
                         .unwrap()
@@ -55,7 +55,7 @@ fn stolen_children_inherit_only_their_physical_proofs() {
                     }
                 }
                 assert_eq!(
-                    peer.conjunct_satisfaction.as_slice(),
+                    peer.satisfaction_by_slot.as_slice(),
                     std::slice::from_ref(&proof)
                 );
             }

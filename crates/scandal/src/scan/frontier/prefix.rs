@@ -111,7 +111,7 @@ impl Frontier {
             let (needs, ordinal_count) = match &next.work {
                 PrefixWork::Ready(item) => (item.needs_file_permit, None),
                 PrefixWork::Run(run, ordinal) => {
-                    (run.needs_file_permit(*ordinal), Some(run.visit_count))
+                    (run.needs_file_permit(*ordinal), Some(run.ordinal_count))
                 }
             };
             let expected = admit(next.delivery_row_start, next.work.step(), ordinal_count)?;

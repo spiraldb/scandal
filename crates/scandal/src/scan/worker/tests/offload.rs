@@ -1,6 +1,6 @@
 //! Observe conservation through public host steps, output and wakeups.
 use super::*;
-use crate::scan::{ComputeWork, ScanBuilder, Worker};
+use crate::scan::{IssuedCompute, ScanBuilder, Worker};
 
 const ORDERS: [OrderMode; 2] = [OrderMode::Unordered, OrderMode::RowOrdered];
 
@@ -14,7 +14,7 @@ fn projection(order: OrderMode, values: &[i64]) -> VortexResult<ScanBuilder> {
     Scan::builder(Plan::from_partitions(dt, parts), spec, order)
 }
 
-fn issue(worker: &mut Worker) -> VortexResult<ComputeWork> {
+fn issue(worker: &mut Worker) -> VortexResult<IssuedCompute> {
     match worker.poll()? {
         Step::Compute(work) => Ok(work),
         step => panic!("expected offload, got {step:?}"),
@@ -25,9 +25,9 @@ fn issue(worker: &mut Worker) -> VortexResult<ComputeWork> {
 fn retiring_issuer_fails_before_the_host_releases_its_result() -> VortexResult<()> {
     for order in ORDERS {
         let scan = projection(order, &[1])?.start();
-        let mut issuer = scan.worker();
-        let held = issue(&mut issuer)?.execute()?;
-        drop(issuer);
+        let mut compute_issuer = scan.worker();
+        let held = issue(&mut compute_issuer)?.execute()?;
+        drop(compute_issuer);
         assert!(scan.worker().poll().is_err());
         drop(held);
     }
@@ -40,20 +40,20 @@ fn misdirected_result_fails_only_the_issuing_scan() -> VortexResult<()> {
         for same_scan in [true, false] {
             let source = projection(order, &[11])?.start();
             let other = projection(order, &[42])?.start();
-            let mut issuer = source.worker();
+            let mut compute_issuer = source.worker();
             let mut receiver = if same_scan {
                 source.worker()
             } else {
                 other.worker()
             };
-            let foreign = issue(&mut issuer)?.execute()?;
+            let foreign = issue(&mut compute_issuer)?.execute()?;
             let own = if same_scan {
                 None
             } else {
                 Some(issue(&mut receiver)?.execute()?)
             };
             assert!(receiver.complete(foreign).is_err());
-            assert!(issuer.poll().is_err());
+            assert!(compute_issuer.poll().is_err());
             if let Some(own) = own {
                 let batch = receiver
                     .complete(own)?
@@ -114,10 +114,10 @@ impl std::task::Wake for Notify {
 fn losing_the_prefix_never_publishes_a_buffered_suffix() -> VortexResult<()> {
     for executed in [false, true] {
         let scan = projection(OrderMode::RowOrdered, &[11, 22])?.start();
-        let mut issuer = scan.worker();
-        let first = issue(&mut issuer)?;
-        let last = issue(&mut issuer)?.execute()?;
-        assert!(issuer.complete(last)?.is_none());
+        let mut compute_issuer = scan.worker();
+        let first = issue(&mut compute_issuer)?;
+        let last = issue(&mut compute_issuer)?.execute()?;
+        assert!(compute_issuer.complete(last)?.is_none());
         let mut peer = scan.worker();
         let Step::Blocked(waiter) = peer.poll()? else {
             panic!("peer should park")
@@ -136,7 +136,7 @@ fn losing_the_prefix_never_publishes_a_buffered_suffix() -> VortexResult<()> {
         assert_ne!(wakes.0.load(Ordering::Relaxed), 0);
         assert!(scan.is_cancelled());
         assert!(peer.poll().is_err());
-        assert!(issuer.poll().is_err());
+        assert!(compute_issuer.poll().is_err());
     }
     Ok(())
 }
@@ -190,10 +190,10 @@ fn offloaded_decode_failure_is_published_before_any_suffix() -> VortexResult<()>
         OrderMode::RowOrdered,
     )?
     .start();
-    let mut issuer = scan.worker();
-    let prefix = issue(&mut issuer)?;
-    let suffix = issue(&mut issuer)?.execute()?;
-    assert!(issuer.complete(suffix)?.is_none());
+    let mut compute_issuer = scan.worker();
+    let prefix = issue(&mut compute_issuer)?;
+    let suffix = issue(&mut compute_issuer)?.execute()?;
+    assert!(compute_issuer.complete(suffix)?.is_none());
     let mut peer = scan.worker();
     let Step::Blocked(waiter) = peer.poll()? else {
         panic!("missing prefix")
@@ -360,7 +360,7 @@ fn final_limit_batch_releases_undispatched_grants_without_repoll() -> VortexResu
     assert!(matches!(worker.step()?, Progress::Batch(_)));
     assert_eq!(scan.admission().peak_file_count, 1);
     assert_eq!(scan.admission().active_file_count, 0);
-    assert!(scan.is_exhausted());
+    assert!(scan.shared_work_exhausted());
     drop(worker);
     Ok(())
 }

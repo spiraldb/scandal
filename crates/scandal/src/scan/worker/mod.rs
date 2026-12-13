@@ -3,7 +3,7 @@
 //! `Worker::poll()` runs only cheap metadata/planning transitions and submits coalescable
 //! I/O up to the adaptive per-worker `SegmentBudget` cap across multiple active pipeline slots
 //! (including `Plan::Lazy` footers, `RequiresIo` waves, `Filter -> Project`, and `Plan::List` waves),
-//! handing pure-CPU [`crate::scan::ComputeWork`] units back to the host via [`Step::Compute`].
+//! handing pure-CPU [`crate::scan::IssuedCompute`] units back to the host via [`Step::Compute`].
 
 #![allow(clippy::type_complexity)]
 
@@ -21,7 +21,7 @@ mod expand;
 mod filter;
 mod folding;
 mod kv_cache;
-mod lease;
+mod morsel;
 mod node_tasks;
 mod opportunity;
 mod pending;
@@ -34,7 +34,7 @@ mod retained;
 mod unnest_offsets;
 mod unnest_project;
 
-use self::kv_cache::ActiveKvLookup;
+use self::kv_cache::{ActiveKvLookup, KvLookupContinuation};
 use super::unnest;
 use crate::sync::Callbacks;
 
@@ -78,24 +78,24 @@ use crate::plan::{
 use crate::scan::ScanAggState;
 use crate::scan::agg::PartialWindow;
 use crate::scan::compute::ComputeTask;
-use crate::scan::driver::{DeferredTurn, DeliveryBatch};
+use crate::scan::driver::{DeferredTurn, OrderedBatch};
 use crate::scan::planner::expansion::DeleteAction;
 use crate::scan::planner::fields::ProjectInput;
 use crate::split::WindowedPlan;
 use crate::sync::{OrderBuffer, OrderedStep, WaitQueue, WaitRegistration, Waiter};
 
 use super::compute::{
-    CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, Computed, DecodedOutput,
-    DictValuesKey, DriveStep, Issuer, LeaseRuntime, LeaseState, NestedCacheKey, PendingNestedNode,
-    PlanPath, ReadGoal, ReadyCompute, Step, WorkerExecutor, col_mask_contains_path, masks_for_plan,
-    peel_dict_plan, resolve_path_in_plan,
+    CachedDictFilter, ComputeIssuer, ComputeOutcome, ComputeOutput, ComputeResult, ComputeSnapshot,
+    DecodedOutput, DictValuesKey, DriveStep, MorselExecution, MorselOperation, NestedCacheKey,
+    PendingNestedNode, PlanPath, ReadGoal, ReadyCompute, Step, WorkerExecutor,
+    col_mask_contains_path, masks_for_plan, peel_dict_plan, resolve_path_in_plan,
 };
 use super::driver::{OutputControl, PriorityOrder, Progress, Registration, Work};
 use super::frontier::{
-    DiscoveryGuard, PartitionRun, PendingSubtree, SatisfactionVec, SubtreeContext,
+    DiscoveryGuard, PartitionRun, PendingSubtree, SatisfactionBySlot, SubtreeContext,
     SubtreeSelection, WorkerReductionPhase, ZoneRecheck,
 };
-use super::steal::StealableSlot;
+use super::steal::StealableTask;
 
 use super::planner::Planner;
 use super::planner::progress::{PruningEvidence, PruningResult};
@@ -130,7 +130,7 @@ struct PreFilterEvidenceTask {
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
-    reason = "PipelineSlot already stores inline payload state for other phases. Keep field waves allocation-free."
+    reason = "WorkerTask already stores inline payload state for other phases. Keep field waves allocation-free."
 )]
 enum PendingEvidence {
     Index {
@@ -142,7 +142,7 @@ enum PendingEvidence {
     /// Resume at the same filter step after one path probe or a coalesced
     /// wave. Each task identifies its conjunct independently of completion order.
     Fields {
-        state: LeaseState,
+        execution: MorselExecution,
         order: Vec<usize>,
         step: usize,
         active_rows: RowSet,
@@ -168,7 +168,7 @@ enum LazyStep {
 }
 
 #[derive(Debug)]
-enum PendingNode {
+enum PendingNodeTask {
     Delete {
         subtree: PendingSubtree,
         discovery_guard: DiscoveryGuard,
@@ -180,15 +180,15 @@ enum PendingNode {
         step: LazyStep,
         task: NodeTask<Arc<Plan>>,
     },
-    LeaseNested {
-        state: LeaseState,
+    MorselNested {
+        execution: MorselExecution,
         carried_bufs: ReadBuffers,
         tasks: Vec<(NestedCacheKey, NodeTask<ArrayRef>)>,
-        phase: LeasePhase,
+        resume_point: MorselResumePoint,
     },
     NestedFilter {
         generation: Option<u64>,
-        state: LeaseState,
+        execution: MorselExecution,
         order: Vec<usize>,
         step: usize,
         active_rows: RowSet,
@@ -198,7 +198,7 @@ enum PendingNode {
         task: NodeTask<Option<RowSet>>,
     },
     UnnestElemZones {
-        state: LeaseState,
+        execution: MorselExecution,
         target: super::unnest::UnnestListTarget,
         offsets_plan: super::unnest::UnnestOffsetsPlan,
         rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
@@ -208,7 +208,7 @@ enum PendingNode {
 }
 
 #[derive(Debug)]
-enum LeasePhase {
+enum MorselResumePoint {
     Filter {
         order: Vec<usize>,
         step: usize,
@@ -258,39 +258,39 @@ enum LeasePhase {
 }
 
 #[derive(Debug)]
-pub(crate) struct PendingIo {
-    pub(crate) state: LeaseState,
-    phase: LeasePhase,
+pub(crate) struct PendingMorselReads {
+    pub(crate) execution: MorselExecution,
+    resume_point: MorselResumePoint,
     pub(crate) batch: ReadBatch,
     carried_bufs: ReadBuffers,
 }
 
-impl PendingIo {
+impl PendingMorselReads {
     pub(super) fn row_start(&self) -> u64 {
-        self.state.lease.row_range().start
+        self.execution.morsel.delivery_row_range().start
     }
 }
 
 /// Transfer live operations intact, including read batches, delivery cursors,
 /// proofs and grants. Their next poll registers the receiving worker's waker.
 #[derive(Debug)]
-pub(super) struct Handoff {
-    slots: Vec<PipelineSlot>,
-    queued: Vec<StealableSlot>,
+pub(super) struct WorkerHandoff {
+    slots: Vec<WorkerTask>,
+    queued: Vec<StealableTask>,
     fold: Option<ScanAggState>,
 }
 
 /// One active in-flight pipeline slot on a [`Worker`].
 #[derive(Debug)]
-enum PipelineSlot {
+enum WorkerTask {
     /// A multi-page interval must reach the ordered head before reading elements.
-    AwaitHead(Box<unnest_offsets::PagedLease>),
+    AwaitHead(Box<unnest_offsets::PendingUnnestPage>),
     PendingEvidence {
         pending: PendingEvidence,
         est_bytes: usize,
     },
-    PendingNode {
-        pending: PendingNode,
+    PendingNodeTask {
+        pending: PendingNodeTask,
         est_bytes: usize,
     },
     PendingKv {
@@ -303,13 +303,13 @@ enum PipelineSlot {
     },
 }
 
-impl PipelineSlot {
+impl WorkerTask {
     #[inline]
     fn est_bytes(&self) -> usize {
         match self {
-            Self::AwaitHead(page) => page.bufs.total_bytes(),
+            Self::AwaitHead(page) => page.buffers.total_bytes(),
             Self::PendingEvidence { est_bytes, .. }
-            | Self::PendingNode { est_bytes, .. }
+            | Self::PendingNodeTask { est_bytes, .. }
             | Self::PendingKv { est_bytes, .. }
             | Self::ReadyCompute { est_bytes, .. } => *est_bytes,
         }
@@ -329,8 +329,8 @@ impl PipelineSlot {
     fn is_scout_lazy(&self) -> bool {
         matches!(
             self,
-            Self::PendingNode {
-                pending: PendingNode::Lazy { .. },
+            Self::PendingNodeTask {
+                pending: PendingNodeTask::Lazy { .. },
                 ..
             }
         ) || matches!(
@@ -348,7 +348,7 @@ pub(crate) static WORKER_SESSION: LazyLock<VortexSession> =
 
 // Only actual dependencies can arm a storage pull. A cooperative
 // continuation owns runnable input until the host drives or pauses it.
-enum Suspension {
+enum WorkerSuspension {
     Private {
         _input: Arc<DeferredTurn>,
     },
@@ -380,9 +380,9 @@ pub struct Worker {
     io_dirty: bool,
     scheduling: RunScheduler,
     flushed_telemetry: HostScanTelemetry,
-    slots: Vec<PipelineSlot>,
+    slots: Vec<WorkerTask>,
     wake_queue: Arc<WaitQueue>,
-    suspension: Option<Suspension>,
+    suspension: Option<WorkerSuspension>,
     /// LIFO stack of claimed `PartitionRun`s: top is the deepest active run (e.g. current file's
     /// chunks for DFS low-memory execution); bottom is the outer run (e.g. multi-file `Lazy`
     /// table list, enabling 1-ahead footer overlap without losing DFS locality).
@@ -390,7 +390,7 @@ pub struct Worker {
     ready_batches: VecDeque<ArrayRef>,
     obligation: Obligation,
     stats: WorkerStats,
-    issuer: Issuer,
+    compute_issuer: ComputeIssuer,
     reduction_phase: WorkerReductionPhase,
     reduction: ReductionOutput,
     agg_state: ScanAggState,
@@ -440,7 +440,7 @@ impl Worker {
             } else {
                 None
             },
-            issuer: Issuer::new(work),
+            compute_issuer: ComputeIssuer::new(work),
             reduction_phase: if planner.ordered_reduction {
                 WorkerReductionPhase::AwaitOwner
             } else if blueprint.is_aggregate() {
@@ -483,7 +483,10 @@ impl Worker {
         );
     }
 
-    pub(super) fn resolve_dynamic_snapshots_on_lease(&mut self, state: &mut LeaseState) -> bool {
+    pub(super) fn resolve_dynamic_snapshots_on_morsel(
+        &mut self,
+        execution: &mut MorselExecution,
+    ) -> bool {
         if !self.planner.has_any_dynamic_conjunct() {
             return true;
         }
@@ -500,23 +503,27 @@ impl Worker {
             {
                 match b.value() {
                     Some(true) => {
-                        if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx)
+                        if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx)
                             && !slot.is_all()
                         {
                             *slot = ConjunctSatisfaction::AllAtGen(cached.dyn_gen);
                         }
                     }
                     Some(false) | None => {
-                        self.shared
-                            .bindings
-                            .ewma
-                            .record(c_idx, 0, state.lease.live_rows.len(), 0);
+                        self.shared.bindings.ewma.record(
+                            c_idx,
+                            0,
+                            execution.morsel.live_rows.len(),
+                            0,
+                        );
                         self.shared.bindings.ewma.record_dynamic_selectivity(
                             c_idx,
                             cached.dyn_gen,
                             0,
                         );
-                        self.shared.output.mark_pruned(state.lease.row_range());
+                        self.shared
+                            .output
+                            .mark_pruned(execution.morsel.delivery_row_range());
                         return false;
                     }
                 }
@@ -526,15 +533,15 @@ impl Worker {
     }
 
     #[inline]
-    fn lease_runtime(&self) -> LeaseRuntime {
-        LeaseRuntime {
+    fn compute_snapshot(&self) -> ComputeSnapshot {
+        ComputeSnapshot {
             bindings: Arc::clone(&self.shared.bindings),
             conjunct_dyn_gens: self.planner.current_dyn_gens_arc(),
         }
     }
 
     #[inline]
-    fn ensure_satisfaction_len(&self, sat: &mut SatisfactionVec) {
+    fn ensure_satisfaction_len(&self, sat: &mut SatisfactionBySlot) {
         let want = self.planner.request.blueprint().conjuncts.len();
         if sat.len() < want {
             sat.resize(want, ConjunctSatisfaction::None);
@@ -612,7 +619,7 @@ impl Worker {
 
     #[inline]
     fn has_ready_unlock(&self) -> bool {
-        self.slots.iter().any(PipelineSlot::is_ready_unlock)
+        self.slots.iter().any(WorkerTask::is_ready_unlock)
             || self.shared.deque.summary().has_ready_unlock
     }
 
@@ -677,24 +684,26 @@ impl Worker {
     fn push_ready_compute(&mut self, work: ReadyCompute, est_bytes: usize) {
         if self.slots.is_empty() {
             self.slots
-                .push(PipelineSlot::ReadyCompute { work, est_bytes });
+                .push(WorkerTask::ReadyCompute { work, est_bytes });
         } else {
             self.shared
                 .deque
-                .push_back(StealableSlot::ReadyCompute { work, est_bytes });
+                .push_back(StealableTask::ReadyCompute { work, est_bytes });
         }
     }
 
     #[inline]
-    fn push_pending_io(&mut self, pending: PendingIo, est_bytes: usize) {
+    fn push_pending_morsel_reads(&mut self, pending: PendingMorselReads, est_bytes: usize) {
         if est_bytes > 0 {
             self.scheduling.saw_payload = true;
         }
-        self.shared.deque.push_back(StealableSlot::PendingIo {
-            pool_wake: None,
-            pending: Box::new(pending),
-            est_bytes,
-        });
+        self.shared
+            .deque
+            .push_back(StealableTask::PendingMorselReads {
+                pool_wake: None,
+                pending: Box::new(pending),
+                est_bytes,
+            });
     }
 
     fn release_all_slots(&mut self) {
@@ -739,7 +748,7 @@ impl Worker {
 
     fn publish_ordered(
         &self,
-        buffer: &OrderBuffer<DeliveryBatch>,
+        buffer: &OrderBuffer<OrderedBatch>,
         range: Range<u64>,
         arr: ArrayRef,
         terminal: bool,
@@ -753,14 +762,14 @@ impl Worker {
         let array = self.in_delivery_order(arr)?;
         let rows = array.len() as u64;
         let payload = if self.planner.request.blueprint().is_unnest() {
-            DeliveryBatch::Page {
+            OrderedBatch::Page {
                 array,
                 offset: 0,
                 terminal,
             }
         } else {
             debug_assert!(terminal);
-            DeliveryBatch::Whole(array)
+            OrderedBatch::Whole(array)
         };
         buffer.guard(range).emit(rows, payload);
         Ok(())
@@ -815,8 +824,8 @@ impl Worker {
     }
 
     /// Non-blocking planning step: advances metadata, `Plan::Lazy` footers, `EvidenceSource`
-    /// waves, and multi-lease I/O submission up to the adaptive per-worker `SegmentBudget` cap,
-    /// returning the highest-priority ready `Batch`, `Compute(ComputeWork)`, `Blocked(Waiter)`,
+    /// waves, and multi-morsel I/O submission up to the adaptive per-worker `SegmentBudget` cap,
+    /// returning the highest-priority ready `Batch`, `Compute(IssuedCompute)`, `Blocked(Waiter)`,
     /// or `Done`.
     /// A cooperative turn boundary is reported as an immediately ready waiter.
     /// Hosts using `drive` receive an explicit `DriveStep::Yield`.
@@ -851,7 +860,9 @@ impl Worker {
         let mut pulling = false;
         let mut step = if !self.shared.needs_input() {
             None
-        } else if self.reduction_phase == WorkerReductionPhase::Driving && self.issuer.pending() {
+        } else if self.reduction_phase == WorkerReductionPhase::Driving
+            && self.compute_issuer.pending()
+        {
             self.wait_for_compute()
         } else if let Some(step) = self
             .reduction_phase
@@ -868,7 +879,7 @@ impl Worker {
             let polled = self.poll_inner();
             let mut step = self.settle_input(polled)?.flatten();
             if matches!(step, Some(Step::Done)) {
-                if self.issuer.pending() {
+                if self.compute_issuer.pending() {
                     step = self.wait_for_compute();
                 } else {
                     self.reduction_phase.finish(&self.shared.frontier);
@@ -878,7 +889,7 @@ impl Worker {
         };
         if pulling
             && matches!(step, Some(Step::Blocked(_)))
-            && let Some(Suspension::Park {
+            && let Some(WorkerSuspension::Park {
                 wait: Some(wait), ..
             }) = &self.suspension
         {
@@ -971,7 +982,7 @@ impl Worker {
             return None;
         }
         debug_assert!(self.suspension.is_none());
-        self.suspension = Some(Suspension::Park {
+        self.suspension = Some(WorkerSuspension::Park {
             _registrations: pending,
             wait,
         });
@@ -982,7 +993,7 @@ impl Worker {
     /// instead of awaiting this worker. The next poll rechecks all inputs.
     pub fn pause(&mut self) {
         match self.suspension.take() {
-            Some(Suspension::Park {
+            Some(WorkerSuspension::Park {
                 _registrations,
                 wait,
             }) => {
@@ -993,8 +1004,8 @@ impl Worker {
                     self.wake_queue.notify_all();
                 }
             }
-            Some(Suspension::Queued) => self.shared.deque.pause_queued(),
-            Some(Suspension::Private { .. }) | None => {}
+            Some(WorkerSuspension::Queued) => self.shared.deque.pause_queued(),
+            Some(WorkerSuspension::Private { .. }) | None => {}
         }
     }
 
@@ -1009,9 +1020,9 @@ impl Worker {
             return;
         };
         if private {
-            self.suspension = Some(Suspension::Private { _input: input });
+            self.suspension = Some(WorkerSuspension::Private { _input: input });
         } else if self.shared.deque.defer_queued(input) {
-            self.suspension = Some(Suspension::Queued);
+            self.suspension = Some(WorkerSuspension::Queued);
         }
     }
 
@@ -1066,7 +1077,7 @@ impl Worker {
     }
 
     fn complete_turn(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>> {
-        let result = self.issuer.accept(result)?;
+        let result = self.compute_issuer.accept(result)?;
         self.pause();
         if !self.shared.needs_input() {
             self.abort_early();
@@ -1099,13 +1110,13 @@ impl Worker {
             || (!self.scheduling.saw_payload
                 && !self.shared.frontier.has_discovery()
                 && !self.shared.frontier.has_lazy_prefix()
-                && !self.local_runs.iter().any(|r| r.is_lazy_parent))
+                && !self.local_runs.iter().any(|r| r.may_open_files))
         {
             let _ = self.flush_io_if_dirty();
             return Ok(());
         }
         let has_pending =
-            self.slots.iter().any(PipelineSlot::is_pending) || self.shared.deque.flags().2;
+            self.slots.iter().any(WorkerTask::is_pending) || self.shared.deque.flags().2;
         if !has_pending && !self.has_ready_unlock() {
             let mut fuel = dispatch::PLANNING_QUANTUM;
             let _ = self.advance_subtrees(&mut fuel)?;
@@ -1118,7 +1129,7 @@ impl Worker {
     /// until an output [`DriveStep::Batch`], [`DriveStep::Blocked`], or [`DriveStep::Done`] is
     /// reached.
     ///
-    /// Guarantees `exec.kick_io()` is called right before every [`crate::scan::ComputeWork`] (overlapping
+    /// Guarantees `exec.kick_io()` is called right before every [`crate::scan::IssuedCompute`] (overlapping
     /// staged lookahead I/O with CPU decode) and whenever a batch returns with formable reads,
     /// leaving host engines with zero state-machine discretion.
     pub fn drive(
@@ -1172,7 +1183,7 @@ impl Worker {
         })
     }
 
-    /// Convenience wrapper running one `poll` + inline `ComputeWork::execute_with` + `complete`
+    /// Convenience wrapper running one `poll` + inline `IssuedCompute::execute_with` + `complete`
     /// step for simple synchronous callers and tests.
     pub fn step(&mut self) -> VortexResult<Progress> {
         self.transition(|worker| {
@@ -1222,7 +1233,7 @@ impl Worker {
             }
 
             // 1. Snapshot worker + steal-pool wake epochs BEFORE polling/admitting slots so any
-            //    concurrent `PendingNode`, `PendingEvidence`, or stealable `PendingIo` completion
+            //    concurrent `PendingNodeTask`, `PendingEvidence`, or stealable `PendingMorselReads` completion
             //    is guaranteed to advance them, then poll all active slots + own deque.
             let wake_epoch = self.wake_queue.epoch();
             let steal_epoch = self.shared.steal_pool.epoch();
@@ -1249,10 +1260,9 @@ impl Worker {
             }
 
             // 3. If idle locally, steal already-ready in-RAM work (`UnlockIo` > `EmitBatch` >
-            //    completed `PendingIo`) from peer deques BEFORE bisect-stealing unstarted
+            //    completed `PendingMorselReads`) from peer deques BEFORE bisect-stealing unstarted
             //    `PartitionRun` chunks — draining `SegmentBudget` RAM and eliminating stragglers.
-            if (self.slots.iter().all(PipelineSlot::is_pending)
-                && !self.shared.deque.has_any_ready())
+            if (self.slots.iter().all(WorkerTask::is_pending) && !self.shared.deque.has_any_ready())
                 && let Some(stolen) = self
                     .shared
                     .steal_pool
@@ -1260,19 +1270,19 @@ impl Worker {
             {
                 self.stats.steals += 1;
                 match stolen {
-                    StealableSlot::ReadyCompute { work, .. } => {
+                    StealableTask::ReadyCompute { work, .. } => {
                         let Some(work) = self.try_revalidate_ready_compute(work)? else {
                             let _ = self.flush_io_if_dirty();
                             continue;
                         };
-                        return Ok(Some(Step::Compute(self.issuer.issue(work))));
+                        return Ok(Some(Step::Compute(self.compute_issuer.issue(work))));
                     }
-                    StealableSlot::PendingIo { pending, .. } => {
-                        self.complete_pending_io(*pending)?;
+                    StealableTask::PendingMorselReads { pending, .. } => {
+                        self.complete_pending_morsel_reads(*pending)?;
                         let _ = self.flush_io_if_dirty();
                         continue;
                     }
-                    StealableSlot::BenchDummy { .. } => {
+                    StealableTask::BenchDummy { .. } => {
                         unreachable!("BenchDummy is only used in BenchStealPool");
                     }
                 }
@@ -1283,7 +1293,7 @@ impl Worker {
             if let Some(batch) = self.pop_ready_batch()? {
                 return Ok(Some(Step::Batch(batch)));
             }
-            if let Some(Handoff {
+            if let Some(WorkerHandoff {
                 mut slots,
                 queued,
                 fold,
@@ -1321,7 +1331,7 @@ impl Worker {
                     continue;
                 };
                 let _ = self.flush_io_if_dirty();
-                return Ok(Some(Step::Compute(self.issuer.issue(work))));
+                return Ok(Some(Step::Compute(self.compute_issuer.issue(work))));
             }
 
             if self.flush_io_if_dirty() {
@@ -1397,14 +1407,14 @@ impl Worker {
         }
     }
 
-    fn complete_inner(&mut self, result: Computed) -> VortexResult<Option<ArrayRef>> {
+    fn complete_inner(&mut self, result: ComputeOutput) -> VortexResult<Option<ArrayRef>> {
         match *result.outcome {
-            ComputeOutcome::Partial { batch, next } => {
+            ComputeOutcome::AggregatePartial { batch, next } => {
                 if let Some((work, est_bytes)) = next {
                     // Retain the continuation locally until the consumer
                     // requests more. Worker handoff transfers the same slot.
                     self.slots
-                        .push(PipelineSlot::ReadyCompute { work, est_bytes });
+                        .push(WorkerTask::ReadyCompute { work, est_bytes });
                 }
                 Ok(Some(batch))
             }
@@ -1423,26 +1433,26 @@ impl Worker {
                 Ok(None)
             }
             ComputeOutcome::FilterStep {
-                mut state,
+                mut execution,
                 order,
                 next_step,
                 active_rows,
-                bufs,
+                buffers,
                 kv_filter_bitmap,
             } => {
                 if let Some((meta, matched_rows)) = kv_filter_bitmap {
                     self.maybe_enqueue_filter_bitmap_write(meta, matched_rows);
                 }
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    state.lease.live_rows = active_rows;
-                    self.rerun_invalidated_dynamic_filter(state, &bufs)?;
+                if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
+                    execution.morsel.live_rows = active_rows;
+                    self.rerun_invalidated_dynamic_filter(execution, &buffers)?;
                 } else {
-                    self.advance_filter_step(state, order, next_step, active_rows, &bufs)?;
+                    self.advance_filter_step(execution, order, next_step, active_rows, &buffers)?;
                 }
                 Ok(None)
             }
             ComputeOutcome::DictValues {
-                mut state,
+                mut execution,
                 order,
                 step,
                 active_rows,
@@ -1452,14 +1462,14 @@ impl Worker {
                 codes_plan,
                 share_id,
                 cached,
-                bufs,
+                buffers,
             } => {
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    state.lease.live_rows = active_rows;
-                    self.rerun_invalidated_dynamic_filter(state, &bufs)?;
+                if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
+                    execution.morsel.live_rows = active_rows;
+                    self.rerun_invalidated_dynamic_filter(execution, &buffers)?;
                 } else {
                     self.apply_cached_dict_values_step(
-                        state,
+                        execution,
                         order,
                         step,
                         active_rows,
@@ -1469,77 +1479,77 @@ impl Worker {
                         codes_plan,
                         share_id,
                         cached,
-                        &bufs,
+                        &buffers,
                     )?;
                 }
                 Ok(None)
             }
             ComputeOutcome::ParentsFiltered {
-                mut state,
+                mut execution,
                 target,
-                bufs,
+                buffers,
             } => {
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    self.rerun_invalidated_dynamic_filter(state, &bufs)?;
+                if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
+                    self.rerun_invalidated_dynamic_filter(execution, &buffers)?;
                 } else {
-                    self.start_unnest_offsets_phase(state, *target, &bufs)?;
+                    self.start_unnest_offsets_phase(execution, *target, &buffers)?;
                 }
                 Ok(None)
             }
             ComputeOutcome::ProjectListsResolved {
-                mut state,
+                mut execution,
                 input,
-                bufs,
+                buffers,
             } => {
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    self.rerun_invalidated_dynamic_filter(state, &bufs)?;
+                if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
+                    self.rerun_invalidated_dynamic_filter(execution, &buffers)?;
                 } else {
-                    self.project_columns(state, input, &bufs, true)?;
+                    self.project_columns(execution, input, &buffers, true)?;
                 }
                 Ok(None)
             }
             ComputeOutcome::UnnestOffsetsResolved {
-                state,
+                execution,
                 target,
                 offsets_plan,
-                bufs,
+                buffers,
             } => {
-                self.after_unnest_offsets_resolved(state, target, offsets_plan, &bufs)?;
+                self.after_unnest_offsets_resolved(execution, target, offsets_plan, &buffers)?;
                 Ok(None)
             }
             ComputeOutcome::UnnestElemFilterListsResolved {
-                state,
+                execution,
                 target,
                 offsets_plan,
                 elem_rows,
                 rem_offsets,
-                bufs,
+                buffers,
             } => {
                 self.finish_unnest_elem_filter_io(
-                    state,
+                    execution,
                     target,
                     offsets_plan,
                     rem_offsets,
                     elem_rows,
-                    &bufs,
+                    &buffers,
                 )?;
                 Ok(None)
             }
             ComputeOutcome::UnnestElemFiltered {
-                state,
+                execution,
                 target,
                 final_plan,
-                bufs,
+                buffers,
             } => {
-                self.start_unnest_project_phase(state, target, final_plan, &bufs)?;
+                self.start_unnest_project_phase(execution, target, final_plan, &buffers)?;
                 Ok(None)
             }
             ComputeOutcome::UnnestPage {
-                state,
+                execution,
                 target,
                 next_offsets,
                 output,
-            } => self.complete_unnest_page(state, target, next_offsets, output),
+            } => self.complete_unnest_page(execution, target, next_offsets, output),
             ComputeOutcome::Decoded {
                 row_range,
                 output,
@@ -1564,7 +1574,7 @@ impl Worker {
                     if let Some(window) = self.reduction.window()
                         && (result_cache.is_none() || agg_arr.row_count() > window.max_rows as u64)
                     {
-                        let (work, est_bytes) = ReadyCompute::partial(
+                        let (work, est_bytes) = ReadyCompute::aggregate_partial(
                             row_range.start,
                             Arc::clone(&self.shared.bindings),
                             Arc::clone(window),
@@ -1572,7 +1582,7 @@ impl Worker {
                             result.file_permit,
                         )?;
                         self.slots
-                            .push(PipelineSlot::ReadyCompute { work, est_bytes });
+                            .push(WorkerTask::ReadyCompute { work, est_bytes });
                         return Ok(None);
                     }
                     let bp = Arc::clone(self.planner.request.blueprint());
@@ -1591,7 +1601,7 @@ impl Worker {
                         .order_buffer()
                         .ok_or_else(|| vortex_error::vortex_err!("missing ordered output"))?;
                     ob.guard(row_range)
-                        .emit(arr.len() as u64, DeliveryBatch::Selected(arr, rows));
+                        .emit(arr.len() as u64, OrderedBatch::Selected(arr, rows));
                     self.try_pop_ordered_batch()
                 }
                 DecodedOutput::Project(arr) => {
@@ -1681,7 +1691,7 @@ impl Worker {
     // cannot be discarded as a late input error, even after LIMIT.
     fn pop_ordered(
         &mut self,
-        buffer: &OrderBuffer<DeliveryBatch>,
+        buffer: &OrderBuffer<OrderedBatch>,
     ) -> VortexResult<OrderedStep<ArrayRef>> {
         // Both segmented drain and slicing can unwind after advancing
         // the shared prefix. They own delivery throughout the operation.
@@ -1714,14 +1724,14 @@ impl Worker {
         step.map_err(|err| self.shared.fail(err))
     }
 
-    fn delivery_slice(&mut self, payload: DeliveryBatch, take: usize) -> VortexResult<ArrayRef> {
+    fn delivery_slice(&mut self, payload: OrderedBatch, take: usize) -> VortexResult<ArrayRef> {
         match payload {
-            DeliveryBatch::Page { array, offset, .. } if offset != 0 || take < array.len() => {
+            OrderedBatch::Page { array, offset, .. } if offset != 0 || take < array.len() => {
                 super::unnest::slice_unnest_batch(&array, offset..offset + take, &mut self.exec_ctx)
             }
-            DeliveryBatch::Whole(array) if take < array.len() => array.slice(0..take),
-            DeliveryBatch::Page { array, .. } | DeliveryBatch::Whole(array) => Ok(array),
-            DeliveryBatch::Selected(..) => {
+            OrderedBatch::Whole(array) if take < array.len() => array.slice(0..take),
+            OrderedBatch::Page { array, .. } | OrderedBatch::Whole(array) => Ok(array),
+            OrderedBatch::Selected(..) => {
                 Err(vortex_error::vortex_err!("missing segmented consumer"))
             }
         }
@@ -1737,7 +1747,7 @@ impl Worker {
         }
     }
 
-    /// Picks the highest-priority ready [`crate::scan::ComputeWork`] across `self.slots` and `self.shared.deque`:
+    /// Picks the highest-priority [`ReadyCompute`] across `self.slots` and `self.shared.deque`:
     /// 1. `unlocks_io == true` first (lowest `row_start`) so dependent I/O waves launch before
     ///    entering a terminal `Project` decode.
     /// 2. Earliest `EmitBatch` (lowest `row_start`) so `OrderBuffer` / `Pioneer` advances first.
@@ -1745,7 +1755,7 @@ impl Worker {
         let mut best_idx: Option<usize> = None;
         let mut best_key: (u8, u64) = (u8::MAX, u64::MAX);
         for (idx, slot) in self.slots.iter().enumerate() {
-            if let PipelineSlot::ReadyCompute { work, .. } = slot {
+            if let WorkerTask::ReadyCompute { work, .. } = slot {
                 let key = (u8::from(!work.unlocks_io()), work.row_start());
                 if best_idx.is_none() || key < best_key {
                     best_idx = Some(idx);
@@ -1762,7 +1772,7 @@ impl Worker {
         }
         let idx = best_idx?;
         match self.slots.swap_remove(idx) {
-            PipelineSlot::ReadyCompute { work, .. } => Some(work),
+            WorkerTask::ReadyCompute { work, .. } => Some(work),
             other => {
                 self.slots.push(other);
                 None
@@ -1816,7 +1826,10 @@ impl Worker {
         )
     }
 
-    fn complete_pending_io(&mut self, mut pending: PendingIo) -> VortexResult<()> {
+    fn complete_pending_morsel_reads(
+        &mut self,
+        mut pending: PendingMorselReads,
+    ) -> VortexResult<()> {
         let mut entries = pending.carried_bufs.into_placed_entries();
         let hints = match pending.batch.claim(&mut self.io_session)? {
             Claim::Ready(delivered, hints) => {
@@ -1829,7 +1842,7 @@ impl Worker {
                 bytes,
             } => {
                 self.io_dirty = true;
-                pending.state.record_storage_bytes_read(bytes);
+                pending.execution.record_storage_bytes_read(bytes);
                 pending.batch = batch;
                 pending.carried_bufs = ReadBuffers::from_placed_entries(entries);
                 let estimate = pending
@@ -1837,7 +1850,7 @@ impl Worker {
                     .total_bytes()
                     .saturating_add(retained)
                     .saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
-                self.push_pending_io(pending, estimate);
+                self.push_pending_morsel_reads(pending, estimate);
                 return Ok(());
             }
         };
@@ -1847,16 +1860,16 @@ impl Worker {
                 arrived = arrived.saturating_add(handle.len() as u64);
                 entries.push((key, handle));
             }
-            pending.state.record_storage_bytes_read(arrived);
+            pending.execution.record_storage_bytes_read(arrived);
             // Keep earlier interests live through publication of this
             // batch, even for a stolen continuation on another worker.
-            pending.state.read_ahead = Some(ahead);
+            pending.execution.read_ahead = Some(ahead);
         }
-        let bufs = ReadBuffers::from_placed_entries(entries);
-        self.resume_phase(pending.state, pending.phase, bufs)
+        let buffers = ReadBuffers::from_placed_entries(entries);
+        self.resume_morsel(pending.execution, pending.resume_point, buffers)
     }
 
-    /// Polls every pending slot in `self.slots` and completed `PendingIo`s in `self.shared.deque`.
+    /// Polls every pending slot in `self.slots` and completed `PendingMorselReads`s in `self.shared.deque`.
     /// Returns `true` if at least one slot transitioned or completed.
     fn poll_slots(&mut self) -> VortexResult<bool> {
         let mut progressed = false;
@@ -1868,26 +1881,26 @@ impl Worker {
         // Preserve the allocation on the common synchronous path. The stealable
         // deque still needs polling even when local compute is already ready.
         let slots = match self.slots.as_slice() {
-            [] | [PipelineSlot::ReadyCompute { .. }] => Vec::new(),
+            [] | [WorkerTask::ReadyCompute { .. }] => Vec::new(),
             _ => std::mem::take(&mut self.slots),
         };
         let mut iter = slots.into_iter();
         while let Some(slot) = iter.next() {
             match slot {
-                PipelineSlot::AwaitHead(page) => {
+                WorkerTask::AwaitHead(page) => {
                     if !self.shared.output.order_buffer().is_some_and(|buffer| {
-                        buffer.await_head(page.state.lease.row_range().start, true)
+                        buffer.await_head(page.execution.morsel.delivery_row_range().start, true)
                     }) {
-                        self.resume_paged_lease(*page)?;
+                        self.resume_unnest_page(*page)?;
                         progressed = true;
                     } else {
-                        self.slots.push(PipelineSlot::AwaitHead(page));
+                        self.slots.push(WorkerTask::AwaitHead(page));
                     }
                 }
-                ready @ PipelineSlot::ReadyCompute { .. } => {
+                ready @ WorkerTask::ReadyCompute { .. } => {
                     self.slots.push(ready);
                 }
-                PipelineSlot::PendingEvidence { pending, est_bytes } => {
+                WorkerTask::PendingEvidence { pending, est_bytes } => {
                     match self.poll_pending_evidence_slot(pending, est_bytes) {
                         Ok(did_progress) => progressed |= did_progress,
                         Err(e) => {
@@ -1896,7 +1909,7 @@ impl Worker {
                         }
                     }
                 }
-                PipelineSlot::PendingNode { pending, est_bytes } => {
+                WorkerTask::PendingNodeTask { pending, est_bytes } => {
                     match self.poll_pending_node_slot(pending, est_bytes) {
                         Ok(did_progress) => progressed |= did_progress,
                         Err(e) => {
@@ -1905,7 +1918,7 @@ impl Worker {
                         }
                     }
                 }
-                PipelineSlot::PendingKv { pending, est_bytes } => {
+                WorkerTask::PendingKv { pending, est_bytes } => {
                     match self.poll_pending_kv_slot(pending, est_bytes) {
                         Ok(did_progress) => progressed |= did_progress,
                         Err(e) => {
@@ -1926,7 +1939,7 @@ impl Worker {
             self.shared.deque.drain_ready_io(&mut ready_io);
             for pending in ready_io {
                 progressed = true;
-                self.complete_pending_io(pending)?;
+                self.complete_pending_morsel_reads(pending)?;
             }
         }
         Ok(progressed)
@@ -1962,53 +1975,57 @@ impl Worker {
     ) -> VortexResult<Option<ReadyCompute>> {
         // A partial continuation owns a committed selection. A newer
         // predicate cannot change only the tail of that selection.
-        let inner = match work.inner {
-            ComputeTask::Lease(inner)
-                if self.has_stale_dynamic_satisfaction(&inner.state.conjunct_satisfaction) =>
+        let morsel_task = match work.task {
+            ComputeTask::Morsel(morsel_task)
+                if self.has_stale_dynamic_satisfaction(
+                    &morsel_task.execution.satisfaction_by_slot,
+                ) =>
             {
-                inner
+                morsel_task
             }
             _ => return Ok(Some(work)),
         };
-        let crate::scan::compute::ComputeWorkInner {
-            mut state,
-            bufs,
-            kind,
+        let crate::scan::compute::MorselTask {
+            mut execution,
+            buffers,
+            operation,
             ..
-        } = *inner;
-        match kind {
-            ComputeKind::FilterStep { active_rows, .. }
-            | ComputeKind::ResolveFilterLists { active_rows, .. }
-            | ComputeKind::DictValues { active_rows, .. }
-            | ComputeKind::DictCodes { active_rows, .. } => {
-                state.lease.live_rows = active_rows;
+        } = *morsel_task;
+        match operation {
+            MorselOperation::FilterStep { active_rows, .. }
+            | MorselOperation::ResolveFilterLists { active_rows, .. }
+            | MorselOperation::DictValues { active_rows, .. }
+            | MorselOperation::DictCodes { active_rows, .. } => {
+                execution.morsel.live_rows = active_rows;
             }
             _ => {}
         }
-        self.revalidate_satisfaction(&mut state.conjunct_satisfaction);
-        self.rerun_invalidated_dynamic_filter(state, &bufs)?;
+        self.revalidate_satisfaction(&mut execution.satisfaction_by_slot);
+        self.rerun_invalidated_dynamic_filter(execution, &buffers)?;
         Ok(None)
     }
 
     fn rerun_invalidated_dynamic_filter(
         &mut self,
-        mut state: LeaseState,
-        bufs: &ReadBuffers,
+        mut execution: MorselExecution,
+        buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         if self.planner.request.blueprint().unnest_spec().is_some() {
-            state.finish_unnest_page();
+            execution.finish_unnest_page();
         }
-        if let Some(resume) = state.unnest_resume {
-            state.lease.live_rows =
-                resume.remaining(&state.lease.live_rows, self.shared.output.is_reverse_rows());
+        if let Some(resume) = execution.unnest_resume {
+            execution.morsel.live_rows = resume.remaining(
+                &execution.morsel.live_rows,
+                self.shared.output.is_reverse_rows(),
+            );
         }
-        let physical_row_range = state.lease.subtree_context.row_placement.physical();
+        let physical_row_range = execution.morsel.subtree_context.row_placement.physical();
         if !self.prune_live_rows_with_retained_evidence(
             &physical_row_range,
-            &mut state.lease.live_rows,
-            &mut state.lease.subtree_context,
+            &mut execution.morsel.live_rows,
+            &mut execution.morsel.subtree_context,
         )? {
-            self.prune_lease(state);
+            self.prune_morsel(execution);
             return Ok(());
         }
         let order = self.shared.bindings.ewma.ordered_conjuncts_with_priors(
@@ -2016,30 +2033,32 @@ impl Worker {
             0,
             &self.planner.request.blueprint().conjunct_priors,
         );
-        let active_rows = state.lease.live_rows.clone();
-        self.advance_filter_step(state, order.to_vec(), 0, active_rows, bufs)
+        let active_rows = execution.morsel.live_rows.clone();
+        self.advance_filter_step(execution, order.to_vec(), 0, active_rows, buffers)
     }
 
-    fn resume_phase(
+    fn resume_morsel(
         &mut self,
-        state: LeaseState,
-        phase: LeasePhase,
-        bufs: ReadBuffers,
+        mut execution: MorselExecution,
+        resume_point: MorselResumePoint,
+        buffers: ReadBuffers,
     ) -> VortexResult<()> {
-        match phase {
-            LeasePhase::Filter {
+        if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
+            if let MorselResumePoint::Filter { active_rows, .. }
+            | MorselResumePoint::DictValues { active_rows, .. }
+            | MorselResumePoint::DictCodes { active_rows, .. } = resume_point
+            {
+                execution.morsel.live_rows = active_rows;
+            }
+            return self.rerun_invalidated_dynamic_filter(execution, &buffers);
+        }
+        match resume_point {
+            MorselResumePoint::Filter {
                 order,
                 step,
                 active_rows,
-            } => {
-                let mut state = state;
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    state.lease.live_rows = active_rows;
-                    return self.rerun_invalidated_dynamic_filter(state, &bufs);
-                }
-                self.advance_filter_step(state, order, step, active_rows, &bufs)
-            }
-            LeasePhase::DictValues {
+            } => self.advance_filter_step(execution, order, step, active_rows, &buffers),
+            MorselResumePoint::DictValues {
                 order,
                 step,
                 active_rows,
@@ -2049,27 +2068,20 @@ impl Worker {
                 codes_plan,
                 values_plan,
                 share_id,
-            } => {
-                let mut state = state;
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    state.lease.live_rows = active_rows;
-                    return self.rerun_invalidated_dynamic_filter(state, &bufs);
-                }
-                self.queue_dict_values_compute(
-                    state,
-                    order,
-                    step,
-                    active_rows,
-                    target_path,
-                    top_col,
-                    ancestor_validities,
-                    codes_plan,
-                    values_plan,
-                    share_id,
-                    bufs,
-                )
-            }
-            LeasePhase::DictCodes {
+            } => self.queue_dict_values_compute(
+                execution,
+                order,
+                step,
+                active_rows,
+                target_path,
+                top_col,
+                ancestor_validities,
+                codes_plan,
+                values_plan,
+                share_id,
+                buffers,
+            ),
+            MorselResumePoint::DictCodes {
                 order,
                 step,
                 active_rows,
@@ -2081,18 +2093,12 @@ impl Worker {
                 cached,
                 kv_store_meta,
             } => {
-                let mut state = state;
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    state.lease.live_rows = active_rows;
-                    return self.rerun_invalidated_dynamic_filter(state, &bufs);
-                }
-                let est_bytes = bufs.total_bytes();
+                let est_bytes = buffers.total_bytes();
                 let work = ReadyCompute::new(
-                    true,
-                    self.lease_runtime(),
-                    state,
-                    bufs,
-                    ComputeKind::DictCodes {
+                    self.compute_snapshot(),
+                    execution,
+                    buffers,
+                    MorselOperation::DictCodes {
                         order,
                         step,
                         active_rows,
@@ -2108,55 +2114,31 @@ impl Worker {
                 self.push_ready_compute(work, est_bytes);
                 Ok(())
             }
-            LeasePhase::DistinctDictValues {
+            MorselResumePoint::DistinctDictValues {
                 values_plan,
                 key_dtype,
-            } => {
-                let mut state = state;
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    return self.rerun_invalidated_dynamic_filter(state, &bufs);
-                }
-                self.finish_distinct_dict_values_io(state, values_plan, key_dtype, &bufs)
+            } => self.finish_distinct_dict_values_io(execution, values_plan, key_dtype, &buffers),
+            MorselResumePoint::UnnestOffsets { target } => {
+                self.finish_unnest_offsets_io(execution, target, buffers)
             }
-            LeasePhase::UnnestOffsets { target } => {
-                let mut state = state;
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    return self.rerun_invalidated_dynamic_filter(state, &bufs);
-                }
-                self.finish_unnest_offsets_io(state, target, bufs)
-            }
-            LeasePhase::UnnestElemFilter {
+            MorselResumePoint::UnnestElemFilter {
                 target,
                 offsets_plan,
                 rem_offsets,
                 elem_rows,
-            } => {
-                let mut state = state;
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    return self.rerun_invalidated_dynamic_filter(state, &bufs);
-                }
-                self.finish_unnest_elem_filter_io(
-                    state,
-                    target,
-                    offsets_plan,
-                    rem_offsets,
-                    elem_rows,
-                    &bufs,
-                )
+            } => self.finish_unnest_elem_filter_io(
+                execution,
+                target,
+                offsets_plan,
+                rem_offsets,
+                elem_rows,
+                &buffers,
+            ),
+            MorselResumePoint::UnnestProject { target, final_plan } => {
+                self.finish_unnest_project_io(execution, target, final_plan, &buffers, false)
             }
-            LeasePhase::UnnestProject { target, final_plan } => {
-                let mut state = state;
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    return self.rerun_invalidated_dynamic_filter(state, &bufs);
-                }
-                self.finish_unnest_project_io(state, target, final_plan, &bufs, false)
-            }
-            LeasePhase::Project(input) => {
-                let mut state = state;
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    return self.rerun_invalidated_dynamic_filter(state, &bufs);
-                }
-                self.project_columns(state, input, &bufs, false)
+            MorselResumePoint::Project(input) => {
+                self.project_columns(execution, input, &buffers, false)
             }
         }
     }
@@ -2173,7 +2155,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         let _callbacks = Callbacks::enter();
         self.shared.handoff = self.begin_turn();
-        self.issuer.retire();
+        self.compute_issuer.retire();
         // The last deque removal can synchronously wake a peer. Keep
         // discovery live until transferred work is visible on the frontier.
         let publication = (!self.shared.deque.is_empty()
@@ -2202,7 +2184,7 @@ impl Drop for Worker {
             let queued = self.shared.deque.drain_all();
             let fold = self.retire_partial();
             if !slots.is_empty() || !queued.is_empty() || fold.is_some() {
-                self.shared.frontier.return_pending(Handoff {
+                self.shared.frontier.return_pending(WorkerHandoff {
                     slots,
                     queued,
                     fold,

@@ -1,4 +1,4 @@
-//! Physical state for one row selection. It has no scheduler, lease or query lifetime.
+//! Physical state for one row selection. It has no scheduler, morsel or query lifetime.
 //! A scan can bind field slots. A probe can still use the same physical paths,
 //! including synthesized children and list coordinate changes.
 use std::sync::Arc;
@@ -19,32 +19,32 @@ use super::lists::{ListMetadata, ResolvedList, resolve_lists};
 use super::{NestedCacheKey, PendingNestedNode, PlanPath, PlanStep, step_list_element_masks};
 
 /// Consumers select which physical dependencies to retain during one traversal.
-pub(crate) trait SelectionInputs {
+pub(crate) trait DecodeInputCollector {
     fn leaf(&mut self, _leaf: &dyn LeafNode, _rows: &RowSet, _path: &PlanPath) {}
     fn nested(&mut self, _node: impl FnOnce() -> PendingNestedNode) {}
     fn unresolved_list(&mut self) {}
 }
 
-impl SelectionInputs for Vec<IoRequest> {
+impl DecodeInputCollector for Vec<IoRequest> {
     fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
         leaf.reads(rows, self);
     }
 }
 
-impl SelectionInputs for Vec<PendingNestedNode> {
+impl DecodeInputCollector for Vec<PendingNestedNode> {
     fn nested(&mut self, node: impl FnOnce() -> PendingNestedNode) {
         self.push(node());
     }
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct SelectionState {
+pub(crate) struct DecodeCache {
     pub(crate) col_cache: ColumnCache,
     nested_cache: FxHashMap<PlanPath, Vec<(RowSet, Vec<FieldMask>, ArrayRef)>>,
     list_resolved: FxHashMap<PlanPath, Vec<(RowSet, ResolvedList)>>,
 }
 
-impl SelectionState {
+impl DecodeCache {
     /// A column can be searched directly only if it is independently
     /// readable. Values hidden by parent validity need not be ordered.
     pub(crate) fn direct_column(
@@ -79,7 +79,7 @@ impl SelectionState {
         plan: &Plan,
         rows: &RowSet,
         masks: &[FieldMask],
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
         slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
@@ -88,7 +88,7 @@ impl SelectionState {
             DecodeBindings::positional(slots),
             plan,
             rows,
-            bufs,
+            buffers,
             masks,
             &PlanPath::root(),
             None,
@@ -102,7 +102,7 @@ impl SelectionState {
         plan: &Plan,
         rows: &RowSet,
         masks: &[FieldMask],
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
         slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
@@ -114,7 +114,7 @@ impl SelectionState {
             masks,
             &PlanPath::root(),
             false,
-            bufs,
+            buffers,
             ctx,
         )
     }
@@ -174,7 +174,7 @@ impl SelectionState {
         masks: &[FieldMask],
         plan_path: &PlanPath,
         cur_path: Option<&FieldPath>,
-        out: &mut impl SelectionInputs,
+        out: &mut impl DecodeInputCollector,
     ) -> VortexResult<()> {
         let is_root = cur_path.is_some_and(FieldPath::is_root);
         match plan {

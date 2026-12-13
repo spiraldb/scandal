@@ -6,34 +6,34 @@ use super::*;
 use crate::compile::evidence::CompiledProof;
 
 #[derive(Debug)]
-pub(super) struct PagedLease {
-    pub(super) state: LeaseState,
+pub(super) struct PendingUnnestPage {
+    pub(super) execution: MorselExecution,
     target: super::unnest::UnnestListTarget,
     page: super::unnest::UnnestOffsetsPlan,
     tail: Option<Box<super::unnest::UnnestOffsetsPlan>>,
-    pub(super) bufs: ReadBuffers,
+    pub(super) buffers: ReadBuffers,
 }
 
 impl Worker {
-    pub(super) fn resume_paged_lease(&mut self, page: PagedLease) -> VortexResult<()> {
-        let PagedLease {
-            mut state,
+    pub(super) fn resume_unnest_page(&mut self, page: PendingUnnestPage) -> VortexResult<()> {
+        let PendingUnnestPage {
+            mut execution,
             target,
             page,
             tail,
-            bufs,
+            buffers,
         } = page;
-        if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-            return self.rerun_invalidated_dynamic_filter(state, &bufs);
+        if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
+            return self.rerun_invalidated_dynamic_filter(execution, &buffers);
         }
-        self.start_unnest_page(state, target, page, tail, &bufs)
+        self.start_unnest_page(execution, target, page, tail, &buffers)
     }
 
     /// Publishing a parent interval is separate from consuming a physical
     /// page. A single parent may span several pages in either direction.
     pub(super) fn complete_unnest_page(
         &mut self,
-        mut state: LeaseState,
+        mut execution: MorselExecution,
         target: super::unnest::UnnestListTarget,
         next_offsets: super::unnest::UnnestOffsetsPlan,
         page: Option<ArrayRef>,
@@ -43,13 +43,13 @@ impl Worker {
         }
         let reverse = self.shared.output.is_reverse_rows();
         if self.planner.has_any_dynamic_conjunct() {
-            state.unnest_resume = Some(next_offsets.resume_point(reverse));
+            execution.unnest_resume = Some(next_offsets.resume_point(reverse));
         }
         // No sibling can interleave with this interval. Keep its original
         // position until the last page, including after dynamic revalidation.
         let ready = if let Some(arr) = page {
             if let Some(buffer) = self.shared.output.order_buffer() {
-                self.publish_ordered(buffer, state.lease.row_range(), arr, false)?;
+                self.publish_ordered(buffer, execution.morsel.delivery_row_range(), arr, false)?;
                 self.try_pop_ordered_batch()?
             } else {
                 self.stage_unordered(arr)?;
@@ -61,7 +61,7 @@ impl Worker {
         if self.shared.needs_input() {
             // The previous claim is irrevocable even if input closes during setup.
             let next = self.after_unnest_offsets_resolved(
-                state,
+                execution,
                 target,
                 next_offsets,
                 &ReadBuffers::empty(),
@@ -76,43 +76,42 @@ impl Worker {
 
     pub(super) fn start_unnest_offsets_phase(
         &mut self,
-        state: LeaseState,
+        execution: MorselExecution,
         target: super::unnest::UnnestListTarget,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         let mut reqs = Vec::new();
         super::unnest::collect_unnest_offsets_reads(
-            &state,
+            &execution,
             self.planner.request.blueprint(),
             &target,
-            &state.lease.live_rows,
+            &execution.morsel.live_rows,
             &mut reqs,
         )?;
-        let (carried, missing) = bufs.prepare_reads(reqs);
+        let (carried, missing) = buffers.prepare_reads(reqs);
         if !missing.is_empty() {
             return self.submit_io(
-                state,
-                LeasePhase::UnnestOffsets { target },
+                execution,
+                MorselResumePoint::UnnestOffsets { target },
                 missing,
                 carried,
             );
         }
-        self.finish_unnest_offsets_io(state, target, carried)
+        self.finish_unnest_offsets_io(execution, target, carried)
     }
 
     pub(super) fn finish_unnest_offsets_io(
         &mut self,
-        state: LeaseState,
+        execution: MorselExecution,
         target: super::unnest::UnnestListTarget,
-        bufs: ReadBuffers,
+        buffers: ReadBuffers,
     ) -> VortexResult<()> {
-        let est_bytes = bufs.total_bytes();
+        let est_bytes = buffers.total_bytes();
         let work = ReadyCompute::new(
-            true,
-            self.lease_runtime(),
-            state,
-            bufs,
-            ComputeKind::UnnestResolveOffsets { target },
+            self.compute_snapshot(),
+            execution,
+            buffers,
+            MorselOperation::UnnestResolveOffsets { target },
         );
         self.push_ready_compute(work, est_bytes);
         Ok(())
@@ -120,10 +119,10 @@ impl Worker {
 
     pub(super) fn after_unnest_offsets_resolved(
         &mut self,
-        state: LeaseState,
+        execution: MorselExecution,
         target: super::unnest::UnnestListTarget,
         mut offsets_plan: super::unnest::UnnestOffsetsPlan,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         if !self.shared.needs_input() {
             return Ok(());
@@ -146,36 +145,37 @@ impl Worker {
         let Some(page_offsets) =
             offsets_plan.take_next_page(page_raw_rows, self.shared.output.is_reverse_rows())
         else {
-            self.prune_lease(state);
+            self.prune_morsel(execution);
             return Ok(());
         };
         let rem_offsets = (!offsets_plan.is_exhausted()).then(|| Box::new(offsets_plan));
 
         match (self.shared.output.order_buffer(), rem_offsets) {
             (Some(buffer), tail)
-                if buffer.await_head(state.lease.row_range().start, tail.is_some()) =>
+                if buffer
+                    .await_head(execution.morsel.delivery_row_range().start, tail.is_some()) =>
             {
                 self.slots
-                    .push(PipelineSlot::AwaitHead(Box::new(PagedLease {
-                        state,
+                    .push(WorkerTask::AwaitHead(Box::new(PendingUnnestPage {
+                        execution,
                         target,
                         page: page_offsets,
                         tail,
-                        bufs: bufs.clone(),
+                        buffers: buffers.clone(),
                     })));
                 Ok(())
             }
-            (_, tail) => self.start_unnest_page(state, target, page_offsets, tail, bufs),
+            (_, tail) => self.start_unnest_page(execution, target, page_offsets, tail, buffers),
         }
     }
 
     fn start_unnest_page(
         &mut self,
-        state: LeaseState,
+        execution: MorselExecution,
         target: super::unnest::UnnestListTarget,
         page_offsets: super::unnest::UnnestOffsetsPlan,
         rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
             vortex_bail!("missing compiled UNNEST");
@@ -188,13 +188,13 @@ impl Worker {
                 page_offsets.raw_elem_rows.clone(),
                 elem_conjuncts,
             );
-            let est_bytes = bufs.total_bytes();
-            let pending = PendingNode::UnnestElemZones {
-                state,
+            let est_bytes = buffers.total_bytes();
+            let pending = PendingNodeTask::UnnestElemZones {
+                execution,
                 target,
                 offsets_plan: page_offsets,
                 rem_offsets,
-                carried_bufs: bufs.clone(),
+                carried_bufs: buffers.clone(),
                 task,
             };
             let _ = self.poll_pending_node_slot(pending, est_bytes)?;
@@ -202,29 +202,29 @@ impl Worker {
         }
         let raw_rows = page_offsets.raw_elem_rows.clone();
         self.after_unnest_elem_zones_pruned(
-            state,
+            execution,
             target,
             page_offsets,
             rem_offsets,
             raw_rows,
-            bufs,
+            buffers,
         )
     }
 
     pub(super) fn after_unnest_elem_zones_pruned(
         &mut self,
-        state: LeaseState,
+        execution: MorselExecution,
         target: super::unnest::UnnestListTarget,
         offsets_plan: super::unnest::UnnestOffsetsPlan,
         rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         elem_rows: RowSet,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         if elem_rows.is_empty() && rem_offsets.is_none() && !offsets_plan.has_any_synth_null {
-            self.prune_lease(state);
+            self.prune_morsel(execution);
             return Ok(());
         }
 
@@ -238,7 +238,7 @@ impl Worker {
             )?
         {
             final_plan.remaining_offsets = rem_offsets;
-            return self.start_unnest_project_phase(state, target, final_plan, bufs);
+            return self.start_unnest_project_phase(execution, target, final_plan, buffers);
         }
 
         // Even a fully pruned page must evaluate potential synthetic NULLs.
@@ -246,21 +246,27 @@ impl Worker {
         // immediately available proofs consumes bounded worker turns.
         if elem_rows.is_empty() {
             let work = ReadyCompute::new(
-                true,
-                self.lease_runtime(),
-                state,
-                bufs.clone(),
-                ComputeKind::UnnestEvalElemFilter {
+                self.compute_snapshot(),
+                execution,
+                buffers.clone(),
+                MorselOperation::UnnestEvalElemFilter {
                     target,
                     offsets_plan,
                     elem_rows,
                     rem_offsets,
                 },
             );
-            self.push_ready_compute(work, bufs.total_bytes());
+            self.push_ready_compute(work, buffers.total_bytes());
             return Ok(());
         }
-        self.finish_unnest_elem_filter_io(state, target, offsets_plan, rem_offsets, elem_rows, bufs)
+        self.finish_unnest_elem_filter_io(
+            execution,
+            target,
+            offsets_plan,
+            rem_offsets,
+            elem_rows,
+            buffers,
+        )
     }
 }
 

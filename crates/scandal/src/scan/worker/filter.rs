@@ -28,37 +28,52 @@ impl Worker {
         }
     }
 
-    pub(super) fn start_filter_then_project(&mut self, state: LeaseState) -> VortexResult<()> {
+    pub(super) fn start_filter_then_project(
+        &mut self,
+        execution: MorselExecution,
+    ) -> VortexResult<()> {
         let order = self.shared.bindings.ewma.ordered_conjuncts_with_priors(
             self.planner.request.blueprint().conjuncts.len(),
             0,
             &self.planner.request.blueprint().conjunct_priors,
         );
-        let active_rows = state.lease.live_rows.clone();
-        if order.len() > 1 && matches!(state.lease.plan.as_ref(), Plan::Struct { .. }) {
-            return self.start_prefilter_evidence_wave(state, order.to_vec(), active_rows);
+        let active_rows = execution.morsel.live_rows.clone();
+        if order.len() > 1 && matches!(execution.morsel.plan.as_ref(), Plan::Struct { .. }) {
+            return self.start_prefilter_evidence_wave(execution, order.to_vec(), active_rows);
         }
-        self.advance_filter_step(state, order.to_vec(), 0, active_rows, &ReadBuffers::empty())
+        self.advance_filter_step(
+            execution,
+            order.to_vec(),
+            0,
+            active_rows,
+            &ReadBuffers::empty(),
+        )
     }
 
     pub(super) fn start_prefilter_evidence_wave(
         &mut self,
-        mut state: LeaseState,
+        mut execution: MorselExecution,
         order: Vec<usize>,
         mut active_rows: RowSet,
     ) -> VortexResult<()> {
-        let plan = Arc::clone(&state.lease.plan);
+        let plan = Arc::clone(&execution.morsel.plan);
         let Plan::Struct { .. } = plan.as_ref() else {
-            return self.advance_filter_step(state, order, 0, active_rows, &ReadBuffers::empty());
+            return self.advance_filter_step(
+                execution,
+                order,
+                0,
+                active_rows,
+                &ReadBuffers::empty(),
+            );
         };
         let bp = Arc::clone(self.planner.request.blueprint());
         let mut io_candidates = Vec::new();
 
         // Pass 1: evaluate all in-memory zone maps synchronously (0 I/O, 0 task allocs).
         for &c_idx in &order {
-            FieldDemand::promote_partial(&mut state.conjunct_satisfaction, c_idx, &active_rows);
-            if state
-                .conjunct_satisfaction
+            FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, c_idx, &active_rows);
+            if execution
+                .satisfaction_by_slot
                 .get(c_idx)
                 .is_some_and(ConjunctSatisfaction::is_all)
             {
@@ -84,26 +99,26 @@ impl Worker {
                         .bindings
                         .ewma
                         .record_dynamic_selectivity(c_idx, cur_gen, 0);
-                    self.prune_lease(state);
+                    self.prune_morsel(execution);
                     return Ok(());
                 }
             }
-            if let Some(candidate) = self.path_evidence(c_idx, &mut state, &mut active_rows)? {
+            if let Some(candidate) = self.path_evidence(c_idx, &mut execution, &mut active_rows)? {
                 io_candidates.push(candidate);
             }
             if active_rows.is_empty() {
-                self.prune_lease(state);
+                self.prune_morsel(execution);
                 return Ok(());
             }
         }
 
         if !io_candidates.is_empty()
             && let Some((tasks, est_bytes)) =
-                self.spawn_path_evidence(io_candidates, &mut state, &order, &active_rows)
+                self.spawn_path_evidence(io_candidates, &mut execution, &order, &active_rows)
         {
             let _ = self.poll_pending_evidence_slot(
                 PendingEvidence::Fields {
-                    state,
+                    execution,
                     order,
                     step: 0,
                     active_rows,
@@ -115,28 +130,28 @@ impl Worker {
             return Ok(());
         }
 
-        self.advance_filter_step(state, order, 0, active_rows, &ReadBuffers::empty())
+        self.advance_filter_step(execution, order, 0, active_rows, &ReadBuffers::empty())
     }
 
     pub(super) fn advance_filter_step(
         &mut self,
-        mut state: LeaseState,
+        mut execution: MorselExecution,
         order: Vec<usize>,
         mut step: usize,
         mut active_rows: RowSet,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<()> {
-        if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
+        if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
             return Ok(());
         }
         let bp = Arc::clone(self.planner.request.blueprint());
-        let decode_cols = FieldDemand::payload(&bp, &state.lease);
+        let decode_cols = FieldDemand::payload(&bp, &execution.morsel);
 
         while step < order.len() {
             let c_idx = order[step];
-            FieldDemand::promote_partial(&mut state.conjunct_satisfaction, c_idx, &active_rows);
-            if state
-                .conjunct_satisfaction
+            FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, c_idx, &active_rows);
+            if execution
+                .satisfaction_by_slot
                 .get(c_idx)
                 .is_some_and(ConjunctSatisfaction::is_all)
             {
@@ -163,17 +178,17 @@ impl Worker {
                         .bindings
                         .ewma
                         .record_dynamic_selectivity(c_idx, cur_gen, 0);
-                    self.prune_lease(state);
+                    self.prune_morsel(execution);
                     return Ok(());
                 }
             }
 
-            let is_struct_root = matches!(state.lease.plan.as_ref(), Plan::Struct { .. });
+            let is_struct_root = matches!(execution.morsel.plan.as_ref(), Plan::Struct { .. });
             let mut nested_filter = None;
             let (filter_fields_opt, root_validity_plan): (
                 Option<Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>>,
                 Option<Arc<Plan>>,
-            ) = match state.lease.plan.as_ref() {
+            ) = match execution.morsel.plan.as_ref() {
                 Plan::Struct { fields, .. } => {
                     let val_plan = fields.validity()?;
                     let f_masks = conjunct.filter_cols.to_field_masks(fields.dtype());
@@ -225,19 +240,19 @@ impl Worker {
                     } else {
                         vec![(
                             FieldId(0),
-                            Arc::clone(&state.lease.plan),
+                            Arc::clone(&execution.morsel.plan),
                             vec![FieldMask::All],
                         )]
                     };
                     (Some(cols), None)
                 }
-                _ if peel_dict_plan(&state.lease.plan).is_some() => {
+                _ if peel_dict_plan(&execution.morsel.plan).is_some() => {
                     let cols = if conjunct.filter_cols.is_empty() {
                         Vec::new()
                     } else {
                         vec![(
                             FieldId(0),
-                            Arc::clone(&state.lease.plan),
+                            Arc::clone(&execution.morsel.plan),
                             vec![FieldMask::All],
                         )]
                     };
@@ -247,8 +262,8 @@ impl Worker {
             };
 
             if let Some((node, predicate)) = nested_filter {
-                let eval_rows = state
-                    .conjunct_satisfaction
+                let eval_rows = execution
+                    .satisfaction_by_slot
                     .get(c_idx)
                     .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
                 let is_partial = eval_rows.len() < active_rows.len();
@@ -260,21 +275,21 @@ impl Worker {
                     .map(|updates| updates.version());
                 let mut task = self.spawn_nested_filter_task(node, eval_rows.clone(), predicate);
                 // Keep immediate completions in this loop, including unsupported hooks.
-                // Only a suspended filter needs to own the lease and its continuation.
+                // Only a suspended filter needs to own the morsel and its continuation.
                 let waker = Waker::from(Arc::clone(&self.wake_queue));
                 match task.poll(&mut Context::from_waker(&waker))? {
                     Poll::Pending => {
-                        self.slots.push(PipelineSlot::PendingNode {
-                            est_bytes: bufs.total_bytes(),
-                            pending: PendingNode::NestedFilter {
+                        self.slots.push(WorkerTask::PendingNodeTask {
+                            est_bytes: buffers.total_bytes(),
+                            pending: PendingNodeTask::NestedFilter {
                                 generation,
-                                state,
+                                execution,
                                 order,
                                 step,
                                 active_rows,
                                 eval_rows,
                                 is_partial,
-                                carried_bufs: bufs.clone(),
+                                carried_bufs: buffers.clone(),
                                 task,
                             },
                         });
@@ -283,7 +298,7 @@ impl Worker {
                     Poll::Ready(None) => {} // Leave the conjunct in the residual.
                     Poll::Ready(Some(matched)) => {
                         active_rows = self.apply_nested_filter(
-                            &mut state,
+                            &mut execution,
                             c_idx,
                             generation,
                             &active_rows,
@@ -292,14 +307,14 @@ impl Worker {
                             matched,
                         );
                         if active_rows.is_empty() {
-                            self.prune_lease(state);
+                            self.prune_morsel(execution);
                             return Ok(());
                         }
-                        if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                            state.lease.live_rows = active_rows;
-                            return self.rerun_invalidated_dynamic_filter(state, bufs);
+                        if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
+                            execution.morsel.live_rows = active_rows;
+                            return self.rerun_invalidated_dynamic_filter(execution, buffers);
                         }
-                        if !self.resolve_dynamic_snapshots_on_lease(&mut state) {
+                        if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
                             return Ok(());
                         }
                     }
@@ -310,21 +325,21 @@ impl Worker {
                 // 1. Per-column / nested-path `Plan::Indexed` inspection.
                 if filter_fields.len() == 1 {
                     if let Some(candidate) =
-                        self.path_evidence(c_idx, &mut state, &mut active_rows)?
+                        self.path_evidence(c_idx, &mut execution, &mut active_rows)?
                         && let Some((tasks, est_bytes)) = self.spawn_path_evidence(
                             [candidate],
-                            &mut state,
+                            &mut execution,
                             &order[step..],
                             &active_rows,
                         )
                     {
                         let _ = self.poll_pending_evidence_slot(
                             PendingEvidence::Fields {
-                                state,
+                                execution,
                                 order,
                                 step,
                                 active_rows,
-                                carried_bufs: bufs.clone(),
+                                carried_bufs: buffers.clone(),
                                 tasks,
                             },
                             est_bytes,
@@ -332,11 +347,11 @@ impl Worker {
                         return Ok(());
                     }
                     if active_rows.is_empty() {
-                        self.prune_lease(state);
+                        self.prune_morsel(execution);
                         return Ok(());
                     }
-                    if state
-                        .conjunct_satisfaction
+                    if execution
+                        .satisfaction_by_slot
                         .get(c_idx)
                         .is_some_and(ConjunctSatisfaction::is_all)
                     {
@@ -345,12 +360,12 @@ impl Worker {
                     }
                 }
 
-                let eval_rows = state
-                    .conjunct_satisfaction
+                let eval_rows = execution
+                    .satisfaction_by_slot
                     .get(c_idx)
                     .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
                 if eval_rows.is_empty() {
-                    if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
+                    if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
                         *slot = ConjunctSatisfaction::All;
                     }
                     step += 1;
@@ -360,14 +375,20 @@ impl Worker {
                 let is_partial = eval_rows.len() < active_rows.len();
 
                 // 1b. Tier-1 (`PredicateBitmap`) KV cache probe before submitting filter I/O.
-                if self.try_start_filter_bitmap_kv_lookup(
-                    &mut state,
-                    &order,
-                    step,
-                    c_idx,
-                    &active_rows,
-                    bufs,
-                )? {
+                if let Some((kv, key)) = self.bitmap_lookup(&mut execution, c_idx) {
+                    let active = Self::spawn_kv_lookup(
+                        &kv,
+                        key,
+                        KvLookupContinuation::MorselFilterBitmap {
+                            execution,
+                            order,
+                            step,
+                            c_idx,
+                            active_rows,
+                            carried_bufs: buffers.clone(),
+                        },
+                    );
+                    self.poll_pending_kv_slot(active, buffers.total_bytes())?;
                     return Ok(());
                 }
 
@@ -375,7 +396,8 @@ impl Worker {
                 if !is_partial
                     && filter_fields.len() == 1
                     && let Some((cand_path, _)) = &conjunct.single_path_expr
-                    && let Some(resolved_path) = resolve_path_in_plan(&state.lease.plan, cand_path)?
+                    && let Some(resolved_path) =
+                        resolve_path_in_plan(&execution.morsel.plan, cand_path)?
                     && let Some((codes_plan, values_plan, share_id)) =
                         peel_dict_plan(&resolved_path.leaf_plan)
                 {
@@ -403,14 +425,14 @@ impl Worker {
                         other => other.clone(),
                     };
                     let top_col = resolved_path.top_field_id;
-                    let top_cached = state
-                        .selection
+                    let top_cached = execution
+                        .decode_cache
                         .col_cache
                         .get(bp.slot_for_field_id(top_col), &active_rows)
                         .is_some();
                     let path_cached = bp
                         .slot_for_path(cand_path)
-                        .is_some_and(|s| state.selection.col_cache.has(s, &active_rows));
+                        .is_some_and(|s| execution.decode_cache.col_cache.has(s, &active_rows));
                     if let DictPushdownEligibility::Eligible(target_path) = elig
                         && &target_path == cand_path
                         && filter_fields[0].0 == top_col
@@ -423,7 +445,7 @@ impl Worker {
                             self.lookup_dict_filter_cache(share_id, values_plan, c_idx)
                         {
                             return self.apply_cached_dict_values_step(
-                                state,
+                                execution,
                                 order,
                                 step,
                                 active_rows,
@@ -433,22 +455,22 @@ impl Worker {
                                 codes_plan,
                                 share_id,
                                 cached,
-                                bufs,
+                                buffers,
                             );
                         }
                         let values_plan = Arc::clone(values_plan);
                         let val_rows = values_plan.dictionary_value_rows()?;
                         let mut val_reqs = Vec::new();
-                        state.collect_reads(
+                        execution.collect_reads(
                             self.planner.request.blueprint(),
                             &values_plan,
                             &val_rows,
                             &mut val_reqs,
                         )?;
-                        let (carried, mut missing_vals) = bufs.prepare_reads(val_reqs);
+                        let (carried, mut missing_vals) = buffers.prepare_reads(val_reqs);
                         if !missing_vals.is_empty() {
                             let fused = self.maybe_fuse_late_mat_reads(
-                                &mut state,
+                                &mut execution,
                                 &decode_cols,
                                 &order,
                                 step,
@@ -461,8 +483,8 @@ impl Worker {
                                 self.flush_telemetry();
                             }
                             return self.submit_io(
-                                state,
-                                LeasePhase::DictValues {
+                                execution,
+                                MorselResumePoint::DictValues {
                                     order,
                                     step,
                                     active_rows,
@@ -478,7 +500,7 @@ impl Worker {
                             );
                         }
                         return self.queue_dict_values_compute(
-                            state,
+                            execution,
                             order,
                             step,
                             active_rows,
@@ -494,9 +516,9 @@ impl Worker {
                 }
 
                 // 3. Projected-filter coalescing & read collection.
-                let morsel_rows = state.lease.plan.row_count();
+                let morsel_rows = execution.morsel.plan.row_count();
                 let use_full_span = should_use_full_span(
-                    &state,
+                    &execution,
                     &bp,
                     conjunct,
                     is_struct_root,
@@ -512,14 +534,14 @@ impl Worker {
                     if let Some(full_rs) = &full_rows {
                         col_needs_full.push(true);
                         let slot = bp.slot_for_field_id(*id);
-                        if state
-                            .selection
+                        if execution
+                            .decode_cache
                             .col_cache
                             .get_full(slot, morsel_rows)
                             .is_none()
                         {
                             let field_plan_path = PlanPath::root_field(id.0);
-                            state.collect_reads_at_plan_path(
+                            execution.collect_reads_at_plan_path(
                                 self.planner.request.blueprint(),
                                 child,
                                 full_rs,
@@ -532,7 +554,7 @@ impl Worker {
                         continue;
                     }
                     let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                    let root_dtype = state.lease.plan.dtype();
+                    let root_dtype = execution.morsel.plan.dtype();
                     let in_decode = decode_cols.contains_in_dtype(*id, root_dtype);
                     let in_later_outside = is_partial
                         && order[step + 1..].iter().any(|&next_c| {
@@ -540,7 +562,7 @@ impl Worker {
                                 .filter_cols
                                 .contains_in_dtype(*id, root_dtype);
                             next_referenced
-                                && state.conjunct_satisfaction.get(next_c).is_none_or(|s| {
+                                && execution.satisfaction_by_slot.get(next_c).is_none_or(|s| {
                                     !s.unsatisfied_rows(&active_rows)
                                         .difference(&eval_rows)
                                         .is_empty()
@@ -551,11 +573,12 @@ impl Worker {
                     col_needs_full.push(read_full);
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if !state.selection.col_cache.has(slot, target_rows)
-                        && (!is_partial || !state.selection.col_cache.has(slot, &active_rows))
+                    if !execution.decode_cache.col_cache.has(slot, target_rows)
+                        && (!is_partial
+                            || !execution.decode_cache.col_cache.has(slot, &active_rows))
                     {
                         let field_plan_path = PlanPath::root_field(id.0);
-                        state.collect_reads_at_plan_path(
+                        execution.collect_reads_at_plan_path(
                             self.planner.request.blueprint(),
                             child,
                             target_rows,
@@ -568,7 +591,7 @@ impl Worker {
                 }
                 if let Some(vp) = &root_validity_plan {
                     let val_plan_path = PlanPath::root_validity();
-                    state.collect_reads_at_plan_path(
+                    execution.collect_reads_at_plan_path(
                         self.planner.request.blueprint(),
                         vp,
                         &eval_rows,
@@ -583,10 +606,10 @@ impl Worker {
                     .iter()
                     .map(|r| u64::try_from(r.target.read.len()).unwrap_or(u64::MAX))
                     .fold(0_u64, u64::saturating_add);
-                let (carried, mut missing) = bufs.prepare_reads(reqs);
+                let (carried, mut missing) = buffers.prepare_reads(reqs);
                 if !missing.is_empty() {
                     let fused = self.maybe_fuse_late_mat_reads(
-                        &mut state,
+                        &mut execution,
                         &decode_cols,
                         &order,
                         step,
@@ -599,8 +622,8 @@ impl Worker {
                         self.flush_telemetry();
                     }
                     return self.submit_io(
-                        state,
-                        LeasePhase::Filter {
+                        execution,
+                        MorselResumePoint::Filter {
                             order,
                             step,
                             active_rows,
@@ -617,9 +640,10 @@ impl Worker {
                 {
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
                     let slot = bp.slot_for_field_id(*id);
-                    if !state.selection.col_cache.has(slot, target_rows)
-                        && (!is_partial || !state.selection.col_cache.has(slot, &active_rows))
-                        && state.has_ready_unresolved_lists_at_plan_path(
+                    if !execution.decode_cache.col_cache.has(slot, target_rows)
+                        && (!is_partial
+                            || !execution.decode_cache.col_cache.has(slot, &active_rows))
+                        && execution.has_ready_unresolved_lists_at_plan_path(
                             self.planner.request.blueprint(),
                             child,
                             target_rows,
@@ -635,7 +659,7 @@ impl Worker {
                 }
                 if !has_ready_list
                     && let Some(vp) = &root_validity_plan
-                    && state.has_ready_unresolved_lists_at_plan_path(
+                    && execution.has_ready_unresolved_lists_at_plan_path(
                         self.planner.request.blueprint(),
                         vp,
                         &eval_rows,
@@ -650,11 +674,10 @@ impl Worker {
                 if has_ready_list {
                     let est_bytes = carried.total_bytes();
                     let work = ReadyCompute::new(
-                        true,
-                        self.lease_runtime(),
-                        state,
+                        self.compute_snapshot(),
+                        execution,
                         carried,
-                        ComputeKind::ResolveFilterLists {
+                        MorselOperation::ResolveFilterLists {
                             order,
                             step,
                             active_rows,
@@ -671,7 +694,7 @@ impl Worker {
 
                 // Hand pure-CPU filter decode + evaluation back to the host as `ReadyCompute`!
                 let kv_store_meta = self.build_filter_bitmap_store_meta(
-                    &state,
+                    &execution,
                     c_idx,
                     &eval_rows,
                     is_partial,
@@ -679,11 +702,10 @@ impl Worker {
                 );
                 let est_bytes = carried.total_bytes();
                 let work = ReadyCompute::new(
-                    true,
-                    self.lease_runtime(),
-                    state,
+                    self.compute_snapshot(),
+                    execution,
                     carried,
-                    ComputeKind::FilterStep {
+                    MorselOperation::FilterStep {
                         order,
                         step,
                         active_rows,
@@ -703,14 +725,14 @@ impl Worker {
             step += 1;
         }
 
-        state.lease.live_rows = active_rows;
-        self.start_project_phase(state, bufs)
+        execution.morsel.live_rows = active_rows;
+        self.start_project_phase(execution, buffers)
     }
 
     #[expect(clippy::too_many_arguments)]
     pub(super) fn queue_dict_values_compute(
         &mut self,
-        state: LeaseState,
+        execution: MorselExecution,
         order: Vec<usize>,
         step: usize,
         active_rows: RowSet,
@@ -720,12 +742,12 @@ impl Worker {
         codes_plan: Arc<Plan>,
         values_plan: Arc<Plan>,
         share_id: ShareId,
-        bufs: ReadBuffers,
+        buffers: ReadBuffers,
     ) -> VortexResult<()> {
         let c_idx = order[step];
         if let Some(cached) = self.lookup_dict_filter_cache(share_id, &values_plan, c_idx) {
             return self.apply_cached_dict_values_step(
-                state,
+                execution,
                 order,
                 step,
                 active_rows,
@@ -735,17 +757,16 @@ impl Worker {
                 codes_plan,
                 share_id,
                 cached,
-                &bufs,
+                &buffers,
             );
         }
         let gen_before = self.conjunct_dyn_gen(c_idx);
-        let est_bytes = bufs.total_bytes();
+        let est_bytes = buffers.total_bytes();
         let work = ReadyCompute::new(
-            true,
-            self.lease_runtime(),
-            state,
-            bufs,
-            ComputeKind::DictValues {
+            self.compute_snapshot(),
+            execution,
+            buffers,
+            MorselOperation::DictValues {
                 order,
                 step,
                 active_rows,
@@ -765,7 +786,7 @@ impl Worker {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn apply_cached_dict_values_step(
         &mut self,
-        mut state: LeaseState,
+        mut execution: MorselExecution,
         order: Vec<usize>,
         step: usize,
         active_rows: RowSet,
@@ -775,7 +796,7 @@ impl Worker {
         codes_plan: Arc<Plan>,
         share_id: ShareId,
         cached: CachedDictFilter,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         let bp = Arc::clone(self.planner.request.blueprint());
         let c_idx = order[step];
@@ -793,16 +814,16 @@ impl Worker {
                     .ewma
                     .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
             }
-            self.prune_lease(state);
+            self.prune_morsel(execution);
             return Ok(());
         }
-        let root_dtype = state.lease.plan.dtype();
-        let decode_cols = FieldDemand::payload(&bp, &state.lease);
+        let root_dtype = execution.morsel.plan.dtype();
+        let decode_cols = FieldDemand::payload(&bp, &execution.morsel);
         let in_decode = col_mask_contains_path(&decode_cols, &target_path, root_dtype);
         let still_needed = in_decode
             || order[step + 1..].iter().any(|&next_c| {
-                state
-                    .conjunct_satisfaction
+                execution
+                    .satisfaction_by_slot
                     .get(next_c)
                     .is_none_or(|s| !s.is_all())
                     && col_mask_contains_path(
@@ -824,20 +845,20 @@ impl Worker {
                     1_000_000,
                 );
             }
-            if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
+            if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
                 *slot = ConjunctSatisfaction::satisfied_for(is_dyn.then_some(cached.dyn_gen));
             }
-            return self.advance_filter_step(state, order, step + 1, active_rows, bufs);
+            return self.advance_filter_step(execution, order, step + 1, active_rows, buffers);
         }
         let mut codes_reqs = Vec::new();
-        state.collect_reads(
+        execution.collect_reads(
             self.planner.request.blueprint(),
             &codes_plan,
             &active_rows,
             &mut codes_reqs,
         )?;
         for val_plan in &ancestor_validities {
-            state.collect_reads(
+            execution.collect_reads(
                 self.planner.request.blueprint(),
                 val_plan,
                 &active_rows,
@@ -849,16 +870,16 @@ impl Worker {
             .map(|r| u64::try_from(r.target.read.len()).unwrap_or(u64::MAX))
             .fold(0_u64, u64::saturating_add);
         let kv_store_meta = self.build_filter_bitmap_store_meta(
-            &state,
+            &execution,
             c_idx,
             &active_rows,
             false,
             codes_req_bytes,
         );
-        let (carried, mut missing_codes) = bufs.prepare_reads(codes_reqs);
+        let (carried, mut missing_codes) = buffers.prepare_reads(codes_reqs);
         if !missing_codes.is_empty() {
             let fused = self.maybe_fuse_late_mat_reads(
-                &mut state,
+                &mut execution,
                 &decode_cols,
                 &order,
                 step,
@@ -870,45 +891,24 @@ impl Worker {
             if fused {
                 self.flush_telemetry();
             }
-            return self.submit_io(
-                state,
-                LeasePhase::DictCodes {
-                    order,
-                    step,
-                    active_rows,
-                    target_path,
-                    top_col,
-                    ancestor_validities,
-                    codes_plan,
-                    share_id,
-                    cached,
-                    kv_store_meta,
-                },
-                missing_codes,
-                carried,
-            );
         }
-        let est_bytes = carried.total_bytes();
-        let work = ReadyCompute::new(
-            true,
-            self.lease_runtime(),
-            state,
-            carried,
-            ComputeKind::DictCodes {
-                order,
-                step,
-                active_rows,
-                target_path,
-                top_col,
-                ancestor_validities,
-                codes_plan,
-                share_id,
-                cached,
-                kv_store_meta,
-            },
-        );
-        self.push_ready_compute(work, est_bytes);
-        Ok(())
+        let resume_point = MorselResumePoint::DictCodes {
+            order,
+            step,
+            active_rows,
+            target_path,
+            top_col,
+            ancestor_validities,
+            codes_plan,
+            share_id,
+            cached,
+            kv_store_meta,
+        };
+        if missing_codes.is_empty() {
+            self.resume_morsel(execution, resume_point, carried)
+        } else {
+            self.submit_io(execution, resume_point, missing_codes, carried)
+        }
     }
 
     /// Estimates the live pipelined morsel concurrency (`>= 1`) sharing the object's transfer
@@ -945,18 +945,18 @@ impl Worker {
     #[expect(clippy::too_many_arguments)]
     fn maybe_fuse_late_mat_reads(
         &mut self,
-        state: &mut LeaseState,
+        execution: &mut MorselExecution,
         decode_cols: &ColMask,
         order: &[usize],
         step: usize,
         active_rows: &RowSet,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
         dict_codes: Option<(&Arc<Plan>, &[Arc<Plan>])>,
         reads: &mut ReadDependencies,
     ) -> bool {
         if self.planner.request.blueprint().is_unnest()
             || reads.required().is_empty()
-            || state.late_mat_recorded
+            || execution.late_mat_recorded
         {
             return false;
         }
@@ -968,14 +968,14 @@ impl Worker {
             .unwrap_or_else(ObjectLatencyProfile::in_memory);
         match self.late_mat_gate.mode {
             crate::kernel::LateMaterializationMode::AlwaysLate => {
-                state.late_mat_recorded = true;
+                execution.late_mat_recorded = true;
                 self.stats.late_mat_morsels += 1;
                 return false;
             }
             crate::kernel::LateMaterializationMode::Adaptive
                 if !self.late_mat_gate.can_consider_adaptive_fusion(profile) =>
             {
-                state.late_mat_recorded = true;
+                execution.late_mat_recorded = true;
                 self.stats.late_mat_morsels += 1;
                 return false;
             }
@@ -983,9 +983,9 @@ impl Worker {
         }
         let mut observed_ppms: SmallVec<[Option<u64>; 8]> = SmallVec::new();
         for &c_idx in order.get(step..).unwrap_or(&[]) {
-            FieldDemand::promote_partial(&mut state.conjunct_satisfaction, c_idx, active_rows);
-            if state
-                .conjunct_satisfaction
+            FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, c_idx, active_rows);
+            if execution
+                .satisfaction_by_slot
                 .get(c_idx)
                 .is_some_and(ConjunctSatisfaction::is_all)
             {
@@ -1013,7 +1013,7 @@ impl Worker {
                 .late_mat_gate
                 .should_short_circuit_nvme(&profile, remaining_bytes, row_sel_ppm)
         {
-            state.late_mat_recorded = true;
+            execution.late_mat_recorded = true;
             self.stats.late_mat_morsels += 1;
             return false;
         }
@@ -1027,29 +1027,29 @@ impl Worker {
         // Guard against opaque `Plan::Nested` tasks on projected columns (which execute their own
         // async I/O inside `NestedNode::execute`), while allowing `Plan::List` columns to fuse
         // their Wave-1 offsets + speculative elements when `LateMatCostGate` approves total bytes.
-        let decode_masks = masks_for_plan(&state.lease.plan, decode_cols);
-        if ReadGoal::Collect.needs_stage(&state.lease.plan, &decode_masks) {
-            if !state.late_mat_recorded {
-                state.late_mat_recorded = true;
+        let decode_masks = masks_for_plan(&execution.morsel.plan, decode_cols);
+        if ReadGoal::Collect.needs_stage(&execution.morsel.plan, &decode_masks) {
+            if !execution.late_mat_recorded {
+                execution.late_mat_recorded = true;
                 self.stats.late_mat_morsels += 1;
             }
             return false;
         }
         for &next_c in order.get((step + 1)..).unwrap_or(&[]) {
-            if state
-                .conjunct_satisfaction
+            if execution
+                .satisfaction_by_slot
                 .get(next_c)
                 .is_some_and(ConjunctSatisfaction::is_all)
             {
                 continue;
             }
             let next_masks = masks_for_plan(
-                &state.lease.plan,
+                &execution.morsel.plan,
                 &self.planner.request.blueprint().conjuncts[next_c].filter_cols,
             );
-            if ReadGoal::Decode.needs_stage(&state.lease.plan, &next_masks) {
-                if !state.late_mat_recorded {
-                    state.late_mat_recorded = true;
+            if ReadGoal::Decode.needs_stage(&execution.morsel.plan, &next_masks) {
+                if !execution.late_mat_recorded {
+                    execution.late_mat_recorded = true;
                     self.stats.late_mat_morsels += 1;
                 }
                 return false;
@@ -1065,25 +1065,25 @@ impl Worker {
         let blueprint = self.planner.request.blueprint();
         if let Some((codes_plan, ancestor_validities)) = dict_codes {
             ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
-                state.collect_reads(blueprint, codes_plan, active_rows, out)?;
+                execution.collect_reads(blueprint, codes_plan, active_rows, out)?;
                 for validity in ancestor_validities {
-                    state.collect_reads(blueprint, validity, active_rows, out)?;
+                    execution.collect_reads(blueprint, validity, active_rows, out)?;
                 }
                 Ok(())
             });
         }
         for &next_c in order.get((step + 1)..).unwrap_or(&[]) {
-            if state
-                .conjunct_satisfaction
+            if execution
+                .satisfaction_by_slot
                 .get(next_c)
                 .is_some_and(ConjunctSatisfaction::is_all)
             {
                 continue;
             }
             ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
-                state.collect_reads_masked(
+                execution.collect_reads_masked(
                     blueprint,
-                    &state.lease.plan,
+                    &execution.morsel.plan,
                     active_rows,
                     &blueprint.conjuncts[next_c].filter_cols,
                     out,
@@ -1096,9 +1096,9 @@ impl Worker {
         let mut list_cands = Vec::new();
         if !decode_cols.is_empty() {
             ReadDependencies::collect_optional(&mut extra_payload_raw, |out| {
-                state.collect_reads_masked(
+                execution.collect_reads_masked(
                     blueprint,
-                    &state.lease.plan,
+                    &execution.morsel.plan,
                     active_rows,
                     decode_cols,
                     out,
@@ -1106,9 +1106,9 @@ impl Worker {
             });
             if headroom_bytes != 0 {
                 ReadDependencies::collect_optional(&mut list_cands, |out| {
-                    state.collect_speculative_list_candidates(
+                    execution.collect_speculative_list_candidates(
                         blueprint,
-                        &state.lease.plan,
+                        &execution.morsel.plan,
                         active_rows,
                         decode_cols,
                         out,
@@ -1117,15 +1117,15 @@ impl Worker {
             }
         }
         let base_end = reads.required().len();
-        reads.extend_missing(extra_filter_raw, bufs);
+        reads.extend_missing(extra_filter_raw, buffers);
         let filter_end = reads.requests().len();
-        reads.extend_missing(extra_payload_raw, bufs);
+        reads.extend_missing(extra_payload_raw, buffers);
 
         // Gate each list on its additional element bytes at the expected selectivity.
         let mut used_list_headroom = 0_u64;
         for cand in list_cands {
             let start = reads.requests().len();
-            reads.extend_missing(cand.reqs, bufs);
+            reads.extend_missing(cand.reqs, buffers);
             let added = &reads.requests()[start..];
             let elem_bytes = ReadDependencies::bytes(added);
             if elem_bytes == 0 {
@@ -1197,10 +1197,10 @@ impl Worker {
 
         if decision.should_fuse() {
             if has_extra_filters {
-                state.wave1_fused_filters = true;
+                execution.wave1_fused_filters = true;
             }
-            state.late_mat_recorded = true;
-            state.wave1_fused_payload = true;
+            execution.late_mat_recorded = true;
+            execution.wave1_fused_payload = true;
             self.stats.fused_single_rtt_morsels += 1;
             true
         } else {
@@ -1231,12 +1231,12 @@ impl Worker {
                     ))
             {
                 reads.truncate(filter_end);
-                state.wave1_fused_filters = true;
+                execution.wave1_fused_filters = true;
             } else {
                 reads.truncate(base_end);
             }
             if step == 0 {
-                state.late_mat_recorded = true;
+                execution.late_mat_recorded = true;
                 self.stats.late_mat_morsels += 1;
             }
             false

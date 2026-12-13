@@ -7,18 +7,18 @@ use super::*;
 impl Worker {
     pub(super) fn finish_unnest_elem_filter_io(
         &mut self,
-        state: LeaseState,
+        execution: MorselExecution,
         target: super::unnest::UnnestListTarget,
         offsets_plan: super::unnest::UnnestOffsetsPlan,
         rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         elem_rows: RowSet,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         let mut reqs = Vec::new();
-        state.collect_reads_with_masks(
+        execution.collect_reads_with_masks(
             self.planner.request.blueprint(),
             &target.elements,
             &elem_rows,
@@ -26,11 +26,11 @@ impl Worker {
             false,
             &mut reqs,
         )?;
-        let (carried, missing) = bufs.prepare_reads(reqs);
+        let (carried, missing) = buffers.prepare_reads(reqs);
         if !missing.is_empty() {
             return self.submit_io(
-                state,
-                LeasePhase::UnnestElemFilter {
+                execution,
+                MorselResumePoint::UnnestElemFilter {
                     target,
                     offsets_plan,
                     rem_offsets,
@@ -43,7 +43,7 @@ impl Worker {
 
         if ReadGoal::Collect.needs_stage(&target.elements, &cu.masks.elem_filter_masks) {
             let mut uncached = Vec::new();
-            state.collect_uncached_nested_nodes(
+            execution.collect_uncached_nested_nodes(
                 self.planner.request.blueprint(),
                 &target.elements,
                 &elem_rows,
@@ -53,10 +53,10 @@ impl Worker {
             )?;
             if !uncached.is_empty() {
                 return self.submit_nested(
-                    state,
+                    execution,
                     &carried,
                     uncached,
-                    LeasePhase::UnnestElemFilter {
+                    MorselResumePoint::UnnestElemFilter {
                         target,
                         offsets_plan,
                         rem_offsets,
@@ -65,7 +65,7 @@ impl Worker {
                 );
             }
         }
-        let kind = if state.has_ready_unresolved_lists(
+        let operation = if execution.has_ready_unresolved_lists(
             self.planner.request.blueprint(),
             &target.elements,
             &elem_rows,
@@ -73,14 +73,14 @@ impl Worker {
             false,
             &carried,
         )? {
-            ComputeKind::ResolveUnnestElemFilterLists {
+            MorselOperation::ResolveUnnestElemFilterLists {
                 target,
                 offsets_plan,
                 elem_rows,
                 rem_offsets,
             }
         } else {
-            ComputeKind::UnnestEvalElemFilter {
+            MorselOperation::UnnestEvalElemFilter {
                 target,
                 offsets_plan,
                 elem_rows,
@@ -88,27 +88,27 @@ impl Worker {
             }
         };
         let est_bytes = carried.total_bytes();
-        let work = ReadyCompute::new(true, self.lease_runtime(), state, carried, kind);
+        let work = ReadyCompute::new(self.compute_snapshot(), execution, carried, operation);
         self.push_ready_compute(work, est_bytes);
         Ok(())
     }
 
     pub(super) fn start_unnest_project_phase(
         &mut self,
-        state: LeaseState,
+        execution: MorselExecution,
         target: super::unnest::UnnestListTarget,
         final_plan: super::unnest::UnnestFinalPlan,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<()> {
-        self.finish_unnest_project_io(state, target, final_plan, bufs, true)
+        self.finish_unnest_project_io(execution, target, final_plan, buffers, true)
     }
 
     pub(super) fn finish_unnest_project_io(
         &mut self,
-        state: LeaseState,
+        execution: MorselExecution,
         target: super::unnest::UnnestListTarget,
         final_plan: super::unnest::UnnestFinalPlan,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
         check_missing_reads: bool,
     ) -> VortexResult<()> {
         let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
@@ -117,32 +117,31 @@ impl Worker {
 
         let parent_has_lists = !cu.masks.parent_masks.is_empty()
             && !final_plan.surviving_parent_rows.is_empty()
-            && state.has_ready_unresolved_lists(
+            && execution.has_ready_unresolved_lists(
                 self.planner.request.blueprint(),
-                &state.lease.plan,
+                &execution.morsel.plan,
                 &final_plan.surviving_parent_rows,
                 &cu.masks.parent_masks,
                 true,
-                bufs,
+                buffers,
             )?;
         let elem_has_lists = !cu.masks.elem_remaining_project_masks.is_empty()
             && !final_plan.final_elem_rows.is_empty()
-            && state.has_ready_unresolved_lists(
+            && execution.has_ready_unresolved_lists(
                 self.planner.request.blueprint(),
                 &target.elements,
                 &final_plan.final_elem_rows,
                 &cu.masks.elem_remaining_project_masks,
                 false,
-                bufs,
+                buffers,
             )?;
         if parent_has_lists || elem_has_lists {
-            let est_bytes = bufs.total_bytes();
+            let est_bytes = buffers.total_bytes();
             let work = ReadyCompute::new(
-                true,
-                self.lease_runtime(),
-                state,
-                bufs.clone(),
-                ComputeKind::ResolveUnnestProjectLists { target, final_plan },
+                self.compute_snapshot(),
+                execution,
+                buffers.clone(),
+                MorselOperation::ResolveUnnestProjectLists { target, final_plan },
             );
             self.push_ready_compute(work, est_bytes);
             return Ok(());
@@ -151,33 +150,34 @@ impl Worker {
         if check_missing_reads {
             let mut reqs = Vec::new();
             super::unnest::collect_unnest_project_reads(
-                &state,
+                &execution,
                 self.planner.request.blueprint(),
-                &state.lease.plan,
+                &execution.morsel.plan,
                 &target,
                 &final_plan,
                 &cu,
                 &mut reqs,
             )?;
             if !reqs.is_empty() {
-                let (carried, missing) = bufs.prepare_reads(reqs);
+                let (carried, missing) = buffers.prepare_reads(reqs);
                 if !missing.is_empty() {
                     return self.submit_io(
-                        state,
-                        LeasePhase::UnnestProject { target, final_plan },
+                        execution,
+                        MorselResumePoint::UnnestProject { target, final_plan },
                         missing,
                         carried,
                     );
                 }
-                return self.finish_unnest_project_io(state, target, final_plan, &carried, false);
+                return self
+                    .finish_unnest_project_io(execution, target, final_plan, &carried, false);
             }
         }
 
         let mut uncached_nested = Vec::new();
         if !cu.masks.parent_masks.is_empty() && !final_plan.surviving_parent_rows.is_empty() {
-            state.collect_uncached_nested_nodes(
+            execution.collect_uncached_nested_nodes(
                 self.planner.request.blueprint(),
-                &state.lease.plan,
+                &execution.morsel.plan,
                 &final_plan.surviving_parent_rows,
                 &cu.masks.parent_masks,
                 true,
@@ -187,7 +187,7 @@ impl Worker {
         if !cu.masks.elem_remaining_project_masks.is_empty()
             && !final_plan.final_elem_rows.is_empty()
         {
-            state.collect_uncached_nested_nodes(
+            execution.collect_uncached_nested_nodes(
                 self.planner.request.blueprint(),
                 &target.elements,
                 &final_plan.final_elem_rows,
@@ -198,16 +198,16 @@ impl Worker {
         }
         if !uncached_nested.is_empty() {
             return self.submit_nested(
-                state,
-                bufs,
+                execution,
+                buffers,
                 uncached_nested,
-                LeasePhase::UnnestProject { target, final_plan },
+                MorselResumePoint::UnnestProject { target, final_plan },
             );
         }
         self.queue_decode(
-            state,
-            bufs.clone(),
-            ComputeKind::UnnestDecode { target, final_plan },
+            execution,
+            buffers.clone(),
+            MorselOperation::UnnestDecode { target, final_plan },
         );
         Ok(())
     }

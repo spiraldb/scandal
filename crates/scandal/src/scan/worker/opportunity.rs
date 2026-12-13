@@ -78,7 +78,12 @@ impl Worker {
         match data {
             Plan::Leaf(leaf) => {
                 let masks = masks_for_plan(data, columns);
-                LeaseState::collect_leaf_reads_masked(leaf.as_ref(), live, &masks, &mut requests);
+                MorselExecution::collect_leaf_reads_masked(
+                    leaf.as_ref(),
+                    live,
+                    &masks,
+                    &mut requests,
+                );
                 if requests.is_empty() {
                     return offer;
                 }
@@ -97,7 +102,7 @@ impl Worker {
                             && leaf.row_count() == *row_count
                         {
                             let mut reads = Vec::new();
-                            LeaseState::collect_leaf_reads_masked(
+                            MorselExecution::collect_leaf_reads_masked(
                                 leaf.as_ref(),
                                 live,
                                 &[FieldMask::All],
@@ -134,13 +139,13 @@ impl Worker {
                 // Price a resident dictionary pair, but leave ordering to the
                 // dictionary path. An entirely cached pair saves no I/O.
                 if let (Plan::Leaf(codes), Plan::Leaf(values)) = (codes.as_ref(), values.as_ref()) {
-                    LeaseState::collect_leaf_reads_masked(
+                    MorselExecution::collect_leaf_reads_masked(
                         codes.as_ref(),
                         live,
                         &masks,
                         &mut requests,
                     );
-                    LeaseState::collect_leaf_reads_masked(
+                    MorselExecution::collect_leaf_reads_masked(
                         values.as_ref(),
                         &RowSet::from_range(0..values.row_count()),
                         &masks,

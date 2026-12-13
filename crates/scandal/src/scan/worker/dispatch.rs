@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
-use super::{LazyStep, PendingNode, PipelineSlot, Worker};
+use super::{LazyStep, PendingNodeTask, Worker, WorkerTask};
 use crate::kernel::LateMaterializationMode;
 use crate::scan::scheduling::turn::{
     Admission, AdmissionStop, MIN_PENDING_BYTES, Pipeline, Purpose, Resources, Turn, WorkSource,
@@ -26,8 +26,8 @@ impl Worker {
                 pipeline.opening += usize::from(slot.is_scout_lazy());
                 pipeline.metadata += usize::from(matches!(
                     slot,
-                    PipelineSlot::PendingNode {
-                        pending: PendingNode::Lazy {
+                    WorkerTask::PendingNodeTask {
+                        pending: PendingNodeTask::Lazy {
                             step: LazyStep::Metadata | LazyStep::Prefetch,
                             ..
                         },
@@ -166,7 +166,7 @@ impl Worker {
                     *stop = AdmissionStop::OrderedHead;
                     self.admit_prefix(admission, turn, purpose, stop)?
                 }
-                WorkSource::ReadyRegion => {
+                WorkSource::ReadySubtree => {
                     let ready = self.shared.frontier.pop_front_if(|start, step| {
                         if let Err(reason) = admission.admits(step) {
                             *stop = reason;
@@ -195,7 +195,7 @@ impl Worker {
                         turn,
                         purpose,
                         run.next_step(ordinal),
-                        Some(run.visit_count),
+                        Some(run.ordinal_count),
                         self.shared.peers(),
                     ) {
                         *stop = reason;

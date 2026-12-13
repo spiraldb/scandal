@@ -9,7 +9,7 @@
 
 //! Focused tests for:
 //! 1. Nested early payload filtering (`NestedNode::eval_filter`).
-//! 2. Parallel `LeaseNested` execution across multiple uncached nested fields.
+//! 2. Parallel `MorselNested` execution across multiple uncached nested fields.
 //! 3. Colocated field groups (`FieldTable::field_groups`).
 //! 4. `FieldTable` metadata hints (`object_ids` / `seek_granularity`) avoiding unprojected probes.
 //! 5. Configurable `ScanOptions::max_concurrent_lazy_scouts`.
@@ -328,7 +328,7 @@ impl NestedNode for AsyncIoNestedNode {
 }
 
 #[test]
-fn lease_nested_overlaps_io_across_multiple_nested_fields() -> VortexResult<()> {
+fn morsel_nested_overlaps_io_across_multiple_nested_fields() -> VortexResult<()> {
     let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let obj0 = sched.register(ObjectSpec::object_storage("test://nested-0", Some(4096)));

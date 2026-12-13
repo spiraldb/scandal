@@ -19,7 +19,7 @@ pub struct ScanParticipant(Arc<Scan>);
 impl Scan {
     /// Successful completion after all workers have handed back their work.
     /// Dormant participants may still attach a worker to observe EOF.
-    /// Unlike [`Self::is_exhausted`], private work rules out completion.
+    /// Unlike [`Self::shared_work_exhausted`], private work rules out completion.
     /// Returns the execution error on failure or cancellation, so a host
     /// cannot confuse discarded queues with successful completion.
     pub fn is_drained(&self) -> VortexResult<bool> {

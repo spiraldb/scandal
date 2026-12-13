@@ -1,8 +1,8 @@
-//! Slice 4A E2E Proof #1 (Parquet): 10-page partial-lease satisfaction (`ConjunctSatisfaction::Partial`)
+//! Slice 4A E2E Proof #1 (Parquet): 10-page partial-morsel satisfaction (`ConjunctSatisfaction::Partial`)
 //! and projected-filter coalescing over a real Parquet v2 file with `ColumnIndex` + `OffsetIndex`.
 //!
 //! Layout (`1` RowGroup of `2,560` rows, `10` data pages of `256` rows each, `1` single 10-page
-//! lease `0..2560` via `with_target_morsel_rows(Some(2560))`):
+//! morsel `0..2560` via `with_target_morsel_rows(Some(2560))`):
 //! - Pages `0..9` (`0..2304`): `filter_col` in `100..356` (`min >= 100 >= 50` -> 100% satisfied!).
 //! - Page `9` (`2304..2560`): `filter_col` in `0..256` (`0..50` fails, `50..256` matches -> boundary!).
 //!
@@ -177,7 +177,7 @@ mod tests {
 
         // =========================================================================
         // Case 1: Unprojected filter column (`SELECT payload_col WHERE filter_col >= 50`)
-        // Single 10-page lease (`target_morsel_rows = TOTAL_ROWS = 2560`)!
+        // Single 10-page morsel (`target_morsel_rows = TOTAL_ROWS = 2560`)!
         // =========================================================================
         let pq_session1 = ParquetSession::new();
         let (sched1, obj1) = make_uncoalesced_scheduler(&pq_bytes, "ten_page_unproj.parquet");

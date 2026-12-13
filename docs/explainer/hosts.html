@@ -72,10 +72,10 @@ enum Step {
     <p>A failed read has different consequences depending on which operation needed it. If position 5 still contributes, losing its price makes the sum unknowable. The run reports one terminal error and drains outstanding tickets. If an optional index is unavailable but the underlying object is intact, the planner can fall back to evaluating the data.</p>
 
     <h3 id="tickets">Shared reads</h3>
-    <p>Two leases share ticket 41 for [64, 72). A proof eliminates the first lease, so ScanDAL detaches its waiter. The second lease still needs the price. Cancelling the entire run detaches that last waiter and lets the host cancel the transfer.</p>
+    <p>Two morsels share ticket 41 for [64, 72). A proof eliminates the first morsel, so ScanDAL detaches its waiter. The second morsel still needs the price. Cancelling the entire run detaches that last waiter and lets the host cancel the transfer.</p>
     <pre><code>Event                     Waiters   Bytes held   Output
 Submit ticket 41              2          8         —
-First lease detaches          1          8         —
+First morsel detaches          1          8         —
 Stop, request cancellation    0          8         —
 Ticket 41 completes late      0          0         —</code></pre>
     <p>The eight bytes remain reserved until the host guarantees it can no longer write to the buffer. Either a completion or a cancellation acknowledgement can retire ticket 41. Because the two events can race, retirement is a single state transition. A second event for an already retired ticket releases nothing. The host keeps draining these events even after the consumer stops polling for output.</p>

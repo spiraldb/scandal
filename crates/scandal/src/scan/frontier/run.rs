@@ -10,7 +10,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::run_source::{RunSource, ZoneRankingSource};
-use super::{Lease, RowPlacement, SatisfactionVec, SubtreeContext, subtree};
+use super::{Morsel, RowPlacement, SatisfactionBySlot, SubtreeContext, subtree};
 use crate::kernel::Cursor;
 use crate::plan::{LazyNode, Plan, RowSequence, RowSet, RowSpan, ScanQuery, SeekGranularity};
 use crate::scan::PriorityOrder;
@@ -71,11 +71,11 @@ struct RankedWindow {
 #[derive(Debug)]
 pub struct PartitionRun {
     pub cursor: Cursor,
-    pub visit_count: usize,
+    pub ordinal_count: usize,
     /// At least one child may need a file permit before expansion.
-    pub is_lazy_parent: bool,
+    pub may_open_files: bool,
     pub owned: AtomicBool,
-    pub(crate) conjunct_satisfaction: SatisfactionVec,
+    pub(crate) satisfaction_by_slot: SatisfactionBySlot,
     pub(super) source: RunSource,
     /// Physical indices in forward ordinal order. Only priority scans and
     /// sparse masks need a map. Splitting a cursor shares the same map.
@@ -125,10 +125,10 @@ impl PartitionRun {
         };
         Self {
             cursor: Cursor::new(0, count, seek_granularity),
-            visit_count: count,
-            is_lazy_parent: may_open_files,
+            ordinal_count: count,
+            may_open_files,
             owned: AtomicBool::new(false),
-            conjunct_satisfaction: SatisfactionVec::new(),
+            satisfaction_by_slot: SatisfactionBySlot::new(),
             source,
 
             ordinal_map: RunOrdinalMap::Direct,
@@ -142,22 +142,23 @@ impl PartitionRun {
     /// A terminal owner can yield a subtree at each useful boundary while
     /// retaining a single coordinate system. Without a score, decode once.
     pub(crate) fn ranked_spans(
-        lease: &mut Lease,
+        morsel: &mut Morsel,
         order: &PriorityOrder,
     ) -> VortexResult<Option<Self>> {
-        let mut offered = lease.subtree_context.zone_ranking.take();
+        let mut offered = morsel.subtree_context.zone_ranking.take();
         while let Some(zone_ranking) = offered {
             offered = zone_ranking.outer.clone();
-            if !zone_ranking.describes(lease.plan.row_count()) || !lease.plan.has_exact_row_count()
+            if !zone_ranking.describes(morsel.plan.row_count())
+                || !morsel.plan.has_exact_row_count()
             {
                 continue;
             }
             let source = RunSource::ZoneSpans {
-                owner: lease.plan.clone(),
+                owner: morsel.plan.clone(),
                 bounds: zone_ranking.bounds.clone(),
             };
-            let (run, _) = Self::new(source, lease.subtree_context.clone(), SeekGranularity::Row)
-                .with_selection(lease.live_rows.clone(), lease.has_opaque_deletes)?;
+            let (run, _) = Self::new(source, morsel.subtree_context.clone(), SeekGranularity::Row)
+                .with_selection(morsel.live_rows.clone(), morsel.has_opaque_deletes)?;
             let run = run.rank_window(Some(order), Some(zone_ranking), WindowStage::Initial);
             if run.ranked() {
                 return Ok(Some(run.share_resources()));
@@ -264,7 +265,7 @@ impl PartitionRun {
             source: self.source.clone(),
             ordinal_map: self.ordinal_map.clone(),
             selection: self.selection.clone(),
-            conjunct_satisfaction: self.conjunct_satisfaction.clone(),
+            satisfaction_by_slot: self.satisfaction_by_slot.clone(),
             subtree_context: self.subtree_context.clone(),
             shared_resources: self.shared_resources.clone(),
             ..*self
@@ -276,7 +277,7 @@ impl PartitionRun {
             return window.physical_indices[ordinal - window.first];
         }
         let index = if self.row_placement().reversed() {
-            self.visit_count - 1 - ordinal
+            self.ordinal_count - 1 - ordinal
         } else {
             ordinal
         };
@@ -364,7 +365,7 @@ impl PartitionRun {
             vortex_bail!("selection exceeds sequence extent");
         }
         let mut covered = 0..total;
-        let mut physical_indices = 0..self.visit_count;
+        let mut physical_indices = 0..self.ordinal_count;
         if bounds != covered || live_rows.needs_candidate_spans() {
             let (first, head) = self.source.locate(bounds.start)?;
             let (last, tail) = if head.rows().contains(&(bounds.end - 1)) {
@@ -382,16 +383,17 @@ impl PartitionRun {
             .row_placement()
             .child(Some(RowSpan::new(covered)))?
             .delivery();
-        let range =
-            if let Some(groups) = self.selected_groups(&live_rows, physical_indices.clone())? {
-                self.visit_count = groups[groups.len() - 1].ordinal_end;
-                self.ordinal_map = RunOrdinalMap::Ranges(groups);
-                0..self.visit_count
-            } else if self.row_placement().reversed() {
-                self.visit_count - physical_indices.end..self.visit_count - physical_indices.start
-            } else {
-                physical_indices
-            };
+        let range = if let Some(groups) =
+            self.selected_groups(&live_rows, physical_indices.clone())?
+        {
+            self.ordinal_count = groups[groups.len() - 1].ordinal_end;
+            self.ordinal_map = RunOrdinalMap::Ranges(groups);
+            0..self.ordinal_count
+        } else if self.row_placement().reversed() {
+            self.ordinal_count - physical_indices.end..self.ordinal_count - physical_indices.start
+        } else {
+            physical_indices
+        };
         self.cursor = Cursor::new(range.start, range.end, self.cursor.granularity());
         self.selection = Some(Arc::new(RunSelection {
             first_delivery_row_start: covered.start,
@@ -417,7 +419,7 @@ impl PartitionRun {
             return None;
         };
         let boundary = if self.row_placement().reversed() {
-            self.visit_count - 1 - ordinal
+            self.ordinal_count - 1 - ordinal
         } else {
             ordinal + 1
         };
@@ -453,8 +455,8 @@ impl PartitionRun {
     }
 
     #[must_use]
-    pub(crate) fn with_satisfaction(mut self, conjunct_satisfaction: SatisfactionVec) -> Self {
-        self.conjunct_satisfaction = conjunct_satisfaction;
+    pub(crate) fn with_satisfaction(mut self, satisfaction_by_slot: SatisfactionBySlot) -> Self {
+        self.satisfaction_by_slot = satisfaction_by_slot;
         self
     }
 
@@ -519,7 +521,7 @@ impl PartitionRun {
     /// An unplaced ordinal can have an empty range and still produce rows.
     #[must_use]
     pub fn row_range(&self, ordinal: usize) -> Option<Range<u64>> {
-        if ordinal >= self.visit_count
+        if ordinal >= self.ordinal_count
             || self
                 .window
                 .as_ref()
@@ -552,7 +554,7 @@ impl PartitionRun {
         ordinal: usize,
         query: Option<&ScanQuery>,
     ) -> VortexResult<Option<(Range<u64>, Arc<Plan>)>> {
-        if ordinal >= self.visit_count
+        if ordinal >= self.ordinal_count
             || self
                 .window
                 .as_ref()
@@ -580,7 +582,7 @@ impl RunChild<'_> {
     pub(crate) fn selection(
         &self,
         subtree_context: &mut SubtreeContext,
-        conjunct_satisfaction: &mut SatisfactionVec,
+        satisfaction_by_slot: &mut SatisfactionBySlot,
     ) -> VortexResult<Option<super::SubtreeSelection>> {
         let Some(selection) = self.run.selection.as_ref() else {
             return Ok(None);
@@ -601,7 +603,7 @@ impl RunChild<'_> {
                 )
             }
         };
-        for proof in conjunct_satisfaction {
+        for proof in satisfaction_by_slot {
             *proof = proof.slice_to_window(origin, span.rows().end, &rows);
         }
         Ok(Some(super::SubtreeSelection {

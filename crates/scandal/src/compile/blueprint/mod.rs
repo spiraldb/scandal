@@ -852,7 +852,7 @@ impl Blueprint {
             })
     }
 
-    /// Normalizes `Select(Exclude)` into `Select(Include)` so `Worker::decode_lease` can decode
+    /// Normalizes `Select(Exclude)` into `Select(Include)` so `decode_morsel` can decode
     /// strictly the included fields without `Select::execute` failing on pruned excluded fields.
     fn normalize_emit(emit: Emit) -> Emit {
         match emit {

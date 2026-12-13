@@ -1,4 +1,4 @@
-//! Driver 1 (`Scan`): `Frontier`, `Worker`, `Step`, `ComputeWork`, `WorkerStats`, `Progress`.
+//! Driver 1 (`Scan`): `Frontier`, `Worker`, `Step`, `IssuedCompute`, `WorkerStats`, `Progress`.
 
 pub mod agg;
 pub mod compute;
@@ -17,12 +17,12 @@ pub(crate) mod unnest;
 pub mod worker;
 
 pub use agg::{ScanAggSlot, ScanAggState};
-pub use compute::{ComputeResult, ComputeWork, DriveStep, InlineExecutor, Step, WorkerExecutor};
+pub use compute::{ComputeResult, DriveStep, InlineExecutor, IssuedCompute, Step, WorkerExecutor};
 pub use driver::{
     EvidencePolicy, OrderMode, PriorityOrder, Progress, Scan, ScanAdmission, ScanBuilder,
     ScanOptions, ScanParticipant, ScanPlan,
 };
-pub use frontier::{Frontier, Lease, PartitionRun, SatisfactionVec};
+pub use frontier::{Frontier, Morsel, PartitionRun, SatisfactionBySlot};
 pub use worker::{Worker, WorkerDependencies, WorkerStats};
 
 #[cfg(test)]

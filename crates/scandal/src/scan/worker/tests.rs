@@ -1001,7 +1001,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
     assert_eq!(
         leaf_decodes.load(Ordering::Relaxed),
         0,
-        "pruned lease must decode zero leaf columns"
+        "pruned morsel must decode zero leaf columns"
     );
     Ok(())
 }
@@ -1365,10 +1365,10 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
         )),
     );
 
-    // 2. Run Chunk 0's filter `ComputeWork` (`unlocks_io == true`), which queues Chunk 0's payload read!
+    // 2. Run Chunk 0's filter `IssuedCompute` (`unlocks_io == true`), which queues Chunk 0's payload read!
     let w_f0 = match worker.poll()? {
         Step::Compute(w) => w,
-        other => panic!("expected Chunk 0 Filter ComputeWork, got {other:?}"),
+        other => panic!("expected Chunk 0 Filter IssuedCompute, got {other:?}"),
     };
     assert!(w_f0.unlocks_io());
     assert!(worker.complete(w_f0.execute()?)?.is_none());
@@ -1397,7 +1397,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     //    `EmitBatch` decode so Chunk 1's payload read launches before Chunk 0 decodes!
     let first = match worker.poll()? {
         Step::Compute(w) => w,
-        other => panic!("expected UnlockIo ComputeWork first, got {other:?}"),
+        other => panic!("expected UnlockIo IssuedCompute first, got {other:?}"),
     };
     assert!(
         first.unlocks_io(),
@@ -1424,7 +1424,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     // Next poll hands out Chunk 0's terminal `EmitBatch`!
     let second = match worker.poll()? {
         Step::Compute(w) => w,
-        other => panic!("expected Chunk 0 EmitBatch ComputeWork, got {other:?}"),
+        other => panic!("expected Chunk 0 EmitBatch IssuedCompute, got {other:?}"),
     };
     assert!(!second.unlocks_io());
     let b0 = worker.complete(second.execute()?)?.expect("Chunk 0 batch");
@@ -1440,7 +1440,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     );
     let third = match worker.poll()? {
         Step::Compute(w) => w,
-        other => panic!("expected Chunk 1 EmitBatch ComputeWork, got {other:?}"),
+        other => panic!("expected Chunk 1 EmitBatch IssuedCompute, got {other:?}"),
     };
     assert!(!third.unlocks_io());
     let b1 = worker.complete(third.execute()?)?.expect("Chunk 1 batch");
@@ -1618,13 +1618,13 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
     );
     assert!(
         w1_waiter.has_advanced(),
-        "completing a stealable PendingIo must wake parked peer workers"
+        "completing a stealable PendingMorselReads must wake parked peer workers"
     );
 
     // Worker 0 starts decoding Chunk 0 (holding it busy while Worker 1 steals Chunks 1..7!).
     let w0_work = match w0.poll()? {
         Step::Compute(work) => work,
-        other => panic!("expected Worker 0 ComputeWork for Chunk 0, got {other:?}"),
+        other => panic!("expected Worker 0 IssuedCompute for Chunk 0, got {other:?}"),
     };
 
     let mut w1_batches = 0usize;

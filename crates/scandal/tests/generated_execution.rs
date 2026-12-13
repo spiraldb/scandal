@@ -370,7 +370,7 @@ fn ordered_output_survives_independent_compute_and_return_order() {
     r.strict().expect("replay reversed offload");
 
     // Hold the first result through the second execution. Return the
-    // suffix first, regardless of the order the deque issued the leases.
+    // suffix first, regardless of the order the deque issued the morsels.
     let mut script = Vec::new();
     let mut issued = Vec::new();
     for event in &r.events {

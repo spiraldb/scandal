@@ -21,7 +21,7 @@ use crate::plan::{
 use crate::scan::planner::fields::FieldDemand;
 
 use super::{
-    CachedDictFilter, LeaseRuntime, LeaseState, col_mask_contains_path, decode_column_plan,
+    CachedDictFilter, ComputeSnapshot, MorselExecution, col_mask_contains_path, decode_column_plan,
     narrow_active_rows, subset_positional_mask,
 };
 
@@ -49,7 +49,7 @@ fn expr_has_like(expr: &vortex_array::expr::BoundExpression) -> bool {
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn should_use_full_span(
-    state: &LeaseState,
+    execution: &MorselExecution,
     bp: &Blueprint,
     conjunct: &CompiledConjunct,
     is_struct_root: bool,
@@ -69,8 +69,8 @@ pub(crate) fn should_use_full_span(
     let mut has_full_cached = false;
     let all_cols_ok = filter_fields.iter().all(|(id, child, _)| {
         let slot = bp.slot_for_field_id(*id);
-        if state
-            .selection
+        if execution
+            .decode_cache
             .col_cache
             .get_full(slot, morsel_rows)
             .is_some()
@@ -78,7 +78,8 @@ pub(crate) fn should_use_full_span(
             has_full_cached = true;
             true
         } else {
-            !state.selection.col_cache.has(slot, active_rows) && plan_is_rowgroup_granular(child)
+            !execution.decode_cache.col_cache.has(slot, active_rows)
+                && plan_is_rowgroup_granular(child)
         }
     });
     if !all_cols_ok {
@@ -95,7 +96,7 @@ pub(crate) fn compute_live_slots(
     bp: &Blueprint,
     decode_cols: &ColMask,
     remaining_order: &[usize],
-    conjunct_satisfaction: &[ConjunctSatisfaction],
+    satisfaction_by_slot: &[ConjunctSatisfaction],
     root_dtype: &DType,
 ) -> Vec<bool> {
     let num_root = root_dtype
@@ -125,10 +126,7 @@ pub(crate) fn compute_live_slots(
 
     mark_mask(decode_cols, &mut live);
     for &next_c in remaining_order {
-        if conjunct_satisfaction
-            .get(next_c)
-            .is_none_or(|s| !s.is_all())
-        {
+        if satisfaction_by_slot.get(next_c).is_none_or(|s| !s.is_all()) {
             mark_mask(&bp.conjuncts[next_c].filter_cols, &mut live);
         }
     }
@@ -137,8 +135,8 @@ pub(crate) fn compute_live_slots(
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn cache_remaining_filter_cols(
-    state: &mut LeaseState,
-    _runtime: &LeaseRuntime,
+    execution: &mut MorselExecution,
+    _runtime: &ComputeSnapshot,
     bp: &Blueprint,
     decode_cols: &ColMask,
     order: &[usize],
@@ -150,14 +148,14 @@ pub(crate) fn cache_remaining_filter_cols(
 ) {
     for (id, full_arr) in full_decoded_cols {
         let slot = bp.slot_for_field_id(id);
-        if state.selection.col_cache.has(slot, target_rows) {
+        if execution.decode_cache.col_cache.has(slot, target_rows) {
             continue;
         }
-        let in_decode = decode_cols.contains_in_dtype(id, state.lease.plan.dtype());
+        let in_decode = decode_cols.contains_in_dtype(id, execution.morsel.plan.dtype());
         let still_needed = in_decode
             || order[step + 1..].iter().any(|&next_c| {
-                state
-                    .conjunct_satisfaction
+                execution
+                    .satisfaction_by_slot
                     .get(next_c)
                     .is_none_or(|s| !s.is_all())
                     && bp.conjuncts[next_c].filter_cols.contains(id)
@@ -169,12 +167,12 @@ pub(crate) fn cache_remaining_filter_cols(
             Some(mask) => {
                 let arr_len = full_arr.len() as u64;
                 if prev_rows.len() == arr_len && prev_rows.bounds() == Some(0..arr_len) {
-                    state
-                        .selection
+                    execution
+                        .decode_cache
                         .col_cache
                         .insert_full(slot, arr_len, full_arr);
                 } else {
-                    state.selection.col_cache.insert_narrowed(
+                    execution.decode_cache.col_cache.insert_narrowed(
                         slot,
                         prev_rows.clone(),
                         full_arr,
@@ -184,8 +182,8 @@ pub(crate) fn cache_remaining_filter_cols(
                 }
             }
             None => {
-                state
-                    .selection
+                execution
+                    .decode_cache
                     .col_cache
                     .insert(slot, target_rows.clone(), full_arr);
             }
@@ -345,8 +343,8 @@ pub(crate) fn eval_dict_values_mask(
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn apply_dict_codes_filter(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
     bp: &Blueprint,
     c_idx: usize,
     order: &[usize],
@@ -358,12 +356,19 @@ pub(crate) fn apply_dict_codes_filter(
     codes_plan: &Plan,
     share_id: ShareId,
     cached: CachedDictFilter,
-    bufs: &ReadBuffers,
+    buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
-    let codes_arr = decode_column_plan(state, runtime, codes_plan, active_rows, bufs, exec_ctx)?;
+    let codes_arr = decode_column_plan(
+        execution,
+        snapshot,
+        codes_plan,
+        active_rows,
+        buffers,
+        exec_ctx,
+    )?;
     let len = codes_arr.len();
-    let val_mask = if let Some(gens) = &runtime.conjunct_dyn_gens
+    let val_mask = if let Some(gens) = &snapshot.conjunct_dyn_gens
         && let Some(Some(cur_gen)) = gens.get(c_idx)
         && *cur_gen != cached.dyn_gen
     {
@@ -378,7 +383,14 @@ pub(crate) fn apply_dict_codes_filter(
     };
     let mut mask = crate::kernel::eval_codes_mask(&codes_arr, &val_mask, exec_ctx)?;
     for val_plan in ancestor_validities {
-        let anc_arr = decode_column_plan(state, runtime, val_plan, active_rows, bufs, exec_ctx)?;
+        let anc_arr = decode_column_plan(
+            execution,
+            snapshot,
+            val_plan,
+            active_rows,
+            buffers,
+            exec_ctx,
+        )?;
         let anc_mask = anc_arr
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
@@ -389,17 +401,17 @@ pub(crate) fn apply_dict_codes_filter(
     let sel_ppm = (surv * 1_000_000)
         .checked_div(len)
         .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-    runtime.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
+    snapshot.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
     if surv == 0 {
         return Ok(false);
     }
-    let decode_cols = FieldDemand::payload(bp, &state.lease);
-    let root_dtype = state.lease.plan.dtype();
+    let decode_cols = FieldDemand::payload(bp, &execution.morsel);
+    let root_dtype = execution.morsel.plan.dtype();
     let in_decode = col_mask_contains_path(&decode_cols, target_path, root_dtype);
     let still_needed = in_decode
         || order[step + 1..].iter().any(|&next_c| {
-            state
-                .conjunct_satisfaction
+            execution
+                .satisfaction_by_slot
                 .get(next_c)
                 .is_none_or(|s| !s.is_all())
                 && col_mask_contains_path(
@@ -417,20 +429,20 @@ pub(crate) fn apply_dict_codes_filter(
     if surv < len {
         let prev_rows = active_rows.clone();
         *active_rows = narrow_active_rows(&prev_rows, &mask, surv);
-        if !state.selection.col_cache.is_empty() {
+        if !execution.decode_cache.col_cache.is_empty() {
             let live_slots = compute_live_slots(
                 bp,
                 &decode_cols,
                 &order[step + 1..],
-                &state.conjunct_satisfaction,
+                &execution.satisfaction_by_slot,
                 root_dtype,
             );
-            state
-                .selection
-                .col_cache
-                .narrow_rows_live(&prev_rows, active_rows, &mask, |slot| {
-                    live_slots.get(slot.0).copied().unwrap_or(false)
-                });
+            execution.decode_cache.col_cache.narrow_rows_live(
+                &prev_rows,
+                active_rows,
+                &mask,
+                |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+            );
         }
         if still_needed && let Some(target_slot) = target_slot_opt {
             let mut values_arr = cached.values_arr;
@@ -439,7 +451,7 @@ pub(crate) fn apply_dict_codes_filter(
                 && !values_arr.is_canonical()
                 && !CanonicalSlots::should_sparse_take(surv, values_arr.len())
             {
-                values_arr = runtime.bindings.dictionaries.values.get_or_insert_with(
+                values_arr = snapshot.bindings.dictionaries.values.get_or_insert_with(
                     share_id,
                     &values_arr,
                     |v| {
@@ -452,12 +464,12 @@ pub(crate) fn apply_dict_codes_filter(
             let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
             let dict_len = full_dict.len() as u64;
             if prev_rows.len() == dict_len && prev_rows.bounds() == Some(0..dict_len) {
-                state
-                    .selection
+                execution
+                    .decode_cache
                     .col_cache
                     .insert_full(target_slot, dict_len, full_dict);
             } else {
-                state.selection.col_cache.insert_narrowed(
+                execution.decode_cache.col_cache.insert_narrowed(
                     target_slot,
                     prev_rows,
                     full_dict,
@@ -473,7 +485,7 @@ pub(crate) fn apply_dict_codes_filter(
             && !values_arr.is_canonical()
             && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())
         {
-            values_arr = runtime.bindings.dictionaries.values.get_or_insert_with(
+            values_arr = snapshot.bindings.dictionaries.values.get_or_insert_with(
                 share_id,
                 &values_arr,
                 |v| {
@@ -484,8 +496,8 @@ pub(crate) fn apply_dict_codes_filter(
             )?;
         }
         let full_dict = DictArray::try_new(codes_arr, values_arr)?.into_array();
-        state
-            .selection
+        execution
+            .decode_cache
             .col_cache
             .insert(target_slot, active_rows.clone(), full_dict);
     }
@@ -493,16 +505,16 @@ pub(crate) fn apply_dict_codes_filter(
 }
 
 pub(crate) fn apply_residual_filters_to_decoded(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
     decoded: &mut ArrayRef,
     live_rows: &mut RowSet,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let mut cur_rows = live_rows.clone();
-    for (c_idx, conj) in runtime.bindings.blueprint.conjuncts.iter().enumerate() {
-        if state
-            .conjunct_satisfaction
+    for (c_idx, conj) in snapshot.bindings.blueprint.conjuncts.iter().enumerate() {
+        if execution
+            .satisfaction_by_slot
             .get(c_idx)
             .is_some_and(ConjunctSatisfaction::is_all)
         {
@@ -515,7 +527,7 @@ pub(crate) fn apply_residual_filters_to_decoded(
         let eval_mask = apply_bound_rebound(decoded.clone(), &conj.eval)?
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
-        let final_mask = match state.conjunct_satisfaction.get(c_idx) {
+        let final_mask = match execution.satisfaction_by_slot.get(c_idx) {
             Some(ConjunctSatisfaction::Partial(sat_rs)) => {
                 let sat_inter = cur_rows.intersect(sat_rs);
                 if sat_inter.is_empty() {
@@ -532,10 +544,10 @@ pub(crate) fn apply_residual_filters_to_decoded(
         let sel_ppm = (surv * 1_000_000)
             .checked_div(len)
             .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-        runtime.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
-        if let Some(proof) = state.conjunct_satisfaction.get_mut(c_idx) {
+        snapshot.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
+        if let Some(proof) = execution.satisfaction_by_slot.get_mut(c_idx) {
             *proof = ConjunctSatisfaction::satisfied_for(
-                runtime
+                snapshot
                     .conjunct_dyn_gens
                     .as_ref()
                     .and_then(|g| g.get(c_idx).copied().flatten()),

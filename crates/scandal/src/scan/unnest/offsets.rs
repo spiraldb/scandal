@@ -12,11 +12,11 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use crate::compile::Blueprint;
 use crate::io::IoRequest;
 use crate::plan::{ListMapping, Plan, ReadBuffers, RowSet, UnnestSpec};
-use crate::scan::compute::{LeaseRuntime, LeaseState, ReadGoal, decode_plan_with_masks};
+use crate::scan::compute::{ComputeSnapshot, MorselExecution, ReadGoal, decode_plan_with_masks};
 
 use super::{ParentListEntry, UnnestOffsetsPlan};
 
-/// Resolved `Plan::List` target at `UnnestSpec::list_path` inside a lease's root `Plan`.
+/// Resolved `Plan::List` target at `UnnestSpec::list_path` inside a morsel's root `Plan`.
 #[derive(Clone, Debug)]
 pub(crate) struct UnnestListTarget {
     list_row_count: u64,
@@ -140,7 +140,7 @@ impl UnnestListTarget {
 
 /// Read only selected parents and the endpoints required by their physical mapping.
 pub(crate) fn collect_unnest_offsets_reads(
-    state: &LeaseState,
+    execution: &MorselExecution,
     blueprint: &Blueprint,
     target: &UnnestListTarget,
     parent_rows: &RowSet,
@@ -150,7 +150,7 @@ pub(crate) fn collect_unnest_offsets_reads(
     if selection.parents.is_empty() {
         return Ok(());
     }
-    state.collect_reads_with_masks(
+    execution.collect_reads_with_masks(
         blueprint,
         target.mapping.offsets(),
         &selection.offsets,
@@ -164,7 +164,7 @@ pub(crate) fn collect_unnest_offsets_reads(
         .into_iter()
         .chain(target.validities().map(|(_, plan)| plan))
     {
-        state.collect_reads_with_masks(
+        execution.collect_reads_with_masks(
             blueprint,
             plan,
             &selection.parents,
@@ -179,27 +179,27 @@ pub(crate) fn collect_unnest_offsets_reads(
 /// Resolve spans in parent order. Overlapping views remain separate entries even
 /// when the same physical element will be read just once on a page.
 pub(crate) fn resolve_unnest_offsets(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
     target: &UnnestListTarget,
     spec: &UnnestSpec,
-    bufs: &ReadBuffers,
+    buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<UnnestOffsetsPlan> {
     let selection = target
         .mapping
-        .select(&state.lease.live_rows, target.list_row_count)?;
+        .select(&execution.morsel.live_rows, target.list_row_count)?;
     if selection.parents.is_empty() {
         return Ok(UnnestOffsetsPlan::default());
     }
 
     let mut decode = |plan: &Plan, rows: &RowSet, ctx: &mut ExecutionCtx| {
         decode_plan_with_masks(
-            state,
-            runtime,
+            execution,
+            snapshot,
             plan,
             rows,
-            bufs,
+            buffers,
             &[FieldMask::All],
             false,
             false,
@@ -264,7 +264,7 @@ pub(crate) fn resolve_unnest_offsets(
     // A dynamic predicate can discard a split parent. Never resume its
     // element boundary on a different parent.
     let mut plan = UnnestOffsetsPlan::from_entries(selection.parents, parent_ords, entries);
-    if let Some(resume) = state.unnest_resume
+    if let Some(resume) = execution.unnest_resume
         && plan.parent_rows.contains(resume.parent)
     {
         plan.partial_span_offset = resume.partial_span_offset;

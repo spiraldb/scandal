@@ -16,7 +16,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::io::{IoRequest, IoScope, IoSession};
 use crate::morsel::CanonicalSlots;
 use crate::plan::{ColMask, FieldId, FieldMask, LeafNode, Plan, ReadBuffers, RowSet};
-use crate::scan::compute::{PendingNestedNode, PlanPath, SelectionInputs, SelectionState};
+use crate::scan::compute::{DecodeCache, DecodeInputCollector, PendingNestedNode, PlanPath};
 use crate::sync::Waiter;
 
 use self::deferred::Deferred;
@@ -34,7 +34,7 @@ struct Selection {
 
 #[derive(Debug, Default)]
 struct Stage {
-    state: SelectionState,
+    decode_cache: DecodeCache,
     lists: bool,
     pending_metadata: usize,
     active: FxHashSet<PlanPath>,
@@ -51,7 +51,7 @@ struct Inputs<F> {
     dependencies: Dependencies,
 }
 
-impl<F: FnMut(&dyn LeafNode, &RowSet, &PlanPath)> SelectionInputs for Inputs<F> {
+impl<F: FnMut(&dyn LeafNode, &RowSet, &PlanPath)> DecodeInputCollector for Inputs<F> {
     fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, path: &PlanPath) {
         (self.leaf)(leaf, rows, path);
     }
@@ -66,15 +66,15 @@ impl<F: FnMut(&dyn LeafNode, &RowSet, &PlanPath)> SelectionInputs for Inputs<F> 
 impl Selection {
     fn collect(
         &self,
-        scratch: &SelectionState,
+        scratch: &DecodeCache,
         leaf: impl FnMut(&dyn LeafNode, &RowSet, &PlanPath),
     ) -> VortexResult<Dependencies> {
         let mut inputs = Inputs {
             leaf,
             dependencies: Dependencies::default(),
         };
-        let state = self.stage.as_ref().map_or(scratch, |s| &s.state);
-        state.collect_inputs(
+        let decode_cache = self.stage.as_ref().map_or(scratch, |s| &s.decode_cache);
+        decode_cache.collect_inputs(
             None,
             &self.plan,
             &self.rows,
@@ -94,7 +94,7 @@ pub(super) struct Projection(usize);
 pub(super) struct Projections {
     selections: Vec<Selection>,
     reads: Reads,
-    scratch: SelectionState,
+    scratch: DecodeCache,
     staged: Option<Box<Deferred>>,
 }
 
@@ -157,8 +157,7 @@ impl Projections {
         if selection.rows.len() != n || !selection.rows.covers_range(0..n) {
             return Ok(None);
         }
-        let Some(plan) = SelectionState::direct_column(&selection.plan, &selection.masks, col)?
-        else {
+        let Some(plan) = DecodeCache::direct_column(&selection.plan, &selection.masks, col)? else {
             return Ok(None);
         };
         if plan.row_domain().exact_count() != Some(n) {
@@ -185,14 +184,14 @@ impl Projections {
         // rest of the wave alive long after this batch has been released.
         debug_assert!(self.staged.is_none());
         let mut completed = sel.stage.take();
-        let state = match &mut completed {
-            Some(stage) => &mut stage.state,
+        let decode_cache = match &mut completed {
+            Some(stage) => &mut stage.decode_cache,
             None => {
                 self.scratch.col_cache.clear();
                 &mut self.scratch
             }
         };
-        let arr = state.decode(
+        let arr = decode_cache.decode(
             &sel.plan,
             &sel.rows,
             &sel.masks,
@@ -259,10 +258,10 @@ impl Projections {
                     let stage = sel
                         .stage
                         .as_mut()
-                        .ok_or_else(|| vortex_err!("list probe lost its selection state"))?;
+                        .ok_or_else(|| vortex_err!("list probe lost its decode cache"))?;
                     debug_assert!(stage.lists);
                     debug_assert_eq!(stage.pending_metadata, 0);
-                    if !stage.state.resolve_lists(
+                    if !stage.decode_cache.resolve_lists(
                         &sel.plan,
                         &sel.rows,
                         &sel.masks,

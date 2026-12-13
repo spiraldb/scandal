@@ -799,7 +799,7 @@ mod kv_cache_e2e_suite {
     }
 
     #[tokio::test]
-    async fn incomplete_aggregate_retries_scout_and_lease_before_caching_typed_null()
+    async fn incomplete_aggregate_retries_scout_and_morsel_before_caching_typed_null()
     -> VortexResult<()> {
         let fixture = FourColFixture::build(1_000, "etag-incomplete-aggregate");
         let plan_id = fixture
@@ -842,7 +842,7 @@ mod kv_cache_e2e_suite {
             .start())
         };
 
-        // The lazy node and its expanded lease probe the same key. Neither
+        // The lazy node and its expanded morsel probe the same key. Neither
         // may apply the sentinel COUNT before discovering the missing MIN.
         let cold = scan()?;
         let incomplete =

@@ -8,7 +8,7 @@ use std::task::{Wake, Waker};
 use scandal::Waiter;
 use scandal::host::ReadAck;
 use scandal::io::{ByteRead, ReadResult};
-use scandal::scan::{ComputeResult, ComputeWork, Progress, ScanParticipant, Step, Worker};
+use scandal::scan::{ComputeResult, IssuedCompute, Progress, ScanParticipant, Step, Worker};
 use scandal::sync::WaitRegistration;
 use serde::{Deserialize, Serialize};
 use vortex_array::buffer::BufferHandle;
@@ -75,7 +75,7 @@ struct Read {
 }
 
 enum Task {
-    Issued(ComputeWork),
+    Issued(IssuedCompute),
     Executed(ComputeResult),
 }
 

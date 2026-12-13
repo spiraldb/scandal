@@ -5,7 +5,7 @@ use crate::io::{
     ByteRead, DeviceId, IoLimits, IoScheduler, MemoryPlacement, ObjectSpec, ReadResult, ReadTarget,
 };
 use crate::plan::{FieldTable, col, gt, lit};
-use crate::scan::{Lease, OrderMode, Scan};
+use crate::scan::{Morsel, OrderMode, Scan};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{Nullability, PType};
 use vortex_buffer::ByteBuffer;
@@ -111,7 +111,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     )?;
     let worker = scan.worker();
     let live = RowSet::from_range(5..7);
-    let lease = |reads, exact| Lease::new(0..20, live.clone(), Arc::new(plan(reads, exact)));
+    let morsel = |reads, exact| Morsel::new(0..20, live.clone(), Arc::new(plan(reads, exact)));
     let price = |read, exact, expr: &BoundExpression| {
         worker.opportunity(
             &plan([read; 2], exact),
@@ -128,7 +128,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     assert_eq!(price(read, true, &filter).overlap, Some(read));
     assert!(price(read, true, &filter).complete_input);
 
-    let mut nested = lease([read; 2], true);
+    let mut nested = morsel([read; 2], true);
     nested.subtree_context.resources.speculative = Some(Arc::new((None, scheduler.scope())));
     let occupied = worker.opportunity(
         &nested.plan,

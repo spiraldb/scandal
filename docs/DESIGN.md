@@ -13,7 +13,7 @@ These decisions were fixed before implementation and still hold unless noted:
 3. **Standalone Reader Benchmarks First — Defer Host Query Engines**: Host crates were to wait until `scandal` standalone (emitting Arrow `RecordBatch` / Vortex `ArrayRef`) matched or beat native Rust readers (`parquet-rs`, `vortex-file`, `orc-rust`, `iceberg-rust`) on NVMe, in-process throttled object stores, and `toxiproxy`. The standalone benches came first (`parquet_vs_native`, `standalone_vs_native` in `scandal-bench`); the DataFusion, DuckDB and C ABI hosts were added after them (§7.1). ClickHouse and PostgreSQL hosts are not built.
 4. **No `VTable` Pattern**: Replace all `VTable` / `PlanSlots` / downcast rule registries with a concrete `enum Plan` (matched directly in Rust) paired with **7 plain dyn-compatible traits** strictly at format/storage plug-in seams (`LeafNode`, `LazyNode`, `PartitionSource`, `EvidenceSource`, `FieldTable`, `NestedNode`, `DeleteSource`; `crates/scandal/src/plan/traits.rs`).
 5. **No Naked Public Functions**: Public entry points live as inherent constructors or methods on their owning struct/enum, or on extension traits. A few module-level helpers remain (`scan/group_by.rs`, `compile/mask.rs`); new code should not add more.
-6. **Explicit `enum` State Machines Only**: No loose `bool` + `Option<T>` + counter flag combinations. Every stateful phase (`MorselState`, `ListReadState`, `FlightState`, `SortedProbeState` / `SemiJoinState`, `PointProbeState`, `MergeState`, `SplitState`) is a Rust `enum` stepped via exhaustive `match`.
+6. **Explicit `enum` State Machines Only**: No loose `bool` + `Option<T>` + counter flag combinations. Every stateful phase (`MorselResumePoint`, `WorkerTask`, `FlightState`, `SortedProbeState` / `SemiJoinState`, `PointProbeState`, `MergeState`, `SplitState`) is a Rust `enum` stepped via exhaustive `match`.
 7. **Relaxed Segment-Only `SegmentBudget`**: Track **only** `in_use_bytes + cached_bytes` for raw segments — drop decompressed-array pool tracking, upgrade deadlocks, and host-vector FFI drop guards, while retaining Global Pioneer, Detach-on-Retain, and `Chunking::Aligned { max_rows }` output run slicing.
 8. **Iceberg v1 Scope**: Positional deletes work as either pre-loaded per-file `RowSet`s or lazy post-pruning `DeleteSource`s (data min/max pruning runs *before* reading delete bytes). **Equality deletes are explicitly out of scope for v1**: `scandal-iceberg` rejects equality-delete manifests with an error.
 9. **Zero Disk Format Changes (v1)**: Read unmodified Vortex (`core2025.05+`), Parquet v1/v2, ORC, Apache Iceberg v2/v3, and DuckDB `.duckdb` files.
@@ -29,7 +29,7 @@ Instead, ScanDAL separates **one shared columnar execution core** from a **finit
 
 | Driver | What Drives Control Flow | Input Constraint on `Plan` | Output Ordering | Progress Return Enum |
 |---|---|---|---|---|
-| **1. `Scan`** (`scan/`) | **Ordinal `0..N` `Frontier`**: `Cursor` Bisect-on-Steal + evidence (`falsify`/`satisfy`) + non-blocking `DynamicFilter` / `DynamicExpression` | Any `Plan` | `OrderMode::{Unordered, WorkerOrdered, RowOrdered, Reverse}` | `Worker::poll` → **`Step`**: `Batch \| Compute(ComputeWork) \| Blocked(Waiter) \| Done`; `Worker::step` → **4-arm `Progress`**: `Batch \| Yield \| Blocked(Waiter) \| Done` |
+| **1. `Scan`** (`scan/`) | **Ordinal `0..N` `Frontier`**: `Cursor` Bisect-on-Steal + evidence (`falsify`/`satisfy`) + non-blocking `DynamicFilter` / `DynamicExpression` | Any `Plan` | `OrderMode::{Unordered, WorkerOrdered, RowOrdered, Reverse}` | `Worker::poll` → **`Step`**: `Batch \| Compute(IssuedCompute) \| Blocked(Waiter) \| Done`; `Worker::step` → **4-arm `Progress`**: `Batch \| Yield \| Blocked(Waiter) \| Done` |
 | **2a. `Probe::Sorted`** (`probe/sorted/`, `SortedProbe`, alias `SemiJoin`) | **External monotonic `KeyStream`**: `FileCursor` + `ZoneGallop` + `LeafNode::probe_sorted`; `MatchMode::{Include, Exclude}` (semi/anti-join) | Sorted `Plan` (or runs) + `SortOrder` | `SortedProbeOrderMode` | **5-arm `SortedProbeProgress`**: `Batch \| Yield \| NeedKeys { seek_hint } \| Blocked(Waiter) \| Done` |
 | **2b. `Probe::Random`** (`probe/random/`, `Probe` / `RandomProbe`) | **Caller-supplied point waves** (`ProbeWave`: row IDs or composite keys) over an `S3FifoCache`, optionally routed by `ProbeRouter` | Any `Plan` | Wave order | **5-arm `PointProbeProgress`**: `Batch \| Yield \| NeedWave \| Blocked(Waiter) \| Done` |
 | **3. `Merge`** (`merge/`, `Merge<K>`) | **$K$ sorted runs**: key-only `LoserTree` tournament resolving `MergePolicy` (`KeepAll`, `LastWriteWins`, `Combine`) before late-materializing payload | $K$ sorted `Plan`s; keys are primitives, strings, bytes, or composite `RowKey`s | Strictly key-ordered | **5-arm `MergeProgress`**: `PassthroughZone \| Batch \| Yield \| Blocked(Waiter) \| Done` |
@@ -242,7 +242,7 @@ impl Scan {
 }
 
 /// Host-facing step: CPU work is handed back to the host instead of run inline.
-pub enum Step { Batch(ArrayRef), Compute(ComputeWork), Blocked(Waiter), Done }
+pub enum Step { Batch(ArrayRef), Compute(IssuedCompute), Blocked(Waiter), Done }
 /// Convenience step for simple synchronous callers.
 pub enum Progress { Batch(ArrayRef), Yield, Blocked(Waiter), Done }
 
@@ -288,17 +288,7 @@ impl<K: MergeKey> Merge<K> {
     pub fn step_io(&mut self) -> VortexResult<MergeProgress>;
 }
 
-// --- Explicit enum state machines (morsel/state.rs) ---
-pub enum MorselState {
-    Init { live_rows: RowSet },
-    CheckDeletes { live_rows: RowSet },
-    TryZoneAgg { live_rows: RowSet },
-    AwaitIo { live_rows: RowSet, conjunct_idx: usize },
-    Eval { live_rows: RowSet, conjunct_idx: usize },
-    Sink { live_rows: RowSet },
-    Done,
-}
-
+// List read progression (schematic)
 pub enum ListReadState {
     NeedOffsets { parent_rows: RowSet, offsets_permit: Option<SegmentPermit> },
     NeedElements { parent_rows: RowSet, elem_rows: RowSet },
@@ -337,7 +327,9 @@ pub enum ListReadState {
 
 ### Stage 3. Physical visits and ordered delivery
 
-A proven-empty root needs no work. A nonempty `RowSequence` starts as a `PartitionRun`. For other roots the frontier queues a `PendingSubtree` containing its plan, subtree context, predicate proofs and optional selection. A selection can cover every row and still carry earlier folds or opaque deletes. The worker follows one path through directories, indexes, masks and lazy expansion. It creates `LeaseState` only for terminal payload execution.
+A proven-empty root needs no work. A nonempty `RowSequence` starts as a `PartitionRun`. For other roots the frontier queues a `PendingSubtree` containing its plan, subtree context, predicate proofs and optional selection. A selection can cover every row and still carry earlier folds or opaque deletes. The worker follows one path through directories, indexes, masks and lazy expansion. A `Morsel` pairs the terminal plan with its live physical rows. The worker creates `MorselExecution` only for payload execution. A `PendingMorselReads` holds the execution and a `MorselResumePoint` while a read batch is outstanding. Scan and probe both use `DecodeCache` for columns, nested arrays and resolved lists.
+
+A `ReadyCompute` carries a `MorselTask` or an `AggregatePartialTask`. The former owns a per-dispatch `ComputeSnapshot`, the execution, read buffers and a `MorselOperation`. Workers can transfer ready tasks. Issuing an `IssuedCompute` creates a completion obligation. Its ticket travels with the local `ComputeOutput` in the `ComputeResult` returned to the issuing worker.
 
 Each claimed visit holds the right to publish descendants until it retires, publishes new work or transfers to payload execution. This hold moves with pending work when a worker leaves. A separate file grant can be shared by many descendants and remains charged through the last one. Metadata completions rejoin admission so the scheduler can rank them. A failed speculative open releases its grant and leaves a demand retry.
 
@@ -353,7 +345,7 @@ Internal work can move between workers until dispatch. At dispatch a worker issu
 
 Every worker and computation uses the same execution bindings. The execution owns dictionary values, evaluations and masks. Cancellation, failure or input closure seals cache publication before removing entries. A late decode can finish with private values. An input error cannot discard an ordered prefix that already covers LIMIT. Coverage stops at a gap or an unfinished page unless its available rows suffice.
 
-An ordered region retires when the worker commits its batch or explicitly proves the interval empty. Dropping a suspended operation publishes nothing. For ordered UNNEST, a lease that spans multiple pages waits for its delivery position before reading elements. It streams intermediate pages against the shared LIMIT while retaining the original interval. Only its last page retires the interval. This bounds decoded output behind an earlier sibling. A resolvable physical list keeps its cursor across predicate changes. If a residual needs the parent, projection carries that purpose through reads and list resolution. The worker checks the resulting proofs against the current generation before resuming offsets at the last completed page. Page retirement or replay discards the entire physical selection cache, including format-owned entries. A field-free residual can use the row count alone on a non-struct root. The order buffer retains each page, its byte charge and its slice cursor until the last slice leaves. Workers claim slices and debit LIMIT together. A head page covering the remaining LIMIT closes input while its committed slices remain available to any worker. Retiring workers return undispatched work, uncollected aggregate contributions and pending unordered batches to the frontier.
+An ordered region retires when the worker commits its batch or explicitly proves the interval empty. Dropping a suspended operation publishes nothing. For ordered UNNEST, a morsel that spans multiple pages waits for its delivery position before reading elements. It streams intermediate pages against the shared LIMIT while retaining the original interval. Only its last page retires the interval. This bounds decoded output behind an earlier sibling. A resolvable physical list keeps its cursor across predicate changes. If a residual needs the parent, projection carries that purpose through reads and list resolution. The worker checks the resulting proofs against the current generation before resuming offsets at the last completed page. Page retirement or replay discards the entire decode cache, including format-owned entries. A field-free residual can use the row count alone on a non-struct root. The order buffer retains each page, its byte charge and its slice cursor until the last slice leaves. Workers claim slices and debit LIMIT together. A head page covering the remaining LIMIT closes input while its committed slices remain available to any worker. Retiring workers return undispatched work, uncollected aggregate contributions and pending unordered batches to the frontier.
 
 ### Stage 4. Incremental evidence and execution
 
@@ -378,7 +370,7 @@ A format can supply three different guarantees from resident metadata.
   - `FIRST`/`LAST`: wrapped with `(row_ordinal, val)` for commutative merge across out-of-order workers.
   - `GROUP BY`: `DictArray` reserves an explicit `null_code` slot and normalizes `-0.0 → +0.0`; `ExactConstant` key zones answer whole groups in 0 I/O.
 - **Driver 2a (`Probe::Sorted`) Protocol & Compressed Probing**:
-  - `KeyStream::push_keys()` RLE-collapses duplicate probe keys `(unique_key, probe_start, probe_count)` and holds back the trailing run across batch boundaries; tracks global `seek_hint = min(next_unscanned_key)` across all files; persistent `FileCursor`s survive key epochs and emit 4–16 lazy `Lease`s; `SortedProbeOrderMode` bounds overlap waves ($K_{\max}$).
+  - `KeyStream::push_keys()` RLE-collapses duplicate probe keys `(unique_key, probe_start, probe_count)` and holds back the trailing run across batch boundaries; tracks global `seek_hint = min(next_unscanned_key)` across all files; persistent `FileCursor`s survive key epochs; `SortedProbeOrderMode` bounds overlap waves ($K_{\max}$).
   - Explicit `SortOrder { direction, nulls, collation, null_eq, nan_eq }` + null-only zone handling; **`ALP`** excludes patch indices + probes patches on `±0.0` (`ALP` stores `-0.0` in patches!); **`FoR`** clamps keys before subtraction to prevent underflow; **`FSST`** is *not* order-preserving (sparse scalar decode or dense L1 decode to `VarBinView`); **`Dict`/`RunEnd`/`BitPacked`** probe encoded representations directly.
 
 ---
@@ -472,7 +464,7 @@ The table records the design targets. The shipped presets are `CoalesceConfig::{
 | **R6** | **FATAL** | Formats | `with_non_nan_guards` in `vortex-expr/src/stats/rewrite/builtins.rs:281-352` disables **100% of Parquet/ORC float pruning**; truncated strings, `±0.0`, `null_count > 0`, and `MAX` self-pruning corrupt results. | `CompareMode::Float` `falsify` without `NanCount` (`==, <, <=, >, >=` vs non-NaN) + `±0.0` widen; strict 4-part `ExactConstant` for `satisfy`; homogeneous extremal check for `MIN`/`MAX` self-prune. |
 | **R7** | **FATAL** | Formats | Expanding data before `DELETES` corrupts exact zone aggregates; loading all files' deletes OOMs; v2 pos-deletes span many files; eq-deletes are multi-GB anti-joins. | Two-phase `LazyNode::expand()` (`DELETES` metadata first), prune data before `DeleteSource`; pre-loaded `RowSet` or lazy `DeleteSource`; eq-deletes rejected. |
 | **R8** | **FATAL** | Formats *(PostgreSQL prototype removed)* | Postgres 225× sparse TIDs break `COUNT(*)`; `Buffer` pins block `VACUUM`; `ereport(ERROR)` `siglongjmp` skips Rust `Drop`; `LP_REDIRECT` double-counts HOT tuples. | A sparse row space + leaf-only `C_exists`; BRIN `BoundedMin`/`Max`; zero-pin-across-yield unpack under `CurrentResourceOwner` + lazy 18B `ToastRef` + parallel `WorkSource`. |
-| **R9** | **FATAL** | SemiJoin | Overlapping files deadlock `KeyOrdered`; `Scout` resets across epochs; cross-batch dup keys break `FilterOnly`/`WithProbeOrdinal`; 1-key skew blows up `Frontier`. | Separate `Probe::Sorted` driver (`SortedProbe`, alias `SemiJoin`): RLE `KeyStream` (holds trailing run), persistent `FileCursor`, global `seek_hint`, lazy 4–16 `Lease`s, bounded wave `KeyOrdered`. |
+| **R9** | **FATAL** | SemiJoin | Overlapping files deadlock `KeyOrdered`; `Scout` resets across epochs; cross-batch dup keys break `FilterOnly`/`WithProbeOrdinal`; 1-key skew blows up `Frontier`. | Separate `Probe::Sorted` driver (`SortedProbe`, alias `SemiJoin`): RLE `KeyStream` (holds trailing run), persistent `FileCursor`, global `seek_hint`, bounded wave `KeyOrdered`. |
 | **R10** | **FATAL** | SemiJoin | `search_sorted` hardcodes `ASC+NULLS FIRST`; ALP stores `-0.0` in patches & dummy fill at patch slots; FoR subtracts without clamping; FSST isn't order-preserving! | Explicit `SortOrder` + null-only zone handling; ALP patch exclusion & `±0.0` patch probe; FoR range clamp; FSST sparse scalar or dense L1 decode to `VarBinView`. |
 | **R11** | **FATAL** | Host Export | Mixed `ChunkedArray` inside `StructArray` hard-crashes `vortex-cuda` (`No CUDA kernel for encoding vortex.chunked`) & disables DuckDB `ReusableDict`. | `Chunking::Aligned`: local union of projected columns' chunk cuts within each macro-morsel eliminates nested `ChunkedArray`s. |
 | **R12** | **FATAL** | Wide / IR | `try_join_all` polls $O(C^2)$; `vortex-scan/src/plan/optimize/mod.rs` forces 5,000 `VTable` plans in $O(C^2)$ restarts; eager `FileStatistics`; FlatBuffers limits; 5,000 CUDA streams. | Concrete `enum Plan` (no VTables), lazy `FieldTable` ($O(K)$), single-alloc `ReadBatch` ($O(1)$ wake), raised FlatBuffers limits, bounded CUDA stream pool. |
@@ -483,7 +475,7 @@ The table records the design targets. The shipped presets are `CoalesceConfig::{
 | **R17** | **HIGH** | Formats | ORC 10K strides land mid-256 KiB compression block; sequential `StripeFooter → IndexStreams → Data` adds extra S3 RTTs. | 1-RTT coalesced `StripeFooter + IndexStreams`; extend stride span by `(+ blockSize + 3)` and cache decompressed blocks by `(ObjectId, stream_id, block_off)`. |
 | **R18** | **HIGH** | Formats | Parquet chunks switch dict→plain mid-chunk; mapping Parquet `DELTA_BINARY_PACKED` onto FastLanes `DeltaArray` is structurally wrong. | Lower Parquet to `Plan::Dict` only when `encoding_stats` proves 100% dict; eagerly decode `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`, `INT96`, BE-Decimal, nullable `PLAIN`. |
 | **R19** | **MEDIUM** | I/O | `IoScheduler::Demand::seeds` FIFO lets prefetches starve Pioneer; `Instant::now()` inside core breaks deterministic tests. | Key `Demand::seeds` by `(Priority::{Pioneer, Demand, Prefetch}, seq)`; keep clocks out of the core (explicit host timestamps, declarative `ObjectLatencyProfile`s; `Worker::poll`/`step` take no time argument); reuse `CoalesceConfig` + `IoLimits`. |
-| **R20** | **MEDIUM** | State/RAII | Loose `bool`+`Option` flags hide illegal coroutine transitions; dropping `Worker` mid-lease leaks permits & hangs `RowOrdered`. | Enforce explicit `enum` state machines (`MorselState`, `ListReadState`, `SortedProbeState`, `MergeState`); `Worker::Drop` frees permits, `FlightTable` waiters, `IoScope`, and `Lease`s. |
+| **R20** | **MEDIUM** | State/RAII | Loose `bool`+`Option` flags hide illegal coroutine transitions; dropping `Worker` mid-morsel leaks permits & hangs `RowOrdered`. | Enforce explicit `enum` state machines (`MorselResumePoint`, `WorkerTask`, `SortedProbeState`, `MergeState`); `Worker::Drop` frees permits, `FlightTable` waiters, `IoScope`, and `Morsel`s. |
 
 ---
 
@@ -508,7 +500,7 @@ scandal/
 │   │       ├── budget/             # SegmentBudget (Pioneer, Detach-on-Retain), SegmentCache, S3FifoCache
 │   │       ├── runtime/            # ScanRuntime: shared scheduler, block cache, I/O router
 │   │       ├── sync/               # FlightTable, Waiter, OrderBuffer, SpanGuard
-│   │       ├── morsel/             # MorselRunner, MorselState / ListReadState, ColumnCache, ListPack
+│   │       ├── morsel/             # CanonicalSlots, ColumnCache, ConjunctEwmaTable
 │   │       ├── scan/               # Driver 1: Scan, Frontier, Worker, steal, agg / group_by / unnest emits
 │   │       ├── probe/              # Driver 2: sorted/ (SortedProbe, alias SemiJoin) and random/ (Probe, ProbeRouter)
 │   │       ├── merge/              # Driver 3: Merge (K-way LoserTree + disjoint pass-through, Combine)

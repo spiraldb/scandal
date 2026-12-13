@@ -30,8 +30,8 @@ pub(super) use participation::Registration;
 pub use participation::ScanParticipant;
 mod plan;
 mod segments;
-pub(in crate::scan) use segments::DeliveryBatch;
-use segments::SegmentDelivery;
+pub(in crate::scan) use segments::OrderedBatch;
+use segments::OutputSegmentBuffer;
 mod work;
 pub use builder::ScanBuilder;
 pub use options::{EvidencePolicy, ScanOptions};
@@ -79,14 +79,14 @@ pub(super) enum OutputControl {
         remaining: Option<Arc<AtomicU64>>,
     },
     RowOrdered {
-        buffer: Arc<OrderBuffer<DeliveryBatch>>,
-        segments: Option<Arc<SegmentDelivery>>,
+        buffer: Arc<OrderBuffer<OrderedBatch>>,
+        segments: Option<Arc<OutputSegmentBuffer>>,
         reverse_row_count: Option<u64>,
     },
 }
 
 impl OutputControl {
-    pub(super) fn segments(&self) -> Option<&Arc<SegmentDelivery>> {
+    pub(super) fn segments(&self) -> Option<&Arc<OutputSegmentBuffer>> {
         match self {
             Self::RowOrdered { segments, .. } => segments.as_ref(),
             Self::Unordered { .. } => None,
@@ -94,7 +94,7 @@ impl OutputControl {
     }
 
     #[inline]
-    pub(crate) fn order_buffer(&self) -> Option<&Arc<OrderBuffer<DeliveryBatch>>> {
+    pub(crate) fn order_buffer(&self) -> Option<&Arc<OrderBuffer<OrderedBatch>>> {
         match self {
             Self::RowOrdered { buffer, .. } => Some(buffer),
             Self::Unordered { .. } => None,
@@ -421,7 +421,7 @@ impl Scan {
     /// This queue snapshot excludes private worker state and host computations.
     /// Drive participating workers to completion before collecting results.
     #[must_use]
-    pub fn is_exhausted(&self) -> bool {
+    pub fn shared_work_exhausted(&self) -> bool {
         self.is_cancelled()
             || (self.work.steal_pool.total_len() == 0
                 && self.work.frontier.is_exhausted()

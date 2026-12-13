@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use super::SegmentDelivery;
+use super::OutputSegmentBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
@@ -222,11 +222,11 @@ impl ScanBuilder {
     /// returning batches to a host that needs global delivery order.
     /// Bound segment sizes to the consumer's working set and apply LIMIT after
     /// the segment operation. A scan-level limit could truncate its input.
-    pub fn start_segments(
+    pub fn start_segmented_output(
         self,
-        counts: impl DoubleEndedIterator<Item = u64>,
+        physical_row_counts: impl DoubleEndedIterator<Item = u64>,
     ) -> VortexResult<Scan> {
-        self.bind().start_segments(counts)
+        self.bind().start_segmented_output(physical_row_counts)
     }
 
     /// Deliver scalar reductions as a pull stream of one-row partial state
@@ -304,7 +304,10 @@ impl ScanBuilder {
 }
 
 impl BoundScan {
-    fn start_segments(self, counts: impl DoubleEndedIterator<Item = u64>) -> VortexResult<Scan> {
+    fn start_segmented_output(
+        self,
+        physical_row_counts: impl DoubleEndedIterator<Item = u64>,
+    ) -> VortexResult<Scan> {
         vortex_ensure!(
             self.shape.requested_limit.is_none()
                 && !self.request.blueprint().is_reduction()
@@ -328,16 +331,21 @@ impl BoundScan {
             );
             Ok(end)
         };
-        let ends: Vec<u64> = if self.shape.order_mode == OrderMode::Reverse {
-            counts.rev().map(&mut add).collect::<VortexResult<_>>()?
+        let delivery_row_ends: Vec<u64> = if self.shape.order_mode == OrderMode::Reverse {
+            physical_row_counts
+                .rev()
+                .map(&mut add)
+                .collect::<VortexResult<_>>()?
         } else {
-            counts.map(&mut add).collect::<VortexResult<_>>()?
+            physical_row_counts
+                .map(&mut add)
+                .collect::<VortexResult<_>>()?
         };
         vortex_ensure!(
             end == total,
             "output segments cover {end} physical rows, expected {total}"
         );
-        Ok(self.seed(Some(ends.into()), None))
+        Ok(self.seed(Some(delivery_row_ends.into()), None))
     }
 
     /// Publish mergeable partial states in windows of at most the supplied size.
@@ -350,7 +358,11 @@ impl BoundScan {
         Ok(self.seed(None, Some(partials)))
     }
 
-    fn seed(self, segment_ends: Option<Arc<[u64]>>, partials: Option<Arc<PartialWindow>>) -> Scan {
+    fn seed(
+        self,
+        delivery_row_ends: Option<Arc<[u64]>>,
+        partials: Option<Arc<PartialWindow>>,
+    ) -> Scan {
         let Self {
             shape,
             request,
@@ -359,7 +371,7 @@ impl BoundScan {
         } = self;
         let reduction = request.blueprint().is_reduction();
         let file_limit = config.options.max_scan_lazy_scouts;
-        let output = OutputControl::new(&shape, reduction, &scheduler, segment_ends);
+        let output = OutputControl::new(&shape, reduction, &scheduler, delivery_row_ends);
         let frontier = shape.frontier(&request, config.index.take(), &output, file_limit);
         let mut work = Work::configured(frontier, request, scheduler, output, config);
         work.partials = partials;
@@ -378,7 +390,7 @@ impl OutputControl {
         shape: &ScanShape,
         is_reduction: bool,
         scheduler: &IoScheduler,
-        segment_ends: Option<Arc<[u64]>>,
+        delivery_row_ends: Option<Arc<[u64]>>,
     ) -> Self {
         let total_rows = shape.root.row_count();
         let order_mode = shape.order_mode;
@@ -400,8 +412,11 @@ impl OutputControl {
             }
             Self::RowOrdered {
                 buffer: Arc::new(buffer),
-                segments: segment_ends.map(|ends| {
-                    Arc::new(SegmentDelivery::new(ends, order_mode == OrderMode::Reverse))
+                segments: delivery_row_ends.map(|delivery_row_ends| {
+                    Arc::new(OutputSegmentBuffer::new(
+                        delivery_row_ends,
+                        order_mode == OrderMode::Reverse,
+                    ))
                 }),
                 reverse_row_count: (order_mode == OrderMode::Reverse).then_some(total_rows),
             }

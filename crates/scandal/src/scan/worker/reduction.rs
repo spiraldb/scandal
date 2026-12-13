@@ -27,7 +27,7 @@ impl Worker {
                 whole = RowSet::from_range(0..total_rows);
                 &whole
             };
-            let decision = progress.finish(bounds, rows, &mut subtree.conjunct_satisfaction);
+            let decision = progress.finish(bounds, rows, &mut subtree.satisfaction_by_slot);
             self.record_evidence(&decision, self.planner.request.blueprint().is_aggregate());
             if decision.candidate_rows.is_empty() {
                 self.shared
@@ -35,7 +35,7 @@ impl Worker {
                     .mark_pruned(subtree.subtree_context.row_placement.delivery());
                 return Ok(false);
             }
-            // Earlier leases may still have reads pending. A selected
+            // Earlier morsels may still have reads pending. A selected
             // reduction must not overtake an order-sensitive aggregate.
             if let Some(reduction) =
                 self.fold_region(subtree, evidence.as_ref(), bounds, &decision)?

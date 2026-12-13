@@ -227,7 +227,7 @@ impl Worker {
             recheck: false,
         };
         for slot in &mut self.slots {
-            let PipelineSlot::PendingEvidence { pending, .. } = slot else {
+            let WorkerTask::PendingEvidence { pending, .. } = slot else {
                 continue;
             };
             match pending {
@@ -236,10 +236,12 @@ impl Worker {
                         alt.consider(&mut idle, &mut subtree.subtree_context);
                     }
                 }
-                PendingEvidence::Fields { tasks, state, .. } => {
+                PendingEvidence::Fields {
+                    tasks, execution, ..
+                } => {
                     for task in tasks {
                         if let Some(alt) = &task.task.alternative {
-                            alt.consider(&mut idle, &mut state.lease.subtree_context);
+                            alt.consider(&mut idle, &mut execution.morsel.subtree_context);
                         }
                     }
                 }

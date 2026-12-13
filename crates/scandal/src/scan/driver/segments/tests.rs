@@ -7,13 +7,13 @@ use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::{Chunked, PrimitiveArray};
 use vortex_array::{ArrayRef, IntoArray};
 
-use super::{DeliveryBatch, SegmentDelivery};
+use super::{OrderedBatch, OutputSegmentBuffer};
 use crate::plan::RowSet;
 use crate::sync::{OrderBuffer, OrderedStep};
 
 #[test]
 fn filtered_fragments_survive_a_gap_and_an_empty_span_through_eof() {
-    let delivery = SegmentDelivery::new(Arc::from([8, 12, 16, 20]), false);
+    let delivery = OutputSegmentBuffer::new(Arc::from([8, 12, 16, 20]), false);
     let buffer = OrderBuffer::new(20, None);
     let left = PrimitiveArray::from_iter(1_i64..3).into_array();
     let right = PrimitiveArray::from_iter(4_i64..5).into_array();
@@ -48,7 +48,7 @@ fn filtered_fragments_survive_a_gap_and_an_empty_span_through_eof() {
 
 #[test]
 fn empty_tail_wakes_at_the_boundary_without_a_following_batch() {
-    let delivery = SegmentDelivery::new(Arc::from([4, 8, 12, 16]), false);
+    let delivery = OutputSegmentBuffer::new(Arc::from([4, 8, 12, 16]), false);
     let buffer = OrderBuffer::new(16, None);
     let only = PrimitiveArray::from_iter(0_i64..1).into_array();
     buffer.guard(0..2).emit(1, only.clone().into());
@@ -75,8 +75,8 @@ fn empty_tail_wakes_at_the_boundary_without_a_following_batch() {
 }
 
 struct PollOnWake {
-    delivery: Arc<SegmentDelivery>,
-    buffer: OrderBuffer<DeliveryBatch>,
+    delivery: Arc<OutputSegmentBuffer>,
+    buffer: OrderBuffer<OrderedBatch>,
     polled: AtomicBool,
 }
 
@@ -93,7 +93,7 @@ impl Wake for PollOnWake {
 
 #[test]
 fn draining_a_partial_segment_allows_reentrant_poll_and_cancellation() {
-    let delivery = Arc::new(SegmentDelivery::new(Arc::from([10]), false));
+    let delivery = Arc::new(OutputSegmentBuffer::new(Arc::from([10]), false));
     let buffer = OrderBuffer::new(10, None).with_reorder_ceiling_bytes(1);
     buffer
         .guard(0..5)
@@ -122,7 +122,7 @@ fn draining_a_partial_segment_allows_reentrant_poll_and_cancellation() {
 
 #[test]
 fn workers_cannot_steal_fragments_from_each_others_segments() {
-    let delivery = SegmentDelivery::new((1..=64).map(|i| i * 3).collect(), false);
+    let delivery = OutputSegmentBuffer::new((1..=64).map(|i| i * 3).collect(), false);
     let buffer = OrderBuffer::new(192, None);
     for i in (0..192).rev() {
         if i % 3 == 2 {
@@ -162,7 +162,7 @@ fn workers_cannot_steal_fragments_from_each_others_segments() {
 
 #[test]
 fn sparse_batch_crossing_a_boundary_is_ambiguous() {
-    let delivery = SegmentDelivery::new(Arc::from([3, 6]), false);
+    let delivery = OutputSegmentBuffer::new(Arc::from([3, 6]), false);
     let buffer = OrderBuffer::new(6, None);
     buffer
         .guard(0..2)
@@ -175,12 +175,12 @@ fn sparse_batch_crossing_a_boundary_is_ambiguous() {
 
 #[test]
 fn the_selection_stays_charged_until_the_last_cut_or_cancellation() {
-    let delivery = SegmentDelivery::new(Arc::from([128, 256]), false);
+    let delivery = OutputSegmentBuffer::new(Arc::from([128, 256]), false);
     let buffer = OrderBuffer::new(256, None);
     let indices: Arc<[u64]> = (0..256).step_by(2).collect();
     let retained = size_of_val(indices.as_ref());
     let array = PrimitiveArray::from_iter(0..128).into_array();
-    let payload = DeliveryBatch::Selected(array, Box::new(RowSet::Indices(indices)));
+    let payload = OrderedBatch::Selected(array, Box::new(RowSet::Indices(indices)));
     buffer.guard(0..256).emit(128, payload);
     assert!(buffer.buffered_bytes() >= retained);
     assert!(matches!(

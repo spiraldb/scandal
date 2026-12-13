@@ -18,9 +18,9 @@ use crate::compile::Blueprint;
 use crate::io::IoRequest;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{EvalCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
-use crate::scan::Lease;
+use crate::scan::Morsel;
 use crate::scan::compute::{
-    LeaseBindings, LeaseRuntime, LeaseState, decode_plan_with_masks, resolve_ready_lists,
+    ComputeBindings, ComputeSnapshot, MorselExecution, decode_plan_with_masks, resolve_ready_lists,
 };
 use crate::scan::worker::WORKER_SESSION;
 
@@ -96,26 +96,41 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
         vec![leaf(packed), shredded, leaf(views)],
     )?;
     let masks = FieldMaskOps::from_field_indices(plan.dtype(), &[0]);
-    let runtime = LeaseRuntime {
-        bindings: Arc::new(LeaseBindings {
+    let snapshot = ComputeSnapshot {
+        bindings: Arc::new(ComputeBindings {
             blueprint: Arc::new(Blueprint::project_all(plan.dtype(), None)),
             ewma: Arc::new(ConjunctEwmaTable::new()),
             dictionaries: Default::default(),
             row_idx_offset: 0,
-            segment_ends: None,
+            delivery_row_ends: None,
             session: WORKER_SESSION.clone(),
         }),
         conjunct_dyn_gens: None,
     };
     let rows = RowSet::from_range(0..7);
-    let lease = Lease::new(0..7, rows.clone(), Arc::clone(&plan));
-    let mut state = LeaseState::new(lease, Default::default());
-    let bufs = ReadBuffers::empty();
+    let morsel = Morsel::new(0..7, rows.clone(), Arc::clone(&plan));
+    let mut execution = MorselExecution::new(morsel, Default::default());
+    let buffers = ReadBuffers::empty();
     resolve_ready_lists(
-        &mut state, &runtime, &plan, &rows, &masks, false, &bufs, &mut ctx,
+        &mut execution,
+        &snapshot,
+        &plan,
+        &rows,
+        &masks,
+        false,
+        &buffers,
+        &mut ctx,
     )?;
     let result = decode_plan_with_masks(
-        &mut state, &runtime, &plan, &rows, &bufs, &masks, false, false, &mut ctx,
+        &mut execution,
+        &snapshot,
+        &plan,
+        &rows,
+        &buffers,
+        &masks,
+        false,
+        false,
+        &mut ctx,
     )?;
     let chunks = result.as_opt::<Chunked>().expect("three partitions");
     let list = chunks.chunk(0).as_opt::<List>().expect("packed list");

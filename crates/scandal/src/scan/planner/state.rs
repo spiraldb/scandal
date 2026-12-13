@@ -168,12 +168,12 @@ impl Planner {
     pub(in crate::scan) fn lazy_scan_query(
         &mut self,
         lazy_dtype: &DType,
-        conjunct_satisfaction: &[ConjunctSatisfaction],
+        satisfaction_by_slot: &[ConjunctSatisfaction],
         has_row_restriction: bool,
         demand: &AggregateDemand,
     ) -> Region {
         let has_row_restriction = has_row_restriction
-            || conjunct_satisfaction
+            || satisfaction_by_slot
                 .iter()
                 .any(|proof| matches!(proof, ConjunctSatisfaction::Partial(_)));
         let cur_gens = if self.has_any_dynamic_conjunct() {
@@ -184,7 +184,7 @@ impl Planner {
         let residuals = self
             .request
             .blueprint()
-            .residuals(conjunct_satisfaction)
+            .residuals(satisfaction_by_slot)
             .snapshot(&cur_gens);
         let (dtype, generations, base) = self.cached_lazy_query.get_or_insert_with(|| {
             (

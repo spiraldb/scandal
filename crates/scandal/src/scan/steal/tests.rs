@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::task::{Wake, Waker};
 
-use super::{Charge, DequeSummary, MIN_PENDING_BYTES, StealPool, StealableSlot, Totals};
+use super::{Charge, DequeSummary, MIN_PENDING_BYTES, StealPool, StealableTask, Totals};
 
 fn rescan(charges: &[Charge]) -> DequeSummary {
     let mut summary = DequeSummary::default();
@@ -50,7 +50,7 @@ fn owner_pops_peer_thefts_and_handoffs_match_fifo_rescan() {
     let mut slots = Vec::new();
     for wave in 0..16 {
         for est_bytes in [usize::MAX, wave, 0, 1000] {
-            owner.push_back(StealableSlot::BenchDummy { est_bytes });
+            owner.push_back(StealableTask::BenchDummy { est_bytes });
             slots.push(Charge::Emit(est_bytes));
             assert_eq!(owner.summary(), rescan(&slots));
         }
@@ -77,7 +77,7 @@ fn idle_probe_recovers_missed_work_without_another_notification() {
     let workers: Vec<_> = (0..9).map(|_| pool.register()).collect();
     let thief = &workers[0];
     let victim = &workers[8];
-    victim.push_back(StealableSlot::BenchDummy { est_bytes: 17 });
+    victim.push_back(StealableTask::BenchDummy { est_bytes: 17 });
     let epoch = pool.epoch();
     let mut hint = 0;
 
@@ -117,7 +117,7 @@ fn final_steal_can_wake_a_retiring_worker() {
     let pool = StealPool::new(false, None);
     let owner = pool.register();
     let peer = pool.register();
-    owner.push_back(StealableSlot::BenchDummy { est_bytes: 1 });
+    owner.push_back(StealableTask::BenchDummy { est_bytes: 1 });
     let waiter = pool.waiter_at(pool.epoch());
     let _subscription = waiter
         .register_scoped(Waker::from(Arc::new(RetireOnWake(pool.clone()))))

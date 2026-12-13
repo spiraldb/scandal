@@ -7,12 +7,12 @@ use std::sync::Arc;
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 
-use super::{ComputeOutcome, ComputeTask, Computed, LeaseBindings, ReadyCompute};
+use super::{ComputeBindings, ComputeOutcome, ComputeOutput, ComputeTask, ReadyCompute};
 use crate::scan::agg::{AggregateBatch, PartialCursor, PartialWindow, ScanAggState};
 use crate::scan::frontier::FilePermit;
 
-pub(in crate::scan) struct PartialWork {
-    pub(super) bindings: Arc<LeaseBindings>,
+pub(in crate::scan) struct AggregatePartialTask {
+    pub(super) bindings: Arc<ComputeBindings>,
     window: Arc<PartialWindow>,
     cursor: PartialCursor,
     // Advisory scheduler charge. Slices may share their backing allocation
@@ -23,9 +23,9 @@ pub(in crate::scan) struct PartialWork {
 }
 
 impl ReadyCompute {
-    pub(in crate::scan) fn partial(
+    pub(in crate::scan) fn aggregate_partial(
         row_start: u64,
-        bindings: Arc<LeaseBindings>,
+        bindings: Arc<ComputeBindings>,
         window: Arc<PartialWindow>,
         batch: AggregateBatch,
         file_permit: Option<Arc<FilePermit>>,
@@ -40,7 +40,7 @@ impl ReadyCompute {
         let state = ScanAggState::try_new(bindings.blueprint.aggregates())?;
         Ok(Self::resume(
             row_start,
-            Box::new(PartialWork {
+            Box::new(AggregatePartialTask {
                 bindings,
                 window,
                 cursor: PartialCursor::new(batch),
@@ -51,25 +51,25 @@ impl ReadyCompute {
         ))
     }
 
-    fn resume(row_start: u64, partial: Box<PartialWork>) -> (Self, usize) {
+    fn resume(row_start: u64, partial: Box<AggregatePartialTask>) -> (Self, usize) {
         let bytes = partial.input_bytes;
         (
             Self {
                 unlocks_io: false,
                 row_start,
-                inner: ComputeTask::Partial(partial),
+                task: ComputeTask::AggregatePartial(partial),
             },
             bytes,
         )
     }
 }
 
-impl PartialWork {
+impl AggregatePartialTask {
     pub(super) fn execute(
         mut self: Box<Self>,
         row_start: u64,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Computed> {
+    ) -> VortexResult<ComputeOutput> {
         let more = self.cursor.advance(
             &mut self.state,
             self.bindings.blueprint.aggregates(),
@@ -82,9 +82,9 @@ impl PartialWork {
         } else {
             (self.file_permit, None)
         };
-        Ok(Computed {
+        Ok(ComputeOutput {
             file_permit,
-            outcome: Box::new(ComputeOutcome::Partial { batch, next }),
+            outcome: Box::new(ComputeOutcome::AggregatePartial { batch, next }),
         })
     }
 }

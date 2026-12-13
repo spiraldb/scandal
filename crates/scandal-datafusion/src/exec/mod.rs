@@ -796,9 +796,11 @@ impl ScandalExec {
             builder = builder.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
         }
         let scan = match self.traversal.segment_rows() {
-            Some(counts) if !open_dyn.always_false && !self.table.plan().is_proven_empty() => {
+            Some(physical_row_counts)
+                if !open_dyn.always_false && !self.table.plan().is_proven_empty() =>
+            {
                 builder
-                    .start_segments(counts.iter().copied())
+                    .start_segmented_output(physical_row_counts.iter().copied())
                     .map_err(vortex_to_df_err)?
             }
             _ => builder.start(),
