@@ -40,7 +40,9 @@ impl DeferredCacheDrops {
 
     pub(super) fn entry(&mut self, removed: Option<DemandEntry>) {
         if let Some(entry) = removed
-            && let EntryState::Held { buffer, _permit } = entry.state
+            && let EntryState::Held {
+                buffer, _permit, ..
+            } = entry.state
         {
             self.0.push((buffer, _permit));
         }
@@ -64,6 +66,8 @@ pub(super) enum EntryState {
     InFlight,
     /// Previously fetched via coalescing (`Announce`/`Prefetch`); detached slice retained until consumed or scope-dropped (`R4`, `S9`).
     Held {
+        // Capture declared alignment outside the lock, including for devices.
+        alignment: Alignment,
         buffer: BufferHandle,
         _permit: Option<CachedPermit>,
     },
@@ -502,7 +506,7 @@ impl Demand {
         let mut speculative_span = false;
         for &m in members {
             if let Some(m_entry) = self.entries.get_mut(&m) {
-                speculative_span |= members.len() > 1 && !m_entry.has_required_seed();
+                speculative_span |= !m_entry.has_required_seed();
                 if let EntryState::Wanted {
                     seed_key: Some(ticket),
                 } = m_entry.state

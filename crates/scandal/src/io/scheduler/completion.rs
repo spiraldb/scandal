@@ -234,7 +234,6 @@ impl IoScheduler {
                 // must run alone, so its next result is terminal.
                 if !conflict
                     && group.speculative_span
-                    && key.0 != group.physical_read
                     && let Some(priority) = deliveries.isolate_required(
                         group.physical_read,
                         result.is_ok().then_some(len),

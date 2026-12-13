@@ -600,42 +600,66 @@ mod tests {
 
     #[test]
     fn weak_device_buffer_requires_an_aligned_fetch_without_host_copy() -> VortexResult<()> {
-        let copies = Arc::new(AtomicUsize::new(0));
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let obj = scheduler.register(ObjectSpec::nvme("device-alignment.bin", Some(8)));
-        let scope = scheduler.scope();
-        let mut session = scope.session();
-        let device = DeviceId(0);
-        let placement = MemoryPlacement::Device(device);
-        let weak = ReadTarget::new(obj, ByteRead::range(0, 8));
-        let strong = IoRequest::new(weak, IoIntent::Fetch(Priority::Demand))
-            .with_placement(placement)
-            .with_alignment(Alignment::of::<u64>());
-        let handle = BufferHandle::new_device(MockDeviceBuffer::new(
-            device,
-            vec![42; 8],
-            Alignment::of::<u8>(),
-            Arc::clone(&copies),
-        ));
-        let mut carried =
-            ReadBuffers::from_placed_entries(vec![((weak, placement), handle.clone())]);
-        assert!(carried.get_request(&strong).is_none());
-        assert!(!carried.satisfies_request(&strong));
-        assert!(!carried.ensure_subrange_entry(&strong));
+        for (cached, failed) in [(true, false), (false, false), (false, true)] {
+            let copies = Arc::new(AtomicUsize::new(0));
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+            let obj = scheduler.register(ObjectSpec::nvme("device-alignment.bin", Some(8)));
+            let scope = scheduler.scope();
+            let mut session = scope.session();
+            let device = DeviceId(0);
+            let placement = MemoryPlacement::Device(device);
+            let weak = ReadTarget::new(obj, ByteRead::range(0, 8));
+            let strong = IoRequest::new(weak, IoIntent::Fetch(Priority::Demand))
+                .with_placement(placement)
+                .with_alignment(Alignment::new(128));
+            let handle = BufferHandle::new_device(MockDeviceBuffer::new(
+                device,
+                vec![42; 8],
+                Alignment::of::<u8>(),
+                Arc::clone(&copies),
+            ));
+            let mut carried =
+                ReadBuffers::from_placed_entries(vec![((weak, placement), handle.clone())]);
+            assert!(carried.get_request(&strong).is_none());
+            assert!(!carried.satisfies_request(&strong));
+            assert!(!carried.ensure_subrange_entry(&strong));
 
-        session.submit_placed(weak, IoIntent::Prefetch, placement);
-        scope.flush(&mut session);
-        let mut reads = Vec::new();
-        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
-        scheduler.complete(reads[0].id, Ok(ReadResult::new(handle, None)));
-        session.submit_placed(strong.target, strong.intent, placement);
-        scope.flush(&mut session);
-        let mut done = Vec::new();
-        assert_eq!(session.poll_completions(&mut done), 1);
-        let buffer = done[0].result.as_ref().map_err(|e| vortex_err!("{e}"))?;
-        assert!(buffer.is_on_device());
-        assert!(buffer.is_aligned_to(strong.alignment()));
-        assert_eq!(copies.load(Ordering::Acquire), 0);
+            session.submit_placed(weak, IoIntent::Prefetch, placement);
+            scope.flush(&mut session);
+            let mut reads = Vec::new();
+            assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+            if cached {
+                scheduler.complete(reads[0].id, Ok(ReadResult::new(handle.clone(), None)));
+            }
+            session.submit_placed(strong.target, strong.intent, placement);
+            scope.flush(&mut session);
+            if !cached {
+                scheduler.complete(
+                    reads[0].id,
+                    if failed {
+                        Err(Arc::new(vortex_err!("prefetch failed")))
+                    } else {
+                        Ok(ReadResult::new(handle, None))
+                    },
+                );
+            }
+            let mut done = Vec::new();
+            assert_eq!(session.poll_completions(&mut done), 0);
+            assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+            assert_eq!(reads[1].priority, Priority::Demand);
+            assert_eq!(reads[1].read.alignment(), strong.alignment());
+            let aligned =
+                MockDeviceBuffer::new(device, vec![42; 8], strong.alignment(), Arc::clone(&copies));
+            scheduler.complete(
+                reads[1].id,
+                Ok(ReadResult::new(BufferHandle::new_device(aligned), None)),
+            );
+            assert_eq!(session.poll_completions(&mut done), 1);
+            let buffer = done[0].result.as_ref().map_err(|e| vortex_err!("{e}"))?;
+            assert!(buffer.is_on_device());
+            assert!(buffer.is_aligned_to(strong.alignment()));
+            assert_eq!(copies.load(Ordering::Acquire), 0);
+        }
         Ok(())
     }
 

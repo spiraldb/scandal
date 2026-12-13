@@ -13,7 +13,7 @@ use crate::io::types::{
 
 use super::super::demand::{Demand, DemandKey, EntryState, InFlightGroup};
 use super::super::reservation::{ReadCharge, ReadReservation};
-use super::super::seeds::Ticket;
+use super::super::seeds::{Pass, Ticket};
 use super::super::{IoScheduler, ObjectShard};
 
 #[derive(Clone, Copy)]
@@ -67,6 +67,7 @@ impl ReadOffer {
         demand: &mut Demand,
         session: Option<SessionId>,
         remaining: Option<usize>,
+        pass: Pass,
         after: Option<Ticket>,
         coalesce: Option<CoalesceConfig>,
         scheduler: &IoScheduler,
@@ -74,8 +75,8 @@ impl ReadOffer {
         let ((priority, sequence), key) = match session {
             Some(id) => demand
                 .seeds
-                .first_matching(after, |key| demand.entries[&key].seeds_for(id)),
-            None => demand.seeds.fitting(after, remaining),
+                .first_matching(pass, after, |key| demand.entries[&key].seeds_for(id)),
+            None => demand.seeds.fitting(pass, after, remaining),
         }?;
         let (read, placement) = key;
         let limit = if priority == Priority::Pioneer {

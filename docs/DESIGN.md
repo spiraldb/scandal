@@ -200,8 +200,8 @@ Abridged from `scan/driver.rs`, `scan/worker/mod.rs`, `scan/compute/mod.rs`, `pr
 ```rust
 pub struct Waiter { /* epoch-checked */ }
 impl Waiter {
-    /// Registers host `Waker`; returns `true` immediately if state already advanced since creation.
-    pub fn register(&self, waker: Waker) -> bool;
+    /// Hold the registration while suspended. None means the epoch advanced.
+    pub fn register_scoped(&self, waker: Waker) -> Option<WaitRegistration>;
 }
 
 // --- Driver 1: Scan (ordinal 0..N frontier, DynamicFilter) ---

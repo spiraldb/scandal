@@ -1,5 +1,6 @@
 //! Physical read formation (`IoScheduler::take_reads`), budget reservation, and coalescing fallback.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -64,11 +65,15 @@ impl IoScheduler {
         let mut restored = false;
         let mut waiting_for_memory = false;
         let memory = self.budget().map(crate::budget::SegmentBudget::waiter);
-        let mut candidates = self.ready.candidates().into_iter();
+        let mut candidates = self.ready.candidates();
+        let mut invalidated = BTreeSet::new();
         while out.len() - start_len < max && self.in_flight_reads() < self.limits.concurrency {
-            let Some((object, sub_idx)) = candidates.next() else {
+            let Some((pass, (object, sub_idx))) = candidates.next() else {
                 break;
             };
+            if invalidated.contains(&(object, sub_idx)) {
+                continue;
+            }
             let Some(shard) = self.shard(object) else {
                 continue;
             };
@@ -97,6 +102,7 @@ impl IoScheduler {
                     &mut demand,
                     session_filter,
                     remaining,
+                    pass,
                     after,
                     shard.spec.coalesce,
                     self,
@@ -105,7 +111,7 @@ impl IoScheduler {
                     break;
                 };
                 if turn == 0 {
-                    self.ready.attempted((object, sub_idx));
+                    self.ready.attempted(pass, (object, sub_idx));
                 }
                 // Idle progress credit exists only to unblock a consumer.
                 // No future completion can make this hint fit the window.
@@ -122,6 +128,10 @@ impl IoScheduler {
                     let decision = offer.fund(self, budget);
                     demand = stripe.demand.lock();
                     if !offer.valid(&demand, session_filter) {
+                        // A callback changed the dependencies of this offer.
+                        // Reprice on the next drain before dispatching a
+                        // speculative neighbor in the ordinary pass.
+                        invalidated.insert((object, sub_idx));
                         restored |= offer.seed.restore(&mut demand);
                         if let Admission::Funded(charge) = decision {
                             refund = Some(charge);

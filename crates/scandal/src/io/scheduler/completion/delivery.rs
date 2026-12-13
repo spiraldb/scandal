@@ -47,7 +47,10 @@ impl Deliveries {
             }
             _ => true,
         });
-        if covered {
+        // Joining the exact requested transfer makes its error terminal.
+        // A device subscriber requiring a stronger alignment never joined
+        // a usable transfer, even if the byte ranges happen to be identical.
+        if covered || key.0 == physical {
             let compatible = |fetch: &FetchWaiter| {
                 physical.preserves_alignment(key.0.with_alignment(fetch.alignment))
             };

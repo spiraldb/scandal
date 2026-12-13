@@ -3,60 +3,35 @@
 //! Lock order is demand then directory. Iteration releases the directory
 //! before entering demand or calling out to the host.
 
-use smallvec::SmallVec;
-use std::collections::BTreeSet;
-use std::ops::Bound::{Excluded, Unbounded};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 
+use super::seeds::Pass;
 use super::{Demand, IoScheduler, ObjectId, ObjectShard};
-
-#[derive(Clone, Copy)]
-enum Class {
-    Pioneer,
-    Ordinary,
-}
 
 type Key = (ObjectId, usize);
 
-/// The directory holds no object references. Its next position survives
-/// even when a shared object slot temporarily parks every stripe.
-#[derive(Default)]
-struct Ring {
-    members: BTreeSet<Key>,
-    next: Option<Key>,
+#[derive(Clone, Copy)]
+struct Position {
+    age: [u64; 2],
+    // A full object parks its stripes without losing their place.
+    active: bool,
+    pioneer: bool,
 }
 
-impl Ring {
-    fn insert(&mut self, key: Key) {
-        self.members.insert(key);
-        self.next.get_or_insert(key);
-    }
-
-    fn snapshot(&self, out: &mut SmallVec<[Key; 8]>) {
-        if let Some(start) = self.next {
-            out.extend(self.members.range(start..).copied());
-            out.extend(self.members.range(..start).copied());
-        }
-    }
-
-    fn attempted(&mut self, key: Key) {
-        if self.members.contains(&key) {
-            self.next = self
-                .members
-                .range((Excluded(key), Unbounded))
-                .next()
-                .or_else(|| self.members.first())
-                .copied();
-        }
-    }
+#[derive(Default)]
+struct Directory {
+    stripes: BTreeMap<Key, Position>,
+    sequence: u64,
 }
 
 #[derive(Default)]
 pub(super) struct Ready {
-    classes: Mutex<[Ring; 2]>,
+    directory: Mutex<Directory>,
     len: AtomicUsize,
 }
 
@@ -65,47 +40,56 @@ impl Ready {
         self.len.load(Ordering::Acquire)
     }
 
-    fn update(&self, index: usize, shard: &Arc<ObjectShard>, class: Option<Class>) {
-        let key = (shard.id, index);
-        let mut classes = self.classes.lock();
-        let [pioneer, ordinary] = &mut *classes;
-        match class {
-            Some(Class::Pioneer) => {
-                ordinary.members.remove(&key);
-                pioneer.insert(key);
-            }
-            Some(Class::Ordinary) => {
-                pioneer.members.remove(&key);
-                ordinary.insert(key);
-            }
-            None => {
-                ordinary.members.remove(&key);
-                pioneer.members.remove(&key);
+    fn update(&self, key: Key, seeded: bool, active: bool, pioneer: bool) {
+        let mut directory = self.directory.lock();
+        let was_active = if seeded {
+            let sequence = directory.sequence;
+            let position = directory.stripes.entry(key).or_insert(Position {
+                age: [sequence; 2],
+                active: false,
+                pioneer,
+            });
+            position.pioneer = pioneer;
+            std::mem::replace(&mut position.active, active)
+        } else {
+            directory.stripes.remove(&key).is_some_and(|p| p.active)
+        };
+        if active != was_active {
+            if active {
+                self.len.fetch_add(1, Ordering::Release);
+            } else {
+                self.len.fetch_sub(1, Ordering::Release);
             }
         }
-        self.len.store(
-            pioneer.members.len() + ordinary.members.len(),
-            Ordering::Release,
-        );
     }
 
-    /// A drain sees each currently ready stripe once. Capture both classes
-    /// under one guard. Later promotion, demotion or re-entry cannot hide a
-    /// sibling session or extend the turn. Revalidate actual work under demand.
-    pub(super) fn candidates(&self) -> SmallVec<[Key; 8]> {
-        let classes = self.classes.lock();
-        let mut keys = SmallVec::with_capacity(self.len());
-        for ring in classes.iter() {
-            ring.snapshot(&mut keys);
+    /// Freeze membership once. Visit actual pioneers first, then let
+    /// every stripe compete for ordinary work, including demoted tickets.
+    /// The two orders are independent even when sessions share a stripe.
+    pub(super) fn candidates(&self) -> impl Iterator<Item = (Pass, Key)> + use<> {
+        let directory = self.directory.lock();
+        let mut candidates = SmallVec::<[(Pass, u64, Key); 8]>::with_capacity(self.len());
+        for (&key, position) in &directory.stripes {
+            if position.active {
+                if position.pioneer {
+                    candidates.push((Pass::Pioneer, position.age[Pass::Pioneer as usize], key));
+                }
+                candidates.push((Pass::Ordinary, position.age[Pass::Ordinary as usize], key));
+            }
         }
-        keys
+        drop(directory);
+        candidates.sort_unstable();
+        candidates.into_iter().map(|(pass, _, key)| (pass, key))
     }
 
-    /// Skipping an unrelated session must not consume its place.
-    pub(super) fn attempted(&self, key: Key) {
-        let mut classes = self.classes.lock();
-        for ring in classes.iter_mut() {
-            ring.attempted(key);
+    /// Age the class that actually obtained an offer, never an unrelated
+    /// session or a sibling that had no slot. A new stripe joins the tail.
+    pub(super) fn attempted(&self, pass: Pass, key: Key) {
+        let mut directory = self.directory.lock();
+        directory.sequence += 1;
+        let age = directory.sequence;
+        if let Some(position) = directory.stripes.get_mut(&key) {
+            position.age[pass as usize] = age;
         }
     }
 }
@@ -120,23 +104,23 @@ impl IoScheduler {
         demand: &Demand,
     ) -> bool {
         let bit = 1u16 << index;
-        let class = if demand.seeds.is_empty() {
+        let seeded = !demand.seeds.is_empty();
+        let active = if seeded {
+            shard.seeded_mask.fetch_or(bit, Ordering::Release);
+            shard.slots.should_requeue(shard)
+        } else {
             if shard.seeded_mask.fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
                 return false;
             }
-            None
-        } else {
-            shard.seeded_mask.fetch_or(bit, Ordering::Release);
-            shard.slots.should_requeue(shard).then(|| {
-                if demand.seeds.has_pioneer() {
-                    Class::Pioneer
-                } else {
-                    Class::Ordinary
-                }
-            })
+            false
         };
-        self.ready.update(index, shard, class);
-        class.is_some()
+        self.ready.update(
+            (shard.id, index),
+            seeded,
+            active,
+            demand.seeds.has_pioneer(),
+        );
+        active
     }
 
     pub(super) fn revisit(&self, shard: &Arc<ObjectShard>, index: usize) {

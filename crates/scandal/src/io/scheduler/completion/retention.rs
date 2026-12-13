@@ -134,6 +134,7 @@ impl Interest {
                 retention.held.push((
                     index,
                     Some(EntryState::Held {
+                        alignment: buffer.alignment(),
                         buffer,
                         _permit: grant.0,
                     }),

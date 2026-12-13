@@ -196,6 +196,25 @@ impl IoScheduler {
                             )
                         };
                         if let Some(entry) = entries.get_mut(&d_key) {
+                            // A device may be able to read directly into a
+                            // stronger alignment even when upgrading a cached
+                            // allocation is impossible. An inadequate cache
+                            // grant is a miss. Preserve all live retainers.
+                            if !placement.is_host()
+                                && fetch_priority.is_some_and(|p| p != Priority::Prefetch)
+                                && matches!(&entry.state, EntryState::Held { alignment, .. } if *alignment < req_align)
+                            {
+                                let held = mem::replace(
+                                    &mut entry.state,
+                                    EntryState::Wanted { seed_key: None },
+                                );
+                                if let EntryState::Held {
+                                    buffer, _permit, ..
+                                } = held
+                                {
+                                    settlement.deferred.buffer(buffer, _permit);
+                                }
+                            }
                             if matches!(entry.state, EntryState::Wanted { seed_key: None })
                                 && decline()
                             {

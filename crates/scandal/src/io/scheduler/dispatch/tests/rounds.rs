@@ -1,5 +1,6 @@
 //! A drain is a bounded visit, even when host callbacks change demand.
 use crate::budget::{HostMemoryAccountant, SegmentBudget};
+use crate::io::scheduler::tests::Host;
 use crate::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, IoScope, ObjectIdentity, ObjectSpec, Priority,
     ReadBatch, ReadBatchBuilder, ReadTarget,
@@ -13,7 +14,10 @@ use vortex_error::{VortexResult, vortex_err};
 #[test]
 fn replenishing_the_first_stripe_cannot_monopolize_a_shared_object_slot() {
     for scoped in [false, true] {
-        let io = Arc::new(IoScheduler::new(IoLimits::new(256, 2), None));
+        let budget = SegmentBudget::new(100).with_host_io_reservation(true);
+        let _active = budget.try_force_acquire(50).unwrap();
+        let io = Arc::new(IoScheduler::new(IoLimits::new(256, 2), Some(budget)));
+        let y = io.register(ObjectSpec::nvme("intervening", None));
         let obj = io.register(ObjectSpec::new(
             ObjectIdentity::named("rotation"),
             1,
@@ -28,6 +32,14 @@ fn replenishing_the_first_stripe_cannot_monopolize_a_shared_object_slot() {
             let _ = session.submit(target(i), intent);
         }
         scope.flush(&mut session);
+        let mut other = scope.session();
+        // A session-local drain must skip this pioneer. A global drain
+        // attempts it, but it cannot fit beside the outstanding 50 bytes.
+        let _ = other.submit(
+            ReadTarget::new(obj, ByteRead::range(1024, 60)),
+            IoIntent::Fetch(Priority::Pioneer),
+        );
+        scope.flush(&mut other);
         for i in 0..6 {
             let mut out = Vec::new();
             let issued = if scoped {
@@ -46,6 +58,11 @@ fn replenishing_the_first_stripe_cannot_monopolize_a_shared_object_slot() {
                 intent,
             );
             scope.flush(&mut session);
+            let _ = other.submit(ReadTarget::new(y, ByteRead::range(i * 8, 8)), intent);
+            scope.flush(&mut other);
+            assert_eq!(io.take_reads(1, &mut out), 1);
+            assert_eq!(out[0].object, y);
+            io.complete(out[0].id, Err(Arc::new(vortex_err!("other"))));
             io.complete(read.id, Err(Arc::new(vortex_err!("retired"))));
         }
     }
@@ -172,29 +189,64 @@ fn callback_created_work_cannot_extend_an_admission_turn() {
 
 #[test]
 fn a_frozen_turn_still_sees_a_sibling_after_priority_changes() {
-    let io = Arc::new(IoScheduler::default());
-    let scope = io.scope();
-    let obj = io.register(ObjectSpec::new(
-        ObjectIdentity::named("mixed"),
-        2,
-        None,
-        None,
+    let host = Arc::new(Host::default());
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(SegmentBudget::new(100).with_accountant(host.clone())),
     ));
-    let mut a = scope.session();
+    let scope = io.scope();
+    let first = ReadTarget::new(
+        io.register(ObjectSpec::nvme("first", None)),
+        ByteRead::range(0, 8),
+    );
+    let second = ReadTarget::new(
+        io.register(ObjectSpec::nvme("second", None)),
+        ByteRead::range(0, 8),
+    );
     let mut b = scope.session();
-    let target = |offset| ReadTarget::new(obj, ByteRead::range(offset, 8));
-    let _ = a.submit(target(0), IoIntent::Fetch(Priority::Pioneer));
-    let _ = b.submit(target(32), IoIntent::Fetch(Priority::Demand));
-    scope.flush(&mut a);
+    let _ = b.submit(first, IoIntent::Fetch(Priority::Pioneer));
+    let _ = b.submit(second, IoIntent::Fetch(Priority::Demand));
     scope.flush(&mut b);
-    let turn = io.ready.candidates();
+    let mut builder = ReadBatchBuilder::default();
+    builder.add_fetch(second);
+    let a = scope.submit_batch(&mut scope.session(), builder, Priority::Pioneer);
+    *host.on_grant.lock() = Some(Box::new(move || drop(a)));
     let mut reads = Vec::new();
-    assert_eq!(io.take_reads_for_session(a.id(), 1, &mut reads), 1);
-    assert_eq!(turn.as_slice(), &[(obj, 0)]);
-    assert_eq!(io.take_reads_for_session(b.id(), 1, &mut reads), 1);
-    assert_eq!(reads[1].read, target(32).read);
+    assert_eq!(io.take_reads_for_session(b.id(), 2, &mut reads), 2);
+    assert_eq!(reads[0].priority, Priority::Pioneer);
+    assert_eq!(reads[1].priority, Priority::Demand);
     for read in reads {
         io.complete(read.id, Err(Arc::new(vortex_err!("finished"))));
     }
     assert!(!io.has_pending_io());
+    assert_eq!(host.charged.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_memory_wait_does_not_reset_the_byte_window_bypass_limit() {
+    let budget = SegmentBudget::new(100).with_host_io_reservation(true);
+    let _active = budget.try_force_acquire(60).unwrap();
+    let io = Arc::new(IoScheduler::new(IoLimits::new(100, 32), Some(budget)));
+    let obj = io.register(ObjectSpec::new(
+        ObjectIdentity::named("limit"),
+        32,
+        None,
+        None,
+    ));
+    let scope = io.scope();
+    let mut session = scope.session();
+    for (i, len) in [1, 100, 50].into_iter().chain([1; 20]).enumerate() {
+        let _ = session.submit(
+            ReadTarget::new(obj, ByteRead::range(i as u64 * 128, len)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+    }
+    scope.flush(&mut session);
+    let mut reads = Vec::new();
+    let n = io.take_reads(32, &mut reads);
+    assert!((2..=9).contains(&n));
+    assert_eq!(io.take_reads(32, &mut reads), 0);
+    for read in reads {
+        io.complete(read.id, Err(Arc::new(vortex_err!("finished"))));
+    }
 }

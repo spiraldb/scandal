@@ -3,12 +3,28 @@
 //! Its wanted entry keeps the identity needed to reject a superseded offer.
 
 use std::collections::BTreeMap;
-use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use super::demand::DemandKey;
 use crate::io::Priority;
 
 pub(super) type Ticket = (Priority, u64);
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Pass {
+    Pioneer,
+    Ordinary,
+}
+
+impl Pass {
+    fn bounds(self) -> (std::ops::Bound<Ticket>, std::ops::Bound<Ticket>) {
+        let start = (Priority::Demand, 0);
+        match self {
+            Self::Pioneer => (Unbounded, Excluded(start)),
+            Self::Ordinary => (Included(start), Unbounded),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Seeds {
@@ -75,11 +91,13 @@ impl Seeds {
 
     pub(super) fn first_matching(
         &self,
+        pass: Pass,
         after: Option<Ticket>,
         eligible: impl Fn(DemandKey) -> bool,
     ) -> Option<(Ticket, DemandKey)> {
+        let (start, end) = pass.bounds();
         self.index
-            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .range((after.map_or(start, Excluded), end))
             .find_map(|(&ticket, &key)| eligible(key).then_some((ticket, key)))
     }
 
@@ -87,18 +105,29 @@ impl Seeds {
     /// only the next sixteen live candidates in scheduling order.
     pub(super) fn fitting(
         &mut self,
+        pass: Pass,
         after: Option<Ticket>,
         max_bytes: Option<usize>,
     ) -> Option<(Ticket, DemandKey)> {
-        let mut available = self
-            .index
-            .range((after.map_or(Unbounded, Excluded), Unbounded));
-        let (&ticket, &key) = available.next()?;
-        let Some(limit) =
-            max_bytes.filter(|&limit| ticket.0 != Priority::Pioneer && key.0.len() > limit)
-        else {
-            return Some((ticket, key));
+        let (start, end) = pass.bounds();
+        // A memory wait advances the search, but a byte-blocked head
+        // still owns the bypass window for this entire turn.
+        let fits =
+            |key: DemandKey| pass == Pass::Pioneer || max_bytes.is_none_or(|n| key.0.len() <= n);
+        let (&head, &first) = self.index.range((start, end)).next()?;
+        let ticket = if fits(first) {
+            let Some(previous) = after else {
+                return Some((head, first));
+            };
+            let (&next, &candidate) = self.index.range((Excluded(previous), end)).next()?;
+            if fits(candidate) {
+                return Some((next, candidate));
+            }
+            next
+        } else {
+            head
         };
+        let available = self.index.range((Excluded(ticket), end));
         let count = self
             .bypassed
             .filter(|(head, _)| *head == ticket)
@@ -108,7 +137,7 @@ impl Seeds {
         }
         let (&next, &candidate) = available
             .take(Self::LOOKAHEAD_WINDOW)
-            .find(|(_, candidate)| candidate.0.len() <= limit)?;
+            .find(|(t, candidate)| after.is_none_or(|a| **t > a) && fits(**candidate))?;
         self.bypassed = Some((ticket, count + 1));
         Some((next, candidate))
     }

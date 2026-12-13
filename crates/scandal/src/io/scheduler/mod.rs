@@ -538,7 +538,10 @@ impl IoScheduler {
                 if !entry.fetches.is_empty() {
                     rejected.reject(entry.fetches, Arc::clone(&unreg_err));
                 }
-                if let EntryState::Held { buffer, _permit } = entry.state {
+                if let EntryState::Held {
+                    buffer, _permit, ..
+                } = entry.state
+                {
                     if k.1 == MemoryPlacement::Host {
                         held = held.saturating_add(buffer.len());
                     }
