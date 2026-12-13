@@ -4,8 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::kernel::LateMaterializationMode::{AlwaysFuseSingleRtt, AlwaysLate};
 use scandal::plan::{EvalCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
@@ -106,7 +105,7 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
             ],
         ),
     });
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
     let fused = delivery != Delivery::DemandOnly;
     let mode = if fused {
         AlwaysFuseSingleRtt

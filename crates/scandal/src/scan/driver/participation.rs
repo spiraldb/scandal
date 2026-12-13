@@ -5,7 +5,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{Scan, Work};
+use super::{Scan, SharedScan};
 use crate::budget::segment_budget::ConsumerTurn;
 use crate::scan::steal::WorkerDeque;
 use crate::sync::Callbacks;
@@ -23,14 +23,14 @@ impl Scan {
     /// Returns the execution error on failure or cancellation, so a host
     /// cannot confuse discarded queues with successful completion.
     pub fn is_drained(&self) -> VortexResult<bool> {
-        let members = self.work.steal_pool.members.read();
+        let members = self.shared_scan.steal_pool.members.read();
         let drained = members.deques.is_empty()
-            && self.work.frontier.is_exhausted()
-            && self.work.queued_delivery() == 0;
+            && self.shared_scan.frontier.is_exhausted()
+            && self.shared_scan.queued_delivery() == 0;
         // Cancellation publishes its error before discarding queues.
         if self.is_cancelled() {
             return Err(self
-                .work
+                .shared_scan
                 .failure()
                 .unwrap_or_else(|| vortex_err!("scan cancelled")));
         }
@@ -39,7 +39,7 @@ impl Scan {
 
     /// Reserve participation before publishing a lazy partition or a shared run.
     pub fn participate(self: &Arc<Self>) -> ScanParticipant {
-        let mut members = self.work.steal_pool.members.write();
+        let mut members = self.shared_scan.steal_pool.members.write();
         *members.reservations.get_or_insert(0) += 1;
         ScanParticipant(Arc::clone(self))
     }
@@ -55,7 +55,7 @@ impl ScanParticipant {
 
 impl Drop for ScanParticipant {
     fn drop(&mut self) {
-        self.0.work.retire(Departure::Participant);
+        self.0.shared_scan.retire(Departure::Participant);
     }
 }
 
@@ -69,44 +69,44 @@ enum Departure<'a> {
 
 impl Drop for Scan {
     fn drop(&mut self) {
-        self.work.retire(Departure::Handle);
+        self.shared_scan.retire(Departure::Handle);
     }
 }
 
 /// Keeps the deque registered through the entire handoff, including
 /// destruction of the worker's private continuations.
-pub(in crate::scan) struct Registration {
+pub(in crate::scan) struct WorkerRegistration {
     pub(in crate::scan) index: usize,
-    pub(in crate::scan) run: Arc<Work>,
+    pub(in crate::scan) shared_scan: Arc<SharedScan>,
     pub(in crate::scan) deque: Arc<WorkerDeque>,
     // Live from the beginning of Worker::drop through the final registry
     // decision. A synchronous wake cannot see a gap before backlog cleanup.
     pub(in crate::scan) handoff: Option<ConsumerTurn>,
 }
 
-impl Deref for Registration {
-    type Target = Work;
+impl Deref for WorkerRegistration {
+    type Target = SharedScan;
 
     fn deref(&self) -> &Self::Target {
-        &self.run
+        &self.shared_scan
     }
 }
 
-impl Drop for Registration {
+impl Drop for WorkerRegistration {
     fn drop(&mut self) {
         let _callbacks = Callbacks::enter();
         self.deque.clear();
-        self.run.retire(Departure::Worker(&self.deque));
+        self.shared_scan.retire(Departure::Worker(&self.deque));
     }
 }
 
-impl Work {
-    pub(in crate::scan) fn register(self: &Arc<Self>, cap: usize) -> Option<Registration> {
+impl SharedScan {
+    pub(in crate::scan) fn register(self: &Arc<Self>, cap: usize) -> Option<WorkerRegistration> {
         let (index, deque) = self.steal_pool.try_register(cap)?;
-        Some(Registration {
+        Some(WorkerRegistration {
             handoff: None,
             index,
-            run: Arc::clone(self),
+            shared_scan: Arc::clone(self),
             deque,
         })
     }
@@ -123,7 +123,7 @@ impl Work {
                 Departure::Worker(deque) => members.remove(deque),
                 Departure::Participant => {
                     let Some(count) = &mut members.reservations else {
-                        unreachable!("a participant reserves its run at construction")
+                        unreachable!("a participant reserves its scan at construction")
                     };
                     debug_assert_ne!(*count, 0);
                     *count -= 1;

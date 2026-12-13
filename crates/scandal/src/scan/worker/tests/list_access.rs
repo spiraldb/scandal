@@ -77,13 +77,13 @@ fn view_projection_requests_nested_sizes_then_the_selected_element_union() -> Vo
             cols: vec![ids, lists],
         }),
     });
-    let query = Blueprint::compile_emit(
+    let query = ScanProgram::compile_emit(
         Some(not_eq(col("id"), lit(1_u64)).bind(&dtype)?),
         Emit::Project(col("items").bind(&dtype)?),
     );
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanSpec::new(Arc::new(query)),
+        ScanRequest::from(Arc::new(query)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
     )?
@@ -171,7 +171,7 @@ fn invalid_mappings_fail_before_projecting_selected_positions() {
             elements,
             validity: None,
         });
-        let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
         collect_all_batches(&Scan::open(plan, request, OrderMode::RowOrdered).expect("valid scan"))
     };
     for mapping in [

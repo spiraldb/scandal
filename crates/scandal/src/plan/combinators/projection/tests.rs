@@ -7,9 +7,8 @@ use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use crate::compile::Blueprint;
+use crate::ScanRequest;
 use crate::format::LayoutDemand;
-use crate::format::ScanSpec;
 use crate::plan::{
     ConstantEvidenceSource, ConstantLeaf, FieldId, FieldMask, FieldPath, FieldTable,
     PartitionIndex, PartitionSource, Plan, ReadPreview, RowSet, ShareId, col, eq, lit,
@@ -163,8 +162,8 @@ fn adapts_only_requested_regions_and_preserves_projected_subfields() -> VortexRe
     ];
     let filter =
         vortex_expr::and(eq(col("flag"), lit(true)), eq(col("key"), lit(1_i64))).bind(&table)?;
-    let bp = Blueprint::compile_masks(&table, Some(filter), &masks)?;
-    let demand = ScanSpec::new(Arc::new(bp))
+    let request = ScanRequest::project_masks(&table, Some(filter), &masks)?;
+    let demand = request
         .for_expansion(crate::compile::EvidenceEvaluator::default_session())
         .for_window(&table)
         .demand_for(&table);

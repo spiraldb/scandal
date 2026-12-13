@@ -126,7 +126,7 @@ fn ordered_handoff(mode: OrderMode, limit: Option<usize>, replace_peer: bool) ->
     .start();
     let mut owner = scan.worker();
     let mut peer = scan.worker();
-    let buffer = owner.shared.output.order_buffer().unwrap().clone();
+    let buffer = owner.registration.output.order_buffer().unwrap().clone();
     buffer.set_reorder_ceiling_bytes(1);
     let mut reads = Vec::new();
     assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
@@ -439,7 +439,7 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
             .start();
             let mut first = scan.worker();
             first
-                .shared
+                .registration
                 .output
                 .order_buffer()
                 .unwrap()

@@ -21,7 +21,7 @@ use vortex_functions::dynamic_expression::DynamicExpression;
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::lower_bound::{LowerBound as LowerBoundFn, LowerBoundKind};
 
-use crate::compile::{Blueprint, blueprint::MergeLaw};
+use crate::compile::{ScanProgram, program::MergeLaw};
 use crate::io::ObjectIdentity;
 use crate::kernel::RowSet;
 use crate::plan::{AggRequest, DynamicExprUpdates, Emit, UnnestNullHandling, UnnestSpec};
@@ -169,7 +169,7 @@ impl CanonicalFingerprint {
     pub fn scan_result_key(
         plan_id: &PlanCacheIdentity,
         static_conjuncts: &[BoundExpression],
-        query: &Blueprint,
+        query: &ScanProgram,
         root_dtype: &DType,
     ) -> Option<CacheKey> {
         let mut flat_conjuncts = Vec::with_capacity(static_conjuncts.len());

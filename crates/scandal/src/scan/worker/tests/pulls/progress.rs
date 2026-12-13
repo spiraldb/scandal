@@ -30,9 +30,9 @@ fn load_plan(
     io: &Arc<IoScheduler>,
     plan: Arc<Plan>,
 ) -> VortexResult<(Arc<Scan>, ScanWorker, IssuedCompute)> {
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
     let scan = Arc::new(
-        Scan::builder_with_scheduler(plan, spec, io.clone(), OrderMode::Unordered)?.start(),
+        Scan::builder_with_scheduler(plan, request, io.clone(), OrderMode::Unordered)?.start(),
     );
     let mut worker = scan.worker();
     assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
@@ -94,9 +94,9 @@ fn stealing_the_only_continuation_transfers_progress_with_its_input() -> VortexR
         let pool = SegmentBudget::new(16).with_accountant(ceiling.clone());
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool.clone())));
         let root = payload(&io, "continuation");
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
+        let request = ScanRequest::new(None, crate::plan::Emit::project_all(root.dtype()));
         let scan =
-            Scan::builder_with_scheduler(root, spec, io.clone(), OrderMode::Unordered)?.start();
+            Scan::builder_with_scheduler(root, request, io.clone(), OrderMode::Unordered)?.start();
         let mut owner = scan.worker();
         let mut peer = scan.worker();
         assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
@@ -111,7 +111,7 @@ fn stealing_the_only_continuation_transfers_progress_with_its_input() -> VortexR
         assert!(owner.poll_slots()?);
         let work = owner.pick_ready_compute().unwrap();
         owner
-            .shared
+            .registration
             .deque
             .push_back(StealableTask::ReadyCompute { work, est_bytes: 4 });
         owner.continue_compute(turn);
@@ -154,8 +154,8 @@ fn race() -> VortexResult<Race> {
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool.clone())));
     let a = payload(&io, "a");
     let root = Plan::from_partitions(a.dtype().clone(), vec![a, payload(&io, "b")]);
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
-    let scan = Scan::builder_with_scheduler(root, spec, io.clone(), OrderMode::Unordered)?
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(root.dtype()));
+    let scan = Scan::builder_with_scheduler(root, request, io.clone(), OrderMode::Unordered)?
         .with_expected_workers(2)
         .with_row_limit(1)
         .start();
@@ -330,9 +330,9 @@ fn final_worker_retires_progress_only_after_returned_payload_is_refunded() -> Vo
         let pool = SegmentBudget::new(16).with_accountant(ceiling.clone());
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool.clone())));
         let root = payload(&io, "returned");
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
+        let request = ScanRequest::new(None, crate::plan::Emit::project_all(root.dtype()));
         let scan = Arc::new(
-            Scan::builder_with_scheduler(root, spec, io.clone(), OrderMode::Unordered)?.start(),
+            Scan::builder_with_scheduler(root, request, io.clone(), OrderMode::Unordered)?.start(),
         );
         let participant = scan.participate();
         let mut owner = scan.worker();
@@ -359,7 +359,10 @@ fn final_worker_retires_progress_only_after_returned_payload_is_refunded() -> Vo
         } else {
             // The last worker returned its input while the run was still
             // resumable. A finishing host operation keeps a consumer alive.
-            let pending = owner.shared.defer(owner.begin_turn().unwrap()).unwrap();
+            let pending = owner
+                .registration
+                .defer(owner.begin_turn().unwrap())
+                .unwrap();
             drop(owner);
             let _reg = wait.register_scoped(Waker::from(observer.clone())).unwrap();
             drop(participant);
@@ -382,10 +385,10 @@ fn a_full_quantum_of_handoffs_keeps_the_claimed_input_runnable() -> VortexResult
     let hot = TrackingLeaf::new(PrimitiveArray::from_iter([8_u8]).into_array()).0;
     let mut children = vec![payload];
     children.extend(std::iter::repeat_n(hot, PLANNING_QUANTUM * 4));
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
     let scan = Scan::builder_with_scheduler(
         Plan::from_partitions(dtype, children),
-        spec,
+        request,
         io.clone(),
         OrderMode::Unordered,
     )?
@@ -440,9 +443,9 @@ fn a_dormant_partition_owns_the_remaining_ordered_cuts() -> VortexResult<()> {
         let pool = SegmentBudget::new(16).with_accountant(ceiling.clone());
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool)));
         let root = payload(&io, "cuts");
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
+        let request = ScanRequest::new(None, crate::plan::Emit::project_all(root.dtype()));
         let scan = Arc::new(
-            Scan::builder_with_scheduler(root, spec, io.clone(), OrderMode::RowOrdered)?
+            Scan::builder_with_scheduler(root, request, io.clone(), OrderMode::RowOrdered)?
                 .start_segmented_output([1, 2, 1].into_iter())?,
         );
         let pending = scan.participate();

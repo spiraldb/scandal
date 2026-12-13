@@ -42,9 +42,9 @@ impl PartialWindow {
         request: &ExpansionRequest,
         limit: NonZeroUsize,
     ) -> VortexResult<Arc<Self>> {
-        let bp = request.blueprint();
+        let program = request.program();
         vortex_ensure!(
-            bp.is_aggregate() && !bp.aggregates().is_empty(),
+            program.is_aggregate() && !program.aggregates().is_empty(),
             "Partial delivery requires a scalar aggregate"
         );
         vortex_ensure!(
@@ -55,14 +55,20 @@ impl PartialWindow {
         // A dynamic filter has already selected the rows and is independent
         // of a dynamic expression *inside* a measure.
         vortex_ensure!(
-            bp.aggregates().iter().enumerate().all(|(slot, request)| {
-                bp.can_fold_slot(slot) && !request.input.as_ref().is_some_and(expr_contains_row_idx)
-            }),
+            program
+                .aggregates()
+                .iter()
+                .enumerate()
+                .all(|(slot, request)| {
+                    program.can_fold_slot(slot)
+                        && !request.input.as_ref().is_some_and(expr_contains_row_idx)
+                }),
             "Partial delivery requires stable, position-independent aggregate inputs"
         );
-        let types = ScanAggState::expected_partial_dtypes(bp.aggregates()).ok_or_else(|| {
-            vortex_err!("Partial delivery requires a mergeable state for every measure")
-        })?;
+        let types =
+            ScanAggState::expected_partial_dtypes(program.aggregates()).ok_or_else(|| {
+                vortex_err!("Partial delivery requires a mergeable state for every measure")
+            })?;
         let fixed = types.iter().map(Self::fixed_state).collect();
         let names = group_by_field_names(0, types.len());
         let dtype = DType::Struct(

@@ -42,11 +42,11 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use roaring::RoaringTreemap;
-use scandal::compile::Blueprint;
-use scandal::format::{OrderedScanHint, ScanNeeds, ScanSpec, ScanTuning};
+use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanHint};
 use scandal::host::HostIoDriver;
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::merge::{CombineMode, Merge, MergeProgress};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
 use scandal::plan::{col, gt_eq, lit};
 use scandal::semi_join::SemiJoinOrderMode;
@@ -749,20 +749,20 @@ async fn bench_semi_join_parquet(
                     order,
                     session,
                 )?;
-                let blueprint = Blueprint::compile(file.dtype(), None, proj_mask.clone())?;
-                let request = ScanSpec::new(Arc::new(blueprint))
-                    .with_needs(ScanNeeds {
-                        ordered: Some(OrderedScanHint {
-                            column: FieldId(0),
-                            descending: false,
-                            verify_within_zones: false,
-                            fine_zones: true,
-                        }),
-                        finest_zones: vec![FieldId(0)],
-                        ..ScanNeeds::default()
-                    })
-                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-                let plan = file.expand(&request, &mut io_cx).await?;
+                let expansion =
+                    ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
+                        .with_requirements(LayoutRequirements {
+                            ordered: Some(OrderedScanHint {
+                                column: FieldId(0),
+                                descending: false,
+                                verify_within_zones: false,
+                                fine_zones: true,
+                            }),
+                            finest_zones: vec![FieldId(0)],
+                            ..LayoutRequirements::default()
+                        })
+                        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+                let plan = file.expand(&expansion, &mut io_cx).await?;
                 Ok::<_, vortex::error::VortexError>((plan, spans))
             };
             drive_generic_io_future(
@@ -1050,10 +1050,10 @@ async fn bench_full_scan_vortex(
         };
 
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
-        let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
+        let request = ScanRequest::project_columns(&dtype, None, proj_mask.clone())?;
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(bp),
+            request,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?);
@@ -1134,14 +1134,14 @@ async fn bench_full_scan_parquet(
             let fut = async {
                 let mut io_cx = IoCx::new(&scope, &mut sess);
                 let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
-                let blueprint = Blueprint::compile(file.dtype(), None, proj_mask.clone())?;
-                let request = ScanSpec::new(Arc::new(blueprint))
-                    .with_tuning(ScanTuning {
-                        target_morsel_rows: Some(65_536),
-                        ..ScanTuning::default()
-                    })
-                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-                file.expand(&request, &mut io_cx).await
+                let expansion =
+                    ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
+                        .with_hints(LayoutHints {
+                            target_morsel_rows: Some(65_536),
+                            ..LayoutHints::default()
+                        })
+                        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+                file.expand(&expansion, &mut io_cx).await
             };
             drive_generic_io_future(
                 fut,
@@ -1170,10 +1170,10 @@ async fn bench_full_scan_parquet(
         }
         retain_scope.flush(&mut retain_sess);
 
-        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
+        let request = ScanRequest::project_columns(plan.dtype(), None, proj_mask.clone())?;
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(bp),
+            request,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?);
@@ -2109,10 +2109,10 @@ async fn bench_puffin_dv_vortex_nvme(
         let deleted_plan = attach_dv_per_morsel(&raw_plan, &dv_rowset);
 
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
-        let bp = Arc::new(Blueprint::compile(&dtype, None, proj_mask.clone())?);
+        let request = ScanRequest::project_columns(&dtype, None, proj_mask.clone())?;
         let scan = Arc::new(Scan::open_with_scheduler(
             deleted_plan,
-            ScanSpec::new(bp),
+            request,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?);
@@ -2241,7 +2241,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
 
     let dt = vx_session.arrow().from_arrow_schema(schema.as_ref())?;
     let pred = gt_eq(col("l_shipdate"), lit(10_400_i32)).bind(&dt)?;
-    let bp = Arc::new(Blueprint::project_all(&dt, Some(pred)));
+    let request = ScanRequest::new(Some(pred), scandal::plan::Emit::project_all(&dt));
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {
@@ -2291,10 +2291,10 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
 
         let root_plan = Plan::try_from_partitions(dt.clone(), children)?;
 
-        // Drive `Splitter` with `Blueprint(l_shipdate >= 10400)`: prunes 9 of 10 data files BEFORE touching DVs!
+        // Drive `Splitter` with `l_shipdate >= 10400`: prunes 9 of 10 data files BEFORE touching DVs!
         let mut splitter = Scan::splitter(root_plan, 4)
             .with_scheduler(Arc::clone(&scheduler))
-            .with_spec(scandal::format::ScanSpec::new(Arc::clone(&bp)));
+            .with_request(request.clone());
         let dummy_nvme = Arc::new(AtomicU64::new(0));
         #[cfg(unix)]
         let empty_fds: Vec<(ObjectId, Arc<File>, u64)> = Vec::new();
@@ -2322,7 +2322,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         let field = build_arrow_target_field_fast(vx_session, &dt, &[0, 1, 2])?;
         let scan = Arc::new(Scan::open_with_scheduler(
             surv_root,
-            ScanSpec::new(Arc::clone(&bp)),
+            request.clone(),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?);
@@ -2596,9 +2596,9 @@ async fn open_vortex_plan(
 ) -> vortex::error::VortexResult<(vortex_file::Footer, Arc<Plan>)> {
     let node = VortexFileNode::open(spec, session.clone(), io).await?;
     let request = full_request(node.dtype())?
-        .with_tuning(ScanTuning {
+        .with_hints(LayoutHints {
             target_morsel_rows,
-            ..ScanTuning::default()
+            ..LayoutHints::default()
         })
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let plan = node.expand(&request, io).await?;

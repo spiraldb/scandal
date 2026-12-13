@@ -16,8 +16,9 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
-use scandal::compile::Blueprint;
-use scandal::format::{IndexProbeCounters, IndexProbeCounts, ScanNeeds, ScanSpec, ZoneGrain};
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
+use scandal::format::{IndexProbeCounters, IndexProbeCounts, LayoutRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
 use scandal::plan::{
@@ -111,11 +112,11 @@ impl BloomFile {
         filter: Option<BoundExpression>,
         counters: &Arc<IndexProbeCounters>,
     ) -> VortexResult<Arc<Plan>> {
-        let blueprint = Blueprint::compile(&self.dtype(), filter, ColMask::all())?;
+        let program = ScanProgram::compile(&self.dtype(), filter, ColMask::all())?;
         // The probe arrives after planning. Name the physical column whose
         // evidence must remain available, independently of instrumentation.
-        let request = ScanSpec::new(Arc::new(blueprint))
-            .with_needs(ScanNeeds {
+        let request = ScanRequest::from(Arc::new(program))
+            .with_requirements(LayoutRequirements {
                 dynamic_zone_cols: vec![FieldId(0)],
                 ..Default::default()
             })
@@ -137,9 +138,9 @@ impl BloomFile {
         table: &DType,
         counters: &Arc<IndexProbeCounters>,
     ) -> VortexResult<Arc<Plan>> {
-        let request = ScanSpec::new(Arc::new(Blueprint::project_all(table, None)))
+        let request = ScanRequest::new(None, scandal::plan::Emit::project_all(table))
             .with_table_dtype(table.clone())
-            .with_needs(ScanNeeds {
+            .with_requirements(LayoutRequirements {
                 dynamic_zone_cols: vec![FieldId(1)],
                 ..Default::default()
             })
@@ -360,8 +361,8 @@ fn selective_lazy_open_preserves_reordered_physical_schema() -> VortexResult<()>
         file.dtype(),
         ParquetSession::new(),
     ));
-    let query = Blueprint::compile(&table, None, ColMask::from_indices(vec![FieldId(1)]))?;
-    let request = ScanSpec::new(Arc::new(query))
+    let query = ScanProgram::compile(&table, None, ColMask::from_indices(vec![FieldId(1)]))?;
+    let request = ScanRequest::from(Arc::new(query))
         .with_table_dtype(table.clone())
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let scope = file.scheduler.scope();

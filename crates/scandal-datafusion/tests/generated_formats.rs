@@ -32,8 +32,8 @@ use parquet::basic::Encoding;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use scandal::compile::Blueprint;
-use scandal::format::{Directory, ScanSpec};
+use scandal::ScanRequest;
+use scandal::format::Directory;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver, SyncArrayScanner};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{ColMask, Expression, FieldId, col, gt_eq, lit, lt};
@@ -276,13 +276,8 @@ fn direct(
         .unopened(io.object_spec(id).expect("registered object"), adapter)
         .into_plan()?;
     let mask = ColMask::from_indices(columns(c).into_iter().map(FieldId).collect::<Vec<_>>());
-    let blueprint = Blueprint::compile(&dtype, Some(expression(c).bind(&dtype)?), mask)?;
-    let scan = Scan::builder_with_scheduler(
-        root,
-        ScanSpec::new(Arc::new(blueprint)),
-        io,
-        OrderMode::Unordered,
-    )?;
+    let request = ScanRequest::project_columns(&dtype, Some(expression(c).bind(&dtype)?), mask)?;
+    let scan = Scan::builder_with_scheduler(root, request, io, OrderMode::Unordered)?;
     let scan = scan.with_session(session.clone()).start();
     let mut scanner = SyncArrayScanner::new(Arc::new(scan), 2, driver);
     let mut ctx = ExecutionCtx::new(session);

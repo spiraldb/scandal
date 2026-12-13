@@ -20,9 +20,9 @@ use std::thread;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use scandal::compile::Blueprint;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::format::LayoutDemand;
-use scandal::format::ScanSpec;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{
     BoundExpression, EvalCx, EvidenceCost, FieldId, FieldMask, FieldTable, IndexEvidence, IoCx,
@@ -276,7 +276,7 @@ fn trial(
     };
     let plan = with_fallback(first, manifest);
     let filter = gt(root(), lit(0_u64)).bind(&ID)?;
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));
+    let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&ID));
     let scan = Scan::builder_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)?
         .with_options(ScanOptions::new().with_evidence_policy(policy))
         .with_row_limit(1)
@@ -424,12 +424,12 @@ fn negative_probe_races_only_one_resident_filter_read() -> VortexResult<()> {
                     ID.clone()
                 };
                 let filter = predicate.bind(&table)?;
-                let blueprint = Blueprint::project_all(&table, Some(filter));
+                let program = ScanProgram::project_all(&table, Some(filter));
                 let plan = Arc::new(Plan::Indexed {
                     data,
                     index: Arc::new(PositiveIndex(index)),
                 });
-                let request = ScanSpec::new(Arc::new(blueprint));
+                let request = ScanRequest::from(Arc::new(program));
                 let scan = Scan::builder_with_scheduler(
                     plan,
                     request,
@@ -463,7 +463,7 @@ fn a_resident_key_never_waits_for_an_optional_remote_index() -> VortexResult<()>
         });
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(Arc::new(Blueprint::project_all(&ID, Some(filter.clone())))),
+            ScanRequest::new(Some(filter.clone()), scandal::plan::Emit::project_all(&ID)),
             Arc::clone(&io),
             OrderMode::Unordered,
         )?;

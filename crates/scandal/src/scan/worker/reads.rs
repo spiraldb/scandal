@@ -16,19 +16,19 @@ impl ScanWorker {
         buffers: &ReadBuffers,
         reads: &mut ReadDependencies,
     ) {
-        if self.planner.request.blueprint().is_unnest()
+        if self.planner.request.program().is_unnest()
             || self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::AlwaysLate
         {
             return;
         }
-        let headroom_bytes = self.shared.scheduler.prefetch_headroom_bytes() as u64;
+        let headroom_bytes = self.registration.scheduler.prefetch_headroom_bytes() as u64;
         if headroom_bytes == 0 {
             return;
         }
         let mut candidates = Vec::new();
         if execution
             .collect_speculative_list_candidates(
-                self.planner.request.blueprint(),
+                self.planner.request.program(),
                 &execution.morsel.plan,
                 &execution.morsel.live_rows,
                 needed_cols,
@@ -53,7 +53,7 @@ impl ScanWorker {
             let elem_bytes = ReadDependencies::bytes(added);
             let obj_id = first.target.object;
             let profile = self
-                .shared
+                .registration
                 .scheduler
                 .latency_profile(obj_id)
                 .unwrap_or_else(crate::kernel::ObjectLatencyProfile::in_memory);
@@ -89,7 +89,10 @@ impl ScanWorker {
         let required_bytes = ReadDependencies::bytes(reads.required());
         execution.record_storage_bytes_read(required_bytes);
         if let Some(first) = reads.required().first()
-            && let Some(profile) = self.shared.scheduler.latency_profile(first.target.object)
+            && let Some(profile) = self
+                .registration
+                .scheduler
+                .latency_profile(first.target.object)
         {
             self.scheduling.rtt_ns = profile.rtt_ns;
         }
@@ -107,12 +110,12 @@ impl ScanWorker {
                 .iter()
                 .map(|req| (req.target, req.placement(), req.scope_retain())),
         );
-        if self.shared.steal_pool.metered {
+        if self.registration.steal_pool.metered {
             batch.track();
         }
         let ahead = (!reads.optional().is_empty()).then(|| {
             ReadAhead::stage_with_hints(
-                &self.shared.scheduler,
+                &self.registration.scheduler,
                 &mut self.io_session,
                 reads.optional(),
                 prefetch,
@@ -164,11 +167,11 @@ impl ScanWorker {
         };
         let Some(selectivity) = order
             .get(*step)
-            .and_then(|&idx| self.shared.bindings.ewma.selectivity_ppm(idx, 0))
+            .and_then(|&idx| self.registration.bindings.ewma.selectivity_ppm(idx, 0))
         else {
             return;
         };
-        let blueprint = self.planner.request.blueprint();
+        let program = self.planner.request.program();
         let mut reqs = Vec::new();
 
         if selectivity > 0
@@ -179,9 +182,9 @@ impl ScanWorker {
             } = resume_point
         {
             ReadDependencies::collect_optional(&mut reqs, |out| {
-                execution.collect_reads(blueprint, codes_plan, active_rows, out)?;
+                execution.collect_reads(program, codes_plan, active_rows, out)?;
                 for validity in ancestor_validities {
-                    execution.collect_reads(blueprint, validity, active_rows, out)?;
+                    execution.collect_reads(program, validity, active_rows, out)?;
                 }
                 Ok(())
             });
@@ -189,10 +192,10 @@ impl ScanWorker {
         if selectivity > 500_000 {
             ReadDependencies::collect_optional(&mut reqs, |out| {
                 execution.collect_reads_masked(
-                    blueprint,
+                    program,
                     &execution.morsel.plan,
                     active_rows,
-                    &FieldDemand::payload(blueprint, &execution.morsel),
+                    &FieldDemand::payload(program, &execution.morsel),
                     out,
                 )
             });

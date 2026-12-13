@@ -6,7 +6,7 @@ use vortex_error::VortexResult;
 use super::decode::{DecodeBindings, decode_selection};
 use super::fields::ProjectedFields;
 use super::{DecodeCache, DecodeInputCollector};
-use crate::compile::Blueprint;
+use crate::compile::ScanProgram;
 use crate::io::IoRequest;
 use crate::plan::{FieldMask, LeafNode, ListMapping, ListSelection, Plan, ReadBuffers, RowSet};
 
@@ -103,7 +103,7 @@ pub(super) fn resolve_lists(
                 *row_count,
                 masks,
                 is_root.then_some(&root),
-                bindings.blueprint,
+                bindings.program,
             )?;
             let mut resolved_any = false;
             for (idx, child) in &projection.singles {
@@ -209,7 +209,7 @@ pub(super) fn resolve_lists(
 
             let selected = mapping.select(rows, *row_count)?;
             let inputs = ListMetadata::new(mapping, &selected, validity.as_deref());
-            if !inputs.ready(decode_cache, bindings.blueprint, plan_path, buffers)? {
+            if !inputs.ready(decode_cache, bindings.program, plan_path, buffers)? {
                 return Ok(false);
             }
             let mut decode = |&(step, plan, rows): &Column<'_>| {
@@ -296,13 +296,13 @@ impl<'a> ListMetadata<'a> {
     pub(super) fn collect(
         &self,
         decode_cache: &DecodeCache,
-        blueprint: Option<&Blueprint>,
+        program: Option<&ScanProgram>,
         path: &PlanPath,
         out: &mut impl DecodeInputCollector,
     ) -> VortexResult<()> {
         for &(step, plan, rows) in self.indices.columns().chain(self.validity.iter()) {
             decode_cache.collect_inputs(
-                blueprint,
+                program,
                 plan,
                 rows,
                 &[FieldMask::All],
@@ -317,7 +317,7 @@ impl<'a> ListMetadata<'a> {
     pub(super) fn ready(
         &self,
         decode_cache: &DecodeCache,
-        blueprint: Option<&Blueprint>,
+        program: Option<&ScanProgram>,
         path: &PlanPath,
         buffers: &ReadBuffers,
     ) -> VortexResult<bool> {
@@ -325,7 +325,7 @@ impl<'a> ListMetadata<'a> {
             return Ok(false);
         }
         let mut inputs = MetadataInputs::default();
-        self.collect(decode_cache, blueprint, path, &mut inputs)?;
+        self.collect(decode_cache, program, path, &mut inputs)?;
         Ok(!inputs.pending
             && inputs
                 .requests

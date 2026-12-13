@@ -1281,7 +1281,7 @@ async fn multi_column_int_utf8_hash_join_preserves_exact_rows() -> VortexResult<
                FROM a JOIN b ON a.k_int = b.k_int AND a.k_str = b.k_str \
                WHERE a.a_tag = 1";
 
-    for (fmt, ap, bp) in [
+    for (fmt, ap, program) in [
         (ScandalFormat::Parquet, &a_pq, &b_pq),
         (ScandalFormat::Vortex, &a_vx, &b_vx),
     ] {
@@ -1289,9 +1289,10 @@ async fn multi_column_int_utf8_hash_join_preserves_exact_rows() -> VortexResult<
         let a_prov = ScandalTableProvider::try_from_local_path(fmt, ap, ScandalTableConfig::new())
             .await
             .map_err(|e| vortex_err!("{e}"))?;
-        let b_prov = ScandalTableProvider::try_from_local_path(fmt, bp, ScandalTableConfig::new())
-            .await
-            .map_err(|e| vortex_err!("{e}"))?;
+        let b_prov =
+            ScandalTableProvider::try_from_local_path(fmt, program, ScandalTableConfig::new())
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
         ctx.register_table("a", Arc::new(a_prov))
             .map_err(|e| vortex_err!("{e}"))?;
         ctx.register_table("b", Arc::new(b_prov))
@@ -4543,7 +4544,7 @@ async fn duckdb_native_tpch_decimal_date_and_nullable_varchar_sql_parity() -> Vo
     );
 
     // 2b. Verify same-column static + HashJoin dynamic pruning (`l.l_orderkey >= 1` merges in place
-    //     with `HashJoin`'s dynamic `l_orderkey` bounds inside `Blueprint::compile`, so `open_conjuncts.len() == static_conjuncts.len()`)!
+    //     with `HashJoin`'s dynamic `l_orderkey` bounds inside `ScanProgram::compile`, so `open_conjuncts.len() == static_conjuncts.len()`)!
     let same_col_join_sql = "SELECT o.o_orderpriority, COUNT(*) AS cnt, \
                                     SUM(l.l_extendedprice * (1 - l.l_discount)) AS rev \
                              FROM orders o \

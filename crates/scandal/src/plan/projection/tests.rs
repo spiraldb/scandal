@@ -14,7 +14,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
 use super::FieldMaskOps;
-use crate::compile::Blueprint;
+use crate::compile::ScanProgram;
 use crate::io::IoRequest;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{EvalCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
@@ -59,7 +59,7 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
     let fixed =
         FixedSizeListArray::try_new(elements.clone(), 3, Validity::NonNullable, 1)?.into_array();
     let fixed_masks = FieldMaskOps::from_field_indices(fixed.dtype(), &[0]);
-    let fixed_query = Blueprint::compile_masks(fixed.dtype(), None, &fixed_masks)?;
+    let fixed_query = ScanProgram::compile_masks(fixed.dtype(), None, &fixed_masks)?;
     let expected = fixed_query
         .expected_output_dtype()
         .expect("bound projection");
@@ -98,7 +98,7 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
     let masks = FieldMaskOps::from_field_indices(plan.dtype(), &[0]);
     let snapshot = ComputeSnapshot {
         bindings: Arc::new(ComputeBindings {
-            blueprint: Arc::new(Blueprint::project_all(plan.dtype(), None)),
+            program: Arc::new(ScanProgram::project_all(plan.dtype(), None)),
             ewma: Arc::new(ConjunctEwmaTable::new()),
             dictionaries: Default::default(),
             row_idx_offset: 0,

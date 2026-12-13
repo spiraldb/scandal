@@ -17,7 +17,7 @@ pub(super) const PLANNING_QUANTUM: usize = 128;
 impl ScanWorker {
     pub(super) fn pipeline(&self) -> Pipeline {
         let mut pipeline = Pipeline {
-            work: self.shared.deque.summary(),
+            work: self.registration.deque.summary(),
             ..Pipeline::default()
         };
         let work = &mut pipeline.work;
@@ -52,14 +52,14 @@ impl ScanWorker {
     }
 
     pub(super) fn resources(&self) -> Resources {
-        let headroom = self.shared.scheduler.prefetch_headroom_bytes();
+        let headroom = self.registration.scheduler.prefetch_headroom_bytes();
         Resources {
             headroom,
             share: headroom
                 / self
-                    .shared
+                    .registration
                     .peers()
-                    .max(self.shared.scheduler.active_sessions()),
+                    .max(self.registration.scheduler.active_sessions()),
             file_slots: self.max_concurrent_lazy_scouts,
         }
     }
@@ -68,13 +68,13 @@ impl ScanWorker {
         let mut pipeline = self.pipeline();
         let mut turn = self.scheduling.begin(pipeline);
         let demand = self.planner.traversal_constraints(
-            self.shared.frontier.uses_prefix(),
-            self.shared.output.has_row_limit(),
+            self.registration.frontier.uses_prefix(),
+            self.registration.output.has_row_limit(),
             self.priority_order.as_ref(),
         );
         let mut progressed = false;
         loop {
-            if *fuel == 0 || self.shared.cancelled() {
+            if *fuel == 0 || self.registration.cancelled() {
                 self.scheduling.stopped = Some(AdmissionStop::PublishReads);
                 break;
             }
@@ -92,13 +92,17 @@ impl ScanWorker {
                 let decision = self
                     .scheduling
                     .choose(&turn, pipeline, demand, resources, || {
-                        let conjuncts = &self.planner.request.blueprint().conjuncts;
+                        let conjuncts = &self.planner.request.program().conjuncts;
                         self.stats.late_mat_morsels > 0
                             && self.stats.fused_single_rtt_morsels == 0
                             && self.late_mat_gate.mode == LateMaterializationMode::Adaptive
                             && !conjuncts.is_empty()
                             && (0..conjuncts.len()).all(|idx| {
-                                self.shared.bindings.ewma.selectivity_ppm(idx, 0).is_none()
+                                self.registration
+                                    .bindings
+                                    .ewma
+                                    .selectivity_ppm(idx, 0)
+                                    .is_none()
                             })
                     });
                 match decision {
@@ -133,7 +137,7 @@ impl ScanWorker {
             self.scheduling.offered(&mut turn, source, pipeline, after);
             progressed = true;
             pipeline = after;
-            if !self.ready_batches.is_empty() || self.shared.output.is_done() {
+            if !self.ready_batches.is_empty() || self.registration.output.is_done() {
                 break;
             }
         }
@@ -147,7 +151,7 @@ impl ScanWorker {
         stop: &mut AdmissionStop,
     ) -> VortexResult<Option<WorkSource>> {
         for &source in admission.sources() {
-            if source == WorkSource::Discovery && !self.shared.frontier.has_discovery() {
+            if source == WorkSource::Discovery && !self.registration.frontier.has_discovery() {
                 continue;
             }
             let purpose = match admission.purpose(source) {
@@ -167,7 +171,7 @@ impl ScanWorker {
                     self.admit_prefix(admission, turn, purpose, stop)?
                 }
                 WorkSource::ReadySubtree => {
-                    let ready = self.shared.frontier.pop_front_if(|start, step| {
+                    let ready = self.registration.frontier.pop_front_if(|start, step| {
                         if let Err(reason) = admission.admits(step) {
                             *stop = reason;
                             return false;
@@ -196,7 +200,7 @@ impl ScanWorker {
                         purpose,
                         run.next_step(ordinal),
                         Some(run.ordinal_count),
-                        self.shared.peers(),
+                        self.registration.peers(),
                     ) {
                         *stop = reason;
                         continue;
@@ -230,12 +234,12 @@ impl ScanWorker {
                 }
                 WorkSource::SharedRun => {
                     let claim = if self.planner.ordered_reduction {
-                        self.shared
+                        self.registration
                             .frontier
                             .resume_ordered_reduction()
                             .map(|run| (run, false))
                     } else {
-                        self.shared.frontier.steal_run()
+                        self.registration.frontier.steal_run()
                     };
                     let Some((run, stolen)) = claim else {
                         continue;

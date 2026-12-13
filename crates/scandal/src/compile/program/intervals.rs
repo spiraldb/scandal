@@ -21,7 +21,7 @@ use crate::compile::dict_pushdown::DictPushdownCompiler;
 use crate::compile::evidence::EvidenceEvaluator;
 use crate::compile::stats_expr::ZoneStats;
 
-use super::Blueprint;
+use super::ScanProgram;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IntervalGroupKey {
@@ -46,7 +46,7 @@ struct ParsedInterval {
     merged_count: usize,
 }
 
-impl Blueprint {
+impl ScanProgram {
     pub(super) fn split_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {
         let mut raw = Vec::new();
         Self::collect_conjuncts(expr, &mut raw);

@@ -823,9 +823,8 @@ mod tests {
 
     use super::{INLINE_SYNC_KICK_BUDGET, PumpRead};
     use crate::SharedIoPump;
+    use scandal::ScanRequest;
     use scandal::budget::SegmentBudget;
-    use scandal::compile::Blueprint;
-    use scandal::format::ScanSpec;
     use scandal::host::{HostIoDriver, MemoryObjectDriver};
     use scandal::io::{
         ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead,
@@ -947,7 +946,7 @@ mod tests {
     fn scan_on(scheduler: &Arc<IoScheduler>) -> VortexResult<Arc<Scan>> {
         Scan::open_with_scheduler(
             ConstantLeaf::null(DType::Null, 1).into_plan(),
-            ScanSpec::new(Arc::new(Blueprint::project_all(&DType::Null, None))),
+            ScanRequest::new(None, scandal::plan::Emit::project_all(&DType::Null)),
             Arc::clone(scheduler),
             OrderMode::Unordered,
         )

@@ -4,8 +4,9 @@ use arrow_array::{ArrayRef, Int32Array, RecordBatch};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::compile::Blueprint;
-use scandal::format::{ScanSpec, ScanTuning};
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
+use scandal::format::LayoutHints;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     AggregateFnVTableExt, ColMask, FieldId, IoCx, LazyNode, MetadataRequest,
@@ -75,11 +76,11 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         1805..1806,
     ])));
     let predicate = bound::eq(bound::col("k", file.dtype().clone()), bound::lit(1_i32));
-    let blueprint = Blueprint::compile(file.dtype(), Some(predicate), ColMask::all())?;
-    let request = ScanSpec::new(Arc::new(blueprint))
-        .with_tuning(ScanTuning {
+    let program = ScanProgram::compile(file.dtype(), Some(predicate), ColMask::all())?;
+    let request = ScanRequest::from(Arc::new(program))
+        .with_hints(LayoutHints {
             target_morsel_rows: Some(256),
-            ..ScanTuning::default()
+            ..LayoutHints::default()
         })
         .with_deletes(Arc::<ResolvedKeepDeleteSource>::clone(&deletes))
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
@@ -122,12 +123,9 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         bound::col("page", file.dtype().clone()),
         bound::lit(269_i32),
     );
-    let page_request = ScanSpec::new(Arc::new(Blueprint::compile(
-        file.dtype(),
-        Some(page_filter),
-        ColMask::all(),
-    )?))
-    .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+    let page_request =
+        ScanRequest::project_columns(file.dtype(), Some(page_filter), ColMask::all())?
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let object_id = scheduler.register(object);
     let selected = ParquetPlanBuilder::with_default_session(object_id)
         .with_surviving_row_groups(vec![1, 3])

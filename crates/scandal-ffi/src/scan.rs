@@ -9,7 +9,7 @@ use std::sync::Arc;
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
-use scandal::compile::Blueprint;
+use scandal::ScanRequest;
 use scandal::host::SyncArrayScanner;
 use scandal::{ColMask, FieldId, OrderMode, Plan};
 use scandal_tokio::runtime::ObjectLease;
@@ -189,22 +189,20 @@ fn open_scan_stream(
     // SAFETY: `projected_cols` and `num_cols` are validated inside `parse_projection`.
     let parsed = unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
 
-    let blueprint = Arc::new(
-        Blueprint::compile(
-            plan.dtype(),
-            None,
-            parsed.col_mask.unwrap_or_else(ColMask::all),
+    let request = ScanRequest::project_columns(
+        plan.dtype(),
+        None,
+        parsed.col_mask.unwrap_or_else(ColMask::all),
+    )
+    .map_err(|e| {
+        (
+            ScandalStatus::Internal,
+            format!("failed to compile scan request: {e}"),
         )
-        .map_err(|e| {
-            (
-                ScandalStatus::Internal,
-                format!("failed to compile scan blueprint: {e}"),
-            )
-        })?,
-    );
+    })?;
     let mut builder = rt
         .inner
-        .scan_builder(plan, blueprint, OrderMode::Unordered)
+        .scan_builder(plan, request, OrderMode::Unordered)
         .map_err(|e| (ScandalStatus::Internal, format!("failed to bind scan: {e}")))?
         .with_expected_workers(num_workers.max(1));
     if limit >= 0 {

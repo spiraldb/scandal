@@ -33,13 +33,13 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::compile::Blueprint;
-use scandal::format::{OrderedScanHint, ScanNeeds, ScanTuning};
+use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanHint};
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadBatchStep,
 };
 use scandal::kernel::{SortDirection, SortOrder, ZoneKeySpan};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, RowSequence};
 use scandal::probe::ProbeCache;
 use scandal::probe::{
@@ -316,7 +316,6 @@ where
     }
 }
 
-use scandal::format::ScanSpec;
 use vortex_error::{VortexResult, vortex_err};
 
 async fn drive_single_probe_wave(
@@ -429,11 +428,11 @@ async fn open_vortex_probe_plan(
     let format = VortexFormat::new(session.clone());
     let fut = async {
         let mut io_cx = IoCx::new(&scope, &mut io_sess);
-        let tuning = ScanTuning {
+        let hints = LayoutHints {
             target_morsel_rows: Some(BLOCK_ROWS),
-            ..ScanTuning::default()
+            ..LayoutHints::default()
         };
-        let (_, plan) = open_full(&format, &spec, tuning, &mut io_cx).await?;
+        let (_, plan) = open_full(&format, &spec, hints, &mut io_cx).await?;
         Ok(plan)
     };
     drive_io_future(fut, scheduler, driver).await
@@ -463,17 +462,16 @@ async fn open_parquet_probe_plan(
             &format,
             &spec,
             |dtype| {
-                Ok(ScanSpec::new(Arc::new(Blueprint::compile(
-                    dtype,
-                    None,
-                    proj_mask.clone(),
-                )?))
-                .with_tuning(ScanTuning {
-                    // Exercise the pinned tier with actual dictionary plans. A
-                    // filter-free request otherwise lowers every field eagerly.
-                    dict_cols: vec![FieldId(1), FieldId(2)],
-                    ..ScanTuning::default()
-                }))
+                Ok(
+                    ScanRequest::project_columns(dtype, None, proj_mask.clone())?.with_hints(
+                        LayoutHints {
+                            // Exercise the pinned tier with actual dictionary plans. A
+                            // filter-free request otherwise lowers every field eagerly.
+                            dict_cols: vec![FieldId(1), FieldId(2)],
+                            ..LayoutHints::default()
+                        },
+                    ),
+                )
             },
             &mut io_cx,
         )
@@ -728,11 +726,11 @@ async fn bench_full_scan_single_pass(
         let format = VortexFormat::new(session.clone());
         let fut = async {
             let mut io_cx = IoCx::new(&keep_scope, &mut io_sess);
-            let tuning = ScanTuning {
+            let hints = LayoutHints {
                 target_morsel_rows: if is_cloud { None } else { Some(16_384) },
-                ..ScanTuning::default()
+                ..LayoutHints::default()
             };
-            let (_, plan) = open_full(&format, &spec, tuning, &mut io_cx).await?;
+            let (_, plan) = open_full(&format, &spec, hints, &mut io_cx).await?;
             Ok(plan)
         };
         drive_io_future(fut, &scheduler, driver.as_ref()).await?
@@ -745,13 +743,7 @@ async fn bench_full_scan_single_pass(
             let (_, plan) = open_planned(
                 &format,
                 &spec,
-                |dtype| {
-                    Ok(ScanSpec::new(Arc::new(Blueprint::compile(
-                        dtype,
-                        None,
-                        proj_mask.clone(),
-                    )?)))
-                },
+                |dtype| ScanRequest::project_columns(dtype, None, proj_mask.clone()),
                 &mut io_cx,
             )
             .await?;
@@ -760,16 +752,11 @@ async fn bench_full_scan_single_pass(
         drive_io_future(fut, &scheduler, driver.as_ref()).await?
     };
 
-    let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask)?);
+    let request = ScanRequest::project_columns(plan.dtype(), None, proj_mask)?;
     let scan = Arc::new(
-        Scan::builder_with_scheduler(
-            plan,
-            ScanSpec::new(bp),
-            Arc::clone(&scheduler),
-            OrderMode::Unordered,
-        )?
-        .with_session(session.clone())
-        .start(),
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)?
+            .with_session(session.clone())
+            .start(),
     );
 
     let num_workers = 8usize;
@@ -1190,9 +1177,9 @@ async fn bench_sorted_probe_mode(
                     let mut io_cx = IoCx::new(&scope, &mut io_sess);
                     let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
                     let request = full_request(node.dtype())?
-                        .with_tuning(ScanTuning {
+                        .with_hints(LayoutHints {
                             target_morsel_rows: Some(BLOCK_ROWS),
-                            ..ScanTuning::default()
+                            ..LayoutHints::default()
                         })
                         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
                     let plan = node.expand(&request, &mut io_cx).await?;
@@ -1245,17 +1232,19 @@ async fn bench_sorted_probe_mode(
                             order,
                             session,
                         )?;
-                    let blueprint = Blueprint::compile(file.dtype(), None, proj_mask.clone())?;
-                    let request = ScanSpec::new(Arc::new(blueprint)).with_needs(ScanNeeds {
-                        ordered: Some(OrderedScanHint {
-                            column: FieldId(0),
-                            descending: order.direction == SortDirection::Descending,
-                            verify_within_zones: false,
-                            fine_zones: true,
-                        }),
-                        ..ScanNeeds::default()
-                    }).for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-                    let plan = file.expand(&request, &mut io_cx).await?;
+                    let expansion =
+                        ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
+                            .with_requirements(LayoutRequirements {
+                                ordered: Some(OrderedScanHint {
+                                    column: FieldId(0),
+                                    descending: order.direction == SortDirection::Descending,
+                                    verify_within_zones: false,
+                                    fine_zones: true,
+                                }),
+                                ..LayoutRequirements::default()
+                            })
+                            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+                    let plan = file.expand(&expansion, &mut io_cx).await?;
                     Ok((plan, spans))
                 },
                 &scheduler,

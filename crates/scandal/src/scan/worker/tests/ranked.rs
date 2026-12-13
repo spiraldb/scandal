@@ -103,7 +103,7 @@ fn strongest_zone_runs_first_without_rescoring_sibling_partitions() -> VortexRes
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scan = Scan::builder_with_scheduler(
             input,
-            ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
+            ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?
@@ -134,7 +134,7 @@ fn selected_lazy_partition_cannot_renumber_its_survivors() -> VortexResult<()> {
         });
         let scan = Scan::open(
             input,
-            ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
+            ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
             order,
         )?;
         let Err(err) = collect_all_batches(&scan) else {
@@ -238,7 +238,7 @@ fn ranked_claims_bound_startup_and_visit_unknowns_once_across_windows() -> Vorte
             let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
             let builder = Scan::builder_with_scheduler(
                 input,
-                ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
+                ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
                 scheduler.clone(),
                 OrderMode::Unordered,
             )?
@@ -314,7 +314,7 @@ fn ranked_window_handoff_releases_the_only_file_grant() -> VortexResult<()> {
         .collect();
     let scan = Scan::builder_with_scheduler(
         Plan::try_from_partitions(dtype.clone(), files)?,
-        ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
+        ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
         OrderMode::Unordered,
     )?
@@ -438,7 +438,7 @@ fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexR
             let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
             let builder = Scan::builder_with_scheduler(
                 input,
-                ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
+                ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
                 scheduler.clone(),
                 OrderMode::Unordered,
             )?
@@ -533,7 +533,7 @@ fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexR
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan = Scan::builder_with_scheduler(
         input,
-        ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
+        ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
         scheduler.clone(),
         OrderMode::Unordered,
     )?
@@ -609,11 +609,12 @@ fn billion_indexed_positions_start_with_and_without_a_pending_threshold() -> Vor
                 )
             })
             .transpose()?;
-        let query = Blueprint::compile(&dtype, predicate, ColMask::from_indices(vec![FieldId(0)]))?;
+        let query =
+            ScanProgram::compile(&dtype, predicate, ColMask::from_indices(vec![FieldId(0)]))?;
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scan = Scan::builder_with_scheduler(
             input,
-            ScanSpec::new(Arc::new(query)),
+            ScanRequest::from(Arc::new(query)),
             scheduler.clone(),
             OrderMode::Unordered,
         )?

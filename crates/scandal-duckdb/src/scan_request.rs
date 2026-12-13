@@ -4,17 +4,16 @@
 //! Query requirements compiled for a DuckDB scan.
 //!
 //! DuckDB pushes a projection (or aggregates, or an unnest) and a filter into the scan; `init_global`
-//! compiles them into one blueprint. The request derives pruning predicates from it. DuckDB
+//! compiles them into one base request. The request derives pruning predicates from it. DuckDB
 //! also identifies columns whose statistics it needs for dynamic filters (top-N thresholds,
 //! join keys). A `file_row_number` filter restricts physical rows in the file.
 
 use std::ops::Range;
-use std::sync::Arc;
 
-use scandal::format::{ScanNeeds, ScanSpec, ScanTuning};
+use scandal::ScanRequest;
+use scandal::format::{LayoutHints, LayoutRequirements};
 use scandal::kernel::RowSet;
-use scandal::plan::DynamicExprUpdates;
-use scandal::plan::FieldId;
+use scandal::plan::Emit;
 use vortex::error::VortexExpect;
 use vortex::scan::selection::Selection;
 
@@ -24,38 +23,27 @@ use crate::table_function::GlobalState;
 impl GlobalState {
     /// The request each file of this V3 scan is planned from, for a scan that `expected_workers`
     /// DuckDB threads run, over files in object storage when `remote`.
-    pub(crate) fn scan_spec(&self, expected_workers: usize, remote: bool) -> ScanSpec {
-        let blueprint = Arc::clone(
-            self.v3_blueprint
-                .as_ref()
-                .vortex_expect("a V3 scan compiles its blueprint at init"),
-        );
-        let mut dynamic_zone_cols: Vec<FieldId> = blueprint
-            .conjuncts()
-            .iter()
-            .filter(|conjunct| DynamicExprUpdates::new(&conjunct.eval).is_some())
-            .filter_map(|conjunct| conjunct.filter_cols.indices())
-            .flatten()
-            .copied()
-            .collect();
-        dynamic_zone_cols.sort_unstable();
-        dynamic_zone_cols.dedup();
-        let needs = ScanNeeds {
-            dynamic_zone_cols,
+    pub(crate) fn scan_request(&self, expected_workers: usize, remote: bool) -> ScanRequest {
+        let base = self
+            .base_request
+            .as_ref()
+            .vortex_expect("a V3 scan compiles its request at init");
+        let requirements = LayoutRequirements {
+            dynamic_zone_cols: base.dynamic_filter_columns(),
             // `file_row_number` counts rows by their place in the plan, so the plan must cover the
             // whole file: no zone may be pruned before the scan.
             row_address: self.file_row_number_column_pos.is_some(),
-            ..ScanNeeds::default()
+            ..LayoutRequirements::default()
         };
-        let tuning = ScanTuning {
+        let hints = LayoutHints {
             expected_workers: expected_workers.max(1),
             coarse_morsels: remote,
-            zone_aggregation: blueprint.is_aggregate(),
-            ..ScanTuning::default()
+            zone_aggregation: matches!(base.emit(), Emit::Aggregate(_)),
+            ..LayoutHints::default()
         };
-        ScanSpec::new(blueprint)
-            .with_needs(needs)
-            .with_tuning(tuning)
+        base.clone()
+            .with_requirements(requirements)
+            .with_hints(hints)
     }
 }
 

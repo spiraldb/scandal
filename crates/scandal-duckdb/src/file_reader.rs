@@ -10,7 +10,7 @@ use crate::scan_request::FileRows;
 use crate::table_scan::file_spec;
 use futures::FutureExt;
 use object_store::registry::ObjectStoreRegistry;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 use scandal::plan::{LazyNode, Plan};
 use scandal::scan::{OrderMode, Scan};
 use url::Url;
@@ -59,7 +59,7 @@ use crate::native_io::Polled;
 use crate::native_io::Waiting;
 use crate::projection::Filter;
 use crate::scan_v2::FileScan;
-use crate::scan_v3::V3FileScan;
+use crate::scan_v3::ScandalFileScan;
 use crate::scan_v3::is_remote_path;
 use crate::table_function::BindState;
 use crate::table_function::GlobalState;
@@ -147,7 +147,7 @@ pub struct FileScanState {
     /// initialized for a V2 scan.
     v2: OnceLock<FileScan>,
     /// The file's V3 scan (`scandal`), which DuckDB threads cooperatively work-steal from.
-    v3: OnceLock<V3FileScan>,
+    v3: OnceLock<ScandalFileScan>,
     cache: ConversionCache,
 }
 
@@ -251,7 +251,7 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
         let metadata =
             vortex_file_node(&state.path, state.file.footer(), &*state.scan_file.segments)?;
         let rows = global.filter.file_rows(metadata.row_count());
-        let request = global.scan_spec(global.max_threads, is_remote_path(&state.path));
+        let request = global.scan_request(global.max_threads, is_remote_path(&state.path));
         let scan = bind_reader_scan(metadata, &state.path, io, request, rows, global.max_threads)?;
         if state.v3.set(scan).is_err() {
             vortex_panic!("file initialized twice");
@@ -303,10 +303,10 @@ pub(crate) fn bind_reader_scan(
     metadata: Arc<dyn LazyNode>,
     path: &str,
     io: DuckDbIo,
-    spec: ScanSpec,
+    request: ScanRequest,
     rows: FileRows,
     max_threads: usize,
-) -> VortexResult<V3FileScan> {
+) -> VortexResult<ScandalFileScan> {
     let extent = metadata.row_count();
     let (plan, count) = match rows {
         FileRows::All => (Plan::Lazy(metadata), extent),
@@ -330,14 +330,14 @@ pub(crate) fn bind_reader_scan(
     let registration = (count > 0).then(|| io.register_object(file_spec(path)));
     let scan = Scan::builder_with_scheduler(
         Arc::new(plan),
-        spec,
+        request,
         Arc::clone(io.scheduler()),
         OrderMode::Unordered,
     )?
     .with_session(SESSION.clone())
     .with_expected_workers(max_threads)
     .start();
-    Ok(V3FileScan::new(scan, io, registration, count))
+    Ok(ScandalFileScan::new(scan, io, registration, count))
 }
 
 /// The V2 scan of the file's rows that the scan's row range and selection keep.
@@ -436,10 +436,9 @@ fn next_split_item(
                     Polled::Ready(Some(Err(err))) => return Err(err),
                     Polled::Ready(None) => {
                         if !global.aggregates.is_empty()
-                            && global
-                                .v3_blueprint
-                                .as_ref()
-                                .is_some_and(|blueprint| blueprint.is_aggregate())
+                            && global.base_request.as_ref().is_some_and(|request| {
+                                matches!(request.emit(), scandal::plan::Emit::Aggregate(_))
+                            })
                         {
                             let mut worker_agg = worker.take_agg_state()?;
                             let mut agg_guard = global.aggregate_state.lock();

@@ -21,8 +21,8 @@ fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResul
             vec![first, last]
         };
         let predicate = gt(root(), lit(0_i64)).bind(&dtype)?;
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(predicate))));
-        let scan = Scan::builder(Plan::from_partitions(dtype, parts), spec, mode)?
+        let request = ScanRequest::new(Some(predicate), crate::plan::Emit::project_all(&dtype));
+        let scan = Scan::builder(Plan::from_partitions(dtype, parts), request, mode)?
             .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
             .start();
         let mut owner = scan.worker();
@@ -50,8 +50,8 @@ fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResul
 #[test]
 fn parked_peers_do_not_outlive_their_wait() -> VortexResult<()> {
     let (root, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([1_i64]).into_array());
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
-    let scan = Scan::builder(root, spec, OrderMode::RowOrdered)?.start();
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(root.dtype()));
+    let scan = Scan::builder(root, request, OrderMode::RowOrdered)?.start();
     let mut worker = scan.worker();
     let WorkerStep::Compute(held) = worker.poll()? else {
         panic!("expected first leaf")
@@ -100,11 +100,11 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
         })
         .collect::<Vec<_>>();
     let dtype = children[0].dtype().clone();
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
     let scan = Arc::new(
         Scan::builder_with_scheduler(
             Plan::from_partitions(dtype, children),
-            spec,
+            request,
             scheduler.clone(),
             OrderMode::Unordered,
         )?
@@ -112,7 +112,7 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
     );
     let mut owner = scan.worker();
     assert!(matches!(owner.poll()?, WorkerStep::Blocked(_)));
-    assert!(!owner.shared.deque.is_empty());
+    assert!(!owner.registration.deque.is_empty());
     let mut peer = scan.worker();
     let WorkerStep::Blocked(wait) = peer.poll()? else {
         panic!("peer must park")
@@ -203,8 +203,9 @@ fn self_waking_file_yields_to_its_io_driver() -> VortexResult<()> {
         TrackingLeaf::new(PrimitiveArray::from_iter([10_i64]).into_array()).0,
         target,
     ))));
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
-    let scan = Scan::builder_with_scheduler(plan, spec, io.clone(), OrderMode::Unordered)?.start();
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
+    let scan =
+        Scan::builder_with_scheduler(plan, request, io.clone(), OrderMode::Unordered)?.start();
     let mut worker = scan.worker();
     let crate::scan::WorkerStep::Blocked(waiter) = worker.poll()? else {
         panic!("cooperative poll should return a ready waiter")

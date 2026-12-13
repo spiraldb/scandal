@@ -38,17 +38,17 @@ impl ScanWorker {
         next_offsets: super::unnest::UnnestOffsetsPlan,
         page: Option<ArrayRef>,
     ) -> VortexResult<Option<ArrayRef>> {
-        if !self.shared.needs_input() {
+        if !self.registration.needs_input() {
             return Ok(None);
         }
-        let reverse = self.shared.output.is_reverse_rows();
+        let reverse = self.registration.output.is_reverse_rows();
         if self.planner.has_any_dynamic_conjunct() {
             execution.unnest_resume = Some(next_offsets.resume_point(reverse));
         }
         // No sibling can interleave with this interval. Keep its original
         // position until the last page, including after dynamic revalidation.
         let ready = if let Some(arr) = page {
-            if let Some(buffer) = self.shared.output.order_buffer() {
+            if let Some(buffer) = self.registration.output.order_buffer() {
                 self.publish_ordered(buffer, execution.morsel.delivery_row_range(), arr, false)?;
                 self.try_pop_ordered_batch()?
             } else {
@@ -58,7 +58,7 @@ impl ScanWorker {
         } else {
             None
         };
-        if self.shared.needs_input() {
+        if self.registration.needs_input() {
             // The previous claim is irrevocable even if input closes during setup.
             let next = self.after_unnest_offsets_resolved(
                 execution,
@@ -83,7 +83,7 @@ impl ScanWorker {
         let mut reqs = Vec::new();
         super::unnest::collect_unnest_offsets_reads(
             &execution,
-            self.planner.request.blueprint(),
+            self.planner.request.program(),
             &target,
             &execution.morsel.live_rows,
             &mut reqs,
@@ -124,17 +124,17 @@ impl ScanWorker {
         mut offsets_plan: super::unnest::UnnestOffsetsPlan,
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
-        if !self.shared.needs_input() {
+        if !self.registration.needs_input() {
             return Ok(());
         }
-        let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
-            vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
+        let Some(cu) = self.planner.request.program().compiled_unnest().cloned() else {
+            vortex_bail!("Internal error: unnest phase on non-Unnest ScanProgram");
         };
         let has_elem_or_post_filter = !cu.elem_conjuncts.is_empty()
             || self
                 .planner
                 .request
-                .blueprint()
+                .program()
                 .unnest_spec()
                 .is_some_and(|s| s.post_filter.is_some());
         let page_raw_rows = if has_elem_or_post_filter {
@@ -143,14 +143,14 @@ impl ScanWorker {
             self.chunking.max_rows()
         };
         let Some(page_offsets) =
-            offsets_plan.take_next_page(page_raw_rows, self.shared.output.is_reverse_rows())
+            offsets_plan.take_next_page(page_raw_rows, self.registration.output.is_reverse_rows())
         else {
             self.prune_morsel(execution);
             return Ok(());
         };
         let rem_offsets = (!offsets_plan.is_exhausted()).then(|| Box::new(offsets_plan));
 
-        match (self.shared.output.order_buffer(), rem_offsets) {
+        match (self.registration.output.order_buffer(), rem_offsets) {
             (Some(buffer), tail)
                 if buffer
                     .await_head(execution.morsel.delivery_row_range().start, tail.is_some()) =>
@@ -177,12 +177,12 @@ impl ScanWorker {
         rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
-        let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
+        let Some(cu) = self.planner.request.program().compiled_unnest().cloned() else {
             vortex_bail!("missing compiled UNNEST");
         };
         if !page_offsets.raw_elem_rows.is_empty() && !cu.elem_conjuncts.is_empty() {
             let elem_conjuncts =
-                snapshot_elem_conjuncts(&cu.elem_conjuncts, self.shared.request.session());
+                snapshot_elem_conjuncts(&cu.elem_conjuncts, self.registration.request.session());
             let task = self.spawn_unnest_elem_zones_task(
                 Arc::clone(&target.elements),
                 page_offsets.raw_elem_rows.clone(),
@@ -220,8 +220,8 @@ impl ScanWorker {
         elem_rows: RowSet,
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
-        let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
-            vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
+        let Some(cu) = self.planner.request.program().compiled_unnest().cloned() else {
+            vortex_bail!("Internal error: unnest phase on non-Unnest ScanProgram");
         };
         if elem_rows.is_empty() && rem_offsets.is_none() && !offsets_plan.has_any_synth_null {
             self.prune_morsel(execution);
@@ -278,7 +278,7 @@ fn snapshot_elem_conjuncts(
     elem_conjuncts
         .iter()
         .map(|conj| {
-            let snap_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
+            let snap_eval = ScanProgram::snapshot_dynamic_expr(&conj.eval);
             if snap_eval == conj.eval {
                 return conj.clone();
             }
@@ -298,7 +298,7 @@ fn snapshot_elem_conjuncts(
             let falsify_proof = compile_falsify(&snap_eval);
             let (single_col_expr, single_col_falsify) = match &conj.single_col_expr {
                 Some((fid, col_expr)) => {
-                    let col_snap = Blueprint::snapshot_dynamic_expr(col_expr);
+                    let col_snap = ScanProgram::snapshot_dynamic_expr(col_expr);
                     let col_falsify = compile_falsify(&col_snap);
                     (Some((*fid, col_snap)), col_falsify)
                 }
@@ -308,10 +308,10 @@ fn snapshot_elem_conjuncts(
                 .single_path_expr
             {
                 Some((fp, path_expr)) => {
-                    let path_snap = Blueprint::snapshot_dynamic_expr(path_expr);
+                    let path_snap = ScanProgram::snapshot_dynamic_expr(path_expr);
                     let path_falsify = compile_falsify(&path_snap);
                     let ctx = exec_ctx.get_or_insert_with(|| ExecutionCtx::new(session.clone()));
-                    let null_sat = Blueprint::leaf_expr_null_can_satisfy(&path_snap, ctx);
+                    let null_sat = ScanProgram::leaf_expr_null_can_satisfy(&path_snap, ctx);
                     (Some((fp.clone(), path_snap)), path_falsify, null_sat)
                 }
                 None => (None, None, true),

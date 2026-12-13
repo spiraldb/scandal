@@ -14,12 +14,12 @@ impl ScanWorker {
         elem_rows: RowSet,
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
-        let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
-            vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
+        let Some(cu) = self.planner.request.program().compiled_unnest().cloned() else {
+            vortex_bail!("Internal error: unnest phase on non-Unnest ScanProgram");
         };
         let mut reqs = Vec::new();
         execution.collect_reads_with_masks(
-            self.planner.request.blueprint(),
+            self.planner.request.program(),
             &target.elements,
             &elem_rows,
             &cu.masks.elem_filter_masks,
@@ -44,7 +44,7 @@ impl ScanWorker {
         if ReadGoal::Collect.needs_stage(&target.elements, &cu.masks.elem_filter_masks) {
             let mut uncached = Vec::new();
             execution.collect_uncached_nested_nodes(
-                self.planner.request.blueprint(),
+                self.planner.request.program(),
                 &target.elements,
                 &elem_rows,
                 &cu.masks.elem_filter_masks,
@@ -66,7 +66,7 @@ impl ScanWorker {
             }
         }
         let operation = if execution.has_ready_unresolved_lists(
-            self.planner.request.blueprint(),
+            self.planner.request.program(),
             &target.elements,
             &elem_rows,
             &cu.masks.elem_filter_masks,
@@ -111,14 +111,14 @@ impl ScanWorker {
         buffers: &ReadBuffers,
         check_missing_reads: bool,
     ) -> VortexResult<()> {
-        let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
-            vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
+        let Some(cu) = self.planner.request.program().compiled_unnest().cloned() else {
+            vortex_bail!("Internal error: unnest phase on non-Unnest ScanProgram");
         };
 
         let parent_has_lists = !cu.masks.parent_masks.is_empty()
             && !final_plan.surviving_parent_rows.is_empty()
             && execution.has_ready_unresolved_lists(
-                self.planner.request.blueprint(),
+                self.planner.request.program(),
                 &execution.morsel.plan,
                 &final_plan.surviving_parent_rows,
                 &cu.masks.parent_masks,
@@ -128,7 +128,7 @@ impl ScanWorker {
         let elem_has_lists = !cu.masks.elem_remaining_project_masks.is_empty()
             && !final_plan.final_elem_rows.is_empty()
             && execution.has_ready_unresolved_lists(
-                self.planner.request.blueprint(),
+                self.planner.request.program(),
                 &target.elements,
                 &final_plan.final_elem_rows,
                 &cu.masks.elem_remaining_project_masks,
@@ -151,7 +151,7 @@ impl ScanWorker {
             let mut reqs = Vec::new();
             super::unnest::collect_unnest_project_reads(
                 &execution,
-                self.planner.request.blueprint(),
+                self.planner.request.program(),
                 &execution.morsel.plan,
                 &target,
                 &final_plan,
@@ -176,7 +176,7 @@ impl ScanWorker {
         let mut uncached_nested = Vec::new();
         if !cu.masks.parent_masks.is_empty() && !final_plan.surviving_parent_rows.is_empty() {
             execution.collect_uncached_nested_nodes(
-                self.planner.request.blueprint(),
+                self.planner.request.program(),
                 &execution.morsel.plan,
                 &final_plan.surviving_parent_rows,
                 &cu.masks.parent_masks,
@@ -188,7 +188,7 @@ impl ScanWorker {
             && !final_plan.final_elem_rows.is_empty()
         {
             execution.collect_uncached_nested_nodes(
-                self.planner.request.blueprint(),
+                self.planner.request.program(),
                 &target.elements,
                 &final_plan.final_elem_rows,
                 &cu.masks.elem_remaining_project_masks,

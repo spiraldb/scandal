@@ -17,8 +17,8 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, BoundExpression, EvalCx, EvidenceCost, IndexEvidence, IoCx,
@@ -108,7 +108,7 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
                 values.dtype().clone(),
                 SumV2.bind(NumericalAggregateOpts::default()),
             );
-            let query = Blueprint::compile_aggregates(Some(filter), vec![sum]);
+            let query = ScanProgram::compile_aggregates(Some(filter), vec![sum]);
             let leaf = Arc::clone(&values);
             let source = Arc::new(LessThanTen { has_partial });
             let plan = Plan::Indexed {
@@ -128,7 +128,7 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
             };
             let scan = Scan::open(
                 Arc::new(plan),
-                ScanSpec::new(Arc::new(query)),
+                ScanRequest::from(Arc::new(query)),
                 OrderMode::Unordered,
             )?;
             let mut worker = scan.worker();
@@ -196,14 +196,14 @@ fn later_metadata_does_not_win_first_over_earlier_data() -> VortexResult<()> {
         decoded: Mutex::default(),
     });
     let first = AggRequest::root(values.dtype().clone(), First.bind(EmptyOptions));
-    let query = Blueprint::compile_aggregates(None, vec![first]);
+    let query = ScanProgram::compile_aggregates(None, vec![first]);
     let plan = Plan::Zoned {
         data: Arc::new(Plan::Leaf(values)),
         zones: Arc::new(LaterFirst),
     };
     let scan = Scan::open(
         Arc::new(plan),
-        ScanSpec::new(Arc::new(query)),
+        ScanRequest::from(Arc::new(query)),
         OrderMode::Unordered,
     )?;
     let mut worker = scan.worker();
@@ -268,14 +268,14 @@ fn signed_sum_keeps_the_earlier_negative_term_before_the_overflow_boundary() -> 
         values.dtype().clone(),
         SumV2.bind(NumericalAggregateOpts::default()),
     );
-    let query = Blueprint::compile_aggregates(None, vec![sum]);
+    let query = ScanProgram::compile_aggregates(None, vec![sum]);
     let plan = Plan::Zoned {
         data: Arc::new(Plan::Leaf(values)),
         zones: Arc::new(LaterSums),
     };
     let order = PriorityOrder::descending(root().bind(plan.dtype())?).with_min_zone_rows(1);
     let plan = Arc::new(plan);
-    let request = ScanSpec::new(Arc::new(query));
+    let request = ScanRequest::from(Arc::new(query));
     for ranked in [false, true] {
         let builder = Scan::builder(Arc::clone(&plan), request.clone(), OrderMode::Unordered)?;
         let scan = if ranked {

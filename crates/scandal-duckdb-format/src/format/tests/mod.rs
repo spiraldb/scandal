@@ -1,9 +1,7 @@
 //! [`DuckDbFormat`] against DuckDB-written files: plans match the bridge path row for row,
 //! pruning drops `RowGroup`s, and statistics answers match brute force over the scanned rows.
 
-use std::sync::Arc;
-
-use scandal::format::{ScanNeeds, ScanSpec, ZoneGrain};
+use scandal::format::{LayoutRequirements, ZoneGrain};
 use scandal::plan::{
     self, AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, CompareOperator,
     FieldPath, MetadataRequest, NumericalAggregateOpts, ValueBound, bound,
@@ -23,7 +21,7 @@ use crate::DuckDbSession;
 mod discovery;
 mod fixture;
 
-use fixture::{COLUMNS, Fixture, ROWS, blueprint, col};
+use fixture::{COLUMNS, Fixture, ROWS, build_request, col};
 /// Which ids a filter keeps.
 type KeepId = fn(i64) -> bool;
 
@@ -49,14 +47,13 @@ fn plans_return_the_bridge_rows_filtered_and_unfiltered() -> VortexResult<()> {
     ];
     for table in ["plain", "deleted"] {
         for (filter, keep) in &filters {
-            let bp = blueprint(&dt, filter.clone())?;
+            let host_request = build_request(&dt, filter.clone())?;
             let (plan, _) = fixture.plan(
                 table,
-                &ScanSpec::new(Arc::clone(&bp))
-                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
+                &host_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
             )?;
-            let got = fixture.scan(plan, Arc::clone(&bp))?;
-            let bridge = fixture.scan(fixture.bridge_plan(table)?, bp)?;
+            let got = fixture.scan(plan, host_request.clone())?;
+            let bridge = fixture.scan(fixture.bridge_plan(table)?, host_request)?;
             assert_eq!(got, bridge, "{table} with {filter:?}");
             // Both plans share the decoder. Check payloads and validity against the writer SQL.
             let mut rows = got.into_iter();
@@ -88,12 +85,12 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
     assert!(zones.zone_count() >= 3, "fixture needs several row groups");
     let last_zone_rows = *zones.rows.last().ok_or_else(|| vortex_err!("no zones"))?;
 
-    let bp = blueprint(
+    let base_request = build_request(
         &dt,
         Some(bound::gt_eq(col(&dt, "id"), bound::lit(250_000_i64))),
     )?;
-    let spec = ScanSpec::new(bp);
-    let request = spec.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+    let request =
+        base_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, dynamic) = fixture.plan("deleted", &request)?;
     assert_eq!(
         plan.row_count(),
@@ -111,16 +108,16 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
         plan::col("id"),
     )
     .bind(&dt)?;
-    let dynamic_request = ScanSpec::new(blueprint(&dt, Some(filter))?)
+    let dynamic_request = build_request(&dt, Some(filter))?
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, dynamic) = fixture.plan("deleted", &dynamic_request)?;
     assert_eq!(plan.row_count(), last_zone_rows);
     assert_eq!(dynamic, u64::try_from(zones.zone_count() - 1).unwrap_or(0));
 
     // Row addresses cover the whole table, so nothing is pruned.
-    let addressed = spec.with_needs(ScanNeeds {
+    let addressed = base_request.with_requirements(LayoutRequirements {
         row_address: true,
-        ..ScanNeeds::default()
+        ..LayoutRequirements::default()
     });
     let addressed = addressed.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, _) = fixture.plan("deleted", &addressed)?;
@@ -234,7 +231,7 @@ fn summarize_and_zone_aggregates_match_brute_force() -> VortexResult<()> {
     let mut ctx = session.create_execution_ctx();
     for table in ["plain", "deleted"] {
         let metadata = fixture.open(table)?;
-        let rows = fixture.scan(fixture.bridge_plan(table)?, blueprint(&dt, None)?)?;
+        let rows = fixture.scan(fixture.bridge_plan(table)?, build_request(&dt, None)?)?;
         let exact = table == "plain";
         assert_eq!(
             metadata

@@ -8,11 +8,11 @@
 //! [`BoundExpression`], [`ScalarFnVTable`], [`AggregateFnRef`], [`FieldMask`], and
 //! [`BufferHandle`](vortex_array::buffer::BufferHandle).
 //!
-//! An engine supplies a root [Plan], a [ScanSpec] and host resources to
+//! An engine supplies a root [Plan], a [ScanRequest] and host resources to
 //! [Scan::builder_with_scheduler]. Binding validates the original physical
 //! domain before a worker can discover, compact or publish any rows.
-//! [Layout::plan] accepts the same query for reusable metadata. Each
-//! [ScanPlan::start] allocates a fresh execution over the shared root.
+//! [Layout::prepare] accepts the same query for reusable metadata. Each
+//! [PreparedScan::start] allocates a fresh execution over the shared root.
 
 #![allow(
     clippy::absolute_paths,
@@ -59,6 +59,7 @@ pub mod kernel;
 #[cfg(feature = "merge")]
 pub mod merge;
 pub mod morsel;
+pub mod operator;
 pub mod plan;
 #[cfg(feature = "probe")]
 pub mod probe;
@@ -84,7 +85,8 @@ pub use cache::{
     decode_aggregate_partials, decode_array, decode_row_set, encode_aggregate_partials,
     encode_array, encode_row_set,
 };
-pub use format::{Layout, ScanSpec};
+pub use format::Layout;
+pub use format::request::ScanRequest;
 pub use io::{
     ByteRead, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
     IoScope, IoSession, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
@@ -126,11 +128,11 @@ pub use probe::{
     SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };
 pub use scan::{
-    ComputeResult, Frontier, InlineExecutor, IssuedCompute, Morsel, OrderMode, PriorityOrder, Scan,
-    ScanBuilder, ScanOptions, ScanPlan, ScanWorker, WorkerExecutor, WorkerProgress, WorkerStats,
-    WorkerStep,
+    ComputeResult, Frontier, InlineExecutor, IssuedCompute, Morsel, OrderMode, PreparedScan,
+    PriorityOrder, Scan, ScanBuilder, ScanOptions, ScanWorker, WorkerExecutor, WorkerProgress,
+    WorkerStats, WorkerStep,
 };
-pub use session::{ScanV3Session, ScanV3SessionExt};
+pub use session::{ScanSession, ScanSessionExt};
 pub use split::{Split, SplitProgress, SplitState, Splitter};
 pub use sync::{FlightTable, OrderBuffer, RowLimit, SpanGuard, Waiter};
 

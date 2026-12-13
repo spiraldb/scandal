@@ -57,7 +57,7 @@ use vortex_scan::initialize as init_scan;
 use vortex_session::VortexSession;
 
 use scandal::budget::SegmentBudget;
-use scandal::compile::Blueprint;
+use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -71,7 +71,7 @@ use crate::{
     DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES, DecodedSegmentCache, DecodedZoneStatsCache,
     VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder, VortexZonePruner,
 };
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 
 /// In-memory `IoScheduler` test pump helper for unit tests.
 #[derive(Debug, Default)]
@@ -161,13 +161,9 @@ fn drive_scan_in_memory(
     scheduler: Arc<IoScheduler>,
     file_bytes: &ByteBuffer,
 ) -> VortexResult<Vec<ArrayRef>> {
-    let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj)?);
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanSpec::new(bp),
-        Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
-    )?;
+    let request = ScanRequest::project_columns(plan.dtype(), None, proj)?;
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::RowOrdered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     for _ in 0..4096_u64 {
@@ -504,13 +500,9 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         );
 
         let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
-        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj)?);
-        let scan = Scan::open_with_scheduler(
-            plan,
-            ScanSpec::new(bp),
-            Arc::clone(&scheduler),
-            OrderMode::Unordered,
-        )?;
+        let request = ScanRequest::project_columns(plan.dtype(), None, proj)?;
+        let scan =
+            Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)?;
         let mut worker = scan.worker();
         let mut scan_gets = 0usize;
         let mut rows = 0usize;
@@ -649,13 +641,9 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
                 Max.bind(NumericalAggregateOpts::default()),
             )?,
         ];
-        let bp = Arc::new(Blueprint::compile_aggregates(None, aggs));
-        let scan = Scan::open_with_scheduler(
-            plan,
-            ScanSpec::new(bp),
-            Arc::clone(&scheduler),
-            OrderMode::Unordered,
-        )?;
+        let request = ScanRequest::new(None, scandal::plan::Emit::Aggregate(aggs));
+        let scan =
+            Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)?;
         let mut worker = scan.worker();
         let mut data_gets = 0usize;
         loop {
@@ -690,7 +678,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
                 bound::lit(0.03_f64),
             ),
         );
-        let bp_flt = Arc::new(Blueprint::compile(
+        let program_flt = Arc::new(ScanProgram::compile(
             &root_dt,
             Some(pred),
             ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
@@ -701,7 +689,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
                 builder
                     .open_pruned_sans_io(
                         Some(file_bytes.len() as u64),
-                        bp_flt.conjuncts(),
+                        program_flt.conjuncts(),
                         &mut io_cx,
                     )
                     .await
@@ -725,7 +713,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         );
         let scan_flt = Scan::open_with_scheduler(
             pruned_plan,
-            ScanSpec::new(bp_flt),
+            ScanRequest::from(program_flt),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?;
@@ -797,7 +785,7 @@ fn uniform_prebuilt_zone_pruner_tracks_per_column_satisfiable_cols() -> VortexRe
         let root_dt = vxf.footer().layout().dtype().clone();
         let pred =
             and(gt_eq(col("k"), lit(8_192_i32)), lt(col("v"), lit(50_i32))).bind(&root_dt)?;
-        let bp = Blueprint::compile(&root_dt, Some(pred), ColMask::all())?;
+        let program = ScanProgram::compile(&root_dt, Some(pred), ColMask::all())?;
 
         // Preload all segments into map so `prune_windows_with_satisfiable_cols` runs 0-I/O
         // and exercises both cache populate (pass 1) and `PrebuiltZoneStatColumns` hit (pass 2)!
@@ -815,7 +803,7 @@ fn uniform_prebuilt_zone_pruner_tracks_per_column_satisfiable_cols() -> VortexRe
         for _ in 0..2 {
             let (surviving, sat_cols) = VortexZonePruner::prune_windows_with_satisfiable_cols(
                 vxf.footer(),
-                bp.conjuncts(),
+                program.conjuncts(),
                 &preloaded,
                 Some(&z_cache),
                 obj_id,

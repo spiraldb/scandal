@@ -104,7 +104,7 @@ pub(crate) use builder::VortexPlanBuilder;
 pub use builder::open_footer_sans_io;
 #[cfg(feature = "probe")]
 pub use builder::run::VortexRun;
-pub use data_source::{VortexV3DataSource, VortexV3FileEntry};
+pub use data_source::{ScandalDataSource, VortexFileEntry};
 pub use dict::DictLowerer;
 pub use field_table::VortexFieldTable;
 pub use format::{VortexFileNode, VortexFormat, VortexScanParams, VortexZoneStatEntry};

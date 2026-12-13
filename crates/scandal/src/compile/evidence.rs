@@ -458,7 +458,7 @@ impl EvidenceEvaluator {
     pub fn ensure_rules_registered(session: &VortexSession) {
         use vortex_session::SessionExt;
         if session.get_opt::<StatsSession>().is_some() {
-            let guard = session.get::<crate::session::ScanV3Session>();
+            let guard = session.get::<crate::session::ScanSession>();
             guard.ensure_prune_rules_once(|| Self::register_rules(session));
         }
     }

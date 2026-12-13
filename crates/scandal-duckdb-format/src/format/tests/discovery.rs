@@ -18,7 +18,7 @@ use std::task::{Context, Waker};
 use std::time::Instant;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::fixture::{Fixture, blueprint, run_duckdb};
+use super::fixture::{Fixture, build_request, run_duckdb};
 use crate::deser::MetaReader;
 use crate::{DuckDbDatabase, DuckDbOpenOptions};
 
@@ -91,8 +91,12 @@ fn lazy_open_follows_the_catalog_across_physical_blocks() -> VortexResult<()> {
     assert_eq!(db.catalog().tables.len(), names.len());
     for (i, name) in (0_i64..).zip(&names) {
         let plan = db.table_plan(name)?;
-        let bp = blueprint(plan.dtype(), None)?;
-        assert_eq!(f.scan(plan, bp)?, [[Some(i), Some(i * 3), None]], "{name}");
+        let host_request = build_request(plan.dtype(), None)?;
+        assert_eq!(
+            f.scan(plan, host_request)?,
+            [[Some(i), Some(i * 3), None]],
+            "{name}"
+        );
     }
     Ok(())
 }

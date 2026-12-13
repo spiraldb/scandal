@@ -6,7 +6,7 @@ use crate::scan::planner::fields::FieldDemand;
 
 impl ScanWorker {
     pub(super) fn prune_morsel(&self, execution: MorselExecution) {
-        self.shared
+        self.registration
             .output
             .mark_pruned(execution.morsel.delivery_row_range());
     }
@@ -27,7 +27,9 @@ impl ScanWorker {
             &mut morsel.live_rows,
             &mut morsel.subtree_context,
         )? {
-            self.shared.output.mark_pruned(morsel.delivery_row_range());
+            self.registration
+                .output
+                .mark_pruned(morsel.delivery_row_range());
             return Ok(());
         }
         if let Some(order) = self.priority_order.as_ref()
@@ -63,17 +65,10 @@ impl ScanWorker {
         if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
             return Ok(());
         }
-        if !self.shared.output.has_row_limit()
-            && !self.planner.request.blueprint().uses_zone_aggregates()
+        if !self.registration.output.has_row_limit()
+            && !self.planner.request.program().uses_zone_aggregates()
         {
-            for (c_idx, conj) in self
-                .planner
-                .request
-                .blueprint()
-                .conjuncts
-                .iter()
-                .enumerate()
-            {
+            for (c_idx, conj) in self.planner.request.program().conjuncts.iter().enumerate() {
                 if conj.is_advisory_dynamic()
                     && execution
                         .satisfaction_by_slot
@@ -82,7 +77,7 @@ impl ScanWorker {
                 {
                     let cur_gen = self.conjunct_dyn_gen(c_idx);
                     if self
-                        .shared
+                        .registration
                         .bindings
                         .ewma
                         .should_skip_advisory_dynamic(c_idx, cur_gen)

@@ -64,7 +64,7 @@ impl ExpandedFile {
         request: &ExpansionRequest,
         file: impl FnOnce() -> Arc<dyn LazyNode>,
     ) -> Self {
-        if request.needs().finest_zones.is_empty()
+        if request.requirements().finest_zones.is_empty()
             || request.deletes().is_some()
             || self.static_zones_pruned != 0
             || self.dynamic_zones_pruned != 0
@@ -215,7 +215,7 @@ impl SchemaProjection {
             return self.apply(plan);
         };
         let projected = self.apply(data)?;
-        if request.needs().finest_zones.is_empty()
+        if request.requirements().finest_zones.is_empty()
             || request.allows_open_pruning()
             || request.deletes().is_some()
             || !metadata.describes(data)

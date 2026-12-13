@@ -48,10 +48,10 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use scandal::budget::SegmentBudget;
-use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanSpec, ScanTuning};
+use scandal::format::{FileFormat, LayoutHints};
 use scandal::host::LocalFileDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
 use scandal::scan::{OrderMode, Scan};
 use scandal_bench::compat::PartitionStream;
@@ -999,15 +999,15 @@ async fn run_direct_segment_budget_suite(
                         ]),
                     )
                 };
-                let blueprint = Arc::new(Blueprint::compile(&li_dtype, pred_opt, proj_cols)?);
+                let request = ScanRequest::project_columns(&li_dtype, pred_opt, proj_cols)?;
                 let format: Arc<dyn FileFormat> = if is_pq {
                     Arc::new(scandal_parquet::ParquetFormat::new(vx_session.clone()))
                 } else {
                     Arc::new(scandal_vortex::VortexFormat::new(vx_session.clone()))
                 };
-                let request = ScanSpec::new(Arc::clone(&blueprint)).with_tuning(ScanTuning {
+                let open_request = request.clone().with_hints(LayoutHints {
                     target_morsel_rows: Some(65_536),
-                    ..ScanTuning::default()
+                    ..LayoutHints::default()
                 });
 
                 let mut child_plans: Vec<Arc<Plan>> = Vec::with_capacity(obj_ids.len());
@@ -1019,7 +1019,12 @@ async fn run_direct_segment_budget_suite(
                     let mut sess_io = scope.session();
                     let mut io_cx = IoCx::new(&scope, &mut sess_io);
                     let (_node, p) = drive_with_io_pump(
-                        open_planned(format.as_ref(), &spec, |_| Ok(request.clone()), &mut io_cx),
+                        open_planned(
+                            format.as_ref(),
+                            &spec,
+                            |_| Ok(open_request.clone()),
+                            &mut io_cx,
+                        ),
                         &pump,
                     )
                     .await?;
@@ -1033,7 +1038,7 @@ async fn run_direct_segment_budget_suite(
                 let scan = Arc::new(
                     Scan::builder_with_scheduler(
                         root_plan,
-                        ScanSpec::new(blueprint),
+                        request,
                         Arc::clone(&scheduler),
                         OrderMode::Unordered,
                     )?

@@ -13,8 +13,8 @@ use vortex_array::arrays::{BoolArray, DictArray, VarBinViewArray};
 use vortex_expr::{get_item, root};
 use vortex_session::VortexSession;
 
-use crate::compile::{Blueprint, ZoneStats};
-use crate::format::ScanSpec;
+use crate::ScanRequest;
+use crate::compile::ZoneStats;
 use crate::io::IoRequest;
 use crate::plan::{
     Emit, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
@@ -294,7 +294,7 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
 
     let k_expr = get_item("k", root()).bind(&struct_dt)?;
     let v_expr = get_item("v", root()).bind(&struct_dt)?;
-    let bp = Arc::new(Blueprint::compile_emit(
+    let request = ScanRequest::new(
         None,
         Emit::GroupBy {
             keys: vec![k_expr],
@@ -303,9 +303,9 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
                 AggRequest::expr(v_expr, SumV2.bind(NumericalAggregateOpts::default())),
             ],
         },
-    ));
+    );
 
-    let scan = Scan::open(root_plan, ScanSpec::new(bp), OrderMode::Unordered)?;
+    let scan = Scan::open(root_plan, request, OrderMode::Unordered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     loop {
@@ -372,15 +372,15 @@ fn dict_all_values_referenced_distinct_skips_codes_io() -> VortexResult<()> {
     });
 
     let k_expr = get_item("region", root()).bind(&struct_dt)?;
-    let bp = Arc::new(Blueprint::compile_emit(
+    let request = ScanRequest::new(
         None,
         Emit::GroupBy {
             keys: vec![k_expr],
             aggs: Vec::new(),
         },
-    ));
+    );
 
-    let scan = Scan::open(root_plan, ScanSpec::new(bp), OrderMode::Unordered)?;
+    let scan = Scan::open(root_plan, request, OrderMode::Unordered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     loop {
@@ -566,7 +566,7 @@ fn nullable_struct_does_not_fold_from_unmasked_child_zone_stats() -> VortexResul
 
     let k_expr = get_item("k", root()).bind(&struct_dt)?;
     let v_expr = get_item("v", root()).bind(&struct_dt)?;
-    let bp = Arc::new(Blueprint::compile_emit(
+    let request = ScanRequest::new(
         None,
         Emit::GroupBy {
             keys: vec![k_expr],
@@ -575,9 +575,9 @@ fn nullable_struct_does_not_fold_from_unmasked_child_zone_stats() -> VortexResul
                 AggRequest::expr(v_expr, SumV2.bind(NumericalAggregateOpts::default())),
             ],
         },
-    ));
+    );
 
-    let scan = Scan::open(root_plan, ScanSpec::new(bp), OrderMode::Unordered)?;
+    let scan = Scan::open(root_plan, request, OrderMode::Unordered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     loop {

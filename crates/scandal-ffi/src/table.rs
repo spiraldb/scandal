@@ -10,8 +10,8 @@ use std::task::{Context, Poll, Waker};
 
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_schema::SchemaRef;
-use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanNeeds, ScanSpec};
+use scandal::ScanRequest;
+use scandal::format::{FileFormat, LayoutRequirements};
 use scandal::host::HostIoDriver;
 use scandal::io::IoScheduler;
 use scandal::plan::ColMask;
@@ -94,11 +94,10 @@ impl ScandalTable {
         let mut io_session = scope.session();
         let mut io = IoCx::new(&scope, &mut io_session);
         drive_future_sync(scheduler, self.io_driver.as_ref(), async {
-            let blueprint = Blueprint::compile(self.plan.dtype(), None, projection)?;
-            let request = ScanSpec::new(Arc::new(blueprint))
-                .with_needs(ScanNeeds {
+            let request = ScanRequest::project_columns(self.plan.dtype(), None, projection)?
+                .with_requirements(LayoutRequirements {
                     row_address: true,
-                    ..ScanNeeds::default()
+                    ..LayoutRequirements::default()
                 })
                 .for_expansion(session);
             self.plan.expand_files(&request, &mut io, 1).await

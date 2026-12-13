@@ -38,13 +38,13 @@ use datafusion::prelude::SessionConfig;
 use futures::future::BoxFuture;
 use object_store::local::LocalFileSystem;
 use scandal::budget::{BudgetIntent, CacheTier, PinnedKind, S3FifoCache, SegmentBudget};
-use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanSpec};
+use scandal::format::FileFormat;
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
     ReadResult, ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{IoCx, LazyNode, Plan};
 use scandal::scan::{BenchStealPool, OrderMode};
 use scandal::sync::{FlightAcquire, FlightTable, WaitQueue};
@@ -508,11 +508,12 @@ fn run_sync_pull_scan(
             Arc::new(ScandalParquetFormat::new(VortexSession::default()))
         };
         let node = open_sync(format.as_ref(), &spec, &sched, local_driver.as_ref());
-        let bp = Arc::new(Blueprint::compile(node.dtype(), None, ColMask::all()).expect("bp"));
+        let request =
+            ScanRequest::project_columns(node.dtype(), None, ColMask::all()).expect("request");
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 Arc::new(Plan::Lazy(node)),
-                ScanSpec::new(bp),
+                request,
                 sched,
                 OrderMode::Unordered,
             )

@@ -337,7 +337,7 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
         );
         let state = exec.init_shared_state()?;
         observations.push((
-            opened.request.tuning().coarse_morsels,
+            opened.request.hints().coarse_morsels,
             parts.len(),
             state.scan().options().max_scan_lazy_scouts,
         ));

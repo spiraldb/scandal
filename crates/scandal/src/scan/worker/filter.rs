@@ -14,7 +14,7 @@ impl ScanWorker {
     ) -> Option<CachedDictFilter> {
         let values_key = DictValuesKey::from_values_plan(values_plan);
         let cur_gen = self.conjunct_dyn_gen(c_idx);
-        self.shared
+        self.registration
             .bindings
             .dictionaries
             .get(&(share_id, values_key, c_idx), cur_gen)
@@ -32,11 +32,15 @@ impl ScanWorker {
         &mut self,
         execution: MorselExecution,
     ) -> VortexResult<()> {
-        let order = self.shared.bindings.ewma.ordered_conjuncts_with_priors(
-            self.planner.request.blueprint().conjuncts.len(),
-            0,
-            &self.planner.request.blueprint().conjunct_priors,
-        );
+        let order = self
+            .registration
+            .bindings
+            .ewma
+            .ordered_conjuncts_with_priors(
+                self.planner.request.program().conjuncts.len(),
+                0,
+                &self.planner.request.program().conjunct_priors,
+            );
         let active_rows = execution.morsel.live_rows.clone();
         if order.len() > 1 && matches!(execution.morsel.plan.as_ref(), Plan::Struct { .. }) {
             return self.start_prefilter_evidence_wave(execution, order.to_vec(), active_rows);
@@ -66,7 +70,7 @@ impl ScanWorker {
                 &ReadBuffers::empty(),
             );
         };
-        let bp = Arc::clone(self.planner.request.blueprint());
+        let program = Arc::clone(self.planner.request.program());
         let mut io_candidates = Vec::new();
 
         // Pass 1: evaluate all in-memory zone maps synchronously (0 I/O, 0 task allocs).
@@ -79,7 +83,7 @@ impl ScanWorker {
             {
                 continue;
             }
-            let conjunct = &bp.conjuncts[c_idx];
+            let conjunct = &program.conjuncts[c_idx];
             if self
                 .planner
                 .updates
@@ -87,15 +91,15 @@ impl ScanWorker {
                 .and_then(Option::as_ref)
                 .is_some()
             {
-                let live_eval = Blueprint::snapshot_dynamic_expr(&conjunct.eval);
+                let live_eval = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
                 if live_eval
                     .as_opt::<Literal>()
                     .and_then(|s| s.as_bool_opt())
                     .is_some_and(|b| b.value() != Some(true))
                 {
                     let cur_gen = self.conjunct_dyn_gen(c_idx);
-                    self.shared.bindings.ewma.record(c_idx, 0, 100, 0);
-                    self.shared
+                    self.registration.bindings.ewma.record(c_idx, 0, 100, 0);
+                    self.registration
                         .bindings
                         .ewma
                         .record_dynamic_selectivity(c_idx, cur_gen, 0);
@@ -144,8 +148,8 @@ impl ScanWorker {
         if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
             return Ok(());
         }
-        let bp = Arc::clone(self.planner.request.blueprint());
-        let decode_cols = FieldDemand::payload(&bp, &execution.morsel);
+        let program = Arc::clone(self.planner.request.program());
+        let decode_cols = FieldDemand::payload(&program, &execution.morsel);
 
         while step < order.len() {
             let c_idx = order[step];
@@ -158,7 +162,7 @@ impl ScanWorker {
                 step += 1;
                 continue;
             }
-            let conjunct = &bp.conjuncts[c_idx];
+            let conjunct = &program.conjuncts[c_idx];
             if self
                 .planner
                 .updates
@@ -166,15 +170,15 @@ impl ScanWorker {
                 .and_then(Option::as_ref)
                 .is_some()
             {
-                let live_eval = Blueprint::snapshot_dynamic_expr(&conjunct.eval);
+                let live_eval = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
                 if live_eval
                     .as_opt::<Literal>()
                     .and_then(|s| s.as_bool_opt())
                     .is_some_and(|b| b.value() != Some(true))
                 {
                     let cur_gen = self.conjunct_dyn_gen(c_idx);
-                    self.shared.bindings.ewma.record(c_idx, 0, 100, 0);
-                    self.shared
+                    self.registration.bindings.ewma.record(c_idx, 0, 100, 0);
+                    self.registration
                         .bindings
                         .ewma
                         .record_dynamic_selectivity(c_idx, cur_gen, 0);
@@ -418,7 +422,7 @@ impl ScanWorker {
                                 .is_some() =>
                         {
                             DictPushdownCompiler::check_path_with_nullability(
-                                &Blueprint::snapshot_dynamic_expr(&conjunct.eval),
+                                &ScanProgram::snapshot_dynamic_expr(&conjunct.eval),
                                 effective_nullable,
                             )
                         }
@@ -428,9 +432,9 @@ impl ScanWorker {
                     let top_cached = execution
                         .decode_cache
                         .col_cache
-                        .get(bp.slot_for_field_id(top_col), &active_rows)
+                        .get(program.slot_for_field_id(top_col), &active_rows)
                         .is_some();
-                    let path_cached = bp
+                    let path_cached = program
                         .slot_for_path(cand_path)
                         .is_some_and(|s| execution.decode_cache.col_cache.has(s, &active_rows));
                     if let DictPushdownEligibility::Eligible(target_path) = elig
@@ -462,7 +466,7 @@ impl ScanWorker {
                         let val_rows = values_plan.dictionary_value_rows()?;
                         let mut val_reqs = Vec::new();
                         execution.collect_reads(
-                            self.planner.request.blueprint(),
+                            self.planner.request.program(),
                             &values_plan,
                             &val_rows,
                             &mut val_reqs,
@@ -519,7 +523,7 @@ impl ScanWorker {
                 let morsel_rows = execution.morsel.plan.row_count();
                 let use_full_span = should_use_full_span(
                     &execution,
-                    &bp,
+                    &program,
                     conjunct,
                     is_struct_root,
                     root_validity_plan.as_ref(),
@@ -533,7 +537,7 @@ impl ScanWorker {
                 for (id, child, child_masks) in &filter_fields {
                     if let Some(full_rs) = &full_rows {
                         col_needs_full.push(true);
-                        let slot = bp.slot_for_field_id(*id);
+                        let slot = program.slot_for_field_id(*id);
                         if execution
                             .decode_cache
                             .col_cache
@@ -542,7 +546,7 @@ impl ScanWorker {
                         {
                             let field_plan_path = PlanPath::root_field(id.0);
                             execution.collect_reads_at_plan_path(
-                                self.planner.request.blueprint(),
+                                self.planner.request.program(),
                                 child,
                                 full_rs,
                                 child_masks,
@@ -558,7 +562,7 @@ impl ScanWorker {
                     let in_decode = decode_cols.contains_in_dtype(*id, root_dtype);
                     let in_later_outside = is_partial
                         && order[step + 1..].iter().any(|&next_c| {
-                            let next_referenced = bp.conjuncts[next_c]
+                            let next_referenced = program.conjuncts[next_c]
                                 .filter_cols
                                 .contains_in_dtype(*id, root_dtype);
                             next_referenced
@@ -572,14 +576,14 @@ impl ScanWorker {
                         !is_partial || (is_full_child && (in_decode || in_later_outside));
                     col_needs_full.push(read_full);
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
-                    let slot = bp.slot_for_field_id(*id);
+                    let slot = program.slot_for_field_id(*id);
                     if !execution.decode_cache.col_cache.has(slot, target_rows)
                         && (!is_partial
                             || !execution.decode_cache.col_cache.has(slot, &active_rows))
                     {
                         let field_plan_path = PlanPath::root_field(id.0);
                         execution.collect_reads_at_plan_path(
-                            self.planner.request.blueprint(),
+                            self.planner.request.program(),
                             child,
                             target_rows,
                             child_masks,
@@ -592,7 +596,7 @@ impl ScanWorker {
                 if let Some(vp) = &root_validity_plan {
                     let val_plan_path = PlanPath::root_validity();
                     execution.collect_reads_at_plan_path(
-                        self.planner.request.blueprint(),
+                        self.planner.request.program(),
                         vp,
                         &eval_rows,
                         &[FieldMask::All],
@@ -639,12 +643,12 @@ impl ScanWorker {
                     filter_fields.iter().zip(&col_needs_full)
                 {
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
-                    let slot = bp.slot_for_field_id(*id);
+                    let slot = program.slot_for_field_id(*id);
                     if !execution.decode_cache.col_cache.has(slot, target_rows)
                         && (!is_partial
                             || !execution.decode_cache.col_cache.has(slot, &active_rows))
                         && execution.has_ready_unresolved_lists_at_plan_path(
-                            self.planner.request.blueprint(),
+                            self.planner.request.program(),
                             child,
                             target_rows,
                             child_masks,
@@ -660,7 +664,7 @@ impl ScanWorker {
                 if !has_ready_list
                     && let Some(vp) = &root_validity_plan
                     && execution.has_ready_unresolved_lists_at_plan_path(
-                        self.planner.request.blueprint(),
+                        self.planner.request.program(),
                         vp,
                         &eval_rows,
                         &[FieldMask::All],
@@ -798,7 +802,7 @@ impl ScanWorker {
         cached: CachedDictFilter,
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
-        let bp = Arc::clone(self.planner.request.blueprint());
+        let program = Arc::clone(self.planner.request.program());
         let c_idx = order[step];
         let is_dyn = self
             .planner
@@ -807,18 +811,19 @@ impl ScanWorker {
             .and_then(Option::as_ref)
             .is_some();
         if cached.val_mask.true_count() == 0 {
-            self.shared.bindings.ewma.record(c_idx, 0, 1_000, 0);
+            self.registration.bindings.ewma.record(c_idx, 0, 1_000, 0);
             if is_dyn {
-                self.shared
-                    .bindings
-                    .ewma
-                    .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
+                self.registration.bindings.ewma.record_dynamic_selectivity(
+                    c_idx,
+                    cached.dyn_gen,
+                    0,
+                );
             }
             self.prune_morsel(execution);
             return Ok(());
         }
         let root_dtype = execution.morsel.plan.dtype();
-        let decode_cols = FieldDemand::payload(&bp, &execution.morsel);
+        let decode_cols = FieldDemand::payload(&program, &execution.morsel);
         let in_decode = col_mask_contains_path(&decode_cols, &target_path, root_dtype);
         let still_needed = in_decode
             || order[step + 1..].iter().any(|&next_c| {
@@ -827,7 +832,7 @@ impl ScanWorker {
                     .get(next_c)
                     .is_none_or(|s| !s.is_all())
                     && col_mask_contains_path(
-                        &bp.conjuncts[next_c].filter_cols,
+                        &program.conjuncts[next_c].filter_cols,
                         &target_path,
                         root_dtype,
                     )
@@ -837,9 +842,12 @@ impl ScanWorker {
             && ancestor_validities.is_empty()
             && !still_needed
         {
-            self.shared.bindings.ewma.record(c_idx, 0, 1_000, 1_000_000);
+            self.registration
+                .bindings
+                .ewma
+                .record(c_idx, 0, 1_000, 1_000_000);
             if is_dyn {
-                self.shared.bindings.ewma.record_dynamic_selectivity(
+                self.registration.bindings.ewma.record_dynamic_selectivity(
                     c_idx,
                     cached.dyn_gen,
                     1_000_000,
@@ -852,14 +860,14 @@ impl ScanWorker {
         }
         let mut codes_reqs = Vec::new();
         execution.collect_reads(
-            self.planner.request.blueprint(),
+            self.planner.request.program(),
             &codes_plan,
             &active_rows,
             &mut codes_reqs,
         )?;
         for val_plan in &ancestor_validities {
             execution.collect_reads(
-                self.planner.request.blueprint(),
+                self.planner.request.program(),
                 val_plan,
                 &active_rows,
                 &mut codes_reqs,
@@ -919,7 +927,7 @@ impl ScanWorker {
         if cap <= 1 {
             return 1;
         }
-        let dq = self.shared.deque.summary();
+        let dq = self.registration.deque.summary();
         let in_flight_slots = self
             .slots
             .len()
@@ -935,7 +943,8 @@ impl ScanWorker {
                 return cap;
             }
         }
-        let unclaimed = u64::try_from(self.shared.frontier.unclaimed_work()).unwrap_or(u64::MAX);
+        let unclaimed =
+            u64::try_from(self.registration.frontier.unclaimed_work()).unwrap_or(u64::MAX);
         total.saturating_add(unclaimed).min(cap)
     }
 
@@ -954,7 +963,7 @@ impl ScanWorker {
         dict_codes: Option<(&Arc<Plan>, &[Arc<Plan>])>,
         reads: &mut ReadDependencies,
     ) -> bool {
-        if self.planner.request.blueprint().is_unnest()
+        if self.planner.request.program().is_unnest()
             || reads.required().is_empty()
             || execution.late_mat_recorded
         {
@@ -962,7 +971,7 @@ impl ScanWorker {
         }
         let first_obj_id = reads.required()[0].target.object;
         let profile = self
-            .shared
+            .registration
             .scheduler
             .latency_profile(first_obj_id)
             .unwrap_or_else(ObjectLatencyProfile::in_memory);
@@ -991,7 +1000,7 @@ impl ScanWorker {
             {
                 continue;
             }
-            observed_ppms.push(self.shared.bindings.ewma.selectivity_ppm(c_idx, 0));
+            observed_ppms.push(self.registration.bindings.ewma.selectivity_ppm(c_idx, 0));
         }
         let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
         let remaining_conjuncts = observed_ppms.len().saturating_sub(1) as u64;
@@ -1045,7 +1054,7 @@ impl ScanWorker {
             }
             let next_masks = masks_for_plan(
                 &execution.morsel.plan,
-                &self.planner.request.blueprint().conjuncts[next_c].filter_cols,
+                &self.planner.request.program().conjuncts[next_c].filter_cols,
             );
             if ReadGoal::Decode.needs_stage(&execution.morsel.plan, &next_masks) {
                 if !execution.late_mat_recorded {
@@ -1062,12 +1071,12 @@ impl ScanWorker {
         // hops across multi-conjunct filters (`f0 -> f1 -> f2`) at negligible byte cost!
         let mut extra_filter_raw = Vec::new();
         let mut extra_payload_raw = Vec::new();
-        let blueprint = self.planner.request.blueprint();
+        let program = self.planner.request.program();
         if let Some((codes_plan, ancestor_validities)) = dict_codes {
             ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
-                execution.collect_reads(blueprint, codes_plan, active_rows, out)?;
+                execution.collect_reads(program, codes_plan, active_rows, out)?;
                 for validity in ancestor_validities {
-                    execution.collect_reads(blueprint, validity, active_rows, out)?;
+                    execution.collect_reads(program, validity, active_rows, out)?;
                 }
                 Ok(())
             });
@@ -1082,22 +1091,22 @@ impl ScanWorker {
             }
             ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
                 execution.collect_reads_masked(
-                    blueprint,
+                    program,
                     &execution.morsel.plan,
                     active_rows,
-                    &blueprint.conjuncts[next_c].filter_cols,
+                    &program.conjuncts[next_c].filter_cols,
                     out,
                 )
             });
         }
-        let headroom_bytes = self.shared.scheduler.prefetch_headroom_bytes() as u64;
+        let headroom_bytes = self.registration.scheduler.prefetch_headroom_bytes() as u64;
         let pipelined_morsels = self.estimate_pipelined_wave_morsels();
 
         let mut list_cands = Vec::new();
         if !decode_cols.is_empty() {
             ReadDependencies::collect_optional(&mut extra_payload_raw, |out| {
                 execution.collect_reads_masked(
-                    blueprint,
+                    program,
                     &execution.morsel.plan,
                     active_rows,
                     decode_cols,
@@ -1107,7 +1116,7 @@ impl ScanWorker {
             if headroom_bytes != 0 {
                 ReadDependencies::collect_optional(&mut list_cands, |out| {
                     execution.collect_speculative_list_candidates(
-                        blueprint,
+                        program,
                         &execution.morsel.plan,
                         active_rows,
                         decode_cols,
@@ -1134,7 +1143,7 @@ impl ScanWorker {
             }
             let cand_obj = added[0].target.object;
             let cand_profile = self
-                .shared
+                .registration
                 .scheduler
                 .latency_profile(cand_obj)
                 .unwrap_or_else(ObjectLatencyProfile::in_memory);
@@ -1176,7 +1185,7 @@ impl ScanWorker {
             .or_else(|| extra_filters.first())
             .map_or(first_obj_id, |r| r.target.object);
         let profile = self
-            .shared
+            .registration
             .scheduler
             .latency_profile(obj_id)
             .unwrap_or_else(ObjectLatencyProfile::in_memory);

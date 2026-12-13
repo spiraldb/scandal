@@ -20,12 +20,12 @@ use arrow_array::{Int32Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
-use scandal::compile::Blueprint;
 use scandal::compile::ZoneStats;
-use scandal::format::{ScanSpec, ScanTuning};
+use scandal::format::LayoutHints;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::Plan;
 use scandal::{OrderMode, Scan, WorkerProgress};
 use scandal_bench::open::open_full;
@@ -185,7 +185,12 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         let mut io_cx = scandal::plan::IoCx::new(&io_scope, &mut io_session);
         let format = VortexFormat::new(session.clone());
         let spec = scheduler.object_spec(vx_id).expect("registered");
-        let mut fut = Box::pin(open_full(&format, &spec, ScanTuning::default(), &mut io_cx));
+        let mut fut = Box::pin(open_full(
+            &format,
+            &spec,
+            LayoutHints::default(),
+            &mut io_cx,
+        ));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {
@@ -201,7 +206,12 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         let mut io_cx = scandal::plan::IoCx::new(&io_scope, &mut io_session);
         let format = ParquetFormat::new(session.clone());
         let spec = scheduler.object_spec(pq_id).expect("registered");
-        let mut fut = Box::pin(open_full(&format, &spec, ScanTuning::default(), &mut io_cx));
+        let mut fut = Box::pin(open_full(
+            &format,
+            &spec,
+            LayoutHints::default(),
+            &mut io_cx,
+        ));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {
@@ -217,7 +227,12 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         let mut io_cx = scandal::plan::IoCx::new(&io_scope, &mut io_session);
         let format = VortexFormat::new(session.clone());
         let spec = scheduler.object_spec(ice_id).expect("registered");
-        let mut fut = Box::pin(open_full(&format, &spec, ScanTuning::default(), &mut io_cx));
+        let mut fut = Box::pin(open_full(
+            &format,
+            &spec,
+            LayoutHints::default(),
+            &mut io_cx,
+        ));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {
@@ -324,12 +339,12 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
     });
 
     // Combine all 4 formats in ONE Plan::RowSequence and ONE Scan!
-    let bp = Arc::new(Blueprint::project_all(&struct_dtype, None));
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&struct_dtype));
     let combined_plan =
         Plan::from_partitions(struct_dtype, vec![vx_plan, pq_plan, ice_plan, orc_plan]);
     let scan = Scan::open_with_scheduler(
         combined_plan,
-        ScanSpec::new(bp),
+        request,
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     )
@@ -400,7 +415,12 @@ fn s3_nullable_vortex_struct_validity_propagation() {
         let mut io_cx = scandal::plan::IoCx::new(&io_scope, &mut io_session);
         let format = VortexFormat::new(session.clone());
         let spec = scheduler.object_spec(vx_id).expect("registered");
-        let mut fut = Box::pin(open_full(&format, &spec, ScanTuning::default(), &mut io_cx));
+        let mut fut = Box::pin(open_full(
+            &format,
+            &spec,
+            LayoutHints::default(),
+            &mut io_cx,
+        ));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {
@@ -411,10 +431,10 @@ fn s3_nullable_vortex_struct_validity_propagation() {
         }
     };
 
-    let bp = Arc::new(Blueprint::project_all(vx_plan.dtype(), None));
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(vx_plan.dtype()));
     let scan = Scan::open_with_scheduler(
         vx_plan,
-        ScanSpec::new(bp),
+        request,
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     )

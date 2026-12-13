@@ -13,7 +13,7 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 
 use super::ExpansionRequest;
-use crate::compile::blueprint::MergeLaw;
+use crate::compile::program::MergeLaw;
 use crate::plan::{AggRequest, LazyNode, Plan, SumBounds};
 
 impl ExpansionRequest {
@@ -22,17 +22,17 @@ impl ExpansionRequest {
     /// Never ask a directory to enumerate children for an arithmetic proof.
     pub(crate) fn bind_reduction(&mut self, root: &Plan) {
         self.bound_merges = None;
-        let bp = &self.spec.blueprint;
-        if !bp.is_aggregate() {
+        let program = &self.request.program;
+        if !program.is_aggregate() {
             return;
         }
         let Some(rows) = root.row_domain().exact_count() else {
             return;
         };
-        let requests = bp.aggregates();
+        let requests = program.aggregates();
         for (slot, request) in requests.iter().enumerate() {
-            if bp.merge_law(slot) != MergeLaw::NeedsProof
-                || !bp.can_fold_slot(slot)
+            if program.merge_law(slot) != MergeLaw::NeedsProof
+                || !program.can_fold_slot(slot)
                 || !request
                     .input
                     .as_ref()
@@ -41,9 +41,9 @@ impl ExpansionRequest {
                 continue;
             }
             if request.permits_permutation_in(rows, |input| integer_bounds(root, input)) {
-                let laws = self
-                    .bound_merges
-                    .get_or_insert_with(|| (0..requests.len()).map(|i| bp.merge_law(i)).collect());
+                let laws = self.bound_merges.get_or_insert_with(|| {
+                    (0..requests.len()).map(|i| program.merge_law(i)).collect()
+                });
                 Arc::make_mut(laws)[slot] = MergeLaw::Reorderable;
             }
         }
@@ -52,7 +52,7 @@ impl ExpansionRequest {
     pub(crate) fn merge_law(&self, slot: usize) -> MergeLaw {
         self.bound_merges
             .as_ref()
-            .map_or_else(|| self.spec.blueprint.merge_law(slot), |laws| laws[slot])
+            .map_or_else(|| self.request.program.merge_law(slot), |laws| laws[slot])
     }
 
     pub(crate) fn can_reorder_slot(&self, slot: usize) -> bool {
@@ -60,13 +60,13 @@ impl ExpansionRequest {
     }
 
     pub(crate) fn can_reorder_all(&self) -> bool {
-        self.spec.blueprint.is_reduction()
-            && (0..self.spec.blueprint.aggregates().len()).all(|slot| self.can_reorder_slot(slot))
+        self.request.program.is_reduction()
+            && (0..self.request.program.aggregates().len()).all(|slot| self.can_reorder_slot(slot))
     }
 
     pub(crate) fn requires_ordered_reduction(&self) -> bool {
-        self.spec.blueprint.is_aggregate()
-            && (0..self.spec.blueprint.aggregates().len()).any(|slot| {
+        self.request.program.is_aggregate()
+            && (0..self.request.program.aggregates().len()).any(|slot| {
                 matches!(
                     self.merge_law(slot),
                     MergeLaw::Ordered | MergeLaw::NeedsProof
@@ -75,17 +75,17 @@ impl ExpansionRequest {
     }
 
     pub(crate) fn can_concatenate_all(&self) -> bool {
-        self.spec.blueprint.is_reduction()
-            && (0..self.spec.blueprint.aggregates().len())
+        self.request.program.is_reduction()
+            && (0..self.request.program.aggregates().len())
                 .all(|slot| self.merge_law(slot) != MergeLaw::NeedsProof)
     }
 
     /// Opening a child and folding its summary must agree on legality.
     pub(crate) fn summary_partial(&self, slot: usize, node: &dyn LazyNode) -> Option<Scalar> {
-        if !self.spec.blueprint.can_fold_slot(slot) {
+        if !self.request.program.can_fold_slot(slot) {
             return None;
         }
-        let request = &self.spec.blueprint.aggregates()[slot];
+        let request = &self.request.program.aggregates()[slot];
         let value = node.exact_summary(request)?;
         if self.merge_law(slot) == MergeLaw::NeedsProof
             && !SumBounds::for_request(request)?.permits_summary(node)

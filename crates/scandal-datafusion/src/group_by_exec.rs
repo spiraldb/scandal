@@ -152,7 +152,7 @@ impl ScandalGroupByExec {
 
         let extra_dict_cols: Vec<FieldId> = self.key_col.into_iter().collect();
 
-        let opened = self.source.open_plan_for_custom_blueprint(
+        let opened = self.source.open_plan_for_custom_request(
             &zone_cols,
             &extra_dict_cols,
             self.output_partitions,

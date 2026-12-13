@@ -9,10 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use scandal::ScanRequest;
 use scandal::Waiter;
 use scandal::budget::{HostMemoryAccountant, SegmentBudget};
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
     ReadTarget,
@@ -98,7 +97,7 @@ impl Trial {
             })
             .collect();
         let plan = Plan::try_from_partitions(ID.clone(), pages)?;
-        let query = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None)));
+        let query = ScanRequest::new(None, scandal::plan::Emit::project_all(&ID));
         let scan =
             Scan::builder_with_scheduler(plan, query, Arc::clone(&io), OrderMode::Unordered)?
                 .with_expected_workers(owners)

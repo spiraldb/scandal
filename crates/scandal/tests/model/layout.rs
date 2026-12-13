@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use scandal::ScanRequest;
 use scandal::compile::evidence::ZoneFacts;
-use scandal::compile::{Blueprint, ZoneStats};
-use scandal::format::ScanSpec;
+use scandal::compile::{ScanProgram, ZoneStats};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, Priority, ReadTarget,
@@ -353,9 +353,9 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
     } else {
         vec![FieldId(2)]
     };
-    let blueprint = Blueprint::compile(&dtype, Some(predicate), ColMask::from_indices(fields))?;
+    let program = ScanProgram::compile(&dtype, Some(predicate), ColMask::from_indices(fields))?;
     let expected = output_dtype(c);
-    let actual = blueprint.expected_output_dtype();
+    let actual = program.expected_output_dtype();
     if actual.as_ref() != Some(&expected) {
         vortex_bail!("compiled schema {actual:?}, expected {expected}");
     }
@@ -371,7 +371,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
     };
     let mut builder = Scan::builder_with_scheduler(
         Plan::try_from_partitions(dtype, regions)?,
-        ScanSpec::new(Arc::new(blueprint)),
+        ScanRequest::from(Arc::new(program)),
         Arc::clone(&io),
         order,
     )?

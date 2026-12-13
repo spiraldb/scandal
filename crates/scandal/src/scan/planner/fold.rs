@@ -19,7 +19,7 @@ use std::ops::Range;
 
 use vortex_array::scalar::Scalar;
 
-use crate::compile::blueprint::ResidualConjuncts;
+use crate::compile::program::ResidualConjuncts;
 use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{AggRequest, RowSet, ZoneBounds, ZoneSelection};
 

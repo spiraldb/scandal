@@ -9,9 +9,9 @@ use std::sync::Arc;
 use divan::Bencher;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use scandal::compile::Blueprint;
-use scandal::format::{Directory, ExpansionRequest, FileFormat, ScanSpec};
+use scandal::format::{Directory, ExpansionRequest, FileFormat};
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{IoCx, LazyLayout, LazyNode, Plan};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
@@ -108,7 +108,7 @@ fn build(bencher: Bencher<'_, '_>, files: usize) {
 fn expand_files(bencher: Bencher<'_, '_>, files: usize) {
     let objects = objects(files);
     let format: Arc<dyn FileFormat> = Arc::new(StubFormat(dtype()));
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype(), None)))
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype()))
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     bencher

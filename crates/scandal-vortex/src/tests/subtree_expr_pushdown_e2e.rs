@@ -87,9 +87,9 @@ use crate::{
     VortexLayoutLowerer, VortexLazyTableFile, VortexLowerCx, VortexLowererRegistry,
     VortexSharedState, WindowSelection,
 };
-use scandal::compile::{Blueprint, EvidenceEvaluator, ZoneStats};
+use scandal::ScanRequest;
+use scandal::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
 use scandal::format::LayoutDemand;
-use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -500,7 +500,7 @@ fn ranges_overlap(a: &[Range<u64>], b: &[Range<u64>]) -> bool {
 }
 
 // The custom layout is spliced into an existing file. Give the lazy node
-// its physical metadata only. The same node may serve different Blueprints.
+// its physical metadata only. The same node may serve different ScanPrograms.
 fn custom_file(
     layout: &LayoutRef,
     segments: &Arc<[SegmentSpec]>,
@@ -521,7 +521,7 @@ fn custom_file(
 
 fn run_scan_collect(
     plan: Arc<Plan>,
-    request: ScanSpec,
+    request: ScanRequest,
     scheduler: Arc<IoScheduler>,
     file_bytes: &ByteBuffer,
 ) -> VortexResult<(Vec<ArrayRef>, Option<Vec<Scalar>>, Vec<Range<u64>>)> {
@@ -539,7 +539,7 @@ fn run_scan_collect(
                 assert!(n > 0, "worker blocked without queued I/O reads");
             }
             WorkerProgress::Done => {
-                let aggs = if scan.blueprint().is_aggregate() {
+                let aggs = if matches!(scan.emit(), scandal::plan::Emit::Aggregate(_)) {
                     Some(worker.finish_aggregates()?)
                 } else {
                     None
@@ -741,10 +741,7 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
         )
         .bind(&root_dtype)?;
 
-        let qplan_1a = ScanSpec::new(Arc::new(Blueprint::compile_project(
-            Some(filter_1a),
-            proj_1a,
-        )));
+        let qplan_1a = ScanRequest::new(Some(filter_1a), scandal::plan::Emit::Project(proj_1a));
         let plan_1a = Arc::new(Plan::Lazy(Arc::new(custom_file(
             &custom_root_layout,
             &segment_map,
@@ -824,7 +821,7 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
         let filter_1b = gt_eq(get_item("val", col("payload")), lit(200_i64)).bind(&root_dtype)?;
         let val_expr = get_item("val", col("payload")).bind(&root_dtype)?;
         let sum_fn = SumV2.bind(NumericalAggregateOpts::default());
-        let bp_1b = Arc::new(Blueprint::compile_aggregates(
+        let program_1b = Arc::new(ScanProgram::compile_aggregates(
             Some(filter_1b),
             vec![AggRequest::expr(val_expr, sum_fn.clone())],
         ));
@@ -838,7 +835,7 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
 
         let (_, aggs_1b, reads_1b) = run_scan_collect(
             plan_1b,
-            ScanSpec::new(bp_1b),
+            ScanRequest::from(program_1b),
             Arc::clone(&scheduler),
             &file_bytes,
         )?;
@@ -881,10 +878,10 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
         ))));
 
         let filter_1c = gt_eq(get_item("val", col("payload")), lit(200_i64)).bind(&root_dtype)?;
-        let qplan_1c = ScanSpec::new(Arc::new(Blueprint::compile_project(
+        let qplan_1c = ScanRequest::new(
             Some(filter_1c),
-            col("region").bind(&root_dtype)?,
-        )));
+            scandal::plan::Emit::Project(col("region").bind(&root_dtype)?),
+        );
         let plan_1c = Arc::new(Plan::Lazy(Arc::new(custom_file(
             &custom_root_layout,
             &segment_map,
@@ -926,7 +923,7 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
         let filter_1d = eq(col("region"), lit("us")).bind(&root_dtype)?;
         let val_expr_1d = get_item("val", col("payload")).bind(&root_dtype)?;
         let sum_fn_1d = SumV2.bind(NumericalAggregateOpts::default());
-        let bp_1d = Arc::new(Blueprint::compile_aggregates(
+        let program_1d = Arc::new(ScanProgram::compile_aggregates(
             Some(filter_1d),
             vec![AggRequest::expr(val_expr_1d, sum_fn_1d)],
         ));
@@ -939,7 +936,7 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
         ))));
         let (_, aggs_1d, _) = run_scan_collect(
             plan_1d,
-            ScanSpec::new(bp_1d),
+            ScanRequest::from(program_1d),
             Arc::clone(&scheduler),
             &file_bytes,
         )?;
@@ -1162,10 +1159,10 @@ fn demand_narrows_into_list_elements_and_isolates_shared_state() -> VortexResult
         let pred_lambda = Lambda::new(["x"], gt_eq(get_item("weight", var("x")), lit(500_i64)))?;
         let filter_2a = list_contains(list_transform(col("items"), pred_lambda), lit(true))
             .bind(&root_dtype)?;
-        let qplan_2a = ScanSpec::new(Arc::new(Blueprint::compile_project(
+        let qplan_2a = ScanRequest::new(
             Some(filter_2a),
-            col("doc_id").bind(&root_dtype)?,
-        )));
+            scandal::plan::Emit::Project(col("doc_id").bind(&root_dtype)?),
+        );
         let plan_2a = Arc::new(Plan::Lazy(Arc::new(custom_file(
             &custom_root_layout,
             &segment_map,
@@ -1223,10 +1220,10 @@ fn demand_narrows_into_list_elements_and_isolates_shared_state() -> VortexResult
         // pass. The delete is in document coordinates, before the filter.
         let any = Lambda::new(["x"], gt_eq(get_item("weight", var("x")), lit(501_i64)))?;
         let project = Lambda::new(["x"], get_item("weight", var("x")))?;
-        let request = ScanSpec::new(Arc::new(Blueprint::compile_project(
+        let request = ScanRequest::new(
             Some(list_contains(list_transform(col("items"), any), lit(true)).bind(&root_dtype)?),
-            list_transform(col("items"), project).bind(&root_dtype)?,
-        )));
+            scandal::plan::Emit::Project(list_transform(col("items"), project).bind(&root_dtype)?),
+        );
         let plan = Arc::new(Plan::Lazy(Arc::new(
             custom_file(&custom_root_layout, &segment_map, &reg_2a, &session, obj_id)
                 .with_row_filter(
@@ -1271,10 +1268,10 @@ fn demand_narrows_into_list_elements_and_isolates_shared_state() -> VortexResult
         let per_row_sum_expr =
             list_sum(list_transform(col("items"), weight_lambda)).bind(&root_dtype)?;
         let sum_fn = SumV2.bind(NumericalAggregateOpts::default());
-        let qplan_agg = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+        let qplan_agg = ScanRequest::new(
             None,
             Emit::Aggregate(vec![AggRequest::expr(per_row_sum_expr, sum_fn.clone())]),
-        )));
+        );
         let physical = custom_file(&custom_root_layout, &segment_map, &reg_2b, &session, obj_id)
             .with_shared_state(Arc::clone(&shared_state));
         let plan_agg = Arc::new(Plan::Lazy(Arc::new(physical.clone())));
@@ -1299,10 +1296,10 @@ fn demand_narrows_into_list_elements_and_isolates_shared_state() -> VortexResult
 
         // Query 2 on the EXACT SAME `shared_state`: `SELECT items` (`Emit::Project`)!
         // `VortexSharedState` MUST NOT serve the folded `[600, 600]` aggregate element plan!
-        let qplan_proj_items = ScanSpec::new(Arc::new(Blueprint::compile_project(
+        let qplan_proj_items = ScanRequest::new(
             None,
-            col("items").bind(&root_dtype)?,
-        )));
+            scandal::plan::Emit::Project(col("items").bind(&root_dtype)?),
+        );
         let plan_proj_items = Arc::clone(&plan_agg);
         let (batches_items, _, _) = run_scan_collect(
             plan_proj_items,
@@ -1390,13 +1387,13 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
 
     // 2. `Mask(Select::Exclude(["c"], Root), IsNotNull(Root))` includes `a` & `b` and excludes `c`.
     let masked_select = mask(select_exclude(["c"], root()), is_not_null(root())).bind(&root_dt)?;
-    let demand_proj = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+    let demand_proj = ScanRequest::new(
         Some(vortex_expr::bound::and(
             f_single_a.clone(),
             vortex_expr::bound::and(f_single_b.clone(), f_cross),
         )),
         Emit::Project(masked_select),
-    )))
+    )
     .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
     .demand_for(&root_dt);
 
@@ -1424,12 +1421,9 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
     );
 
     // `Select::Include(["b"])` includes `b` and excludes `a`.
-    let demand_inc = ScanSpec::new(Arc::new(Blueprint::compile_emit(
-        None,
-        Emit::Project(select(["b"], root()).bind(&root_dt)?),
-    )))
-    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
-    .demand_for(&root_dt);
+    let demand_inc = ScanRequest::new(None, Emit::Project(select(["b"], root()).bind(&root_dt)?))
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+        .demand_for(&root_dt);
     assert!(
         !demand_inc
             .narrow_struct_field("b", &b_dt)
@@ -1447,7 +1441,7 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
     //      ungrouped `Emit::Aggregate`!
     //    - `c` is unreferenced -> `None`!
     let sum_fn = SumV2.bind(NumericalAggregateOpts::default());
-    let demand_gb = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+    let demand_gb = ScanRequest::new(
         None,
         Emit::GroupBy {
             keys: vec![get_item("k", col("a")).bind(&root_dt)?],
@@ -1456,7 +1450,7 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
                 AggRequest::expr(get_item("y", col("b")).bind(&root_dt)?, sum_fn.clone()),
             ],
         },
-    )))
+    )
     .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
     .demand_for(&root_dt);
 
@@ -1485,7 +1479,7 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
     assert_eq!(demand_gb.narrow_struct_field("c", &i64_dt).emit(), None);
 
     // Multi-struct `GROUP BY a.k, b.y` -> partial keys on `a` MUST downgrade to `Emit::Project`!
-    let demand_multi_gb = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+    let demand_multi_gb = ScanRequest::new(
         None,
         Emit::GroupBy {
             keys: vec![
@@ -1494,7 +1488,7 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
             ],
             aggs: Vec::new(),
         },
-    )))
+    )
     .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
     .demand_for(&root_dt);
     assert_eq!(
@@ -1506,13 +1500,13 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
     // 4. `ListView` / nullable / windowed / filtered `List` MUST downgrade `ListSum -> Sum`
     //    aggregate pushdown to `Emit::Project` (`has_opaque_filters == true`).
     let list_i64_dt = DType::List(Arc::new(i64_dt.clone()), Nullability::NonNullable);
-    let demand_list_sum = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+    let demand_list_sum = ScanRequest::new(
         None,
         Emit::Aggregate(vec![AggRequest::expr(
             list_sum(root()).bind(&list_i64_dt)?,
             sum_fn.clone(),
         )]),
-    )))
+    )
     .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
     .demand_for(&list_i64_dt);
     let clean_list_elem = demand_list_sum.narrow_list_elements_for_layout(&i64_dt, true);
@@ -1532,10 +1526,10 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
         Some(&Emit::Project(BoundExpression::new_root(i64_dt.clone())))
     );
 
-    let demand_filtered_list_sum = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+    let demand_filtered_list_sum = ScanRequest::new(
         Some(list_contains(root(), lit(10_i64)).bind(&list_i64_dt)?),
         demand_list_sum.emit().unwrap().clone(),
-    )))
+    )
     .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
     .demand_for(&list_i64_dt);
     let filtered_list_elem =
@@ -1602,11 +1596,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
 
         // 1. Lowering an 80-chunk file emits a zero-threshold `Plan::RowSequence` (O(1) at open())!
         let proj = col("id").bind(&root_dtype)?;
-        let qplan = ScanSpec::new(Arc::new(Blueprint::compile_emit_with_session(
-            None,
-            Emit::Project(proj),
-            &session,
-        )));
+        let qplan = ScanRequest::new_with_session(None, Emit::Project(proj), &session);
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id = scheduler.register(ObjectSpec::new(
             ObjectIdentity::unique("lazy-80-chunks"),
@@ -1733,13 +1723,13 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
             None,
             Some(alt_bytes.len() as u64),
         ));
-        let qplan_alt = ScanSpec::new(Arc::new(Blueprint::compile_aggregates(
+        let qplan_alt = ScanRequest::new(
             None,
-            vec![AggRequest::expr(
+            scandal::plan::Emit::Aggregate(vec![AggRequest::expr(
                 col("val").bind(custom_alt_root.dtype())?,
                 SumV2.bind(NumericalAggregateOpts::default()),
-            )],
-        )));
+            )]),
+        );
         // Exclude row 0 (val = 99) -> chunk 0 has 7 surviving rows (sum = 701, NOT 700 = 7 * mean)!
         let selected_plan = Arc::new(Plan::Lazy(Arc::new(
             custom_file(
@@ -1775,13 +1765,13 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
                 .with_cached_footer(vxf.footer().clone()),
         )));
         for (key, expected) in [(-1_i64, vec![]), (7, vec![7])] {
-            let bp = Arc::new(Blueprint::compile_project(
+            let request = ScanRequest::new(
                 Some(eq(col("id"), lit(key)).bind(&root_dtype)?),
-                col("id").bind(&root_dtype)?,
-            ));
+                scandal::plan::Emit::Project(col("id").bind(&root_dtype)?),
+            );
             let (batches, _, _) = run_scan_collect(
                 Arc::clone(&lazy_file),
-                ScanSpec::new(bp),
+                request,
                 Arc::clone(&scheduler),
                 &file_bytes,
             )?;

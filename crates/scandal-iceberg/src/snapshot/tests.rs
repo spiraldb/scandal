@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, Priority, ReadResult,
     ReadTarget,
@@ -51,8 +50,9 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
 
     for (expected, key) in files.iter().zip([1_i64, 2]) {
         let filter = bound::eq(bound::root(dtype.clone()), bound::lit(key));
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))));
-        let request = spec.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+        let base_request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&dtype));
+        let request =
+            base_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let compact = snapshot.expand(&request, &mut io).await?;
         let Plan::RowSequence(RowSequence::Stored(children)) = compact.as_ref() else {
             vortex_bail!("expected a concatenation of surviving files");
@@ -68,7 +68,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         // A snapshot-wide deletion in the second file must never be interpreted
         // as a file-local ordinal or shifted onto compacted coordinates.
         let deleted = RowSet::from_indices(vec![5]);
-        let request = spec
+        let request = base_request
             .with_deletes(Arc::new(PosDeleteSource::preloaded(deleted.clone())))
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let expanded = snapshot.expand(&request, &mut io).await?;
@@ -81,7 +81,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         };
         assert_eq!(rows, &deleted);
     }
-    let all = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)))
+    let all = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype))
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     assert_eq!(snapshot.expand(&all, &mut io).await?.row_count(), 8);
     Ok(())
@@ -130,10 +130,10 @@ fn snapshot_grant_covers_payload_until_retirement_or_cancel() -> VortexResult<()
                 vec![file],
             ))))
         });
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        let base_request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
         let scan = Scan::builder_with_scheduler(
             Plan::from_partitions(dtype, snapshots.into()),
-            spec,
+            base_request,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?

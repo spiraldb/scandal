@@ -48,9 +48,9 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Alignment, Buffer, ByteBuffer};
 use vortex_error::{SharedVortexResult, VortexResult, vortex_bail, vortex_err};
 
+use scandal::ScanRequest;
 use scandal::budget::{HostMemoryAccountant, SegmentBudget};
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::compile::ScanProgram;
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, CoalesceConfig, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoScheduler,
@@ -866,14 +866,14 @@ mod tests {
             row_count: 128,
             fields: table,
         });
-        let bp = Arc::new(Blueprint::compile(
+        let request = ScanRequest::project_columns(
             root.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-        )?);
+        )?;
         let scan = Scan::open_with_scheduler(
             root,
-            ScanSpec::new(bp),
+            request,
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )?;
@@ -1449,14 +1449,14 @@ mod tests {
             vortex_bail!("missing child dtype");
         };
         let root = Plan::from_partitions(struct_dt, children);
-        let bp = Arc::new(Blueprint::compile(
+        let request = ScanRequest::project_columns(
             root.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-        )?);
+        )?;
         let scan = Scan::open_with_scheduler(
             root,
-            ScanSpec::new(bp),
+            request,
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )?;
@@ -1532,14 +1532,14 @@ mod tests {
             row_count: 32,
             fields: SingleColTable::new("x", Arc::new(Plan::Leaf(leaf_a))),
         });
-        let bp_a = Arc::new(Blueprint::compile(
+        let program_a = Arc::new(ScanProgram::compile(
             root_a.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
         )?);
         let scan_a = Scan::open_with_scheduler(
             root_a,
-            ScanSpec::new(bp_a),
+            ScanRequest::from(program_a),
             scheduler_a,
             OrderMode::RowOrdered,
         )?;
@@ -1615,14 +1615,14 @@ mod tests {
             ),
         });
         let root_b = Plan::from_partitions(struct_dt, vec![c0, c1]);
-        let bp_b = Arc::new(Blueprint::compile(
+        let program_b = Arc::new(ScanProgram::compile(
             root_b.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
         )?);
         let scan_b = Scan::open_with_scheduler(
             root_b,
-            ScanSpec::new(bp_b),
+            ScanRequest::from(program_b),
             scheduler_b,
             OrderMode::RowOrdered,
         )?;

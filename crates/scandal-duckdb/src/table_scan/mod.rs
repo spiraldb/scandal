@@ -41,8 +41,8 @@ use crate::native_io::DuckDbFileSystem;
 use crate::native_io::DuckDbIo;
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
-use crate::scan_v3::V3TableScan;
-use crate::scan_v3::V3WorkerHandle;
+use crate::scan_v3::ScandalTableScan;
+use crate::scan_v3::ScandalWorker;
 use crate::scan_v3::default_io_limits;
 use crate::scan_v3::is_remote_path;
 use crate::table_function::BindState;
@@ -116,7 +116,7 @@ pub(crate) fn table_scan_bind(
 /// The global state of a table scan: one shared Scan v3 across every file.
 pub(crate) struct TableGlobalState {
     global: GlobalState,
-    scan: V3TableScan,
+    scan: ScandalTableScan,
     max_threads: u64,
 }
 
@@ -144,19 +144,18 @@ pub(crate) fn table_scan_init_global(
         .as_ref()
         .vortex_expect("table scan missing native_io")
         .clone();
-    let blueprint = Arc::clone(
-        global
-            .v3_blueprint
-            .as_ref()
-            .vortex_expect("table scan missing v3_blueprint"),
-    );
+    let base = global
+        .base_request
+        .as_ref()
+        .vortex_expect("table scan missing base request");
     let rows = table
         .bind
         .first_file_row_count
         .saturating_mul(table.file_count());
-    let projected_dtype = blueprint
-        .projection()
-        .map_or(&table.bind.dtype, |expr| expr.dtype());
+    let projected_dtype = match base.emit() {
+        scandal::plan::Emit::Project(expr) => expr.dtype(),
+        _ => &table.bind.dtype,
+    };
     let projected_cols = projected_dtype
         .as_struct_fields_opt()
         .map_or(1, |s| s.nfields().max(1)) as u64;
@@ -172,7 +171,7 @@ pub(crate) fn table_scan_init_global(
         .max(1);
 
     ensure_whole_files(&global)?;
-    let request = global.scan_spec(expected_workers, table.bind.is_remote);
+    let request = global.scan_request(expected_workers, table.bind.is_remote);
     // Registration: each file's object maps to the file on DuckDB's `FileSystem` for the scan.
     let registered = table
         .paths
@@ -180,10 +179,10 @@ pub(crate) fn table_scan_init_global(
         .map(|path| io.register_object(file_spec(path)))
         .collect();
     let layout = table.table.layout(&table.paths)?;
-    let plan = layout.plan(request, OrderMode::Unordered)?;
-    let mut builder = plan
+    let prepared = layout.prepare(request, OrderMode::Unordered)?;
+    let mut builder = prepared
         .builder(Arc::clone(io.scheduler()))
-        .with_keep_opened(Arc::<TableFiles>::clone(&table.table))
+        .with_file_metadata_sink(Arc::<TableFiles>::clone(&table.table))
         .with_session(SESSION.clone());
     if io.has_remote_objects() {
         let budget = io.scheduler().limits().concurrency.max(1);
@@ -193,7 +192,7 @@ pub(crate) fn table_scan_init_global(
                 .with_max_scan_lazy_scouts(budget)
         });
     }
-    let scan = V3TableScan::new(builder.start(), registered, io);
+    let scan = ScandalTableScan::new(builder.start(), registered, io);
     Ok(TableGlobalState {
         global,
         scan,
@@ -210,9 +209,9 @@ fn ensure_whole_files(global: &GlobalState) -> VortexResult<()> {
     Ok(())
 }
 
-/// Per-thread state for a table scan: one Scan v3 [`V3WorkerHandle`] kept across files.
+/// Per-thread state for a table scan: one Scan v3 [`ScandalWorker`] kept across files.
 pub(crate) struct TableLocalState {
-    worker: Option<V3WorkerHandle>,
+    worker: Option<ScandalWorker>,
     exporter: Option<ArrayExporter>,
     ctx: Option<ExecutionCtx>,
     cache: ConversionCache,

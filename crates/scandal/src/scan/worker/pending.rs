@@ -31,11 +31,11 @@ impl ScanWorker {
                     };
                     selection.live_rows = selection.live_rows.difference(&deleted);
                     if selection.live_rows.is_empty() {
-                        self.shared
+                        self.registration
                             .output
                             .mark_pruned(subtree.subtree_context.row_placement.delivery());
                     } else {
-                        self.shared.frontier.publish(subtree, None);
+                        self.registration.frontier.publish(subtree, None);
                     }
                     return Ok(true);
                 }
@@ -73,7 +73,7 @@ impl ScanWorker {
                     });
                     subtree.plan = match result {
                         Err(_) if matches!(step, LazyStep::Prefetch) => {
-                            self.shared.frontier.retry_open(subtree);
+                            self.registration.frontier.retry_open(subtree);
                             return Ok(true);
                         }
                         result => result?,
@@ -82,7 +82,7 @@ impl ScanWorker {
                         if let LazyStep::Expand(Some(meta)) = step {
                             self.maybe_enqueue_empty_result_cache(meta);
                         }
-                        self.shared
+                        self.registration
                             .output
                             .mark_pruned(subtree.subtree_context.row_placement.delivery());
                     } else {
@@ -91,7 +91,7 @@ impl ScanWorker {
                         {
                             subtree.cache = meta;
                         }
-                        self.shared
+                        self.registration
                             .frontier
                             .publish(subtree, self.priority_order.as_ref());
                     }

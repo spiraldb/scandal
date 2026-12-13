@@ -30,7 +30,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use scandal::compile::Blueprint;
+use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -48,7 +48,7 @@ use crate::{
 };
 
 use super::run_sans_io;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 
 #[test]
 fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> VortexResult<()> {
@@ -315,13 +315,9 @@ fn s1_variant_and_canonical_extension_types_uuid_json() -> VortexResult<()> {
     ));
     let plan = ParquetPlanBuilder::new(session.clone(), obj_id).build(meta)?;
 
-    let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanSpec::new(bp),
-        Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
-    )?;
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::RowOrdered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     for _ in 0..32 {
@@ -450,7 +446,7 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
             bound::lit(0.03_f64),
         ),
     );
-    let bp = Arc::new(Blueprint::compile(
+    let program = Arc::new(ScanProgram::compile(
         &root_dt,
         Some(filter),
         ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
@@ -461,12 +457,17 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
         &file_bytes,
         ParquetPlanBuilder::new(session, obj_id)
             .with_target_morsel_rows(Some(1_000))
-            .open_pruned(file_len, &bp.masks().total_cols, bp.conjuncts(), &mut io_cx),
+            .open_pruned(
+                file_len,
+                &program.masks().total_cols,
+                program.conjuncts(),
+                &mut io_cx,
+            ),
     )?;
 
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanSpec::new(bp),
+        ScanRequest::from(program),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     )?;
@@ -670,13 +671,9 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
 
     let ev_kept_path = FieldPath::from_name("ev").push("kept");
     let masks = vec![FieldMask::Exact(zip_path), FieldMask::Exact(ev_kept_path)];
-    let bp = Arc::new(Blueprint::compile_masks(plan.dtype(), None, &masks)?);
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanSpec::new(bp),
-        Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
-    )?;
+    let request = ScanRequest::project_masks(plan.dtype(), None, &masks)?;
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::RowOrdered)?;
     let mut worker = scan.worker();
     let mut read_ranges = Vec::new();
     let mut batches = Vec::new();

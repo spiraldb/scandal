@@ -1182,7 +1182,7 @@ impl VortexLowerCx {
     }
 
     /// Configures the top-level columns whose chunk boundaries drive `StructLowerer` partitioning
-    /// (typically [`Blueprint::referenced_field_ids`]).
+    /// (typically derived from the layout demand).
     #[must_use]
     pub fn with_split_cols(mut self, cols: Option<Arc<[FieldId]>>) -> Self {
         self.split_cols = cols;

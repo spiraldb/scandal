@@ -7,9 +7,9 @@ use std::ops::Range;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::ScanRequest;
+use scandal::compile::{EvidenceEvaluator, ScanProgram};
 use scandal::format::LayoutDemand;
-use scandal::format::ScanSpec;
 use scandal::io::IoRequest;
 use scandal::plan::{
     ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan,
@@ -168,11 +168,15 @@ impl Path {
             Self::Lazy => Some(Plan::from_partition_source(Arc::<Input>::clone(input))),
         };
         let scan = if let Some(root) = root {
-            let query = Blueprint::compile_project(filter.clone(), project.clone());
+            let query = ScanProgram::compile_project(filter.clone(), project.clone());
             Some(
-                Scan::builder(root, ScanSpec::new(Arc::new(query)), OrderMode::Unordered)?
-                    .with_expected_workers(workers)
-                    .start(),
+                Scan::builder(
+                    root,
+                    ScanRequest::from(Arc::new(query)),
+                    OrderMode::Unordered,
+                )?
+                .with_expected_workers(workers)
+                .start(),
             )
         } else {
             None

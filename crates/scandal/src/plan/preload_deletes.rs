@@ -86,8 +86,9 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
 
-    use crate::compile::Blueprint;
-    use crate::format::{OrderedScanHint, ScanNeeds, ScanSpec};
+    use crate::ScanRequest;
+    use crate::compile::ScanProgram;
+    use crate::format::{LayoutRequirements, OrderedScanHint};
     use crate::io::{IoLimits, IoScheduler};
     use crate::plan::combinators::ConstantLeaf;
     use crate::plan::{DeleteSource, FieldId, IoCx, Plan, PreloadedDeletes, RowSet};
@@ -119,14 +120,14 @@ mod tests {
             fetches: AtomicUsize::new(0),
         });
         let chunk = ConstantLeaf::new(Scalar::from(0_i64), 3).into_plan();
-        let blueprint = Arc::new(Blueprint::project_all(chunk.dtype(), None));
+        let program = Arc::new(ScanProgram::project_all(chunk.dtype(), None));
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = scheduler.scope();
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
         for preload_deletes in [false, true] {
-            let request = ScanSpec::new(Arc::clone(&blueprint))
-                .with_needs(ScanNeeds {
+            let request = ScanRequest::from(Arc::clone(&program))
+                .with_requirements(LayoutRequirements {
                     ordered: Some(OrderedScanHint {
                         column: FieldId(0),
                         descending: false,
@@ -134,7 +135,7 @@ mod tests {
                         fine_zones: true,
                     }),
                     preload_deletes,
-                    ..ScanNeeds::default()
+                    ..LayoutRequirements::default()
                 })
                 .for_expansion(crate::compile::EvidenceEvaluator::default_session());
             let bound = request

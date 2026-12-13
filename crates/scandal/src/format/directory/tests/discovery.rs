@@ -9,8 +9,8 @@ use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_error::VortexResult;
 
 use super::{CountKept, int};
-use crate::compile::Blueprint;
-use crate::format::{Directory, ExpansionRequest, FileFormat, ScanNeeds, ScanSpec};
+use crate::ScanRequest;
+use crate::format::{Directory, ExpansionRequest, FileFormat, LayoutRequirements};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::plan::{FieldId, IoCx, LazyLayout, LazyNode, Plan, RowSet, col, eq, lit};
 use crate::split::ResolvedDeleteSource;
@@ -69,7 +69,7 @@ impl LazyNode for Footer {
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let view = self.expansions.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(request.needs().dynamic_zone_cols, [FieldId(1)]);
+        assert_eq!(request.requirements().dynamic_zone_cols, [FieldId(1)]);
         assert_eq!(request.deletes().is_some(), view == 1);
         assert_eq!(
             request.demand_for(&self.dtype).compaction_allowed(),
@@ -126,12 +126,11 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
     assert!(matches!(opened.layout(), crate::plan::LazyLayout::Opaque));
     assert_eq!(opened.dtype(), &table);
     let filter = eq(col("a"), lit(8_i64)).bind(&table)?;
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&table, Some(filter)))).with_needs(
-        ScanNeeds {
+    let request = ScanRequest::new(Some(filter), crate::plan::Emit::project_all(&table))
+        .with_requirements(LayoutRequirements {
             dynamic_zone_cols: vec![FieldId(0)],
             ..Default::default()
-        },
-    );
+        });
     let deleted = request
         .clone()
         .with_deletes(Arc::new(ResolvedDeleteSource::new(RowSet::from_range(

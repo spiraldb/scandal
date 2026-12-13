@@ -8,10 +8,9 @@ use vortex_array::arrays::{ListViewArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::{VortexResult, vortex_bail};
 
+use scandal::ScanRequest;
 use scandal::SegmentBudget;
-use scandal::compile::Blueprint;
 use scandal::format::LayoutDemand;
-use scandal::format::ScanSpec;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::LateMaterializationMode;
 use scandal::plan::{ListMapping, PartitionIndex, PartitionSource, Plan, RowIdLeaf};
@@ -78,10 +77,10 @@ fn read_boundary(
         },
         validity: None,
     });
-    let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanSpec::new(bp),
+        request,
         Arc::new(IoScheduler::new(IoLimits::unlimited(), budget)),
         OrderMode::RowOrdered,
     )?

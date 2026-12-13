@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
@@ -90,7 +90,7 @@ fn drive_async_with_driver<T, D: HostIoDriver>(
 
 fn execute_scan_parallel<D: HostIoDriver>(
     plan: Arc<Plan>,
-    blueprint: Arc<Blueprint>,
+    program: Arc<ScanProgram>,
     scheduler: Arc<IoScheduler>,
     driver: Arc<D>,
     num_workers: usize,
@@ -99,7 +99,7 @@ fn execute_scan_parallel<D: HostIoDriver>(
     let session = DuckDbSession::new();
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanSpec::new(blueprint),
+        ScanRequest::from(program),
         Arc::clone(&scheduler),
         order_mode,
     )?
@@ -276,10 +276,10 @@ fn verify_all_codecs_file(db_path: &Path) -> VortexResult<Vec<String>> {
     // First verify single-worker `RowOrdered` preserves exact physical row order (zero sorting!),
     // then also verify 4-worker parallel `Unordered` work-stealing produces the exact same multiset!
     let plan_ordered = db.table_plan("all_codecs")?;
-    let bp_ordered = Arc::new(Blueprint::project_all(plan_ordered.dtype(), None));
+    let program_ordered = Arc::new(ScanProgram::project_all(plan_ordered.dtype(), None));
     let batches = execute_scan_parallel(
         plan_ordered,
-        bp_ordered,
+        program_ordered,
         Arc::clone(&scheduler),
         Arc::clone(&driver),
         1,
@@ -287,14 +287,14 @@ fn verify_all_codecs_file(db_path: &Path) -> VortexResult<Vec<String>> {
     )?;
 
     let plan_par = db.table_plan("all_codecs")?;
-    let bp_par = Arc::new(Blueprint::compile(
+    let program_par = Arc::new(ScanProgram::compile(
         plan_par.dtype(),
         None,
         ColMask::from_indices(vec![FieldId(0), FieldId(20), FieldId(21)]),
     )?);
     let par_batches = execute_scan_parallel(
         plan_par,
-        bp_par,
+        program_par,
         Arc::clone(&scheduler),
         Arc::clone(&driver),
         4,
@@ -789,10 +789,10 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
             Sum.bind(NumericalAggregateOpts::default()),
         )?,
     ];
-    let bp_agg = Arc::new(Blueprint::compile_aggregates(None, agg_reqs));
+    let program_agg = Arc::new(ScanProgram::compile_aggregates(None, agg_reqs));
     let scan_agg = Scan::builder_with_scheduler(
         plan_agg,
-        ScanSpec::new(bp_agg),
+        ScanRequest::from(program_agg),
         Arc::clone(&sched),
         OrderMode::Unordered,
     )?
@@ -839,7 +839,7 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
         bound::gt_eq(bound::col("id", root_dt.clone()), bound::lit(290_000_i64)),
         bound::eq(bound::col("rg_tag", root_dt.clone()), bound::lit("rg2_tag")),
     );
-    let bp_prune = Arc::new(Blueprint::compile(
+    let program_prune = Arc::new(ScanProgram::compile(
         &root_dt,
         Some(pred),
         ColMask::from_indices(vec![FieldId(3)]), // `payload` ONLY
@@ -848,7 +848,7 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
     let bytes_before_prune = mem_drv.object_bytes(obj_id);
     let batches = execute_scan_parallel(
         plan_prune,
-        bp_prune,
+        program_prune,
         Arc::clone(&sched),
         Arc::clone(&mem_drv),
         2,
@@ -975,7 +975,7 @@ fn duckdb_v152_tpch_lineitem_200k_queries_exact_parity() -> VortexResult<()> {
     let pred = bound::and(ship_ok, mode_ok);
 
     // Project `l_quantity` (4), `l_extendedprice` (5), `l_discount` (6)
-    let bp = Arc::new(Blueprint::compile(
+    let program = Arc::new(ScanProgram::compile(
         &dt,
         Some(pred),
         ColMask::from_indices(vec![FieldId(4), FieldId(5), FieldId(6)]),
@@ -983,7 +983,7 @@ fn duckdb_v152_tpch_lineitem_200k_queries_exact_parity() -> VortexResult<()> {
 
     let batches = execute_scan_parallel(
         plan,
-        bp,
+        program,
         Arc::clone(&sched),
         Arc::clone(&mem_drv),
         4,
@@ -1070,10 +1070,10 @@ fn duckdb_v152_empty_table_all_deleted_custom_schema_hugeint_uuid_and_checksum_f
     // 1. `empty_tbl` (`0` rows, `0` RowGroups)
     let empty_plan = db.table_plan("empty_tbl")?;
     assert_eq!(empty_plan.row_count(), 0);
-    let empty_bp = Arc::new(Blueprint::project_all(empty_plan.dtype(), None));
+    let empty_program = Arc::new(ScanProgram::project_all(empty_plan.dtype(), None));
     let empty_batches = execute_scan_parallel(
         empty_plan,
-        empty_bp,
+        empty_program,
         Arc::clone(&sched),
         Arc::clone(&mem_drv),
         2,
@@ -1083,10 +1083,10 @@ fn duckdb_v152_empty_table_all_deleted_custom_schema_hugeint_uuid_and_checksum_f
 
     // 2. `all_deleted_tbl` (`5,000` rows, 100% deleted -> `0` surviving rows)
     let del_plan = db.table_plan("all_deleted_tbl")?;
-    let del_bp = Arc::new(Blueprint::project_all(del_plan.dtype(), None));
+    let del_program = Arc::new(ScanProgram::project_all(del_plan.dtype(), None));
     let del_batches = execute_scan_parallel(
         del_plan,
-        del_bp,
+        del_program,
         Arc::clone(&sched),
         Arc::clone(&mem_drv),
         2,
@@ -1096,10 +1096,10 @@ fn duckdb_v152_empty_table_all_deleted_custom_schema_hugeint_uuid_and_checksum_f
 
     // 3. `analytics.events` (`HUGEINT` + `UUID` + `NULL`s)
     let ev_plan = db.table_plan("analytics.events")?;
-    let ev_bp = Arc::new(Blueprint::project_all(ev_plan.dtype(), None));
+    let ev_program = Arc::new(ScanProgram::project_all(ev_plan.dtype(), None));
     let ev_batches = execute_scan_parallel(
         ev_plan,
-        ev_bp,
+        ev_program,
         Arc::clone(&sched),
         Arc::clone(&mem_drv),
         1,
@@ -1164,9 +1164,10 @@ fn duckdb_v152_empty_table_all_deleted_custom_schema_hugeint_uuid_and_checksum_f
                 bad_drv.insert(bad_obj, bad_bytes.clone());
                 let bad_db2 = DuckDbDatabase::from_bytes(bad_obj, &bad_bytes)?;
                 let p = bad_db2.table_plan("analytics.events")?;
-                let bp = Arc::new(Blueprint::project_all(p.dtype(), None));
+                let program = Arc::new(ScanProgram::project_all(p.dtype(), None));
                 let _ = bad_db;
-                execute_scan_parallel(p, bp, bad_sched, bad_drv, 1, OrderMode::RowOrdered).is_err()
+                execute_scan_parallel(p, program, bad_sched, bad_drv, 1, OrderMode::RowOrdered)
+                    .is_err()
             }
         };
         assert!(
@@ -1282,12 +1283,12 @@ fn duckdb_zone_stats_soundness_regressions_619() -> VortexResult<()> {
     let plan = db.table_plan("reg619")?;
     let dt = plan.dtype().clone();
     let pred = bound::lt(bound::col("cjk", dt.clone()), bound::lit("bbb"));
-    let bp = Arc::new(Blueprint::compile(
+    let program = Arc::new(ScanProgram::compile(
         &dt,
         Some(pred),
         ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
     )?);
-    let batches = execute_scan_parallel(plan, bp, sched, mem_drv, 1, OrderMode::RowOrdered)?;
+    let batches = execute_scan_parallel(plan, program, sched, mem_drv, 1, OrderMode::RowOrdered)?;
     let session = DuckDbSession::new();
     let mut ctx = session.create_execution_ctx();
     assert_eq!(batches.len(), 1);
@@ -1528,13 +1529,13 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     // 2a. Unfiltered `COUNT(*)` over `Plan::Lazy(DuckDbLazyRowGroup)` summarizes in ZERO extra GETs!
     let gets_before_cnt = lazy_drv.object_gets(lazy_oid);
     let lazy_cnt_plan = lazy_db.table_plan("wide_lazy")?;
-    let bp_cnt = Arc::new(Blueprint::compile_aggregates(
+    let program_cnt = Arc::new(ScanProgram::compile_aggregates(
         None,
         vec![AggRequest::row_count()],
     ));
     let scan_cnt = Scan::builder_with_scheduler(
         lazy_cnt_plan,
-        ScanSpec::new(bp_cnt),
+        ScanRequest::from(program_cnt),
         Arc::clone(&lazy_sched),
         OrderMode::Unordered,
     )?
@@ -1565,14 +1566,14 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let lazy_proj_plan = lazy_db.table_plan("wide_lazy")?;
     let dt = lazy_proj_plan.dtype().clone();
     let pred = bound::lt(bound::col("id", dt.clone()), bound::lit(500_i64));
-    let bp_proj = Arc::new(Blueprint::compile(
+    let program_proj = Arc::new(ScanProgram::compile(
         &dt,
         Some(pred),
         ColMask::from_indices(vec![FieldId(0)]),
     )?);
     let proj_batches = execute_scan_parallel(
         lazy_proj_plan,
-        bp_proj,
+        program_proj,
         Arc::clone(&lazy_sched),
         Arc::clone(&lazy_drv),
         2,
@@ -1591,7 +1592,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let narrow = ColMask::from_indices(vec![FieldId(0)]);
     let _ = execute_scan_parallel(
         lazy_db.table_plan("wide_lazy")?,
-        Arc::new(Blueprint::compile(&dt, None, narrow.clone())?),
+        Arc::new(ScanProgram::compile(&dt, None, narrow.clone())?),
         Arc::clone(&lazy_sched),
         Arc::clone(&lazy_drv),
         2,
@@ -1630,10 +1631,11 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         )?;
         let plan = db.table_plan("wide_lazy")?;
         let pred = bound::lt(bound::col("id", dt.clone()), bound::lit(500_i64));
-        let bp = Blueprint::compile(&dt, Some(pred), ColMask::from_indices(vec![FieldId(23)]))?;
+        let program =
+            ScanProgram::compile(&dt, Some(pred), ColMask::from_indices(vec![FieldId(23)]))?;
         let batches = execute_scan_parallel(
             plan,
-            Arc::new(bp),
+            Arc::new(program),
             Arc::clone(&io),
             driver,
             2,
@@ -1680,13 +1682,13 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         "Unopened DuckDbLazyTable must issue 0 GETs at construction!"
     );
 
-    let bp_tbl_cnt = Arc::new(Blueprint::compile_aggregates(
+    let program_tbl_cnt = Arc::new(ScanProgram::compile_aggregates(
         None,
         vec![AggRequest::row_count()],
     ));
     let scan_tbl_cnt = Scan::builder_with_scheduler(
         Arc::clone(&unopened_plan),
-        ScanSpec::new(bp_tbl_cnt),
+        ScanRequest::from(program_tbl_cnt),
         Arc::clone(&tbl_sched),
         OrderMode::Unordered,
     )?
@@ -1714,7 +1716,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     // Regression #640.1: `MIN(id)` + `MAX(id)` forces `DuckDbLazyTable::expand` (0 data-block GETs)
     // and MUST take the exact same metadata GET count as `DuckDbDatabase::open_with_options(s3())`
     // (`0` duplicate header GET)!
-    let bp_tbl_minmax = Arc::new(Blueprint::compile_aggregates(
+    let program_tbl_minmax = Arc::new(ScanProgram::compile_aggregates(
         None,
         vec![
             AggRequest::column(
@@ -1731,7 +1733,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     ));
     let scan_tbl_mm = Scan::builder_with_scheduler(
         Arc::clone(&unopened_plan),
-        ScanSpec::new(bp_tbl_minmax),
+        ScanRequest::from(program_tbl_minmax),
         Arc::clone(&tbl_sched),
         OrderMode::Unordered,
     )?
@@ -1762,7 +1764,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         tbl_drv.object_gets(tbl_oid)
     );
 
-    let bp_tbl_proj = Arc::new(Blueprint::compile(
+    let program_tbl_proj = Arc::new(ScanProgram::compile(
         &dt,
         Some(bound::lt(
             bound::col("id", dt.clone()),
@@ -1772,7 +1774,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     )?);
     let tbl_batches = execute_scan_parallel(
         unopened_plan,
-        bp_tbl_proj,
+        program_tbl_proj,
         tbl_sched,
         tbl_drv,
         4,
@@ -1808,7 +1810,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         "Small-file fast path must open in 1 single S3 GET"
     );
     let sf_plan = sf_db.table_plan("wide_lazy")?;
-    let sf_bp_mm = Arc::new(Blueprint::compile_aggregates(
+    let sf_program_mm = Arc::new(ScanProgram::compile_aggregates(
         None,
         vec![AggRequest::column(
             &dt,
@@ -1818,7 +1820,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     ));
     let sf_scan = Scan::builder_with_scheduler(
         sf_plan,
-        ScanSpec::new(sf_bp_mm),
+        ScanRequest::from(sf_program_mm),
         Arc::clone(&sf_sched),
         OrderMode::Unordered,
     )?
@@ -2421,13 +2423,8 @@ fn materialize_passthrough_range(
     drv: &MemoryObjectDriver,
     ctx: &mut vortex_array::ExecutionCtx,
 ) -> VortexResult<Vec<MergeTestRow>> {
-    let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanSpec::new(bp),
-        Arc::clone(sched),
-        OrderMode::RowOrdered,
-    )?;
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
+    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(sched), OrderMode::RowOrdered)?;
     let mut w = scan.worker();
     let mut all_rows = Vec::new();
     loop {

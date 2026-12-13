@@ -7,7 +7,7 @@ use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::DecodeCache;
-use crate::compile::Blueprint;
+use crate::compile::ScanProgram;
 use crate::morsel::CanonicalSlots;
 use crate::plan::{ColMask, EvalCx, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::expansion::DeleteAction;
@@ -145,14 +145,14 @@ pub(crate) fn decode_plan_at_plan_path(
 #[derive(Clone, Copy)]
 pub(super) struct DecodeBindings<'a> {
     pub(super) canonical_slots: &'a CanonicalSlots,
-    pub(super) blueprint: Option<&'a Blueprint>,
+    pub(super) program: Option<&'a ScanProgram>,
 }
 
 impl<'a> DecodeBindings<'a> {
     pub(super) fn scan(snapshot: &'a ComputeSnapshot) -> Self {
         Self {
             canonical_slots: &snapshot.bindings.dictionaries.values,
-            blueprint: Some(&snapshot.bindings.blueprint),
+            program: Some(&snapshot.bindings.program),
         }
     }
 
@@ -163,7 +163,7 @@ impl<'a> DecodeBindings<'a> {
         is_root: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        if self.blueprint.is_some() {
+        if self.program.is_some() {
             return FieldMaskOps::project_leaf(array, masks, is_root, ctx);
         }
         if masks.iter().any(FieldMask::matches_all) {
@@ -176,7 +176,7 @@ impl<'a> DecodeBindings<'a> {
     pub(super) fn positional(canonical_slots: &'a CanonicalSlots) -> Self {
         Self {
             canonical_slots,
-            blueprint: None,
+            program: None,
         }
     }
 }
@@ -211,7 +211,7 @@ pub(super) fn decode_selection(
                 *row_count,
                 masks,
                 cur_path,
-                bindings.blueprint,
+                bindings.program,
             )?;
             let mut assembled: Vec<(usize, FieldName, ArrayRef)> = Vec::new();
             for group in &projected.groups {
@@ -362,7 +362,7 @@ pub(super) fn decode_selection(
         Plan::RowSequence(seq) => {
             let single = seq.region_count() == 1;
             // Root slots are keyed by local rows, which can coincide in adjacent partitions.
-            let isolate_slots = (is_root || bindings.blueprint.is_none()) && !single;
+            let isolate_slots = (is_root || bindings.program.is_none()) && !single;
             let mut chunks = Vec::new();
             for part in seq.selected(rows) {
                 let part = part?;
@@ -438,7 +438,7 @@ pub(super) fn decode_selection(
             )?;
             let values_path = plan_path.push(PlanStep::DictValues);
             let mut values_arr =
-                if bindings.blueprint.is_some() && masks.iter().any(FieldMask::matches_all) {
+                if bindings.program.is_some() && masks.iter().any(FieldMask::matches_all) {
                     bindings
                         .canonical_slots
                         .get_or_decode_values(*share_id, values, || {
@@ -474,8 +474,8 @@ pub(super) fn decode_selection(
             let canon_this_dict = allow_canonicalize
                 && cur_path.is_none_or(|p| {
                     bindings
-                        .blueprint
-                        .is_some_and(|bp| bp.should_canonicalize_dict_path(p))
+                        .program
+                        .is_some_and(|program| program.should_canonicalize_dict_path(p))
                 });
             if canon_this_dict
                 && masks.iter().any(FieldMask::matches_all)

@@ -12,7 +12,7 @@ use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_mask::Mask;
 
-use crate::compile::{Blueprint, CompiledConjunct, DictPushdownEligibility, apply_bound_rebound};
+use crate::compile::{CompiledConjunct, DictPushdownEligibility, ScanProgram, apply_bound_rebound};
 use crate::morsel::CanonicalSlots;
 use crate::plan::{
     ColMask, ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
@@ -51,7 +51,7 @@ fn expr_has_like(expr: &vortex_array::expr::BoundExpression) -> bool {
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn should_use_full_span(
     execution: &MorselExecution,
-    bp: &Blueprint,
+    program: &ScanProgram,
     conjunct: &CompiledConjunct,
     is_struct_root: bool,
     root_validity_plan: Option<&Arc<Plan>>,
@@ -69,7 +69,7 @@ pub(crate) fn should_use_full_span(
     }
     let mut has_full_cached = false;
     let all_cols_ok = filter_fields.iter().all(|(id, child, _)| {
-        let slot = bp.slot_for_field_id(*id);
+        let slot = program.slot_for_field_id(*id);
         if execution
             .decode_cache
             .col_cache
@@ -94,7 +94,7 @@ pub(crate) fn should_use_full_span(
 }
 
 pub(crate) fn compute_live_slots(
-    bp: &Blueprint,
+    program: &ScanProgram,
     decode_cols: &ColMask,
     remaining_order: &[usize],
     satisfaction_by_slot: &[ConjunctSatisfaction],
@@ -103,11 +103,11 @@ pub(crate) fn compute_live_slots(
     let num_root = root_dtype
         .as_struct_fields_opt()
         .map_or(0, |sf| sf.nfields());
-    let max_slot = bp.slots.len() + num_root + 16;
+    let max_slot = program.slots.len() + num_root + 16;
     let mut live = vec![false; max_slot];
 
     let mark_mask = |mask: &ColMask, live: &mut Vec<bool>| {
-        for (slot_idx, path) in bp.slots.iter().enumerate() {
+        for (slot_idx, path) in program.slots.iter().enumerate() {
             if col_mask_contains_path(mask, path, root_dtype) {
                 if slot_idx >= live.len() {
                     live.resize(slot_idx + 1, false);
@@ -117,7 +117,7 @@ pub(crate) fn compute_live_slots(
         }
         let fmasks = mask.to_field_masks(root_dtype);
         for fid in FieldMaskOps::resolve_struct_indices(root_dtype, &fmasks) {
-            let slot = bp.slot_for_field_id(FieldId(fid)).0;
+            let slot = program.slot_for_field_id(FieldId(fid)).0;
             if slot >= live.len() {
                 live.resize(slot + 1, false);
             }
@@ -128,7 +128,7 @@ pub(crate) fn compute_live_slots(
     mark_mask(decode_cols, &mut live);
     for &next_c in remaining_order {
         if satisfaction_by_slot.get(next_c).is_none_or(|s| !s.is_all()) {
-            mark_mask(&bp.conjuncts[next_c].filter_cols, &mut live);
+            mark_mask(&program.conjuncts[next_c].filter_cols, &mut live);
         }
     }
     live
@@ -138,7 +138,7 @@ pub(crate) fn compute_live_slots(
 pub(crate) fn cache_remaining_filter_cols(
     execution: &mut MorselExecution,
     _runtime: &ComputeSnapshot,
-    bp: &Blueprint,
+    program: &ScanProgram,
     decode_cols: &ColMask,
     order: &[usize],
     step: usize,
@@ -148,7 +148,7 @@ pub(crate) fn cache_remaining_filter_cols(
     filter_mask: Option<&Mask>,
 ) {
     for (id, full_arr) in full_decoded_cols {
-        let slot = bp.slot_for_field_id(id);
+        let slot = program.slot_for_field_id(id);
         if execution.decode_cache.col_cache.has(slot, target_rows) {
             continue;
         }
@@ -159,7 +159,7 @@ pub(crate) fn cache_remaining_filter_cols(
                     .satisfaction_by_slot
                     .get(next_c)
                     .is_none_or(|s| !s.is_all())
-                    && bp.conjuncts[next_c].filter_cols.contains(id)
+                    && program.conjuncts[next_c].filter_cols.contains(id)
             });
         if !still_needed {
             continue;
@@ -346,7 +346,7 @@ pub(crate) fn eval_dict_values_mask(
 pub(crate) fn apply_dict_codes_filter(
     execution: &mut MorselExecution,
     snapshot: &ComputeSnapshot,
-    bp: &Blueprint,
+    program: &ScanProgram,
     c_idx: usize,
     order: &[usize],
     step: usize,
@@ -374,7 +374,7 @@ pub(crate) fn apply_dict_codes_filter(
         && *cur_gen != cached.dyn_gen
     {
         eval_dict_values_mask(
-            &bp.conjuncts[c_idx],
+            &program.conjuncts[c_idx],
             target_path,
             &cached.values_arr,
             exec_ctx,
@@ -406,7 +406,7 @@ pub(crate) fn apply_dict_codes_filter(
     if surv == 0 {
         return Ok(false);
     }
-    let decode_cols = FieldDemand::payload(bp, &execution.morsel);
+    let decode_cols = FieldDemand::payload(program, &execution.morsel);
     let root_dtype = execution.morsel.plan.dtype();
     let in_decode = col_mask_contains_path(&decode_cols, target_path, root_dtype);
     let still_needed = in_decode
@@ -416,23 +416,23 @@ pub(crate) fn apply_dict_codes_filter(
                 .get(next_c)
                 .is_none_or(|s| !s.is_all())
                 && col_mask_contains_path(
-                    &bp.conjuncts[next_c].filter_cols,
+                    &program.conjuncts[next_c].filter_cols,
                     target_path,
                     root_dtype,
                 )
         });
-    let canon_col = bp.should_canonicalize_dict_path(target_path);
+    let canon_col = program.should_canonicalize_dict_path(target_path);
     let target_slot_opt = if target_path.parts().len() <= 1 {
-        Some(bp.slot_for_field_id(top_col))
+        Some(program.slot_for_field_id(top_col))
     } else {
-        bp.slot_for_path(target_path)
+        program.slot_for_path(target_path)
     };
     if surv < len {
         let prev_rows = active_rows.clone();
         *active_rows = narrow_active_rows(&prev_rows, &mask, surv);
         if !execution.decode_cache.col_cache.is_empty() {
             let live_slots = compute_live_slots(
-                bp,
+                program,
                 &decode_cols,
                 &order[step + 1..],
                 &execution.satisfaction_by_slot,
@@ -513,7 +513,7 @@ pub(crate) fn apply_residual_filters_to_decoded(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let mut cur_rows = live_rows.clone();
-    for (c_idx, conj) in snapshot.bindings.blueprint.conjuncts.iter().enumerate() {
+    for (c_idx, conj) in snapshot.bindings.program.conjuncts.iter().enumerate() {
         if execution
             .satisfaction_by_slot
             .get(c_idx)

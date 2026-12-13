@@ -1,18 +1,18 @@
-use crate::compile::blueprint::MergeLaw;
+use crate::compile::program::MergeLaw;
 use crate::plan::ConjunctSatisfaction;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::{AggregateInputs, GroupRequest, ZoneFold};
-use crate::compile::Blueprint;
+use crate::compile::ScanProgram;
 use crate::plan::{AggRequest, Emit, RowSet, ZoneBounds, lit, lt, root};
 
 #[test]
 fn partial_proofs_and_selections_leave_exact_residuals() -> VortexResult<()> {
     let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
     let filter = lt(root(), lit(10_i32)).bind(&dtype)?;
-    let bp = Blueprint::compile_aggregates(Some(filter), vec![AggRequest::row_count()]);
+    let program = ScanProgram::compile_aggregates(Some(filter), vec![AggRequest::row_count()]);
     let bounds = ZoneBounds::Fixed {
         zone_len: 4,
         row_count: 12,
@@ -20,7 +20,9 @@ fn partial_proofs_and_selections_leave_exact_residuals() -> VortexResult<()> {
     let rows = RowSet::from_ranges([0..5, 7..12]);
     let fold = ZoneFold::selected(&bounds, 12, &rows)
         .unwrap()
-        .require_proofs(bp.residuals(&[ConjunctSatisfaction::Partial(RowSet::from_range(0..8))]));
+        .require_proofs(
+            program.residuals(&[ConjunctSatisfaction::Partial(RowSet::from_range(0..8))]),
+        );
     assert!(fold.possible(false));
     assert!(!fold.possible(true));
     assert!(fold.selection().ordinals().eq([0]));
@@ -43,14 +45,14 @@ fn partial_proofs_and_selections_leave_exact_residuals() -> VortexResult<()> {
 fn constant_keys_require_unambiguous_null_population() -> VortexResult<()> {
     for nullable in [Nullability::Nullable, Nullability::NonNullable] {
         let dtype = DType::Primitive(PType::I32, nullable);
-        let bp = Blueprint::compile_emit(
+        let program = ScanProgram::compile_emit(
             None,
             Emit::GroupBy {
                 keys: vec![root().bind(&dtype)?],
                 aggs: Vec::new(),
             },
         );
-        let group = GroupRequest::new(&bp).unwrap();
+        let group = GroupRequest::new(&program).unwrap();
         let key = Scalar::from(10_i32);
         let prove = |count: Option<u64>| {
             group.constant_key(4, Some(&key), Some(&key), count.map(Scalar::from).as_ref())

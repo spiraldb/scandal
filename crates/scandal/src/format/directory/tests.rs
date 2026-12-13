@@ -8,9 +8,9 @@ use futures::future::BoxFuture;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
-use super::{Directory, KeepOpened};
-use crate::compile::Blueprint;
-use crate::format::{ExpansionRequest, FileFormat, ScanSpec, ScanTuning};
+use super::{Directory, FileMetadataSink};
+use crate::ScanRequest;
+use crate::format::{ExpansionRequest, FileFormat, LayoutHints};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::plan::{IoCx, LazyLayout, LazyNode, Plan, RowSet};
 use crate::scan::{OrderMode, WorkerProgress};
@@ -59,7 +59,7 @@ impl LazyNode for StubFile {
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.workers
-            .store(request.tuning().expected_workers, Ordering::Relaxed);
+            .store(request.hints().expected_workers, Ordering::Relaxed);
         let plan = Arc::new(Plan::Empty {
             dtype: self.dtype.clone(),
         });
@@ -95,8 +95,8 @@ impl FileFormat for StubFormat {
 #[derive(Debug, Default)]
 struct CountKept(AtomicUsize);
 
-impl KeepOpened for CountKept {
-    fn keep(&self, _object: &ObjectSpec, _file: &Arc<dyn LazyNode>) {
+impl FileMetadataSink for CountKept {
+    fn record(&self, _object: &ObjectSpec, _file: &Arc<dyn LazyNode>) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -110,10 +110,10 @@ fn expand(plan: &Arc<Plan>, kept: &Arc<CountKept>) -> VortexResult<Arc<Plan>> {
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
-    let mut request = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
-    request.keep_opened = Some(Arc::clone(kept) as Arc<dyn KeepOpened>);
-    plan.expand_files(&request, &mut io, 4)
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
+    let mut expansion = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
+    expansion.file_metadata_sink = Some(Arc::clone(kept) as Arc<dyn FileMetadataSink>);
+    plan.expand_files(&expansion, &mut io, 4)
         .now_or_never()
         .unwrap_or_else(|| unreachable!("stub files expand without waiting"))
 }
@@ -132,8 +132,8 @@ fn direct_and_reusable_roots_validate_schema_extent_and_lifetime() -> VortexResu
     let layout = Directory::new(dtype.clone())
         .opened(opened(dtype.clone(), 1, true))
         .into_layout()?;
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
-    layout.plan(request, OrderMode::Unordered)?;
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
+    layout.prepare(request, OrderMode::Unordered)?;
 
     let transient = || Directory::new(dtype.clone()).opened(opened(dtype.clone(), 1, false));
     assert!(transient().into_layout().is_err());
@@ -166,14 +166,14 @@ fn lazy_partitioning_uses_each_executions_worker_count() -> VortexResult<()> {
         .opened(file.clone())
         .into_layout()?;
     let request =
-        ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))).with_tuning(ScanTuning {
+        ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)).with_hints(LayoutHints {
             expected_workers: 3,
             ..Default::default()
         });
-    let plan = layout.plan(request, OrderMode::Unordered)?;
+    let prepared = layout.prepare(request, OrderMode::Unordered)?;
     for workers in [Some(8), None, Some(0)] {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let builder = plan.builder(scheduler);
+        let builder = prepared.builder(scheduler);
         let scan = match workers {
             Some(n) => builder
                 .map_options(|opts| opts.with_expected_workers(n))
@@ -205,15 +205,15 @@ fn layout_releases_each_execution_cache_independently() -> VortexResult<()> {
         .unopened(ObjectSpec::nvme("f", None), format)
         .into_layout()?;
 
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
-    let plan = layout.plan(request, OrderMode::Unordered)?;
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
+    let prepared = layout.prepare(request, OrderMode::Unordered)?;
     for _ in 0..2 {
         let kept = Arc::new(CountKept::default());
         let weak = Arc::downgrade(&kept);
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let scan = plan
+        let scan = prepared
             .builder(scheduler)
-            .with_keep_opened(Arc::clone(&kept) as Arc<dyn KeepOpened>)
+            .with_file_metadata_sink(Arc::clone(&kept) as Arc<dyn FileMetadataSink>)
             .start();
         let mut worker = scan.worker();
         let mut progress = worker.step()?;
@@ -320,19 +320,19 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
                     }),
                 )
                 .into_layout()?;
-            let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+            let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
             for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
-                assert!(layout.plan(request.clone(), order).is_err());
+                assert!(layout.prepare(request.clone(), order).is_err());
             }
             if prefix.is_some() {
                 let deleted = Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..1)));
                 assert!(
                     layout
-                        .plan(request.clone().with_deletes(deleted), OrderMode::Unordered)
+                        .prepare(request.clone().with_deletes(deleted), OrderMode::Unordered)
                         .is_err()
                 );
             }
-            layout.plan(request, OrderMode::Unordered)?;
+            layout.prepare(request, OrderMode::Unordered)?;
             let plan = Arc::clone(layout.root());
             assert!(
                 matches!(Splitter::new(plan, 2).step(), Err(error) if error.to_string().contains("exact physical row counts"))
@@ -369,13 +369,16 @@ fn singleton_catalog_defers_its_descriptor_and_preserves_file_relative_deletes()
         }),
         AtomicUsize::new(0),
     ));
-    let layout =
-        super::Layout::from_catalog(dtype.clone(), catalog.clone(), super::FileSchema::Exact);
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))).with_deletes(
+    let layout = super::Layout::from_catalog(
+        dtype.clone(),
+        catalog.clone(),
+        super::FileSchemaPolicy::Exact,
+    );
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)).with_deletes(
         Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..3))),
     );
-    let plan = layout.plan(request, OrderMode::Unordered)?;
-    let scan = plan
+    let prepared = layout.prepare(request, OrderMode::Unordered)?;
+    let scan = prepared
         .builder(Arc::new(IoScheduler::new(IoLimits::unlimited(), None)))
         .start();
     assert_eq!(catalog.1.load(Ordering::Relaxed), 0);

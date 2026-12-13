@@ -24,7 +24,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::expr::BoundExpression;
 
 use crate::compile::evidence::CompiledProof;
-use crate::compile::{Blueprint, CompiledConjunct};
+use crate::compile::{CompiledConjunct, ScanProgram};
 use crate::plan::{ColMask, ConjunctSatisfaction, IndexEvidence};
 
 #[derive(Clone, Debug)]
@@ -46,11 +46,11 @@ impl CachedDynamicProofs {
     ) -> Self {
         let falsify =
             |expr: &BoundExpression| CompiledProof::compile(compile(expr)?).ok().map(Arc::new);
-        let snap_eval = Blueprint::snapshot_dynamic_expr(&conjunct.eval);
+        let snap_eval = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
         let single_path_snap_eval = conjunct
             .single_path_expr
             .as_ref()
-            .map(|(_, expr)| Blueprint::snapshot_dynamic_expr(expr));
+            .map(|(_, expr)| ScanProgram::snapshot_dynamic_expr(expr));
         Self {
             dyn_gen,
             falsify_proof: falsify(&snap_eval),
@@ -58,7 +58,7 @@ impl CachedDynamicProofs {
             single_path_falsify: single_path_snap_eval.as_ref().and_then(falsify),
             single_path_null_can_satisfy: single_path_snap_eval
                 .as_ref()
-                .is_none_or(|expr| Blueprint::leaf_expr_null_can_satisfy(expr, ctx)),
+                .is_none_or(|expr| ScanProgram::leaf_expr_null_can_satisfy(expr, ctx)),
             single_path_snap_eval,
         }
     }
@@ -182,7 +182,7 @@ impl Planner {
     ) -> Option<EvidenceBinding> {
         scope.bind(
             idx,
-            &self.request.blueprint().conjuncts[idx],
+            &self.request.program().conjuncts[idx],
             self.proofs.get(idx).and_then(Option::as_ref),
             satisfaction_by_slot,
         )

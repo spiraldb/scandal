@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use scandal::compile::Blueprint;
-use scandal::format::{Directory, ScanNeeds, ScanSpec, ZoneGrain};
+use scandal::ScanRequest;
+use scandal::format::{Directory, LayoutRequirements, ZoneGrain};
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggregateFnVTableExt, ColMask, CompareOperator, FieldId, MetadataRequest,
@@ -22,16 +22,12 @@ use crate::OrcFormat;
 
 use super::{Fixture, Nulls, ROWS, columns, exec_ctx, value};
 
-/// A blueprint projecting every column, filtered to `id >= min_id` when given.
-fn blueprint(file: &dyn LazyNode, min_id: Option<i64>) -> VortexResult<Arc<Blueprint>> {
+/// A request projecting every column, filtered to `id >= min_id` when given.
+fn build_request(file: &dyn LazyNode, min_id: Option<i64>) -> VortexResult<ScanRequest> {
     let dtype = file.dtype();
     let filter = min_id.map(|v| bound::gt_eq(bound::col("id", dtype.clone()), bound::lit(v)));
     let all = (0..6).map(FieldId).collect();
-    Ok(Arc::new(Blueprint::compile(
-        dtype,
-        filter,
-        ColMask::from_indices(all),
-    )?))
+    ScanRequest::project_columns(dtype, filter, ColMask::from_indices(all))
 }
 
 /// The scanned rows, each rendered field by field against the brute-force rows of `fixture` that
@@ -75,14 +71,13 @@ fn unfiltered_plan_scans_every_written_row() -> VortexResult<()> {
         let fixture = Fixture::new(columns(nulls))?;
         let file = fixture.open()?;
         assert_eq!(file.row_count(), ROWS as u64);
-        let bp = blueprint(file.as_ref(), None)?;
+        let host_request = build_request(file.as_ref(), None)?;
         let plan = fixture.plan(
             file.as_ref(),
-            &ScanSpec::new(Arc::clone(&bp))
-                .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
+            &host_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
         )?;
         assert_eq!(plan.plan.row_count(), ROWS as u64);
-        assert_rows(&fixture, &fixture.scan(&plan, &bp)?, |_| true)?;
+        assert_rows(&fixture, &fixture.scan(&plan, &host_request)?, |_| true)?;
     }
     Ok(())
 }
@@ -93,15 +88,16 @@ fn unfiltered_plan_scans_every_written_row() -> VortexResult<()> {
 fn filtered_plan_prunes_refuted_strides_and_keeps_matching_rows() -> VortexResult<()> {
     let fixture = Fixture::new(columns(Nulls::Half))?;
     let file = fixture.open()?;
-    let bp = blueprint(file.as_ref(), Some(15_000))?;
+    let host_request = build_request(file.as_ref(), Some(15_000))?;
     let plan = fixture.plan(
         file.as_ref(),
-        &ScanSpec::new(Arc::clone(&bp))
-            .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
+        &host_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
     )?;
     assert_eq!(plan.plan.row_count(), (ROWS - 10_000) as u64);
     assert_eq!(plan.dynamic_zones_pruned, 0);
-    assert_rows(&fixture, &fixture.scan(&plan, &bp)?, |r| r >= 15_000)?;
+    assert_rows(&fixture, &fixture.scan(&plan, &host_request)?, |r| {
+        r >= 15_000
+    })?;
     Ok(())
 }
 
@@ -122,10 +118,10 @@ fn expanded_zones_cover_retained_strides_in_both_open_modes() -> VortexResult<()
         .unopened(fixture.spec()?, Arc::new(OrcFormat))
         .into_layout()?;
     for (lower, first) in [(15_000, 1_usize), (20_000, 2), (0, 0), (30_000, 3)] {
-        let request = ScanSpec::new(blueprint(file.as_ref(), Some(lower))?)
-            .with_needs(ScanNeeds {
+        let request = build_request(file.as_ref(), Some(lower))?
+            .with_requirements(LayoutRequirements {
                 finest_zones: vec![FieldId(0)],
-                ..ScanNeeds::default()
+                ..LayoutRequirements::default()
             })
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         for layout in [&opened, &deferred] {
@@ -159,14 +155,13 @@ fn expanded_zones_cover_retained_strides_in_both_open_modes() -> VortexResult<()
 fn plan_refuting_every_stride_scans_nothing() -> VortexResult<()> {
     let fixture = Fixture::new(columns(Nulls::None))?;
     let file = fixture.open()?;
-    let bp = blueprint(file.as_ref(), Some(1_000_000))?;
+    let host_request = build_request(file.as_ref(), Some(1_000_000))?;
     let plan = fixture.plan(
         file.as_ref(),
-        &ScanSpec::new(Arc::clone(&bp))
-            .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
+        &host_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
     )?;
     assert_eq!(plan.plan.row_count(), 0);
-    assert_rows(&fixture, &fixture.scan(&plan, &bp)?, |_| false)?;
+    assert_rows(&fixture, &fixture.scan(&plan, &host_request)?, |_| false)?;
     Ok(())
 }
 
@@ -184,21 +179,25 @@ fn dynamic_pruning_is_counted_and_row_addresses_disable_pruning() -> VortexResul
         col("id"),
     )
     .bind(file.dtype())?;
-    let bp = Arc::new(Blueprint::project_all(file.dtype(), Some(filter)));
-    let spec = ScanSpec::new(Arc::clone(&bp));
-    let request = spec.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+    let host_request =
+        ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(file.dtype()));
+    let base_request = host_request.clone();
+    let request =
+        base_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let plan = fixture.plan(file.as_ref(), &request)?;
     assert_eq!(plan.plan.row_count(), (ROWS - 10_000) as u64);
     assert_eq!(plan.dynamic_zones_pruned, 1);
 
-    let addressed = spec
-        .with_needs(ScanNeeds {
+    let addressed = base_request
+        .with_requirements(LayoutRequirements {
             row_address: true,
-            ..ScanNeeds::default()
+            ..LayoutRequirements::default()
         })
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let plan = fixture.plan(file.as_ref(), &addressed)?;
     assert_eq!(plan.plan.row_count(), ROWS as u64);
-    assert_rows(&fixture, &fixture.scan(&plan, &bp)?, |r| r >= 15_000)?;
+    assert_rows(&fixture, &fixture.scan(&plan, &host_request)?, |r| {
+        r >= 15_000
+    })?;
     Ok(())
 }

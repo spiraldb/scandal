@@ -14,8 +14,7 @@ use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_error::VortexResult;
 
 use super::ExpansionRequest;
-use crate::compile::Blueprint;
-use crate::format::ScanSpec;
+use crate::ScanRequest;
 use crate::plan::{AggRequest, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, RowDomain};
 use crate::scan::{OrderMode, Scan};
 
@@ -69,30 +68,30 @@ impl LazyNode for File {
     }
 }
 
-fn mixed_sum() -> VortexResult<ScanSpec> {
+fn mixed_sum() -> VortexResult<ScanRequest> {
     let double = DType::Primitive(PType::F64, Nullability::Nullable);
     let expression = BoundExpression::try_new(Cast.bind(double), [BoundExpression::new_root(INT)])?;
     let sum = SumV2.bind(NumericalAggregateOpts::default());
-    Ok(ScanSpec::new(Arc::new(Blueprint::compile_aggregates(
+    Ok(ScanRequest::new(
         None,
-        vec![
+        crate::plan::Emit::Aggregate(vec![
             AggRequest::root(INT, sum.clone()),
             AggRequest::expr(expression, sum),
-        ],
-    ))))
+        ]),
+    ))
 }
 
 #[test]
 fn a_new_root_rechecks_both_the_extent_and_the_value_domain() -> VortexResult<()> {
-    let spec = mixed_sum()?;
-    let mut request = spec.for_expansion(crate::compile::EvidenceEvaluator::default_session());
+    let request = mixed_sum()?;
+    let mut expansion = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let root = |extent, maximum| Arc::new(Plan::Lazy(Arc::new(File { extent, maximum })));
     let extent = RowDomain::Exact(10_000_000);
     let narrow = root(extent, Some(249));
-    request.bind_reduction(&narrow);
-    assert!(request.can_reorder_all());
+    expansion.bind_reduction(&narrow);
+    assert!(expansion.can_reorder_all());
     let window = NonZeroUsize::new(1024).unwrap();
-    Scan::builder(narrow, spec.clone(), OrderMode::Unordered)?.start_partials(window)?;
+    Scan::builder(narrow, request.clone(), OrderMode::Unordered)?.start_partials(window)?;
 
     for plan in [
         root(extent, Some(i32::MAX)),
@@ -100,18 +99,18 @@ fn a_new_root_rechecks_both_the_extent_and_the_value_domain() -> VortexResult<()
         root(RowDomain::Estimated(1), Some(249)),
     ] {
         assert!(
-            Scan::builder(plan.clone(), spec.clone(), OrderMode::Unordered)?
+            Scan::builder(plan.clone(), request.clone(), OrderMode::Unordered)?
                 .start_partials(window)
                 .is_err()
         );
-        let mut other = request.clone();
+        let mut other = expansion.clone();
         other.bind_reduction(&plan);
         assert_eq!(other.can_reorder_slot(0), plan.has_exact_row_count());
         assert!(!other.can_reorder_slot(1));
         assert!(other.requires_ordered_reduction());
     }
-    assert!(request.can_reorder_all());
-    let original = spec.for_expansion(crate::compile::EvidenceEvaluator::default_session());
+    assert!(expansion.can_reorder_all());
+    let original = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     assert!(!original.can_reorder_slot(0));
     assert!(!original.can_reorder_slot(1));
     Ok(())
@@ -127,7 +126,7 @@ fn a_compiled_cast_does_not_prove_a_wider_input_exact() -> VortexResult<()> {
         ))],
     )?;
     let sum = AggRequest::expr(cast, SumV2.bind(NumericalAggregateOpts::default()));
-    let request = ScanSpec::new(Arc::new(Blueprint::compile_aggregates(None, vec![sum])));
+    let request = ScanRequest::new(None, crate::plan::Emit::Aggregate(vec![sum]));
     let wider = Arc::new(Plan::Lazy(Arc::new(File {
         extent: RowDomain::Exact(10_000_000),
         maximum: None,
@@ -135,6 +134,26 @@ fn a_compiled_cast_does_not_prove_a_wider_input_exact() -> VortexResult<()> {
     assert!(
         Scan::builder(wider, request, OrderMode::Unordered)?
             .start_partials(NonZeroUsize::new(1).unwrap())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn relaxing_partial_order_on_one_clone_leaves_the_original_contract_intact() -> VortexResult<()> {
+    let strict = mixed_sum()?;
+    let clone = strict.clone();
+    assert!(Arc::ptr_eq(&strict.program, &clone.program));
+    let flexible = clone.with_reorderable_aggregates(|_| true);
+    let root = Arc::new(Plan::Lazy(Arc::new(File {
+        extent: RowDomain::Estimated(1),
+        maximum: None,
+    })));
+    let window = NonZeroUsize::new(32).unwrap();
+    Scan::builder(root.clone(), flexible, OrderMode::Unordered)?.start_partials(window)?;
+    assert!(
+        Scan::builder(root, strict, OrderMode::Unordered)?
+            .start_partials(window)
             .is_err()
     );
     Ok(())

@@ -108,7 +108,7 @@ mod tests {
     struct Lookup;
     impl crate::plan::SecondaryIndex for Lookup {}
 
-    use crate::compile::Blueprint;
+    use crate::compile::ScanProgram;
     use crate::plan::{EvidenceCost, col, lit, lt};
     use crate::scan::planner::EvidenceScope;
     use crate::scan::scheduling::IndexProbe;
@@ -123,8 +123,9 @@ mod tests {
             ),
             Nullability::NonNullable,
         );
-        let bp = Blueprint::project_all(&dtype, Some(lt(col("k"), lit(7_i64)).bind(&dtype)?));
-        let conjunct = &bp.conjuncts[0];
+        let program =
+            ScanProgram::project_all(&dtype, Some(lt(col("k"), lit(7_i64)).bind(&dtype)?));
+        let conjunct = &program.conjuncts[0];
         let predicate = &conjunct.single_path_expr.as_ref().unwrap().1;
         let plan = |zones, remote| {
             EvidenceScope::Path {

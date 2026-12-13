@@ -30,8 +30,9 @@ use crate::{
     ParquetFormat, ParquetIoPump, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession,
     ParquetStatsExtractor,
 };
-use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::{FileFormat, OrderedScanHint, ScanNeeds, ScanSpec, ScanTuning};
+use scandal::ScanRequest;
+use scandal::compile::{EvidenceEvaluator, ScanProgram};
+use scandal::format::{FileFormat, LayoutHints, LayoutRequirements, OrderedScanHint};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx};
@@ -146,10 +147,10 @@ fn measure_full_parquet_scan_io(
         .ok_or_else(|| vortex_err!("the object is not registered"))?;
     let (file, mut total_io) =
         drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut io_cx))?;
-    let bp = Arc::new(Blueprint::compile(file.dtype(), None, proj)?);
-    let request = ScanSpec::new(Arc::clone(&bp)).with_tuning(ScanTuning {
+    let program = Arc::new(ScanProgram::compile(file.dtype(), None, proj)?);
+    let request = ScanRequest::from(Arc::clone(&program)).with_hints(LayoutHints {
         target_morsel_rows: Some(PAGE_ROWS as u64),
-        ..ScanTuning::default()
+        ..LayoutHints::default()
     });
     let request = request.for_expansion(EvidenceEvaluator::default_session());
     let (planned, plan_io) =
@@ -158,7 +159,7 @@ fn measure_full_parquet_scan_io(
 
     let scan = Scan::open_with_scheduler(
         planned,
-        ScanSpec::new(bp),
+        ScanRequest::from(program),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     )?;
@@ -216,8 +217,8 @@ fn open_with_spans<K: ProbeKey>(
         Some(cols) => ColMask::from_indices(cols.iter().copied().chain([key_col]).collect()),
         None => ColMask::all(),
     };
-    let blueprint = Blueprint::compile(file.dtype(), None, read_cols)?;
-    let request = ScanSpec::new(Arc::new(blueprint)).with_needs(ScanNeeds {
+    let program = ScanProgram::compile(file.dtype(), None, read_cols)?;
+    let request = ScanRequest::from(Arc::new(program)).with_requirements(LayoutRequirements {
         ordered: Some(OrderedScanHint {
             column: key_col,
             descending: order.direction == SortDirection::Descending,
@@ -225,7 +226,7 @@ fn open_with_spans<K: ProbeKey>(
             fine_zones: true,
         }),
         finest_zones: vec![key_col],
-        ..ScanNeeds::default()
+        ..LayoutRequirements::default()
     });
     let request = request.for_expansion(EvidenceEvaluator::default_session());
     let (planned, plan_io) =

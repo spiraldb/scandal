@@ -9,8 +9,8 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::compile::Blueprint;
-use scandal::format::{Directory, ScanSpec, ZoneGrain};
+use scandal::ScanRequest;
+use scandal::format::{Directory, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, LazyNode,
@@ -231,10 +231,10 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
     }
 
     let layout = directory.opened(physical).into_layout()?;
-    let request = ScanSpec::new(Arc::new(Blueprint::compile_aggregates(None, vec![a])));
+    let request = ScanRequest::new(None, scandal::plan::Emit::Aggregate(vec![a]));
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scan = layout
-        .plan(request, OrderMode::Unordered)?
+        .prepare(request, OrderMode::Unordered)?
         .start(Arc::clone(&scheduler));
     let mut worker = scan.worker();
     let mut reads = Vec::new();

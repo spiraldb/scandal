@@ -10,9 +10,8 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
 use super::PlanPart;
-use crate::compile::Blueprint;
-use crate::format::{ExpandedFile, LayoutDemand, PrunedZones};
-use crate::format::{ExpansionRequest, ScanSpec};
+use crate::ScanRequest;
+use crate::format::{ExpandedFile, ExpansionRequest, LayoutDemand, PrunedZones};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
 use crate::plan::{IoCx, LazyLayout, LazyNode, PartitionIndex, PartitionSource, Plan};
 
@@ -151,7 +150,7 @@ fn parts_place_pruned_and_nested_pieces_in_the_row_domain() -> VortexResult<()> 
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let parts = table
         .expand_parts(&request, &mut io, 2)
@@ -182,14 +181,14 @@ fn estimated_children_cannot_assign_addresses_even_when_the_estimate_is_zero() -
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
-        .with_needs(crate::format::ScanNeeds {
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
+        .with_requirements(crate::format::LayoutRequirements {
             row_address: true,
             ..Default::default()
         })
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     assert!(!table.is_proven_empty());
-    let ordinary = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+    let ordinary = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let plans = table
         .expand_file_plans(&ordinary, &mut io, 2)
@@ -270,8 +269,8 @@ fn addressed_children_retain_host_binding_and_absolute_offsets() -> VortexResult
     let scope = scheduler.scope().with_object_binding(registry.clone());
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
-        .with_needs(crate::format::ScanNeeds {
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
+        .with_requirements(crate::format::LayoutRequirements {
             row_address: true,
             ..Default::default()
         })
@@ -367,7 +366,7 @@ fn deferred_files_keep_physical_prefixes_across_pruning_and_reordering() -> Vort
     let scope = scheduler.scope().with_object_binding(registry.clone());
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let catalog = Arc::new(Catalog::default());
     let table = Plan::from_partition_source(catalog.clone());
@@ -444,8 +443,8 @@ fn positions_do_not_imply_files_are_already_open() -> VortexResult<()> {
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
-        .with_needs(crate::format::ScanNeeds {
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
+        .with_requirements(crate::format::LayoutRequirements {
             row_address: true,
             ..Default::default()
         })
@@ -464,7 +463,7 @@ fn positions_do_not_imply_files_are_already_open() -> VortexResult<()> {
             .all(|p| matches!(p.plan.as_ref(), Plan::Leaf(_)))
     );
     let pruned = Plan::from_partition_source(Arc::new(PlacedFiles { prune_first: true }));
-    let ordinary = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+    let ordinary = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let kept = pruned
         .expand_parts(&ordinary, &mut io, 2)
@@ -487,7 +486,7 @@ fn inspecting_an_expansion_before_publication_counts_its_pruning_once() -> Vorte
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
     let counts = Arc::new(PrunedZones::default());
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
         .for_expansion(crate::compile::EvidenceEvaluator::default_session())
         .with_pruned(counts.clone());
     let piece = Piece {

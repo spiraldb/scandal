@@ -13,7 +13,7 @@ impl ScanWorker {
         selected: bool,
         plan: &Plan,
     ) -> VortexResult<()> {
-        let required = self.planner.request.needs().row_address
+        let required = self.planner.request.requirements().row_address
             || selected
             || !subtree_context.zone_rechecks.is_empty();
         subtree_context.row_placement.resolve(plan, required)
@@ -45,12 +45,12 @@ impl ScanWorker {
         self.revalidate_satisfaction(&mut subtree.satisfaction_by_slot);
         let range = subtree.subtree_context.row_placement.delivery();
         if self.is_past_limit_cutoff(range.start) {
-            self.shared.telemetry.mark_cancelled_early();
-            self.shared.output.mark_pruned(range);
+            self.registration.telemetry.mark_cancelled_early();
+            self.registration.output.mark_pruned(range);
             return Ok(());
         }
         if !self.recheck_subtree(&mut subtree.subtree_context, &mut subtree.selection)? {
-            self.shared.output.mark_pruned(range);
+            self.registration.output.mark_pruned(range);
             return Ok(());
         }
         // Only a lazy head was admitted as an open. Wrappers may reveal
@@ -58,7 +58,7 @@ impl ScanWorker {
         let admitted_open = matches!(subtree.plan.execution_data().as_ref(), Plan::Lazy(_));
         for _ in 0..dispatch::PLANNING_QUANTUM {
             if subtree.plan.is_proven_empty() {
-                self.shared.output.mark_pruned(range);
+                self.registration.output.mark_pruned(range);
                 return Ok(());
             }
             if matches!(subtree.plan.as_ref(), Plan::WithFileMetadata { .. }) {
@@ -72,7 +72,7 @@ impl ScanWorker {
             match plan.as_ref() {
                 Plan::WithFileMetadata { .. } => unreachable!("resident metadata already removed"),
                 Plan::Empty { .. } => {
-                    self.shared.output.mark_pruned(range);
+                    self.registration.output.mark_pruned(range);
                     return Ok(());
                 }
                 Plan::RowSequence(sequence) => {
@@ -90,10 +90,12 @@ impl ScanWorker {
                         (run, covered) =
                             run.with_selection(selection.live_rows, selection.has_opaque_deletes)?;
                         if range.start < covered.start {
-                            self.shared.output.mark_pruned(range.start..covered.start);
+                            self.registration
+                                .output
+                                .mark_pruned(range.start..covered.start);
                         }
                         if covered.end < range.end {
-                            self.shared.output.mark_pruned(covered.end..range.end);
+                            self.registration.output.mark_pruned(covered.end..range.end);
                         }
                     }
                     self.adopt_partition_run(Arc::new(
@@ -110,7 +112,7 @@ impl ScanWorker {
                     });
                     selection.live_rows = restriction.apply(&selection.live_rows);
                     if selection.live_rows.is_empty() {
-                        self.shared.output.mark_pruned(range);
+                        self.registration.output.mark_pruned(range);
                         return Ok(());
                     }
                     subtree.subtree_context.query_restricted = true;
@@ -130,7 +132,7 @@ impl ScanWorker {
                     match DeleteAction::choose(deletes.preloaded(), &selection.live_rows) {
                         DeleteAction::Keep(rows) => {
                             if rows.is_empty() {
-                                self.shared.output.mark_pruned(range);
+                                self.registration.output.mark_pruned(range);
                                 return Ok(());
                             }
                             selection.live_rows = rows;
@@ -161,13 +163,13 @@ impl ScanWorker {
                     let demand = ZoneDemand::choose(
                         subtree.plan.row_count(),
                         sources.available(),
-                        self.shared.output.order_buffer().is_some(),
+                        self.registration.output.order_buffer().is_some(),
                         || self.has_unsatisfied_conjuncts(&subtree.satisfaction_by_slot),
                     );
                     match demand {
                         ZoneDemand::Descend => continue,
                         ZoneDemand::Prune => {
-                            self.shared.output.mark_pruned(range);
+                            self.registration.output.mark_pruned(range);
                             return Ok(());
                         }
                         ZoneDemand::Evaluate | ZoneDemand::FoldOnly => {}
@@ -189,7 +191,7 @@ impl ScanWorker {
                                 return Ok(());
                             }
                             if !self.ready_batches.is_empty() {
-                                self.shared.frontier.publish(subtree, None);
+                                self.registration.frontier.publish(subtree, None);
                                 return Ok(());
                             }
                         }
@@ -220,7 +222,7 @@ impl ScanWorker {
                 }
             }
         }
-        self.shared.frontier.publish(subtree, None);
+        self.registration.frontier.publish(subtree, None);
         Ok(())
     }
 
@@ -240,7 +242,7 @@ impl ScanWorker {
             let speculative = whole
                 && ahead
                 && subtree.subtree_context.resources.file_permit.is_none()
-                && self.shared.output.order_buffer().is_none();
+                && self.registration.output.order_buffer().is_none();
             if !speculative {
                 let subtree_request = self.planner.subtree_request(
                     lazy.dtype(),
@@ -251,7 +253,7 @@ impl ScanWorker {
                 if subtree_request.is_empty()
                     || lazy.prune(&subtree_request) == crate::plan::PruneDecision::CannotMatch
                 {
-                    self.shared.output.mark_pruned(range);
+                    self.registration.output.mark_pruned(range);
                     return Ok(());
                 }
             }
@@ -278,7 +280,7 @@ impl ScanWorker {
                 .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
                 == Some(0)
             {
-                self.shared.output.mark_pruned(range);
+                self.registration.output.mark_pruned(range);
 
                 return Ok(());
             }
@@ -327,7 +329,7 @@ impl ScanWorker {
                 if complete {
                     self.stats.zones_folded_zero_io += 1;
                     self.flush_telemetry();
-                    self.shared.output.mark_pruned(range);
+                    self.registration.output.mark_pruned(range);
 
                     return Ok(());
                 }
@@ -342,7 +344,7 @@ impl ScanWorker {
         if subtree_request.is_empty()
             || lazy.prune(&subtree_request) == crate::plan::PruneDecision::CannotMatch
         {
-            self.shared.output.mark_pruned(range);
+            self.registration.output.mark_pruned(range);
             return Ok(());
         }
         if !pending_deletes && let Some(files) = Self::directory(lazy.as_ref())? {
@@ -357,7 +359,7 @@ impl ScanWorker {
                 subtree.selection.is_some(),
                 &subtree.plan,
             )?;
-            self.shared.frontier.publish(subtree, None);
+            self.registration.frontier.publish(subtree, None);
             return Ok(());
         }
         let cache = if whole && !pending_deletes && subtree.subtree_context.aggregates.shared() {

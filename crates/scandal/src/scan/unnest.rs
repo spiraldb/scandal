@@ -28,7 +28,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
 use crate::compile::{
-    Blueprint, CompiledConjunct, CompiledUnnest, EvidenceEvaluator, apply_bound_rebound,
+    CompiledConjunct, CompiledUnnest, EvidenceEvaluator, ScanProgram, apply_bound_rebound,
     rebind_bound_expr,
 };
 use crate::io::IoRequest;
@@ -440,7 +440,7 @@ pub(crate) fn synth_null_passes_elem_filter(
     }
     let null_elem = ConstantArray::new(Scalar::null(elem_dtype.as_nullable()), 1).into_array();
     for conj in elem_conjuncts {
-        let live_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
+        let live_eval = ScanProgram::snapshot_dynamic_expr(&conj.eval);
         let mask = apply_bound_rebound(null_elem.clone(), &live_eval)?
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
@@ -494,7 +494,7 @@ pub(crate) fn eval_unnest_elem_filter(
             cur_elem_rows = RowSet::empty();
             break;
         }
-        let live_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
+        let live_eval = ScanProgram::snapshot_dynamic_expr(&conj.eval);
         let mask = apply_bound_rebound(elem_arr.clone(), &live_eval)?
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
@@ -692,7 +692,7 @@ fn build_ends_array(ends_u64: &[u64], last_end: u64) -> ArrayRef {
 /// remaining projected element subfields (`elem_remaining_project_masks` on `final_elem_rows`).
 pub(crate) fn collect_unnest_project_reads(
     execution: &MorselExecution,
-    blueprint: &Blueprint,
+    program: &ScanProgram,
     root_plan: &Plan,
     target: &UnnestListTarget,
     final_plan: &UnnestFinalPlan,
@@ -702,7 +702,7 @@ pub(crate) fn collect_unnest_project_reads(
     if !cu.masks.parent_masks.is_empty() && !final_plan.surviving_parent_rows.is_empty() {
         collect_parent_reads_with_orig_cache(
             execution,
-            blueprint,
+            program,
             root_plan,
             &final_plan.orig_parent_rows,
             &final_plan.surviving_parent_rows,
@@ -713,7 +713,7 @@ pub(crate) fn collect_unnest_project_reads(
     }
     if !cu.masks.elem_remaining_project_masks.is_empty() && !final_plan.final_elem_rows.is_empty() {
         execution.collect_reads_with_masks(
-            blueprint,
+            program,
             &target.elements,
             &final_plan.final_elem_rows,
             &cu.masks.elem_remaining_project_masks,
@@ -727,7 +727,7 @@ pub(crate) fn collect_unnest_project_reads(
 #[expect(clippy::too_many_arguments)]
 fn collect_parent_reads_with_orig_cache(
     execution: &MorselExecution,
-    blueprint: &Blueprint,
+    program: &ScanProgram,
     plan: &Plan,
     orig_parent_rows: &RowSet,
     surviving_parent_rows: &RowSet,
@@ -746,7 +746,7 @@ fn collect_parent_reads_with_orig_cache(
                 None => vec![FieldMask::All],
             };
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-            let slot = blueprint.slot_for_field_id(FieldId(idx));
+            let slot = program.slot_for_field_id(FieldId(idx));
             let in_cache = is_full_child
                 && (execution
                     .decode_cache
@@ -756,7 +756,7 @@ fn collect_parent_reads_with_orig_cache(
             if !in_cache {
                 let field_plan_path = PlanPath::root_field(idx);
                 execution.collect_reads_at_plan_path(
-                    blueprint,
+                    program,
                     &child,
                     surviving_parent_rows,
                     &child_masks,
@@ -769,7 +769,7 @@ fn collect_parent_reads_with_orig_cache(
         if let Some(val_plan) = fields.validity()? {
             let val_plan_path = PlanPath::root_validity();
             execution.collect_reads_at_plan_path(
-                blueprint,
+                program,
                 &val_plan,
                 surviving_parent_rows,
                 &[FieldMask::All],
@@ -788,7 +788,7 @@ fn collect_parent_reads_with_orig_cache(
     {
         return collect_parent_reads_with_orig_cache(
             execution,
-            blueprint,
+            program,
             data,
             orig_parent_rows,
             surviving_parent_rows,
@@ -797,7 +797,7 @@ fn collect_parent_reads_with_orig_cache(
             out,
         );
     }
-    execution.collect_reads_with_masks(blueprint, plan, surviving_parent_rows, masks, is_root, out)
+    execution.collect_reads_with_masks(program, plan, surviving_parent_rows, masks, is_root, out)
 }
 
 /// Executes Wave-U3 `Plan::List` unnest decode + `RunEndArray` parent assembly + `post_filter` + `projection`.
@@ -810,10 +810,10 @@ pub(crate) fn execute_unnest_decode(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let (Some(spec), Some(cu)) = (
-        snapshot.bindings.blueprint.unnest_spec().cloned(),
-        snapshot.bindings.blueprint.compiled_unnest().cloned(),
+        snapshot.bindings.program.unnest_spec().cloned(),
+        snapshot.bindings.program.compiled_unnest().cloned(),
     ) else {
-        vortex_bail!("Internal error: execute_unnest_decode called on non-Unnest Blueprint");
+        vortex_bail!("Internal error: execute_unnest_decode called on non-Unnest ScanProgram");
     };
 
     let n = final_plan.total_unnested_rows;
@@ -1033,7 +1033,7 @@ fn decode_parent_plan_with_orig_cache(
                 .unwrap_or_else(|| format!("c_{idx}").into());
             let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-            let slot = snapshot.bindings.blueprint.slot_for_field_id(FieldId(idx));
+            let slot = snapshot.bindings.program.slot_for_field_id(FieldId(idx));
             let child_path = FieldPath::from_name(name.clone());
             names.push(name);
             if is_full_child
@@ -1270,7 +1270,7 @@ fn finish_unnest_virtual_row(
     let mut active_ends = ends_arr.clone();
     let mut post_run_keep: Option<Mask> = None;
     if let Some(post_expr) = &spec.post_filter {
-        let live_post = Blueprint::snapshot_dynamic_expr(post_expr);
+        let live_post = ScanProgram::snapshot_dynamic_expr(post_expr);
         let post = if expr_contains_row_idx(&live_post) {
             let row_ids =
                 wrap_in_run_end(ends_arr.clone(), (*parent_ids).clone(), virtual_row.len());
@@ -1320,7 +1320,7 @@ fn finish_unnest_virtual_row(
             wrap_in_run_end(active_ends, parent_ids_arr, virtual_row.len())
         };
         let rebound = rebind_bound_expr(proj_expr, virtual_row.dtype())?;
-        let applied = if snapshot.bindings.blueprint.has_dict_projection_pushdown() {
+        let applied = if snapshot.bindings.program.has_dict_projection_pushdown() {
             eval_expr_with_dict_pushdown(
                 &rebound,
                 &virtual_row,
@@ -1332,7 +1332,7 @@ fn finish_unnest_virtual_row(
             apply_bound_with_row_idx(&rebound, &virtual_row, &row_ids_arr)?
         };
         execute_projected_array(applied, exec_ctx)?
-    } else if snapshot.bindings.blueprint.has_dict_projection_pushdown() {
+    } else if snapshot.bindings.program.has_dict_projection_pushdown() {
         let rebound = rebind_bound_expr(proj_expr, virtual_row.dtype())?;
         let applied =
             eval_expr_with_dict_pushdown(&rebound, &virtual_row, None, snapshot, exec_ctx)?;
@@ -1639,11 +1639,11 @@ pub(crate) fn execute_unnest_on_decoded_batch(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let (Some(spec), Some(cu)) = (
-        snapshot.bindings.blueprint.unnest_spec().cloned(),
-        snapshot.bindings.blueprint.compiled_unnest().cloned(),
+        snapshot.bindings.program.unnest_spec().cloned(),
+        snapshot.bindings.program.compiled_unnest().cloned(),
     ) else {
         vortex_bail!(
-            "Internal error: execute_unnest_on_decoded_batch called on non-Unnest Blueprint"
+            "Internal error: execute_unnest_on_decoded_batch called on non-Unnest ScanProgram"
         );
     };
 
@@ -1717,7 +1717,7 @@ pub(crate) fn execute_unnest_on_decoded_batch(
     let elem_pass_mask: Option<Mask> = if !cu.elem_conjuncts.is_empty() && !elements.is_empty() {
         let mut combined: Option<BitBuffer> = None;
         for conj in &cu.elem_conjuncts {
-            let live_eval = Blueprint::snapshot_dynamic_expr(&conj.eval);
+            let live_eval = ScanProgram::snapshot_dynamic_expr(&conj.eval);
             let cm = apply_bound_rebound(elements.clone(), &live_eval)?
                 .execute::<BoolArray>(exec_ctx)?
                 .to_mask_fill_null_false(exec_ctx)?;

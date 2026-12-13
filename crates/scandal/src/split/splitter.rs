@@ -2,7 +2,7 @@
 //!
 //! Expands only the minimal `Plan::{Lazy, RowSequence, Zoned, Indexed, Selected, Deleted}` metadata hierarchy required
 //! to produce `target_splits` load-balanced `Split`s through `IoScheduler`, skipping pruned
-//! files and zones via optional `Blueprint` and embedding `SplitDescriptor`s with pre-fetched
+//! files and zones via an optional `ScanRequest` and embedding `SplitDescriptor`s with pre-fetched
 //! footer bytes for 0-redundant-GET remote execution.
 
 use std::collections::VecDeque;
@@ -12,9 +12,9 @@ use std::task::{Context, Poll, Waker};
 
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::compile::Blueprint;
+use crate::ScanRequest;
 use crate::compile::EvidenceEvaluator;
-use crate::format::{ExpansionRequest, ScanSpec};
+use crate::format::ExpansionRequest;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
 use crate::plan::{
@@ -198,7 +198,7 @@ impl std::fmt::Debug for SplitterPhase {
 pub struct Splitter {
     target_splits: usize,
     scheduler: Arc<IoScheduler>,
-    spec: Option<ScanSpec>,
+    request: Option<ScanRequest>,
     session: VortexSession,
     child_sources: Vec<Arc<str>>,
     lazy_expansion: LazyExpansion,
@@ -216,7 +216,7 @@ impl Splitter {
         Self {
             target_splits: target_splits.max(1),
             scheduler: Arc::new(IoScheduler::new(IoLimits::default(), None)),
-            spec: None,
+            request: None,
             session: EvidenceEvaluator::default_session().clone(),
             child_sources: Vec::new(),
             lazy_expansion: LazyExpansion::ToConcretePlans,
@@ -237,8 +237,8 @@ impl Splitter {
     /// Bind the query used for physical expansion and pruning. One snapshot
     /// governs the entire split, including children opened after an I/O wait.
     #[must_use]
-    pub fn with_spec(mut self, spec: ScanSpec) -> Self {
-        self.spec = Some(spec);
+    pub fn with_request(mut self, request: ScanRequest) -> Self {
+        self.request = Some(request);
         self
     }
 
@@ -321,17 +321,17 @@ impl Splitter {
                 std::mem::replace(&mut self.phase, SplitterPhase::Done)
         {
             let total = Self::require_extent(&root_plan)?;
-            let mut spec = self.spec.take().unwrap_or_else(|| {
-                ScanSpec::new(Arc::new(Blueprint::project_all(root_plan.dtype(), None)))
+            let mut request = self.request.take().unwrap_or_else(|| {
+                ScanRequest::new(None, crate::plan::Emit::project_all(root_plan.dtype()))
             });
-            spec.needs.row_address = true;
-            spec.validate_root(&root_plan, OrderMode::Unordered)?;
+            request.requirements.row_address = true;
+            request.validate_root(&root_plan, OrderMode::Unordered)?;
             if total == 0 {
                 return Ok(SplitProgress::Done(Vec::new()));
             }
             // Transfer file-relative deletes exactly once into the split's
             // physical domain. Descending into a child cannot reapply them.
-            let plan = if let Some(deletes) = spec.deletes.take() {
+            let plan = if let Some(deletes) = request.deletes.take() {
                 Arc::new(Plan::Deleted {
                     data: root_plan,
                     deletes,
@@ -339,7 +339,7 @@ impl Splitter {
             } else {
                 root_plan
             };
-            let mut request = spec.for_expansion(&self.session);
+            let mut request = request.for_expansion(&self.session);
             request.bind_reduction(&plan);
             let request = Arc::new(request);
             let (slots, source_count) = self.seed_initial_slots(&plan, total, &request)?;
@@ -740,7 +740,7 @@ impl Splitter {
                                 data: Arc::clone(data),
                                 driver: Box::new(driver),
                             });
-                        } else if request.blueprint().is_aggregate()
+                        } else if request.program().is_aggregate()
                             && seg.estimated_rows <= ideal_split_rows
                             && !Self::contains_unresolved_inner(data, false, !can_stop_lazy)
                         {

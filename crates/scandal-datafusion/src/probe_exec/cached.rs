@@ -5,8 +5,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
-use scandal::compile::Blueprint;
-use scandal::format::{OrderedScanHint, ScanNeeds, ScanSpec, ScanTuning};
+use scandal::ScanRequest;
+use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanHint};
 use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
 use scandal::plan::{ColMask, IoCx, Plan};
@@ -39,14 +39,13 @@ impl ProbeBuild {
             Some(cols) => ColMask::from_indices(cols.iter().copied().chain([key]).collect()),
             None => ColMask::all(),
         };
-        let blueprint =
-            Blueprint::compile(table.dtype(), None, read_cols).map_err(vortex_to_df_err)?;
-        let expansion = ScanSpec::new(Arc::new(blueprint))
-            .with_tuning(ScanTuning {
+        let expansion = ScanRequest::project_columns(table.dtype(), None, read_cols)
+            .map_err(vortex_to_df_err)?
+            .with_hints(LayoutHints {
                 target_morsel_rows,
-                ..ScanTuning::default()
+                ..LayoutHints::default()
             })
-            .with_needs(ScanNeeds {
+            .with_requirements(LayoutRequirements {
                 ordered: Some(OrderedScanHint {
                     column: key,
                     descending: self.sort_order.direction == SortDirection::Descending,
@@ -59,7 +58,7 @@ impl ProbeBuild {
                 row_address: table.has_exact_row_count(),
                 // The probe skips by the key's finest zones.
                 finest_zones: vec![key],
-                ..ScanNeeds::default()
+                ..LayoutRequirements::default()
             })
             .for_expansion(self.probe_source.vortex_session());
         let scope = host.scope();

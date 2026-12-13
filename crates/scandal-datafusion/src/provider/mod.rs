@@ -19,7 +19,7 @@ use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
 use scandal::compile::EvidenceEvaluator;
-use scandal::format::{FileSchema, Layout};
+use scandal::format::{FileSchemaPolicy, Layout};
 use scandal::io::{CoalesceConfig, IoLimits, ObjectIdentity};
 use scandal::plan::{FieldId, SortOrder};
 use scandal_tokio::ScanRuntime;
@@ -562,9 +562,9 @@ impl ScandalTableProvider {
             .from_arrow_schema(config.arrow_schema.as_ref().unwrap_or(&schema))
             .map_err(vortex_to_df_err)?;
         let policy = if config.exact_lazy_schema {
-            FileSchema::Exact
+            FileSchemaPolicy::Exact
         } else {
-            FileSchema::Resolve
+            FileSchemaPolicy::Resolve
         };
         let layout = Layout::from_catalog(dtype, storage.catalog(Arc::clone(&format)), policy);
         let table = ScandalTable::from_layout(layout)

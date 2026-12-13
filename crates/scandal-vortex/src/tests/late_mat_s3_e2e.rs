@@ -29,8 +29,8 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use crate::VortexPlanBuilder;
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::host::HostScanTelemetry;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult};
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
@@ -98,7 +98,7 @@ fn slice_vortex_read(
 fn run_vortex_s3_scan(
     session: &VortexSession,
     plan: Arc<Plan>,
-    bp: Arc<Blueprint>,
+    program: Arc<ScanProgram>,
     scheduler: Arc<IoScheduler>,
     file_bytes: &ByteBuffer,
     options: ScanOptions,
@@ -106,7 +106,7 @@ fn run_vortex_s3_scan(
 ) -> VortexResult<(Vec<i64>, VortexSimStats, HostScanTelemetry)> {
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanSpec::new(bp),
+        ScanRequest::from(program),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     )?
@@ -275,7 +275,7 @@ mod tests {
                 vxf.segment_source(),
                 Arc::clone(vxf.footer().segment_map()),
             )?;
-            let bp_late = Arc::new(Blueprint::compile(
+            let program_late = Arc::new(ScanProgram::compile(
                 plan_late.dtype(),
                 Some(pred.clone()),
                 proj.clone(),
@@ -283,7 +283,7 @@ mod tests {
             let (prices_late, stats_late, telem_late) = run_vortex_s3_scan(
                 &session,
                 plan_late,
-                bp_late,
+                program_late,
                 sched_late,
                 &file_bytes,
                 ScanOptions::new()
@@ -302,7 +302,7 @@ mod tests {
                 vxf.segment_source(),
                 Arc::clone(vxf.footer().segment_map()),
             )?;
-            let bp_adap = Arc::new(Blueprint::compile(
+            let program_adap = Arc::new(ScanProgram::compile(
                 plan_adap.dtype(),
                 Some(pred.clone()),
                 proj.clone(),
@@ -310,7 +310,7 @@ mod tests {
             let (prices_adap, stats_adap, telem_adap) = run_vortex_s3_scan(
                 &session,
                 plan_adap,
-                bp_adap,
+                program_adap,
                 sched_adap,
                 &file_bytes,
                 ScanOptions::new(),
@@ -327,11 +327,11 @@ mod tests {
                 vxf.segment_source(),
                 Arc::clone(vxf.footer().segment_map()),
             )?;
-            let bp_nvme = Arc::new(Blueprint::compile(plan_nvme.dtype(), Some(pred), proj)?);
+            let program_nvme = Arc::new(ScanProgram::compile(plan_nvme.dtype(), Some(pred), proj)?);
             let (prices_nvme, _stats_nvme, telem_nvme) = run_vortex_s3_scan(
                 &session,
                 plan_nvme,
-                bp_nvme,
+                program_nvme,
                 sched_nvme,
                 &file_bytes,
                 ScanOptions::new(),

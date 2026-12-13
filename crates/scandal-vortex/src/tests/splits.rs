@@ -25,8 +25,7 @@ use crate::{
     UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
     VortexSharedState, natural_chunk_boundaries, natural_chunk_boundaries_with_masks,
 };
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 
 use super::make_vortex_session;
 
@@ -278,7 +277,7 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
         Nullability::NonNullable,
     )
     .bind(&root_dt)?;
-    let qplan = ScanSpec::new(Arc::new(Blueprint::compile_project(None, proj)))
+    let qplan = ScanRequest::new(None, scandal::plan::Emit::Project(proj))
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let session = make_vortex_session();
     let scheduler = IoScheduler::new(IoLimits::unlimited(), None);

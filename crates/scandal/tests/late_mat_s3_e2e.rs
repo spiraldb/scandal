@@ -32,8 +32,8 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
-use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::{EvidenceEvaluator, ScanProgram};
 use scandal::host::HostScanTelemetry;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
@@ -223,7 +223,7 @@ struct RunOutcome {
 
 fn drive_simulated_scan(
     plan: Arc<Plan>,
-    blueprint: Arc<Blueprint>,
+    program: Arc<ScanProgram>,
     scheduler: Arc<IoScheduler>,
     options: ScanOptions,
     driver: &mut SimulatedStorageDriver,
@@ -231,7 +231,7 @@ fn drive_simulated_scan(
 ) -> VortexResult<RunOutcome> {
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanSpec::new(blueprint),
+        ScanRequest::from(program),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     )?
@@ -404,7 +404,7 @@ fn build_q6_columnar_plan(
     (concat, payload_region_base, payload_decodes)
 }
 
-fn compile_q6_blueprint(plan: &Plan) -> VortexResult<Arc<Blueprint>> {
+fn compile_q6_program(plan: &Plan) -> VortexResult<Arc<ScanProgram>> {
     let pred = and(
         and(
             gt_eq(col("shipdate"), lit(100i32)),
@@ -414,7 +414,7 @@ fn compile_q6_blueprint(plan: &Plan) -> VortexResult<Arc<Blueprint>> {
     )
     .bind(plan.dtype())?;
     let proj = ColMask::from_indices(vec![FieldId(3)]);
-    Ok(Arc::new(Blueprint::compile(
+    Ok(Arc::new(ScanProgram::compile(
         plan.dtype(),
         Some(pred),
         proj,
@@ -447,11 +447,11 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let bp_late = compile_q6_blueprint(&plan_late)?;
+        let program_late = compile_q6_program(&plan_late)?;
         let mut drv_late = SimulatedStorageDriver::s3_50ms();
         let out_late = drive_simulated_scan(
             plan_late,
-            bp_late,
+            program_late,
             sched_late,
             ScanOptions::new().with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
             &mut drv_late,
@@ -472,11 +472,11 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let bp_adap = compile_q6_blueprint(&plan_adap)?;
+        let program_adap = compile_q6_program(&plan_adap)?;
         let mut drv_adap = SimulatedStorageDriver::s3_50ms();
         let out_adap = drive_simulated_scan(
             plan_adap,
-            bp_adap,
+            program_adap,
             sched_adap,
             ScanOptions::new(),
             &mut drv_adap,
@@ -558,11 +558,11 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let bp_late = compile_q6_blueprint(&plan_late)?;
+        let program_late = compile_q6_program(&plan_late)?;
         let mut drv_late = SimulatedStorageDriver::s3_50ms();
         let out_late = drive_simulated_scan(
             plan_late,
-            bp_late,
+            program_late,
             sched_late,
             ScanOptions::new().with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
             &mut drv_late,
@@ -581,11 +581,11 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let bp_adap = compile_q6_blueprint(&plan_adap)?;
+        let program_adap = compile_q6_program(&plan_adap)?;
         let mut drv_adap = SimulatedStorageDriver::s3_50ms();
         let out_adap = drive_simulated_scan(
             plan_adap,
-            bp_adap,
+            program_adap,
             sched_adap,
             ScanOptions::new(),
             &mut drv_adap,
@@ -637,11 +637,11 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let bp_adap = compile_q6_blueprint(&plan_adap)?;
+        let program_adap = compile_q6_program(&plan_adap)?;
         let mut drv_adap = SimulatedStorageDriver::s3_50ms();
         let out_adap = drive_simulated_scan(
             plan_adap,
-            bp_adap,
+            program_adap,
             sched_adap,
             ScanOptions::new(),
             &mut drv_adap,
@@ -681,11 +681,11 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let bp_fuse = compile_q6_blueprint(&plan_fuse)?;
+        let program_fuse = compile_q6_program(&plan_fuse)?;
         let mut drv_fuse = SimulatedStorageDriver::s3_50ms();
         let out_fuse = drive_simulated_scan(
             plan_fuse,
-            bp_fuse,
+            program_fuse,
             sched_fuse,
             ScanOptions::new()
                 .with_late_materialization_mode(LateMaterializationMode::AlwaysFuseSingleRtt),
@@ -735,10 +735,16 @@ mod tests {
                 &matches,
                 payload_bytes_per_morsel,
             );
-            let bp = compile_q6_blueprint(&plan)?;
+            let program = compile_q6_program(&plan)?;
             let mut drv = SimulatedStorageDriver::nvme_50us();
-            let out =
-                drive_simulated_scan(plan, bp, sched, ScanOptions::new(), &mut drv, payload_base)?;
+            let out = drive_simulated_scan(
+                plan,
+                program,
+                sched,
+                ScanOptions::new(),
+                &mut drv,
+                payload_base,
+            )?;
 
             assert_eq!(out.rows_out.len(), 3 * 512);
             assert_eq!(
@@ -804,12 +810,12 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let bp = compile_q6_blueprint(&plan)?;
+        let program = compile_q6_program(&plan)?;
         let gate = LateMatCostGate::new();
         let mut drv = SimulatedStorageDriver::s3_50ms();
         let out = drive_simulated_scan(
             plan,
-            bp,
+            program,
             sched,
             ScanOptions::new().with_late_mat_gate(gate),
             &mut drv,
@@ -908,13 +914,13 @@ mod tests {
         };
 
         let drive_nested = |plan: Arc<Plan>,
-                            bp: Arc<Blueprint>,
+                            program: Arc<ScanProgram>,
                             sched: Arc<IoScheduler>,
                             opts: ScanOptions|
          -> VortexResult<(usize, usize)> {
             let scan = Scan::builder_with_scheduler(
                 plan,
-                ScanSpec::new(bp),
+                ScanRequest::from(program),
                 Arc::clone(&sched),
                 OrderMode::RowOrdered,
             )?
@@ -955,14 +961,14 @@ mod tests {
         let sched_late = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
         let obj_late = sched_late.register(ObjectSpec::object_storage("s3://b/nested-late", None));
         let (plan_late, _) = build_nested_plan(obj_late, 64 * 1024, false);
-        let bp_late = Arc::new(Blueprint::compile(
+        let program_late = Arc::new(ScanProgram::compile(
             plan_late.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(1)]),
         )?);
         let (rows_late, waves_late) = drive_nested(
             plan_late,
-            bp_late,
+            program_late,
             sched_late,
             ScanOptions::new().with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
         )?;
@@ -975,13 +981,13 @@ mod tests {
         let sched_adap = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
         let obj_adap = sched_adap.register(ObjectSpec::object_storage("s3://b/nested-adap", None));
         let (plan_adap, _) = build_nested_plan(obj_adap, 64 * 1024, false);
-        let bp_adap = Arc::new(Blueprint::compile(
+        let program_adap = Arc::new(ScanProgram::compile(
             plan_adap.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(1)]),
         )?);
         let (rows_adap, waves_adap) =
-            drive_nested(plan_adap, bp_adap, sched_adap, ScanOptions::new())?;
+            drive_nested(plan_adap, program_adap, sched_adap, ScanOptions::new())?;
         assert_eq!(rows_adap, 64);
         assert_eq!(
             waves_adap, 1,
@@ -1014,13 +1020,13 @@ mod tests {
                 plan_flt
             };
             let pred_flt = lt(col("tag"), lit(2i32)).bind(plan_flt.dtype())?;
-            let bp_flt = Arc::new(Blueprint::compile(
+            let program_flt = Arc::new(ScanProgram::compile(
                 plan_flt.dtype(),
                 Some(pred_flt),
                 ColMask::from_indices(vec![FieldId(1)]),
             )?);
             let (rows_flt, waves_flt) =
-                drive_nested(plan_flt, bp_flt, sched_flt, ScanOptions::new())?;
+                drive_nested(plan_flt, program_flt, sched_flt, ScanOptions::new())?;
             assert_eq!(rows_flt, 2);
             assert_eq!(
                 waves_flt, 1,
@@ -1034,12 +1040,13 @@ mod tests {
         let obj_big = sched_big.register(ObjectSpec::object_storage("s3://b/nested-big", None));
         let (plan_big, big_elem_decodes) = build_nested_plan(obj_big, 2 * 1024 * 1024, true);
         let pred_big = lt(col("tag"), lit(0i32)).bind(plan_big.dtype())?;
-        let bp_big = Arc::new(Blueprint::compile(
+        let program_big = Arc::new(ScanProgram::compile(
             plan_big.dtype(),
             Some(pred_big),
             ColMask::from_indices(vec![FieldId(1)]),
         )?);
-        let (rows_big, waves_big) = drive_nested(plan_big, bp_big, sched_big, ScanOptions::new())?;
+        let (rows_big, waves_big) =
+            drive_nested(plan_big, program_big, sched_big, ScanOptions::new())?;
         assert_eq!(rows_big, 0);
         assert_eq!(waves_big, 1);
         let total_big_decodes: usize = big_elem_decodes

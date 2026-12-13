@@ -43,7 +43,7 @@ Instead, ScanDAL separates **one shared columnar execution core** from a **finit
 │  • Plan IR & 7 Traits: enum Plan + LeafNode / LazyNode / PartitionSource /  │
 │                        EvidenceSource / FieldTable / NestedNode /           │
 │                        DeleteSource                                         │
-│  • Query Compiler:     Blueprint (conjunct split falsify/satisfy/eval),     │
+│  • Query Compiler:     ScanProgram (conjunct split falsify/satisfy/eval),     │
 │                        ColMask, Dict pushdown, CanonicalSlots, Chunking     │
 │  • Pure Kernels (kernel/): RowSet, ZoneGallop, CompressedProbe, KeyRuns,    │
 │                        LoserTree, Evidence, Cursor, Coalescer, RowKey,      │
@@ -69,7 +69,7 @@ Instead, ScanDAL separates **one shared columnar execution core** from a **finit
 - **`KeyStream`** is **control-flow-defining**: the driver must emit `NeedKeys { seek_hint }` when probe keys drain, hold back trailing duplicate key runs across batch boundaries, and advance persistent `FileCursor`s in key space. Separating `Probe::Sorted` keeps `Scan` dead simple while sharing almost every line of execution, caching, and I/O code through `MorselRunner`.
 
 ### `open()` Work-Stealing vs. `Scan::splitter(n)` Distributed Partitions
-- **`Scan::open(plan, request, order_mode)`**: Returns a `Scan` of `plan` for a `ScanRequest` (its blueprint, hints and pruning sink, which every lazy expansion sees) whose `Scan::worker()` hands out $W$ `Send` `ScanWorker`s stealing from one `Frontier` (ideal for standalone multi-core scans, DuckDB, DataFusion $N$-worker streams, ClickHouse).
+- **`Scan::open(plan, request, order_mode)`**: Returns a `Scan` of `plan` for a `ScanRequest` (a shared program, schema, requirements, hints and deletes) whose `Scan::worker()` hands out $W$ `Send` `ScanWorker`s stealing from one `Frontier` (ideal for standalone multi-core scans, DuckDB, DataFusion $N$-worker streams, ClickHouse).
 - **`Scan::splitter(plan, n)`** (`split/`): Returns an explicit `Splitter` state machine (`SplitProgress::{Blocked(Waiter), Done(Vec<Split>)}`) that expands only the minimal metadata hierarchy (manifests → files → row-group boundaries) required to balance $n$ serializable `Split`s for distributed executors (Spark / Trino / Ray), embedding pre-fetched metadata slices inside each `Split`.
 
 ---
@@ -86,8 +86,8 @@ See the [ORC adapter](../crates/scandal-orc/src/format/mod.rs) for a small imple
 **Opening and binding.** Keep the object description and immutable metadata in the
 opened file. Register the object with the current scheduler when expanding it.
 A directory can freeze reusable metadata into a `Layout`. Bind the compiled
-query with `Layout::plan`. Use `plan.start(scheduler)` for default settings or
-`plan.builder(scheduler).with_keep_opened(cache).start()` to retain opened files.
+query with `Layout::prepare`. Use `plan.start(scheduler)` for default settings or
+`plan.builder(scheduler).with_file_metadata_sink(cache).start()` to retain opened files.
 The builder configures workers, limits and host resources before the scan creates
 its frontier. Use `map_options` to change one setting while retaining inherited
 options. A running scan can accept dynamic filter updates and cancellation.
@@ -147,7 +147,7 @@ a long-lived multithreaded executor with `ScanRuntimeBuilder::with_tokio_handle`
 to control that pool's placement and concurrency. Inline local reads need no
 background runtime.
 
-**Query views.** The compiled blueprint assigns a slot to each predicate.
+**Query views.** The compiled program assigns a slot to each predicate.
 For an expansion, the planner captures the current dynamic inputs and selects
 the remaining slots after applying ancestor proofs. The view offered to
 `LazyNode::prune` and the open proofs used by `LazyNode::expand` share that
@@ -233,8 +233,8 @@ impl ScanBuilder {
 }
 
 impl Scan {
-    pub fn open(plan: Arc<Plan>, spec: ScanSpec, order_mode: OrderMode) -> VortexResult<Self>;
-    pub fn builder(plan: Arc<Plan>, spec: ScanSpec, order_mode: OrderMode) -> VortexResult<ScanBuilder>;
+    pub fn open(plan: Arc<Plan>, request: ScanRequest, order_mode: OrderMode) -> VortexResult<Self>;
+    pub fn builder(plan: Arc<Plan>, request: ScanRequest, order_mode: OrderMode) -> VortexResult<ScanBuilder>;
     pub fn splitter(plan: Arc<Plan>, n: usize) -> Splitter;
     pub fn worker(&self) -> ScanWorker;
     pub fn scheduler(&self) -> &Arc<IoScheduler>;
@@ -300,7 +300,7 @@ pub enum ListReadState {
 
 ## 3. End-to-End 5-Stage Compilation & Execution Pipeline
 
-### Stage 1: Query Normalization (`Blueprint::compile`, Pure AST, Zero I/O)
+### Stage 1: Query Normalization (`ScanRequest::new`, Pure AST, Zero I/O)
 1. Split filter predicates into conjuncts `[C_0 .. C_{m-1}]`.
 2. Compile **three symbolic forms** per conjunct `C_i`:
    - **`falsify(C_i)`**: Expression over `EvidenceSource` zone statistics proving **`DefinitelyFalse`** (prunes zones/files in 0 data I/O!). Under IEEE-754 `CompareMode::Float`, `==, <, <=, >, >=` against a non-NaN literal are **100% sound WITHOUT `NanCount`** (unlocking Parquet/ORC float pruning currently blocked by `with_non_nan_guards` in `vortex-expr/src/stats/rewrite/builtins.rs:281-352`, after widening signed zeros: `min == +0.0 → -0.0`, `max == -0.0 → +0.0`). `NanCount == Some(0)` remains mandatory for `!=`, `TotalOrder`, and all `satisfy` proofs. Also note: `falsify(A OR B) = falsify(A) AND falsify(B)`.
@@ -359,7 +359,7 @@ A format can supply three different guarantees from resident metadata.
 
 1. **Bind proofs to a region.** The planner binds each residual predicate to the root or a field in its current dynamic snapshot. A nullable ancestor or dynamic generation can weaken an exact index to candidates. Only a static proof can remove the residual permanently. A `ProofBatch` binds static Vortex statistics once per batch of proofs and checks the zone count on both synchronous and asynchronous cache hits.
 2. **Choose and resume work.** Scheduling prices optional probes against outstanding work and the cost of reading the filter column. A whole or selected visit can race a bounded filter read with an outstanding probe. The worker owns the suspended `NodeTask` and its I/O session. Completed probes survive a wait. `PruningEvidence` intersects their answers with the current selection, including restrictions from deletes and sibling predicates. A speculative read can supply bytes but cannot establish a proof.
-3. **Reduce whole zones.** `ZoneFold` checks that a format's zones partition the physical domain and selects whole zones covered by surviving rows and predicate proofs. An evidence source returns one state or a missing value per requested ordinal in `ZoneSelection` order. A sparse request therefore requires no placeholders for unrelated zones. The worker batches Vortex aggregate requests by field, retaining query slot order. Independent aggregates may use different partitions. Group keys and measures must agree on their boundaries. Each scalar measure owes one contribution per surviving row. A lazy summary can retire an entire measure. Region and field evidence can retire individual zones. Children inherit only the residual selections, rebased to their coordinates. A zone crossing an already consumed row cannot contribute a second time. Expressions sharing physical inputs decode their union once and evaluate on their own remaining rows. A cache entry must cover the complete requested tuple. Functions such as `First` require complete coverage before metadata can replace a region, because an earlier decode must precede a later partial. Scandal can mix an i64 sum with decoded rows if the minimum and maximum of every surviving zone establish nonnegative inputs and a total upper bound that fits. Unknown functions default to complete coverage. Hosts can declare commutative merges with `Blueprint::with_commutative_aggregates` when the bound function preserves results and overflow semantics under arbitrary merge order. When scalar measures require merge order, a worker retires its current contribution before it claims another visit. Even a metadata claim can change the order in which opened children reach execution. This limits overlap until visits can retire independently of completion. Parallel reductions still combine worker states in host-defined order.
+3. **Reduce whole zones.** `ZoneFold` checks that a format's zones partition the physical domain and selects whole zones covered by surviving rows and predicate proofs. An evidence source returns one state or a missing value per requested ordinal in `ZoneSelection` order. A sparse request therefore requires no placeholders for unrelated zones. The worker batches Vortex aggregate requests by field, retaining query slot order. Independent aggregates may use different partitions. Group keys and measures must agree on their boundaries. Each scalar measure owes one contribution per surviving row. A lazy summary can retire an entire measure. Region and field evidence can retire individual zones. Children inherit only the residual selections, rebased to their coordinates. A zone crossing an already consumed row cannot contribute a second time. Expressions sharing physical inputs decode their union once and evaluate on their own remaining rows. A cache entry must cover the complete requested tuple. Functions such as `First` require complete coverage before metadata can replace a region, because an earlier decode must precede a later partial. Scandal can mix an i64 sum with decoded rows if the minimum and maximum of every surviving zone establish nonnegative inputs and a total upper bound that fits. Unknown functions default to complete coverage. Hosts can declare commutative merges with `ScanRequest::with_reorderable_aggregates` when the bound function preserves results and overflow semantics under arbitrary merge order. When scalar measures require merge order, a worker retires its current contribution before it claims another visit. Even a metadata claim can change the order in which opened children reach execution. This limits overlap until visits can retire independently of completion. Parallel reductions still combine worker states in host-defined order.
 4. **Dynamic Conjunct Ordering (Never Baked Into Plan Tree!)**: At each step, pick the cheapest `Unknown` conjunct by lock-free EWMA `cost / selectivity` (keyed by `(conjunct_id, plan_shape_hash)` so shredded vs unshredded `Variant` chunks track accurately), stage `IoIntent::Fetch` (+ `IoIntent::Announce` for sibling projected columns) in a single-alloc `ReadBatch`; on high-latency objects `LateMatCostGate` (`kernel/late_mat.rs`) may fuse the payload columns into the same wave when a second round trip would cost more than the bytes the filter saves ($O(1)$ completion wake on 5,000-column tables!), evaluate via `CanonicalSlots`, intersect `active`, and cache in `ColumnCache` keyed by `(SlotId, RowSet)`.
 5. **Terminal Sink**: Materialize remaining `project_cols` (or compute aggregate partials) over final `active`, slice to `Chunking::{Aligned, Unaligned}`, emit.
 
@@ -409,7 +409,7 @@ Each poll of a format operation must complete, signal a retry, or register a wak
 
 Random and sorted probes share `ProbeCache`. Its scheduler defines the namespace of every `ReadTarget`. Rebinding that cache to another scheduler is an error even if the two schedulers share a budget. A metered index registers for reclamation and holds aliases of the physical transfer. Cache weight controls replacement. It creates no second charge. Structural reads validate hits as well as fresh results before exposing them to a parser.
 
-DuckDB scans, probes and resident images follow the same catalog cursor. The cursor requests missing physical blocks. Only `open_cached` publishes structural reads into the probe cache. An execution-funded open releases the header before submitting the next batch, skips whole-file and speculative tail reads, and owns the verified payloads until its last alias drops. A file with such payloads cannot enter `KeepOpened`. Deferred row groups and evidence share parsed column descriptors. A metered continuation owns its own missing raw inputs and can drop them on cancellation without modifying a reusable root. Parsed Rust descriptors and allocator overhead remain outside the host payload budget.
+DuckDB scans, probes and resident images follow the same catalog cursor. The cursor requests missing physical blocks. Only `open_cached` publishes structural reads into the probe cache. An execution-funded open releases the header before submitting the next batch, skips whole-file and speculative tail reads, and owns the verified payloads until its last alias drops. A file with such payloads cannot enter `FileMetadataSink`. Deferred row groups and evidence share parsed column descriptors. A metered continuation owns its own missing raw inputs and can drop them on cancellation without modifying a reusable root. Parsed Rust descriptors and allocator overhead remain outside the host payload budget.
 
 ### 4.2 Relaxed Segment-Only `SegmentBudget` & `IoLimits`
 A file grant limits discovery and descendant work. A physical reservation limits outstanding host operations through acknowledgement. When host I/O is metered, its segment permit passes into the returned allocation. The allocation stays active through fan-out and then becomes resident. Its final byte alias returns the grant, even after cache eviction, execution teardown or a zero-copy export. A short suffix conservatively holds the admitted length. Metered reads are planned for in-place delivery. A stronger requirement arriving during a transfer can use an already aligned pointer. If a new alignment cannot be satisfied, all required members of that slab return to admission before any alias escapes. A compatible sibling could otherwise pin the entire slab while awaiting its replacement. This can cost another read. A malformed exact response cannot authorize another attempt.
@@ -493,7 +493,7 @@ scandal/
 │   ├── scandal/                    # Core. features: default = [vortex-io, probe, merge], arrow, loom
 │   │   └── src/
 │   │       ├── plan/               # enum Plan, the 7 plug-in traits, Dict, List, LayoutDemand
-│   │       ├── compile/            # Blueprint: conjunct split (falsify/satisfy/eval), masks, dict pushdown
+│   │       ├── compile/            # ScanProgram: conjunct split (falsify/satisfy/eval), masks, dict pushdown
 │   │       ├── kernel/             # Pure sync zero-I/O kernels: row_set, gallop, probe, key_runs, loser_tree,
 │   │       │                       #   evidence, cursor, coalesce, late_mat, row_key
 │   │       ├── io/                 # Owned IoScheduler, IoSession, IoScope, ObjectSpec, ReadBatch

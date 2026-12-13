@@ -1495,7 +1495,7 @@ impl AggRequest {
         let Some(expr) = &self.input else {
             return Vec::new();
         };
-        crate::compile::QueryMasks::referenced_field_masks(expr)
+        crate::compile::ScanMasks::referenced_field_masks(expr)
     }
 
     /// Synthesizes an exact `partial_dtype` `Scalar` from `(stats, zone_rows, col_dtype)` for built-in
@@ -1864,6 +1864,15 @@ pub enum Emit {
 }
 
 impl Emit {
+    /// Measures in output order for scalar or grouped reductions.
+    #[must_use]
+    pub fn aggregates(&self) -> &[AggRequest] {
+        match self {
+            Self::Project(_) | Self::Unnest(_) => &[],
+            Self::Aggregate(reqs) | Self::GroupBy { aggs: reqs, .. } => reqs,
+        }
+    }
+
     /// Returns `true` iff this emit mode reduces input rows across groups or the whole scan
     /// ([`Self::Aggregate`] or [`Self::GroupBy`]), where per-row `LIMIT` and `RowOrdered` reordering
     /// do not apply.
@@ -2030,7 +2039,7 @@ pub trait FileDiscovery: Send + Sync + fmt::Debug {
     /// for discovery again. The caller retains the file grant across this step.
     fn open<'a>(
         &'a self,
-        keep: Option<&'a dyn crate::format::KeepOpened>,
+        keep: Option<&'a dyn crate::format::FileMetadataSink>,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
 }

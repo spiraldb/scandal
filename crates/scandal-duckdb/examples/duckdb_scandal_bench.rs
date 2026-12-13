@@ -14,15 +14,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::EvidenceEvaluator;
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::CoalesceConfig;
 use scandal::plan::{
     ColMask, CompareOperator, FieldId, FloatOrder, IoCx, ScalarCompareMode, bound,
 };
-use scandal::scan::{OrderMode, WorkerProgress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_format::DuckDbDatabase;
 use vortex_array::ExecutionCtx;
@@ -382,11 +382,8 @@ fn run_direct_scandal_vs_duckdb(
             bound::lit(Scalar::from(120_000_i64)),
         ),
     ]);
-    let bp_range = Arc::new(Blueprint::compile(
-        &dtype,
-        range_expr.clone(),
-        ColMask::from_indices(vec![]),
-    )?);
+    let request_range =
+        ScanRequest::project_columns(&dtype, range_expr.clone(), ColMask::from_indices(vec![]))?;
 
     let (m_dk_rng, b_dk_rng, v_dk_rng) = bench_query(iters, || {
         query_i64(
@@ -407,7 +404,7 @@ fn run_direct_scandal_vs_duckdb(
         drv.insert(oid, Arc::clone(&file), file_len);
         let scan = Scan::builder_with_scheduler(
             Arc::clone(&li_plan),
-            ScanSpec::new(Arc::clone(&bp_range)),
+            request_range.clone(),
             Arc::clone(&sched),
             OrderMode::Unordered,
         )?
@@ -441,11 +438,11 @@ fn run_direct_scandal_vs_duckdb(
     );
 
     // 2. Wide 2-col projection (`SUM(l_orderkey + l_partkey)` where `l_orderkey BETWEEN 100000 AND 120000`)
-    let bp_wide = Arc::new(Blueprint::compile(
+    let request_wide = ScanRequest::project_columns(
         &dtype,
         range_expr,
         ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
-    )?);
+    )?;
     let (m_dk_wide, b_dk_wide, v_dk_wide) = bench_query(iters, || {
         query_i64(
             conn,
@@ -464,7 +461,7 @@ fn run_direct_scandal_vs_duckdb(
         drv.insert(oid, Arc::clone(&file), file_len);
         let scan = Scan::builder_with_scheduler(
             Arc::clone(&li_plan),
-            ScanSpec::new(Arc::clone(&bp_wide)),
+            request_wide.clone(),
             Arc::clone(&sched),
             OrderMode::Unordered,
         )?

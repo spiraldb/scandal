@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use scandal::format::Directory;
 use scandal::format::FileFormat;
-use scandal::format::KeepOpened;
+use scandal::format::FileMetadataSink;
 use scandal::format::Layout;
 use scandal::io::ObjectSpec;
 use scandal::plan::AggRequest;
@@ -110,8 +110,8 @@ impl TableFiles {
     }
 }
 
-impl KeepOpened for TableFiles {
-    fn keep(&self, object: &ObjectSpec, file: &Arc<dyn LazyNode>) {
+impl FileMetadataSink for TableFiles {
+    fn record(&self, object: &ObjectSpec, file: &Arc<dyn LazyNode>) {
         let path: Arc<str> = Arc::clone(&object.identity.location);
         self.opened
             .insert(&path, MetadataCache::version(&path), file);

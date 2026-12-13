@@ -10,7 +10,7 @@ impl ScanWorker {
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         if let Some((target, parents)) = FieldDemand::physical_list(
-            self.planner.request.blueprint(),
+            self.planner.request.program(),
             &execution.morsel.plan,
             self.planner.residuals(&execution.satisfaction_by_slot),
         )? {
@@ -32,7 +32,7 @@ impl ScanWorker {
             columns: mut needed_cols,
             projection,
         } = FieldDemand::choose(
-            self.planner.request.blueprint(),
+            self.planner.request.program(),
             self.planner.residuals(&execution.satisfaction_by_slot),
         );
         if projection == Projection::FoldAggregates
@@ -45,7 +45,7 @@ impl ScanWorker {
             if let Some(inputs) = &mut execution.aggregate_inputs {
                 if residual {
                     // Read and decode the same shared batch across I/O resumes.
-                    inputs.columns = self.planner.request.blueprint().masks.with_filters(
+                    inputs.columns = self.planner.request.program().masks.with_filters(
                         &inputs.columns,
                         execution.morsel.plan.dtype(),
                         self.planner
@@ -69,7 +69,7 @@ impl ScanWorker {
                     return Ok(());
                 }
                 if let Some((values_plan, key_dtype)) = FieldDemand::distinct_values(
-                    self.planner.request.blueprint(),
+                    self.planner.request.program(),
                     &execution.morsel.plan,
                     execution.morsel.live_rows.len(),
                 )? {
@@ -96,7 +96,7 @@ impl ScanWorker {
         let needed_cols = input.columns();
         let masks = masks_for_plan(&execution.morsel.plan, needed_cols);
         if execution.has_ready_unresolved_lists(
-            self.planner.request.blueprint(),
+            self.planner.request.program(),
             &execution.morsel.plan,
             &execution.morsel.live_rows,
             &masks,
@@ -116,7 +116,7 @@ impl ScanWorker {
 
         if check_missing_reads {
             let mut reqs = Vec::new();
-            let bp = self.planner.request.blueprint();
+            let program = self.planner.request.program();
             if let Some(inputs) = &execution.aggregate_inputs
                 && !self
                     .planner
@@ -128,7 +128,7 @@ impl ScanWorker {
                         continue;
                     }
                     execution.collect_reads_masked(
-                        bp,
+                        program,
                         &execution.morsel.plan,
                         &projection.rows,
                         &projection.columns,
@@ -137,7 +137,7 @@ impl ScanWorker {
                 }
             } else {
                 execution.collect_reads_masked(
-                    bp,
+                    program,
                     &execution.morsel.plan,
                     &execution.morsel.live_rows,
                     needed_cols,
@@ -166,7 +166,7 @@ impl ScanWorker {
 
         let mut uncached_nested = Vec::new();
         execution.collect_uncached_nested_nodes(
-            self.planner.request.blueprint(),
+            self.planner.request.program(),
             &execution.morsel.plan,
             &execution.morsel.live_rows,
             &masks,
@@ -208,7 +208,7 @@ impl ScanWorker {
         let val_rows = values_plan.dictionary_value_rows()?;
         let mut reqs = Vec::new();
         execution.collect_reads(
-            self.planner.request.blueprint(),
+            self.planner.request.program(),
             &values_plan,
             &val_rows,
             &mut reqs,
@@ -238,7 +238,7 @@ impl ScanWorker {
         let val_rows = values_plan.dictionary_value_rows()?;
         let mut uncached_nested = Vec::new();
         execution.collect_uncached_nested_nodes(
-            self.planner.request.blueprint(),
+            self.planner.request.program(),
             &values_plan,
             &val_rows,
             &[FieldMask::All],

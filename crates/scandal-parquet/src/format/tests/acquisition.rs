@@ -10,8 +10,9 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::compile::Blueprint;
-use scandal::format::{IndexProbeCounters, IndexProbeCounts, ScanNeeds, ScanSpec};
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
+use scandal::format::{IndexProbeCounters, IndexProbeCounts, LayoutRequirements};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
@@ -292,13 +293,13 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
     let filter = bound::eq(bound::col("id", file.dtype().clone()), bound::lit(PROBE));
-    let blueprint = Blueprint::compile(
+    let program = ScanProgram::compile(
         file.dtype(),
         Some(filter),
         ColMask::from_indices(vec![FieldId(1)]),
     )?;
-    let spec = ScanSpec::new(Arc::new(blueprint));
-    let mut request = spec.for_expansion(&ParquetSession::new());
+    let base_request = ScanRequest::from(Arc::new(program));
+    let mut request = base_request.for_expansion(&ParquetSession::new());
     let counters = Arc::new(IndexProbeCounters::default());
     if count {
         request = request.with_index_probes(Arc::clone(&counters));
@@ -309,7 +310,7 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
     assert_eq!(plan.plan.row_count(), 128);
     let scan = Scan::builder_with_scheduler(
         plan.plan,
-        spec,
+        base_request,
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     )?
@@ -371,14 +372,14 @@ fn adaptive_probe_prices_the_extra_round_trip_for_an_isolated_group() -> VortexR
         let metadata = Arc::clone(file.metadata());
         assert_eq!(metadata.num_row_groups(), 1);
         let filter = bound::eq(bound::col("id", file.dtype().clone()), bound::lit(PROBE));
-        let blueprint = Blueprint::compile(
+        let request = ScanRequest::project_columns(
             file.dtype(),
             Some(filter),
             ColMask::from_indices(vec![FieldId(1)]),
         )?;
         let scan = Scan::builder_with_scheduler(
             Arc::new(Plan::Lazy(Arc::new(file))),
-            ScanSpec::new(Arc::new(blueprint)),
+            request,
             scheduler,
             OrderMode::RowOrdered,
         )?
@@ -416,14 +417,14 @@ fn membership_arriving_during_page_index_io_revisits_the_selected_group() -> Vor
         col("id"),
     )
     .bind(file.dtype())?;
-    let blueprint = Blueprint::compile(
+    let program = ScanProgram::compile(
         file.dtype(),
         Some(filter),
         ColMask::from_indices(vec![FieldId(1)]),
     )?
     .with_skip_unselective_dynamic(false);
     let counters = Arc::new(IndexProbeCounters::default());
-    let request = ScanSpec::new(Arc::new(blueprint)).with_needs(ScanNeeds {
+    let request = ScanRequest::from(Arc::new(program)).with_requirements(LayoutRequirements {
         dynamic_zone_cols: vec![FieldId(0)],
         ..Default::default()
     });

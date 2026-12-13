@@ -12,9 +12,10 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
-use scandal::compile::{Blueprint, ZoneStats};
+use scandal::ScanRequest;
+use scandal::compile::ZoneStats;
 use scandal::format::ExpandedFile;
-use scandal::format::{FileFormat, ScanNeeds, ScanSpec, ZoneGrain};
+use scandal::format::{FileFormat, LayoutRequirements, ZoneGrain};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -85,7 +86,7 @@ impl Store {
     }
 
     /// Plans `request` against `file`.
-    fn plan(&mut self, file: &dyn LazyNode, request: &ScanSpec) -> VortexResult<ExpandedFile> {
+    fn plan(&mut self, file: &dyn LazyNode, request: &ScanRequest) -> VortexResult<ExpandedFile> {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scope.session();
@@ -106,7 +107,7 @@ impl Store {
     fn parts(
         &mut self,
         node: &dyn LazyNode,
-        request: &ScanSpec,
+        request: &ScanRequest,
     ) -> VortexResult<Vec<(Range<u64>, u64)>> {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
@@ -127,7 +128,7 @@ impl Store {
     }
 
     /// Scans `plan` with `request`, returning the `id` column in row order.
-    fn scan_ids(&mut self, plan: Arc<Plan>, request: ScanSpec) -> VortexResult<Vec<i64>> {
+    fn scan_ids(&mut self, plan: Arc<Plan>, request: ScanRequest) -> VortexResult<Vec<i64>> {
         let [ids] = self.scan_columns::<1>(plan, request)?;
         Ok(ids)
     }
@@ -135,7 +136,7 @@ impl Store {
     fn scan_columns<const N: usize>(
         &mut self,
         plan: Arc<Plan>,
-        request: ScanSpec,
+        request: ScanRequest,
     ) -> VortexResult<[Vec<i64>; N]> {
         let scan = Scan::open_with_scheduler(
             plan,
@@ -256,9 +257,9 @@ fn manifest() -> IcebergManifestEntry {
     IcebergManifestEntry::new(ROWS as u64).with_column_bounds(FieldId(0), stats)
 }
 
-fn request(dtype: &DType, min_id: i64) -> ScanSpec {
+fn request(dtype: &DType, min_id: i64) -> ScanRequest {
     let filter = bound::gt_eq(bound::col("id", dtype.clone()), bound::lit(min_id));
-    ScanSpec::new(Arc::new(Blueprint::project_all(dtype, Some(filter))))
+    ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(dtype))
 }
 
 fn parquet() -> Arc<dyn FileFormat> {
@@ -277,7 +278,7 @@ fn renamed_nullable_column_needs_iceberg_identity() -> VortexResult<()> {
     let file = IcebergDataFile::new(data_spec(&bytes), manifest(), dtype.clone(), parquet());
     let mut store = Store::new();
     store.put(data_spec(&bytes), bytes);
-    let host = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let host = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
     let Err(error) = store.plan(&file, &host) else {
         vortex_bail!("missing name incorrectly accepted as a column of nulls");
     };
@@ -505,10 +506,10 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
             dtype.clone(),
             Arc::clone(&format),
         );
-        let mut request = ScanSpec::new(Arc::new(Blueprint::compile_aggregates(
+        let mut request = ScanRequest::new(
             None,
-            vec![AggRequest::row_count()],
-        )));
+            scandal::plan::Emit::Aggregate(vec![AggRequest::row_count()]),
+        );
         let plan = if external {
             let root = store.open(format.as_ref(), &data_spec(&bytes))?;
             request = request.with_deletes(Arc::new(PosDeleteSource::lazy_sorted(
@@ -660,10 +661,10 @@ fn table_expands_only_addressed_files() -> VortexResult<()> {
     let table = IcebergTable::new(dtype.clone(), files);
     assert!(table.locate_rows(&[0, 9996 * n]).is_none());
     let plan = Arc::new(Plan::Lazy(Arc::new(table)));
-    let request =
-        ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))).with_needs(ScanNeeds {
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype))
+        .with_requirements(LayoutRequirements {
             row_address: true,
-            ..ScanNeeds::default()
+            ..LayoutRequirements::default()
         });
     let scheduler = Arc::clone(&store.scheduler);
     let scope = scheduler.scope();
@@ -824,7 +825,7 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
     let table = IcebergTable::new(dtype.clone(), files);
     let scan = Scan::builder_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(table))),
-        ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None))),
+        ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype)),
         Arc::clone(&store.scheduler),
         OrderMode::Unordered,
     )?

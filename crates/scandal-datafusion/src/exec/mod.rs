@@ -24,8 +24,8 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
-use scandal::compile::Blueprint;
-use scandal::format::{ScanSpec, ScanTuning};
+use scandal::ScanRequest;
+use scandal::format::LayoutHints;
 use scandal::plan::{ColMask, FieldId, FieldMask, Plan};
 use scandal::scan::ScanAdmission;
 use scandal::scan::{OrderMode, Scan};
@@ -66,9 +66,9 @@ pub(crate) use stream::{
 
 use traversal::Traversal;
 
-/// Compiles a scan's blueprint for rows of a type, filtered by pushed predicates.
-type CompileBlueprint<'a> =
-    dyn Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync + 'a;
+/// Compiles a scan's request for rows of a type, filtered by pushed predicates.
+type CompileRequest<'a> =
+    dyn Fn(&DType, &[PushedPredicate]) -> DFResult<ScanRequest> + Send + Sync + 'a;
 
 #[derive(Debug)]
 pub struct ScandalExec {
@@ -99,7 +99,7 @@ pub struct ScandalExec {
     cache: Arc<PlanProperties>,
     streams: ScanStreams,
     init_exec: Arc<std::sync::OnceLock<Arc<Self>>>,
-    cached_static_blueprint: Arc<std::sync::OnceLock<Arc<Blueprint>>>,
+    cached_static_request: Arc<std::sync::OnceLock<ScanRequest>>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -193,7 +193,7 @@ impl ScandalExec {
             cache,
             streams,
             init_exec: Arc::new(std::sync::OnceLock::new()),
-            cached_static_blueprint: Arc::new(std::sync::OnceLock::new()),
+            cached_static_request: Arc::new(std::sync::OnceLock::new()),
             metrics,
         })
     }
@@ -583,7 +583,7 @@ impl ScandalExec {
             cache: Arc::clone(&self.cache),
             streams,
             init_exec: Arc::new(std::sync::OnceLock::new()),
-            cached_static_blueprint: Arc::new(std::sync::OnceLock::new()),
+            cached_static_request: Arc::new(std::sync::OnceLock::new()),
             metrics,
         }
     }
@@ -603,25 +603,25 @@ impl ScandalExec {
         )
     }
 
-    /// Plans the table for one scan of a blueprint `compile_bp` compiles (e.g. `Emit::GroupBy`
+    /// Plans the table for one scan of a request `compile_request` compiles (e.g. `Emit::GroupBy`
     /// or `Emit::Unnest`), forwarding `extra_dict_cols` into Parquet dict pushdown.
-    pub(crate) fn open_plan_for_custom_blueprint<F>(
+    pub(crate) fn open_plan_for_custom_request<F>(
         &self,
         extra_zone_cols: &[FieldId],
         extra_dict_cols: &[FieldId],
         workers: usize,
         open_dyn: &OpenTimeDynamicPruning,
-        compile_bp: F,
+        compile_request: F,
     ) -> DFResult<OpenedPlan>
     where
-        F: Fn(&DType, &[PushedPredicate]) -> DFResult<Arc<Blueprint>> + Send + Sync,
+        F: Fn(&DType, &[PushedPredicate]) -> DFResult<ScanRequest> + Send + Sync,
     {
         self.bind_scan(
             extra_zone_cols,
             extra_dict_cols,
             workers,
             open_dyn,
-            Some(&compile_bp),
+            Some(&compile_request),
         )
     }
 
@@ -631,7 +631,7 @@ impl ScandalExec {
         extra_dict_cols: &[FieldId],
         workers: usize,
         open_dyn: &OpenTimeDynamicPruning,
-        custom_compile_bp: Option<&CompileBlueprint<'_>>,
+        custom_compile_request: Option<&CompileRequest<'_>>,
     ) -> DFResult<OpenedPlan> {
         let mut zone_cols = extract_dynamic_field_ids(
             &self.dynamic_filters,
@@ -642,7 +642,9 @@ impl ScandalExec {
         if let Some(ref rb) = self.runtime_bloom {
             zone_cols.extend_from_slice(rb.monitored_cols());
         }
-        let needs = self.traversal.needs(zone_cols, self.with_row_address);
+        let requirements = self
+            .traversal
+            .requirements(zone_cols, self.with_row_address);
         let scan_dtype = self.table.plan().dtype().clone();
 
         let mut all_preds = self.pushed_predicates.clone();
@@ -659,12 +661,12 @@ impl ScandalExec {
         }
         let proj_mask =
             ColMask::from_indices(self.projection.iter().copied().map(FieldId).collect());
-        let is_static_unmasked = custom_compile_bp.is_none()
+        let is_static_unmasked = custom_compile_request.is_none()
             && all_preds.len() == self.pushed_predicates.len()
             && self.nested_field_masks.is_none();
-        let compile = || -> DFResult<Arc<Blueprint>> {
+        let compile = || -> DFResult<ScanRequest> {
             let dtype = &scan_dtype;
-            if let Some(compile_fn) = custom_compile_bp {
+            if let Some(compile_fn) = custom_compile_request {
                 return compile_fn(dtype, &all_preds);
             }
             let filter =
@@ -684,26 +686,26 @@ impl ScandalExec {
                     .collect::<Vec<_>>();
                 fields.push((crate::rules::topk_probe::ROW_ADDR_ROW_IDX_COL, row_idx()));
                 pack(fields, dtype.nullability()).bind(dtype).map(|expr| {
-                    Blueprint::compile_emit_with_session(
+                    ScanRequest::new_with_session(
                         filter,
                         scandal::plan::Emit::Project(expr),
                         &self.vortex_session,
                     )
                 })
             } else if let Some(ref masks) = self.nested_field_masks {
-                Blueprint::compile_masks(dtype, filter, masks)
+                ScanRequest::project_masks(dtype, filter, masks)
             } else {
-                Blueprint::compile(dtype, filter, proj_mask.clone())
+                ScanRequest::project_columns(dtype, filter, proj_mask.clone())
             }
             .map_err(vortex_to_df_err)?;
-            Ok(Arc::new(compiled.with_skip_unselective_dynamic(true)))
+            Ok(compiled.with_skip_unselective_dynamic(true))
         };
-        let blueprint = if is_static_unmasked {
-            if let Some(cached) = self.cached_static_blueprint.get() {
-                Arc::clone(cached)
+        let base = if is_static_unmasked {
+            if let Some(cached) = self.cached_static_request.get() {
+                cached.clone()
             } else {
                 let compiled = compile()?;
-                let _ = self.cached_static_blueprint.set(Arc::clone(&compiled));
+                let _ = self.cached_static_request.set(compiled.clone());
                 compiled
             }
         } else {
@@ -728,10 +730,10 @@ impl ScandalExec {
             io.bind_custom_plan(&self.table)?;
             Arc::clone(self.table.plan())
         };
-        let spec = ScanSpec::new(blueprint)
+        let request = base
             .with_table_dtype(scan_dtype.clone())
-            .with_needs(needs)
-            .with_tuning(ScanTuning {
+            .with_requirements(requirements)
+            .with_hints(LayoutHints {
                 zone_order: self.traversal.zone_hint(),
                 expected_workers: workers,
                 target_morsel_rows: self.config.target_morsel_rows,
@@ -740,17 +742,17 @@ impl ScandalExec {
                 zone_aggregation: false,
                 dict_cols: extra_dict_cols.to_vec(),
             });
-        let order = if custom_compile_bp.is_some() {
+        let order = if custom_compile_request.is_some() {
             OrderMode::Unordered
         } else {
             self.order_mode()
         };
         let budget = self.config.lazy_footer_concurrency.max(1);
         #[cfg(test)]
-        let request = spec.for_expansion(&self.vortex_session);
+        let expansion = request.for_expansion(&self.vortex_session);
         let mut builder = Scan::builder_with_scheduler(
             Arc::clone(&root),
-            spec,
+            request,
             Arc::clone(io.scheduler()),
             order,
         )
@@ -785,7 +787,7 @@ impl ScandalExec {
             #[cfg(test)]
             root,
             #[cfg(test)]
-            request,
+            request: expansion,
         })
     }
 

@@ -23,10 +23,10 @@ use crate::{
 pub(crate) struct PageIndexed {
     pub(crate) metadata: Arc<ParquetMetaData>,
     pub(crate) schema_map: ParquetSchemaMap,
-    /// Leaves whose page indexes the plan read for [`ScanNeeds::finest_zones`], beyond those
+    /// Leaves whose page indexes the plan read for [`LayoutRequirements::finest_zones`], beyond those
     /// resident.
     ///
-    /// [`ScanNeeds::finest_zones`]: scandal::format::ScanNeeds::finest_zones
+    /// [`LayoutRequirements::finest_zones`]: scandal::format::LayoutRequirements::finest_zones
     finest_read: Vec<usize>,
 }
 
@@ -69,8 +69,8 @@ impl ParquetFile {
             ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?
         } else {
             let mut extra = Self::indexed_hint_cols(request);
-            extra.extend_from_slice(&request.needs().finest_zones);
-            extra.extend_from_slice(&request.tuning().dict_cols);
+            extra.extend_from_slice(&request.requirements().finest_zones);
+            extra.extend_from_slice(&request.hints().dict_cols);
             ParquetSchemaMap::for_scan(
                 &metadata,
                 &request.physical_columns(),
@@ -207,7 +207,7 @@ impl ParquetFile {
 
     /// The footer and column mapping to plan `row_groups` with: as opened, plus the page indexes
     /// the scan needs that are not resident, read for just those row groups, and those of the
-    /// columns [`ScanNeeds::finest_zones`](scandal::format::ScanNeeds::finest_zones) names. The
+    /// columns [`LayoutRequirements::finest_zones`](scandal::format::LayoutRequirements::finest_zones) names. The
     /// read indexes are not kept, so this file's zone answers stay what it answered when opened.
     pub(super) async fn page_indexed(
         &self,
@@ -246,7 +246,7 @@ impl ParquetFile {
                 .collect()
         };
         let mut finest: Vec<usize> = request
-            .needs()
+            .requirements()
             .finest_zones
             .iter()
             .filter_map(|&col| self.single_leaf(col))
@@ -315,9 +315,9 @@ impl ParquetFile {
     /// Columns the needs keep per-page evidence on though no conjunct filters them: those
     /// dynamic filters tighten on, and the columns zones are ordered or reordered by.
     fn indexed_hint_cols(request: &ExpansionRequest) -> Vec<FieldId> {
-        let needs = request.needs();
-        let mut cols = needs.dynamic_zone_cols.clone();
-        cols.extend(needs.ordered.map(|ordered| ordered.column));
+        let requirements = request.requirements();
+        let mut cols = requirements.dynamic_zone_cols.clone();
+        cols.extend(requirements.ordered.map(|ordered| ordered.column));
         cols.sort_unstable();
         cols.dedup();
         cols

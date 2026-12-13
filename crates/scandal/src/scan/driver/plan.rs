@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::format::{ExpansionRequest, Layout, ScanSpec};
+use crate::ScanRequest;
+use crate::format::{ExpansionRequest, Layout};
 use crate::io::IoScheduler;
 use crate::plan::{Emit, Plan, RowDomain};
 use crate::scan::compute::expr_contains_row_idx;
@@ -17,18 +18,18 @@ use super::{OrderMode, PriorityOrder, Scan, ScanBuilder};
 
 /// A query over one immutable physical snapshot. Clones share expressions
 /// (including live dynamic inputs) and metadata. Execution state is allocated
-/// at start. Construct a new plan for independent dynamic inputs.
+/// at start. Compile a fresh request for independent dynamic inputs.
 #[derive(Clone, Debug)]
-pub struct ScanPlan {
-    shape: ScanShape,
-    spec: Arc<ScanSpec>,
+pub struct PreparedScan {
+    traversal: ScanTraversal,
+    request: Arc<ScanRequest>,
 }
 
 /// Traversal constraints shared by reusable and already-opened roots. Only
 /// layouts can construct a restartable plan. Existing hosts can also supply
 /// a tree of execution-bound leaves through [`Scan::open_with_scheduler`].
 #[derive(Clone, Debug)]
-pub(super) struct ScanShape {
+pub(super) struct ScanTraversal {
     pub(super) root: Arc<Plan>,
     pub(super) order_mode: OrderMode,
     pub(super) requested_limit: Option<u64>,
@@ -48,10 +49,10 @@ impl Emit {
     }
 }
 
-impl ScanSpec {
+impl ScanRequest {
     /// Establish the positional contract on the original physical domain.
     pub(crate) fn validate_root(&mut self, root: &Plan, order: OrderMode) -> VortexResult<()> {
-        if let Some((_, aggs)) = self.blueprint.group_by()
+        if let Some((_, aggs)) = self.program.group_by()
             && aggs.iter().any(|req| req.partial_dtype().is_none())
         {
             vortex_bail!("grouped aggregates require a mergeable Vortex state type");
@@ -59,16 +60,16 @@ impl ScanSpec {
         if self.deletes.is_some() && !matches!(root, Plan::Lazy(_)) {
             vortex_bail!("file-relative deletes require an unexpanded file root");
         }
-        if self.needs.row_address
+        if self.requirements.row_address
             || matches!(order, OrderMode::RowOrdered | OrderMode::Reverse)
-            || self.blueprint.emit.depends_on_row_idx()
+            || self.program.emit.depends_on_row_idx()
         {
             if !root.has_exact_row_count() {
                 vortex_bail!(
                     "positional scans require exact physical row counts; open file metadata first"
                 );
             }
-            self.needs.row_address = true;
+            self.requirements.row_address = true;
         }
         Ok(())
     }
@@ -78,28 +79,32 @@ impl Layout {
     /// Bind a query without opening files or reserving host resources.
     /// Positional order requires exact input boundaries. File-relative deletes
     /// belong on a single file or its enclosing table node.
-    pub fn plan(&self, mut spec: ScanSpec, order_mode: OrderMode) -> VortexResult<ScanPlan> {
-        if spec.deletes.is_some() && self.file_count() != 1 {
+    pub fn prepare(
+        &self,
+        mut request: ScanRequest,
+        order_mode: OrderMode,
+    ) -> VortexResult<PreparedScan> {
+        if request.deletes.is_some() && self.file_count() != 1 {
             vortex_bail!("file-relative deletes require a single file layout");
         }
-        spec.validate_root(self.root(), order_mode)?;
-        Ok(ScanPlan {
-            shape: ScanShape::new(Arc::clone(self.root()), order_mode),
-            spec: Arc::new(spec),
+        request.validate_root(self.root(), order_mode)?;
+        Ok(PreparedScan {
+            traversal: ScanTraversal::new(Arc::clone(self.root()), order_mode),
+            request: Arc::new(request),
         })
     }
 }
 
-impl ScanPlan {
+impl PreparedScan {
     /// Physical input extent before filters and output limits.
     #[must_use]
     pub fn row_domain(&self) -> RowDomain {
-        self.shape.root.row_domain()
+        self.traversal.root.row_domain()
     }
 
     /// Configure one execution without capturing dynamic inputs or opening files.
     pub fn builder(&self, scheduler: Arc<IoScheduler>) -> ScanBuilder {
-        ScanBuilder::new(self.shape.clone(), Arc::clone(&self.spec), scheduler)
+        ScanBuilder::new(self.traversal.clone(), Arc::clone(&self.request), scheduler)
     }
 
     /// Start one execution against the host's scheduler.
@@ -109,7 +114,7 @@ impl ScanPlan {
     }
 }
 
-impl ScanShape {
+impl ScanTraversal {
     pub(super) fn new(root: Arc<Plan>, order_mode: OrderMode) -> Self {
         Self {
             root,
@@ -126,11 +131,11 @@ impl ScanShape {
         output: &super::OutputControl,
         file_limit: usize,
     ) -> Arc<Frontier> {
-        let bp = request.blueprint();
-        let reduction = bp.is_reduction();
+        let program = request.program();
+        let reduction = program.is_reduction();
         let reverse_rows = self.order_mode == OrderMode::Reverse && !reduction;
         let mut subtree_context = SubtreeContext::root(&self.root, reverse_rows, index);
-        if bp.needs_source_positions() {
+        if program.needs_source_positions() {
             subtree_context.position = SourcePosition::root();
         }
         let plan = self.root.execution_data();

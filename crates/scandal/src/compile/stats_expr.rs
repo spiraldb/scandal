@@ -567,7 +567,7 @@ pub struct CompiledConjunct {
     pub advisory_dynamic: bool,
     /// Normalized single-column equality / `IN` / `OR`-of-`Eq` / `ListContains` membership set,
     /// consumed by [`crate::plan::SecondaryIndex::prepare_index`].
-    pub eq_set: Option<super::blueprint::EqSet>,
+    pub eq_set: Option<super::program::EqSet>,
     /// `true` iff every scalar operator inside `eval` is infallible (safe to evaluate on dead rows
     /// without risking division-by-zero, cast, or overflow errors).
     pub is_infallible: bool,

@@ -5,9 +5,9 @@ use parking_lot::Mutex;
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal::compile::Blueprint;
+use scandal::ScanRequest;
+use scandal::format::ExpansionRequest;
 use scandal::format::LayoutDemand;
-use scandal::format::{ExpansionRequest, ScanSpec};
 use scandal::plan::{
     BoundExpression, EvidenceCost, IndexEvidence, IoCx, LazyLayout, LazyNode, PartitionSource,
     Plan, RootIndex, RowIdLeaf, RowSet, SecondaryIndex, eq, lit, root,
@@ -33,13 +33,13 @@ impl RootIndex for MissingIndex {
 
 #[test]
 fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None)));
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&ID));
     for host in [Host::Fixed, Host::Tokio] {
         let index = Arc::new(MissingIndex::default());
         let source = Arc::new(MillionChildren::default());
         let scan = Scan::builder(
             Plan::from_partition_source(source),
-            spec.clone(),
+            request.clone(),
             OrderMode::RowOrdered,
         )?
         .with_root_index(Arc::<MissingIndex>::clone(&index))
@@ -70,7 +70,7 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
                 RowIdLeaf::new(7, 1).into_plan(),
             ],
         );
-        let scan = Scan::builder(plan, spec.clone(), OrderMode::Reverse)?
+        let scan = Scan::builder(plan, request.clone(), OrderMode::Reverse)?
             .with_root_index(Arc::<MissingIndex>::clone(&index))
             .start();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -85,7 +85,7 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
 
         // A discovered child's exact length cannot prove its table offset.
         let plan = Arc::new(Plan::Lazy(Arc::new(Unopened)));
-        let scan = Scan::builder(plan, spec.clone(), OrderMode::Unordered)?
+        let scan = Scan::builder(plan, request.clone(), OrderMode::Unordered)?
             .with_root_index(Arc::<MissingIndex>::clone(&index))
             .start();
         assert_eq!(host.run(&scan, vec![Rendezvous::Solo])[0].len(), 2);
@@ -161,7 +161,7 @@ impl SecondaryIndex for Absent {
 #[test]
 fn an_exact_directory_cannot_place_unpositioned_children() -> VortexResult<()> {
     let filter = eq(root(), lit(3_u64)).bind(&ID)?;
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));
+    let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&ID));
     for host in [Host::Fixed, Host::Tokio] {
         for placed in [false, true] {
             let layout = if placed {
@@ -177,7 +177,7 @@ fn an_exact_directory_cannot_place_unpositioned_children() -> VortexResult<()> {
             };
             let plan = Arc::new(Plan::Lazy(Arc::new(Directory(layout))));
             let index = Arc::new(ExcludePrefix::default());
-            let scan = Scan::builder(plan, spec.clone(), OrderMode::Unordered)?
+            let scan = Scan::builder(plan, request.clone(), OrderMode::Unordered)?
                 .with_root_index(Arc::<ExcludePrefix>::clone(&index))
                 .start();
             let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -205,7 +205,7 @@ fn an_exact_directory_cannot_place_unpositioned_children() -> VortexResult<()> {
 #[test]
 fn sparse_directory_selection_precedes_external_evidence() -> VortexResult<()> {
     let filter = eq(root(), lit(CHILD_ROWS)).bind(&ID)?;
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, Some(filter))));
+    let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&ID));
     for host in [Host::Fixed, Host::Tokio] {
         let source = Plan::from_partition_source(Arc::new(MillionChildren::default()));
         let deletes = RowSet::from_ranges(vec![1..CHILD_ROWS, CHILD_ROWS + 1..source.row_count()]);
@@ -217,7 +217,7 @@ fn sparse_directory_selection_precedes_external_evidence() -> VortexResult<()> {
             deletes: Arc::new(ResolvedDeleteSource::new(deletes)),
         });
         let index = Arc::new(ExcludePrefix::default());
-        let scan = Scan::builder(plan, spec.clone(), OrderMode::Reverse)?
+        let scan = Scan::builder(plan, request.clone(), OrderMode::Reverse)?
             .with_root_index(Arc::<ExcludePrefix>::clone(&index))
             .start();
         let mut ctx = ExecutionCtx::new(scan.session().clone());

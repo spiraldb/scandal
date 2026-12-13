@@ -11,7 +11,7 @@ use vortex_expr::bound::lit as bound_lit;
 use vortex_session::VortexSession;
 
 use crate::compile::EvidenceEvaluator;
-use crate::compile::blueprint::ResidualConjuncts;
+use crate::compile::program::ResidualConjuncts;
 use crate::format::{ExpansionRequest, OpenSnapshot, SubtreeRequest};
 use crate::plan::{
     ConjunctSatisfaction, DynamicExprUpdates, EvidenceCost, PinnedArcKey, PreparedIndex,
@@ -45,7 +45,7 @@ impl Planner {
         session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> Self {
-        let updates = Arc::clone(request.blueprint().dyn_updates());
+        let updates = Arc::clone(request.program().dyn_updates());
         let mut planner = Self {
             ordered_reduction: request.requires_ordered_reduction(),
             request,
@@ -112,7 +112,7 @@ impl Planner {
             }
             changed(c_idx, cur_gen);
             self.proofs[c_idx] = Some(CachedDynamicProofs::snapshot(
-                &self.request.blueprint().conjuncts[c_idx],
+                &self.request.program().conjuncts[c_idx],
                 cur_gen,
                 ctx,
                 |expr| compile_falsify(expr, session),
@@ -131,7 +131,7 @@ impl Planner {
         }
         let prepared = self
             .request
-            .blueprint()
+            .program()
             .conjuncts
             .get(c_idx)
             .and_then(|conj| evidence.prepare_index(conj))
@@ -149,10 +149,7 @@ impl Planner {
         &'a self,
         proofs: &'a [ConjunctSatisfaction],
     ) -> ResidualConjuncts<'a> {
-        self.request
-            .blueprint()
-            .residuals(proofs)
-            .live(&self.updates)
+        self.request.program().residuals(proofs).live(&self.updates)
     }
 
     pub(in crate::scan) fn expired(&self, idx: usize, proof: &ConjunctSatisfaction) -> bool {
@@ -186,7 +183,7 @@ impl Planner {
         let row_versions = cur_gens.len();
         cur_gens.extend(
             self.request
-                .blueprint()
+                .program()
                 .compiled_unnest()
                 .into_iter()
                 .flat_map(|u| u.updates())
@@ -194,7 +191,7 @@ impl Planner {
         );
         let residuals = self
             .request
-            .blueprint()
+            .program()
             .residuals(satisfaction_by_slot)
             .snapshot(&cur_gens[..row_versions]);
         let (dtype, generations, base) = self.open_snapshot.get_or_insert_with(|| {
@@ -209,22 +206,22 @@ impl Planner {
             generations.clone_from(&cur_gens);
             *base = OpenSnapshot::snapshot(&self.request, lazy_dtype);
         }
-        let bp = self.request.blueprint();
-        if demand.shared() || !bp.is_aggregate() {
+        let program = self.request.program();
+        if demand.shared() || !program.is_aggregate() {
             return base.residual(&residuals, has_row_restriction);
         }
-        let slots: Vec<_> = (0..bp.aggregates().len())
+        let slots: Vec<_> = (0..program.aggregates().len())
             .filter(|&i| demand.outstanding(i))
             .collect();
         let partial = slots.iter().any(|&i| !demand.needs_whole(i));
         let mut subtree_request = base.residual(&residuals, has_row_restriction || partial);
-        if slots.len() != bp.aggregates().len() {
+        if slots.len() != program.aggregates().len() {
             let root = base.root_dtype(lazy_dtype);
-            let payload = FieldDemand::payload_for(bp, root, demand);
+            let payload = FieldDemand::payload_for(program, root, demand);
             // A generation-specific proof can expire while the file opens.
-            let filters = (0..bp.conjuncts().len())
-                .filter(|&i| bp.dyn_updates()[i].is_some() || !residuals.covers(i));
-            let masks = bp
+            let filters = (0..program.conjuncts().len())
+                .filter(|&i| program.dyn_updates()[i].is_some() || !residuals.covers(i));
+            let masks = program
                 .masks()
                 .with_filters(&payload, root, filters)
                 .to_field_masks(root);

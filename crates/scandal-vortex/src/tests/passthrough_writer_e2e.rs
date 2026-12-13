@@ -69,8 +69,8 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use crate::{VortexMergeExt, VortexPassthroughWriter, VortexPlanBuilder};
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{MergePolicy, SortOrder, ZoneKeySpan};
@@ -392,7 +392,7 @@ async fn read_with_scandal_vortex(
             bound::lt_eq(bound::col("key", root_dt.clone()), bound::lit(hi)),
         )
     });
-    let bp = Arc::new(Blueprint::compile(&root_dt, pred, ColMask::all())?);
+    let program = Arc::new(ScanProgram::compile(&root_dt, pred, ColMask::all())?);
 
     let scope = scheduler.scope();
     let mut io_sess = scope.session();
@@ -402,7 +402,7 @@ async fn read_with_scandal_vortex(
     let mut open_fut = Box::pin(async {
         let mut io_cx = IoCx::new(&scope, &mut io_sess);
         builder
-            .open_pruned_sans_io(Some(file_len), bp.conjuncts(), &mut io_cx)
+            .open_pruned_sans_io(Some(file_len), program.conjuncts(), &mut io_cx)
             .await
     });
     let (_footer, plan) = loop {
@@ -422,7 +422,7 @@ async fn read_with_scandal_vortex(
     let scan = Arc::new(
         Scan::builder_with_scheduler(
             plan,
-            ScanSpec::new(bp),
+            ScanRequest::from(program),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )?

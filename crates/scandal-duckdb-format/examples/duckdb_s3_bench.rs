@@ -14,8 +14,7 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, ReadResult,
@@ -295,21 +294,16 @@ fn new_s3_harness(
 
 async fn run_aggregate_scan_s3(
     plan: Arc<Plan>,
-    blueprint: Arc<Blueprint>,
+    request: ScanRequest,
     scheduler: Arc<IoScheduler>,
     pump: Arc<SharedIoPump>,
     workers: usize,
 ) -> VortexResult<(Vec<Scalar>, u64)> {
-    let reqs = blueprint.aggregates().to_vec();
+    let reqs = request.emit().aggregates().to_vec();
     let scan = Arc::new(
-        Scan::builder_with_scheduler(
-            plan,
-            ScanSpec::new(blueprint),
-            scheduler,
-            OrderMode::Unordered,
-        )?
-        .with_session(DuckDbSession::new())
-        .start(),
+        Scan::builder_with_scheduler(plan, request, scheduler, OrderMode::Unordered)?
+            .with_session(DuckDbSession::new())
+            .start(),
     );
 
     let mut handles = Vec::with_capacity(workers);
@@ -329,7 +323,7 @@ async fn run_aggregate_scan_s3(
 
 async fn run_batch_scan_s3<Acc, F, M>(
     plan: Arc<Plan>,
-    blueprint: Arc<Blueprint>,
+    request: ScanRequest,
     scheduler: Arc<IoScheduler>,
     pump: Arc<SharedIoPump>,
     workers: usize,
@@ -345,14 +339,9 @@ where
     M: FnMut(&mut Acc, Acc),
 {
     let scan = Arc::new(
-        Scan::builder_with_scheduler(
-            plan,
-            ScanSpec::new(blueprint),
-            scheduler,
-            OrderMode::Unordered,
-        )?
-        .with_session(DuckDbSession::new())
-        .start(),
+        Scan::builder_with_scheduler(plan, request, scheduler, OrderMode::Unordered)?
+            .with_session(DuckDbSession::new())
+            .start(),
     );
 
     // Pre-split root `Plan::RowSequence` onto `Frontier` so all `workers` pop RowGroups concurrently!
@@ -603,11 +592,11 @@ async fn main() -> VortexResult<()> {
         )
         .with_guaranteed_no_deletes(true)
         .into_plan();
-        let bp = Arc::new(Blueprint::compile_aggregates(
+        let request = ScanRequest::new(
             None,
-            vec![AggRequest::row_count()],
-        ));
-        let (scalars, _) = run_aggregate_scan_s3(plan, bp, sched, pump, 1).await?;
+            scandal::plan::Emit::Aggregate(vec![AggRequest::row_count()]),
+        );
+        let (scalars, _) = run_aggregate_scan_s3(plan, request, sched, pump, 1).await?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let m = drv.metrics();
         vortex_ensure!(
@@ -732,9 +721,9 @@ async fn main() -> VortexResult<()> {
         let m_open = drv.metrics();
 
         let plan = db.table_plan("lineitem")?;
-        let bp = Arc::new(Blueprint::compile_aggregates(
+        let request = ScanRequest::new(
             None,
-            vec![
+            scandal::plan::Emit::Aggregate(vec![
                 AggRequest::row_count(),
                 AggRequest::column(
                     &root_dt,
@@ -746,10 +735,11 @@ async fn main() -> VortexResult<()> {
                     &FieldPath::from_name("l_orderkey"),
                     Max.bind(NumericalAggregateOpts::default()),
                 )?,
-            ],
-        ));
+            ]),
+        );
         let t_scan = Instant::now();
-        let (scalars, pruned) = run_aggregate_scan_s3(plan, bp, sched, pump, NUM_WORKERS).await?;
+        let (scalars, pruned) =
+            run_aggregate_scan_s3(plan, request, sched, pump, NUM_WORKERS).await?;
         let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
         let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
         let m_end = drv.metrics();
@@ -828,16 +818,16 @@ async fn main() -> VortexResult<()> {
                 bound::lit(Scalar::from(120_000_i64)),
             ),
         ]);
-        let bp = Arc::new(Blueprint::compile(
+        let request = ScanRequest::project_columns(
             &root_dt,
             pred,
             ColMask::from_indices(vec![FieldId(idx_orderkey), FieldId(idx_extprice)]),
-        )?);
+        )?;
 
         let t_scan = Instant::now();
         let ((got_cnt, got_sum_price), pruned) = run_batch_scan_s3(
             plan,
-            bp,
+            request,
             sched,
             pump,
             NUM_WORKERS,
@@ -898,16 +888,16 @@ async fn main() -> VortexResult<()> {
         let m_open = drv.metrics();
 
         let plan = db.table_plan("lineitem")?;
-        let bp = Arc::new(Blueprint::compile(
+        let request = ScanRequest::project_columns(
             &root_dt,
             None,
             ColMask::from_indices(vec![FieldId(idx_orderkey), FieldId(idx_shipmode)]),
-        )?);
+        )?;
 
         let t_scan = Instant::now();
         let ((got_cnt, got_sum_ok, got_air), pruned) = run_batch_scan_s3(
             plan,
-            bp,
+            request,
             sched,
             pump,
             NUM_WORKERS,
@@ -1011,17 +1001,17 @@ async fn main() -> VortexResult<()> {
             bound::col("l_extendedprice", root_dt.clone()),
             bound::col("l_discount", root_dt.clone()),
         );
-        let bp_q6 = Arc::new(Blueprint::compile_aggregates(
+        let request_q6 = ScanRequest::new(
             q6_pred,
-            vec![
+            scandal::plan::Emit::Aggregate(vec![
                 AggRequest::row_count(),
                 AggRequest::expr(rev_expr, Sum.bind(NumericalAggregateOpts::default())),
-            ],
-        ));
+            ]),
+        );
 
         let t_scan = Instant::now();
         let (scalars, pruned) =
-            run_aggregate_scan_s3(plan, bp_q6, sched, pump, NUM_WORKERS).await?;
+            run_aggregate_scan_s3(plan, request_q6, sched, pump, NUM_WORKERS).await?;
         let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
         let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
         let m_end = drv.metrics();
@@ -1088,16 +1078,16 @@ async fn main() -> VortexResult<()> {
             FieldId(idx_linestatus),
         ];
         proj_cols.sort_unstable();
-        let bp_q1 = Arc::new(Blueprint::compile(
+        let request_q1 = ScanRequest::project_columns(
             &root_dt,
             Some(q1_pred),
             ColMask::from_indices(proj_cols),
-        )?);
+        )?;
 
         let t_scan = Instant::now();
         let (groups_map, pruned) = run_batch_scan_s3(
             plan,
-            bp_q1,
+            request_q1,
             sched,
             pump,
             NUM_WORKERS,

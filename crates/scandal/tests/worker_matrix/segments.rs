@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 use scandal::plan::{Plan, RowIdLeaf, RowSet, gt, lit, lt, or, root};
 use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::split::ResolvedDeleteSource;
@@ -35,7 +34,7 @@ fn ordered_groups_survive_independent_partitioning_and_filtering() -> VortexResu
             restriction: scandal::RowRestriction::Include(RowSet::from_ranges([0..21, 23..31])),
         });
         let keep = or(lt(root(), lit(7_u64)), gt(root(), lit(14_u64))).bind(&ID)?;
-        let request = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, Some(keep))));
+        let request = ScanRequest::new(Some(keep), scandal::plan::Emit::project_all(&ID));
         for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
             let mut expected = vec![
                 vec![0, 1],
@@ -85,7 +84,7 @@ fn one_morsel_keeps_its_remaining_segments_available_to_a_replacement_worker() -
     let width = 65_536;
     let scan = Scan::builder(
         RowIdLeaf::new(0, width).into_plan(),
-        ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None))),
+        ScanRequest::new(None, scandal::plan::Emit::project_all(&ID)),
         OrderMode::Reverse,
     )?
     .start_segmented_output((0..width).map(|_| 1))?;

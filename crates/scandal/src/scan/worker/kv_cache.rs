@@ -82,8 +82,8 @@ impl ScanWorker {
     // A checked sum may hide intermediate overflow after a prefix. Only
     // the entire input can reuse its state without a concatenation proof.
     fn cacheable_result(&self, rows: Option<u64>, whole_input: bool) -> bool {
-        let bp = self.planner.request.blueprint();
-        (!bp.is_aggregate() || self.planner.request.can_concatenate_all() || whole_input)
+        let program = self.planner.request.program();
+        (!program.is_aggregate() || self.planner.request.can_concatenate_all() || whole_input)
             && self
                 .reduction
                 .window()
@@ -113,7 +113,7 @@ impl ScanWorker {
         plan_opt: Option<&Plan>,
     ) -> u64 {
         if let Some(p) = self
-            .shared
+            .registration
             .scheduler
             .latency_profile_by_identity(&plan_id.object)
             && p.rtt_ns > 0
@@ -122,7 +122,7 @@ impl ScanWorker {
         }
         if let Some(plan) = plan_opt
             && let Some(oid) = WindowedPlan::discover_single_object(plan)
-            && let Some(p) = self.shared.scheduler.latency_profile(oid)
+            && let Some(p) = self.registration.scheduler.latency_profile(oid)
             && p.rtt_ns > 0
         {
             return p.rtt_ns;
@@ -130,14 +130,14 @@ impl ScanWorker {
         if self.scheduling.rtt_ns > 0 {
             return self.scheduling.rtt_ns;
         }
-        self.shared.scheduler.object_rtt_ns_hint()
+        self.registration.scheduler.object_rtt_ns_hint()
     }
 
-    /// Returns `true` when the active `Blueprint` emit depends on `vortex.row_idx`
+    /// Returns `true` when the active `ScanProgram` emit depends on `vortex.row_idx`
     /// (`row_idx_offset + row_range.start`), which varies with global scan position and therefore
     /// bypasses location-independent Tier-2 `ScanResult` caching.
     pub(super) fn emit_depends_on_global_row_idx(&self) -> bool {
-        self.planner.request.blueprint().emit.depends_on_row_idx()
+        self.planner.request.program().emit.depends_on_row_idx()
     }
 
     /// Builds the unsatisfied static conjunct slice for Tier-2 `scan_result_key`, returning `None`
@@ -148,14 +148,7 @@ impl ScanWorker {
         satisfaction_by_slot: &[ConjunctSatisfaction],
     ) -> Option<Vec<BoundExpression>> {
         let mut out = Vec::new();
-        for (idx, conj) in self
-            .planner
-            .request
-            .blueprint()
-            .conjuncts
-            .iter()
-            .enumerate()
-        {
+        for (idx, conj) in self.planner.request.program().conjuncts.iter().enumerate() {
             match satisfaction_by_slot.get(idx) {
                 Some(ConjunctSatisfaction::All) => {}
                 Some(ConjunctSatisfaction::AllAtGen(_))
@@ -189,7 +182,8 @@ impl ScanWorker {
             row_count: meta.rows_scanned,
             has_version_token: meta.has_version_token,
         };
-        (!self.shared.bindings.crosses_segment(range) && kv.should_lookup(&ctx)).then(|| kv.clone())
+        (!self.registration.bindings.crosses_segment(range) && kv.should_lookup(&ctx))
+            .then(|| kv.clone())
     }
 
     pub(super) fn lookup_subtree_result(
@@ -226,7 +220,7 @@ impl ScanWorker {
         let _ = self.kv_cache.as_ref()?;
         if subtree_context.query_restricted
             || !self.cacheable_lazy_result(lazy, subtree_context)
-            || self.shared.output.has_row_limit()
+            || self.registration.output.has_row_limit()
         {
             return None;
         }
@@ -235,13 +229,13 @@ impl ScanWorker {
         let root_dt = self
             .planner
             .request
-            .blueprint()
+            .program()
             .root_dtype()
             .unwrap_or_else(|| lazy.dtype());
         let key = CanonicalFingerprint::scan_result_key(
             &plan_id,
             &unsatisfied,
-            self.planner.request.blueprint(),
+            self.planner.request.program(),
             root_dt,
         )?;
         let object_rtt_ns = self.resolve_object_rtt_ns(&plan_id, None);
@@ -267,7 +261,7 @@ impl ScanWorker {
             && morsel.live_rows.len() == morsel.plan.row_count();
         if !self.cacheable_result(Some(morsel.live_rows.len()), whole_input)
             || self
-                .shared
+                .registration
                 .bindings
                 .crosses_segment(&execution.morsel.delivery_row_range())
             || morsel.subtree_context.query_restricted
@@ -298,13 +292,13 @@ impl ScanWorker {
         let root_dt = self
             .planner
             .request
-            .blueprint()
+            .program()
             .root_dtype()
             .unwrap_or_else(|| execution.morsel.plan.dtype());
         let key = CanonicalFingerprint::scan_result_key(
             &plan_id,
             &unsatisfied,
-            self.planner.request.blueprint(),
+            self.planner.request.program(),
             root_dt,
         )?;
 
@@ -356,12 +350,12 @@ impl ScanWorker {
         let root_dt = self
             .planner
             .request
-            .blueprint()
+            .program()
             .root_dtype()
             .unwrap_or_else(|| execution.morsel.plan.dtype());
         let pred_key = CanonicalFingerprint::conjunct_key(
             &base_plan_id,
-            &self.planner.request.blueprint().conjuncts[c_idx].eval,
+            &self.planner.request.program().conjuncts[c_idx].eval,
             root_dt,
         )?;
         let object_rtt_ns = self.resolve_object_rtt_ns(&base_plan_id, Some(&execution.morsel.plan));
@@ -407,12 +401,12 @@ impl ScanWorker {
         let root_dt = self
             .planner
             .request
-            .blueprint()
+            .program()
             .root_dtype()
             .unwrap_or_else(|| execution.morsel.plan.dtype());
         let pred_key = CanonicalFingerprint::conjunct_key(
             &base_plan_id,
-            &self.planner.request.blueprint().conjuncts[c_idx].eval,
+            &self.planner.request.program().conjuncts[c_idx].eval,
             root_dt,
         )?;
         let object_rtt_ns = self.resolve_object_rtt_ns(&base_plan_id, Some(&execution.morsel.plan));
@@ -522,7 +516,10 @@ impl ScanWorker {
                         .saturating_mul(1_000_000)
                         .checked_div(prev_len)
                         .unwrap_or(0);
-                    self.shared.bindings.ewma.record(c_idx, 0, 100, sel_ppm);
+                    self.registration
+                        .bindings
+                        .ewma
+                        .record(c_idx, 0, 100, sel_ppm);
                     if next_rows.is_empty() {
                         let row_range = execution.morsel.delivery_row_range();
                         let result_cache = execution.pending_result_cache.take();
@@ -531,7 +528,7 @@ impl ScanWorker {
                         if let Some(rc) = result_cache {
                             self.maybe_enqueue_empty_result_cache(rc);
                         }
-                        self.shared.output.mark_pruned(row_range);
+                        self.registration.output.mark_pruned(row_range);
                         return Ok(());
                     }
                     if next_rows.len() < prev_len {
@@ -564,7 +561,7 @@ impl ScanWorker {
     // A result key covers every measure for the entire selection. A typed
     // null is a partial state, but an absent slot leaves work to do.
     fn is_complete_aggregate_result(&self, partials: &[Option<Scalar>]) -> bool {
-        partials.len() == self.planner.request.blueprint().aggregates().len()
+        partials.len() == self.planner.request.program().aggregates().len()
             && partials.iter().all(Option::is_some)
     }
 
@@ -573,11 +570,12 @@ impl ScanWorker {
         position: &SourcePosition,
         bytes: ByteBuffer,
     ) -> VortexResult<bool> {
-        let requests = self.planner.request.blueprint().aggregates();
+        let requests = self.planner.request.program().aggregates();
         let Some(dtypes) = ScanAggState::expected_partial_dtypes(requests) else {
             return Ok(false);
         };
-        let Ok(partials) = decode_aggregate_partials(bytes, &dtypes, self.shared.request.session())
+        let Ok(partials) =
+            decode_aggregate_partials(bytes, &dtypes, self.registration.request.session())
         else {
             return Ok(false);
         };
@@ -601,18 +599,18 @@ impl ScanWorker {
         position: &SourcePosition,
         bytes: ByteBuffer,
     ) -> VortexResult<bool> {
-        if self.planner.request.blueprint().is_aggregate() {
+        if self.planner.request.program().is_aggregate() {
             if !self.try_fold_cached_aggregate(&position.at_row(row_range.start), bytes)? {
                 return Ok(false);
             }
-            self.shared.output.mark_pruned(row_range);
+            self.registration.output.mark_pruned(row_range);
             return Ok(true);
         }
 
-        let Some(expected_dt) = self.planner.request.blueprint().expected_output_dtype() else {
+        let Some(expected_dt) = self.planner.request.program().expected_output_dtype() else {
             return Ok(false);
         };
-        let Ok(arr) = decode_array(bytes, &expected_dt, self.shared.request.session()) else {
+        let Ok(arr) = decode_array(bytes, &expected_dt, self.registration.request.session()) else {
             return Ok(false);
         };
         self.stage_folded_batch(row_range, arr)?;
@@ -671,7 +669,7 @@ impl ScanWorker {
         };
         let _ = kv.maybe_enqueue_write(&candidate, || CacheWritePayload::Array {
             array: arr.clone(),
-            session: self.shared.request.session().clone(),
+            session: self.registration.request.session().clone(),
         });
     }
 
@@ -682,7 +680,7 @@ impl ScanWorker {
         };
         match meta.key.namespace {
             CacheNamespace::AggregatePartial => {
-                let reqs = self.planner.request.blueprint().aggregates();
+                let reqs = self.planner.request.program().aggregates();
                 let Ok(empty_state) = ScanAggState::try_new(reqs) else {
                     return;
                 };
@@ -692,7 +690,7 @@ impl ScanWorker {
                 self.maybe_enqueue_agg_partials_cache(meta, partials, 0);
             }
             CacheNamespace::ScanResult => {
-                let empty_arr = match self.planner.request.blueprint().expected_output_dtype() {
+                let empty_arr = match self.planner.request.program().expected_output_dtype() {
                     Some(dt) => match &dt {
                         vortex_array::dtype::DType::Struct(sf, nullability) => {
                             let mut cols = Vec::with_capacity(sf.nfields());
@@ -756,7 +754,7 @@ impl ScanWorker {
         }
         let payload = CacheWritePayload::AggregatePartials {
             partials,
-            session: self.shared.request.session().clone(),
+            session: self.registration.request.session().clone(),
         };
         let candidate = CacheStoreCandidate {
             namespace: CacheNamespace::AggregatePartial,

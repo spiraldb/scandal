@@ -51,9 +51,9 @@ impl ParquetFile {
     }
 
     fn builder(&self, object: ObjectId, request: &ExpansionRequest) -> ParquetPlanBuilder {
-        let (needs, tuning) = (request.needs(), request.tuning());
-        let one_zone = tuning.zone_aggregation || needs.ordered.is_some();
-        let skip_runtime_zones = needs.dynamic_zone_cols.is_empty()
+        let (requirements, hints) = (request.requirements(), request.hints());
+        let one_zone = hints.zone_aggregation || requirements.ordered.is_some();
+        let skip_runtime_zones = requirements.dynamic_zone_cols.is_empty()
             && !one_zone
             && request.allows_open_pruning()
             && !request.is_scalar_aggregate();
@@ -61,31 +61,31 @@ impl ParquetFile {
             .with_membership_leaves(self.membership_leaves(request))
             .with_probe_counters(request.index_probes().cloned())
             .with_projected_cols(self.open_cols(request))
-            .with_expected_workers(tuning.expected_workers)
+            .with_expected_workers(hints.expected_workers)
             .with_dict_pushdown_cols(dict_pushdown_cols(
                 request.open_conjuncts(),
-                &tuning.dict_cols,
+                &hints.dict_cols,
             ))
-            .with_dynamic_zone_cols(needs.dynamic_zone_cols.clone())
+            .with_dynamic_zone_cols(requirements.dynamic_zone_cols.clone())
             .with_skip_runtime_zone_index(skip_runtime_zones)
             .with_file_len(self.file_len)
             .with_file_deletes(request.deletes().cloned());
-        if let Some(ordered) = needs.ordered {
+        if let Some(ordered) = requirements.ordered {
             builder = if ordered.fine_zones {
                 builder.with_sorted_key_col(ordered.column)
             } else {
                 builder.with_target_morsel_rows(None)
             };
-        } else if tuning.random_access
+        } else if hints.random_access
             || (request.ranks_dynamic_zones() && self.metadata.num_row_groups() <= 1)
         {
             // Page-sized morsels: the smallest units a zone order or a row lookup addresses.
             builder = builder.with_target_morsel_rows(Some(1));
         } else if one_zone {
             builder = builder.with_target_morsel_rows(None);
-        } else if let Some(rows) = tuning.target_morsel_rows {
+        } else if let Some(rows) = hints.target_morsel_rows {
             builder = builder.with_target_morsel_rows(Some(rows));
-        } else if tuning.coarse_morsels {
+        } else if hints.coarse_morsels {
             builder = builder.with_target_morsel_rows(None);
         }
         builder
@@ -94,7 +94,7 @@ impl ParquetFile {
     /// The projected columns plus every column the needs ask zone evidence on.
     pub(super) fn open_cols(&self, request: &ExpansionRequest) -> ColMask {
         let total = request.physical_columns();
-        let zone_cols = &request.needs().dynamic_zone_cols;
+        let zone_cols = &request.requirements().dynamic_zone_cols;
         if zone_cols.is_empty() {
             return total;
         }
@@ -121,7 +121,7 @@ impl ParquetFile {
     /// independent of permission to compact rows while opening the file.
     fn membership_leaves(&self, request: &ExpansionRequest) -> Vec<usize> {
         let dynamic = request
-            .needs()
+            .requirements()
             .dynamic_zone_cols
             .iter()
             .filter_map(|&field| ParquetBloomStore::leaf(&self.schema_map, field));
@@ -197,7 +197,7 @@ impl ParquetFile {
             (self.zones_outside(&open_rgs), 0)
         };
         let fold_zones =
-            prune && request.tuning().zone_aggregation && !request.requires_field_tables();
+            prune && request.hints().zone_aggregation && !request.requires_field_tables();
         // Page cuts remain useful to the worker even when the file's
         // physical coordinates must survive lowering unchanged.
         let builder = if fold_zones || (!prune && predicates.is_empty()) {
@@ -274,7 +274,7 @@ impl ParquetFile {
     /// Prefer newly read page indexes, falling back to the resident ones
     /// only for a plan of every row group in file order.
     fn file_zones(&self, request: &ExpansionRequest, planned: Option<Self>) -> Option<Self> {
-        if request.needs().finest_zones.is_empty() {
+        if request.requirements().finest_zones.is_empty() {
             return None;
         }
         Some(planned.unwrap_or_else(|| self.clone()))

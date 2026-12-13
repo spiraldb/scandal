@@ -27,8 +27,8 @@ fn bare_handle_and_workers_can_retire_in_either_order() -> VortexResult<()> {
             left.dtype().clone(),
             vec![left, progress::payload(&io, "right")],
         );
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
-        let scan = Scan::builder_with_scheduler(plan, spec, io.clone(), OrderMode::Unordered)?
+        let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
+        let scan = Scan::builder_with_scheduler(plan, request, io.clone(), OrderMode::Unordered)?
             .with_expected_workers(2)
             .start();
         let mut workers = [scan.worker(), scan.worker()];

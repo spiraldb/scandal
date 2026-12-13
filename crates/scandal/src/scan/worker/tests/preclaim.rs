@@ -156,7 +156,7 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
             DynamicExpressionOptions::new(source.filter.clone()),
             [col("k").bind(&dtype)?],
         )?;
-        let blueprint = Blueprint::compile(
+        let program = ScanProgram::compile(
             &dtype,
             Some(predicate),
             ColMask::from_indices(vec![FieldId(0)]),
@@ -164,7 +164,7 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
         .with_skip_unselective_dynamic(false);
         let scan = Scan::builder(
             plan,
-            ScanSpec::new(Arc::new(blueprint)),
+            ScanRequest::from(Arc::new(program)),
             OrderMode::RowOrdered,
         )?
         .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
@@ -231,15 +231,19 @@ fn reverse_update_rechecks_physical_spans_before_opening_uneven_children() -> Vo
         [col("k").bind(&dtype)?],
     )?;
 
-    let blueprint = Blueprint::compile_emit(
+    let program = ScanProgram::compile_emit(
         Some(predicate),
         Emit::Project(test_row_idx_expr().bind(&dtype)?),
     )
     .with_skip_unselective_dynamic(false);
-    let scan = Scan::builder(plan, ScanSpec::new(Arc::new(blueprint)), OrderMode::Reverse)?
-        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
-        .with_row_idx_offset(1000)
-        .start();
+    let scan = Scan::builder(
+        plan,
+        ScanRequest::from(Arc::new(program)),
+        OrderMode::Reverse,
+    )?
+    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+    .with_row_idx_offset(1000)
+    .start();
     let (batches, stats) = collect_all_batches(&scan)?;
     assert_eq!(*source.opened.lock(), [3, 2, 0]);
     assert_eq!(stats.zones_pruned_dynamic, 1);

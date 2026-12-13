@@ -11,19 +11,22 @@ use super::OutputSegmentBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
+use crate::ScanRequest;
 use crate::cache::ScanKvCache;
-use crate::format::{ExpansionRequest, IndexProbeCounters, KeepOpened, PrunedZones, ScanSpec};
+use crate::format::{ExpansionRequest, FileMetadataSink, IndexProbeCounters, PrunedZones};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{Chunking, Plan};
 use crate::sync::{OrderBuffer, RowLimit};
 
-use super::work::WorkConfig;
-use super::{OrderMode, OutputControl, PriorityOrder, Scan, ScanOptions, ScanShape, Work};
+use super::shared_scan::ExecutionConfig;
+use super::{
+    OrderMode, OutputControl, PriorityOrder, Scan, ScanOptions, ScanTraversal, SharedScan,
+};
 
 /// Choose host resources and execution options before starting a scan.
-/// Each call to [`crate::ScanPlan::builder`] creates an independent builder.
+/// Each call to [`crate::PreparedScan::builder`] creates an independent builder.
 /// A started scan can attach workers but its configuration is fixed.
 ///
 /// ```compile_fail,E0599
@@ -37,34 +40,34 @@ use super::{OrderMode, OutputControl, PriorityOrder, Scan, ScanOptions, ScanShap
 #[derive(Debug)]
 #[must_use = "call start to create a scan"]
 pub struct ScanBuilder {
-    shape: ScanShape,
-    spec: Arc<ScanSpec>,
+    traversal: ScanTraversal,
+    request: Arc<ScanRequest>,
     index_probes: Option<Arc<IndexProbeCounters>>,
     scheduler: Arc<IoScheduler>,
-    keep_opened: Option<Arc<dyn KeepOpened>>,
-    config: WorkConfig,
+    file_metadata_sink: Option<Arc<dyn FileMetadataSink>>,
+    execution_config: ExecutionConfig,
 }
 
-/// A single execution with its session, snapshot, traversal and merge laws
-/// fixed. Output validation precedes frontier publication.
+/// One execution with a session, traversal and merge laws. The planner
+/// captures predicates on demand. Output validation precedes publication.
 #[must_use = "start the bound execution"]
-struct BoundScan {
-    shape: ScanShape,
+struct ExecutionInputs {
+    traversal: ScanTraversal,
     request: Arc<ExpansionRequest>,
     scheduler: Arc<IoScheduler>,
-    config: WorkConfig,
+    execution_config: ExecutionConfig,
 }
 
 impl Scan {
     /// Configure a direct scan with a default scheduler.
     pub fn builder(
         plan: Arc<Plan>,
-        spec: ScanSpec,
+        request: ScanRequest,
         order_mode: OrderMode,
     ) -> VortexResult<ScanBuilder> {
         Self::builder_with_scheduler(
             plan,
-            spec,
+            request,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
             order_mode,
         )
@@ -73,31 +76,35 @@ impl Scan {
     /// Validate a direct input before opening any file or publishing work.
     pub fn builder_with_scheduler(
         plan: Arc<Plan>,
-        mut spec: ScanSpec,
+        mut request: ScanRequest,
         scheduler: Arc<IoScheduler>,
         order_mode: OrderMode,
     ) -> VortexResult<ScanBuilder> {
-        spec.validate_root(&plan, order_mode)?;
+        request.validate_root(&plan, order_mode)?;
         Ok(ScanBuilder::new(
-            ScanShape::new(plan, order_mode),
-            Arc::new(spec),
+            ScanTraversal::new(plan, order_mode),
+            Arc::new(request),
             scheduler,
         ))
     }
 }
 
 impl ScanBuilder {
-    pub(super) fn new(shape: ScanShape, spec: Arc<ScanSpec>, scheduler: Arc<IoScheduler>) -> Self {
-        let workers = spec.tuning.expected_workers;
+    pub(super) fn new(
+        traversal: ScanTraversal,
+        request: Arc<ScanRequest>,
+        scheduler: Arc<IoScheduler>,
+    ) -> Self {
+        let workers = request.hints.expected_workers;
         Self {
-            shape,
-            spec,
+            traversal,
+            request,
             scheduler,
-            keep_opened: None,
+            file_metadata_sink: None,
             index_probes: None,
-            config: WorkConfig {
+            execution_config: ExecutionConfig {
                 options: ScanOptions::new().with_expected_workers(workers),
-                ..WorkConfig::default()
+                ..ExecutionConfig::default()
             },
         }
     }
@@ -105,7 +112,7 @@ impl ScanBuilder {
     /// Offer an index over the root's physical row coordinates. Unplaced
     /// partitions remain scannable without using the index.
     pub fn with_root_index(mut self, index: Arc<dyn crate::plan::RootIndex>) -> Self {
-        self.config.root_index = Some(index);
+        self.execution_config.root_index = Some(index);
         self
     }
 
@@ -117,38 +124,38 @@ impl ScanBuilder {
 
     /// Prefer promising files and zones for unordered Top-K scans.
     pub fn with_priority_order(mut self, order: PriorityOrder) -> Self {
-        self.shape.priority_order = Some(order);
+        self.traversal.priority_order = Some(order);
         self
     }
 
     /// Limit emitted rows. Reductions retain their full input.
     pub const fn with_row_limit(mut self, limit: u64) -> Self {
-        self.shape.requested_limit = Some(limit);
+        self.traversal.requested_limit = Some(limit);
         self
     }
 
     /// Override the session used by workers and Arrow host streams.
     pub fn with_session(mut self, session: VortexSession) -> Self {
-        self.config.session = Some(session);
+        self.execution_config.session = Some(session);
         self
     }
 
     /// Bind physical objects on demand to the host serving this execution.
     /// The binding applies to both fresh opens and plans built from cached metadata.
     pub fn with_object_binding(mut self, binding: Arc<dyn ObjectBinding>) -> Self {
-        self.config.object_binding = Some(binding);
+        self.execution_config.object_binding = Some(binding);
         self
     }
 
     /// Cache opened file metadata in the host for this execution.
-    pub fn with_keep_opened(mut self, cache: Arc<dyn KeepOpened>) -> Self {
-        self.keep_opened = Some(cache);
+    pub fn with_file_metadata_sink(mut self, cache: Arc<dyn FileMetadataSink>) -> Self {
+        self.file_metadata_sink = Some(cache);
         self
     }
 
     /// Share learned predicate costs across scans.
     pub fn with_ewma(mut self, ewma: Arc<ConjunctEwmaTable>) -> Self {
-        self.config.ewma = Some(ewma);
+        self.execution_config.ewma = Some(ewma);
         self
     }
 
@@ -159,56 +166,57 @@ impl ScanBuilder {
         mut self,
         sink: impl Fn(EvidenceEvent) + Send + Sync + 'static,
     ) -> Self {
-        self.config.observer = Some(Observer::new(sink));
+        self.execution_config.observer = Some(Observer::new(sink));
         self
     }
 
     /// Replace the entire options bundle, including any earlier individual overrides.
     pub fn with_options(mut self, options: ScanOptions) -> Self {
-        self.config.options = options;
+        self.execution_config.options = options;
         self
     }
 
     /// Tune the options inherited from the host without replacing unrelated
     /// settings such as caches or the expected number of workers.
     pub fn map_options(mut self, update: impl FnOnce(ScanOptions) -> ScanOptions) -> Self {
-        self.config.options = update(self.config.options);
+        self.execution_config.options = update(self.execution_config.options);
         self
     }
 
     /// Add a global base offset to row-index projections.
     pub const fn with_row_idx_offset(mut self, offset: u64) -> Self {
-        self.config.options.row_idx_offset = offset;
+        self.execution_config.options.row_idx_offset = offset;
         self
     }
 
     /// Share cached predicates, results and aggregate partials.
     pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
-        self.config.options.kv_cache = Some(kv_cache);
+        self.execution_config.options.kv_cache = Some(kv_cache);
         self
     }
 
     /// Configure the late-materialization cost model.
     pub const fn with_late_mat_gate(mut self, gate: LateMatCostGate) -> Self {
-        self.config.options.late_mat_gate = gate;
+        self.execution_config.options.late_mat_gate = gate;
         self
     }
 
     /// Override the late-materialization mode without changing cost parameters.
     pub const fn with_late_materialization_mode(mut self, mode: LateMaterializationMode) -> Self {
-        self.config.options.late_mat_gate = self.config.options.late_mat_gate.with_mode(mode);
+        self.execution_config.options.late_mat_gate =
+            self.execution_config.options.late_mat_gate.with_mode(mode);
         self
     }
 
     /// Configure output batch sizes.
     pub const fn with_chunking(mut self, chunking: Chunking) -> Self {
-        self.config.options.chunking = chunking;
+        self.execution_config.options.chunking = chunking;
         self
     }
 
     /// Hint how many workers will share the execution budget.
     pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
-        self.config.options.expected_workers = expected_workers;
+        self.execution_config.options.expected_workers = expected_workers;
         self
     }
 
@@ -251,74 +259,78 @@ impl ScanBuilder {
     }
 
     /// Resolve traversal and reduction contracts on the original root.
-    fn bind(self) -> BoundScan {
+    fn bind(self) -> ExecutionInputs {
         let Self {
-            mut shape,
-            spec,
+            mut traversal,
+            request,
             scheduler,
-            keep_opened,
-            mut config,
+            file_metadata_sink,
+            mut execution_config,
             index_probes,
         } = self;
-        config.options.expected_workers = config.options.expected_workers.max(1);
-        config.options.max_concurrent_lazy_scouts =
-            config.options.max_concurrent_lazy_scouts.max(1);
-        config.options.max_scan_lazy_scouts = config.options.max_scan_lazy_scouts.max(1);
+        execution_config.options.expected_workers =
+            execution_config.options.expected_workers.max(1);
+        execution_config.options.max_concurrent_lazy_scouts =
+            execution_config.options.max_concurrent_lazy_scouts.max(1);
+        execution_config.options.max_scan_lazy_scouts =
+            execution_config.options.max_scan_lazy_scouts.max(1);
 
-        let session = config
+        let session = execution_config
             .session
             .take()
             .unwrap_or_else(|| crate::scan::worker::WORKER_SESSION.clone());
-        let mut spec = Arc::unwrap_or_clone(spec);
-        spec.tuning.expected_workers = config.options.expected_workers;
-        let mut bindings = spec.for_execution(&session);
-        bindings.keep_opened = keep_opened;
+        let mut request = Arc::unwrap_or_clone(request);
+        request.hints.expected_workers = execution_config.options.expected_workers;
+        let mut bindings = request.for_execution(&session);
+        bindings.file_metadata_sink = file_metadata_sink;
         bindings.index_probes = index_probes;
         bindings.pruned = Some(Arc::new(PrunedZones::default()));
 
         // Only legal preferences may reach either the format or the
         // frontier. Changing the order of partials can change overflow or
         // which value a First accumulator sees.
-        bindings.bind_reduction(&shape.root);
-        let reduction = bindings.blueprint().is_reduction();
-        if shape.order_mode != OrderMode::Unordered || (reduction && !bindings.can_reorder_all()) {
-            shape.priority_order = None;
+        bindings.bind_reduction(&traversal.root);
+        let reduction = bindings.program().is_reduction();
+        if traversal.order_mode != OrderMode::Unordered
+            || (reduction && !bindings.can_reorder_all())
+        {
+            traversal.priority_order = None;
             bindings.clear_zone_order();
-        } else if shape.priority_order.is_some() {
+        } else if traversal.priority_order.is_some() {
             // An explicitly bound expression takes precedence over a column hint.
             bindings.clear_zone_order();
-        } else if let Some(hint) = bindings.tuning().zone_order {
-            shape.priority_order = PriorityOrder::bind(shape.root.dtype(), hint);
-            if shape.priority_order.is_none() {
+        } else if let Some(hint) = bindings.hints().zone_order {
+            traversal.priority_order = PriorityOrder::bind(traversal.root.dtype(), hint);
+            if traversal.priority_order.is_none() {
                 bindings.clear_zone_order();
             }
         }
 
-        BoundScan {
-            shape,
+        ExecutionInputs {
+            traversal,
             request: Arc::new(bindings),
             scheduler,
-            config,
+            execution_config,
         }
     }
 }
 
-impl BoundScan {
+impl ExecutionInputs {
     fn start_segmented_output(
         self,
         physical_row_counts: impl DoubleEndedIterator<Item = u64>,
     ) -> VortexResult<Scan> {
         vortex_ensure!(
-            self.shape.requested_limit.is_none()
-                && !self.request.blueprint().is_reduction()
-                && !self.request.blueprint().is_unnest(),
+            self.traversal.requested_limit.is_none()
+                && !self.request.program().is_reduction()
+                && !self.request.program().is_unnest(),
             "output segments require a projection without a scan-level limit"
         );
         vortex_ensure!(
-            self.shape.order_mode.requires_order_buffer(),
+            self.traversal.order_mode.requires_order_buffer(),
             "output segments require ordered delivery"
         );
-        let total = self.shape.root.require_row_count("output segments")?;
+        let total = self.traversal.root.require_row_count("output segments")?;
         let mut end = 0u64;
         let mut add = |rows: u64| {
             vortex_ensure!(rows != 0, "empty physical output segment");
@@ -331,7 +343,7 @@ impl BoundScan {
             );
             Ok(end)
         };
-        let delivery_row_ends: Vec<u64> = if self.shape.order_mode == OrderMode::Reverse {
+        let delivery_row_ends: Vec<u64> = if self.traversal.order_mode == OrderMode::Reverse {
             physical_row_counts
                 .rev()
                 .map(&mut add)
@@ -351,7 +363,7 @@ impl BoundScan {
     /// Publish mergeable partial states in windows of at most the supplied size.
     fn start_partials(self, max_input_rows: NonZeroUsize) -> VortexResult<Scan> {
         vortex_ensure!(
-            self.shape.order_mode == OrderMode::Unordered,
+            self.traversal.order_mode == OrderMode::Unordered,
             "Streamed partials require unordered delivery"
         );
         let partials = PartialWindow::bind(&self.request, max_input_rows)?;
@@ -364,37 +376,43 @@ impl BoundScan {
         partials: Option<Arc<PartialWindow>>,
     ) -> Scan {
         let Self {
-            shape,
+            traversal,
             request,
             scheduler,
-            mut config,
+            mut execution_config,
         } = self;
-        let reduction = request.blueprint().is_reduction();
-        let file_limit = config.options.max_scan_lazy_scouts;
-        let output = OutputControl::new(&shape, reduction, &scheduler, delivery_row_ends);
-        let frontier = shape.frontier(&request, config.root_index.take(), &output, file_limit);
-        let mut work = Work::configured(frontier, request, scheduler, output, config);
-        work.partials = partials;
-        if !reduction && shape.requested_limit == Some(0) && shape.root.row_count() > 0 {
-            work.telemetry.mark_cancelled_early();
+        let reduction = request.program().is_reduction();
+        let file_limit = execution_config.options.max_scan_lazy_scouts;
+        let output = OutputControl::new(&traversal, reduction, &scheduler, delivery_row_ends);
+        let frontier = traversal.frontier(
+            &request,
+            execution_config.root_index.take(),
+            &output,
+            file_limit,
+        );
+        let mut shared_scan =
+            SharedScan::configured(frontier, request, scheduler, output, execution_config);
+        shared_scan.partials = partials;
+        if !reduction && traversal.requested_limit == Some(0) && traversal.root.row_count() > 0 {
+            shared_scan.telemetry.mark_cancelled_early();
         }
         Scan {
-            shape,
-            work: Arc::new(work),
+            traversal,
+            shared_scan: Arc::new(shared_scan),
         }
     }
 }
 
 impl OutputControl {
     fn new(
-        shape: &ScanShape,
+        traversal: &ScanTraversal,
         is_reduction: bool,
         scheduler: &IoScheduler,
         delivery_row_ends: Option<Arc<[u64]>>,
     ) -> Self {
-        let total_rows = shape.root.row_count();
-        let order_mode = shape.order_mode;
-        let requested_limit = shape.requested_limit;
+        let total_rows = traversal.root.row_count();
+        let order_mode = traversal.order_mode;
+        let requested_limit = traversal.requested_limit;
         if is_reduction {
             return Self::Unordered {
                 limit: None,

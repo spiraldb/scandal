@@ -36,7 +36,7 @@ use vortex_array::dtype::{DType, FieldPath};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use crate::compile::Blueprint;
+use crate::compile::ScanProgram;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId};
 use crate::sync::Waiter;
@@ -224,7 +224,7 @@ pub(crate) struct ComputeSnapshot {
 
 /// Clone one handle per dispatch, keeping immutable bindings separate from live generations.
 pub(crate) struct ComputeBindings {
-    pub(crate) blueprint: Arc<Blueprint>,
+    pub(crate) program: Arc<ScanProgram>,
     pub(crate) ewma: Arc<ConjunctEwmaTable>,
     pub(crate) dictionaries: DictionaryCache,
     pub(crate) row_idx_offset: u64,
@@ -257,7 +257,7 @@ impl ComputeSnapshot {
     #[inline]
     pub(crate) fn has_unsatisfied_conjuncts(&self, sat: &[ConjunctSatisfaction]) -> bool {
         self.bindings
-            .blueprint
+            .program
             .residuals(sat)
             .snapshot(self.conjunct_dyn_gens.as_deref().unwrap_or_default())
             .any_remaining()

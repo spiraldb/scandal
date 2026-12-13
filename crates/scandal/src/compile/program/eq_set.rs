@@ -154,9 +154,9 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::EqSet;
-    use crate::compile::{Blueprint, CompiledConjunct, ZoneStats};
+    use crate::ScanRequest;
+    use crate::compile::{CompiledConjunct, ScanProgram, ZoneStats};
     use crate::format::LayoutDemand;
-    use crate::format::ScanSpec;
     use crate::io::{MetadataCache, ObjectIdentity};
     use crate::plan::{
         EvidenceCost, IndexEvidence, IoCx, LazyLayout, LazyNode, Plan, PreparedIndex,
@@ -281,7 +281,7 @@ mod tests {
         assert_eq!(empty.dtype(), &dt);
         assert!(empty.cache_identity().is_none());
 
-        let q = ScanSpec::new(Arc::new(Blueprint::project_all(&dt, None)))
+        let q = ScanRequest::new(None, crate::plan::Emit::project_all(&dt))
             .for_expansion(crate::compile::EvidenceEvaluator::default_session())
             .demand_for(&dt);
         assert!(q.compaction_allowed());
@@ -339,14 +339,14 @@ mod tests {
         let pred = or(eq(col("id"), lit(7i32)), eq(col("id"), lit(9i32)))
             .bind(&dt)
             .unwrap();
-        let bp = Blueprint::compile(&dt, Some(pred), crate::plan::ColMask::all()).unwrap();
+        let program = ScanProgram::compile(&dt, Some(pred), crate::plan::ColMask::all()).unwrap();
         let prep_calls = Arc::new(AtomicUsize::new(0));
         let eval_calls = Arc::new(AtomicUsize::new(0));
         let src = PrepEvidence {
             prep_calls: Arc::clone(&prep_calls),
             eval_calls,
         };
-        let prepared = src.prepare_index(&bp.conjuncts[0]);
+        let prepared = src.prepare_index(&program.conjuncts[0]);
         assert!(prepared.is_some());
         assert_eq!(prep_calls.load(Ordering::Relaxed), 1);
     }
@@ -385,14 +385,14 @@ mod tests {
     fn lazy_node_prune_hook_decides_before_expand() {
         let dt = test_schema();
         let node = PrunableLazy(dt.clone());
-        let empty_q = ScanSpec::new(Arc::new(Blueprint::project_all(&dt, None)))
+        let empty_q = ScanRequest::new(None, crate::plan::Emit::project_all(&dt))
             .for_expansion(crate::compile::EvidenceEvaluator::default_session())
             .demand_for(&dt);
         assert_eq!(node.prune(&empty_q), PruneDecision::MayMatch);
-        let filtered_q = ScanSpec::new(Arc::new(Blueprint::project_all(
-            &dt,
+        let filtered_q = ScanRequest::new(
             Some(eq(col("id"), lit(1i32)).bind(&dt).unwrap()),
-        )))
+            crate::plan::Emit::project_all(&dt),
+        )
         .for_expansion(crate::compile::EvidenceEvaluator::default_session())
         .demand_for(&dt);
         assert_eq!(node.prune(&filtered_q), PruneDecision::CannotMatch);

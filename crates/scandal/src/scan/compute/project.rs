@@ -23,7 +23,7 @@ use vortex_expr::traversal::{NodeExt, Transformed};
 use vortex_functions::list_transform::ListTransform;
 use vortex_functions::select::{FieldSelection, Select};
 
-use crate::compile::{Blueprint, DictPushdownCompiler, apply_bound_rebound, rebind_bound_expr};
+use crate::compile::{DictPushdownCompiler, ScanProgram, apply_bound_rebound, rebind_bound_expr};
 use crate::plan::{ColMask, Emit, Field, FieldId, Plan, ReadBuffers, RowSet};
 use crate::scan::agg::AggregateBatch;
 use crate::scan::group_by::eval_group_by_chunk;
@@ -44,14 +44,14 @@ fn decode_output_columns(
     columns: &ColMask,
 ) -> VortexResult<ArrayRef> {
     // An aggregate owing only cardinality skips even struct validity.
-    if columns.is_empty() && snapshot.bindings.blueprint.is_aggregate() {
+    if columns.is_empty() && snapshot.bindings.program.is_aggregate() {
         return rows_only(rows);
     }
     let plan = &execution.morsel.plan;
     if !columns.is_empty()
         && (peel_dict_plan(plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
         && let Some(cached) = execution.decode_cache.col_cache.get_or_materialize(
-            snapshot.bindings.blueprint.slot_for_field_id(FieldId(0)),
+            snapshot.bindings.program.slot_for_field_id(FieldId(0)),
             rows,
         )?
     {
@@ -69,8 +69,8 @@ pub(crate) fn decode_morsel(
     let residual = snapshot.needs_residual_filter(execution);
     let live_rows_orig = execution.morsel.live_rows.clone();
 
-    if snapshot.bindings.blueprint.is_aggregate() {
-        let bp = &snapshot.bindings.blueprint;
+    if snapshot.bindings.program.is_aggregate() {
+        let program = &snapshot.bindings.program;
         let position = execution
             .morsel
             .subtree_context
@@ -103,8 +103,8 @@ pub(crate) fn decode_morsel(
             ));
         }
         let count_only = inputs.is_none()
-            && bp.masks.agg_cols.is_empty()
-            && bp.aggregates().iter().all(|r| r.is_row_count());
+            && program.masks.agg_cols.is_empty()
+            && program.aggregates().iter().all(|r| r.is_row_count());
         if !residual && count_only {
             return Ok(DecodedOutput::AggregateRows(rows.len()));
         }
@@ -116,7 +116,7 @@ pub(crate) fn decode_morsel(
                 buffers,
                 inputs
                     .as_ref()
-                    .map_or(&bp.masks.total_cols, |inputs| &inputs.columns),
+                    .map_or(&program.masks.total_cols, |inputs| &inputs.columns),
                 exec_ctx,
             )?
         } else {
@@ -126,7 +126,7 @@ pub(crate) fn decode_morsel(
                 buffers,
                 exec_ctx,
                 &rows,
-                &bp.masks.agg_cols,
+                &program.masks.agg_cols,
             )?
         };
         if residual
@@ -158,7 +158,7 @@ pub(crate) fn decode_morsel(
         return Ok(DecodedOutput::AggregateBatch(output, position));
     }
 
-    let masks = &snapshot.bindings.blueprint.masks;
+    let masks = &snapshot.bindings.program.masks;
     let mut decoded = if residual {
         decode_plan_with_cols(
             execution,
@@ -192,7 +192,7 @@ pub(crate) fn decode_morsel(
         return Ok(DecodedOutput::Empty);
     }
 
-    match snapshot.bindings.blueprint.emit().clone() {
+    match snapshot.bindings.program.emit().clone() {
         Emit::Project(proj_expr) => {
             let arr = if is_direct_projection(&proj_expr, decoded.dtype()) {
                 decoded
@@ -206,7 +206,7 @@ pub(crate) fn decode_morsel(
                 }
                 let row_ids_arr = PrimitiveArray::from_iter(row_ids).into_array();
                 let rebound = rebind_bound_expr(&proj_expr, decoded.dtype())?;
-                let applied = if snapshot.bindings.blueprint.has_dict_projection_pushdown() {
+                let applied = if snapshot.bindings.program.has_dict_projection_pushdown() {
                     eval_expr_with_dict_pushdown(
                         &rebound,
                         &decoded,
@@ -218,7 +218,7 @@ pub(crate) fn decode_morsel(
                     apply_bound_with_row_idx(&rebound, &decoded, &row_ids_arr)?
                 };
                 execute_projected_array(applied, exec_ctx)?
-            } else if snapshot.bindings.blueprint.has_dict_projection_pushdown() {
+            } else if snapshot.bindings.program.has_dict_projection_pushdown() {
                 let rebound = rebind_bound_expr(&proj_expr, decoded.dtype())?;
                 let applied =
                     eval_expr_with_dict_pushdown(&rebound, &decoded, None, snapshot, exec_ctx)?;
@@ -474,7 +474,7 @@ fn try_resolve_dict_target(
 fn subtree_has_dict_pushdown(node: &BoundExpression, decoded: &ArrayRef) -> bool {
     if let Some((target_arr, col_expr)) = try_resolve_dict_target(node, decoded)
         && let Some(dict) = target_arr.as_opt::<Dict>()
-        && Blueprint::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable())
+        && ScanProgram::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable())
     {
         return true;
     }
@@ -492,7 +492,7 @@ pub(crate) fn eval_expr_with_dict_pushdown(
 ) -> VortexResult<ArrayRef> {
     if let Some((target_arr, col_expr)) = try_resolve_dict_target(node, decoded)
         && let Some(dict) = target_arr.as_opt::<Dict>()
-        && Blueprint::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable())
+        && ScanProgram::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable())
     {
         let mut eval_values = snapshot.bindings.dictionaries.values.eval_or_insert_with(
             dict.values(),

@@ -7,7 +7,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_err};
 
 use super::{ExpansionRequest, OpenPredicates};
-use crate::compile::QueryMasks;
+use crate::compile::ScanMasks;
 use crate::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, SchemaProjection};
 
 impl ExpansionRequest {
@@ -73,10 +73,11 @@ impl ExpansionRequest {
     #[must_use]
     pub fn physical_columns(&self) -> ColMask {
         match &self.demand {
-            Some(demand) => {
-                QueryMasks::masks_to_col_mask(demand.field_masks(), self.spec.table_dtype.as_ref())
-            }
-            _ => self.spec.blueprint.masks().total_cols.clone(),
+            Some(demand) => ScanMasks::masks_to_col_mask(
+                demand.field_masks(),
+                self.request.table_dtype.as_ref(),
+            ),
+            _ => self.request.program.masks().total_cols.clone(),
         }
     }
 
@@ -88,18 +89,18 @@ impl ExpansionRequest {
     ) -> VortexResult<Self> {
         let demand = self.demand_for(table);
         let mut child = self.clone();
-        child.spec.require_field_tables = true;
+        child.require_field_tables = true;
         let ids = |columns: &mut Vec<FieldId>| {
             *columns = columns
                 .iter()
                 .filter_map(|&id| projection.physical_column(id))
                 .collect();
         };
-        let needs = &mut child.spec.needs;
-        ids(&mut needs.dynamic_zone_cols);
-        ids(&mut needs.finest_zones);
-        ids(&mut child.spec.tuning.dict_cols);
-        if let Some(order) = &mut needs.ordered {
+        let requirements = &mut child.request.requirements;
+        ids(&mut requirements.dynamic_zone_cols);
+        ids(&mut requirements.finest_zones);
+        ids(&mut child.request.hints.dict_cols);
+        if let Some(order) = &mut requirements.ordered {
             if let Some(id) = projection.physical_column(order.column) {
                 order.column = id;
             } else if table
@@ -107,36 +108,38 @@ impl ExpansionRequest {
                 .is_some_and(|fields| order.column.0 < fields.nfields())
             {
                 // A synthesized NULL column is already sorted in any direction.
-                needs.ordered = None;
+                requirements.ordered = None;
             } else {
                 return Err(vortex_err!("ordered column is outside the table schema"));
             }
         }
-        child.spec.tuning.zone_order = child.spec.tuning.zone_order.and_then(|mut hint| {
+        child.request.hints.zone_order = child.request.hints.zone_order.and_then(|mut hint| {
             hint.column = projection.physical_column(hint.column)?;
             Some(hint)
         });
         // A sorted probe uses zones before opening their data. Keep
         // the same coordinate system across both steps.
-        let preserve_positions = !self.allows_open_pruning() || !needs.finest_zones.is_empty();
+        let preserve_positions =
+            !self.allows_open_pruning() || !requirements.finest_zones.is_empty();
         // The parent still owns the residuals, active row domain and output.
         // Keep file-relative deletes attached until the format consumes them.
         let mut inputs = projection.input_demand(&demand, self.allows_open_pruning());
         if preserve_positions {
-            child.spec.needs.row_address = true;
+            child.request.requirements.row_address = true;
             inputs = inputs.preserve_positions();
         }
         child.open = Some(Arc::new(OpenPredicates::for_file(self, file, &inputs)));
         child.demand = Some(Arc::new(inputs));
-        child.spec.table_dtype = Some(file.clone());
+        child.request.table_dtype = Some(file.clone());
         Ok(child)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::compile::{Blueprint, EvidenceEvaluator};
-    use crate::format::{ScanNeeds, ScanSpec, ScanTuning};
+    use crate::ScanRequest;
+    use crate::compile::{EvidenceEvaluator, ScanProgram};
+    use crate::format::{LayoutHints, LayoutRequirements};
     use crate::plan::{
         ColMask, CompareOperator, FieldId, PredicateId, SchemaProjection, col, dynamic, lit, lt,
     };
@@ -170,17 +173,21 @@ mod tests {
         )
         .bind(&table)?;
         let fixed = lt(col("a"), lit(42_i64)).bind(&table)?;
-        let bp = Arc::new(Blueprint::project_all(&table, Some(and(fixed, live))));
-        let live_slot = bp.dyn_updates().iter().position(Option::is_some).unwrap();
-        let request = ScanSpec::new(bp)
-            .with_needs(ScanNeeds {
+        let program = Arc::new(ScanProgram::project_all(&table, Some(and(fixed, live))));
+        let live_slot = program
+            .dyn_updates()
+            .iter()
+            .position(Option::is_some)
+            .unwrap();
+        let request = ScanRequest::from(program)
+            .with_requirements(LayoutRequirements {
                 dynamic_zone_cols: vec![FieldId(1)],
                 finest_zones: vec![FieldId(0)],
-                ..ScanNeeds::default()
+                ..LayoutRequirements::default()
             })
-            .with_tuning(ScanTuning {
+            .with_hints(LayoutHints {
                 dict_cols: vec![FieldId(1)],
-                ..ScanTuning::default()
+                ..LayoutHints::default()
             });
         let session = EvidenceEvaluator::default_session();
         let expansion = request.for_expansion(session);
@@ -190,9 +197,9 @@ mod tests {
             (&request.for_expansion(session), 5_i64),
         ] {
             let child = source.physical_request(&table, &file, &projection)?;
-            assert_eq!(child.needs().dynamic_zone_cols, [FieldId(0)]);
-            assert_eq!(child.needs().finest_zones, [FieldId(1)]);
-            assert_eq!(child.tuning().dict_cols, [FieldId(0)]);
+            assert_eq!(child.requirements().dynamic_zone_cols, [FieldId(0)]);
+            assert_eq!(child.requirements().finest_zones, [FieldId(1)]);
+            assert_eq!(child.hints().dict_cols, [FieldId(0)]);
             assert!(child.requires_positions());
             let demand = child.demand_for(&file);
             let expected = lt(col("b"), lit(threshold)).bind(&file)?;
@@ -239,14 +246,14 @@ mod tests {
         )
         .bind(&table)?;
         let fixed = lt(col("a"), lit(42_i64)).bind(&table)?;
-        let bp = Blueprint::compile(
+        let program = ScanProgram::compile(
             &table,
             Some(and(fixed, live)),
             ColMask::from_indices(vec![FieldId(1)]),
         )?;
-        assert!(bp.dyn_updates()[1].is_some());
-        let expansion =
-            ScanSpec::new(Arc::new(bp)).for_expansion(EvidenceEvaluator::default_session());
+        assert!(program.dyn_updates()[1].is_some());
+        let expansion = ScanRequest::from(Arc::new(program))
+            .for_expansion(EvidenceEvaluator::default_session());
         let child = expansion.physical_request(&table, &file, &projection)?;
         let demand = child.demand_for(&file);
         assert_eq!(demand.row_predicates().len(), 1);

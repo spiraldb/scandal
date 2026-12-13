@@ -47,11 +47,11 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure};
 
+use scandal::ScanRequest;
 use scandal::compile::{
-    Blueprint, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
-    ZoneStats,
+    DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
+    ScanProgram, ZoneStats,
 };
-use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -505,14 +505,14 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     let pred = eq(col("dt"), lit("2025-01-01")).bind(&struct_dt)?;
 
     // Subtest A: `SELECT payload FROM t WHERE dt = '2025-01-01'`
-    let bp_proj = Arc::new(Blueprint::compile(
+    let program_proj = Arc::new(ScanProgram::compile(
         &struct_dt,
         Some(pred.clone()),
         ColMask::from_indices(vec![FieldId(1)]),
     )?);
     let scan_proj = Scan::open_with_scheduler(
         Arc::clone(&root_plan),
-        ScanSpec::new(bp_proj),
+        ScanRequest::from(program_proj),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     )?;
@@ -549,13 +549,13 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     // Subtest B: `SELECT COUNT(*) FROM t WHERE dt = '2025-01-01'` -> 0 payload I/O on BOTH partitions!
     payload_reads_a.store(0, Ordering::Relaxed);
     payload_reads_b.store(0, Ordering::Relaxed);
-    let bp_cnt = Arc::new(Blueprint::compile_aggregates(
+    let program_cnt = Arc::new(ScanProgram::compile_aggregates(
         Some(pred),
         vec![AggRequest::row_count()],
     ));
     let scan_cnt = Scan::open_with_scheduler(
         root_plan,
-        ScanSpec::new(bp_cnt),
+        ScanRequest::from(program_cnt),
         scheduler,
         OrderMode::Unordered,
     )?;
@@ -809,7 +809,7 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
         is_null(col("nickname")),
     )
     .bind(&table_dtype)?;
-    let bp = Arc::new(Blueprint::compile(
+    let request = ScanRequest::project_columns(
         &table_dtype,
         Some(pred),
         ColMask::from_indices(vec![
@@ -819,14 +819,9 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
             FieldId(3),
             FieldId(4),
         ]),
-    )?);
-
-    let scan = Scan::open_with_scheduler(
-        root_plan,
-        ScanSpec::new(bp),
-        scheduler,
-        OrderMode::RowOrdered,
     )?;
+
+    let scan = Scan::open_with_scheduler(root_plan, request, scheduler, OrderMode::RowOrdered)?;
     let (batches, pruned) = drive_scan_with_mem_io(&scan, 4)?;
     assert_eq!(
         pruned, 2,
@@ -1177,17 +1172,12 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
     );
 
     let root_plan = plan_concat(vec![m0, m1, m2, m3], schema_dt.clone());
-    let bp = Arc::new(Blueprint::compile(
+    let request = ScanRequest::project_columns(
         &schema_dt,
         Some(pred),
         ColMask::from_indices(vec![FieldId(2)]),
-    )?);
-    let scan = Scan::open_with_scheduler(
-        root_plan,
-        ScanSpec::new(bp),
-        scheduler,
-        OrderMode::RowOrdered,
     )?;
+    let scan = Scan::open_with_scheduler(root_plan, request, scheduler, OrderMode::RowOrdered)?;
     let (batches, pruned) = drive_scan_with_mem_io(&scan, 2)?;
 
     assert_eq!(pruned, 1, "Morsel 0 must be pruned by falsify proof");
@@ -1372,7 +1362,7 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
         like(col("p_type"), lit("%BRASS")),
     )
     .bind(&schema_dt)?;
-    // `Blueprint::compile` splits top-level `AND`, so also verify a single-conjunct `OR` / `LIKE` on `p_type`:
+    // `ScanProgram::compile` splits top-level `AND`, so also verify a single-conjunct `OR` / `LIKE` on `p_type`:
     let promo_and_brass_single = and(
         like(col("p_type"), lit("PROMO%")),
         like(col("p_type"), lit("%BRASS")),
@@ -1450,22 +1440,17 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
     );
 
     let full_pred = scandal::plan::bound::and(composed_dict, net_gt_1000);
-    let bp = Arc::new(Blueprint::compile(
+    let request = ScanRequest::project_columns(
         &schema_dt,
         Some(full_pred),
         ColMask::from_indices(vec![FieldId(3)]),
-    )?);
+    )?;
 
     let root_plan = plan_concat(
         vec![plan_struct(m_a_ft, 4), plan_struct(m_b_ft, 5)],
         schema_dt,
     );
-    let scan = Scan::open_with_scheduler(
-        root_plan,
-        ScanSpec::new(bp),
-        scheduler,
-        OrderMode::RowOrdered,
-    )?;
+    let scan = Scan::open_with_scheduler(root_plan, request, scheduler, OrderMode::RowOrdered)?;
     let (batches, _) = drive_scan_with_mem_io(&scan, 2)?;
 
     assert_eq!(m_a_vals_reads.load(Ordering::Relaxed), 1);

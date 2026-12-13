@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
-use scandal::compile::Blueprint;
+use scandal::ScanRequest;
 use scandal::format::{
-    Directory, ExpansionRequest, FileCatalog, FileFormat, FileSchema, Layout, ScanSpec,
+    Directory, ExpansionRequest, FileCatalog, FileFormat, FileSchemaPolicy, Layout,
 };
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{
@@ -202,7 +202,7 @@ fn dynamic_filter_preserves_bounded_footer_overlap_on_both_hosts() -> VortexResu
                 let layout = Layout::from_catalog(
                     ID.clone(),
                     Arc::<Catalog>::clone(&catalog),
-                    FileSchema::Exact,
+                    FileSchemaPolicy::Exact,
                 );
                 let predicate = if is_dynamic {
                     dynamic(
@@ -215,10 +215,13 @@ fn dynamic_filter_preserves_bounded_footer_overlap_on_both_hosts() -> VortexResu
                 } else {
                     eq(root(), lit(3_u64))
                 };
-                let blueprint = Blueprint::project_all(&ID, Some(predicate.bind(&ID)?));
+                let request = ScanRequest::new(
+                    Some(predicate.bind(&ID)?),
+                    scandal::plan::Emit::project_all(&ID),
+                );
                 let scan = Scan::builder_with_scheduler(
                     Arc::clone(layout.root()),
-                    ScanSpec::new(Arc::new(blueprint)),
+                    request,
                     Arc::clone(&io),
                     OrderMode::Unordered,
                 )?
@@ -275,21 +278,21 @@ fn filter_limit(
     } else {
         eq(root(), lit(3_u64))
     };
-    let blueprint = Blueprint::project_all(&ID, Some(predicate.bind(&ID)?));
-    Ok(Scan::builder_with_scheduler(
-        plan,
-        ScanSpec::new(Arc::new(blueprint)),
-        io,
-        OrderMode::Unordered,
-    )?
-    .with_options(
-        ScanOptions::new()
-            .with_expected_workers(1)
-            .with_max_concurrent_lazy_scouts(4)
-            .with_max_scan_lazy_scouts(4),
+    let request = ScanRequest::new(
+        Some(predicate.bind(&ID)?),
+        scandal::plan::Emit::project_all(&ID),
+    );
+    Ok(
+        Scan::builder_with_scheduler(plan, request, io, OrderMode::Unordered)?
+            .with_options(
+                ScanOptions::new()
+                    .with_expected_workers(1)
+                    .with_max_concurrent_lazy_scouts(4)
+                    .with_max_scan_lazy_scouts(4),
+            )
+            .with_row_limit(1)
+            .start(),
     )
-    .with_row_limit(1)
-    .start())
 }
 
 const PAYLOAD_BYTES: u32 = 32 * 1024;

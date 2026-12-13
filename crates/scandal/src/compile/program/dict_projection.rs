@@ -1,4 +1,4 @@
-//! Negative-cost `Plan::Dict` projection pushdown analysis for [`Blueprint`].
+//! Negative-cost `Plan::Dict` projection pushdown analysis for [`ScanProgram`].
 
 use rustc_hash::FxHashSet;
 use vortex_array::dtype::{DType, PType};
@@ -11,13 +11,13 @@ use vortex_functions::is_negative_cost;
 use vortex_functions::select::{FieldSelection, Select};
 
 use crate::compile::dict_pushdown::DictPushdownCompiler;
-use crate::compile::mask::QueryMasks;
+use crate::compile::mask::ScanMasks;
 use crate::compile::stats_expr::CompiledConjunct;
 use crate::plan::{Emit, Field, FieldId, FieldMask, FieldMaskOps, FieldPath};
 
-use super::Blueprint;
+use super::ScanProgram;
 
-impl Blueprint {
+impl ScanProgram {
     /// Returns `true` if `Plan::Dict` `values` for top-level `field` should be eagerly
     /// canonicalized via `CanonicalSlots` (i.e. `false` when `field` is only consumed via
     /// negative-cost safe pushdown projection subexpressions such as `byte_length`).
@@ -36,7 +36,7 @@ impl Blueprint {
         !self.dict_pushdown_only_paths.contains(path)
     }
 
-    /// Returns `true` if any column or nested path in this blueprint skips eager `Dict::values`
+    /// Returns `true` if any column or nested path in this program skips eager `Dict::values`
     /// canonicalization in favor of pushdown projection evaluation.
     #[inline]
     #[must_use]
@@ -123,7 +123,7 @@ impl Blueprint {
         }
         for conj in conjuncts {
             if conj.single_path_expr.is_none() {
-                for mask in QueryMasks::referenced_field_masks(&conj.eval) {
+                for mask in ScanMasks::referenced_field_masks(&conj.eval) {
                     match mask {
                         FieldMask::All => {
                             Self::mark_non_pushable_subtree(

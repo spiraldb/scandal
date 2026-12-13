@@ -2,7 +2,7 @@
 //! every partial for a contributing zone has been accounted for.
 
 use super::*;
-use crate::compile::blueprint::MergeLaw;
+use crate::compile::program::MergeLaw;
 use crate::plan::SumBounds;
 use crate::scan::group_by::build_zone_folded_group_batch;
 use crate::scan::planner::fold::{
@@ -25,7 +25,7 @@ impl ScanWorker {
         requests: &[AggRequest],
         mask: &ZoneSelection,
     ) -> VortexResult<Option<Columns>> {
-        let mut io = IoCx::new(&self.shared.io_scope, &mut self.io_session);
+        let mut io = IoCx::new(&self.registration.io_scope, &mut self.io_session);
         let mut task = source.eval_aggregates(requests, mask, &mut io);
         let Poll::Ready(result) = task.as_mut().poll(&mut Context::from_waker(Waker::noop()))
         else {
@@ -81,15 +81,15 @@ impl ScanWorker {
         bounds: &ZoneBounds,
         decision: &PruningResult,
     ) -> VortexResult<Option<Reduction>> {
-        let bp = self.planner.request.blueprint();
+        let program = self.planner.request.program();
         let data = &subtree.plan;
         let selected = subtree.selection.is_some();
-        if !bp.is_reduction() || source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
+        if !program.is_reduction() || source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
             return Ok(None);
         }
-        let bp = Arc::clone(bp);
-        let group = GroupRequest::new(&bp);
-        if (group.is_none() && !bp.is_aggregate()) || !data.preserves_physical_rows() {
+        let program = Arc::clone(program);
+        let group = GroupRequest::new(&program);
+        if (group.is_none() && !program.is_aggregate()) || !data.preserves_physical_rows() {
             return Ok(None);
         }
         let Some(fold) = ZoneFold::selected(bounds, data.row_count(), &decision.candidate_rows)
@@ -109,7 +109,7 @@ impl ScanWorker {
             return Ok(None);
         }
         let live_count = decision.live_zones.count() as u64;
-        let requests = bp.aggregates();
+        let requests = program.aggregates();
         let demand = &mut subtree.subtree_context.aggregates;
         let mut reduction = None;
         let mut folded_count = 0;
@@ -119,7 +119,7 @@ impl ScanWorker {
                     .reduction
                     .window()
                     .is_none_or(|window| window.permits(slot, Some(decision.candidate_rows.len())))
-                && bp.can_fold_slot(slot)
+                && program.can_fold_slot(slot)
                 && (self.planner.request.can_reorder_slot(slot)
                     || (demand.needs_whole(slot) && !(selected || decision.restricted)))
         });
@@ -240,8 +240,8 @@ impl ScanWorker {
         residual_filter: bool,
     ) -> VortexResult<bool> {
         let morsel = &execution.morsel;
-        let bp = Arc::clone(self.planner.request.blueprint());
-        let requests = bp.aggregates();
+        let program = Arc::clone(self.planner.request.program());
+        let requests = program.aggregates();
         let inherited = &morsel.subtree_context.aggregates;
         if requests.is_empty() || morsel.live_rows.is_empty() {
             return Ok(false);
@@ -255,7 +255,7 @@ impl ScanWorker {
                         .reduction
                         .window()
                         .is_none_or(|window| window.permits(slot, Some(morsel.live_rows.len())))
-                    && bp.can_fold_slot(slot)
+                    && program.can_fold_slot(slot)
                     && (inherited.needs_whole(slot) || self.planner.request.can_reorder_slot(slot))
             })?
             .filter(|f| !f.batches.is_empty())
@@ -355,8 +355,8 @@ impl ScanWorker {
         &mut self,
         execution: &mut MorselExecution,
     ) -> VortexResult<bool> {
-        let bp = Arc::clone(self.planner.request.blueprint());
-        let Some(group) = GroupRequest::new(&bp) else {
+        let program = Arc::clone(self.planner.request.program());
+        let Some(group) = GroupRequest::new(&program) else {
             return Ok(false);
         };
         let morsel = &execution.morsel;
