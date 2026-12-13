@@ -209,7 +209,7 @@ impl Worker {
         }
         if offer.profile.is_high_latency() {
             offer.independent_work =
-                self.shared.scheduler.has_live_io() || self.deque.summary().ready_count > 0;
+                self.shared.scheduler.has_live_io() || self.shared.deque.summary().ready_count > 0;
         }
         offer
     }

@@ -34,8 +34,7 @@ use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId,
     IntegerSum, NumericalAggregateOpts, SumWidth, TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
-use scandal::scan::Scan;
-use scandal_tokio::{SharedScanLease, StreamLease};
+use scandal::scan::ScanParticipant;
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::expr::BoundExpression;
@@ -425,24 +424,23 @@ impl SharedAggCounters {
 }
 
 struct SharedAggScanState {
+    participant: ScanParticipant,
     io: TableIo,
-    scan: Arc<Scan>,
-    lease: StreamLease,
     counters: Arc<SharedAggCounters>,
 }
 
 impl RunState for SharedAggScanState {
     fn is_exhausted(&self) -> bool {
-        self.scan.is_exhausted()
+        self.participant.scan().is_exhausted()
     }
 
     fn cancel(&self) {
-        self.scan.cancel();
+        self.participant.scan().cancel();
     }
 
     fn finish(&self) {
         let metrics = self.io.metrics();
-        let telemetry = self.scan.telemetry();
+        let telemetry = self.participant.scan().telemetry();
         self.counters.record(ScandalAggTelemetry {
             physical_gets: metrics.physical_gets,
             bytes_transferred: metrics.bytes_read,
@@ -602,15 +600,9 @@ impl ScandalAggExec {
         } else {
             builder.start()
         });
-        // Keep pump interest between workers. The execution owns cancellation.
-        let mut lease = SharedScanLease::new(Arc::clone(&scan))
-            .with_pump(Arc::clone(&opened.io.pump))
-            .acquire();
-        lease.mark_completed_cleanly();
         Ok(SharedAggScanState {
+            participant: scan.participate(),
             io: opened.io,
-            scan,
-            lease,
             counters,
         })
     }
@@ -789,8 +781,9 @@ impl ExecutionPlan for ScandalAggExec {
                 // Once collected from the worker, the partial belongs to this ticket until delivery.
                 ticket.require_completion();
                 let mut state = shared
-                    .lease
-                    .drive_partial()
+                    .io
+                    .pump
+                    .drive_aggregate(Arc::clone(shared.participant.scan()))
                     .await
                     .map_err(|err| ticket.fail(vortex_to_df_err(err)))?;
                 ticket.check()?;

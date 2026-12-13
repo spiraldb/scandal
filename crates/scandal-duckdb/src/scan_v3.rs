@@ -16,6 +16,7 @@ use scandal::budget::SegmentBudget;
 use scandal::io::IoLimits;
 use scandal::scan::Scan;
 use scandal::scan::ScanAggState;
+use scandal::scan::ScanParticipant;
 use scandal::scan::Worker;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
@@ -34,7 +35,7 @@ pub struct V3WorkerHandle {
     worker: Worker,
     exec_ctx: ExecutionCtx,
     wait_state: WorkerWaitState,
-    pending_claim: Option<Arc<AtomicUsize>>,
+    pending_claim: Option<PendingClaim>,
 }
 
 /// A per-thread worker handle for [`V3TableScan`] with reusable waker state.
@@ -52,21 +53,31 @@ impl V3TableWorker {
 }
 
 impl V3WorkerHandle {
-    fn mark_claimed(&mut self) {
-        if let Some(pending) = self.pending_claim.take() {
-            pending.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
     /// Takes this worker's accumulated `Emit::Aggregate` state when the scan finishes.
     pub(crate) fn take_agg_state(&mut self) -> VortexResult<ScanAggState> {
         self.worker.take_agg_state()
     }
 }
 
-impl Drop for V3WorkerHandle {
+/// Only the interval between admission and first poll counts against
+/// unclaimed units. The worker registration itself owns the live worker cap.
+struct PendingClaim(Arc<AtomicUsize>);
+
+impl PendingClaim {
+    fn reserve(pending: &Arc<AtomicUsize>, available: usize) -> Option<Self> {
+        pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < available).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Self(Arc::clone(pending)))
+    }
+}
+
+impl Drop for PendingClaim {
     fn drop(&mut self) {
-        self.mark_claimed();
+        let previous = self.0.fetch_sub(1, Ordering::AcqRel);
+        debug_assert_ne!(previous, 0);
     }
 }
 
@@ -104,23 +115,15 @@ pub(crate) fn default_io_limits(is_remote: bool) -> IoLimits {
 /// One file's V3 scan, shared cooperatively across DuckDB worker threads scanning the file and
 /// reading through the query's [`DuckDbIo`] (`FileSystem` + DuckDB async tasks).
 pub(crate) struct V3FileScan {
-    scan: Arc<Scan>,
+    participant: ScanParticipant,
     io: DuckDbIo,
     _registered_object: Option<RegisteredObject>,
     total_rows: u64,
     rows_emitted: AtomicU64,
     initial_unit_hint: usize,
     max_workers: usize,
-    joined_workers: AtomicUsize,
     pending_claimers: Arc<AtomicUsize>,
     scout_expanded: AtomicBool,
-    exhausted: AtomicBool,
-}
-
-impl Drop for V3FileScan {
-    fn drop(&mut self) {
-        self.scan.cancel();
-    }
 }
 
 impl V3FileScan {
@@ -135,31 +138,26 @@ impl V3FileScan {
         let initial_unit_hint = scan.initial_work_units();
         let max_workers = scan.expected_workers();
         Self {
-            scan: Arc::new(scan),
+            participant: Arc::new(scan).participate(),
             io,
             _registered_object: registered_object,
             total_rows,
             rows_emitted: AtomicU64::new(0),
             initial_unit_hint,
             max_workers,
-            joined_workers: AtomicUsize::new(0),
             pending_claimers: Arc::new(AtomicUsize::new(0)),
             scout_expanded: AtomicBool::new(false),
-            exhausted: AtomicBool::new(total_rows == 0),
         }
     }
 
     /// Admit workers against the estimate during discovery, then against
     /// available work less claims that have not yet reached their first poll.
     pub(crate) fn try_join_worker(&self) -> Option<V3WorkerHandle> {
-        if self.exhausted.load(Ordering::Acquire) {
+        let scan = self.participant.scan();
+        if self.total_rows == 0 || scan.is_exhausted() {
             return None;
         }
-        if self.scan.is_exhausted() {
-            self.exhausted.store(true, Ordering::Release);
-            return None;
-        }
-        if self.scan.unclaimed_work() > 1 {
+        if scan.unclaimed_work() > 1 {
             self.scout_expanded.store(true, Ordering::Release);
         }
 
@@ -170,57 +168,23 @@ impl V3FileScan {
             self.initial_unit_hint.min(self.max_workers)
         };
 
-        let mut joined = self.joined_workers.load(Ordering::Acquire);
-        loop {
-            if joined >= worker_cap {
-                return None;
-            }
-            if expanded {
-                let pending = self.pending_claimers.load(Ordering::Acquire);
-                let unclaimed = self.scan.unclaimed_work();
-                if unclaimed <= pending {
-                    if !self.scan.has_unclaimed_work() {
-                        self.exhausted.store(true, Ordering::Release);
-                    }
-                    return None;
-                }
-            }
-            match self.joined_workers.compare_exchange_weak(
-                joined,
-                joined + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(cur) => joined = cur,
-            }
-        }
-
-        self.pending_claimers.fetch_add(1, Ordering::AcqRel);
-        if expanded {
-            let pending = self.pending_claimers.load(Ordering::Acquire);
-            let unclaimed = self.scan.unclaimed_work();
-            if unclaimed < pending {
-                self.pending_claimers.fetch_sub(1, Ordering::AcqRel);
-                self.joined_workers.fetch_sub(1, Ordering::AcqRel);
-                if !self.scan.has_unclaimed_work() {
-                    self.exhausted.store(true, Ordering::Release);
-                }
-                return None;
-            }
-        }
-
+        let available = if expanded {
+            scan.unclaimed_work()
+        } else {
+            worker_cap
+        };
+        let pending = PendingClaim::reserve(&self.pending_claimers, available)?;
         Some(V3WorkerHandle {
-            worker: self.scan.worker(),
-            exec_ctx: ExecutionCtx::new(self.scan.session().clone()),
+            worker: scan.try_worker(worker_cap)?,
+            exec_ctx: ExecutionCtx::new(scan.session().clone()),
             wait_state: WorkerWaitState::default(),
-            pending_claim: Some(Arc::clone(&self.pending_claimers)),
+            pending_claim: Some(pending),
         })
     }
 
     /// Approximate progress percentage for DuckDB's progress bar.
     pub(crate) fn progress(&self) -> f64 {
-        if self.total_rows == 0 || self.exhausted.load(Ordering::Relaxed) {
+        if self.total_rows == 0 || self.participant.scan().is_exhausted() {
             return 100.0;
         }
         let emitted = self
@@ -243,7 +207,7 @@ impl V3FileScan {
             &mut handle.wait_state,
             waiting,
         );
-        handle.mark_claimed();
+        handle.pending_claim = None;
         match &polled {
             Polled::Ready(Some(Ok(array))) => {
                 self.scout_expanded.store(true, Ordering::Release);
@@ -251,7 +215,6 @@ impl V3FileScan {
                     .fetch_add(array.len() as u64, Ordering::Relaxed);
             }
             Polled::Ready(None) => {
-                self.exhausted.store(true, Ordering::Release);
                 release_thread_caches();
             }
             Polled::Ready(Some(Err(_))) | Polled::Blocked(_) => {}
@@ -263,20 +226,13 @@ impl V3FileScan {
 /// One multi-file table scan backed by a single `scandal` [`Scan`] over `Plan::RowSequence` of
 /// lazy per-file nodes, reading metadata and data through DuckDB's [`DuckDbIo`].
 pub(crate) struct V3TableScan {
-    scan: Arc<Scan>,
+    participant: ScanParticipant,
     io: DuckDbIo,
     _registered_objects: Vec<RegisteredObject>,
     initial_units: usize,
     peak_units: AtomicUsize,
     completed_batches: AtomicUsize,
     max_progress_bps: AtomicUsize,
-    exhausted: AtomicBool,
-}
-
-impl Drop for V3TableScan {
-    fn drop(&mut self) {
-        self.scan.cancel();
-    }
 }
 
 impl V3TableScan {
@@ -284,22 +240,21 @@ impl V3TableScan {
     pub(crate) fn new(scan: Scan, registered_objects: Vec<RegisteredObject>, io: DuckDbIo) -> Self {
         let initial_units = scan.initial_work_units().max(1);
         Self {
-            scan: Arc::new(scan),
+            participant: Arc::new(scan).participate(),
             io,
             _registered_objects: registered_objects,
             initial_units,
             peak_units: AtomicUsize::new(initial_units),
             completed_batches: AtomicUsize::new(0),
             max_progress_bps: AtomicUsize::new(0),
-            exhausted: AtomicBool::new(false),
         }
     }
 
     /// Creates a new work-stealing [`V3TableWorker`] attached to this table-wide scan.
     pub(crate) fn worker(&self) -> V3TableWorker {
         V3TableWorker {
-            worker: self.scan.worker(),
-            exec_ctx: ExecutionCtx::new(self.scan.session().clone()),
+            worker: self.participant.scan().worker(),
+            exec_ctx: ExecutionCtx::new(self.participant.scan().session().clone()),
             wait_state: WorkerWaitState::default(),
         }
     }
@@ -317,21 +272,15 @@ impl V3TableScan {
             &mut worker.wait_state,
             waiting,
         );
-        match &polled {
-            Polled::Ready(Some(Ok(_))) => {
-                self.completed_batches.fetch_add(1, Ordering::Relaxed);
-            }
-            Polled::Ready(None) => {
-                self.exhausted.store(true, Ordering::Relaxed);
-            }
-            _ => {}
+        if matches!(&polled, Polled::Ready(Some(Ok(_)))) {
+            self.completed_batches.fetch_add(1, Ordering::Relaxed);
         }
         polled
     }
 
-    /// Lock-free monotonic approximate progress percentage (`0.0..=100.0`).
+    /// Monotonic approximate progress percentage (`0.0..=100.0`).
     pub(crate) fn progress(&self) -> f64 {
-        if self.exhausted.load(Ordering::Relaxed) {
+        if self.participant.scan().is_exhausted() {
             return 100.0;
         }
         let completed = self.completed_batches.load(Ordering::Relaxed);
@@ -514,8 +463,13 @@ mod tests {
         {
             let limited = multi_scan(2);
             assert!(limited.initial_unit_hint > 2);
-            let _first = limited.try_join_worker().unwrap();
+            let first = limited.try_join_worker().unwrap();
             let _second = limited.try_join_worker().unwrap();
+            assert!(limited.try_join_worker().is_none());
+            drop(first);
+            let _replacement = limited
+                .try_join_worker()
+                .expect("unpolled worker returned its slot");
             assert!(limited.try_join_worker().is_none());
         }
 
@@ -787,17 +741,15 @@ mod tests {
             .start(),
         );
         let lazy_v3 = V3FileScan {
-            scan,
+            participant: scan.participate(),
             io: lazy_io,
             _registered_object: Some(registered),
             total_rows: 700_000,
             rows_emitted: AtomicU64::new(0),
             initial_unit_hint: 1,
             max_workers: 4,
-            joined_workers: AtomicUsize::new(0),
             pending_claimers: Arc::new(AtomicUsize::new(0)),
             scout_expanded: AtomicBool::new(false),
-            exhausted: AtomicBool::new(false),
         };
 
         let mut w0 = lazy_v3

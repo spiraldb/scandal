@@ -920,7 +920,7 @@ impl Worker {
         if cap <= 1 {
             return 1;
         }
-        let dq = self.deque.summary();
+        let dq = self.shared.deque.summary();
         let in_flight_slots = self
             .slots
             .len()

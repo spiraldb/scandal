@@ -398,7 +398,7 @@ impl Worker {
         pending: Vec<(usize, EvidencePlan)>,
         mut progress: EvidenceProgress,
     ) -> EvidenceTask {
-        let alternative = Alternative::for_queue(&pending, &self.shared);
+        let alternative = Alternative::for_queue(&pending, &self.shared.run);
         let competing = alternative.clone();
         let scope = alternative.as_ref().map_or_else(
             || Arc::clone(&self.shared.io_scope),

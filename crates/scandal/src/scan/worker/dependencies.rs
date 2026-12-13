@@ -26,7 +26,7 @@ impl Worker {
     /// Inspect scheduling dependencies without advancing the worker or polling a future.
     #[must_use]
     pub fn dependencies(&self) -> WorkerDependencies {
-        let deque = self.deque.summary();
+        let deque = self.shared.deque.summary();
         let mut result = WorkerDependencies {
             read_batch_count: deque.pending_count,
             ready_compute_count: deque.ready_count,

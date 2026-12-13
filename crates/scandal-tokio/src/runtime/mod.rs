@@ -24,7 +24,7 @@ use rustc_hash::FxHashMap;
 
 use crate::SharedIoPump;
 use crate::object_store_driver::ObjectRevision;
-use crate::shared_pump::PartitionLease;
+use crate::shared_pump::PumpActivity;
 use scandal::budget::{S3FifoStats, SegmentBudget};
 use scandal::cache::{CacheWriterGuard, ScanKvCache};
 use scandal::compile::Blueprint;
@@ -56,7 +56,7 @@ pub const DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES: usize = 256 * 1024;
 /// RAII activity guard keeping [`ScanRuntime`]'s shared [`SharedIoPump`] active across
 /// concurrent metadata/footer inspections while sibling scan partitions start and finish.
 pub struct RuntimeIoGuard {
-    _lease: PartitionLease,
+    _lease: PumpActivity,
 }
 
 impl fmt::Debug for RuntimeIoGuard {
@@ -309,7 +309,7 @@ impl ScanRuntime {
     #[must_use]
     pub fn acquire_io_guard(&self) -> RuntimeIoGuard {
         RuntimeIoGuard {
-            _lease: self.pump.acquire_activity(None),
+            _lease: self.pump.acquire_activity(),
         }
     }
 

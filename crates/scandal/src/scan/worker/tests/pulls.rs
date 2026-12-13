@@ -1,4 +1,5 @@
 //! Only a live pull can convert a temporary refusal into a format error.
+mod progress;
 use super::*;
 use crate::scan::{DriveStep, WorkerExecutor};
 use crate::{HostMemoryAccountant, SegmentBudget};
@@ -287,5 +288,65 @@ fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() 
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(decodes.load(Ordering::SeqCst), 0);
     assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResult<()> {
+    // The host ledger and the returned rows are independent oracles. The
+    // original Scan stays live throughout, even after all consumers leave.
+    for resume in [false, true] {
+        for issued in [false, true] {
+            let ceiling = Arc::new(Ceiling(AtomicUsize::new(0), 4));
+            let pool = SegmentBudget::new(16).with_accountant(ceiling.clone());
+            let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool)));
+            let target = ReadTarget::new(
+                io.register(ObjectSpec::nvme("footer", Some(4))),
+                ByteRead::range(0, 4),
+            );
+            let plan = Arc::new(Plan::Lazy(Arc::new(OpenChild(
+                TrackingLeaf::new(PrimitiveArray::from_iter([42_i64]).into_array()).0,
+                target,
+            ))));
+            let spec = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+            let scan = Arc::new(
+                Scan::builder_with_scheduler(plan, spec, io.clone(), OrderMode::Unordered)?.start(),
+            );
+            let pending = scan.participate();
+            let mut owner = scan.try_worker(1).unwrap();
+            assert!(matches!(owner.step()?, Progress::Blocked(_)));
+            assert!(scan.try_worker(1).is_none());
+            let dispatch = || io.issue_reads(None, 1).next().expect("missing footer").1;
+            let ack = issued.then(dispatch);
+            drop(owner);
+            for _ in 0..8 {
+                let mut peer = scan.try_worker(1).expect("capacity returned");
+                assert!(matches!(peer.step()?, Progress::Blocked(_)));
+            }
+            assert_eq!(io.admission().queued_reads, usize::from(!issued));
+            assert_eq!(ceiling.0.load(Ordering::SeqCst), if issued { 4 } else { 0 });
+            let mut replacement = resume.then(|| scan.try_worker(1).unwrap());
+            drop(pending);
+            assert_eq!(scan.is_cancelled(), !resume);
+            let ack = ack.or_else(|| resume.then(dispatch));
+            if let Some(ack) = ack {
+                assert_eq!(ceiling.0.load(Ordering::SeqCst), 4, "early physical refund");
+                ack.complete(Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::zeroed(4)),
+                    None,
+                )));
+            }
+            if let Some(worker) = &mut replacement {
+                assert!(matches!(worker.step()?, Progress::Batch(array) if array.len()==1));
+                assert!(matches!(worker.step()?, Progress::Done));
+            }
+            drop(replacement);
+            assert!(!io.has_pending_io());
+            assert_eq!(io.in_flight_bytes(), 0);
+            assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
+            assert_eq!(scan.admission().active_file_count, 0);
+            assert_eq!(scan.is_cancelled(), !resume);
+        }
+    }
     Ok(())
 }

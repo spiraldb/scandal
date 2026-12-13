@@ -23,7 +23,7 @@ use scandal::compile::Blueprint;
 use scandal::host::VortexReadAtDriver;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::plan::Emit;
-use scandal::scan::{OrderMode, Scan};
+use scandal::scan::{OrderMode, Scan, ScanParticipant};
 use vortex_array::dtype::{DType, FieldPath};
 use vortex_array::stats::{Precision, StatsSet};
 use vortex_array::stream::SendableArrayStream;
@@ -247,15 +247,13 @@ impl VortexV3DataSource {
                 .max(1);
             let total_rows = self.row_count();
             let total_bytes = self.byte_size();
-            let cancel_on_drop = worker_count == 1;
             let partitions: Vec<PartitionRef> = (0..worker_count)
                 .map(|index| {
                     let p: PartitionRef = Box::new(VortexV3SharedPartition {
                         index,
-                        scan: Arc::clone(&scan),
+                        participant: scan.participate(),
                         io_poller: Arc::clone(&io_poller),
                         dtype: output_dtype.clone(),
-                        cancel_on_drop,
                         row_count: if index == 0 {
                             total_rows
                         } else {
@@ -364,10 +362,9 @@ impl DataSourceScan for VortexV3DataSourceScan {
 
 struct VortexV3SharedPartition {
     index: usize,
-    scan: Arc<Scan>,
+    participant: ScanParticipant,
     io_poller: Arc<SharedIoPump>,
     dtype: DType,
-    cancel_on_drop: bool,
     row_count: Precision<u64>,
     byte_size: Precision<u64>,
 }
@@ -390,10 +387,11 @@ impl Partition for VortexV3SharedPartition {
     }
 
     fn execute(self: Box<Self>) -> VortexResult<SendableArrayStream> {
-        Ok(Box::pin(
-            ScanArrayStream::new(self.scan, self.io_poller, self.dtype)
-                .with_cancel_on_drop(self.cancel_on_drop),
-        ))
+        Ok(Box::pin(ScanArrayStream::from_participant(
+            self.participant,
+            self.io_poller,
+            self.dtype,
+        )))
     }
 }
 
@@ -468,8 +466,10 @@ impl Partition for VortexV3OrderedFilePartition {
         }
         let scan = Arc::new(builder.start());
         let io_poller = SharedIoPump::new(Arc::clone(scan.scheduler()), io_driver);
-        Ok(Box::pin(
-            ScanArrayStream::new(scan, io_poller, self.output_dtype).with_cancel_on_drop(true),
-        ))
+        Ok(Box::pin(ScanArrayStream::new(
+            scan,
+            io_poller,
+            self.output_dtype,
+        )))
     }
 }

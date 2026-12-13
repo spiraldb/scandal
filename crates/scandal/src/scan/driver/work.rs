@@ -3,9 +3,10 @@
 //! futures until completion, handoff or drop. The scheduler accounts for I/O
 //! grants and retained bytes through the execution's scope.
 
+use crate::budget::segment_budget::ConsumerTurn;
+use crate::sync::Callbacks;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use vortex_error::VortexError;
 
 use vortex_session::VortexSession;
@@ -40,6 +41,17 @@ enum Stop {
     Failed(VortexError),
 }
 
+/// A suspended compute consumer can still return host memory. The pool
+/// needs only one such promise per run. Bytes remain owned by their actual
+/// buffers, even when closing input revokes the promise.
+pub(in crate::scan) struct DeferredTurn(Mutex<Option<ConsumerTurn>>);
+
+impl std::fmt::Debug for DeferredTurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeferredTurn")
+    }
+}
+
 pub(in crate::scan) struct Work {
     pub(in crate::scan) observer: Option<Arc<Observer>>,
     pub(in crate::scan) partials: Option<Arc<PartialWindow>>,
@@ -50,16 +62,47 @@ pub(in crate::scan) struct Work {
     pub(in crate::scan) bindings: Arc<LeaseBindings>,
     pub(in crate::scan) telemetry: Arc<SharedScanTelemetry>,
     stop: OnceLock<Mutex<Stop>>,
-    pub(in crate::scan) active_workers: AtomicUsize,
+    deferred: Mutex<Weak<DeferredTurn>>,
     pub(in crate::scan) options: ScanOptions,
     pub(in crate::scan) output: OutputControl,
     pub(in crate::scan) request: Arc<ScanRequest>,
 }
 
 impl Work {
+    /// Serialize publication with terminal cleanup. No late handoff can
+    /// install a consumer after the terminal sweep has passed.
+    pub(in crate::scan) fn defer(&self, turn: ConsumerTurn) -> Option<Arc<DeferredTurn>> {
+        let mut deferred = self.deferred.lock();
+        if self.stop.get().is_some() {
+            return None;
+        }
+        if let Some(active) = deferred.upgrade() {
+            return Some(active);
+        }
+        let active = Arc::new(DeferredTurn(Mutex::new(Some(turn))));
+        *deferred = Arc::downgrade(&active);
+        Some(active)
+    }
+
+    fn close_input(&self) {
+        debug_assert!(self.stop.get().is_some());
+        let active = std::mem::take(&mut *self.deferred.lock()).upgrade();
+        if let Some(active) = active {
+            let turn = active.0.lock().take();
+            drop(turn);
+        }
+        self.io_scope.cancel_group();
+        self.bindings.dictionaries.close();
+        self.frontier.cancel();
+        self.steal_pool.notify_all();
+    }
+
     pub(in crate::scan) fn peers(&self) -> usize {
-        self.active_workers
-            .load(Ordering::Relaxed)
+        self.steal_pool
+            .members
+            .read()
+            .deques
+            .len()
             .max(self.options.expected_workers)
             .max(1)
     }
@@ -94,12 +137,8 @@ impl Work {
             if self.output.has_row_limit() && !self.frontier.is_exhausted() {
                 self.telemetry.mark_cancelled_early();
             }
-            // All ordered slices live in the shared buffer. The frontier
-            // holds only unclaimed work and unordered, unclaimed output.
-            self.bindings.dictionaries.close();
-            self.frontier.cancel();
-            self.io_scope.cancel_group();
-            self.steal_pool.notify_all();
+            let _callbacks = Callbacks::enter();
+            self.close_input();
         }
         false
     }
@@ -114,40 +153,46 @@ impl Work {
     }
 
     pub(in crate::scan) fn fail(&self, err: VortexError) -> VortexError {
-        self.stop_delivery(Stop::Failed(err.clone()));
+        if self.record_stop(Stop::Failed(err.clone())) {
+            self.discard();
+        }
         self.failure().unwrap_or(err)
     }
 
     pub(in crate::scan) fn cancel(&self) {
-        self.stop_delivery(Stop::Cancelled);
+        if self.request_cancel() {
+            self.discard();
+        }
     }
 
-    fn stop_delivery(&self, reason: Stop) {
+    pub(super) fn request_cancel(&self) -> bool {
+        self.record_stop(Stop::Cancelled)
+    }
+
+    fn record_stop(&self, reason: Stop) -> bool {
         if let Err(reason) = self.stop.set(Mutex::new(reason))
             && let Some(stop) = self.stop.get()
         {
             let mut current = stop.lock();
             if !matches!(*current, Stop::InputClosed) {
-                return;
+                return false;
             }
             *current = reason.into_inner();
         }
-        self.discard();
+        true
     }
 
     // No lock is held when cleanup calls reentrant wakers or destructors.
-    fn discard(&self) {
+    pub(super) fn discard(&self) {
+        let _callbacks = Callbacks::enter();
         self.telemetry.mark_cancelled_early();
-        self.io_scope.cancel_group();
+        self.close_input();
         if let Some(segments) = self.output.segments() {
             segments.cancel();
         }
         if let Some(ob) = self.output.order_buffer() {
             ob.cancel();
         }
-        self.bindings.dictionaries.close();
-        self.frontier.cancel();
-        self.steal_pool.notify_all();
     }
 
     pub(super) fn configured(
@@ -183,7 +228,7 @@ impl Work {
             }),
             telemetry: Arc::new(SharedScanTelemetry::new()),
             stop: OnceLock::new(),
-            active_workers: AtomicUsize::new(0),
+            deferred: Mutex::default(),
             options,
             output,
             request,

@@ -25,6 +25,9 @@ use super::worker::Worker;
 
 mod builder;
 mod options;
+mod participation;
+pub(super) use participation::Registration;
+pub use participation::ScanParticipant;
 mod plan;
 mod segments;
 pub(in crate::scan) use segments::DeliveryBatch;
@@ -34,7 +37,7 @@ pub use builder::ScanBuilder;
 pub use options::{EvidencePolicy, ScanOptions};
 pub use plan::ScanPlan;
 use plan::ScanShape;
-pub(super) use work::Work;
+pub(super) use work::{DeferredTurn, Work};
 
 mod priority;
 pub use priority::PriorityOrder;
@@ -336,11 +339,19 @@ impl Scan {
     /// Spawns a new `Worker` sharing this scan's `Frontier`, `IoScheduler`, `DynamicFilter`, and `CanonicalSlots`.
     #[must_use]
     pub fn worker(&self) -> Worker {
-        Worker::bind(
-            &self.work,
+        self.try_worker(usize::MAX)
+            .expect("unbounded worker registration")
+    }
+
+    /// Join only if fewer than `cap` workers are still attached. A departing
+    /// worker returns capacity after its pending work is available to peers.
+    #[must_use]
+    pub fn try_worker(&self, cap: usize) -> Option<Worker> {
+        Some(Worker::bind(
+            self.work.register(cap)?,
             self.shape.priority_order.clone(),
             &self.shape.root,
-        )
+        ))
     }
 
     /// Announces prospective [`IoRequest`] targets on this scan's shared [`crate::io::IoScope`] via
@@ -361,7 +372,7 @@ impl Scan {
         if any {
             self.work.io_scope.flush(&mut session);
             // The final worker can retire while the host publishes hints.
-            if self.is_cancelled() || self.work.frontier.is_drained(&self.work.active_workers) {
+            if self.is_cancelled() || self.work.inputs_drained() {
                 self.work.io_scope.clear();
             }
         }
@@ -380,16 +391,6 @@ impl Scan {
         self.work.cancelled()
     }
 
-    fn queued_delivery(&self) -> usize {
-        let Some(buffer) = self.work.output.order_buffer() else {
-            return 0;
-        };
-        let queued = buffer.queued_spans();
-        queued.saturating_add(usize::from(
-            self.work.output.segments().is_some_and(|s| s.has_pending()),
-        ))
-    }
-
     /// Returns `true` while the scan still has unclaimed work units (or expanding scouts /
     /// stealable lookahead slots) for additional host worker threads to claim.
     #[must_use]
@@ -397,7 +398,7 @@ impl Scan {
         !self.is_cancelled()
             && (self.work.steal_pool.total_len() > 0
                 || self.work.frontier.has_unclaimed_work()
-                || self.queued_delivery() > 0)
+                || self.work.queued_delivery() > 0)
     }
 
     /// Returns the number of unclaimed work units currently queued on the scan frontier plus
@@ -411,7 +412,7 @@ impl Scan {
                 .frontier
                 .unclaimed_work()
                 .saturating_add(self.work.steal_pool.total_len())
-                .saturating_add(self.queued_delivery())
+                .saturating_add(self.work.queued_delivery())
         }
     }
 
@@ -424,7 +425,7 @@ impl Scan {
         self.is_cancelled()
             || (self.work.steal_pool.total_len() == 0
                 && self.work.frontier.is_exhausted()
-                && self.queued_delivery() == 0)
+                && self.work.queued_delivery() == 0)
     }
 
     /// Reads counters on demand without adding a clock or a metrics sink to the worker.
@@ -495,5 +496,17 @@ impl Scan {
     #[must_use]
     pub fn plan(&self) -> &Arc<Plan> {
         &self.shape.root
+    }
+}
+
+impl Work {
+    fn queued_delivery(&self) -> usize {
+        let Some(buffer) = self.output.order_buffer() else {
+            return 0;
+        };
+        let queued = buffer.queued_spans();
+        queued.saturating_add(usize::from(
+            self.output.segments().is_some_and(|s| s.has_pending()),
+        ))
     }
 }

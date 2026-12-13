@@ -37,11 +37,12 @@ impl ScandalAggExpr {
 }
 
 struct Partials {
+    // Return the worker before retiring its ticket.
+    active: Option<(ScanArrayStream, ExecutionCtx)>,
     ticket: Partition<SharedAggScanState>,
     aggs: Arc<[ScandalAggExpr]>,
     schema: SchemaRef,
     baseline: BaselineMetrics,
-    active: Option<(ScanArrayStream, ExecutionCtx)>,
 }
 
 impl Partials {
@@ -51,7 +52,7 @@ impl Partials {
             active
         } else {
             let shared = self.ticket.start().await?;
-            let scan = &shared.scan;
+            let scan = shared.participant.scan();
             let dtype = scan.partial_output_dtype().ok_or_else(|| {
                 DataFusionError::Internal("Missing aggregate partial dtype".into())
             })?;

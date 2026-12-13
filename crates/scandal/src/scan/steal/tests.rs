@@ -105,7 +105,7 @@ struct RetireOnWake(Arc<StealPool>);
 impl Wake for RetireOnWake {
     fn wake(self: Arc<Self>) {
         assert!(
-            self.0.deques.try_write().is_some(),
+            self.0.members.try_write().is_some(),
             "worker retirement would deadlock"
         );
         assert_eq!(self.0.total_len(), 0);

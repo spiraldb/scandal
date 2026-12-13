@@ -59,6 +59,9 @@ impl SyncArrayScanner {
     /// Creates a `SyncArrayScanner` with `num_workers` workers sharing `scan`'s frontier and memory budget.
     #[must_use]
     pub fn new(scan: Arc<Scan>, num_workers: usize, io_driver: Arc<dyn HostIoDriver>) -> Self {
+        // Reserve this host's place until its workers have all registered.
+        // Other hosts can still have live or unstarted consumers at Drop.
+        let _participant = scan.participate();
         let n = num_workers.max(1);
         let workers = (0..n)
             .map(|_| WorkerSlot::Active(Box::new(scan.worker())))
@@ -169,14 +172,5 @@ impl SyncArrayScanner {
                 thread::park_timeout(Duration::from_millis(1));
             }
         }
-    }
-}
-
-impl Drop for SyncArrayScanner {
-    fn drop(&mut self) {
-        if !self.workers.is_empty() {
-            self.scan.cancel();
-        }
-        self.workers.clear();
     }
 }

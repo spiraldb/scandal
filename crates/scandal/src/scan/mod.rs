@@ -20,7 +20,7 @@ pub use agg::{ScanAggSlot, ScanAggState};
 pub use compute::{ComputeResult, ComputeWork, DriveStep, InlineExecutor, Step, WorkerExecutor};
 pub use driver::{
     EvidencePolicy, OrderMode, PriorityOrder, Progress, Scan, ScanAdmission, ScanBuilder,
-    ScanOptions, ScanPlan,
+    ScanOptions, ScanParticipant, ScanPlan,
 };
 pub use frontier::{Frontier, Lease, PartitionRun, SatisfactionVec};
 pub use worker::{Worker, WorkerDependencies, WorkerStats};

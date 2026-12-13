@@ -17,7 +17,7 @@ pub(super) const PLANNING_QUANTUM: usize = 128;
 impl Worker {
     pub(super) fn pipeline(&self) -> Pipeline {
         let mut pipeline = Pipeline {
-            work: self.deque.summary(),
+            work: self.shared.deque.summary(),
             ..Pipeline::default()
         };
         let work = &mut pipeline.work;
