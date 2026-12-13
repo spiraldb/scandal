@@ -1,7 +1,8 @@
 //! Physical read completion (`IoScheduler::complete`), Detach-on-Retain slicing, and scope cleanup.
 
+use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use smallvec::{SmallVec, smallvec};
 use vortex_array::buffer::BufferHandle;
@@ -81,8 +82,10 @@ impl IoScheduler {
 
     // Removal is the exactly-once boundary, including a duplicate completion
     // after a cancellation acknowledgement. Never wake a driver under this lock.
-    fn complete_retired(&self, id: PhysicalReadId) {
+    fn complete_retired(&self, id: PhysicalReadId, result: SharedVortexResult<ReadResult>) {
         let reservation = self.retired_reads.lock().remove(&id);
+        // Even an unwanted response owns physical memory until destruction.
+        drop(result);
         if let Some(reservation) = reservation {
             let owner = reservation.release(self);
             self.wake_after_release(owner, None);
@@ -126,17 +129,10 @@ impl IoScheduler {
 
         // Keep `has_pending_io()` true across slicing + completion delivery so no concurrent
         // worker observes `in_flight_reads == 0` before its batch/inbox waiter has been woken.
-        struct CompletingGuard<'a>(&'a AtomicUsize);
-        impl Drop for CompletingGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        self.forming_reads.0.fetch_add(1, Ordering::AcqRel);
-        let _completing = CompletingGuard(&self.forming_reads.0);
+        let _activity = self.activity();
 
         let Some(shard) = self.shard(object_id) else {
-            self.complete_retired(id);
+            self.complete_retired(id, result);
             return;
         };
 
@@ -147,7 +143,7 @@ impl IoScheduler {
             let Some(group) = demand.in_flight.remove(&read_seq) else {
                 if demand.retired {
                     drop(demand);
-                    self.complete_retired(id);
+                    self.complete_retired(id, result);
                 }
                 return;
             };
@@ -183,32 +179,56 @@ impl IoScheduler {
             });
             (group, interest, conflict, short_suffix)
         };
-        let result = if conflict {
-            Err(Arc::new(vortex_err!(
-                "conflicting length for registered object {:?}",
-                object_id
-            )))
-        } else if short_suffix && result.is_ok() {
-            Err(Arc::new(vortex_err!(
-                "short suffix for registered object {:?}",
-                object_id
-            )))
-        } else {
-            result
-        };
+        let mut result = result.and_then(|read| {
+            if len > group.physical_read.len() {
+                Err(Arc::new(vortex_err!(
+                    "read returned more than its admitted range"
+                )))
+            } else if conflict {
+                Err(Arc::new(vortex_err!(
+                    "conflicting length for registered object {:?}",
+                    object_id
+                )))
+            } else if short_suffix {
+                Err(Arc::new(vortex_err!(
+                    "short suffix for registered object {:?}",
+                    object_id
+                )))
+            } else {
+                Ok(read)
+            }
+        });
 
         // A synchronous budget callback may unregister, withdraw, or join.
         // Keep every member visible as InFlight until we take the sinks below.
-        // Refund for cache admission on success. On a transport failure,
-        // retire the wave first so a budget wake cannot dispatch its siblings.
-        let mut reservation = Some(group.reservation);
-        let owner = reservation
-            .take_if(|_| interest.is_some() && result.is_ok())
+        let mut reservation = group.reservation;
+        // A metered host read changes owners without releasing and buying
+        // the same credit again. Even a short suffix retains the full grant.
+        let publication = if let Ok(read) = &mut result
+            && let Some(bytes) = read.bytes.as_host_opt()
+            && !bytes.is_empty()
+            && let Some(permit) = reservation.take_host_permit()
+        {
+            let (buffer, publication) = permit.publish(bytes.clone());
+            read.bytes = BufferHandle::new_host(buffer);
+            Some(publication)
+        } else {
+            None
+        };
+        // Device retention still has a distinct cache grant. Return the
+        // device transfer permit first, preserving its existing contract.
+        let mut pending = Some(reservation);
+        let owner = pending
+            .take_if(|_| !group.placement.is_host() && interest.is_some() && result.is_ok())
             .and_then(|r| r.release(self));
         let mut retention = match (interest, &result) {
-            (Some(interest), Ok(read)) => {
-                Some(interest.acquire(self, group.physical_read, &group.members, &read.bytes))
-            }
+            (Some(interest), Ok(read)) => Some(interest.acquire(
+                self,
+                group.physical_read,
+                &group.members,
+                &read.bytes,
+                publication.is_some(),
+            )),
             _ => None,
         };
         let mut deliveries = Deliveries::default();
@@ -218,7 +238,7 @@ impl IoScheduler {
                 drop(demand);
                 drop(retention);
                 self.wake_after_release(
-                    owner.or_else(|| reservation.and_then(|r| r.release(self))),
+                    owner.or_else(|| pending.and_then(|r| r.release(self))),
                     Some(&shard),
                 );
                 return;
@@ -273,9 +293,10 @@ impl IoScheduler {
             self.cache_transition(&shard, sub_idx, had_cache, demand.has_host_cache());
             self.reconcile(&shard, sub_idx, &demand);
         }
-        let settlement = deliveries.settle(group.physical_read, result);
-        let owner = owner.or_else(|| reservation.and_then(|r| r.release(self)));
+        let settlement = deliveries.settle(self, group.physical_read, result);
+        let owner = owner.or_else(|| pending.and_then(|r| r.release(self)));
         drop(retention);
+        drop(publication);
         settlement.notify(Some(self));
         self.wake_after_release(owner, Some(&shard));
     }
@@ -332,17 +353,57 @@ impl IoScheduler {
     }
 
     pub(super) fn aligned_handle(
+        &self,
         buffer: BufferHandle,
         alignment: Alignment,
     ) -> SharedVortexResult<BufferHandle> {
         if buffer.is_aligned_to(alignment) {
             Ok(buffer)
+        } else if !buffer.is_on_device() {
+            self.delivery_slice(&buffer, 0..buffer.len(), alignment, false)
         } else {
             buffer.ensure_aligned(alignment).map_err(Arc::new)
         }
     }
 
+    // All cache hits and fan-out use the same copy decision. Optional
+    // detachment can fall back to a funded alias. Alignment cannot.
+    pub(super) fn delivery_slice(
+        &self,
+        parent: &BufferHandle,
+        range: Range<usize>,
+        alignment: Alignment,
+        retain: bool,
+    ) -> SharedVortexResult<BufferHandle> {
+        let Some(host) = parent.as_host_opt() else {
+            return Ok(parent.slice(range));
+        };
+        let Some(budget) = self
+            .budget()
+            .filter(|b| b.reserves_host_io() && !range.is_empty())
+        else {
+            return Ok(BufferHandle::new_host(DetachPolicy::slice_host(
+                host, range, alignment, retain,
+            )));
+        };
+        let bytes = &host.as_slice()[range];
+        let grant = if host.alignment() < alignment || !alignment.is_ptr_aligned(bytes.as_ptr()) {
+            Some(budget.reserve_copy(bytes.len()).map_err(Arc::new)?)
+        } else if retain && DetachPolicy::should_detach(bytes.len(), host.len()) {
+            budget.try_reserve_cached_external(bytes.len())
+        } else {
+            None
+        };
+        let buffer = if let Some(permit) = grant {
+            permit.attach(ByteBuffer::copy_from_aligned(bytes, alignment))
+        } else {
+            host.slice_ref_with_alignment(bytes, alignment)
+        };
+        Ok(BufferHandle::new_host(buffer))
+    }
+
     fn slice_member(
+        &self,
         parent: &BufferHandle,
         phys_read: ByteRead,
         member: ByteRead,
@@ -385,16 +446,20 @@ impl IoScheduler {
                 )));
             }
         };
+        if !matches!(usage, SliceUse::Independent) {
+            return self.delivery_slice(
+                parent,
+                range,
+                alignment,
+                matches!(usage, SliceUse::Retained),
+            );
+        }
+        // Independent cache members have acquired a dedicated grant.
         if let Some(host) = parent.as_host_opt() {
-            let buffer = if matches!(usage, SliceUse::Independent) && range.len() < parent_len {
+            let buffer = if range.len() < parent_len {
                 ByteBuffer::copy_from_aligned(&host.as_slice()[range], alignment)
             } else {
-                DetachPolicy::slice_host(
-                    host,
-                    range,
-                    alignment,
-                    matches!(usage, SliceUse::Retained),
-                )
+                DetachPolicy::slice_host(host, range, alignment, false)
             };
             Ok(BufferHandle::new_host(buffer))
         } else {

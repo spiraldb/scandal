@@ -55,7 +55,7 @@ impl DeferredCacheDrops {
 
 pub(super) type ImmediateHit = (
     CompletionSink,
-    SharedVortexResult<(BufferHandle, Alignment)>,
+    SharedVortexResult<(BufferHandle, Alignment, Option<std::ops::Range<usize>>)>,
 );
 
 /// Explicit lifecycle state of a logical [`ByteRead`] entry inside an `ObjectShard` (`AGENTS.md` #3).

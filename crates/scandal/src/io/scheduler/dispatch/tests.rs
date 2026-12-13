@@ -59,7 +59,7 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
         let mut reads = Vec::new();
         assert_eq!(sched.take_reads(1, &mut reads), 0);
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
-        let _replacement_consumer = rx.try_recv().ok();
+        let replacement_consumer = rx.try_recv().ok();
         assert_eq!(sched.admission().queued_reads, usize::from(!retire));
         assert_eq!(host.charged.load(Ordering::Relaxed), 0);
         if !retire {
@@ -72,6 +72,8 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
                     None,
                 )),
             );
+            assert_eq!(host.charged.load(Ordering::Relaxed), 64);
+            drop(replacement_consumer);
             assert_eq!(host.charged.load(Ordering::Relaxed), 0);
         }
         assert_eq!(budget.total_bytes(), 0);

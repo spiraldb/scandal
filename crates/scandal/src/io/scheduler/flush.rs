@@ -7,8 +7,6 @@ use std::sync::atomic::Ordering;
 use smallvec::SmallVec;
 use vortex_error::vortex_err;
 
-use crate::budget::DetachPolicy;
-
 use crate::io::scope::{FetchAdmission, IoScope};
 use crate::io::session::{Destination, IoSession};
 use crate::io::types::{ByteRead, IoIntent, MemoryPlacement, Priority};
@@ -250,7 +248,7 @@ impl IoScheduler {
                                         }
                                         immediate_hits.push((
                                             destination.into_sink(&session.inbox),
-                                            Ok((buf_clone, req_align)),
+                                            Ok((buf_clone, req_align, None)),
                                         ));
                                     }
                                 }
@@ -294,14 +292,9 @@ impl IoScheduler {
                                 }
                                 let buffer = &slab.buffer;
                                 if req.intent.delivers_completion() {
-                                    let detach =
-                                        DetachPolicy::should_detach(range.len(), buffer.len());
-                                    let sliced = DetachPolicy::slice_handle(
-                                        buffer, range, req_align, detach,
-                                    );
                                     immediate_hits.push((
                                         destination.into_sink(&session.inbox),
-                                        Ok((sliced, req_align)),
+                                        Ok((buffer.clone(), req_align, Some(range))),
                                     ));
                                 }
                                 continue;
@@ -364,8 +357,10 @@ impl IoScheduler {
                 // Announcements can raise the demand's alignment without changing
                 // its held handle. Check the actual handle, and copy only after
                 // releasing the shard lock.
-                let res =
-                    res.and_then(|(buffer, alignment)| Self::aligned_handle(buffer, alignment));
+                let res = res.and_then(|(buffer, alignment, range)| match range {
+                    Some(range) => self.delivery_slice(&buffer, range, alignment, true),
+                    None => self.aligned_handle(buffer, alignment),
+                });
                 settlement.queue(session_id, sink, res);
             }
         }

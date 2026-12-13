@@ -161,7 +161,7 @@ impl ReadOffer {
     pub fn unmetered(&self) -> ReadCharge {
         ReadCharge {
             bytes: self.read.len(),
-            _permit: None,
+            permit: None,
         }
     }
 
@@ -174,7 +174,7 @@ impl ReadOffer {
         let granted = |permit: SegmentPermit| {
             Admission::Funded(ReadCharge {
                 bytes: permit.bytes(),
-                _permit: Some(permit),
+                permit: Some(permit),
             })
         };
         if self.members.len() > 1 {
@@ -203,11 +203,24 @@ impl ReadOffer {
         if speculative {
             return Admission::DeclineHint;
         }
-        if placement == MemoryPlacement::Host
-            && budget.external_cached_bytes() > 0
-            && scheduler.reclaim_cached(bytes) > 0
-        {
-            result = budget.acquire_transfer(bytes, placement, Transfer::Required);
+        if placement.is_host() {
+            // Index removal does not imply a refund. A consumer may still
+            // hold the slab. Bound the pass by the original index weight
+            // even if callbacks publish new entries while we reclaim.
+            let mut remaining = scheduler.retained_host_bytes();
+            let mut target = bytes;
+            while remaining != 0 {
+                let removed = scheduler.reclaim_cached(target.min(remaining));
+                if removed == 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(removed);
+                result = budget.acquire_transfer(bytes, placement, Transfer::Required);
+                if let Ok(Some(permit)) = result {
+                    return granted(permit);
+                }
+                target = target.saturating_mul(2);
+            }
         }
         if matches!(result, Ok(None)) {
             result = budget.acquire_transfer(bytes, placement, Transfer::Progress);

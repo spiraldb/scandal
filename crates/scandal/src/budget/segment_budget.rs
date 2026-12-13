@@ -12,7 +12,10 @@ use vortex_error::{VortexError, VortexResult, vortex_err};
 use crate::io::{DeviceId, MemoryPlacement};
 use crate::sync::{WaitQueue, Waiter};
 
+mod backing;
 mod pool;
+
+use backing::HostPool;
 
 use pool::{Claim, Pool};
 
@@ -135,10 +138,8 @@ impl Default for DevicePool {
 }
 
 struct SegmentBudgetInner {
-    host: Pool,
-    accountant: Option<Arc<dyn HostMemoryAccountant>>,
+    host: Arc<HostPool>,
     aux_evictor: RwLock<Option<AuxCacheEvictor>>,
-    reserve_host_io: bool,
     device_pools: Arc<RwLock<FxHashMap<DeviceId, DevicePool>>>,
     pioneers: Mutex<PioneerRegistry>,
     queue: WaitQueue,
@@ -150,7 +151,7 @@ impl SegmentBudgetInner {
             return;
         }
         match placement {
-            MemoryPlacement::Host => self.host.release(bytes, cached, self.accountant.as_deref()),
+            MemoryPlacement::Host => self.host.release(bytes, cached),
             MemoryPlacement::Device(dev) => {
                 if let Some(device) = self.device_pools.read().get(&dev) {
                     device.pool.release(bytes, cached, None);
@@ -158,17 +159,6 @@ impl SegmentBudgetInner {
             }
         }
         let _ = self.queue.notify_all();
-    }
-}
-
-impl Drop for SegmentBudgetInner {
-    fn drop(&mut self) {
-        if let Some(host) = &self.accountant {
-            let rem = self.host.reported();
-            if rem > 0 {
-                host.shrink(rem);
-            }
-        }
     }
 }
 
@@ -180,6 +170,7 @@ impl Drop for SegmentBudgetInner {
 /// still fit the external [`HostMemoryAccountant`] hard ceiling.
 #[derive(Clone)]
 pub struct SegmentBudget {
+    reserve_host_io: bool,
     inner: Arc<SegmentBudgetInner>,
 }
 
@@ -189,7 +180,7 @@ impl fmt::Debug for SegmentBudget {
             .field("capacity_bytes", &self.capacity_bytes())
             .field("in_use_bytes", &self.in_use_bytes())
             .field("cached_bytes", &self.cached_bytes())
-            .field("has_accountant", &self.inner.accountant.is_some())
+            .field("has_accountant", &self.inner.host.accountant.is_some())
             .finish()
     }
 }
@@ -208,11 +199,10 @@ impl SegmentBudget {
     #[must_use]
     pub fn new(capacity_bytes: usize) -> Self {
         Self {
+            reserve_host_io: capacity_bytes < usize::MAX,
             inner: Arc::new(SegmentBudgetInner {
-                host: Pool::new(capacity_bytes),
-                accountant: None,
+                host: HostPool::new(capacity_bytes, None),
                 aux_evictor: RwLock::new(None),
-                reserve_host_io: capacity_bytes < usize::MAX,
                 device_pools: Arc::default(),
                 pioneers: Mutex::new(PioneerRegistry {
                     active: BTreeMap::new(),
@@ -225,18 +215,18 @@ impl SegmentBudget {
     /// Attaches an external [`HostMemoryAccountant`] (e.g. DataFusion's `MemoryPool` adapter) and
     /// enables Reserve-Before-Dispatch for Host physical I/O in `IoScheduler`.
     #[must_use]
-    pub fn with_accountant(mut self, accountant: Arc<dyn HostMemoryAccountant>) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.accountant = Some(accountant);
-            inner.reserve_host_io = true;
+    pub fn with_accountant(self, accountant: Arc<dyn HostMemoryAccountant>) -> Self {
+        if self
+            .accountant()
+            .is_some_and(|current| Arc::ptr_eq(current, &accountant))
+        {
             return self;
         }
         Self {
+            reserve_host_io: true,
             inner: Arc::new(SegmentBudgetInner {
-                host: Pool::new(self.capacity_bytes()),
-                accountant: Some(accountant),
+                host: HostPool::new(self.capacity_bytes(), Some(accountant)),
                 aux_evictor: RwLock::new(self.inner.aux_evictor.read().clone()),
-                reserve_host_io: true,
                 device_pools: Arc::clone(&self.inner.device_pools),
                 pioneers: Mutex::new(PioneerRegistry {
                     active: BTreeMap::new(),
@@ -249,7 +239,7 @@ impl SegmentBudget {
     /// Returns the attached [`HostMemoryAccountant`], if any.
     #[must_use]
     pub fn accountant(&self) -> Option<&Arc<dyn HostMemoryAccountant>> {
-        self.inner.accountant.as_ref()
+        self.inner.host.accountant.as_ref()
     }
 
     /// Registers an auxiliary cache eviction callback (e.g. `ScandalRuntime`'s `S3FifoCache`)
@@ -270,23 +260,10 @@ impl SegmentBudget {
     /// `IoScheduler` (enabled automatically by [`Self::with_accountant`] and `ScandalRuntime`).
     #[must_use]
     pub fn with_host_io_reservation(mut self, enabled: bool) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.reserve_host_io = enabled || inner.accountant.is_some();
-            return self;
-        }
-        Self {
-            inner: Arc::new(SegmentBudgetInner {
-                host: Pool::new(self.capacity_bytes()),
-                accountant: self.inner.accountant.clone(),
-                aux_evictor: RwLock::new(self.inner.aux_evictor.read().clone()),
-                reserve_host_io: enabled || self.inner.accountant.is_some(),
-                device_pools: Arc::clone(&self.inner.device_pools),
-                pioneers: Mutex::new(PioneerRegistry {
-                    active: BTreeMap::new(),
-                }),
-                queue: self.inner.queue.clone(),
-            }),
-        }
+        // Binding policy belongs to this handle. Outstanding claims, pioneer
+        // registrations and wakeups still belong to the original pool.
+        self.reserve_host_io = enabled || self.accountant().is_some();
+        self
     }
 
     /// Returns `true` when `IoScheduler` should reserve `MemoryPlacement::Host` physical reads
@@ -294,40 +271,47 @@ impl SegmentBudget {
     #[inline]
     #[must_use]
     pub fn reserves_host_io(&self) -> bool {
-        self.inner.reserve_host_io
+        self.reserve_host_io
     }
 
     /// Necessary size condition for retaining one speculative host segment.
     /// Admission still checks current charges and the host accountant.
     pub(crate) fn can_cache_segment(&self, bytes: usize) -> bool {
-        self.inner.host.can_cache_segment(bytes)
+        self.inner.host.pool.can_cache_segment(bytes)
     }
 
     /// Configured soft/hard capacity in bytes.
     #[must_use]
     pub fn capacity_bytes(&self) -> usize {
-        self.inner.host.capacity()
+        self.inner.host.pool.capacity()
     }
 
     /// Bytes currently held by active [`SegmentPermit`]s (`in_use_bytes`).
     #[inline]
     #[must_use]
     pub fn in_use_bytes(&self) -> usize {
-        self.inner.host.active()
+        self.inner.host.pool.active()
     }
 
-    /// Bytes retained by external cache permits, including held slices.
+    /// Live backing bytes after publication, including cached segments.
+    /// An exported alias keeps its entire allocation charged after eviction.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.inner.host.pool.cached()
+    }
+
+    /// Historical name for the resident subset of total bytes.
     #[inline]
     #[must_use]
     pub fn cached_bytes(&self) -> usize {
-        self.inner.host.cached()
+        self.resident_bytes()
     }
 
     /// Bytes currently retained via external [`CachedPermit`]s (e.g. `IoScheduler` `EntryState::Held`).
     #[inline]
     #[must_use]
     pub fn external_cached_bytes(&self) -> usize {
-        self.inner.host.cached()
+        self.resident_bytes()
     }
 
     /// Read-only fast check for whether a speculative `Prefetch` of `bytes` fits below the 75% ceiling
@@ -335,7 +319,7 @@ impl SegmentBudget {
     #[inline]
     #[must_use]
     pub fn allows_prefetch(&self, bytes: usize) -> bool {
-        self.total_bytes().saturating_add(bytes) <= self.inner.host.prefetch_ceiling()
+        self.total_bytes().saturating_add(bytes) <= self.inner.host.pool.prefetch_ceiling()
     }
 
     /// Lock-free remaining byte headroom below the 75% Host prefetch ceiling (`R3`).
@@ -344,6 +328,7 @@ impl SegmentBudget {
     pub fn prefetch_headroom_bytes(&self) -> usize {
         self.inner
             .host
+            .pool
             .prefetch_ceiling()
             .saturating_sub(self.total_bytes())
     }
@@ -504,10 +489,10 @@ impl SegmentBudget {
             return Ok(true);
         }
         match placement {
-            MemoryPlacement::Host => self.inner.host.reserve(
+            MemoryPlacement::Host => self.inner.host.pool.reserve(
                 bytes,
                 claim,
-                self.inner.accountant.as_deref(),
+                self.inner.host.accountant.as_deref(),
                 &self.inner.queue,
             ),
             MemoryPlacement::Device(dev) => {
@@ -579,7 +564,7 @@ impl SegmentBudget {
     /// Total tracked raw segment bytes (`in_use_bytes + cached_bytes`).
     #[must_use]
     pub fn total_bytes(&self) -> usize {
-        self.inner.host.total()
+        self.inner.host.pool.total()
     }
 
     /// Registers an active worker/morsel rank in the Pioneer set, returning an RAII [`PioneerGuard`].
@@ -696,6 +681,24 @@ impl SegmentBudget {
     ) -> VortexResult<SegmentPermit> {
         self.try_force_reserve_for(bytes, placement)?;
         Ok(self.permit(bytes, placement))
+    }
+
+    /// A required realignment cannot wait on the allocation it is copying.
+    /// Hold both grants simultaneously and surface a hard refusal.
+    pub(crate) fn reserve_copy(&self, bytes: usize) -> VortexResult<CachedPermit> {
+        let mut attempt = self.reserve(bytes, MemoryPlacement::Host, Claim::Copy);
+        if attempt.is_err() && self.evict_aux_cache(bytes) > 0 {
+            attempt = self.reserve(bytes, MemoryPlacement::Host, Claim::Copy);
+        }
+        match attempt {
+            Ok(true) => Ok(CachedPermit {
+                inner: Arc::clone(&self.inner),
+                bytes,
+                placement: MemoryPlacement::Host,
+            }),
+            Ok(false) => Err(vortex_err!("copy reservation overflow")),
+            Err(denied) => Err(denied.error),
+        }
     }
 
     /// Account external `cached_bytes` retained outside `SegmentCache` (e.g., `IoScheduler` `EntryState::Held`),

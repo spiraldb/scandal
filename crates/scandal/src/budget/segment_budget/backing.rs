@@ -1,0 +1,124 @@
+//! Move the original grant into the byte allocation. Aliases keep the
+//! accounting pool alive without keeping the scheduler or waiters alive.
+
+use std::sync::{Arc, Weak};
+
+use bytes::Bytes;
+use vortex_buffer::ByteBuffer;
+
+use super::{CachedPermit, HostMemoryAccountant, Pool, SegmentBudgetInner, SegmentPermit};
+
+pub(super) struct HostPool {
+    pub(super) pool: Pool,
+    pub(super) accountant: Option<Arc<dyn HostMemoryAccountant>>,
+}
+
+impl HostPool {
+    pub(super) fn new(
+        capacity: usize,
+        accountant: Option<Arc<dyn HostMemoryAccountant>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            pool: Pool::new(capacity),
+            accountant,
+        })
+    }
+
+    pub(super) fn release(&self, bytes: usize, resident: bool) {
+        self.pool
+            .release(bytes, resident, self.accountant.as_deref());
+    }
+}
+
+impl Drop for HostPool {
+    fn drop(&mut self) {
+        if let Some(host) = &self.accountant {
+            let rem = self.pool.reported();
+            if rem > 0 {
+                host.shrink(rem);
+            }
+        }
+    }
+}
+
+// Drop the actual allocation before its charge, including on a foreign
+// thread long after the originating execution has gone away.
+struct Backing {
+    bytes: ByteBuffer,
+    _credit: Credit,
+}
+
+struct Credit {
+    host: Arc<HostPool>,
+    budget: Weak<SegmentBudgetInner>,
+    bytes: usize,
+}
+
+impl Drop for Credit {
+    fn drop(&mut self) {
+        self.host.release(self.bytes, true);
+        if let Some(inner) = self.budget.upgrade() {
+            let _ = inner.queue.notify_all();
+        }
+    }
+}
+
+impl AsRef<[u8]> for Backing {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl Backing {
+    fn attach(bytes: ByteBuffer, inner: &Arc<SegmentBudgetInner>, charge: usize) -> ByteBuffer {
+        debug_assert!(!bytes.is_empty() && bytes.len() <= charge);
+        let alignment = bytes.alignment();
+        let owner = Self {
+            bytes,
+            _credit: Credit {
+                host: Arc::clone(&inner.host),
+                budget: Arc::downgrade(inner),
+                bytes: charge,
+            },
+        };
+        ByteBuffer::from_bytes_aligned(Bytes::from_owner(owner), alignment)
+    }
+}
+
+/// Hold one alias until fan-out has settled all failures. A synchronous
+/// consumer can drop every other alias before completion returns.
+#[must_use]
+pub(crate) struct Publication {
+    pin: Option<ByteBuffer>,
+    inner: Arc<SegmentBudgetInner>,
+    bytes: usize,
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        self.inner.host.pool.publish(self.bytes);
+        drop(self.pin.take());
+        let _ = self.inner.queue.notify_all();
+    }
+}
+
+impl SegmentPermit {
+    pub(crate) fn publish(mut self, bytes: ByteBuffer) -> (ByteBuffer, Publication) {
+        debug_assert!(self.placement.is_host());
+        let charge = std::mem::take(&mut self.bytes);
+        let buffer = Backing::attach(bytes, &self.inner, charge);
+        let publication = Publication {
+            pin: Some(buffer.clone()),
+            inner: Arc::clone(&self.inner),
+            bytes: charge,
+        };
+        (buffer, publication)
+    }
+}
+
+impl CachedPermit {
+    pub(crate) fn attach(mut self, bytes: ByteBuffer) -> ByteBuffer {
+        debug_assert!(self.placement.is_host());
+        Backing::attach(bytes, &self.inner, std::mem::take(&mut self.bytes))
+    }
+}

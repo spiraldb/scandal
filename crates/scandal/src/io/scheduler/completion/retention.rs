@@ -87,7 +87,7 @@ impl Interest {
         (interest.slab.is_some() || !interest.slices.is_empty()).then_some(interest)
     }
 
-    // Called only after refunding the physical reservation. Reclamation, host
+    // The original grant already pays for metered host aliases. Host
     // accounting, copies and device slicing can all run without a demand lock.
     pub(super) fn acquire(
         self,
@@ -95,10 +95,12 @@ impl Interest {
         physical: ByteRead,
         members: &[DemandKey],
         parent: &BufferHandle,
+        funded: bool,
     ) -> Retention {
         let mut retention = Retention::default();
         if let Some((offset, end)) = self.slab
-            && let Some(grant) = Grant::acquire(scheduler, parent.len(), MemoryPlacement::Host)
+            && let Some(grant) =
+                Grant::acquire(scheduler, parent.len(), MemoryPlacement::Host, funded)
         {
             retention.shared_only = self.shared_only;
             retention.slab = Some(CoalescedSlab {
@@ -122,15 +124,19 @@ impl Interest {
             if parent.is_on_device() && len < parent.len() {
                 continue;
             }
-            if let Some(grant) = Grant::acquire(scheduler, len, placement)
-                && let Ok(buffer) = IoScheduler::slice_member(
-                    parent,
-                    physical,
-                    read,
-                    alignment,
-                    SliceUse::Independent,
-                )
+            let shared = funded && len == parent.len() && parent.is_aligned_to(alignment);
+            if let Some(mut grant) = Grant::acquire(scheduler, len, placement, shared)
+                && let Ok(buffer) =
+                    scheduler.slice_member(parent, physical, read, alignment, SliceUse::Independent)
             {
+                let buffer = if funded
+                    && let Some(permit) = grant.0.take()
+                    && let Some(bytes) = buffer.as_host_opt()
+                {
+                    BufferHandle::new_host(permit.attach(bytes.clone()))
+                } else {
+                    buffer
+                };
                 retention.held.push((
                     index,
                     Some(EntryState::Held {
@@ -149,10 +155,18 @@ impl Interest {
 struct Grant(Option<CachedPermit>);
 
 impl Grant {
-    fn acquire(scheduler: &IoScheduler, len: usize, placement: MemoryPlacement) -> Option<Self> {
+    fn acquire(
+        scheduler: &IoScheduler,
+        len: usize,
+        placement: MemoryPlacement,
+        shared: bool,
+    ) -> Option<Self> {
         let Some(budget) = &scheduler.budget else {
             return Some(Self(None));
         };
+        if shared {
+            return budget.can_cache_segment(len).then_some(Self(None));
+        }
         // Optional retention only uses spare capacity. Reclamation for
         // required work belongs to dispatch, where demand is known.
         let permit = budget.try_reserve_cached_external_for(len, placement)?;

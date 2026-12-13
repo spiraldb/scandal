@@ -80,7 +80,11 @@ fn budget_wakes_after_unlocking_withdrawn_and_consumed_cache_entries() {
             .expect("park");
         match action {
             Action::Clear => scope.clear(),
-            Action::DropSlab => drop(scope),
+            Action::DropSlab => {
+                drop(scope);
+                assert!(!wake.woke.load(Ordering::Relaxed));
+                assert_eq!(session.poll_completions(&mut Vec::new()), 2);
+            }
             Action::Release => {
                 session.release(target);
                 scope.flush(&mut session);

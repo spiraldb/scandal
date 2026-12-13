@@ -149,6 +149,23 @@ impl Registry {
 #[repr(align(128))]
 struct PaddedUsize(AtomicUsize);
 
+struct Activity<'a>(&'a AtomicUsize);
+
+impl Drop for Activity<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl IoScheduler {
+    // Cover transitions where neither queue ownership nor in-flight
+    // reservations alone account for the work being driven.
+    fn activity(&self) -> Activity<'_> {
+        self.forming_reads.0.fetch_add(1, Ordering::AcqRel);
+        Activity(&self.forming_reads.0)
+    }
+}
+
 /// One charge moves with each published fetch, including across retries.
 /// Terminal delivery, withdrawal and rejection all release it by ownership.
 struct LiveFetch(Arc<PaddedUsize>);
@@ -643,16 +660,8 @@ impl IoScheduler {
         let bdp_headroom = self.prefetch_window();
         match &self.budget {
             Some(budget) => {
-                // Evictable `gap_slabs` and Host `EntryState::Held` slices are reclaimed on demand,
-                // so exclude them before comparing against the 75% prefetch ceiling (never letting
-                // `in_use` above the ceiling look like positive headroom).
-                let reclaimable = self.retained_host_bytes();
-                let ceiling = budget
-                    .capacity_bytes()
-                    .saturating_sub(budget.capacity_bytes() / 4);
-                let non_reclaimable = budget.total_bytes().saturating_sub(reclaimable);
-                let effective = ceiling.saturating_sub(non_reclaimable);
-                bdp_headroom.min(effective)
+                // An index entry can share its backing with live outputs.
+                bdp_headroom.min(budget.prefetch_headroom_bytes())
             }
             None => bdp_headroom,
         }

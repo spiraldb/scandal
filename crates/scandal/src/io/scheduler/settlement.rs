@@ -83,6 +83,13 @@ impl Settlement {
             self.batch_index.clear();
             for (_, batch, slots) in std::mem::take(&mut self.batches) {
                 batch.settle(&slots, self);
+                // A declined delivery or wake-only slot may own the final
+                // copy grant. Reentrant refunds must see every sibling closed.
+                for (_, result) in slots {
+                    if let Ok(buffer) = result {
+                        self.defer(buffer);
+                    }
+                }
             }
         }
     }

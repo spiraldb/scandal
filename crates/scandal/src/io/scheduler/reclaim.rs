@@ -31,11 +31,13 @@ impl IoScheduler {
     /// Only visit stripes which published cache entries. A scope may have
     /// already consumed them. Never hold the index or another demand lock
     /// while waiting for a stripe. Permit returns may wake a host inline.
+    /// Returns index weight removed. The next acquisition determines whether
+    /// any physical allocation became available.
     pub(super) fn reclaim_cached(&self, bytes: usize) -> usize {
         if bytes == 0 || self.retained_host_bytes() == 0 {
             return 0;
         }
-        let mut freed = 0_usize;
+        let mut removed = 0_usize;
         let mut cursor = None;
         // New producers cannot extend this pass indefinitely.
         let stripe_count = self.cached_stripes.lock().len();
@@ -58,7 +60,7 @@ impl IoScheduler {
             let mut retired = DeferredCacheDrops::default();
             let mut demand = shard.sub_shards[index].demand.lock();
             let had_cache = demand.has_host_cache();
-            let needed = bytes - freed;
+            let needed = bytes - removed;
             let (released, slabs) = demand.evict_held_host_bytes(needed, &mut retired);
             self.cache_transition(&shard, index, had_cache, demand.has_host_cache());
             if slabs != 0 {
@@ -71,11 +73,11 @@ impl IoScheduler {
             }
             drop(demand);
             drop(retired);
-            freed = freed.saturating_add(released);
-            if freed >= bytes {
+            removed = removed.saturating_add(released);
+            if removed >= bytes {
                 break;
             }
         }
-        freed
+        removed
     }
 }

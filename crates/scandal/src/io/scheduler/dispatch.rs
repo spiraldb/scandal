@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vortex_error::vortex_err;
 
@@ -56,14 +55,7 @@ impl IoScheduler {
         if max == 0 || self.ready.len() == 0 {
             return 0;
         }
-        struct FormingGuard<'a>(&'a AtomicUsize);
-        impl Drop for FormingGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        self.forming_reads.0.fetch_add(1, Ordering::AcqRel);
-        let _forming = FormingGuard(&self.forming_reads.0);
+        let _activity = self.activity();
 
         let start_len = out.len();
 

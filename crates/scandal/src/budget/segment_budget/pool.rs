@@ -18,6 +18,8 @@ pub(super) enum Claim {
     Demand,
     Prefetch,
     Cache,
+    /// A required alignment copy is already on the delivery path.
+    Copy,
     /// Allow one transfer past the soft limit when no transfer owns bytes.
     Progress,
     /// Explicit force or the registered global pioneer.
@@ -93,7 +95,7 @@ impl Pool {
     fn limit(&self, claim: Claim, bytes: usize) -> usize {
         match claim {
             Claim::Prefetch => self.prefetch_ceiling(),
-            Claim::Pioneer => usize::MAX,
+            Claim::Pioneer | Claim::Copy => usize::MAX,
             Claim::Progress => self.capacity().max(self.cached().saturating_add(bytes)),
             Claim::Demand | Claim::Cache => self.capacity(),
         }
@@ -123,8 +125,8 @@ impl Pool {
             return Ok(false);
         }
         let Some(host) = accountant else {
-            let _guard =
-                matches!(claim, Claim::Cache | Claim::Progress).then(|| self.balance.lock());
+            let _guard = matches!(claim, Claim::Cache | Claim::Copy | Claim::Progress)
+                .then(|| self.balance.lock());
             let cap = self.limit(claim, bytes);
             let granted = self
                 .total
@@ -132,7 +134,7 @@ impl Pool {
                     used.checked_add(bytes).filter(|&next| next <= cap)
                 })
                 .is_ok();
-            if granted && claim == Claim::Cache {
+            if granted && matches!(claim, Claim::Cache | Claim::Copy) {
                 self.cached.fetch_add(bytes, Ordering::Release);
             }
             return Ok(granted);
@@ -143,7 +145,7 @@ impl Pool {
         let Some(next) = used.checked_add(bytes) else {
             return Err(Denied {
                 error: vortex_err!("host reservation overflow"),
-                outstanding: used != 0,
+                outstanding: self.active() != 0,
             });
         };
         if next > self.limit(claim, bytes) {
@@ -198,7 +200,11 @@ impl Pool {
                 // A concurrent callback can hold the only host grant while
                 // neither transfer has published its bytes. If both fail,
                 // wake the first waiter when the last callback completes.
-                let outstanding = used != 0 || current != 0 || refunds != balance.refunds;
+                // A delivered buffer can be owned by the very batch
+                // awaiting this read. Only ongoing producers, callbacks or
+                // a racing refund give a waiter a reason to retry.
+                let outstanding =
+                    self.active() != 0 || refunds != balance.refunds || balance.spare > credit;
                 if balance.callbacks > 1 {
                     balance.waiting = true;
                 }
@@ -228,7 +234,7 @@ impl Pool {
     /// Accounted mutations always hold the spare-credit lock.
     fn commit(&self, next: usize, bytes: usize, claim: Claim) {
         self.total.store(next, Ordering::Release);
-        if claim == Claim::Cache {
+        if matches!(claim, Claim::Cache | Claim::Copy) {
             self.cached.fetch_add(bytes, Ordering::Release);
         }
     }
@@ -238,6 +244,13 @@ impl Pool {
         let surplus = spare.saturating_sub(self.rounded(total) - total);
         *spare -= surplus;
         surplus
+    }
+
+    /// Publication changes progress eligibility without refunding credit.
+    pub(super) fn publish(&self, bytes: usize) {
+        let _balance = self.balance.lock();
+        debug_assert!(self.active() >= bytes);
+        self.cached.fetch_add(bytes, Ordering::Release);
     }
 
     pub(super) fn release(

@@ -19,7 +19,9 @@ use crate::io::types::{ByteRead, IoIntent, IoLimits, Priority, ReadResult, ReadT
 fn cache_grant_rechecks_registration_and_new_waiters() {
     for unregister in [false, true] {
         let host = Arc::new(Host::default());
-        let budget = SegmentBudget::new(1024).with_accountant(Arc::clone(&host) as _);
+        // The 64-byte slab exceeds the cache item limit. A detached
+        // 8-byte member creates a real second allocation and callback.
+        let budget = SegmentBudget::new(100).with_accountant(Arc::clone(&host) as _);
         let scheduler = Arc::new(IoScheduler::new(
             IoLimits::unlimited(),
             Some(budget.clone()),
@@ -27,9 +29,10 @@ fn cache_grant_rechecks_registration_and_new_waiters() {
         let object = scheduler.register(ObjectSpec::nvme("grant", Some(64)));
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let target = ReadTarget::new(object, ByteRead::range(0, 64));
+        let target = ReadTarget::new(object, ByteRead::range(0, 8));
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch_retained(target, true);
+        builder.add_fetch(ReadTarget::new(object, ByteRead::range(8, 56)));
         let original = scope.submit_batch(&mut session, builder, Priority::Demand);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
@@ -60,13 +63,15 @@ fn cache_grant_rechecks_registration_and_new_waiters() {
         assert_eq!(scheduler.take_reads(1, &mut Vec::new()), 0);
         assert_eq!(scheduler.admission().retained_bytes, 0);
         assert!(scheduler.cached_stripes.lock().is_empty());
-        assert_eq!(budget.external_cached_bytes(), 0);
-        assert_eq!(host.charged.load(Ordering::Relaxed), 0);
         if !unregister {
+            assert_eq!(budget.resident_bytes(), 64);
+            assert_eq!(host.charged.load(Ordering::Relaxed), 64);
             let mut done = Vec::new();
             assert_eq!(late.lock().poll_completions(&mut done), 1);
             assert!(done[0].result.is_ok());
         }
+        assert_eq!(budget.total_bytes(), 0);
+        assert_eq!(host.charged.load(Ordering::Relaxed), 0);
     }
 }
 

@@ -385,7 +385,11 @@ Host drivers use `issue_reads` for scoped work and `issue_owned_reads` when movi
 Each poll of a format operation must complete, signal a retry, or register a wakeup. A child session or a flight leader can provide the wakeup. Historical fetch counts and unrelated scheduler activity cannot. Scandal checks this contract at the node boundary. A retained waker alone cannot guarantee a well-behaved plug-in will eventually wake it.
 
 ### 4.2 Relaxed Segment-Only `SegmentBudget` & `IoLimits`
-The scheduler reserves transfer capacity through host acknowledgement. A file grant limits concurrent discovery and descendant work. Neither measure establishes a bound on all live memory. Completed input batches, array slices and ordered output can retain backing allocations after a transfer has released its reservation. The scheduler also maintains cache charges and estimates ordered output weight. These categories can overlap. Raw backing allocations, host cache expansion and exported arrays require independent accounting before a hard memory bound can be claimed.
+A file grant limits discovery and descendant work. A physical reservation limits outstanding host operations through acknowledgement. When host I/O is metered, its segment permit passes into the returned allocation. The allocation stays active through fan-out and then becomes resident. Its final byte alias returns the grant, even after cache eviction, execution teardown or a zero-copy export. A short suffix conservatively holds the admitted length. Realignment and detached copies require their own grants.
+
+The budget counts active plus resident bytes once. The scheduler reports cache index weight separately. Removing an index entry only permits a retry. Another alias may still hold the bytes. An isolated required read may cross the soft capacity when no active transfer remains. A host accountant can refuse it. Without another producer or a racing refund, that refusal must end the operation because a batch can own the very bytes preventing completion.
+
+These measures cover admitted host segments. Device memory, external drivers with larger private allocations, host block caches, decoded allocations and ordered output estimates need their own lifetime contracts. They cannot be summed to infer process memory.
 
 | Storage Preset | `IoLimits.in_flight_bytes` (BDP) | `CoalesceConfig.distance` | `CoalesceConfig.max_size` | Execution Notes |
 |---|---|---|---|---|

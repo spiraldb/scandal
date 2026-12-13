@@ -91,6 +91,7 @@ impl Deliveries {
 
     pub(super) fn settle(
         self,
+        scheduler: &IoScheduler,
         physical: ByteRead,
         result: SharedVortexResult<ReadResult>,
     ) -> Settlement {
@@ -101,7 +102,7 @@ impl Deliveries {
                 // A late join may have increased the required host alignment
                 // since the cache snapshot. Device upgrades stay per waiter.
                 (Member::Held(buffer, alignment), _) if !buffer.is_on_device() => {
-                    IoScheduler::aligned_handle(buffer, alignment)
+                    scheduler.aligned_handle(buffer, alignment)
                 }
                 (Member::Held(buffer, _), _) => Ok(buffer),
                 (
@@ -111,7 +112,7 @@ impl Deliveries {
                         retain,
                     },
                     Ok(ok),
-                ) => IoScheduler::slice_member(
+                ) => scheduler.slice_member(
                     &ok.bytes,
                     physical,
                     read,
@@ -127,7 +128,7 @@ impl Deliveries {
                 // Passive subscribers never upgrade the physical read.
                 let delivery = match &member {
                     Ok(buf) if !buf.is_aligned_to(fetch.alignment) => {
-                        IoScheduler::aligned_handle(buf.clone(), fetch.alignment)
+                        scheduler.aligned_handle(buf.clone(), fetch.alignment)
                     }
                     _ => member.clone(),
                 };

@@ -103,7 +103,7 @@ impl ReadSlots {
 #[must_use]
 pub(super) struct ReadCharge {
     pub(super) bytes: usize,
-    pub(super) _permit: Option<SegmentPermit>,
+    pub(super) permit: Option<SegmentPermit>,
 }
 
 /// Owned by exactly one live group or retired read. No reference back to the
@@ -115,6 +115,12 @@ pub(super) struct ReadReservation {
 }
 
 impl ReadReservation {
+    pub(super) fn take_host_permit(&mut self) -> Option<SegmentPermit> {
+        self.charge
+            .permit
+            .take_if(|permit| permit.placement().is_host())
+    }
+
     pub(super) fn release(self, scheduler: &IoScheduler) -> Option<ObjectId> {
         scheduler
             .in_flight_bytes
