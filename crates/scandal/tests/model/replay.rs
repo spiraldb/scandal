@@ -1,5 +1,5 @@
 //! One transition loop for campaigns, replay and reduction. Strict replay
-//! consumes observations too. Only reduction may append a fresh fair drain.
+//! consumes observations too. Only scripted prefixes permit a fresh fair drain.
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde::{Deserialize, Serialize};
@@ -168,6 +168,12 @@ fn execute(c: &Case, policy: Policy<'_>, budget: usize) -> Record {
         events,
         failure,
     }
+}
+
+/// Force a critical ordering, then drain under the same fairness rules.
+/// An impossible prefix is a divergence even if the remaining output matches.
+pub fn after(c: &Case, prefix: &[Action]) -> Record {
+    execute(c, Policy::Prefix(prefix), MAX_EVENTS)
 }
 
 pub fn run(c: &Case) -> Record {

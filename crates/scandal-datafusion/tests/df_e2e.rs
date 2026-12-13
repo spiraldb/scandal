@@ -15,6 +15,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type};
@@ -3167,6 +3168,29 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     .build();
     let ctx = SessionContext::new_with_state(state);
 
+    // This runtime has no other users. Returning the last SQL batch can
+    // precede acknowledgement of an issued read after LIMIT. Wait for the
+    // pump's independent completion signal before sampling the four ledgers.
+    let pump = runtime.pump();
+    let scheduler = runtime.scheduler();
+    let settle = |phase: &'static str| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pump.is_background_active() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            vortex_err!(
+                "pump did not retire after {phase}: {:?}",
+                scheduler.admission()
+            )
+        })?;
+        assert_eq!(pump.active_partitions(), 0, "{phase}");
+        assert!(!scheduler.has_pending_io(), "{phase}");
+        Ok::<_, vortex_error::VortexError>(())
+    };
+
     // A registration without reusable metadata releases every read
     // even while the provider itself is still alive.
     let transient = ScandalTableProvider::try_from_object_store(
@@ -3179,6 +3203,7 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     )
     .await
     .map_err(|e| vortex_err!("{e}"))?;
+    settle("uncached registration").await?;
     assert_eq!(pool.reserved(), 0);
     assert_eq!(accountant.reserved_bytes(), 0);
     assert_eq!(runtime.budget().total_bytes(), 0);
@@ -3207,6 +3232,7 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
 
     // The Vortex provider retains zone-map segments across executions.
     // Count those aliases for exactly the lifetime of the registered table.
+    settle("registration").await?;
     let registered = runtime.budget().resident_bytes();
     assert!(registered > 0 && registered < vx_len as usize);
     let check_registration = || {
@@ -3275,9 +3301,8 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
         "Expected live segment bytes tracked in FairSpillPool (scandal_peak={scan_peak_scandal} B, pool_peak={scan_peak_pool} B, cap={POOL_CAP} B)"
     );
 
-    // Also run an early-stopping `LIMIT 10` query AND an inexact-filter `GlobalLimitExec(fetch=5)`
-    // query (where DataFusion drops unpolled partitions 1..4 while `announce_scope` is active!)
-    // while holding BOTH `ExecutionPlan` handles on the stack to prove immediate `0 B` release!
+    // Keep both early-stopping physical plans alive through teardown.
+    // Neither a pushed LIMIT nor a residual filter may retain input credit.
     let limit_df = ctx
         .sql("SELECT id, pname, note FROM facts_pq LIMIT 10")
         .await
@@ -3314,6 +3339,7 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     drop(limit_batches);
     drop(inexact_limit_batches);
 
+    settle("query output release").await?;
     check_registration();
     drop(
         ctx.deregister_table("facts_vx")

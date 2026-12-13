@@ -40,10 +40,13 @@ impl Ledger {
         self.used.load(Ordering::SeqCst)
     }
     fn read(self: &Arc<Self>, n: usize) -> ReadResult {
+        self.tagged(n, 5)
+    }
+    fn tagged(self: &Arc<Self>, n: usize, tag: u8) -> ReadResult {
         let live = self.allocations.fetch_add(n, Ordering::SeqCst) + n;
         assert!(self.charged() >= live);
         let buffer = ByteBuffer::from(Bytes::from_owner(Allocation {
-            bytes: vec![5; n],
+            bytes: vec![tag; n],
             ledger: self.clone(),
         }));
         ReadResult::new(BufferHandle::new_host(buffer), None)
@@ -428,6 +431,7 @@ mod cache;
 mod extent;
 mod faults;
 mod format;
+mod ownership;
 mod pressure;
 mod response;
 mod retirement;
