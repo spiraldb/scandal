@@ -2,9 +2,7 @@
 
 use super::{BatchSlotId, ReadBatch};
 use crate::io::scheduler::ReadAhead;
-use crate::io::{
-    IoIntent, IoRequest, IoRequestId, IoSession, MemoryPlacement, Priority, ReadTarget,
-};
+use crate::io::{IoIntent, IoRequest, IoSession, MemoryPlacement, Priority, ReadTarget};
 
 /// Builder staging `Fetch` slots and sibling `Announce` hints for a single [`ReadBatch`].
 #[derive(Debug, Default)]
@@ -79,9 +77,8 @@ impl ReadBatchBuilder {
 
     /// Adds a coalescing-only `IoIntent::Announce` hint with explicit [`MemoryPlacement`].
     pub fn add_announce_placed(&mut self, target: ReadTarget, placement: MemoryPlacement) {
-        self.announces.push(
-            IoRequest::new(IoRequestId(0), target, IoIntent::Announce).with_placement(placement),
-        );
+        self.announces
+            .push(IoRequest::new(target, IoIntent::Announce).with_placement(placement));
     }
 
     /// Number of active `Fetch` reads staged.

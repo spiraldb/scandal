@@ -15,8 +15,8 @@ use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
 use scandal::format::{ScanRequest, ScanSpec};
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectSpec, Priority,
-    ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, Priority, ReadResult,
+    ReadTarget,
 };
 use scandal::plan::{
     EvalCx, EvidenceSource, IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource,
@@ -343,11 +343,7 @@ impl LeafNode for DataPage {
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         if !rows.is_empty() {
-            out.push(IoRequest::new(
-                IoRequestId(0),
-                self.0,
-                IoIntent::Fetch(Priority::Demand),
-            ));
+            out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
         }
     }
 

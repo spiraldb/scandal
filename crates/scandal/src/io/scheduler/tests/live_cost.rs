@@ -11,8 +11,8 @@ use vortex_error::vortex_err;
 use super::Host;
 use crate::budget::SegmentBudget;
 use crate::io::{
-    ByteRead, DeviceId, IoLimits, IoScheduler, MemoryPlacement, ObjectSpec, Priority,
-    ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
+    ByteRead, DeviceId, IoIntent, IoLimits, IoRequest, IoScheduler, MemoryPlacement, ObjectSpec,
+    Priority, ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
 };
 
 #[test]
@@ -322,4 +322,86 @@ fn a_callback_publishing_into_a_global_drain_does_not_leave_false_readiness() {
         assert!(matches!(batch.poll(),ReadBatchStep::Ready(Ok(values)) if values.len()==1));
     }
     assert_eq!(host.charged.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn explicit_eof_release_closes_original_suffixes_before_late_completion() {
+    for total in [32, 128, (1 << 24) + 64] {
+        let io = Arc::new(IoScheduler::default());
+        let scope = io.scope();
+        let mut session = scope.session();
+        let object = io.register(ObjectSpec::nvme("eof", None));
+        let target = |read| ReadTarget::new(object, read);
+        let submit = |session: &mut crate::io::IoSession, read| {
+            let mut b = ReadBatchBuilder::default();
+            b.add_fetch_retained(target(read), true);
+            scope.submit_batch(session, b, Priority::Demand)
+        };
+        let a = submit(&mut session, ByteRead::suffix(64));
+        let b = submit(&mut session, ByteRead::suffix(96));
+        let mut reads = Vec::new();
+        assert_eq!(io.take_reads(2, &mut reads), 2);
+        let header = submit(&mut session, ByteRead::range(0, 8));
+        assert_eq!(io.take_reads(1, &mut reads), 1);
+        io.complete(
+            reads.pop().unwrap().id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(7, 8)),
+                Some(total),
+            )),
+        );
+        assert!(matches!(header.poll(), ReadBatchStep::Ready(Ok(_))));
+        session.release(target(ByteRead::range(
+            total.saturating_sub(64),
+            total.min(64) as u32,
+        )));
+        scope.flush(&mut session);
+        assert!(matches!(a.poll(), ReadBatchStep::Ready(Err(_))));
+        assert_eq!(b.is_ready(), total <= 64);
+        if total <= 64 {
+            assert!(matches!(b.poll(), ReadBatchStep::Ready(Err(_))));
+        }
+        drop(b);
+        for read in reads {
+            assert!(io.retire_if_unused(read.id));
+            io.complete(read.id, Err(Arc::new(vortex_err!("late"))));
+        }
+        assert!(!io.has_pending_io());
+        drop(scope);
+        assert_eq!(io.admission().retained_bytes, 0);
+    }
+}
+
+#[test]
+fn a_declined_prefetch_cannot_be_reactivated_by_departing_demand() {
+    for owned in [true, false] {
+        let budget = SegmentBudget::new(100).with_host_io_reservation(true);
+        let io = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let object = io.register(ObjectSpec::nvme("prefetch", Some(48)));
+        let target = ReadTarget::new(object, ByteRead::range(0, 48));
+        let _ahead = if owned {
+            Some(crate::io::scheduler::ReadAhead::stage(
+                &io,
+                &mut session,
+                &[IoRequest::new(target, IoIntent::Prefetch)],
+            ))
+        } else {
+            let _ = session.submit(target, IoIntent::Prefetch);
+            None
+        };
+        scope.flush(&mut session);
+        let active = budget.try_force_acquire(50).expect("pressure");
+        assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
+        drop(active);
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch(target);
+        drop(scope.submit_batch(&mut session, b, Priority::Demand));
+        assert!(!io.has_formable_io());
+        assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
+    }
 }

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use smallvec::SmallVec;
 use vortex_error::vortex_err;
 
 use crate::io::session::SessionId;
@@ -59,51 +58,19 @@ impl IoScheduler {
 
         let start_len = out.len();
 
-        // For session-scoped drains (`take_reads_for_session`), snapshot the formable shards
-        // instead of popping them so a sibling worker's concurrent drain never observes a
-        // transient `ready.len() == 0` while its own seeds remain queued on the same shard.
-        let mut scoped_shards = if session_filter.is_some() {
-            self.ready.snapshot()
-        } else {
-            SmallVec::new()
-        }
-        .into_iter();
-        let mut spins_remaining = if session_filter.is_some() {
-            scoped_shards.len()
-        } else {
-            self.ready.len()
-        };
-
-        // An unavailable high-priority seed must not consume every turn of
-        // this drain. Give each other ready stripe a chance before retrying.
-        let mut parked = SmallVec::<[(Arc<super::ObjectShard>, usize); 4]>::new();
         let mut retry_parked = false;
+        let mut restored = false;
         let mut waiting_for_memory = false;
         let memory = self.budget().map(crate::budget::SegmentBudget::waiter);
-        while out.len() - start_len < max && spins_remaining > 0 {
-            spins_remaining -= 1;
-
-            if self.in_flight_reads.0.load(Ordering::Acquire) >= self.limits.concurrency {
+        let mut candidates = self.ready.candidates();
+        while out.len() - start_len < max && self.in_flight_reads() < self.limits.concurrency {
+            let Some((shard, sub_idx)) = candidates.next() else {
                 break;
-            }
-
-            let (shard, sub_idx) = if session_filter.is_some() {
-                let Some(s) = scoped_shards.next() else {
-                    break;
-                };
-                s
-            } else {
-                let Some(s) = self.ready.pop() else {
-                    break;
-                };
-                s
             };
-
             let stripe = &shard.sub_shards[sub_idx];
             let mut demand = stripe.demand.lock();
             let mut refund = None;
-            // If another driver spends the last credit between pop and
-            // entry, a skipped stripe must still be retried on republication.
+            // Another driver can spend the last credit before admission.
             let mut retry_capacity = true;
             while out.len() - start_len < max
                 && shard.slots.available(&shard)
@@ -135,12 +102,12 @@ impl IoScheduler {
                     Admission::DeclineHint
                 } else if let Some(budget) = offer.budget(self) {
                     // A funding callback can drain, publish or withdraw on this stripe.
-                    self.reconcile(&shard, sub_idx, &demand, session_filter.is_some());
+                    self.reconcile(&shard, sub_idx, &demand);
                     drop(demand);
                     let decision = offer.fund(self, budget);
                     demand = stripe.demand.lock();
                     if !offer.valid(&demand, session_filter) {
-                        offer.seed.restore(&mut demand);
+                        restored |= offer.seed.restore(&mut demand);
                         if let Admission::Funded(charge) = decision {
                             refund = Some(charge);
                         }
@@ -170,7 +137,7 @@ impl IoScheduler {
                             Self::decline_hint(&mut demand, key, &mut settlement);
                         }
                         // An error can withdraw the very next candidate.
-                        self.reconcile(&shard, sub_idx, &demand, session_filter.is_some());
+                        self.reconcile(&shard, sub_idx, &demand);
                         drop(demand);
                         settlement.finish(Some(self));
                         demand = stripe.demand.lock();
@@ -188,24 +155,17 @@ impl IoScheduler {
                     }
                 }
             }
-            let pending = !demand.seeds.is_empty();
-            if self.reconcile(&shard, sub_idx, &demand, session_filter.is_some())
-                && session_filter.is_none()
-            {
-                parked.push((Arc::clone(&shard), sub_idx));
-            }
+            let pending = self.reconcile(&shard, sub_idx, &demand);
             drop(demand);
             drop(refund);
             if retry_capacity && pending {
                 retry_parked = true;
             }
         }
-        for (shard, index) in parked {
-            self.revisit(&shard, index);
-        }
-        // Another driver may have observed the grant return while these
-        // stripes were off queue and gone back to sleep on the new epoch.
-        if (retry_parked && self.in_flight_reads() == 0)
+        // A concurrent grant may have returned while a provisional
+        // ticket was out of the directory. Preserve the budget epoch.
+        if restored
+            || (retry_parked && self.in_flight_reads() == 0)
             || (waiting_for_memory && memory.is_some_and(|w| w.has_advanced()))
         {
             self.notify_driver();
@@ -220,6 +180,7 @@ impl IoScheduler {
         let Some(entry) = demand.entries.get_mut(&key) else {
             return;
         };
+        entry.demote_hints();
         entry.state = EntryState::Wanted { seed_key: None };
         if !entry.fetches.is_empty() {
             debug_assert!(

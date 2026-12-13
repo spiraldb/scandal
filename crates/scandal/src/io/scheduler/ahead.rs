@@ -55,8 +55,7 @@ impl ReadAhead {
             } else {
                 IoIntent::Announce
             };
-            let request = IoRequest::new(session.next_request_id(), req.target, intent)
-                .with_placement(req.placement());
+            let request = IoRequest::new(req.target, intent).with_placement(req.placement());
             session.submits.push((
                 request,
                 Destination::Ahead(InterestSink {

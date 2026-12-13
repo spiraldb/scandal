@@ -36,8 +36,8 @@ use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::format::ScanSpec;
 use scandal::host::HostScanTelemetry;
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId,
-    ObjectIdentity, ObjectSpec, Priority, ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
+    ObjectSpec, Priority, ReadResult, ReadTarget,
 };
 use scandal::kernel::{LateMatCostGate, LateMaterializationMode, ObjectLatencyProfile};
 use scandal::plan::ListMapping;
@@ -139,7 +139,6 @@ impl LeafNode for SyntheticSegmentLeaf {
         let byte_len = u32::try_from(self.byte_range.end.saturating_sub(self.byte_range.start))
             .unwrap_or(u32::MAX);
         out.push(IoRequest::new(
-            IoRequestId(0),
             ReadTarget::new(
                 self.obj_id,
                 ByteRead::range(self.byte_range.start, byte_len),

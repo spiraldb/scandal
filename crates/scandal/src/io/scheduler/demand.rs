@@ -52,8 +52,7 @@ impl DeferredCacheDrops {
 }
 
 pub(super) type ImmediateHit = (
-    IoRequestId,
-    Option<(BatchSink, BatchSlotId)>,
+    CompletionSink,
     SharedVortexResult<(BufferHandle, Alignment)>,
 );
 
@@ -80,7 +79,6 @@ pub(super) struct FetchWaiter {
     pub(super) alignment: Alignment,
     pub(super) session_id: SessionId,
     pub(super) scope_id: ScopeId,
-    pub(super) request_id: IoRequestId,
     pub(super) retain: bool,
     pub(super) sink: CompletionSink,
 }
@@ -167,6 +165,17 @@ impl DemandEntry {
             }
         }
         self.retainers.push(hint);
+    }
+
+    /// Retain the right to use a neighboring read without authorizing a
+    /// future transfer when an unrelated required subscriber withdraws.
+    pub(super) fn demote_hints(&mut self) {
+        for retainer in &mut self.retainers {
+            retainer.hint = match retainer.hint {
+                Hint::Ahead(session, id, _) => Hint::Ahead(session, id, IoIntent::Announce),
+                Hint::Announce | Hint::Prefetch => Hint::Announce,
+            };
+        }
     }
 
     /// A passive sibling can join this session's wave, never initiate it.

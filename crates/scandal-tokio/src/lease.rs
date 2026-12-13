@@ -310,8 +310,8 @@ mod tests {
     use crate::{ObjectStoreDriver, ScanArrayStream, SharedIoPump};
     use scandal::host::HostIoDriver;
     use scandal::io::{
-        ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectSpec,
-        PhysicalRead, Priority, ReadResult, ReadTarget,
+        ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalRead, Priority,
+        ReadResult, ReadTarget,
     };
     use scandal::plan::RowIdLeaf;
     use scandal::scan::{OrderMode, Scan};
@@ -392,7 +392,7 @@ mod tests {
         let mut stream = ScanArrayStream::new(Arc::clone(&scan), Arc::clone(&pump), DType::Null)
             .with_stream_lease(shared.acquire());
         let first = ReadTarget::new(object, ByteRead::range(0, 64));
-        scan.announce_reads([IoRequest::new(IoRequestId(0), first, IoIntent::Announce)]);
+        scan.announce_reads([IoRequest::new(first, IoIntent::Announce)]);
         let scope = scheduler.scope();
         let mut session = scope.session();
         let _ = session.submit(first, IoIntent::Fetch(Priority::Demand));

@@ -10,7 +10,7 @@ use futures::future::BoxFuture;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::ScanQuery;
 use scandal::format::ScanRequest;
-use scandal::io::{IoIntent, IoRequest, IoRequestId, Priority};
+use scandal::io::{IoIntent, IoRequest, Priority};
 use scandal::plan::{
     AggRequest, DeleteSource, FieldId, IoCx, LazyLayout, LazyNode, PartitionIndex, PartitionSource,
     Plan, ReadPreview, RowSet, ValueBound,
@@ -370,7 +370,7 @@ impl LazyNode for PendingPages {
         Some(ReadPreview::Estimate(
             targets
                 .into_iter()
-                .map(|t| IoRequest::new(IoRequestId(0), t, IoIntent::Fetch(Priority::Demand)))
+                .map(|t| IoRequest::new(t, IoIntent::Fetch(Priority::Demand)))
                 .collect(),
         ))
     }

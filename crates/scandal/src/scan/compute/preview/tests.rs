@@ -6,7 +6,7 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::io::{ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, Priority, ReadTarget};
+use crate::io::{ByteRead, IoIntent, IoRequest, ObjectId, Priority, ReadTarget};
 use crate::plan::{
     EvalCx, FieldMask, LeafNode, ListMapping, PartitionIndex, PartitionSource, Plan, ReadBuffers,
     RowSet, ScanQuery,
@@ -18,7 +18,6 @@ static UINT: DType = DType::Primitive(PType::U32, Nullability::NonNullable);
 
 fn request(object: u32, row: u64) -> IoRequest {
     IoRequest::new(
-        IoRequestId(row),
         ReadTarget::new(ObjectId(object), ByteRead::range(row * 4, 4)),
         IoIntent::Fetch(Priority::Demand),
     )

@@ -28,7 +28,7 @@ pub trait ObjectBinding: Send + Sync + fmt::Debug + 'static {
 
 /// Compact identifier for an [`IoScope`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ScopeId(pub u32);
+pub struct ScopeId(pub u64);
 
 // None permanently closes publication. Empty scopes can be reused after clear.
 type Interests = Arc<Mutex<Option<Touched>>>;

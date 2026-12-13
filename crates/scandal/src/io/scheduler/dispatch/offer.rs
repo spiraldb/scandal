@@ -31,11 +31,14 @@ impl Seed {
 
     /// An upgrade, another dispatch, or cancellation may have consumed this
     /// ticket while the executor was obtaining memory.
-    pub fn restore(self, demand: &mut Demand) {
+    pub fn restore(self, demand: &mut Demand) -> bool {
         if self.is_current(demand) {
             demand
                 .seeds
                 .restore((self.priority, self.sequence), self.key);
+            true
+        } else {
+            false
         }
     }
 }

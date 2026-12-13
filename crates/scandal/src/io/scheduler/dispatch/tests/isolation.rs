@@ -6,8 +6,8 @@ use vortex_error::vortex_err;
 
 use crate::io::scheduler::ReadAhead;
 use crate::io::{
-    ByteRead, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, MemoryPlacement,
-    ObjectSpec, Priority, ReadResult, ReadTarget,
+    ByteRead, DeviceId, IoIntent, IoLimits, IoRequest, IoScheduler, MemoryPlacement, ObjectSpec,
+    Priority, ReadResult, ReadTarget,
 };
 
 #[test]
@@ -26,7 +26,7 @@ fn optional_neighbor_failure_isolates_the_required_read_once() {
             }
         };
         let target = |offset| ReadTarget::new(object, ByteRead::range(offset, 8));
-        let payload = IoRequest::new(IoRequestId(0), target(8), IoIntent::Fetch(Priority::Demand));
+        let payload = IoRequest::new(target(8), IoIntent::Fetch(Priority::Demand));
         let fetch = IoIntent::Fetch(Priority::Pioneer);
         let first = session.submit(target(0), fetch);
         let ahead = ReadAhead::stage(&io, &mut session, &[payload]);
@@ -119,7 +119,6 @@ fn only_active_owners_keep_a_prefetch_alive() {
     let mut session = scope.session();
     let payload = |offset| {
         IoRequest::new(
-            IoRequestId(0),
             ReadTarget::new(object, ByteRead::range(offset, 8)),
             IoIntent::Fetch(Priority::Demand),
         )
@@ -200,7 +199,6 @@ fn an_optional_prefix_cannot_weaken_a_device_slice() {
             device,
         );
         let prefix = IoRequest::new(
-            IoRequestId(0),
             ReadTarget::new(object, ByteRead::range(0, 8)),
             IoIntent::Prefetch,
         )

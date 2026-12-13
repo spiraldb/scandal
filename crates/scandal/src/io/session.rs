@@ -18,16 +18,15 @@ use super::types::{Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement
 /// Direct target for a `Fetch` request: either a standalone session inbox or a slot in a [`super::ReadBatch`].
 #[derive(Clone, Debug)]
 pub(super) enum CompletionSink {
-    Inbox(Arc<SessionInbox>),
+    Inbox(Arc<SessionInbox>, IoRequestId),
     Batch { batch: BatchSink, slot: BatchSlotId },
 }
 
 /// Only explicit session requests belong to the scope itself. A staged
 /// batch or hint is a weak producer until publication under the stripe lock.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) enum Destination {
-    #[default]
-    Session,
+    Session(IoRequestId),
     Batch(BatchSink, BatchSlotId),
     Ahead(InterestSink),
 }
@@ -35,19 +34,18 @@ pub(crate) enum Destination {
 impl Destination {
     pub(super) fn live(&self) -> bool {
         match self {
-            Self::Session => true,
+            Self::Session(_) => true,
             Self::Batch(sink, _) => sink.is_live(),
             Self::Ahead(sink) => sink.live(),
         }
     }
 
-    pub(super) fn take_batch(&mut self) -> Option<(BatchSink, BatchSlotId)> {
-        if matches!(self, Self::Batch(..))
-            && let Self::Batch(batch, slot) = std::mem::take(self)
-        {
-            return Some((batch, slot));
+    pub(super) fn into_sink(self, inbox: &Arc<SessionInbox>) -> CompletionSink {
+        match self {
+            Self::Session(id) => CompletionSink::Inbox(Arc::clone(inbox), id),
+            Self::Batch(batch, slot) => CompletionSink::Batch { batch, slot },
+            Self::Ahead(_) => unreachable!("a hint has no completion"),
         }
-        None
     }
 }
 
@@ -86,7 +84,7 @@ impl SessionInbox {
 
 /// Unique identifier for a worker `IoSession`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SessionId(pub u32);
+pub struct SessionId(pub u64);
 
 /// Worker-local swap-buffer I/O session (`DESIGN.md` §4.1, `PR #12594`).
 ///
@@ -127,13 +125,12 @@ impl Drop for IoSession {
         // Published slots follow the consumer. Only this session can settle
         // batches that never made it to a flush.
         let mut cancelled = None;
-        for (req, sink) in self.submits.drain(..) {
+        for (_, sink) in self.submits.drain(..) {
             if let Destination::Batch(batch, slot) = sink {
                 let error = cancelled
                     .get_or_insert_with(|| Arc::new(vortex_err!("unpublished batch cancelled")));
                 settlement.queue(
                     self.id,
-                    req.request_id,
                     CompletionSink::Batch { batch, slot },
                     Err(Arc::clone(error)),
                 );
@@ -197,13 +194,13 @@ impl IoSession {
         self.scope_id
     }
 
-    /// Allocates a fresh session-unique `IoRequestId` (bits `61..40` carry 22-bit `SessionId` /
-    /// `DeviceId`, keeping bit 62 clear for `SCOPE_RETAIN_TAG`).
+    /// Allocate a correlation ID within this session. It carries no read policy.
     #[inline]
     pub fn next_request_id(&mut self) -> IoRequestId {
         let seq = self.next_req_seq;
-        self.next_req_seq = self.next_req_seq.wrapping_add(1);
-        IoRequestId((((self.id.0 as u64) & 0x003F_FFFF) << 40) | (seq & 0x00FF_FFFF_FFFF))
+        assert_ne!(seq, u64::MAX, "I/O session sequence exhausted");
+        self.next_req_seq = seq + 1;
+        IoRequestId(seq)
     }
 
     /// Direct fetches follow this session's inbox until completion or drop.
@@ -225,12 +222,12 @@ impl IoSession {
         intent: IoIntent,
         placement: MemoryPlacement,
     ) -> IoRequestId {
-        let req = IoRequest::new(self.next_request_id(), target, intent).with_placement(placement);
-        let request_id = req.request_id;
+        let req = IoRequest::new(target, intent).with_placement(placement);
+        let request_id = self.next_request_id();
         if intent.delivers_completion() {
             self.direct.insert(request_id, (target, placement));
         }
-        self.submits.push((req, Destination::Session));
+        self.submits.push((req, Destination::Session(request_id)));
         request_id
     }
 

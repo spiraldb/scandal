@@ -133,7 +133,6 @@ impl Worker {
                 state,
                 phase,
                 batch: batch.with_hints(ahead),
-                required: reads.into_required(),
                 carried_bufs,
             },
             est_bytes,

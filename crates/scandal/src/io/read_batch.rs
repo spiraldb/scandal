@@ -53,12 +53,14 @@ impl BatchSink {
     }
 }
 
-/// A filled slot no longer needs a withdrawal key. A wake-only slot
-/// observes cache publication without retaining a second buffer handle.
+/// Keep the original placed key through delivery. Only a pending key
+/// authorizes withdrawal. A wake-only slot never retains a second handle.
+pub(crate) type PlacedBuffer = ((ReadTarget, MemoryPlacement), BufferHandle);
+
 enum Slot {
     Fetch(ReadTarget, MemoryPlacement),
     Notify(ReadTarget, MemoryPlacement),
-    Filled(Option<BufferHandle>),
+    Filled(Option<PlacedBuffer>),
 }
 
 impl Slot {
@@ -128,7 +130,9 @@ impl BatchState {
                 Ok(buffer) => buffer,
             };
             *slot = match slot {
-                Slot::Fetch(..) => Slot::Filled(Some(buffer.clone())),
+                Slot::Fetch(target, placement) => {
+                    Slot::Filled(Some(((*target, *placement), buffer.clone())))
+                }
                 Slot::Notify(..) => Slot::Filled(None),
                 Slot::Filled(_) => continue,
             };
@@ -152,7 +156,7 @@ impl BatchState {
                 );
             }
             for slot in slots {
-                if let Slot::Filled(Some(buffer)) = slot {
+                if let Slot::Filled(Some((_, buffer))) = slot {
                     settlement.defer(buffer);
                 }
             }
@@ -252,13 +256,9 @@ impl ReadBatch {
             let slots: Vec<_> = fetches
                 .enumerate()
                 .map(|(idx, (target, placement, retain))| {
-                    let req = IoRequest::new(
-                        session.next_request_id(),
-                        target,
-                        IoIntent::Fetch(priority),
-                    )
-                    .with_placement(placement)
-                    .with_scope_retain(retain);
+                    let req = IoRequest::new(target, IoIntent::Fetch(priority))
+                        .with_placement(placement)
+                        .with_scope_retain(retain);
                     let id = BatchSlotId(idx);
                     session
                         .submits
@@ -286,15 +286,25 @@ impl ReadBatch {
         self
     }
 
-    /// A claimed slot has already passed its monotonic readiness check.
-    /// Move both the delivered input and its surviving sibling interests.
-    pub(crate) fn into_ready(self) -> VortexResult<(Vec<BufferHandle>, Option<ReadAhead>)> {
+    /// The continuation takes its submitted keys, buffers and surviving
+    /// hints together. No second request vector survives the handoff.
+    pub(crate) fn into_ready(self) -> VortexResult<(Vec<PlacedBuffer>, Option<ReadAhead>)> {
+        let entries = self.take_entries()?;
+        let hints = self.0.wave.lock().hints.take();
+        Ok((entries, hints))
+    }
+
+    pub(crate) fn take_entries(&self) -> VortexResult<Vec<PlacedBuffer>> {
         if !self.is_ready() {
             return Err(vortex_err!("claimed an incomplete I/O batch"));
         }
-        let mut wave = self.0.wave.lock();
-        let buffers = wave.take_buffers().map_err(|e| vortex_err!("{e}"))?;
-        Ok((buffers, wave.hints.take()))
+        Ok(self
+            .0
+            .wave
+            .lock()
+            .take()
+            .map_err(|e| vortex_err!("{e}"))?
+            .collect())
     }
 
     /// Total number of `Fetch` slots remaining before completion.
@@ -336,24 +346,27 @@ impl ReadBatch {
         if let Some(waiter) = self.waiter() {
             return ReadBatchStep::Blocked(waiter);
         }
-        ReadBatchStep::Ready(self.0.wave.lock().take_buffers())
+        ReadBatchStep::Ready(
+            self.0
+                .wave
+                .lock()
+                .take()
+                .map(|entries| entries.map(|(_, buffer)| buffer).collect()),
+        )
     }
 }
 
 impl Wave {
-    fn take_buffers(&mut self) -> SharedVortexResult<Vec<BufferHandle>> {
+    fn take(&mut self) -> SharedVortexResult<impl Iterator<Item = PlacedBuffer> + use<>> {
         if let Outcome::Failed(error) = &self.output {
             return Err(Arc::clone(error));
         }
         let Outcome::Slots(slots) = std::mem::replace(&mut self.output, Outcome::Taken) else {
             return Err(Arc::new(vortex_err!("read batch already consumed")));
         };
-        Ok(slots
-            .into_iter()
-            .filter_map(|slot| match slot {
-                Slot::Filled(value) => value,
-                _ => unreachable!("batch published with unfilled slots"),
-            })
-            .collect())
+        Ok(slots.into_iter().filter_map(|slot| match slot {
+            Slot::Filled(value) => value,
+            _ => unreachable!("batch published with unfilled slots"),
+        }))
     }
 }

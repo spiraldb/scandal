@@ -21,7 +21,7 @@ mod withdrawal;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
@@ -193,8 +193,7 @@ pub struct IoScheduler {
     in_flight_bytes: PaddedUsize,
     gap_slab_bytes: PaddedUsize,
     held_host_bytes: PaddedUsize,
-    next_session_id: AtomicU32,
-    next_scope_id: AtomicU32,
+    next_owner_id: AtomicU64,
     active_sessions: Arc<AtomicUsize>,
     driver_queue: WaitQueue,
     orphan_epoch: PaddedU64,
@@ -233,15 +232,14 @@ impl IoScheduler {
             shards: ShardIndex::default(),
             cached_stripes: Mutex::default(),
             retired_reads: Mutex::new(HashMap::with_hasher(FxBuildHasher)),
-            ready: ready::Ready::new(),
+            ready: ready::Ready::default(),
             forming_reads: PaddedUsize(AtomicUsize::new(0)),
             in_flight_reads: PaddedUsize(AtomicUsize::new(0)),
             pending_fetches: Arc::new(PaddedUsize(AtomicUsize::new(0))),
             in_flight_bytes: PaddedUsize(AtomicUsize::new(0)),
             gap_slab_bytes: PaddedUsize(AtomicUsize::new(0)),
             held_host_bytes: PaddedUsize(AtomicUsize::new(0)),
-            next_session_id: AtomicU32::new(1),
-            next_scope_id: AtomicU32::new(1),
+            next_owner_id: AtomicU64::new(1),
             active_sessions: Arc::new(AtomicUsize::new(0)),
             driver_queue: WaitQueue::new(),
             orphan_epoch: PaddedU64(AtomicU64::new(0)),
@@ -523,7 +521,7 @@ impl IoScheduler {
                     retired.insert(PhysicalReadId::pack(id, seq), group.reservation);
                 }
             }
-            self.reconcile(&shard, sub_idx, &demand, true);
+            self.reconcile(&shard, sub_idx, &demand);
             drop(demand);
             // Cached permits can wake a host that reenters complete(). Settle
             // them only after the ID handoff and outside every demand lock.
@@ -569,17 +567,27 @@ impl IoScheduler {
         true
     }
 
+    fn allocate_owner(&self) -> u64 {
+        // Zero marks exhaustion. Never recycle a live scope or inbox.
+        let id = self
+            .next_owner_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .unwrap_or(0);
+        assert_ne!(id, 0, "I/O owner identifiers exhausted");
+        id
+    }
+
     /// Creates a new RAII [`IoScope`] bound to this scheduler.
     #[must_use]
     pub fn scope(self: &Arc<Self>) -> IoScope {
-        let id = ScopeId(self.next_scope_id.fetch_add(1, Ordering::Relaxed));
+        let id = ScopeId(self.allocate_owner());
         IoScope::new(id, Arc::clone(self))
     }
 
     /// Creates a new worker [`IoSession`] associated with `scope`.
     #[must_use]
     pub(super) fn session(&self, scope: &IoScope) -> IoSession {
-        let id = SessionId(self.next_session_id.fetch_add(1, Ordering::Relaxed));
+        let id = SessionId(self.allocate_owner());
         IoSession::new(
             Arc::downgrade(scope.scheduler()),
             id,

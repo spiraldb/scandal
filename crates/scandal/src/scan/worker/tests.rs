@@ -33,8 +33,8 @@ use vortex_functions::expr::byte_length;
 use crate::compile::{Blueprint, EvidenceEvaluator, ZoneStats};
 use crate::format::{ScanRequest, ScanSpec};
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
-    ObjectSpec, PhysicalRead, Priority, ReadBatchBuilder, ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+    PhysicalRead, Priority, ReadBatchBuilder, ReadResult, ReadTarget,
 };
 use crate::kernel::CoalesceConfig;
 use crate::plan::ListMapping;
@@ -75,7 +75,6 @@ impl LeafNode for CountingLeaf {
             && let Some(obj) = self.object
         {
             out.push(IoRequest::new(
-                IoRequestId(0),
                 ReadTarget::new(obj, ByteRead::range(0, self.byte_len)),
                 IoIntent::Fetch(Priority::Demand),
             ));
@@ -739,7 +738,6 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
         fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
-                    IoRequestId(0),
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(Priority::Demand),
                 ));
@@ -1025,7 +1023,6 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
         fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
-                    IoRequestId(0),
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(Priority::Demand),
                 ));
@@ -1259,7 +1256,6 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
         fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
-                    IoRequestId(0),
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(Priority::Demand),
                 ));
@@ -1513,7 +1509,6 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
         fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
-                    IoRequestId(0),
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(Priority::Demand),
                 ));
@@ -2497,7 +2492,6 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
         fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
-                    IoRequestId(0),
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(Priority::Demand),
                 ));
@@ -6110,7 +6104,6 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
         }
         fn reads(&self, _rows: &RowSet, out: &mut Vec<IoRequest>) {
             out.push(IoRequest::new(
-                IoRequestId(0),
                 self.target,
                 IoIntent::Fetch(Priority::Demand),
             ));

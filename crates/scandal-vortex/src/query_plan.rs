@@ -15,9 +15,7 @@ use futures::future::BoxFuture;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::cache::{CanonicalFingerprint, PlanCacheIdentity};
 use scandal::compile::Blueprint;
-use scandal::io::{
-    ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, ReadTarget,
-};
+use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::kernel::RowSet;
 use scandal::plan::{
     AggRequest, DeleteSource, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx,
@@ -294,10 +292,7 @@ fn collect_layout_segment_announces(
                 object_id,
                 ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
             );
-            out.push(
-                IoRequest::new(IoRequestId(0), target, IoIntent::Announce)
-                    .with_scope_retain(retain),
-            );
+            out.push(IoRequest::new(target, IoIntent::Announce).with_scope_retain(retain));
         }
         return Ok(());
     }

@@ -35,8 +35,8 @@ use futures::future::BoxFuture;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::format::ScanSpec;
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
-    ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+    PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::kernel::CoalesceConfig;
 use scandal::plan::{
@@ -252,11 +252,10 @@ impl LeafNode for IoBackedLeaf {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let len_u32 =
             u32::try_from(self.byte_range.end - self.byte_range.start).unwrap_or(u32::MAX);
-        out.push(IoRequest {
-            request_id: IoRequestId(0),
-            target: ReadTarget::new(self.object, ByteRead::range(self.byte_range.start, len_u32)),
-            intent: IoIntent::Fetch(Priority::Demand),
-        });
+        out.push(IoRequest::new(
+            ReadTarget::new(self.object, ByteRead::range(self.byte_range.start, len_u32)),
+            IoIntent::Fetch(Priority::Demand),
+        ));
     }
 
     fn decode(

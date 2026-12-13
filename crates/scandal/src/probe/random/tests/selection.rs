@@ -10,8 +10,8 @@ use vortex_error::VortexResult;
 
 use crate::budget::S3FifoCache;
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectIdentity, ObjectSpec,
-    Priority, ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec, Priority,
+    ReadResult, ReadTarget,
 };
 use crate::kernel::SortOrder;
 use crate::plan::{ColMask, EvalCx, FieldId, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
@@ -49,12 +49,8 @@ impl LeafNode for PagedKey {
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         out.push(
-            IoRequest::new(
-                IoRequestId(0),
-                self.target(rows),
-                IoIntent::Fetch(Priority::Demand),
-            )
-            .with_scope_retain(true),
+            IoRequest::new(self.target(rows), IoIntent::Fetch(Priority::Demand))
+                .with_scope_retain(true),
         );
     }
 

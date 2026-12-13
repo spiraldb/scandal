@@ -3,14 +3,15 @@
 
 use std::mem;
 
+use crate::io::read_batch::PlacedBuffer;
 use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 
 use crate::budget::{CacheTier, PinnedKind, S3FifoCache};
 use crate::io::{
-    ByteRead, IoRequest, IoScope, IoSession, MemoryPlacement, Priority, ReadBatch, ReadBatchStep,
+    ByteRead, IoRequest, IoScope, IoSession, MemoryPlacement, Priority, ReadBatch,
     ReadDependencies, ReadTarget,
 };
 use crate::plan::{LeafNode, ReadBuffers};
@@ -34,26 +35,20 @@ impl Cache<'_> {
         .filter(|buf| buf.is_aligned_to(req.alignment()))
     }
 
-    fn retain(
-        &mut self,
-        requests: &[IoRequest],
-        buffers: &[BufferHandle],
-        pinned: &FxHashSet<ReadTarget>,
-    ) {
-        let host = requests
+    fn retain(&mut self, entries: &[PlacedBuffer], pinned: &FxHashSet<ReadTarget>) {
+        let host = entries
             .iter()
-            .zip(buffers)
-            .filter(|(r, _)| r.placement().is_host());
+            .filter_map(|((target, placement), buf)| placement.is_host().then_some((*target, buf)));
         match self {
             Self::Random(cache) if cache.is_disabled() => {}
             Self::Random(cache) => cache.insert_batch(
-                host.map(|(req, buf)| {
-                    let tier = if pinned.contains(&req.target) {
+                host.map(|(target, buf)| {
+                    let tier = if pinned.contains(&target) {
                         CacheTier::Pinned(PinnedKind::DictValues)
                     } else {
                         CacheTier::Data
                     };
-                    (req.target, buf.clone(), buf.len().max(1), tier)
+                    (target, buf.clone(), buf.len().max(1), tier)
                 })
                 .collect(),
             ),
@@ -61,7 +56,7 @@ impl Cache<'_> {
                 if cache.len() > 16 {
                     cache.clear();
                 }
-                cache.extend(host.map(|(req, buf)| (req.target, buf.clone())));
+                cache.extend(host.map(|(target, buf)| (target, buf.clone())));
             }
         }
     }
@@ -180,7 +175,7 @@ impl Reads {
                 session,
                 Priority::Demand,
                 self.requests
-                    .iter()
+                    .drain(..)
                     .map(|req| (req.target, req.placement(), false)),
             ));
             scope.flush(session);
@@ -188,22 +183,14 @@ impl Reads {
         let Some(batch) = &self.pending else {
             return Ok(None);
         };
-        let handles = match batch.poll() {
-            ReadBatchStep::Blocked(waiter) => return Ok(Some(waiter)),
-            ReadBatchStep::Ready(res) => res.map_err(|e| vortex_err!("{e}"))?,
-        };
-        // ReadBatch slots are assigned in submission order, including
-        // shared targets. A truncated completion would silently lose demand.
-        debug_assert_eq!(handles.len(), self.requests.len());
+        if let Some(waiter) = batch.waiter() {
+            return Ok(Some(waiter));
+        }
+        let delivered = batch.take_entries()?;
         self.pending = None;
-        cache.retain(&self.requests, &handles, &self.pinned);
+        cache.retain(&delivered, &self.pinned);
         let mut entries = mem::take(&mut self.buffers).into_placed_entries();
-        entries.extend(
-            self.requests
-                .drain(..)
-                .zip(handles)
-                .map(|(req, buf)| ((req.target, req.placement()), buf)),
-        );
+        entries.extend(delivered);
         self.buffers = ReadBuffers::from_placed_entries(entries);
         Ok(None)
     }

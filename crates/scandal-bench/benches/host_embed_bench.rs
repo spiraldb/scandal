@@ -52,9 +52,9 @@ use scandal::plan::{
     gt_eq, lit, lt_eq, root,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId,
-    IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress,
-    ReadResult, RowSet, Scan, SortOrder, ZoneKeySpan,
+    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
+    ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet,
+    Scan, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::{RecordBatchStream, SyncPullScanner};
@@ -1639,11 +1639,10 @@ impl LeafNode for OrcStripeStructLeaf {
                 block_off: base + bounds.start * elem_sz,
             };
             if self.block_cache.get(&key).is_none() {
-                out.push(IoRequest {
-                    request_id: IoRequestId(0),
-                    target: self.span_target(s_id, base, elem_sz, &bounds),
-                    intent: IoIntent::Fetch(Priority::Demand),
-                });
+                out.push(IoRequest::new(
+                    self.span_target(s_id, base, elem_sz, &bounds),
+                    IoIntent::Fetch(Priority::Demand),
+                ));
             }
         }
     }
@@ -1975,7 +1974,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         //    - `orc_uncoalesced_3rtt`: fetches `StripeFooter` first (RTT 2), then `IndexStreams` second (RTT 3)!
         if coalesced_1rtt {
             let mut reqs = Vec::with_capacity(descs.len() * 2);
-            for (idx, d) in descs.iter().enumerate() {
+            for d in descs.iter() {
                 let layout = OrcStripeLayout {
                     object: obj_id,
                     index_offset: d.index_offset,
@@ -1983,7 +1982,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
                     footer_offset: d.footer_offset,
                     footer_len: ORC_STRIPE_FOOTER_BYTES,
                 };
-                layout.emit_1rtt_metadata_reads((idx * 2) as u64, &mut reqs);
+                layout.emit_1rtt_metadata_reads(&mut reqs);
             }
             let mut b = ReadBatchBuilder::with_capacity(reqs.len());
             for r in reqs {

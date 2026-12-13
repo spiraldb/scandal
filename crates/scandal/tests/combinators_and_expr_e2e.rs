@@ -53,8 +53,8 @@ use scandal::compile::{
 };
 use scandal::format::ScanSpec;
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
-    ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+    PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ArrayExprExt,
@@ -196,17 +196,16 @@ impl LeafNode for MemArrayLeaf {
         }
         if let Some((obj_id, ref range, ref counter)) = self.obj {
             counter.fetch_add(1, Ordering::Relaxed);
-            out.push(IoRequest {
-                request_id: IoRequestId(0),
-                target: ReadTarget::new(
+            out.push(IoRequest::new(
+                ReadTarget::new(
                     obj_id,
                     ByteRead::range(
                         range.start,
                         u32::try_from(range.end - range.start).unwrap_or(0),
                     ),
                 ),
-                intent: IoIntent::Fetch(Priority::Demand),
-            });
+                IoIntent::Fetch(Priority::Demand),
+            ));
         }
     }
 

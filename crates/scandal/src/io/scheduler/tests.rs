@@ -26,6 +26,7 @@ use super::IoScheduler;
 mod cancellation;
 mod gap_slabs;
 mod live_cost;
+mod placed;
 mod subscriptions;
 mod terminal;
 
@@ -738,10 +739,9 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
         }
     }
     let waiter = sched.driver_waiter();
-    // Suspend the second drain between a failed reservation and requeue.
-    sched.forming_reads.0.fetch_add(1, Ordering::AcqRel);
-    let (shard, index) = sched.ready.pop().unwrap();
-    assert!(!sched.has_formable_io());
+    // Inspecting a candidate never hides it from an independent driver.
+    let (shard, index) = sched.ready.candidates().next().unwrap();
+    assert!(sched.has_formable_io());
     assert_eq!(budget.in_use_bytes(), 64);
     sched.complete(
         reads[0].id,
@@ -751,7 +751,6 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
         )),
     );
     sched.revisit(&shard, index);
-    sched.forming_reads.0.fetch_sub(1, Ordering::AcqRel);
     assert!(waiter.has_advanced());
     assert_eq!(sched.take_reads(1, &mut reads), 1);
     sched.complete(

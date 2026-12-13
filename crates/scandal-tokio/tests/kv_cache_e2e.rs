@@ -61,8 +61,8 @@ mod kv_cache_e2e_suite {
     use scandal::compile::{Blueprint, EvidenceEvaluator};
     use scandal::host::HostIoDriver;
     use scandal::io::{
-        ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
-        ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+        ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
+        ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
     };
     use scandal::kernel::LateMaterializationMode;
     use scandal::plan::{
@@ -208,7 +208,6 @@ mod kv_cache_e2e_suite {
             let len =
                 u32::try_from(self.byte_range.end - self.byte_range.start).unwrap_or(u32::MAX);
             out.push(IoRequest::new(
-                IoRequestId(0),
                 ReadTarget::new(
                     self.object,
                     ByteRead::range_aligned(self.byte_range.start, len, Alignment::new(8)),

@@ -1,7 +1,7 @@
 use super::IoScheduler;
 use super::demand::{BatchDeliveries, DeferredCacheDrops, FetchWaiter, SessionDeliveries};
 use crate::io::session::{CompletionSink, SessionId};
-use crate::io::types::{Completion, IoRequestId};
+use crate::io::types::Completion;
 use crate::sync::WaitQueue;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -41,18 +41,17 @@ impl Settlement {
     }
     pub(super) fn push(&mut self, fetch: FetchWaiter, delivery: SharedVortexResult<BufferHandle>) {
         drop(fetch.live);
-        self.queue(fetch.session_id, fetch.request_id, fetch.sink, delivery);
+        self.queue(fetch.session_id, fetch.sink, delivery);
     }
 
     pub(in crate::io) fn queue(
         &mut self,
         session_id: SessionId,
-        request_id: IoRequestId,
         sink: CompletionSink,
         delivery: SharedVortexResult<BufferHandle>,
     ) {
         match sink {
-            CompletionSink::Inbox(inbox) => {
+            CompletionSink::Inbox(inbox, request_id) => {
                 let index = Self::index(&mut self.session_index, &self.sessions, session_id);
                 if index == self.sessions.len() {
                     self.sessions.push((session_id, inbox, Vec::new()));

@@ -258,7 +258,6 @@ pub(crate) struct PendingIo {
     pub(crate) state: LeaseState,
     phase: LeasePhase,
     pub(crate) batch: ReadBatch,
-    required: Vec<IoRequest>,
     carried_bufs: ReadBuffers,
 }
 
@@ -1635,15 +1634,9 @@ impl Worker {
     }
 
     fn complete_pending_io(&mut self, mut pending: PendingIo) -> VortexResult<()> {
-        let (handles, hints) = pending.batch.into_ready()?;
+        let (delivered, hints) = pending.batch.into_ready()?;
         let mut entries = pending.carried_bufs.into_placed_entries();
-        entries.extend(
-            pending
-                .required
-                .into_iter()
-                .zip(handles)
-                .map(|(req, handle)| ((req.target, req.placement()), handle)),
-        );
+        entries.extend(delivered);
         if let Some(ahead) = hints {
             let mut arrived = 0u64;
             for (key, handle) in ahead.ready() {

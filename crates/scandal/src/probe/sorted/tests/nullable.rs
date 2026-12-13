@@ -12,8 +12,8 @@ use super::partitions::{DTYPE, leaf};
 use super::{TwoColTable, drive_probe};
 use crate::host::MemoryObjectDriver;
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectIdentity, ObjectSpec,
-    Priority, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec, Priority,
+    ReadTarget,
 };
 use crate::kernel::{CompositeKeySpec, SortKeyColumn, SortOrder};
 use crate::plan::{
@@ -36,11 +36,7 @@ impl LeafNode for ParentValidity {
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         if !rows.is_empty() {
-            out.push(IoRequest::new(
-                IoRequestId(0),
-                self.0,
-                IoIntent::Fetch(Priority::Demand),
-            ));
+            out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
         }
     }
 

@@ -49,8 +49,8 @@ use scandal::plan::{
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, EvalCx, FieldId, FieldTable, IoCx, IoIntent, IoLimits,
-    IoRequest, IoRequestId, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec, OrderMode,
-    Plan, Priority, Progress, ReadBuffers, ReadResult, ReadTarget, RowSet, Scan,
+    IoRequest, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan,
+    Priority, Progress, ReadBuffers, ReadResult, ReadTarget, RowSet, Scan,
 };
 use scandal_bench::open::open_planned;
 use scandal_bench::{
@@ -97,7 +97,6 @@ impl LeafNode for CloudColumnLeaf {
         }
         let byte_len = u32::try_from(self.rows * 4).unwrap_or(u32::MAX);
         out.push(IoRequest::new(
-            IoRequestId(0),
             ReadTarget::new(self.object, ByteRead::range(self.offset, byte_len)),
             IoIntent::Fetch(Priority::Demand),
         ));

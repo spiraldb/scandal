@@ -1,13 +1,14 @@
 //! A subscription can end with a lease, an explicit release, or an entire
 //! scope. Reprice surviving subscribers at the same point in all three cases.
 
+use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::demand::{DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter};
-use super::{IoScheduler, Settlement};
+use super::{IoScheduler, ObjectShard, Settlement};
 use crate::io::session::{CompletionSink, SessionInbox};
-use crate::io::{MemoryPlacement, ReadTarget, ScopeId};
+use crate::io::{ByteRead, MemoryPlacement, ReadTarget, ScopeId};
 
 impl DemandEntry {
     pub(super) fn remove_scope(&mut self, scope_id: ScopeId, withdrawn: &mut Vec<FetchWaiter>) {
@@ -59,7 +60,7 @@ impl IoScheduler {
     ) {
         self.withdraw_fetches(targets, settlement, |sink| {
             matches!(sink,
-                CompletionSink::Inbox(other) if Arc::ptr_eq(inbox,other)
+                CompletionSink::Inbox(other,_) if Arc::ptr_eq(inbox,other)
             )
         });
     }
@@ -110,10 +111,17 @@ impl IoScheduler {
             };
             let mut freed_bytes = 0usize;
             for (target, placement) in &mut run {
-                // A suffix can resolve to a different stripe after discovery.
-                let resolved = target.read.resolve_suffix(shard.object_len());
-                let original = (resolved != target.read).then_some(target.read);
-                for read in std::iter::once(resolved).chain(original) {
+                let extent = shard.object_len();
+                let resolved = target.read.resolve_suffix(extent);
+                // Prior to discovery a suffix was indexed in stripe zero.
+                // Visit aliases before the canonical slab, so a racing
+                // completion cannot republish a grant after the last pass.
+                let aliases = if release_scope.is_some() {
+                    shard.suffix_aliases((resolved, placement), extent)
+                } else {
+                    SmallVec::from_iter((resolved != target.read).then_some(target.read))
+                };
+                for read in aliases.into_iter().chain(std::iter::once(resolved)) {
                     let stripe = shard.sub_shard_for_read(read);
                     let mut demand = shard.sub_shards[stripe].demand.lock();
                     let had_cache = demand.has_host_cache();
@@ -123,7 +131,9 @@ impl IoScheduler {
                         &mut settlement.deferred,
                         |entry| remove(entry, &mut settlement.cancelled),
                     );
-                    if let Some(scope) = release_scope {
+                    if read == resolved
+                        && let Some(scope) = release_scope
+                    {
                         settlement.driver_changed |= self.withdraw_slabs(
                             &mut demand,
                             scope,
@@ -134,7 +144,7 @@ impl IoScheduler {
                         );
                     }
                     if released {
-                        self.reconcile(&shard, stripe, &demand, true);
+                        self.reconcile(&shard, stripe, &demand);
                     }
                     self.cache_transition(&shard, stripe, had_cache, demand.has_host_cache());
                     freed_bytes = freed_bytes.saturating_add(freed);
@@ -239,5 +249,35 @@ impl IoScheduler {
             deferred.entry(demand.entries.remove(&key));
         }
         (changed, freed_host_held, orphaned)
+    }
+}
+
+impl ObjectShard {
+    /// Only explicit releases affect other subscriptions. A nonempty prefix
+    /// leaves exactly one possible original length. A whole-object read can
+    /// alias any longer unresolved suffix, all of which live in stripe zero.
+    fn suffix_aliases(
+        &self,
+        (read, placement): DemandKey,
+        extent: Option<u64>,
+    ) -> SmallVec<[ByteRead; 1]> {
+        let mut aliases = SmallVec::new();
+        if let ByteRead::Range { offset, len, .. } = read
+            && let Some(total) = extent
+            && offset.checked_add(u64::from(len)) == Some(total)
+        {
+            if offset > 0 {
+                aliases.push(ByteRead::suffix(len));
+            } else {
+                let demand = self.sub_shards[0].demand.lock();
+                aliases.extend(demand.entries.keys().filter_map(|&(candidate, where_)| {
+                    (placement == where_
+                        && matches!(candidate, ByteRead::Suffix { .. })
+                        && candidate.resolve_suffix(extent) == read)
+                        .then_some(candidate)
+                }));
+            }
+        }
+        aliases
     }
 }

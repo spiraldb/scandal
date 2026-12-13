@@ -59,8 +59,8 @@ use scandal::compile::{
 };
 use scandal::format::ScanSpec;
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
-    ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+    PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
@@ -634,11 +634,10 @@ impl LeafNode for IoBackedArrayLeaf {
             return;
         }
         self.reads_requested.fetch_add(1, Ordering::Relaxed);
-        out.push(IoRequest {
-            request_id: IoRequestId(0),
-            target: ReadTarget::new(self.object, ByteRead::range(self.offset, self.len_bytes)),
-            intent: IoIntent::Fetch(Priority::Demand),
-        });
+        out.push(IoRequest::new(
+            ReadTarget::new(self.object, ByteRead::range(self.offset, self.len_bytes)),
+            IoIntent::Fetch(Priority::Demand),
+        ));
     }
 
     fn decode(

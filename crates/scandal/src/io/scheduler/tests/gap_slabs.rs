@@ -12,8 +12,8 @@ use crate::io::object::ObjectSpec;
 use crate::io::read_batch::{ReadBatchBuilder, ReadBatchStep};
 use crate::io::scheduler::{IoScheduler, ObjectShard};
 use crate::io::types::{
-    ByteRead, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId, MemoryPlacement, Priority,
-    ReadResult, ReadTarget,
+    ByteRead, DeviceId, IoIntent, IoLimits, IoRequest, MemoryPlacement, Priority, ReadResult,
+    ReadTarget,
 };
 
 struct BudgetWake {
@@ -104,7 +104,7 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
     let mut session = scope.session();
     let fetch = IoIntent::Fetch(Priority::Demand);
     let target = |read| ReadTarget::new(object, read);
-    let request = |read| IoRequest::new(IoRequestId(0), target(read), fetch);
+    let request = |read| IoRequest::new(target(read), fetch);
     for offset in [8, 64] {
         let _ = session.submit(target(ByteRead::range(offset, 8)), fetch);
     }

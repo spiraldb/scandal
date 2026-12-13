@@ -163,7 +163,7 @@ fn first_device_limit_includes_an_unfinished_physical_read() {
 }
 
 #[test]
-fn release_while_a_blocked_stripe_is_parked_wakes_a_late_driver() {
+fn a_late_driver_can_take_the_blocked_stripe_during_a_sibling_grant() {
     let host = Arc::new(Host::default());
     let budget = SegmentBudget::new(100).with_accountant(host.clone());
     let sched = Arc::new(IoScheduler::new(
@@ -188,13 +188,23 @@ fn release_while_a_blocked_stripe_is_parked_wakes_a_late_driver() {
     let callback = Arc::clone(&sched);
     *host.on_grant.lock() = Some(Box::new(move || {
         drop(active);
-        assert_eq!(callback.take_reads(1, &mut Vec::new()), 0);
-        *observer.lock() = Some(callback.driver_waiter());
+        let mut other = Vec::new();
+        assert_eq!(callback.take_reads(1, &mut other), 1);
+        *observer.lock() = other.pop();
     }));
     assert_eq!(sched.take_reads(2, &mut reads), 1);
-    assert!(driver.lock().as_ref().is_some_and(|w| w.has_advanced()));
-    assert_eq!(sched.take_reads(1, &mut reads), 1);
+    let concurrent = driver.lock().take().expect("concurrent driver");
+    assert_eq!(concurrent.priority, Priority::Pioneer);
+    assert_eq!(reads[0].priority, Priority::Demand);
+    assert_eq!(sched.take_reads(1, &mut reads), 0);
     assert_eq!(budget.in_use_bytes(), 70);
+    for id in [concurrent.id, reads[0].id] {
+        sched.complete(
+            id,
+            Err(Arc::new(vortex_error::vortex_err!("injected cancellation"))),
+        );
+    }
+    assert_eq!(budget.total_bytes(), 0);
 }
 
 #[test]

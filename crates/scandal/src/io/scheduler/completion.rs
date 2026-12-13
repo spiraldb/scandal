@@ -273,7 +273,7 @@ impl IoScheduler {
                 cache.publish_slab(self, &mut demand);
             }
             self.cache_transition(&shard, sub_idx, had_cache, demand.has_host_cache());
-            self.reconcile(&shard, sub_idx, &demand, true);
+            self.reconcile(&shard, sub_idx, &demand);
         }
         let settlement = deliveries.settle(group.physical_read, result);
         let owner = owner.or_else(|| reservation.and_then(|r| r.release(self)));
@@ -320,7 +320,7 @@ impl IoScheduler {
                         dropped_held_bytes = dropped_held_bytes.saturating_add(freed_host);
                     }
                 }
-                self.reconcile(&shard, index, &demand, true);
+                self.reconcile(&shard, index, &demand);
                 if dropped_held_bytes > 0 {
                     self.held_host_bytes
                         .0

@@ -52,9 +52,9 @@ use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
 use scandal::host::HostIoDriver;
 use scandal::io::{
-    ByteRead, CoalesceConfig, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId,
-    IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
-    ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoScheduler,
+    MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult,
+    ReadTarget,
 };
 use scandal::plan::{ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet};
 use scandal::scan::{OrderMode, Progress, Scan};
@@ -309,13 +309,9 @@ impl LeafNode for PlacedI64Leaf {
             return;
         }
         out.push(
-            IoRequest::new(
-                IoRequestId(0),
-                self.target(),
-                IoIntent::Fetch(Priority::Demand),
-            )
-            .with_placement(self.placement)
-            .with_alignment(self.alignment),
+            IoRequest::new(self.target(), IoIntent::Fetch(Priority::Demand))
+                .with_placement(self.placement)
+                .with_alignment(self.alignment),
         );
     }
 
@@ -612,7 +608,7 @@ mod tests {
         let device = DeviceId(0);
         let placement = MemoryPlacement::Device(device);
         let weak = ReadTarget::new(obj, ByteRead::range(0, 8));
-        let strong = IoRequest::new(IoRequestId(0), weak, IoIntent::Fetch(Priority::Demand))
+        let strong = IoRequest::new(weak, IoIntent::Fetch(Priority::Demand))
             .with_placement(placement)
             .with_alignment(Alignment::of::<u64>());
         let handle = BufferHandle::new_device(MockDeviceBuffer::new(

@@ -41,8 +41,8 @@ mod runtime_suite {
     use scandal::compile::Blueprint;
     use scandal::host::HostIoDriver;
     use scandal::io::{
-        ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
-        ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+        ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
+        ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
     };
     use scandal::plan::{
         ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
@@ -261,14 +261,13 @@ mod runtime_suite {
 
         fn reads(&self, _rows: &RowSet, out: &mut Vec<IoRequest>) {
             let len = u32::try_from(self.rows * 8).unwrap_or(u32::MAX);
-            out.push(IoRequest {
-                request_id: IoRequestId(0),
-                target: ReadTarget::new(
+            out.push(IoRequest::new(
+                ReadTarget::new(
                     self.object,
                     ByteRead::range_aligned(self.byte_offset, len, Alignment::new(8)),
                 ),
-                intent: IoIntent::Fetch(Priority::Demand),
-            });
+                IoIntent::Fetch(Priority::Demand),
+            ));
         }
 
         fn decode(

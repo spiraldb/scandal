@@ -608,11 +608,10 @@ impl ParquetRangeSlicer {
         if targets.is_empty() {
             return Ok(vec![Bytes::new(); ranges.len()]);
         }
-        let handles = io
-            .submit_fetch(targets.iter().copied(), priority)
-            .wait()
-            .await?;
-        let entries: Vec<(ReadTarget, BufferHandle)> = targets.into_iter().zip(handles).collect();
+        let entries = io
+            .fetch_with_options(targets, priority, false)
+            .await?
+            .into_entries();
         ranges
             .iter()
             .map(|r| Self::slice_exact(r, &entries))

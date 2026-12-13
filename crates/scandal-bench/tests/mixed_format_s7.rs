@@ -252,9 +252,8 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
             &self.dtype
         }
         fn reads(&self, _rows: &scandal::kernel::RowSet, out: &mut Vec<scandal::plan::IoRequest>) {
-            out.push(scandal::plan::IoRequest {
-                request_id: scandal::IoRequestId(0),
-                target: scandal::io::ReadTarget {
+            out.push(scandal::plan::IoRequest::new(
+                scandal::io::ReadTarget {
                     object: self.object,
                     read: ByteRead::Range {
                         offset: 0,
@@ -262,8 +261,8 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
                         alignment: vortex_buffer::Alignment::new(4),
                     },
                 },
-                intent: scandal::io::IoIntent::Fetch(scandal::io::Priority::Demand),
-            });
+                scandal::io::IoIntent::Fetch(scandal::io::Priority::Demand),
+            ));
         }
         fn decode(
             &self,

@@ -11,8 +11,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::budget::SegmentBudget;
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectSpec, Priority,
-    ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, Priority, ReadResult,
+    ReadTarget,
 };
 use crate::kernel::{MergePolicy, SortOrder};
 use crate::plan::combinators::ConstantLeaf;
@@ -37,11 +37,7 @@ impl LeafNode for Segment {
     }
 
     fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
-        out.push(IoRequest::new(
-            IoRequestId(0),
-            self.0,
-            IoIntent::Fetch(Priority::Demand),
-        ));
+        out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
     }
 
     fn decode(
