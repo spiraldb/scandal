@@ -181,15 +181,16 @@ enum ParkState {
     WokenWhilePolling,
     /// The scan parked, and the waker owns the task's rescheduler.
     Parked(Rescheduler),
-    /// The waker rescheduled the task. Later wakes are for a park that is over.
-    Rescheduled,
+    /// The task resumed or withdrew. Any detached wake is obsolete.
+    Finished,
 }
 
 impl ParkWaker {
-    /// Resets the waker before a new park attempt on the owning worker task.
-    fn reset(&self) {
-        let mut state = self.0.lock();
-        *state = ParkState::Polling;
+    // A queue may have detached a callback but not invoked it yet.
+    // Disarm the shared target before removing the registrations.
+    fn withdraw(&self) {
+        let old = mem::replace(&mut *self.0.lock(), ParkState::Finished);
+        drop(old);
     }
 
     /// Hands the waker `task`'s rescheduler, unless the waker already fired. Returns whether the
@@ -220,11 +221,11 @@ impl Wake for ParkWaker {
                     None
                 }
                 ParkState::Parked(rescheduler) => {
-                    *state = ParkState::Rescheduled;
+                    *state = ParkState::Finished;
                     Some(rescheduler)
                 }
-                ParkState::Rescheduled => {
-                    *state = ParkState::Rescheduled;
+                ParkState::Finished => {
+                    *state = ParkState::Finished;
                     None
                 }
             }
@@ -267,27 +268,33 @@ pub(crate) struct WorkerWaitState {
     // A parked DuckDB task outlives step_worker. The next drive or task
     // cancellation retires all three sources together.
     parked: [Option<WaitRegistration>; 3],
-    park_waker: Option<(Arc<ParkWaker>, Waker)>,
+    park_waker: Option<Arc<ParkWaker>>,
     latch: Option<(Arc<Latch>, Waker)>,
 }
 
+impl Drop for WorkerWaitState {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+
 impl WorkerWaitState {
-    fn park_waker(&mut self) -> (&Arc<ParkWaker>, &Waker) {
-        let needs_fresh = self
-            .park_waker
-            .as_ref()
-            .is_none_or(|(inner, _)| Arc::strong_count(inner) > 2);
-        if needs_fresh {
-            let inner = Arc::new(ParkWaker::default());
-            let waker = Waker::from(Arc::clone(&inner));
-            self.park_waker = Some((inner, waker));
+    fn withdraw(&mut self) {
+        if let Some(waker) = &self.park_waker {
+            waker.withdraw();
         }
-        let (waker_inner, waker) = self
-            .park_waker
-            .as_ref()
-            .vortex_expect("park_waker just initialized");
-        waker_inner.reset();
-        (waker_inner, waker)
+        self.parked = Default::default();
+    }
+
+    fn park_waker(&mut self) -> (&Arc<ParkWaker>, Waker) {
+        let inner = self.park_waker.get_or_insert_with(Arc::default);
+        // Reuse only if no detached wake can target this generation.
+        if let Some(unique) = Arc::get_mut(inner) {
+            *unique = ParkWaker::default();
+        } else {
+            *inner = Arc::default();
+        }
+        (inner, Waker::from(Arc::clone(inner)))
     }
 
     fn latch(&mut self) -> (&Arc<Latch>, &Waker) {
@@ -416,7 +423,7 @@ impl DuckDbIo {
         wait_state: &mut WorkerWaitState,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
-        wait_state.parked = Default::default();
+        wait_state.withdraw();
         loop {
             match worker.drive(exec_ctx, &mut InlineExecutor) {
                 Ok(DriveStep::Batch(array)) => return Polled::Ready(Some(Ok(array))),
@@ -454,7 +461,7 @@ impl DuckDbIo {
                     match waiting {
                         Waiting::Park(task) => {
                             let (park_waker, waker) = wait_state.park_waker();
-                            let Some(registrations) = subscribe(waker) else {
+                            let Some(registrations) = subscribe(&waker) else {
                                 continue;
                             };
                             if !self.0.has_remote_objects.load(Ordering::Relaxed) {
@@ -713,6 +720,11 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use scandal::sync::WaitQueue;
+    use std::sync::Barrier;
+    use std::task::{Wake, Waker};
+    use std::thread;
+
     use super::ParkableTask;
     use super::Rescheduler;
     use super::WorkerWaitState;
@@ -726,6 +738,38 @@ mod tests {
                 count.fetch_add(1, Ordering::AcqRel);
             })
         }
+    }
+
+    struct HoldWake(Barrier);
+
+    impl Wake for HoldWake {
+        fn wake(self: Arc<Self>) {
+            self.0.wait();
+            self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_detached_notification_cannot_reschedule_a_retired_park() {
+        let queue = WaitQueue::new();
+        let gate = Arc::new(HoldWake(Barrier::new(2)));
+        let _first = queue
+            .waiter()
+            .register_scoped(Waker::from(gate.clone()))
+            .unwrap();
+        let task = CountingTask(Arc::default());
+        let mut state = WorkerWaitState::default();
+        let (park, waker) = state.park_waker();
+        let registration = queue.waiter().register_scoped(waker).unwrap();
+        assert!(park.park(&task));
+        state.parked[0] = Some(registration);
+        thread::scope(|threads| {
+            threads.spawn(|| queue.notify_all());
+            gate.0.wait();
+            drop(state);
+            gate.0.wait();
+        });
+        assert_eq!(task.0.load(Ordering::Acquire), 0);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! Only a live pull can convert a temporary refusal into a format error.
+mod faults;
 mod progress;
 use super::*;
 use crate::scan::{DriveStep, WorkerExecutor};

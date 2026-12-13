@@ -186,7 +186,7 @@ impl V3FileScan {
 
     /// Approximate progress percentage for DuckDB's progress bar.
     pub(crate) fn progress(&self) -> f64 {
-        if self.total_rows == 0 || self.participant.scan().is_exhausted() {
+        if self.total_rows == 0 {
             return 100.0;
         }
         let emitted = self
@@ -217,6 +217,9 @@ impl V3FileScan {
                     .fetch_add(array.len() as u64, Ordering::Relaxed);
             }
             Polled::Ready(None) => {
+                if self.participant.scan().is_exhausted() {
+                    self.rows_emitted.store(self.total_rows, Ordering::Relaxed);
+                }
                 release_thread_caches();
             }
             Polled::Ready(Some(Err(_))) | Polled::Blocked(_) => {}
@@ -232,7 +235,6 @@ pub(crate) struct V3TableScan {
     io: DuckDbIo,
     _registered_objects: Vec<RegisteredObject>,
     initial_units: usize,
-    peak_units: AtomicUsize,
     completed_batches: AtomicUsize,
     max_progress_bps: AtomicUsize,
 }
@@ -246,7 +248,6 @@ impl V3TableScan {
             io,
             _registered_objects: registered_objects,
             initial_units,
-            peak_units: AtomicUsize::new(initial_units),
             completed_batches: AtomicUsize::new(0),
             max_progress_bps: AtomicUsize::new(0),
         }
@@ -274,24 +275,23 @@ impl V3TableScan {
             &mut worker.wait_state,
             waiting,
         );
-        if matches!(&polled, Polled::Ready(Some(Ok(_)))) {
-            self.completed_batches.fetch_add(1, Ordering::Relaxed);
+        match &polled {
+            Polled::Ready(Some(Ok(_))) => {
+                self.completed_batches.fetch_add(1, Ordering::Relaxed);
+            }
+            Polled::Ready(None) if self.participant.scan().is_exhausted() => {
+                self.max_progress_bps.store(10_000, Ordering::Relaxed);
+            }
+            _ => {}
         }
         polled
     }
 
-    /// Monotonic approximate progress percentage (`0.0..=100.0`).
+    /// Monotonic approximate progress percentage. Only observed EOF can
+    /// publish 100%. A queue snapshot can omit privately held compute.
     pub(crate) fn progress(&self) -> f64 {
-        if self.participant.scan().is_exhausted() {
-            return 100.0;
-        }
         let completed = self.completed_batches.load(Ordering::Relaxed);
-        let total = self
-            .peak_units
-            .fetch_max(completed.saturating_add(1), Ordering::Relaxed)
-            .max(self.initial_units)
-            .max(completed.saturating_add(1))
-            .max(1);
+        let total = self.initial_units.max(completed.saturating_add(1));
         let bps_u128 = ((completed as u128).saturating_mul(10_000) / (total as u128)).min(9_999);
         let bps = usize::try_from(bps_u128).unwrap_or(9_999);
         let high_water = self
@@ -464,6 +464,8 @@ mod tests {
         let Step::Compute(held) = owner.worker.poll()? else {
             panic!("expected first lease")
         };
+        // Private compute can leave all queues empty before any output.
+        assert!(table.progress() < 100.0);
         let counter = ParkCounter(Arc::default());
         let mut peer = table.worker();
         assert!(matches!(

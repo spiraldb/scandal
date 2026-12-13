@@ -34,19 +34,33 @@ impl ScanParticipant {
 
 impl Drop for ScanParticipant {
     fn drop(&mut self) {
-        self.0.work.retire(None);
+        self.0.work.retire(Departure::Participant);
+    }
+}
+
+// A bare Scan is the host's only way to create another worker. Once a
+// host opts into explicit participation, only its reserved rights count.
+enum Departure<'a> {
+    Handle,
+    Participant,
+    Worker(&'a Arc<WorkerDeque>),
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.work.retire(Departure::Handle);
     }
 }
 
 /// Keeps the deque registered through the entire handoff, including
 /// destruction of the worker's private continuations.
 pub(in crate::scan) struct Registration {
-    // Live from the beginning of Worker::drop through the final registry
-    // decision. A synchronous wake cannot see a gap before backlog cleanup.
-    pub(in crate::scan) handoff: Option<ConsumerTurn>,
     pub(in crate::scan) index: usize,
     pub(in crate::scan) run: Arc<Work>,
     pub(in crate::scan) deque: Arc<WorkerDeque>,
+    // Live from the beginning of Worker::drop through the final registry
+    // decision. A synchronous wake cannot see a gap before backlog cleanup.
+    pub(in crate::scan) handoff: Option<ConsumerTurn>,
 }
 
 impl Deref for Registration {
@@ -61,7 +75,7 @@ impl Drop for Registration {
     fn drop(&mut self) {
         let _callbacks = Callbacks::enter();
         self.deque.clear();
-        self.run.retire(Some(&self.deque));
+        self.run.retire(Departure::Worker(&self.deque));
     }
 }
 
@@ -80,18 +94,28 @@ impl Work {
         self.steal_pool.members.read().deques.is_empty() && self.frontier.is_exhausted()
     }
 
-    fn retire(&self, worker: Option<&Arc<WorkerDeque>>) {
+    fn retire(&self, departure: Departure<'_>) {
         let _callbacks = Callbacks::enter();
         let (drained, cancel) = {
             let mut members = self.steal_pool.members.write();
-            if let Some(deque) = worker {
-                members.remove(deque);
-            } else {
-                let Some(count) = &mut members.reservations else {
-                    unreachable!("a participant reserves its run at construction")
-                };
-                debug_assert_ne!(*count, 0);
-                *count -= 1;
+            match departure {
+                Departure::Worker(deque) => members.remove(deque),
+                Departure::Participant => {
+                    let Some(count) = &mut members.reservations else {
+                        unreachable!("a participant reserves its run at construction")
+                    };
+                    debug_assert_ne!(*count, 0);
+                    *count -= 1;
+                }
+                Departure::Handle => {
+                    // Explicit participants keep the handle alive. They
+                    // have already retired when its final Arc drops.
+                    if let Some(remaining) = members.reservations {
+                        debug_assert_eq!(remaining, 0);
+                        return;
+                    }
+                    members.reservations = Some(0);
+                }
             }
             if !members.deques.is_empty() {
                 return;
@@ -105,7 +129,7 @@ impl Work {
         // No driver callback, destructor or wake may run under membership.
         if cancel {
             self.discard();
-        } else if drained && worker.is_some() {
+        } else if drained && matches!(departure, Departure::Worker(_)) {
             self.bindings.dictionaries.close();
             self.io_scope.clear();
         }

@@ -6,7 +6,7 @@ use crate::scan::steal::StealableSlot;
 use crate::scan::worker::dispatch::PLANNING_QUANTUM;
 use crate::scan::{ComputeWork, Worker};
 
-fn payload(io: &IoScheduler, name: &'static str) -> Arc<Plan> {
+pub(super) fn payload(io: &IoScheduler, name: &'static str) -> Arc<Plan> {
     let target = ReadTarget::new(
         io.register(ObjectSpec::nvme(name, Some(4))),
         ByteRead::range(0, 4),
@@ -17,7 +17,7 @@ fn payload(io: &IoScheduler, name: &'static str) -> Arc<Plan> {
     ))))
 }
 
-fn load(
+pub(super) fn load(
     io: &Arc<IoScheduler>,
     name: &'static str,
 ) -> VortexResult<(Arc<Scan>, Worker, ComputeWork)> {
