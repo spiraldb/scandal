@@ -29,7 +29,7 @@ fn equal_priority_direct_join_reactivates_a_dormant_ticket() {
     scope.flush(&mut session);
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
     ack.complete(Ok(ledger.read(8)));
-    assert!(budget.reclaim_unclaimed(None).0);
+    assert!(budget.reclaim_unclaimed(None, || false).0);
     let crate::io::read_batch::unclaimed::Claim::Restaged { batch, .. } =
         wave.claim(&mut session).unwrap()
     else {

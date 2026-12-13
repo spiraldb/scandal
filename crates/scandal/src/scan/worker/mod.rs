@@ -36,6 +36,7 @@ mod unnest_project;
 
 use self::kv_cache::ActiveKvLookup;
 use super::unnest;
+use crate::sync::Callbacks;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -2102,6 +2103,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        let _callbacks = Callbacks::enter();
         let _handoff = self.begin_turn();
         self.issuer.retire();
         // The last deque removal can synchronously wake a peer. Keep

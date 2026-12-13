@@ -64,10 +64,14 @@ fn two_active_partial_waves_cannot_deadlock_each_other() {
         }
         assert_eq!(ledger.charged(), 8);
         assert_eq!((wa.remaining(), wb.remaining()), (1, 1));
-        for (_, ack) in io.issue_reads(None, 2) {
+        // A single refund can fund the next read. Complete it before
+        // asking for another, then force both waves into retry together.
+        for _ in 0..2 {
+            let (_, ack) = io.issue_reads(None, 1).next().unwrap();
             ack.complete(Ok(ledger.read(4)));
         }
         assert!(wa.is_ready() && wb.is_ready());
+        assert!(budget.reclaim_unclaimed(None, || false).0);
         a.invalidate();
         b.invalidate();
         let ra = claim_retry(wa, &mut one);
@@ -242,7 +246,7 @@ fn overlapping_retries_only_pay_for_the_transfers_they_issue() {
                 ack.complete(Ok(ledger.read(4)));
             }
             assert!(wave.is_ready());
-            assert!(budget.reclaim_unclaimed(None).0);
+            assert!(budget.reclaim_unclaimed(None, || false).0);
             claim_retry(wave, session)
         };
         let wa = restage(&mut one, &[x, y]);
@@ -324,7 +328,7 @@ fn recovery_uses_the_resolved_key_and_never_pins_a_late_slab() {
             None,
         )));
     }
-    assert!(budget.reclaim_unclaimed(None).0);
+    assert!(budget.reclaim_unclaimed(None, || false).0);
     let Claim::Restaged { batch, .. } = wave.claim(&mut session).unwrap() else {
         panic!("must retry")
     };

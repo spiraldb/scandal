@@ -166,11 +166,11 @@ impl IoScheduler {
                         let driver = sponsor
                             .pull()
                             .map(|(batch, wait)| (self, session_filter, batch, wait));
-                        let (released, owner) = budget.reclaim_unclaimed(driver);
-                        protected = owner;
-                        if released {
+                        let (released, owner) = budget.reclaim_unclaimed(driver, || {
                             decision = offer.fund(budget);
-                        }
+                            !matches!(decision, Admission::Denied(_))
+                        });
+                        protected = owner;
                         // A consumer may have claimed the very last slot,
                         // or a refund callback may have delivered a new one.
                         // A stale denial must never outlive either transition.

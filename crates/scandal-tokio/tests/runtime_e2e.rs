@@ -1632,7 +1632,13 @@ mod runtime_suite {
             }
         }
         const CAP: usize = 16384;
-        for mode in 0..3 {
+        struct Fault;
+        impl Wake for Fault {
+            fn wake(self: Arc<Self>) {
+                panic!("injected failed budget wake");
+            }
+        }
+        for mode in 0..5 {
             let accountant = StrictHostAccountant::new(CAP);
             let rt = ScanRuntime::builder()
                 .with_memory_budget_bytes(2 * CAP)
@@ -1654,6 +1660,12 @@ mod runtime_suite {
             let io = rt.scheduler();
             assert!(matches!(worker.poll()?, Step::Blocked(_)));
             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            let held_scope = io.scope();
+            let alias = (mode >= 3).then(|| {
+                let mut b = ReadBatchBuilder::default();
+                b.add_fetch(ReadTarget::new(obj, read.read));
+                held_scope.submit_batch(&mut held_scope.session(), b, Priority::Demand)
+            });
             ack.complete(rt.io_router().execute_read_sync(read).unwrap());
             let Step::Compute(work) = worker.poll()? else {
                 panic!("expected decode")
@@ -1667,6 +1679,26 @@ mod runtime_suite {
             b.add_fetch(ReadTarget::new(peer, ByteRead::range(0, CAP as u32)));
             let wave = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
             assert_eq!(io.issue_reads(None, 1).len(), 0);
+            if mode >= 3 {
+                let _registration = rt
+                    .budget()
+                    .waiter()
+                    .register_scoped(Waker::from(Arc::new(Fault)))
+                    .unwrap();
+                let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if mode == 3 {
+                        drop(work);
+                    } else {
+                        drop(work.execute().unwrap());
+                    }
+                }));
+                assert!(lost.is_err());
+                assert!(worker.poll().is_err());
+                drop(alias);
+                drop(wave);
+                assert_eq!(accountant.reserved_bytes(), 0);
+                continue;
+            }
             let _reg = rt
                 .budget()
                 .waiter()

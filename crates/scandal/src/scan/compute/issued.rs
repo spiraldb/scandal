@@ -10,6 +10,7 @@ use vortex_error::{VortexError, VortexResult, vortex_err};
 use super::{ComputeTask, Computed, ReadyCompute};
 use crate::budget::segment_budget::ConsumerTurn;
 use crate::scan::driver::Work;
+use crate::sync::Callbacks;
 
 // The worker and its outstanding tickets are the only strong references.
 // Keep this private. Workers can be retired and their host IDs reused.
@@ -31,10 +32,11 @@ impl Origin {
         }
     }
     fn abandon(&self) {
-        self.end_turn();
+        let _callbacks = Callbacks::enter();
         if let Some(run) = self.run.upgrade() {
             run.fail_input(vortex_err!("worker lost an outstanding computation"));
         }
+        self.end_turn();
     }
 }
 
@@ -117,6 +119,7 @@ struct Ticket {
 
 impl Ticket {
     fn fail(&mut self, error: VortexError) -> VortexError {
+        let _callbacks = Callbacks::enter();
         let cause = match self.origin.as_ref().and_then(|origin| origin.run.upgrade()) {
             Some(run) => run.fail_input(error),
             None => error,

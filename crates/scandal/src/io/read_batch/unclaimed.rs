@@ -162,13 +162,24 @@ impl SegmentBudget {
     pub(in crate::io) fn reclaim_unclaimed(
         &self,
         driver: Option<(&IoScheduler, Option<SessionId>, &BatchSink, &Pull)>,
+        mut funded: impl FnMut() -> bool,
     ) -> (bool, Option<BatchSink>) {
         let candidates: Vec<_> = self.unclaimed().waves.lock().values().cloned().collect();
-        let mut refund = None;
-        let mut retired = Vec::new();
+        let mut released = false;
         let mut protected = None;
         let mut repoll = 0;
+        let yield_to = |cutoff| {
+            if cutoff != 0
+                && let Some((_, _, batch, contender)) = driver
+                && let Some(wait) = contender.wait.upgrade()
+            {
+                batch.yield_to(cutoff);
+                wait.invalidate();
+            }
+        };
         for weak in candidates {
+            let mut refund = None;
+            let mut retired = Vec::new();
             let Some(batch) = weak.upgrade() else {
                 continue;
             };
@@ -212,17 +223,22 @@ impl SegmentBudget {
                     retired.push(std::mem::replace(slot, Slot::Reclaimed(req)));
                 }
             }
+            drop(wave);
+            if retired.is_empty() {
+                continue;
+            }
+            // Losing one slot commits this wave to replay. Release its
+            // other aliases too, then price the actual transfer before
+            // disturbing another wave. A shared alias may refund nothing.
+            released = true;
+            yield_to(std::mem::take(&mut repoll));
+            drop(retired);
+            drop(refund);
+            if funded() {
+                break;
+            }
         }
-        if repoll != 0
-            && let Some((_, _, batch, contender)) = driver
-            && let Some(wait) = contender.wait.upgrade()
-        {
-            batch.yield_to(repoll);
-            wait.invalidate();
-        }
-        let released = !retired.is_empty();
-        drop(retired);
-        drop(refund);
+        yield_to(repoll);
         (released, protected)
     }
 }

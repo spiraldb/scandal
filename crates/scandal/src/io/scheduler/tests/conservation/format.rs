@@ -356,3 +356,44 @@ fn skewed_polls_cannot_reissue_the_same_logical_reads_forever() {
         assert!(!io.has_pending_io());
     }
 }
+
+#[test]
+fn reclaim_stops_when_the_actual_transfer_is_funded() {
+    let ledger = Ledger::new(8);
+    let budget = SegmentBudget::new(32).with_accountant(ledger.clone());
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(budget.clone()),
+    ));
+    let peer = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+    let scope = io.scope();
+    let mut session = scope.session();
+    let mut cx = IoCx::new(&scope, &mut session);
+    let mut inputs = (0..8)
+        .map(|i| cx.submit_fetch([key(&io, &format!("input{i}"), 1)], Priority::Demand))
+        .collect::<Vec<_>>();
+    let full = io.issue_reads(None, 8);
+    assert_eq!(full.len(), 8);
+    for (_, ack) in full {
+        ack.complete(Ok(ledger.read(1)));
+    }
+    let direct = peer.scope();
+    // More displacements than the per-wave retry ceiling. Each
+    // replacement is the newest candidate and yields to its peers.
+    for i in 0..16 {
+        let mut pulse = ReadBatchBuilder::default();
+        pulse.add_fetch(key(&peer, "pressure", 1));
+        let need = direct.submit_batch(&mut direct.session(), pulse, Priority::Demand);
+        let (_, ack) = peer.issue_reads(None, 1).next().unwrap();
+        ack.complete(Ok(ledger.read(1)));
+        assert!(matches!(need.poll(), ReadBatchStep::Ready(Ok(_))));
+        assert_eq!(ledger.charged(), 7);
+        assert!(matches!(inputs[i % 8].poll(), ReadBatchStep::Blocked(_)));
+        let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+        ack.complete(Ok(ledger.read(1)));
+    }
+    for mut input in inputs {
+        assert!(matches!(input.poll(), ReadBatchStep::Ready(Ok(_))));
+    }
+    assert_eq!(ledger.charged(), 0);
+}

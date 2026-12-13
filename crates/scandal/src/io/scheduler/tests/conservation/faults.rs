@@ -107,7 +107,7 @@ fn reclaiming_partial_input_keeps_the_original_failure_and_wait_epoch() {
     a.complete(Ok(ledger.read(64)));
     // Reclamation disposes only of the first result. Its sibling
     // retains its credit and its failure must reach this exact waiter.
-    assert!(budget.reclaim_unclaimed(None).0);
+    assert!(budget.reclaim_unclaimed(None, || false).0);
     assert_eq!(ledger.charged(), 64);
     assert!(!waiting.has_advanced());
     assert_eq!(batch.remaining(), 1);
