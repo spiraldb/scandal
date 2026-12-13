@@ -155,11 +155,12 @@ fn collect_rows(
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let mut worker = scan.worker();
     let mut actual = Vec::new();
-    loop {
+    for _ in 0..1024 {
         let batch = match worker.step()? {
             Progress::Batch(batch) => batch,
-            Progress::Done => break,
-            Progress::Yield | Progress::Blocked(_) => continue,
+            Progress::Done => return Ok(actual),
+            Progress::Yield => continue,
+            Progress::Blocked(_) => vortex_error::vortex_bail!("resident list blocked"),
         };
         assert!(batch.len() <= max_rows);
         assert_eq!(batch.dtype(), virtual_dtype);
@@ -173,7 +174,7 @@ fn collect_rows(
             ));
         }
     }
-    Ok(actual)
+    vortex_error::vortex_bail!("resident list exceeded step limit")
 }
 
 #[test]

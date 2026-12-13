@@ -62,11 +62,15 @@ fn committed_windows_allow_dynamic_selection_but_require_stable_measures() -> Vo
     Ok(())
 }
 
-fn measures(dtype: &DType) -> ScanSpec {
+fn requests(dtype: &DType) -> Vec<AggRequest> {
     let sum = AggRequest::root(dtype.clone(), SumV2.bind(NumericalAggregateOpts::default()));
+    vec![AggRequest::row_count(), sum]
+}
+
+fn measures(dtype: &DType) -> ScanSpec {
     ScanSpec::new(Arc::new(Blueprint::compile_aggregates(
         None,
-        vec![AggRequest::row_count(), sum],
+        requests(dtype),
     )))
 }
 

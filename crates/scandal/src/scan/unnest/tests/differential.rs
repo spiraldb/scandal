@@ -20,7 +20,7 @@ use super::{ViewFields, collect_rows, metadata};
 enum Selection {
     All,
     Contains,
-    MatchingElements,
+    MatchingElements(u64),
 }
 
 impl Selection {
@@ -38,7 +38,7 @@ impl Selection {
                 rows.push((id as u64, None));
             }
             for &item in items {
-                if !matches!(self, Self::MatchingElements) || item == 1 {
+                if !matches!(self, Self::MatchingElements(value) if value != item) {
                     rows.push((id as u64, Some(item)));
                 }
             }
@@ -56,9 +56,9 @@ impl Selection {
             Self::All => None,
             _ => Some(list_contains(col("items"), lit(1_u64)).bind(dtype)?),
         };
-        if matches!(self, Self::MatchingElements) {
+        if let Self::MatchingElements(value) = self {
             let elem = UnnestSpec::elem_dtype(dtype, &path)?;
-            spec = spec.with_element_filter(eq(root(), lit(1_u64)).bind(&elem)?);
+            spec = spec.with_element_filter(eq(root(), lit(value)).bind(&elem)?);
         }
         let bp = Blueprint::compile_emit(filter, Emit::unnest(spec));
         Ok((ScanSpec::new(Arc::new(bp)), output))
@@ -122,7 +122,8 @@ fn parent_contains_preserves_siblings_across_layouts_and_limits() -> VortexResul
         for selection in [
             Selection::All,
             Selection::Contains,
-            Selection::MatchingElements,
+            Selection::MatchingElements(1),
+            Selection::MatchingElements(2),
         ] {
             let (spec, output) = selection.compile(plan.dtype())?;
             for order in [OrderMode::RowOrdered, OrderMode::Reverse] {

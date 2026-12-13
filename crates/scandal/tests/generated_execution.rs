@@ -391,6 +391,7 @@ fn ordered_output_survives_independent_compute_and_return_order() {
     let held = replay::after(&c, &script);
     assert_eq!(held.failure, None, "{:?}", held.events);
     assert_eq!(held.events[script.len() - 2].observed, Some(Observed::Ok));
+    assert!(held.interactions().held_result);
     held.strict().expect("deferred return replay");
 
     script.pop();

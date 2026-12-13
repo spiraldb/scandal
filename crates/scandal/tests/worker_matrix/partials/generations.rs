@@ -17,7 +17,7 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{Host, ID, Rendezvous, measures, merge, two_files};
+use super::{Host, ID, Rendezvous, merge, requests, two_files};
 
 #[derive(Debug)]
 struct Cutoff(AtomicU64);
@@ -40,7 +40,7 @@ impl DynamicExpressionSource for Cutoff {
 
 fn query(cutoff: Arc<Cutoff>) -> VortexResult<ScanSpec> {
     let filter = dynamic_expression(cutoff, [root()]).bind(&ID)?;
-    let mut requests = measures(&ID).blueprint().aggregates().to_vec();
+    let mut requests = requests(&ID);
     // One base-seven digit per source ordinal. With COUNT <= 6 no digit can carry.
     let weight = (0_u32..6).fold(lit(0_u64), |rest, i| {
         case_when(eq(root(), lit(u64::from(i + 1))), lit(7_u64.pow(i)), rest)
@@ -58,7 +58,7 @@ fn query(cutoff: Arc<Cutoff>) -> VortexResult<ScanSpec> {
 #[test]
 fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
-        for (before, after) in [(1, 1), (1, 5), (5, 5)] {
+        for (before, after, replace) in [(1, 1, true), (1, 5, true), (1, 5, false), (5, 5, false)] {
             let cutoff = Arc::new(Cutoff(AtomicU64::new(before)));
             let opens = Arc::new(AtomicUsize::new(0));
             let scan = Scan::builder(
@@ -69,8 +69,8 @@ fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
             .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
             .start_partials(NonZeroUsize::new(2).expect("positive cap"))?;
             let mut batches = Vec::new();
+            let mut producer = scan.worker();
             if before == 1 {
-                let mut producer = scan.worker();
                 loop {
                     match producer.step()? {
                         Progress::Batch(batch) => {
@@ -87,10 +87,13 @@ fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
                 assert_eq!(opens.load(Ordering::Relaxed), 1);
                 assert_eq!(scan.admission().active_file_count, 1);
                 cutoff.0.store(after, Ordering::Release);
-                drop(producer);
-                assert_eq!(scan.admission().active_file_count, 1);
+                if replace {
+                    drop(producer);
+                    assert_eq!(scan.admission().active_file_count, 1);
+                    producer = scan.worker();
+                }
             }
-            batches.extend(host.run(&scan, vec![Rendezvous::Solo]));
+            batches.extend(host.drive(std::iter::once((producer, Rendezvous::Solo))));
             assert_eq!(opens.load(Ordering::Relaxed), 2);
             assert_eq!(scan.admission().active_file_count, 0);
             assert!(!scan.has_unclaimed_work());

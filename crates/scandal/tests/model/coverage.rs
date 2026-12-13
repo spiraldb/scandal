@@ -15,6 +15,7 @@ pub struct Interactions {
     pub compute: bool,
     pub reversed_execution: bool,
     pub reversed_return: bool,
+    pub held_result: bool,
     pub parked_return: bool,
     pub abandoned: bool,
     pub advanced_epoch: bool,
@@ -52,6 +53,7 @@ impl Record {
                     unexecuted.insert(ticket);
                 }
                 (Action::Execute(ticket), Some(Observed::Ok)) => {
+                    result.held_result |= tasks.len() > unexecuted.len();
                     result.reversed_execution |= unexecuted.first().is_some_and(|&t| t < ticket);
                     unexecuted.remove(&ticket);
                 }
@@ -119,6 +121,7 @@ impl Counts {
             ("compute", seen.compute),
             ("reversed_execution", seen.reversed_execution),
             ("reversed_return", seen.reversed_return),
+            ("held_result", seen.held_result),
             ("parked_return", seen.parked_return),
             ("abandoned", seen.abandoned),
             ("advanced_epoch", seen.advanced_epoch),
