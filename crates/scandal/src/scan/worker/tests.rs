@@ -582,6 +582,16 @@ impl LazyNode for IoBlockingLazy {
         _request: &'a crate::format::ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        self.expand_values(io, [10, 20])
+    }
+}
+
+impl IoBlockingLazy {
+    fn expand_values<'a>(
+        &'a self,
+        io: &'a mut IoCx<'_>,
+        [first, second]: [i64; 2],
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let target = ReadTarget::new(self.object, ByteRead::range(0, 16));
         let dtype = self.dtype.clone();
         let mut b = ReadBatchBuilder::with_capacity(1);
@@ -608,10 +618,10 @@ impl LazyNode for IoBlockingLazy {
             if self.split {
                 Ok(Plan::from_partitions(
                     dtype.clone(),
-                    vec![group(vec![10]), group(vec![20])],
+                    vec![group(vec![first]), group(vec![second])],
                 ))
             } else {
-                Ok(group(vec![10, 20]))
+                Ok(group(vec![first, second]))
             }
         })
     }

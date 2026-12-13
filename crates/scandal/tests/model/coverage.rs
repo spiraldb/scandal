@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
+use super::Contract;
 use super::host::{Action, Observed};
 use super::replay::Record;
 
@@ -11,6 +12,8 @@ pub struct Interactions {
     pub parked_retirement: bool,
     pub before_registration: bool,
     pub replaced: bool,
+    pub completed_after_handoff: bool,
+    pub reversed_parked_return: bool,
     pub overtaken: bool,
     pub compute: bool,
     pub reversed_execution: bool,
@@ -32,6 +35,7 @@ impl Record {
         let mut result = Interactions::default();
         let mut parked = BTreeSet::new();
         let mut pending = BTreeSet::new();
+        let mut held_at_retirement = BTreeSet::new();
         let mut tasks = BTreeMap::new();
         let mut unexecuted = BTreeSet::new();
         for event in &self.events {
@@ -58,10 +62,12 @@ impl Record {
                     unexecuted.remove(&ticket);
                 }
                 (Action::Return(ticket), Some(_)) => {
-                    result.reversed_return |=
-                        tasks.first_key_value().is_some_and(|(&t, _)| t < ticket);
+                    let reversed = tasks.first_key_value().is_some_and(|(&t, _)| t < ticket);
+                    result.reversed_return |= reversed;
                     if let Some(issuer) = tasks.remove(&ticket) {
-                        result.parked_return |= parked.contains(&issuer);
+                        let waiting = parked.contains(&issuer);
+                        result.parked_return |= waiting;
+                        result.reversed_parked_return |= reversed && waiting;
                     }
                 }
                 (Action::Poll(id), Some(Observed::Done)) => {
@@ -80,11 +86,16 @@ impl Record {
                 (Action::Complete(id), Some(observation)) => {
                     result.overtaken |= pending.first().is_some_and(|&old| old < id);
                     pending.remove(&id);
+                    result.completed_after_handoff |=
+                        result.replaced && held_at_retirement.contains(&id);
                     result.late |= observation == Observed::Late;
                 }
                 (Action::Retire(id), Some(Observed::Ok)) => {
                     result.parked_retirement = parked.remove(&id);
                     result.before_registration = !result.parked_retirement;
+                    if result.parked_retirement {
+                        held_at_retirement.clone_from(&pending);
+                    }
                 }
                 (Action::Join(_), Some(Observed::Ok)) => result.replaced = true,
                 (Action::Cancel, Some(Observed::Cancelled { woken })) => {
@@ -103,15 +114,43 @@ pub struct Counts {
     pub executed: usize,
     pub events: usize,
     pub last_completed_seed: Option<u64>,
+    properties: BTreeMap<&'static str, usize>,
     variants: BTreeMap<&'static str, usize>,
     observed: BTreeMap<&'static str, usize>,
 }
 
 impl Counts {
+    pub fn empty() -> Self {
+        Self {
+            properties: BTreeMap::from([("success", 0), ("cancel_after_issue", 0)]),
+            variants: [
+                "reference",
+                "generated",
+                "evidence",
+                "dictionary",
+                "coalescing",
+                "handoff",
+                "offload",
+                "partitions",
+                "materialization",
+                "cancel",
+            ]
+            .into_iter()
+            .map(|label| (label, 0))
+            .collect(),
+            ..Self::default()
+        }
+    }
+
     pub fn record(&mut self, variant: &'static str, record: &Record) {
         self.executed += 1;
         self.events += record.events.len();
-        *self.variants.entry(variant).or_default() += 1;
+        let property = match record.case.contract {
+            Contract::Success => "success",
+            Contract::CancelAfterIssue => "cancel_after_issue",
+        };
+        *self.properties.entry(property).or_default() += 1;
+        *self.variants.get_mut(variant).expect("registered variant") += 1;
         let seen = record.interactions();
         for (label, hit) in [
             ("parked_retirement", seen.parked_retirement),
@@ -130,6 +169,12 @@ impl Counts {
             ("late_ack", seen.late),
             ("delivery_after_cancel", seen.delivery_after_cancel),
             ("synchronous_cancel_wake", seen.cancellation_wake),
+            (
+                "parked_handoff_with_outstanding_completion",
+                seen.completed_after_handoff,
+            ),
+            ("reversed_return_with_park", seen.reversed_parked_return),
+            ("replaced_with_overtake", seen.replaced && seen.overtaken),
         ] {
             *self.observed.entry(label).or_default() += usize::from(hit);
         }

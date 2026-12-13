@@ -47,7 +47,7 @@ fn generated_cases() {
         .checked_sub(1)
         .and_then(|n| start.checked_add(n))
         .expect("empty or overflowing case range");
-    let mut counts = Counts::default();
+    let mut counts = Counts::empty();
     for seed in start..=last {
         for (label, variant) in generate::variants(&generate::case(seed)) {
             checkpoint(&counts, Some((&variant, label)));
@@ -341,6 +341,10 @@ fn the_only_worker_can_leave_across_a_storage_callback() {
         let record = replay::after(&c, &script);
         assert_eq!(record.failure, None, "{:?}", record.events);
         assert!(record.interactions().parked_retirement);
+        assert_eq!(
+            record.interactions().completed_after_handoff,
+            gap[0] == Action::Join(1)
+        );
         if gap.len() == 4 {
             assert_eq!(record.events[6].observed, Some(Observed::Parked));
         }

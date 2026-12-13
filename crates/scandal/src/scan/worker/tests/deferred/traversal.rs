@@ -5,7 +5,7 @@ use crate::plan::{FileDiscovery, PruneDecision};
 use vortex_error::vortex_err;
 
 #[derive(Debug)]
-struct SelectedGroups(IoBlockingLazy);
+struct SelectedGroups(IoBlockingLazy, [i64; 2]);
 
 mod ordered;
 
@@ -25,10 +25,10 @@ impl LazyNode for SelectedGroups {
     }
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        _: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        self.0.expand(request, io)
+        self.0.expand_values(io, self.1)
     }
 }
 
@@ -43,11 +43,14 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
         ),
         Nullability::NonNullable,
     );
-    let groups = SelectedGroups(IoBlockingLazy {
-        split: true,
-        object,
-        dtype: dtype.clone(),
-    });
+    let groups = SelectedGroups(
+        IoBlockingLazy {
+            split: true,
+            object,
+            dtype: dtype.clone(),
+        },
+        [10, 20],
+    );
     let file = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
         dtype,
         recorded_filters: Arc::default(),

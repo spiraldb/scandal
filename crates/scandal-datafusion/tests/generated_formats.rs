@@ -379,6 +379,27 @@ async fn generated_formats() -> Result<()> {
     // Shuffled values with ordinals and repeated values without ordinals.
     for (seed, ordinal) in [(1, true), (19, false)] {
         let mut c = generate::case(seed);
+        if std::env::var_os("SCANDAL_LARGE_FORMATS").is_some() {
+            // Cross many page, row-group and zone boundaries, with a ragged
+            // tail. Give repeated values different payloads in later groups.
+            let original = c.rows.len();
+            c.rows = c
+                .rows
+                .iter()
+                .cycle()
+                .take(1021)
+                .enumerate()
+                .map(|(i, row)| {
+                    let mut row = *row;
+                    if i >= original {
+                        row.payload = row
+                            .payload
+                            .map(|p| p + i32::try_from(i).expect("bounded fixture"));
+                    }
+                    row
+                })
+                .collect();
+        }
         c.ordinal = ordinal;
         c.limit = None;
         c.direction = Direction::Unordered;
@@ -397,7 +418,10 @@ async fn generated_formats() -> Result<()> {
         let input = input(&c)?;
         for fine in [false, true] {
             for format in [ScandalFormat::Parquet, ScandalFormat::Vortex] {
-                eprintln!("seed={seed}, format={format:?}, fine={fine}");
+                eprintln!(
+                    "seed={seed}, rows={}, format={format:?}, fine={fine}",
+                    c.rows.len()
+                );
                 let bytes = if format == ScandalFormat::Vortex {
                     vortex_bytes(&input, if fine { 16 } else { 64 }).await?
                 } else {
