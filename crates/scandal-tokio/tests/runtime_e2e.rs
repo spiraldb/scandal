@@ -1163,6 +1163,76 @@ mod runtime_suite {
         }
     }
 
+    #[test]
+    fn block_expansion_charges_one_slot_and_only_the_live_extents() -> VortexResult<()> {
+        block_on_rt(async {
+            for (limit, window, cancel, expanded) in [
+                (9, 8, false, true),
+                (9, 8, true, true),
+                (8, 8, false, false),
+                (9, 7, false, false),
+            ] {
+                let accountant = StrictHostAccountant::new(limit);
+                let rt = ScanRuntime::builder()
+                    .with_memory_budget_bytes(16)
+                    .with_accountant(accountant.clone())
+                    .with_io_limits(IoLimits::new(window, 1))
+                    .with_block_cache_tiered(16, 16, 8)
+                    .build();
+                let io = rt.scheduler();
+                let gate = Arc::new(Gate {
+                    driver: YieldingAsyncDriver::new(0),
+                    resume: Notify::new(),
+                });
+                let identity = ObjectIdentity::versioned("extent", "A");
+                let id = rt.register_custom_object(
+                    ObjectSpec::new(identity.clone(), 1, None, Some(8)),
+                    gate.clone(),
+                );
+                gate.driver.insert(id, Bytes::from_static(b"abcdefgh"));
+                let scope = io.scope();
+                let mut request = ReadBatchBuilder::default();
+                request.add_fetch(ReadTarget::new(id, ByteRead::range(3, 1)));
+                let batch = scope.submit_batch(&mut scope.session(), request, Priority::Demand);
+                let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+                let mut task = rt.io_router().execute_read_with_scheduler(read, Some(io));
+                assert!(futures::poll!(&mut task).is_pending());
+                assert_eq!(io.in_flight_reads(), 1);
+                assert_eq!(io.in_flight_bytes(), if expanded { 8 } else { 1 });
+                assert_eq!(accountant.reserved_bytes(), if expanded { 9 } else { 1 });
+                if cancel {
+                    drop(task);
+                    assert_eq!(io.in_flight_bytes(), 1);
+                    assert_eq!(accountant.reserved_bytes(), 1);
+                    drop(ack);
+                    assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+                } else {
+                    gate.resume.notify_one();
+                    let result = task.await;
+                    assert_eq!(io.in_flight_bytes(), 1);
+                    ack.complete(result);
+                    let ReadBatchStep::Ready(Ok(out)) = batch.poll() else {
+                        panic!("missing output")
+                    };
+                    assert_eq!(out[0].as_host().as_slice(), b"d");
+                    let key = RuntimeBlockKey::Versioned(CanonicalFingerprint::block_key(
+                        &identity, 0, 8,
+                    ));
+                    let alias = rt.block_cache().unwrap().get(&key);
+                    assert_eq!(alias.is_some(), expanded);
+                    assert_eq!(rt.clear_caches(), if expanded { 8 } else { 0 });
+                    drop(out);
+                    assert_eq!(accountant.reserved_bytes(), if expanded { 8 } else { 0 });
+                    drop(alias);
+                }
+                assert_eq!(io.in_flight_reads(), 0);
+                assert_eq!(io.in_flight_bytes(), 0);
+                assert_eq!(accountant.reserved_bytes(), 0);
+            }
+            Ok(())
+        })
+    }
+
     struct Signalled(Notify);
     impl Wake for Signalled {
         fn wake(self: Arc<Self>) {
@@ -1943,8 +2013,10 @@ mod runtime_suite {
             const TOTAL_ROWS: usize = MORSELS * (ROWS_PER_MORSEL as usize);
 
             let tight_acc = StrictHostAccountant::new(TIGHT_CAP);
+            // Leave enough soft capacity to reach the independent hard
+            // accountant on every attempted block insertion.
             let rt_oom = ScanRuntime::builder()
-                .with_memory_budget_bytes(TIGHT_CAP)
+                .with_memory_budget_bytes(2 * BLOCK_BYTES)
                 .with_accountant(Arc::clone(&tight_acc) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(BLOCK_BYTES, 1))
                 .with_block_cache(512 * 1024, BLOCK_BYTES)

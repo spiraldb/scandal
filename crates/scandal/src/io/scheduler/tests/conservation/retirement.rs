@@ -205,7 +205,7 @@ fn a_worker_claim_during_eviction_invalidates_the_previous_refusal() {
     let inflight = Arc::clone(&work);
     let queued = Mutex::new(Some((input, session)));
     let driver = Arc::downgrade(&io);
-    budget.set_aux_evictor(Arc::new(move |_| {
+    let cache = Arc::new(move || {
         if let Some((batch, mut session)) = queued.lock().take() {
             let io = driver.upgrade().unwrap();
             let turn = io.budget().unwrap().consumer_turn();
@@ -213,7 +213,8 @@ fn a_worker_claim_during_eviction_invalidates_the_previous_refusal() {
             *inflight.lock() = Some((result, turn));
         }
         0
-    }));
+    });
+    budget.register_cache(&cache);
     let mut builder = ReadBatchBuilder::default();
     builder.add_fetch(key(&io, "waiting", 8));
     let other = scope.submit_batch(&mut scope.session(), builder, Priority::Demand);

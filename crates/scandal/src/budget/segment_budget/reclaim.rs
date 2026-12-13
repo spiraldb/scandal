@@ -12,7 +12,8 @@ pub(crate) trait Reclaimable: Send + Sync + 'static {
 
 impl SegmentBudget {
     pub(crate) fn register_cache<T: Reclaimable>(&self, cache: &Arc<T>) {
-        let weak: Weak<dyn Reclaimable> = Arc::downgrade(cache) as Weak<T>;
+        let weak = Arc::downgrade(cache);
+        let weak: Weak<dyn Reclaimable> = weak;
         let mut owners = self.inner.caches.lock();
         owners.retain(|old| old.strong_count() != 0);
         if !owners.iter().any(|old| old.ptr_eq(&weak)) {
@@ -55,9 +56,16 @@ impl SegmentBudget {
                 target = target.saturating_mul(2);
             }
         }
-        if result.is_err() && self.evict_aux_cache(bytes) > 0 {
-            result = acquire();
-        }
         result
+    }
+}
+
+#[cfg(test)]
+impl<F: Fn() -> usize + Send + Sync + 'static> Reclaimable for F {
+    fn weight(&self) -> usize {
+        1
+    }
+    fn evict(&self, _: &SegmentBudget, _: usize) -> usize {
+        self()
     }
 }

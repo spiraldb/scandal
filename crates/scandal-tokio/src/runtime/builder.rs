@@ -9,13 +9,13 @@ use tokio::runtime::Handle as TokioHandle;
 
 use crate::SharedIoPump;
 use crate::shared_pump::pump_runtime;
-use scandal::budget::{HostMemoryAccountant, S3FifoCache, SegmentBudget};
+use scandal::budget::{HostMemoryAccountant, SegmentBudget};
 use scandal::cache::ScanKvCache;
 use scandal::host::HostIoDriver;
 use scandal::io::{IoLimits, IoScheduler};
 
-use super::router::RuntimeIoRouter;
 use super::{DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES, DEFAULT_RUNTIME_BUDGET_BYTES, ScanRuntime};
+use super::{RuntimeBlockCache, RuntimeIoRouter};
 
 #[derive(Clone, Debug)]
 struct BlockCacheConfig {
@@ -99,7 +99,7 @@ impl ScanRuntimeBuilder {
         self
     }
 
-    /// Enables native block-aligned [`S3FifoCache`] inside [`RuntimeIoRouter`] for `ObjectStore`
+    /// Enables native block-aligned [`RuntimeBlockCache`] inside [`RuntimeIoRouter`] for `ObjectStore`
     /// and custom async drivers (`capacity_bytes` data tier, `block_size_bytes` alignment, e.g. `256 KiB`),
     /// accounted directly under the runtime's [`HostMemoryAccountant`].
     #[must_use]
@@ -145,7 +145,7 @@ impl ScanRuntimeBuilder {
     }
 
     /// Configures both data and pinned capacities alongside `block_size_bytes` for [`RuntimeIoRouter`]'s
-    /// native block-aligned [`S3FifoCache`].
+    /// native block-aligned [`RuntimeBlockCache`].
     #[must_use]
     pub const fn with_block_cache_tiered(
         mut self,
@@ -169,7 +169,7 @@ impl ScanRuntimeBuilder {
         self
     }
 
-    /// Disables the native block-aligned [`S3FifoCache`] on [`RuntimeIoRouter`].
+    /// Disables the native block-aligned [`RuntimeBlockCache`] on [`RuntimeIoRouter`].
     #[must_use]
     pub const fn without_block_cache(mut self) -> Self {
         self.block_cache_cfg = None;
@@ -205,30 +205,15 @@ impl ScanRuntimeBuilder {
         if let Some(acc) = self.accountant {
             budget = budget.with_accountant(acc);
         }
-        let attached_accountant = budget.accountant().cloned();
-
         let block_cache_pair = self.block_cache_cfg.map(|cfg| {
-            let mut cache = S3FifoCache::new_for_block_size(
+            let cache = RuntimeBlockCache::with_budget(
                 cfg.data_cap_bytes,
                 cfg.pinned_cap_bytes,
                 cfg.block_size_bytes,
+                budget.clone(),
             );
-            if let Some(acc) = &attached_accountant {
-                cache = cache.with_accountant(Arc::clone(acc));
-            }
             (Arc::new(cache), cfg.block_size_bytes)
         });
-
-        if attached_accountant.is_some()
-            && let Some((c, _)) = &block_cache_pair
-        {
-            let bc_weak = Arc::downgrade(c);
-            budget.set_aux_evictor(Arc::new(move |target_bytes| {
-                bc_weak
-                    .upgrade()
-                    .map_or(0, |bc| bc.evict_bytes(target_bytes))
-            }));
-        }
 
         let budget_arc = Arc::new(budget.clone());
         let scheduler = Arc::new(IoScheduler::new(self.io_limits, Some(budget)));

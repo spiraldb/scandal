@@ -331,7 +331,8 @@ fn coalescing_preserves_paid_alignment_and_empty_members_pin_nothing() {
 fn eviction_unwind_cannot_lose_the_seed_or_its_subscriber() {
     let ledger = Ledger::new(4);
     let budget = SegmentBudget::new(16).with_accountant(ledger.clone());
-    budget.set_aux_evictor(Arc::new(|_| panic!("failed eviction")));
+    let cache = Arc::new(|| panic!("failed eviction"));
+    budget.register_cache(&cache);
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
     let scope = io.scope();
     let object = io.register(ObjectSpec::nvme("evict", Some(8)));

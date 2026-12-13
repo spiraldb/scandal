@@ -37,6 +37,7 @@ use crate::sync::{WaitQueue, Waiter};
 
 pub use self::admission::IoAdmission;
 use self::demand::{Demand, EntryState};
+pub use self::reservation::ReadExpansion;
 use self::reservation::{ReadReservation, ReadSlots};
 use self::shards::ShardIndex;
 

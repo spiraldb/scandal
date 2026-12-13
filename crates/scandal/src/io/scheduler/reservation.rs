@@ -178,6 +178,57 @@ impl Drop for Acknowledging<'_> {
     }
 }
 
+/// Additional bytes carried by an already admitted transport. Keep this
+/// guard until the larger operation stops, including on cancellation.
+/// The original acknowledgement continues to own the slot and base bytes.
+#[must_use]
+pub struct ReadExpansion<'a> {
+    scheduler: &'a IoScheduler,
+    extra: usize,
+}
+
+impl Drop for ReadExpansion<'_> {
+    fn drop(&mut self) {
+        let old = self
+            .scheduler
+            .in_flight_bytes
+            .0
+            .fetch_sub(self.extra, Ordering::AcqRel);
+        debug_assert!(old >= self.extra);
+        self.scheduler.notify_driver();
+    }
+}
+
+impl IoScheduler {
+    /// Admit an optional increase in transfer size. The caller separately
+    /// owns storage for the larger response. Expansion cannot borrow
+    /// past the window or consume another concurrency slot.
+    pub fn try_expand_read(&self, extra: usize) -> Option<ReadExpansion<'_>> {
+        if extra == 0 || !self.reserve_window(extra, false) {
+            return None;
+        }
+        Some(ReadExpansion {
+            scheduler: self,
+            extra,
+        })
+    }
+
+    fn reserve_window(&self, bytes: usize, allow_oversize: bool) -> bool {
+        let limit = self.limits.in_flight_bytes;
+        let in_flight = &self.in_flight_bytes.0;
+        if limit == 0 {
+            in_flight.fetch_add(bytes, Ordering::AcqRel);
+            return true;
+        }
+        in_flight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                let total = used.checked_add(bytes)?;
+                (total <= limit || (allow_oversize && used == 0)).then_some(total)
+            })
+            .is_ok()
+    }
+}
+
 impl IoScheduler {
     // Shard locks protect demand, but other sub-shards can consume either limit while
     // we form the read. Claim the object last so a provisional object slot never
@@ -200,17 +251,10 @@ impl IoScheduler {
                 Err(_) => return Err(charge),
             }
         };
-        let limit = self.limits.in_flight_bytes;
         let in_flight = &self.in_flight_bytes.0;
-        if limit == 0 || can_borrow_bytes {
+        if can_borrow_bytes {
             in_flight.fetch_add(bytes, Ordering::AcqRel);
-        } else if in_flight
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                let total = used.checked_add(bytes)?;
-                (total <= limit || (previous == 0 && used == 0)).then_some(total)
-            })
-            .is_err()
-        {
+        } else if !self.reserve_window(bytes, previous == 0) {
             reads.fetch_sub(1, Ordering::AcqRel);
             return Err(charge);
         }

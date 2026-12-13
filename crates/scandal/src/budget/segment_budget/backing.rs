@@ -148,6 +148,18 @@ impl SegmentPermit {
 }
 
 impl CachedPermit {
+    /// Transfer a cache grant to the exact host allocation it paid for.
+    /// The caller must supply the complete allocation, including any
+    /// retained padding. Slices and aliases share the original grant.
+    pub fn attach_host(self, bytes: ByteBuffer) -> vortex_error::VortexResult<ByteBuffer> {
+        if !self.placement.is_host() || bytes.len() != self.bytes || bytes.is_empty() {
+            return Err(vortex_error::vortex_err!(
+                "cache grant does not match host allocation"
+            ));
+        }
+        Ok(self.attach(bytes))
+    }
+
     pub(crate) fn attach(mut self, bytes: ByteBuffer) -> ByteBuffer {
         debug_assert!(self.placement.is_host());
         Backing::attach(bytes, &self.inner, std::mem::take(&mut self.bytes))

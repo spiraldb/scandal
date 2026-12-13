@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
+use super::RuntimeBlockCache;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use object_store::ObjectStore;
@@ -14,12 +15,10 @@ use object_store::path::Path as ObjectPath;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use tokio::runtime::Handle as TokioHandle;
-use vortex_buffer::ByteBuffer;
 use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::ObjectStoreDriver;
 use crate::object_store_driver::ObjectRevision;
-use scandal::budget::S3FifoCache;
 use scandal::cache::{CacheKey, ScanKvCache};
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoScheduler, MemoryPlacement, ObjectId, PhysicalRead, ReadResult};
@@ -36,9 +35,6 @@ pub enum RuntimeBlockKey {
         block_size: u64,
     },
 }
-
-/// Block-aligned [`S3FifoCache`] storing detached [`ByteBuffer`] blocks.
-pub type RuntimeBlockCache = S3FifoCache<RuntimeBlockKey, ByteBuffer>;
 
 static NEXT_ROUTE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -68,7 +64,7 @@ pub(super) struct RegisteredObjectMeta {
 
 /// Unified [`HostIoDriver`] multiplexer routing each [`ObjectId`] on a shared [`IoScheduler`]
 /// to its backing storage driver (`LocalFileDriver`, `ObjectStoreDriver`, `MemoryObjectDriver`,
-/// or a custom [`HostIoDriver`]), with optional native block-aligned [`S3FifoCache`] serving.
+/// or a custom [`HostIoDriver`]), with optional native block-aligned [`RuntimeBlockCache`] serving.
 ///
 /// Store-level [`ObjectStoreDriver`] instances are cached via [`Weak`] pointers so dropping the
 /// last registered [`ObjectId`] for an [`ObjectStore`] immediately releases the driver and store.
@@ -79,7 +75,7 @@ pub struct RuntimeIoRouter {
     routes: RwLock<RouteTable>,
     pub(super) block_cache: Option<BlockCacheSlot>,
     pub(super) kv_cache: Option<KvCacheSlot>,
-    scheduler: Weak<IoScheduler>,
+    pub(super) scheduler: Weak<IoScheduler>,
     async_route_count: AtomicUsize,
 }
 
@@ -308,7 +304,7 @@ impl RuntimeIoRouter {
         self.register_object_store_path_with_size(id, store, path, None);
     }
 
-    /// Binds `(store, path, size)` to `id`, enabling block-aligned [`S3FifoCache`] serving.
+    /// Binds `(store, path, size)` to `id`, enabling block-aligned [`RuntimeBlockCache`] serving.
     pub fn register_object_store_path_with_size(
         &self,
         id: ObjectId,

@@ -109,8 +109,6 @@ struct PioneerRegistry {
     active: BTreeMap<PioneerKey, u32>,
 }
 
-type AuxCacheEvictor = Arc<dyn Fn(usize) -> usize + Send + Sync>;
-
 struct Denied {
     error: VortexError,
     outstanding: bool,
@@ -148,7 +146,6 @@ struct SegmentBudgetInner {
     unclaimed: Arc<Unclaimed>,
     host: Arc<HostPool>,
     caches: Mutex<Vec<std::sync::Weak<dyn Reclaimable>>>,
-    aux_evictor: RwLock<Option<AuxCacheEvictor>>,
     device_pools: Arc<RwLock<FxHashMap<DeviceId, DevicePool>>>,
     pioneers: Mutex<PioneerRegistry>,
     queue: WaitQueue,
@@ -299,7 +296,6 @@ impl SegmentBudget {
                 unclaimed: Arc::default(),
                 host: HostPool::new(capacity_bytes, None),
                 caches: Mutex::default(),
-                aux_evictor: RwLock::default(),
                 device_pools: Arc::default(),
                 pioneers: Mutex::new(PioneerRegistry {
                     active: BTreeMap::new(),
@@ -325,7 +321,6 @@ impl SegmentBudget {
                 unclaimed: Arc::default(),
                 host: HostPool::new(self.capacity_bytes(), Some(accountant)),
                 caches: Mutex::default(),
-                aux_evictor: RwLock::default(),
                 device_pools: Arc::clone(&self.inner.device_pools),
                 pioneers: Mutex::new(PioneerRegistry {
                     active: BTreeMap::new(),
@@ -339,20 +334,6 @@ impl SegmentBudget {
     #[must_use]
     pub fn accountant(&self) -> Option<&Arc<dyn HostMemoryAccountant>> {
         self.inner.host.accountant.as_ref()
-    }
-
-    /// Registers an auxiliary cache eviction callback (e.g. `ScandalRuntime`'s `S3FifoCache`)
-    /// invoked when the external [`HostMemoryAccountant`] pushes back on a Host reservation.
-    pub fn set_aux_evictor(&self, evictor: AuxCacheEvictor) {
-        *self.inner.aux_evictor.write() = Some(evictor);
-    }
-
-    fn evict_aux_cache(&self, target_bytes: usize) -> usize {
-        let evictor_opt = self.inner.aux_evictor.read().clone();
-        match evictor_opt {
-            Some(evict) => Callbacks::invoke(|| evict(target_bytes)).unwrap_or(0),
-            None => 0,
-        }
     }
 
     /// Enables or disables Reserve-Before-Dispatch for `MemoryPlacement::Host` physical reads in
