@@ -12,6 +12,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{CompositeKeySpec, MergePolicy, SortKeyColumn, SortOrder};
 use crate::plan::combinators::ConstantLeaf;
+use crate::plan::test_rows::{read_tags, tagged_run};
 use crate::plan::{ColMask, FieldId, PartitionIndex, PartitionSource, Plan, ScanQuery};
 use crate::scan::worker::WORKER_SESSION;
 
@@ -134,53 +135,95 @@ fn check_cuts(runs: &[&[i64]], policy: MergePolicy) -> VortexResult<()> {
         let mut children = Vec::new();
         for &key in *keys {
             let tag = sorted.len() as i64 + 1;
-            sorted.push((key, tag));
+            sorted.push((key, Some(tag)));
             children.push(nullable_pair([key, tag], true));
         }
         plans.push(Plan::from_partitions(children[0].dtype().clone(), children));
     }
+    let counts: Vec<_> = runs.iter().map(|r| r.len()).collect();
+    check_pages(&plans, sorted, policy, &counts)
+}
+
+fn check_pages(
+    plans: &[Arc<Plan>],
+    mut sorted: Vec<(i64, Option<i64>)>,
+    policy: MergePolicy,
+    live_counts: &[usize],
+) -> VortexResult<()> {
     sorted.sort_by_key(|&(key, _)| key);
     let mut expected = Vec::new();
     for group in sorted.chunk_by(|a, b| a.0 == b.0) {
         match policy {
             MergePolicy::KeepAll => expected.extend_from_slice(group),
             MergePolicy::LastWriteWins => expected.push(group[group.len() - 1]),
-            MergePolicy::Combine => expected.push((group[0].0, group.iter().map(|r| r.1).sum())),
+            MergePolicy::Combine => {
+                let sum = group.iter().filter_map(|r| r.1).reduce(|a, b| a + b);
+                expected.push((group[0].0, sum));
+            }
         }
     }
 
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for cut in [1, 2, 3, 5, 8, 32] {
-        let mut merge = open(&plans, policy, cut);
+        let mut merge = open(plans, policy, cut);
         let mut actual = Vec::new();
+        let mut steps = 0;
         loop {
+            steps += 1;
+            assert!(steps < 1024, "merge stalled: {policy:?} cut={cut}");
             match merge.step_io()? {
                 MergeProgress::Done => break,
                 MergeProgress::Batch(batch) => {
-                    assert!((1..=cut * runs.len()).contains(&batch.len()));
-                    let rows = batch.execute::<StructArray>(&mut ctx)?;
-                    let mut column = |idx| {
-                        rows.unmasked_field(idx)
-                            .clone()
-                            .execute::<PrimitiveArray>(&mut ctx)
-                    };
-                    let keys = column(0)?;
-                    let tags = column(1)?;
-                    actual.extend(
-                        keys.as_slice::<i64>()
-                            .iter()
-                            .copied()
-                            .zip(tags.as_slice::<i64>().iter().copied()),
-                    );
+                    assert!((1..=cut * plans.len()).contains(&batch.len()));
+                    actual.extend(read_tags(batch, &mut ctx)?);
                     assert!(actual.len() <= expected.len());
                 }
+                MergeProgress::Yield => continue,
                 other => vortex_bail!("unexpected resident merge progress {other:?}"),
             }
         }
         assert_eq!(actual, expected, "{policy:?}, page size {cut}");
         let stats = merge.stats();
-        assert!((1..=cut * runs.len()).contains(&stats.peak_buffered_rows));
-        assert!(stats.key_pages >= runs.iter().map(|r| r.len().div_ceil(cut)).sum::<usize>());
+        assert!((1..=cut * plans.len()).contains(&stats.peak_buffered_rows));
+        let min_pages: usize = live_counts.iter().map(|n| n.div_ceil(cut)).sum();
+        assert!(stats.key_pages >= min_pages);
+    }
+    Ok(())
+}
+
+#[test]
+fn deleted_winners_and_null_payloads_across_page_cuts() -> VortexResult<()> {
+    // Every run has unique keys. Only live rows can contribute to a group,
+    // including when the newest live payload is null or every payload is null.
+    let runs: &[&[(i64, Option<i64>)]] = &[
+        &[(0, Some(2)), (1, Some(3)), (2, None), (4, Some(5))],
+        &[],
+        &[(0, Some(7)), (1, None), (2, None), (3, Some(11))],
+        &[(0, Some(13)), (1, Some(17)), (2, None), (4, None)],
+    ];
+    for mask in 0..16 {
+        let mut plans = Vec::new();
+        let mut live = Vec::new();
+        let mut counts = Vec::new();
+        for (source, &run) in runs.iter().enumerate() {
+            let mut deleted = Vec::new();
+            for (i, &row) in run.iter().enumerate() {
+                if source == 3 && mask & (1 << i) != 0 {
+                    deleted.push(i as u64);
+                } else {
+                    live.push(row);
+                }
+            }
+            counts.push(run.len() - deleted.len());
+            plans.push(tagged_run(run, deleted));
+        }
+        for policy in [
+            MergePolicy::KeepAll,
+            MergePolicy::LastWriteWins,
+            MergePolicy::Combine,
+        ] {
+            check_pages(&plans, live.clone(), policy, &counts)?;
+        }
     }
     Ok(())
 }

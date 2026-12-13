@@ -1496,6 +1496,73 @@ impl CompressedProbe {
 mod tests {
     use super::*;
 
+    #[test]
+    fn run_end_hits_match_expanded_rows_in_both_orders() {
+        for direction in [SortDirection::Ascending, SortDirection::Descending] {
+            for nulls in [NullsOrder::First, NullsOrder::Last] {
+                let mut runs = vec![(Some(-3), 2), (Some(0), 63), (Some(0), 3), (Some(7), 1)];
+                if direction == SortDirection::Descending {
+                    runs.reverse();
+                }
+                let at = if nulls == NullsOrder::First {
+                    0
+                } else {
+                    runs.len()
+                };
+                runs.insert(at, (None, 5));
+                let mut decoded = Vec::new();
+                let mut ends = Vec::new();
+                let mut values = Vec::new();
+                for &(value, len) in &runs {
+                    decoded.extend(std::iter::repeat_n(value, len));
+                    ends.push(decoded.len() as u64);
+                    values.push(value.unwrap_or_default());
+                }
+                let valid = Mask::from_iter(runs.iter().map(|r| r.0.is_some()));
+                for mask in 0..32 {
+                    let mut keys: Vec<_> = [-3, 0, 4, 7]
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, key)| (mask & (1 << i) != 0).then_some(key))
+                        .collect();
+                    if direction == SortDirection::Descending {
+                        keys.reverse();
+                    }
+                    let has_null = mask & 16 != 0;
+                    for null_eq in [false, true] {
+                        let order = SortOrder {
+                            direction,
+                            nulls,
+                            null_eq,
+                            nan_eq: false,
+                        };
+                        let hits = CompressedProbe::probe_run_end_ord(
+                            &ends,
+                            &values,
+                            Some(&valid),
+                            &keys,
+                            has_null,
+                            order,
+                        );
+                        let actual: Vec<_> = hits.to_runs_vec().into_iter().flatten().collect();
+                        let expected: Vec<_> = decoded
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, value)| {
+                                let hit = match value {
+                                    Some(key) => keys.contains(key),
+                                    None => has_null && null_eq,
+                                };
+                                hit.then_some(i as u64)
+                            })
+                            .collect();
+                        assert_eq!(actual, expected, "{order:?}, mask {mask}");
+                    }
+                }
+            }
+        }
+    }
+
     fn encode_test_fsst(strings: &[String]) -> (Vec<u64>, Vec<u8>, Vec<u8>, Vec<u32>, Vec<u32>) {
         // Build a real multi-byte symbol dictionary with inverted code order so compressed bytes
         // are deliberately NON-order-preserving relative to uncompressed UTF-8!
