@@ -13,7 +13,7 @@ use vortex_error::{SharedVortexResult, vortex_err};
 use crate::budget::DetachPolicy;
 use crate::io::object::ObjectId;
 use crate::io::scope::ScopeId;
-use crate::io::types::{ByteRead, PhysicalReadId, ReadResult};
+use crate::io::types::{ByteRead, PhysicalReadId, Priority, ReadResult};
 
 mod delivery;
 mod retention;
@@ -237,15 +237,22 @@ impl IoScheduler {
             _ => None,
         };
         let mut deliveries = Deliveries::default();
+        let mut superseded = super::demand::DeferredCacheDrops::default();
         {
-            let mut demand = stripe.demand.lock();
+            let mut demand = self.retained.edit(
+                &shard,
+                sub_idx,
+                stripe.demand.lock(),
+                &mut superseded,
+                self.budget(),
+            );
             if demand.retired {
                 drop(demand);
                 drop(retention);
                 let _ = Callbacks::invoke(|| drop((rejected, result)));
                 return;
             }
-            let previous_weight = demand.retained;
+
             for (index, key) in group.members.into_iter().enumerate() {
                 let Some(mut entry) = demand.entries.remove(&key) else {
                     continue;
@@ -298,14 +305,14 @@ impl IoScheduler {
                 }
             }
             if let Some(cache) = &mut retention {
-                cache.publish_slab(self, &mut demand);
+                cache.publish_slab(self, &mut demand, &mut superseded);
             }
-            self.retained
-                .update(&shard, sub_idx, previous_weight, demand.retained);
+
             self.reconcile(&shard, sub_idx, &demand);
         }
         let settlement = deliveries.settle(self, group.physical_read, result);
         drop(retention);
+        drop(superseded);
         let _ = Callbacks::invoke(|| drop(rejected));
         drop(ack);
         // A synchronous wake can immediately consume the final alias.
@@ -338,8 +345,14 @@ impl IoScheduler {
             };
             for index in stripes {
                 let sub = &shard.sub_shards[index];
-                let mut demand = sub.demand.lock();
-                let previous_weight = demand.retained;
+                let mut demand = self.retained.edit(
+                    &shard,
+                    index,
+                    sub.demand.lock(),
+                    &mut settlement.deferred,
+                    self.budget(),
+                );
+
                 let keys: SmallVec<[DemandKey; 1]> = match exact {
                     Some(key) => smallvec![key],
                     None => demand.entries.keys().copied().collect(),
@@ -355,28 +368,36 @@ impl IoScheduler {
                 self.reconcile(&shard, index, &demand);
                 settlement.driver_changed |=
                     self.withdraw_slabs(&mut demand, scope_id, None, &mut settlement.deferred);
-                self.retained
-                    .update(&shard, index, previous_weight, demand.retained);
             }
         }
     }
 
+    /// Only an outstanding required fetch may displace other consumers'
+    /// optional data. Cached hits and speculative joins use spare credit.
     pub(super) fn aligned_handle(
         &self,
-        buffer: BufferHandle,
+        buffer: &BufferHandle,
         alignment: Alignment,
+        priority: Option<Priority>,
     ) -> SharedVortexResult<BufferHandle> {
-        if buffer.is_aligned_to(alignment) {
-            Ok(buffer)
-        } else if !buffer.is_on_device() {
-            self.delivery_slice(&buffer, 0..buffer.len(), alignment, false)
-        } else {
-            buffer.ensure_aligned(alignment).map_err(Arc::new)
+        if let Some(host) = buffer.as_host_opt() {
+            if host.alignment() >= alignment {
+                return Ok(buffer.clone());
+            }
+            if priority.is_some_and(|p| p != Priority::Prefetch)
+                && let Some(budget) = self.budget().filter(|b| b.reserves_host_io())
+            {
+                let permit = budget.reserve_copy(host.len()).map_err(Arc::new)?;
+                return Ok(BufferHandle::new_host(permit.attach(
+                    ByteBuffer::copy_from_aligned(host.as_slice(), alignment),
+                )));
+            }
+            return self.delivery_slice(buffer, 0..host.len(), alignment, false);
         }
+        Callbacks::invoke(|| buffer.clone().ensure_aligned(alignment).map_err(Arc::new))
+            .unwrap_or_else(|| Err(Arc::new(vortex_err!("device alignment failed"))))
     }
 
-    // All cache hits and fan-out use the same copy decision. Optional
-    // detachment can fall back to a funded alias. Alignment cannot.
     pub(super) fn delivery_slice(
         &self,
         parent: &BufferHandle,
@@ -400,10 +421,11 @@ impl IoScheduler {
         };
         let bytes = &host.as_slice()[range];
         let grant = if host.alignment() < alignment || !alignment.is_ptr_aligned(bytes.as_ptr()) {
-            budget
-                .reserve_copy(bytes.len())
-                .map(Some)
-                .map_err(Arc::new)?
+            Some(
+                budget
+                    .try_reserve_cached_external(bytes.len())
+                    .ok_or_else(|| Arc::new(vortex_err!("optional alignment declined")))?,
+            )
         } else if retain
             && budget.accountant().is_none()
             && DetachPolicy::should_detach(bytes.len(), host.len())
@@ -475,6 +497,17 @@ impl IoScheduler {
             ));
         }
         if !matches!(usage, SliceUse::Independent) {
+            // Preserve the natural view first. The live waiters decide
+            // whether a stronger alignment still warrants a copy.
+            let alignment = match parent.as_host_opt() {
+                Some(host)
+                    if host.alignment() < alignment
+                        || !alignment.is_ptr_aligned(host.as_slice()[range.clone()].as_ptr()) =>
+                {
+                    Alignment::new(1)
+                }
+                _ => alignment,
+            };
             return self.delivery_slice(
                 parent,
                 range,

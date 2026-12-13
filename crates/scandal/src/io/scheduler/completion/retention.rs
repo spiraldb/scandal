@@ -58,7 +58,21 @@ impl Interest {
                 // Discovery replaces suffix keys with absolute ranges. Only
                 // an addressable host slab can outlive this publication.
                 if matches!(key.0, ByteRead::Range { .. }) {
-                    interest.slices.push((index, entry.alignment()));
+                    // A joining listener cannot change the price of a retained view.
+                    let alignment = entry
+                        .retainers
+                        .iter()
+                        .map(|r| r.alignment)
+                        .chain(
+                            entry
+                                .fetches
+                                .iter()
+                                .filter(|f| f.retain)
+                                .map(|f| f.alignment),
+                        )
+                        .max()
+                        .unwrap_or(key.0.alignment());
+                    interest.slices.push((index, alignment));
                 }
                 retained = retained.saturating_add(key.0.len());
             }
@@ -197,7 +211,6 @@ pub(super) struct Retention {
     shared_only: bool,
     held: SmallVec<[(usize, Option<EntryState>); 2]>,
     next: usize,
-    superseded: DeferredCacheDrops,
 }
 
 impl Retention {
@@ -254,7 +267,12 @@ impl Retention {
         true
     }
 
-    pub(super) fn publish_slab(&mut self, scheduler: &IoScheduler, demand: &mut Demand) {
+    pub(super) fn publish_slab(
+        &mut self,
+        scheduler: &IoScheduler,
+        demand: &mut Demand,
+        superseded: &mut DeferredCacheDrops,
+    ) {
         let Some(slab) = self.slab.take_if(|slab| !slab.owners.is_empty()) else {
             return;
         };
@@ -264,7 +282,7 @@ impl Retention {
             while slabs.len() >= 2 {
                 if let Some(old) = slabs.pop_front() {
                     released += old.buffer.len();
-                    self.superseded.slab(old);
+                    superseded.slab(old);
                 }
             }
         } else if !slab.sessions.is_empty() {
@@ -280,7 +298,7 @@ impl Retention {
                     && old.sessions.iter().all(|id| slab.sessions.contains(id));
                 if previous && kept_previous {
                     released += old.buffer.len();
-                    self.superseded.slab(old);
+                    superseded.slab(old);
                 } else {
                     kept_previous |= previous;
                     slabs.push_front(old);

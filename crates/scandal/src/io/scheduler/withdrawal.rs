@@ -121,8 +121,14 @@ impl IoScheduler {
                 };
                 for read in aliases.into_iter().chain(std::iter::once(resolved)) {
                     let stripe = shard.sub_shard_for_read(read);
-                    let mut demand = shard.sub_shards[stripe].demand.lock();
-                    let previous_weight = demand.retained;
+                    let mut demand = self.retained.edit(
+                        &shard,
+                        stripe,
+                        shard.sub_shards[stripe].demand.lock(),
+                        &mut settlement.deferred,
+                        self.budget(),
+                    );
+
                     let (released, lost) = Self::withdraw(
                         &mut demand,
                         (read, placement),
@@ -144,8 +150,7 @@ impl IoScheduler {
                     if released {
                         self.reconcile(&shard, stripe, &demand);
                     }
-                    self.retained
-                        .update(&shard, stripe, previous_weight, demand.retained);
+
                     settlement.driver_changed |= released;
                     settlement.orphaned |= lost;
                 }

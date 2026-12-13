@@ -281,18 +281,9 @@ impl ReadOffer {
         } else {
             Transfer::Required
         };
-        let mut result = budget.acquire_transfer(bytes, placement, intent);
-        if let Ok(Some(permit)) = result {
-            return granted(permit);
-        }
-        if speculative {
-            return Admission::DeclineHint;
-        }
-        if matches!(result, Ok(None)) {
-            result = budget.acquire_transfer(bytes, placement, Transfer::Progress);
-        }
-        match result {
+        match budget.acquire_transfer(bytes, placement, intent) {
             Ok(Some(permit)) => granted(permit),
+            _ if speculative => Admission::DeclineHint,
             Ok(None) => Admission::Wait,
             Err(err) => Admission::Denied(err),
         }

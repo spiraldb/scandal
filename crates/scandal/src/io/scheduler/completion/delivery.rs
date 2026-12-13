@@ -11,6 +11,7 @@ use vortex_error::SharedVortexResult;
 use super::super::Settlement;
 use crate::io::session::CompletionSink;
 use crate::io::types::{ByteRead, Priority, ReadResult};
+use crate::sync::Callbacks;
 
 use super::super::demand::{DemandEntry, DemandKey, EntryState, FetchWaiter};
 use super::{IoScheduler, SliceUse};
@@ -18,7 +19,7 @@ use super::{IoScheduler, SliceUse};
 type Waiters = SmallVec<[FetchWaiter; 2]>;
 
 enum Member {
-    Held(BufferHandle, Alignment),
+    Held(BufferHandle),
     Slice {
         read: ByteRead,
         alignment: Alignment,
@@ -89,7 +90,7 @@ impl Deliveries {
         // The fetches have moved out. Only scopes retaining this member remain.
         // Slab hits and refused grants still need detached sparse deliveries.
         let member = match &entry.state {
-            EntryState::Held { buffer, .. } => Member::Held(buffer.clone(), read.alignment()),
+            EntryState::Held { buffer, .. } => Member::Held(buffer.clone()),
             _ => Member::Slice {
                 read,
                 alignment: read.alignment(),
@@ -109,12 +110,7 @@ impl Deliveries {
         for (source, waiters) in self.members {
             let member = match (source, &result) {
                 (_, Err(err)) => Err(Arc::clone(err)),
-                // A late join may have increased the required host alignment
-                // since the cache snapshot. Device upgrades stay per waiter.
-                (Member::Held(buffer, alignment), _) if !buffer.is_on_device() => {
-                    scheduler.aligned_handle(buffer, alignment)
-                }
-                (Member::Held(buffer, _), _) => Ok(buffer),
+                (Member::Held(buffer), _) => Ok(buffer),
                 (
                     Member::Slice {
                         read,
@@ -134,28 +130,41 @@ impl Deliveries {
                     },
                 ),
             };
-            // All late host joins share at most one realignment. An
-            // already compatible consumer never depends on that copy.
+            // One copy for the strongest live sponsor. A stronger
+            // optional join may only spend spare credit.
             let upgrade = if let Ok(buffer) = &member
                 && !buffer.is_on_device()
-                && let Some(strongest) = waiters.iter().map(|f| f.alignment).max()
-                && !buffer.is_aligned_to(strongest)
+                && let Some(sponsor) = waiters
+                    .iter()
+                    .filter(|f| f.priority.is_some_and(|p| p != Priority::Prefetch))
+                    .max_by_key(|f| f.alignment)
+                && !buffer.is_aligned_to(sponsor.alignment)
             {
-                Some(scheduler.aligned_handle(buffer.clone(), strongest))
+                Some((
+                    sponsor.alignment,
+                    scheduler.aligned_handle(buffer, sponsor.alignment, sponsor.priority),
+                ))
             } else {
                 None
             };
             for fetch in waiters {
-                // Passive subscribers never upgrade the physical read.
                 let delivery = match &member {
-                    Ok(buf) if !buf.is_aligned_to(fetch.alignment) => upgrade
-                        .clone()
-                        .unwrap_or_else(|| scheduler.aligned_handle(buf.clone(), fetch.alignment)),
-                    _ => member.clone(),
+                    Err(err) => Err(Arc::clone(err)),
+                    Ok(buf) if !buf.is_on_device() && buf.is_aligned_to(fetch.alignment) => {
+                        Ok(buf.clone())
+                    }
+                    Ok(buf) => match &upgrade {
+                        Some((alignment, upgraded)) if *alignment >= fetch.alignment => {
+                            upgraded.clone()
+                        }
+                        _ => scheduler.aligned_handle(buf, fetch.alignment, fetch.priority),
+                    },
                 };
                 settlement.push(fetch, delivery);
             }
+            let _ = Callbacks::invoke(|| drop(member));
         }
+        let _ = Callbacks::invoke(|| drop(result));
         settlement.drain(Some(scheduler));
         settlement
     }

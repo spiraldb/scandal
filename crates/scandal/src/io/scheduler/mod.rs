@@ -520,11 +520,16 @@ impl IoScheduler {
         let mut removed_seeds = false;
 
         for (sub_idx, sub) in shard.sub_shards.iter().enumerate() {
-            let mut demand = sub.demand.lock();
+            let mut demand = self.retained.edit(
+                &shard,
+                sub_idx,
+                sub.demand.lock(),
+                &mut rejected.deferred,
+                self.budget(),
+            );
             demand.retired = true;
             rejected.driver_changed |= demand.retained != 0;
-            self.retained
-                .update(&shard, sub_idx, std::mem::take(&mut demand.retained), 0);
+            demand.retained = 0;
             removed_seeds |= !demand.seeds.is_empty();
             let slabs = std::mem::take(&mut demand.gap_slabs);
             let entries = std::mem::take(&mut demand.entries);

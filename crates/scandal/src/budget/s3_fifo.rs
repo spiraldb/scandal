@@ -479,6 +479,7 @@ struct S3FifoShard<K, V> {
 /// their grants through eviction and through any clones returned to clients.
 pub struct S3FifoCache<K, V> {
     shards: Box<[S3FifoShard<K, V>]>,
+    budget: Option<SegmentBudget>,
     shard_mask: usize,
     data_cap_bytes: usize,
     pinned_cap_bytes: usize,
@@ -564,6 +565,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             .into_boxed_slice();
         Self {
             shards,
+            budget: None,
             shard_mask: shards_pow2 - 1,
             data_cap_bytes,
             pinned_cap_bytes,
@@ -605,6 +607,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         if self.is_disabled() {
             return false;
         }
+        let _refunds = self.budget.as_ref().and_then(SegmentBudget::consumer_turn);
         let mut retired = Retired::new();
         let inserted = self.shards[self.shard_idx(&key)].inner.write().insert(
             key,
@@ -685,6 +688,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     }
 
     fn insert_in_shard(&self, index: usize, items: Vec<(K, V, usize, CacheTier)>) {
+        let _refunds = self.budget.as_ref().and_then(SegmentBudget::consumer_turn);
         let mut retired = Retired::new();
         let mut guard = self.shards[index].inner.write();
         for (key, value, weight, tier) in items {
@@ -700,6 +704,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     /// Clears all resident and ghost entries across all shards, returning total removed index weight.
     pub fn clear_reclaimed(&self) -> usize {
         let mut total = 0usize;
+        let _refunds = self.budget.as_ref().and_then(SegmentBudget::consumer_turn);
         let mut retired = Retired::new();
         for s in &self.shards {
             total = total.saturating_add(s.inner.write().clear(&mut retired));
@@ -713,6 +718,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         if target_bytes == 0 {
             return 0;
         }
+        let _refunds = self.budget.as_ref().and_then(SegmentBudget::consumer_turn);
         let mut retired = Retired::new();
         let mut remaining = target_bytes;
         let mut reclaimed = 0usize;
@@ -764,10 +770,24 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    /// Permit this pool to shed entries under pressure. Each resident
-    /// value must already carry its allocation grant.
-    pub fn register(self: &Arc<Self>, budget: &SegmentBudget) {
-        budget.register_cache(self);
+    /// Construct an index bound to a single pool. Values must carry
+    /// their own grants. Eviction only withdraws the index's aliases.
+    pub fn for_pool(
+        data: usize,
+        pinned: usize,
+        block_size: usize,
+        budget: &SegmentBudget,
+    ) -> Arc<Self> {
+        let mut cache = Self::new_for_block_size(data, pinned, block_size);
+        cache.budget = Some(budget.clone());
+        let cache = Arc::new(cache);
+        budget.register_cache(&cache);
+        cache
+    }
+
+    /// Reserve the backing for an item before materializing it.
+    pub fn reserve_item(&self, bytes: usize) -> Option<super::CachedPermit> {
+        self.budget.as_ref()?.try_reserve_cached_external(bytes)
     }
 }
 
@@ -779,8 +799,7 @@ where
     fn weight(&self) -> usize {
         self.resident_bytes()
     }
-    fn evict(&self, budget: &SegmentBudget, target: usize) -> usize {
-        let _turn = budget.consumer_turn();
+    fn evict(&self, _: &SegmentBudget, target: usize) -> usize {
         self.evict_bytes(target)
     }
 }

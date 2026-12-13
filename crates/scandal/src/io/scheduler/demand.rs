@@ -11,13 +11,15 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_error::SharedVortexResult;
 
-use crate::budget::CachedPermit;
+use crate::budget::segment_budget::ConsumerTurn;
+use crate::budget::{CachedPermit, SegmentBudget};
 use crate::io::read_batch::{BatchSink, BatchSlotId};
 use crate::io::scope::ScopeId;
 use crate::io::session::{CompletionSink, SessionId, SessionInbox};
 use crate::io::types::{
     ByteRead, CoalesceConfig, Completion, IoIntent, IoRequestId, MemoryPlacement, Priority,
 };
+use crate::sync::Callbacks;
 
 use super::IoScheduler;
 use super::reservation::ReadReservation;
@@ -32,22 +34,36 @@ pub(super) type BatchDeliveries =
 /// Buffer owners and budget wakers can reenter the scheduler. Keep both
 /// alive until the demand guard protecting their removal has been dropped.
 #[derive(Default)]
-pub(super) struct DeferredCacheDrops(SmallVec<[(BufferHandle, Option<CachedPermit>); 2]>);
+pub(super) struct DeferredCacheDrops {
+    values: SmallVec<[(BufferHandle, Option<CachedPermit>); 2]>,
+    refunds: Option<ConsumerTurn>,
+}
+
+impl Drop for DeferredCacheDrops {
+    fn drop(&mut self) {
+        for item in self.values.drain(..) {
+            let _ = Callbacks::invoke(|| drop(item));
+        }
+    }
+}
 
 impl DeferredCacheDrops {
-    pub(super) fn dispose(self, budget: Option<&crate::budget::SegmentBudget>) {
-        // A synchronous refund can drive another read before this list
-        // finishes dropping. Its later refunds are still in progress.
-        let _turn = if self.0.len() > 1 {
-            budget.and_then(|b| b.consumer_turn())
-        } else {
-            None
-        };
-        drop(self);
+    // Start before unlinking a paid reference. The turn outlives the
+    // last destructor, including a synchronously re-entering refund.
+    pub(super) fn protect(&mut self, budget: Option<&SegmentBudget>) {
+        if self.refunds.is_none() {
+            self.refunds = budget.and_then(SegmentBudget::consumer_turn);
+        }
+    }
+
+    pub(super) fn dispose(mut self, budget: Option<&SegmentBudget>) {
+        if self.values.len() > 1 {
+            self.protect(budget);
+        }
     }
 
     pub(super) fn buffer(&mut self, buffer: BufferHandle, permit: Option<CachedPermit>) {
-        self.0.push((buffer, permit));
+        self.values.push((buffer, permit));
     }
 
     pub(super) fn entry(&mut self, removed: Option<DemandEntry>) {
@@ -56,12 +72,12 @@ impl DeferredCacheDrops {
                 buffer, _permit, ..
             } = entry.state
         {
-            self.0.push((buffer, _permit));
+            self.values.push((buffer, _permit));
         }
     }
 
     pub(super) fn slab(&mut self, slab: CoalescedSlab) {
-        self.0.push((slab.buffer, slab._permit));
+        self.values.push((slab.buffer, slab._permit));
     }
 }
 

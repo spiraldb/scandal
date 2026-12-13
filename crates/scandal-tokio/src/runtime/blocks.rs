@@ -10,7 +10,6 @@ use vortex_buffer::ByteBuffer;
 #[derive(Debug)]
 pub struct RuntimeBlockCache {
     index: Arc<S3FifoCache<RuntimeBlockKey, ByteBuffer>>,
-    budget: SegmentBudget,
 }
 
 impl RuntimeBlockCache {
@@ -28,13 +27,13 @@ impl RuntimeBlockCache {
         block_size: usize,
         budget: SegmentBudget,
     ) -> Self {
-        let index = Arc::new(S3FifoCache::new_for_block_size(data, pinned, block_size));
-        index.register(&budget);
-        Self { index, budget }
+        Self {
+            index: S3FifoCache::for_pool(data, pinned, block_size, &budget),
+        }
     }
 
     pub(super) fn reserve(&self, bytes: usize) -> Option<CachedPermit> {
-        self.budget.try_reserve_cached_external(bytes)
+        self.index.reserve_item(bytes)
     }
 
     pub(super) fn store(

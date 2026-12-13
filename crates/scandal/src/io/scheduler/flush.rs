@@ -137,8 +137,14 @@ impl IoScheduler {
 
                 let mut dispatch_changed = false;
                 {
-                    let mut demand = live_demand;
-                    let previous_weight = demand.retained;
+                    let mut demand = self.retained.edit(
+                        shard,
+                        sub_idx,
+                        live_demand,
+                        &mut settlement.deferred,
+                        self.budget(),
+                    );
+
                     let has_coalesce = shard.spec.coalesce.is_some();
                     demand.entries.reserve(run_len);
 
@@ -227,9 +233,13 @@ impl IoScheduler {
                         }
                         if let Some(entry) = entries.get_mut(&d_key) {
                             // Reopen inadequate hits without losing live retainers.
-                            if fetch_priority.is_some_and(|p| p != Priority::Prefetch)
+                            if let Some(priority) = fetch_priority
                                 && matches!(&entry.state, EntryState::Held { alignment, .. } if recovery || !self.usable_cache_alignment(d_key,*alignment,0))
                             {
+                                if !may_seed || priority == Priority::Prefetch {
+                                    immediate_hits.push(refused(destination));
+                                    continue;
+                                }
                                 let held = entry.reopen(None);
                                 if let EntryState::Held {
                                     buffer, _permit, ..
@@ -375,8 +385,7 @@ impl IoScheduler {
                             );
                         }
                     }
-                    self.retained
-                        .update(shard, sub_idx, previous_weight, demand.retained);
+
                     if dispatch_changed {
                         settlement.driver_changed |= self.reconcile(shard, sub_idx, &demand);
                     }
@@ -395,7 +404,7 @@ impl IoScheduler {
                 // releasing the shard lock.
                 let res = res.and_then(|(buffer, alignment, range)| match range {
                     Some(range) => self.delivery_slice(&buffer, range, alignment, true),
-                    None => self.aligned_handle(buffer, alignment),
+                    None => self.aligned_handle(&buffer, alignment, None),
                 });
                 settlement.queue(session_id, sink, res);
             }

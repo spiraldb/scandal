@@ -36,23 +36,30 @@ impl SegmentBudget {
             return result;
         }
         let owners = self.inner.caches.lock().clone();
-        for owner in owners {
+        let snapshot: Vec<_> = owners
+            .into_iter()
+            .filter_map(|owner| {
+                let weight = owner.upgrade()?.weight();
+                (weight != 0).then_some((owner, weight))
+            })
+            .collect();
+        for (owner, mut remaining) in snapshot {
             let Some(cache) = owner.upgrade() else {
                 continue;
             };
-            let mut remaining = cache.weight();
             let mut target = bytes;
             while remaining != 0 {
                 let removed =
                     Callbacks::invoke(|| cache.evict(self, target.min(remaining))).unwrap_or(0);
-                if removed == 0 {
-                    break;
-                }
-                remaining = remaining.saturating_sub(removed);
+                // Even an empty index may have raced a concurrent retirement.
                 result = acquire();
                 if matches!(result, Ok(true)) {
                     return result;
                 }
+                if removed == 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(removed);
                 target = target.saturating_mul(2);
             }
         }

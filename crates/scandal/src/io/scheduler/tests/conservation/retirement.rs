@@ -2,7 +2,7 @@
 use super::*;
 use crate::io::ReadBatch;
 
-fn key(io: &IoScheduler, name: &str, bytes: u32) -> ReadTarget {
+pub(super) fn key(io: &IoScheduler, name: &str, bytes: u32) -> ReadTarget {
     ReadTarget::new(
         io.register(ObjectSpec::nvme(name, Some(u64::from(bytes)))),
         ByteRead::range(0, bytes),

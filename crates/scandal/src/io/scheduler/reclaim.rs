@@ -1,12 +1,14 @@
 //! A scheduler indexes only stripes with resident host data. Its budget
 //! can ask any such index to shed references without owning a scheduler.
 use super::ObjectShard;
-use super::demand::DeferredCacheDrops;
+use super::demand::{DeferredCacheDrops, Demand};
 use crate::budget::SegmentBudget;
 use crate::budget::segment_budget::Reclaimable;
 use crate::io::ObjectId;
 use parking_lot::Mutex;
+use parking_lot::MutexGuard;
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -16,7 +18,55 @@ pub(super) struct Retained {
     weight: AtomicUsize,
 }
 
+/// The lock and its original weight travel together. Every path,
+/// including early exits, publishes the stripe delta before unlocking.
+pub(super) struct Stripe<'a> {
+    owner: &'a Retained,
+    shard: &'a Arc<ObjectShard>,
+    index: usize,
+    before: usize,
+    demand: MutexGuard<'a, Demand>,
+}
+
+impl Deref for Stripe<'_> {
+    type Target = Demand;
+    fn deref(&self) -> &Demand {
+        &self.demand
+    }
+}
+impl DerefMut for Stripe<'_> {
+    fn deref_mut(&mut self) -> &mut Demand {
+        &mut self.demand
+    }
+}
+impl Drop for Stripe<'_> {
+    fn drop(&mut self) {
+        self.owner
+            .update(self.shard, self.index, self.before, self.demand.retained);
+    }
+}
+
 impl Retained {
+    pub(super) fn edit<'a>(
+        &'a self,
+        shard: &'a Arc<ObjectShard>,
+        index: usize,
+        demand: MutexGuard<'a, Demand>,
+        retired: &mut DeferredCacheDrops,
+        budget: Option<&SegmentBudget>,
+    ) -> Stripe<'a> {
+        if demand.retained != 0 {
+            retired.protect(budget);
+        }
+        Stripe {
+            owner: self,
+            shard,
+            index,
+            before: demand.retained,
+            demand,
+        }
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.weight.load(Ordering::Relaxed)
     }
@@ -28,13 +78,7 @@ impl Retained {
 
     // Caller holds the stripe lock. Publish membership and diagnostic
     // weight together, regardless of how many entries changed.
-    pub(super) fn update(
-        &self,
-        shard: &Arc<ObjectShard>,
-        index: usize,
-        before: usize,
-        after: usize,
-    ) {
+    fn update(&self, shard: &Arc<ObjectShard>, index: usize, before: usize, after: usize) {
         if before == after {
             return;
         }
@@ -83,13 +127,18 @@ impl Reclaimable for Retained {
             };
             let index = key.1;
             let mut retired = DeferredCacheDrops::default();
-            let mut demand = shard.sub_shards[index].demand.lock();
+            let mut demand = self.edit(
+                &shard,
+                index,
+                shard.sub_shards[index].demand.lock(),
+                &mut retired,
+                Some(budget),
+            );
             let before = demand.retained;
             demand.evict_held_host_bytes(bytes - removed, &mut retired);
-            self.update(&shard, index, before, demand.retained);
             removed += before - demand.retained;
             drop(demand);
-            retired.dispose(Some(budget));
+            drop(retired);
             if removed >= bytes {
                 break;
             }

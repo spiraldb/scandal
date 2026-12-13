@@ -283,7 +283,6 @@ pub(crate) enum Transfer {
     Prefetch,
     Coalesced,
     Required,
-    Progress,
 }
 
 impl SegmentBudget {
@@ -519,11 +518,7 @@ impl SegmentBudget {
         let acquired = match transfer {
             Transfer::Prefetch => self.try_reserve_prefetch(bytes, placement),
             Transfer::Coalesced => self.try_reserve_optional_for_dispatch(bytes, placement)?,
-            Transfer::Required | Transfer::Progress => self.try_reserve_for_dispatch(
-                bytes,
-                placement,
-                matches!(transfer, Transfer::Progress),
-            )?,
+            Transfer::Required => self.try_reserve_for_dispatch(bytes, placement, true)?,
         };
         Ok(acquired.then(|| self.permit(bytes, placement)))
     }
@@ -601,7 +596,7 @@ impl SegmentBudget {
         if matches!(attempt, Ok(false))
             && let Some(progress) = overshoot()
         {
-            attempt = self.reserve_required(bytes, placement, progress);
+            attempt = self.reserve(bytes, placement, progress);
         }
         match attempt {
             Ok(granted) => Ok(granted),
