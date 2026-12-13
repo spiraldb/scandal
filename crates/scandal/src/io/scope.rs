@@ -9,7 +9,7 @@ use rustc_hash::FxBuildHasher;
 use vortex_error::VortexResult;
 
 use super::object::{ObjectId, ObjectSpec};
-use super::read_batch::{ReadBatch, ReadBatchBuilder};
+use super::read_batch::{ReadBatch, ReadBatchBuilder, TaskInputs};
 use super::scheduler::{IoScheduler, Settlement};
 use super::session::IoSession;
 use super::types::{ByteRead, MemoryPlacement, Priority};
@@ -113,6 +113,7 @@ pub struct IoScope {
     pub(super) admission: FetchAdmission,
     scheduler: Arc<IoScheduler>,
     binding: Option<Arc<dyn ObjectBinding>>,
+    pub(crate) task_inputs: Option<Arc<TaskInputs>>,
     touched: Interests,
     group: Option<Arc<CancellationGroup>>,
 }
@@ -139,6 +140,7 @@ impl IoScope {
             id,
             scheduler,
             binding: None,
+            task_inputs: None,
             admission: FetchAdmission::Normal,
             touched: Arc::new(Mutex::new(Some(Generation {
                 id,
@@ -193,6 +195,7 @@ impl IoScope {
         let mut child = self.scheduler.scope();
         child.binding.clone_from(&self.binding);
         child.admission = self.admission;
+        child.task_inputs.clone_from(&self.task_inputs);
         if let Some(group) = &self.group {
             child.group = Some(Arc::clone(group));
             if let Some(members) = group.children.lock().as_mut() {

@@ -835,9 +835,14 @@ impl Worker {
             && let Some(Suspension::Park {
                 wait: Some(wait), ..
             }) = &self.suspension
-            && self.shared.steal_pool.sponsor(wait)
         {
-            self.shared.scheduler.notify_driver();
+            let mut active = self.shared.steal_pool.sponsor(wait);
+            for slot in &self.slots {
+                active |= slot.sponsor(wait);
+            }
+            if active {
+                self.shared.scheduler.notify_driver();
+            }
         }
         if !matches!(step, Some(Step::Batch(_))) && !self.shared.needs_input() {
             drop(step);

@@ -252,13 +252,13 @@ pub(crate) enum Claim {
     },
 }
 
-impl ReadBatch {
-    pub(crate) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
-        let mut wave = self.0.wave.lock();
+impl BatchState {
+    pub(super) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
+        let mut wave = self.wave.lock();
         let Consumer::Replay(owner) = &mut wave.consumer else {
             return false;
         };
-        if self.is_ready() || !wait.pending() {
+        if self.remaining.load(Ordering::Acquire) == 0 || !wait.pending() {
             return false;
         }
         owner
@@ -269,6 +269,12 @@ impl ReadBatch {
             yielded: owner.yielded,
         });
         true
+    }
+}
+
+impl ReadBatch {
+    pub(crate) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
+        self.0.sponsor(wait)
     }
 
     pub(crate) fn track(&self) {

@@ -1,6 +1,6 @@
 //! The 6 plain dyn-compatible plug-in traits and plan-facing descriptor types.
 
-use crate::io::read_batch::PlacedBuffer;
+use crate::io::read_batch::{PlacedBuffer, TaskInputs};
 use std::borrow::Borrow;
 use std::fmt;
 use std::ops::Range;
@@ -557,6 +557,7 @@ impl From<FieldPathSet> for ColMask {
 pub struct IoCx<'a> {
     scope: &'a IoScope,
     session: &'a mut IoSession,
+    pub(super) task_inputs: Option<&'a Arc<TaskInputs>>,
     late_mat_gate: crate::kernel::LateMatCostGate,
 }
 
@@ -567,6 +568,7 @@ impl<'a> IoCx<'a> {
         Self {
             scope,
             session,
+            task_inputs: scope.task_inputs.as_ref(),
             late_mat_gate: crate::kernel::LateMatCostGate::new(),
         }
     }
@@ -597,7 +599,9 @@ impl<'a> IoCx<'a> {
     /// Isolate a nested operation's I/O lifetime while retaining the host binding.
     #[must_use]
     pub fn child_scope(&self) -> IoScope {
-        self.scope.child()
+        let mut child = self.scope.child();
+        child.task_inputs = self.task_inputs.cloned();
+        child
     }
 
     /// Returns the format-agnostic scan-global [`crate::io::MetadataCache`].
@@ -613,7 +617,13 @@ impl<'a> IoCx<'a> {
         builder: crate::io::ReadBatchBuilder,
         priority: crate::io::Priority,
     ) -> FormatBatch<'a> {
-        FormatBatch::submit(self.scope, self.session, builder, priority)
+        FormatBatch::submit(
+            self.scope,
+            self.session,
+            self.task_inputs.map(Arc::as_ref),
+            builder,
+            priority,
+        )
     }
 
     /// A detached consumer drives its own completion after this context

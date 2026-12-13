@@ -1,6 +1,7 @@
 //! A format can issue sibling reads eagerly. Only its own poll can
 //! request replacement of reclaimed bytes in the original scope.
-use std::sync::Arc;
+use parking_lot::Mutex;
+use std::sync::{Arc, Weak};
 use std::task::Waker;
 
 use vortex_array::buffer::BufferHandle;
@@ -14,8 +15,37 @@ use crate::io::session::{IoSession, SessionRoute};
 use crate::sync::{Callbacks, WaitQueue, WaitRegistration, Waiter};
 
 use super::unclaimed::Claim;
-use super::{PlacedBuffer, ReadBatch, ReadBatchBuilder, ReadBatchStep};
+use super::{BatchSink, PlacedBuffer, ReadBatch, ReadBatchBuilder, ReadBatchStep};
 use crate::budget::segment_budget::InputWait;
+
+/// A worker-driven format can await several inputs at once. Track only
+/// the waves it has polled to Pending. The task carries this set across
+/// handoff and child scopes. Only a parked worker lends it a live pull.
+#[derive(Debug, Default)]
+pub(crate) struct TaskInputs(Mutex<Vec<BatchSink>>);
+
+impl TaskInputs {
+    fn blocked(&self, batch: &ReadBatch) {
+        let weak = Arc::downgrade(&batch.0);
+        let mut inputs = self.0.lock();
+        inputs.retain(|sink| sink.0.strong_count() != 0);
+        if !inputs.iter().any(|sink| Weak::ptr_eq(&sink.0, &weak)) {
+            inputs.push(BatchSink(weak));
+        }
+    }
+
+    pub(crate) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
+        let mut active = false;
+        self.0.lock().retain(|sink| {
+            let Some(batch) = sink.0.upgrade() else {
+                return false;
+            };
+            active |= batch.sponsor(wait);
+            true
+        });
+        active
+    }
+}
 
 /// Eager format input. The scope authorizes retries without lending
 /// the format a mutable session across a suspension.
@@ -28,6 +58,7 @@ pub struct FormatBatch<'scope> {
 struct Replay<'scope> {
     scope: &'scope IoScope,
     budget: &'scope SegmentBudget,
+    task: Option<&'scope TaskInputs>,
     generation: ScopeId,
     route: SessionRoute,
     wait: Option<Arc<InputWait>>,
@@ -57,6 +88,10 @@ impl Replay<'_> {
         let Some(ready) = batch.waiter() else {
             return Waiter::ready();
         };
+        if let Some(task) = self.task {
+            task.blocked(batch);
+            return ready;
+        }
         let wait = self.budget.input_wait(&Arc::new(WaitQueue::new()));
         let host = wait.waiter();
         let Some(bridge) = ready.register_scoped(Waker::from(wait.clone())) else {
@@ -73,6 +108,7 @@ impl<'scope> FormatBatch<'scope> {
     pub(crate) fn submit(
         scope: &'scope IoScope,
         session: &mut IoSession,
+        task: Option<&'scope TaskInputs>,
         builder: ReadBatchBuilder,
         priority: Priority,
     ) -> Self {
@@ -86,12 +122,17 @@ impl<'scope> FormatBatch<'scope> {
                 let mut replay = Box::new(Replay {
                     scope,
                     budget,
+                    task,
                     generation: scope.generation(),
                     route: session.route.clone(),
                     wait: None,
                     bridge: None,
                 });
-                let _ = replay.arm(&batch);
+                // Standalone callers can drive a batch without a worker.
+                // Submission alone never authorizes a worker-side refusal.
+                if task.is_none() {
+                    let _ = replay.arm(&batch);
+                }
                 replay
             });
         scope
@@ -112,7 +153,9 @@ impl<'scope> FormatBatch<'scope> {
                 return ReadBatchStep::Blocked(wait.waiter());
             }
             let waiter = replay.arm(&self.batch);
-            replay.scheduler().notify_driver();
+            if replay.task.is_none() {
+                replay.scheduler().notify_driver();
+            }
             return ReadBatchStep::Blocked(waiter);
         }
         let _callbacks = Callbacks::enter();

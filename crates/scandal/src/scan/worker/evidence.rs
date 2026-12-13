@@ -45,7 +45,7 @@ pub(super) struct IndexScope {
 
 #[derive(Debug)]
 pub(super) struct EvidenceTask {
-    node: NodeTask<EvidenceProgress>,
+    pub(super) node: NodeTask<EvidenceProgress>,
     pub(super) alternative: Option<Arc<Alternative>>,
 }
 
@@ -406,7 +406,7 @@ impl Worker {
         );
         let session = self.shared.request.session().clone();
         let observer = self.shared.observer.clone();
-        let node = NodeTask::new_in_scope(
+        let node = NodeTask::for_worker(
             evidence,
             bounds.clone(),
             scope,

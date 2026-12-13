@@ -257,6 +257,7 @@ mod builder;
 mod format;
 pub use builder::ReadBatchBuilder;
 pub use format::FormatBatch;
+pub(crate) use format::TaskInputs;
 
 /// Non-blocking poll result of [`ReadBatch::poll`].
 #[derive(Debug)]
