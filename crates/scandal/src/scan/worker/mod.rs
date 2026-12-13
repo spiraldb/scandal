@@ -813,9 +813,9 @@ impl Worker {
         self.transition(
             |step| matches!(step, Step::Batch(_)),
             |worker| {
-                let turn = worker.begin_turn();
+                let mut turn = worker.begin_turn();
                 let mut step = worker
-                    .poll_turn(true)?
+                    .poll_turn(true, &mut turn)?
                     .unwrap_or_else(|| Step::Blocked(Waiter::ready()));
                 if let Step::Compute(work) = &mut step {
                     work.handoff(&worker.shared, turn);
@@ -834,7 +834,11 @@ impl Worker {
             .and_then(SegmentBudget::consumer_turn)
     }
 
-    fn poll_turn(&mut self, await_input: bool) -> VortexResult<Option<Step>> {
+    fn poll_turn(
+        &mut self,
+        await_input: bool,
+        turn: &mut Option<ConsumerTurn>,
+    ) -> VortexResult<Option<Step>> {
         self.pause();
         let mut pulling = false;
         let mut step = if !self.shared.needs_input() {
@@ -893,7 +897,7 @@ impl Worker {
             // Planning fuel and publication boundaries can also yield
             // after acquiring a payload. All three host entry points share
             // the same continuation contract here.
-            self.continue_compute(self.begin_turn());
+            self.continue_compute(turn.take());
         }
         Ok(step)
     }
@@ -1116,10 +1120,11 @@ impl Worker {
         self.transition(
             |step| matches!(step, DriveStep::Batch(_)),
             |worker| {
-                let turn = worker.begin_turn();
+                let mut turn = worker.begin_turn();
                 let mut remaining = exec.compute_budget().max(1);
                 loop {
-                    let Some(step) = worker.poll_turn(!exec.has_buffered_output())? else {
+                    let Some(step) = worker.poll_turn(!exec.has_buffered_output(), &mut turn)?
+                    else {
                         return Ok(DriveStep::Yield);
                     };
                     match step {
@@ -1169,8 +1174,8 @@ impl Worker {
         self.transition(
             |step| matches!(step, Progress::Batch(_)),
             |worker| {
-                let turn = worker.begin_turn();
-                let Some(step) = worker.poll_turn(true)? else {
+                let mut turn = worker.begin_turn();
+                let Some(step) = worker.poll_turn(true, &mut turn)? else {
                     return Ok(Progress::Yield);
                 };
                 match step {
