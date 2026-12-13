@@ -16,6 +16,47 @@ use crate::io::scheduler::{IoScheduler, ObjectShard};
 use crate::io::types::{ByteRead, IoIntent, IoLimits, Priority, ReadResult, ReadTarget};
 
 #[test]
+fn unregister_retires_the_last_subscriber_after_physical_removal() {
+    let io = Arc::new(IoScheduler::default());
+    let object = io.register(ObjectSpec::nvme("removed", Some(8)));
+    let scope = io.scope();
+    let mut session = scope.session();
+    let _ = session.submit(
+        ReadTarget::new(object, ByteRead::range(0, 8)),
+        IoIntent::Fetch(Priority::Demand),
+    );
+    scope.flush(&mut session);
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(1, &mut reads), 1);
+    // Completion owns the transport outside the stripe. Retirement can
+    // still own the subscriber after that transport has been refunded.
+    let shard = io.shard(object).expect("registered");
+    let group = shard
+        .sub_shards
+        .iter()
+        .find_map(|stripe| {
+            stripe
+                .demand
+                .lock()
+                .in_flight
+                .drain()
+                .next()
+                .map(|(_, group)| group)
+        })
+        .expect("issued group");
+    drop(group.reservation.acknowledge(&io, Some(&shard)));
+    assert_eq!(io.in_flight_reads(), 0);
+    let parked = io.driver_waiter();
+    assert!(io.needs_driver());
+    assert!(io.unregister(object));
+    assert!(!io.needs_driver());
+    assert!(parked.has_advanced());
+    let mut done = Vec::new();
+    assert_eq!(session.poll_completions(&mut done), 1);
+    assert!(done[0].result.is_err());
+}
+
+#[test]
 fn cache_grant_rechecks_registration_and_new_waiters() {
     for unregister in [false, true] {
         let host = Arc::new(Host::default());

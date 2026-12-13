@@ -524,9 +524,6 @@ impl IoScheduler {
         // Keep the old slot reachable by completions until every demand lock
         // has transferred its charges. Object IDs are never reused. A caller
         // that pinned the slot sees either the live group or a retired demand.
-        let mut orphaned = false;
-        let mut removed_seeds = false;
-
         for (sub_idx, sub) in shard.sub_shards.iter().enumerate() {
             let mut demand = self.retained.edit(
                 &shard,
@@ -536,16 +533,17 @@ impl IoScheduler {
                 self.budget(),
             );
             demand.retired = true;
-            rejected.driver_changed |= demand.retained != 0;
+            // A concurrent completion can already own the physical
+            // group. Its subscribers still leave with this settlement.
+            rejected.driver_changed |= !demand.entries.is_empty() || !demand.gap_slabs.is_empty();
             demand.retained = 0;
-            removed_seeds |= !demand.seeds.is_empty();
             let slabs = std::mem::take(&mut demand.gap_slabs);
             let entries = std::mem::take(&mut demand.entries);
             demand.wanted_ranges.clear();
             demand.seeds = Default::default();
 
             if !demand.in_flight.is_empty() {
-                orphaned = true;
+                rejected.orphaned = true;
                 let mut retired = self.retired_reads.lock();
                 for (seq, group) in demand.in_flight.drain() {
                     retired.insert(PhysicalReadId::pack(id, seq), group.reservation);
@@ -571,8 +569,6 @@ impl IoScheduler {
             }
         }
         self.shards.publish(id, None);
-        rejected.orphaned |= orphaned;
-        rejected.driver_changed |= removed_seeds;
         rejected.finish(Some(self));
         true
     }
