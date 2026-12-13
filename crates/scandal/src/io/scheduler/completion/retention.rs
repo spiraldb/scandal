@@ -5,8 +5,10 @@ use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 
+use super::super::reservation::Acknowledging;
 use crate::budget::{CachedPermit, DetachPolicy};
 use crate::io::types::{ByteRead, MemoryPlacement};
+use crate::sync::Callbacks;
 
 use super::super::demand::{
     CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, Hint,
@@ -110,6 +112,26 @@ impl Interest {
         funded: bool,
     ) -> Retention {
         let mut retention = Retention::default();
+        if parent.is_on_device() {
+            // A subview could pin the entire device backing. A full
+            // member can instead own the physical transfer's permit.
+            if let Some((index, _)) = self
+                .slices
+                .into_iter()
+                .find(|(i, _)| members[*i].0 == physical)
+                && let Some(alignment) = Callbacks::invoke(|| parent.alignment())
+            {
+                retention.held.push((
+                    index,
+                    Some(EntryState::Held {
+                        buffer: parent.clone(),
+                        alignment,
+                        _permit: None,
+                    }),
+                ));
+            }
+            return retention;
+        }
         if let Some((offset, end)) = self.slab
             && let Some(grant) =
                 Grant::acquire(scheduler, parent.len(), MemoryPlacement::Host, funded)
@@ -134,11 +156,6 @@ impl Interest {
             if len == 0 {
                 continue;
             }
-            // A device slice keeps its parent alive and cannot be copied by
-            // the sans-IO core. Decline partial retention in that case.
-            if parent.is_on_device() && len < parent.len() {
-                continue;
-            }
             // Reuse a paid dense parent when it fits the cache item
             // policy. A sparse member must qualify for a separate grant.
             let shared = funded
@@ -150,6 +167,7 @@ impl Interest {
             if let Some(mut grant) = Grant::acquire(scheduler, len, placement, shared)
                 && let Ok(buffer) = scheduler.slice_member(
                     parent,
+                    parent.len(),
                     physical,
                     read,
                     alignment,
@@ -242,7 +260,13 @@ impl Retention {
     }
 
     // Traverse the sorted grants once. A withdrawn grant stays here until unlock.
-    pub(super) fn publish_member(&mut self, index: usize, entry: &mut DemandEntry) -> bool {
+    pub(super) fn publish_member(
+        &mut self,
+        index: usize,
+        entry: &mut DemandEntry,
+        ack: &mut Acknowledging<'_>,
+        metered: bool,
+    ) -> bool {
         while self
             .held
             .get(self.next)
@@ -259,6 +283,17 @@ impl Retention {
         self.next += 1;
         if !entry.has_consumers() {
             return false;
+        }
+        if metered
+            && let Some(EntryState::Held {
+                buffer, _permit, ..
+            }) = state
+            && buffer.is_on_device()
+        {
+            let Some(permit) = ack.retain_device() else {
+                return false;
+            };
+            *_permit = Some(permit);
         }
         let Some(held) = state.take() else {
             return false;

@@ -1163,6 +1163,63 @@ mod runtime_suite {
         }
     }
 
+    #[test]
+    fn a_conflicting_discovery_cannot_publish_to_the_block_cache() {
+        block_on_rt(async {
+            let rt = ScanRuntime::builder()
+                .with_block_cache_tiered(64, 64, 8)
+                .build();
+            let io = rt.scheduler();
+            let gate = Arc::new(Gate {
+                driver: YieldingAsyncDriver::new(0),
+                resume: Notify::new(),
+            });
+            let id = rt.register_custom_object(
+                ObjectSpec::new(ObjectIdentity::versioned("race", "A"), 2, None, None),
+                gate.clone(),
+            );
+            gate.driver.insert(id, Bytes::from_static(b"rejected"));
+            let scope = io.scope();
+            let fetch = |offset| {
+                let mut b = ReadBatchBuilder::default();
+                b.add_fetch(ReadTarget::new(id, ByteRead::range(offset, 8)));
+                scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+            };
+            let stale = fetch(0);
+            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            let mut task = rt.io_router().execute_read_with_scheduler(read, Some(io));
+            assert!(futures::poll!(&mut task).is_pending());
+            let winner = fetch(8);
+            let (_, other) = io.issue_reads(None, 1).next().unwrap();
+            other.complete(Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(3, 8)),
+                Some(16),
+            )));
+            assert!(matches!(winner.poll(), ReadBatchStep::Ready(Ok(_))));
+            gate.resume.notify_one();
+            ack.complete(task.await);
+            assert!(matches!(stale.poll(), ReadBatchStep::Ready(Err(_))));
+            assert_eq!(io.object_len(id), Some(16));
+            assert_eq!(rt.block_cache_resident_bytes(), 0);
+            gate.driver
+                .insert(id, Bytes::from_static(b"accepted........"));
+            let retry = fetch(0);
+            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            gate.resume.notify_one();
+            ack.complete(
+                rt.io_router()
+                    .execute_read_with_scheduler(read, Some(io))
+                    .await,
+            );
+            let ReadBatchStep::Ready(Ok(out)) = retry.poll() else {
+                panic!("valid read failed")
+            };
+            assert_eq!(out[0].as_host().as_slice(), b"accepted");
+            assert_eq!(gate.driver.physical_reads(), 2);
+            assert_eq!(rt.block_cache_resident_bytes(), 8);
+        });
+    }
+
     #[derive(Debug)]
     struct FaultyBlock {
         synchronous: bool,

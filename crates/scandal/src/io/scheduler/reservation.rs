@@ -3,10 +3,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::budget::SegmentPermit;
 use crate::budget::segment_budget::{Publication, guard_host};
+use crate::budget::{CachedPermit, SegmentPermit};
 use crate::io::object::{ObjectId, ObjectIdentity};
 use crate::io::types::ReadResult;
+use crate::sync::WaitQueue;
 use vortex_array::buffer::BufferHandle;
 
 use super::{IoScheduler, ObjectShard};
@@ -120,6 +121,7 @@ pub(super) struct ReadReservation {
 /// Once removed from the in-flight table the reservation is owned by
 /// the acknowledgement, including while destructors and wakes can unwind.
 pub(super) struct Acknowledging<'a> {
+    device_wake: Option<WaitQueue>,
     scheduler: &'a IoScheduler,
     live: Option<&'a Arc<ObjectShard>>,
     slots: Arc<ReadSlots>,
@@ -133,6 +135,7 @@ impl ReadReservation {
         live: Option<&'a Arc<ObjectShard>>,
     ) -> Acknowledging<'a> {
         Acknowledging {
+            device_wake: None,
             scheduler,
             live,
             slots: self.slots,
@@ -142,15 +145,16 @@ impl ReadReservation {
 }
 
 impl Acknowledging<'_> {
-    /// Move the grant to the original allocation. A cached device
-    /// result acquires its own permit after releasing the transport's.
-    pub(super) fn publish(&mut self, read: &mut ReadResult, retain: bool) -> Option<Publication> {
-        let Some(bytes) = read.bytes.as_host_opt() else {
-            if retain {
-                drop(self.charge.permit.take());
-            }
-            return None;
-        };
+    /// A device cache keeps the original transfer grant. The queue
+    /// notification is delayed until acknowledgement leaves the lock.
+    pub(super) fn retain_device(&mut self) -> Option<CachedPermit> {
+        let (permit, wake) = self.charge.permit.as_mut()?.retain_device()?;
+        self.device_wake = Some(wake);
+        Some(permit)
+    }
+
+    pub(super) fn publish_host(&mut self, read: &mut ReadResult) -> Option<Publication> {
+        let bytes = read.bytes.as_host_opt()?;
         if let Some(permit) = self.charge.permit.take_if(|_| !bytes.is_empty()) {
             let (buffer, pin) = permit.publish(bytes.clone());
             read.bytes = BufferHandle::new_host(buffer);
@@ -175,6 +179,9 @@ impl Drop for Acknowledging<'_> {
         let owner = self.slots.release(self.scheduler);
         self.scheduler.wake_after_release(owner, self.live);
         drop(self.charge.permit.take());
+        if let Some(queue) = self.device_wake.take() {
+            let _ = queue.notify_all();
+        }
     }
 }
 

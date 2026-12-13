@@ -212,10 +212,7 @@ impl IoScheduler {
             }
             (result, _) => result,
         };
-        let publication = result
-            .as_mut()
-            .ok()
-            .and_then(|read| ack.publish(read, interest.is_some()));
+        let publication = result.as_mut().ok().and_then(|read| ack.publish_host(read));
         let mut retention = match (interest, &result) {
             (Some(interest), Ok(read)) => Some(interest.acquire(
                 self,
@@ -279,9 +276,9 @@ impl IoScheduler {
                         .retainers
                         .retain(|r| !fetches.iter().any(|fetch| r.consumed_by(fetch.scope_id)));
                 }
-                let held = retention
-                    .as_mut()
-                    .is_some_and(|cache| cache.publish_member(index, &mut entry));
+                let held = retention.as_mut().is_some_and(|cache| {
+                    cache.publish_member(index, &mut entry, &mut ack, self.budget().is_some())
+                });
                 if !fetches.is_empty() {
                     deliveries.push(key.0, &entry, fetches);
                 }
@@ -303,7 +300,7 @@ impl IoScheduler {
         // No provisional cache grant may compete with required fan-out.
         drop(retention);
         drop(superseded);
-        let settlement = deliveries.settle(self, group.physical_read, result);
+        let settlement = deliveries.settle(self, group.physical_read, len, result);
         let _ = Callbacks::invoke(|| drop(rejected));
         drop(ack);
         // A synchronous wake can immediately consume the final alias.
@@ -385,8 +382,14 @@ impl IoScheduler {
             }
             return self.delivery_slice(buffer, 0..host.len(), alignment, false);
         }
-        Callbacks::invoke(|| buffer.clone().ensure_aligned(alignment).map_err(Arc::new))
-            .unwrap_or_else(|| Err(Arc::new(vortex_err!("device alignment failed"))))
+        Callbacks::invoke(|| {
+            if buffer.is_aligned_to(alignment) {
+                Ok(buffer.clone())
+            } else {
+                buffer.clone().ensure_aligned(alignment).map_err(Arc::new)
+            }
+        })
+        .unwrap_or_else(|| Err(Arc::new(vortex_err!("device alignment failed"))))
     }
 
     pub(super) fn delivery_slice(
@@ -396,9 +399,7 @@ impl IoScheduler {
         alignment: Alignment,
         retain: bool,
     ) -> SharedVortexResult<BufferHandle> {
-        let Some(host) = parent.as_host_opt() else {
-            return Ok(parent.slice(range));
-        };
+        let host = parent.as_host();
         if range.is_empty() {
             return Ok(BufferHandle::new_host(ByteBuffer::copy_from_aligned(
                 [],
@@ -412,6 +413,11 @@ impl IoScheduler {
         };
         let bytes = &host.as_slice()[range];
         let grant = if host.alignment() < alignment || !alignment.is_ptr_aligned(bytes.as_ptr()) {
+            // Only revocable views are optional under a hard ceiling.
+            // An exported copy could strand a different in-flight read.
+            if budget.accountant().is_some() {
+                return Err(Arc::new(vortex_err!("optional alignment declined")));
+            }
             Some(
                 budget
                     .try_reserve_cached_external(bytes.len())
@@ -436,6 +442,7 @@ impl IoScheduler {
     fn slice_member(
         &self,
         parent: &BufferHandle,
+        parent_len: usize,
         phys_read: ByteRead,
         member: ByteRead,
         alignment: Alignment,
@@ -444,7 +451,6 @@ impl IoScheduler {
         if let SliceUse::Detached(buffer) = usage {
             return Ok(buffer);
         }
-        let parent_len = parent.len();
         let range = match (phys_read, member) {
             (
                 ByteRead::Range {
@@ -480,6 +486,13 @@ impl IoScheduler {
                 )));
             }
         };
+        if parent.is_on_device() {
+            if range.len() == parent_len {
+                return Ok(parent.clone());
+            }
+            return Callbacks::invoke(|| parent.slice(range))
+                .ok_or_else(|| Arc::new(vortex_err!("device slice failed")));
+        }
         if matches!(usage, SliceUse::Shared) {
             let bytes = parent.as_host();
             let sub = &bytes.as_slice()[range];
@@ -510,15 +523,12 @@ impl IoScheduler {
             );
         }
         // Independent cache members have acquired a dedicated grant.
-        if let Some(host) = parent.as_host_opt() {
-            let buffer = if range.len() < parent_len {
-                ByteBuffer::copy_from_aligned(&host.as_slice()[range], alignment)
-            } else {
-                DetachPolicy::slice_host(host, range, alignment, false)
-            };
-            Ok(BufferHandle::new_host(buffer))
+        let host = parent.as_host();
+        let buffer = if range.len() < parent_len {
+            ByteBuffer::copy_from_aligned(&host.as_slice()[range], alignment)
         } else {
-            Ok(parent.slice(range))
-        }
+            DetachPolicy::slice_host(host, range, alignment, false)
+        };
+        Ok(BufferHandle::new_host(buffer))
     }
 }

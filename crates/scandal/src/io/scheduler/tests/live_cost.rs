@@ -182,7 +182,7 @@ fn discovery_never_retains_unreachable_or_short_suffix_bytes() {
         io.complete(
             reads[0].id,
             Ok(ReadResult::new(
-                BufferHandle::new_host(ByteBuffer::full(1, len)),
+                BufferHandle::new_host(ByteBuffer::full(1, len).aligned(reads[0].read.alignment())),
                 extent,
             )),
         );

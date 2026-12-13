@@ -31,7 +31,7 @@ use crate::budget::SegmentBudget;
 use crate::io::object::{ObjectId, ObjectIdentity, ObjectSpec};
 use crate::io::scope::{IoScope, ScopeId};
 use crate::io::session::{IoSession, SessionId};
-use crate::io::types::{ByteRead, IoLimits, PhysicalReadId};
+use crate::io::types::{ByteRead, IoLimits, PhysicalRead, PhysicalReadId, ReadResult};
 use crate::kernel::ObjectLatencyProfile;
 use crate::sync::{WaitQueue, Waiter};
 
@@ -724,6 +724,30 @@ impl IoScheduler {
     #[must_use]
     pub fn object_len(&self, object_id: ObjectId) -> Option<u64> {
         self.shard(object_id)?.object_len()
+    }
+
+    /// Confirm an addressed host response before making its bytes available
+    /// to other readers. Discovery and ordinary completion share the same
+    /// one-way extent decision, even when the responses race on different stripes.
+    /// This does not acknowledge or release the physical read.
+    #[must_use]
+    pub fn confirm_cache_extent(&self, read: &PhysicalRead, result: &ReadResult) -> bool {
+        let Some(shard) = self.shard(read.object) else {
+            return false;
+        };
+        let Some(bytes) = result.bytes.as_host_opt() else {
+            return false;
+        };
+        let Some(size) = result.object_len.or_else(|| shard.object_len()) else {
+            return false;
+        };
+        read.placement.is_host()
+            && shard.spec.identity == read.identity
+            && read
+                .read
+                .response_range(Some(size))
+                .is_some_and(|r| r.end - r.start == bytes.len() as u64)
+            && shard.accept_length(size)
     }
 
     /// Returns the identity `object_id` was registered with, for keying caches across queries.

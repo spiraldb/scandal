@@ -1,7 +1,7 @@
 //! Block-aligned cache read-through helpers for [`RuntimeIoRouter`].
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use futures::future::BoxFuture;
 use vortex_array::buffer::BufferHandle;
@@ -59,6 +59,7 @@ impl<'a> BlockKeys<'a> {
 /// Both drivers make the same lookup, expansion and publication decisions.
 /// The async driver can additionally consult the persistent block cache.
 struct ReadThrough<'a> {
+    scheduler: &'a Weak<IoScheduler>,
     request: &'a PhysicalRead,
     keys: BlockKeys<'a>,
     size: Option<u64>,
@@ -102,6 +103,7 @@ impl<'a> ReadThrough<'a> {
             .zip(rtt)
             .map(|((kv, _), cost)| (kv.as_ref(), cost));
         Self {
+            scheduler: &router.scheduler,
             request,
             keys,
             size: meta
@@ -306,6 +308,14 @@ impl<'a> ReadThrough<'a> {
         if host.len() as u64 != range.end - range.start {
             // Short or oversized responses belong to the scheduler's
             // failure path. Never seed a future hit from them.
+            return Ok(read);
+        }
+        if self.size.is_none()
+            && !self
+                .scheduler
+                .upgrade()
+                .is_some_and(|io| io.confirm_cache_extent(self.request, &read))
+        {
             return Ok(read);
         }
         // Exact transfers are already paid for. Cache only full blocks

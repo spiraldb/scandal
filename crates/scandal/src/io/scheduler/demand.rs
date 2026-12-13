@@ -309,7 +309,7 @@ impl IoScheduler {
         alignment: Alignment,
         start: usize,
     ) -> bool {
-        (placement.is_host() && self.budget().is_none_or(|b| b.accountant().is_none()))
+        (placement.is_host() && self.budget().is_none_or(|b| !b.reserves_host_io()))
             || (alignment >= read.alignment()
                 && start.is_multiple_of(usize::from(read.alignment())))
     }

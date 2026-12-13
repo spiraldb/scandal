@@ -891,6 +891,28 @@ impl SegmentPermit {
         self.placement
     }
 
+    /// Move the exact transfer charge into an optional device cache
+    /// entry without exposing a refund between the two owners. The
+    /// publisher wakes blocked drivers once the entry is visible.
+    pub(crate) fn retain_device(&mut self) -> Option<(CachedPermit, WaitQueue)> {
+        let MemoryPlacement::Device(id) = self.placement else {
+            return None;
+        };
+        let pools = self.inner.device_pools.read();
+        let pool = &pools.get(&id)?.pool;
+        if self.bytes == 0 || !pool.can_cache_segment(self.bytes) || pool.total() > pool.capacity()
+        {
+            return None;
+        }
+        pool.publish(self.bytes);
+        let permit = CachedPermit {
+            inner: Arc::clone(&self.inner),
+            bytes: std::mem::take(&mut self.bytes),
+            placement: self.placement,
+        };
+        Some((permit, self.inner.queue.clone()))
+    }
+
     /// Splits `split_bytes` off into an independent `SegmentPermit` without touching atomics.
     pub fn split(&mut self, split_bytes: usize) -> Self {
         let taken = split_bytes.min(self.bytes);

@@ -140,10 +140,24 @@ fn retiring_a_whole_inbox_cannot_reject_a_waiting_read_between_refunds() {
 
 #[test]
 fn weak_cache_alignment_never_increases_the_host_working_set() {
-    for slab in [true, false] {
+    for (slab, late, hard) in [
+        (true, false, true),
+        (false, false, true),
+        (false, true, true),
+        (false, false, false),
+        (true, false, false),
+    ] {
         let ledger = Ledger::new(8);
-        let budget = SegmentBudget::new(16).with_accountant(ledger.clone());
-        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+        let budget = SegmentBudget::new(16);
+        let budget = if hard {
+            budget.with_accountant(ledger.clone())
+        } else {
+            budget
+        };
+        let io = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
         let scope = io.scope();
         let mut session = scope.session();
         let weak = key(&io, "weak", 8);
@@ -158,13 +172,35 @@ fn weak_cache_alignment_never_increases_the_host_working_set() {
         };
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
         let align = Alignment::new(8);
+        let strong = ReadTarget::new(weak.object, ByteRead::range_aligned(0, 8, align));
+        let client = io.scope();
+        let mut demand = client.session();
+        let submit = |demand: &mut crate::io::IoSession| {
+            let _ = demand.submit(strong, IoIntent::Fetch(Priority::Demand));
+            client.flush(demand);
+        };
+        if late {
+            submit(&mut demand);
+        }
         let original = ByteBuffer::copy_from_aligned([1; 9], align).slice_unaligned(1..);
         ack.complete(Ok(ReadResult::new(BufferHandle::new_host(original), None)));
         drop(retained);
-        assert_eq!(ledger.charged(), 8);
-        let strong = ReadTarget::new(weak.object, ByteRead::range_aligned(0, 8, align));
-        let _ = session.submit(strong, IoIntent::Fetch(Priority::Demand));
-        scope.flush(&mut session);
+        if !hard {
+            let _ = session.submit(key(&io, "peer", 4), IoIntent::Prefetch);
+            scope.flush(&mut session);
+            io.issue_reads(None, 1)
+                .next()
+                .unwrap()
+                .1
+                .complete(Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::full(2, 4)),
+                    None,
+                )));
+            assert_eq!(budget.total_bytes(), 12);
+        }
+        if !late {
+            submit(&mut demand);
+        }
         let (read, ack) = io
             .issue_reads(None, 1)
             .next()
@@ -175,9 +211,10 @@ fn weak_cache_alignment_never_increases_the_host_working_set() {
             None,
         )));
         let mut done = Vec::new();
-        assert_eq!(session.poll_completions(&mut done), 1);
+        assert_eq!(demand.poll_completions(&mut done), 1);
         assert!(done[0].result.as_ref().unwrap().is_aligned_to(align));
-        drop((done, session, scope));
+        drop((done, session, scope, demand, client));
+        assert_eq!(budget.total_bytes(), 0);
         assert_eq!(ledger.charged(), 0);
     }
 }

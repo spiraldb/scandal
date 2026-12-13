@@ -66,9 +66,17 @@ use scandal::scan::{OrderMode, Progress, Scan};
 // Mock GPU `DeviceBuffer` tracking host-bounce count (`copy_to_host*`)
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    Measure,
+    Slice,
+    Align,
+    Upgrade,
+}
+
 #[derive(Clone, Debug)]
 struct MockDeviceBuffer {
-    fail_len: bool,
+    fault: Option<Fault>,
     device: DeviceId,
     backing: Arc<[u8]>,
     offset: usize,
@@ -86,7 +94,7 @@ impl MockDeviceBuffer {
     ) -> Arc<Self> {
         let len = bytes.len();
         Arc::new(Self {
-            fail_len: false,
+            fault: None,
             device,
             backing: Arc::from(bytes),
             offset: 0,
@@ -122,11 +130,15 @@ impl DeviceBuffer for MockDeviceBuffer {
     }
 
     fn len(&self) -> usize {
-        assert!(!self.fail_len, "injected device measurement failure");
+        assert!(
+            self.fault != Some(Fault::Measure),
+            "injected device measurement failure"
+        );
         self.len
     }
 
     fn alignment(&self) -> Alignment {
+        assert_ne!(self.fault, Some(Fault::Align));
         self.align
     }
 
@@ -145,6 +157,7 @@ impl DeviceBuffer for MockDeviceBuffer {
     }
 
     fn slice(&self, range: Range<usize>) -> Arc<dyn DeviceBuffer> {
+        assert!(self.fault != Some(Fault::Slice) || range.start == 0);
         let sub_offset = self.offset + range.start;
         let sub_len = range.end - range.start;
         let base_align = usize::from(self.align);
@@ -156,7 +169,7 @@ impl DeviceBuffer for MockDeviceBuffer {
         };
         let align = Alignment::try_from(effective).unwrap_or_else(|_| Alignment::of::<u8>());
         Arc::new(Self {
-            fail_len: false,
+            fault: self.fault,
             device: self.device,
             backing: Arc::clone(&self.backing),
             offset: sub_offset,
@@ -167,6 +180,7 @@ impl DeviceBuffer for MockDeviceBuffer {
     }
 
     fn aligned(self: Arc<Self>, alignment: Alignment) -> VortexResult<Arc<dyn DeviceBuffer>> {
+        assert_ne!(self.fault, Some(Fault::Upgrade));
         if self.align.is_aligned_to(alignment) {
             return Ok(self);
         }
@@ -637,13 +651,71 @@ mod tests {
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
         let mut device_buffer =
             MockDeviceBuffer::new(device, vec![7; 8], Alignment::new(1), Arc::default());
-        Arc::get_mut(&mut device_buffer).unwrap().fail_len = true;
+        Arc::get_mut(&mut device_buffer).unwrap().fault = Some(Fault::Measure);
         let read = ReadResult::new(BufferHandle::new_device(device_buffer), None);
         assert!(catch_unwind(AssertUnwindSafe(|| ack.complete(Ok(read)))).is_err());
         assert!(waiter.has_advanced());
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
         assert_eq!(budget.device_in_use_bytes(device), 0);
         assert!(!io.has_pending_io());
+    }
+
+    #[test]
+    fn device_callbacks_cannot_interrupt_independent_delivery_or_credit_transfer() {
+        for fault in [Fault::Slice, Fault::Align, Fault::Upgrade] {
+            let device = DeviceId(9);
+            let budget = SegmentBudget::new(16).with_device_limit(device, 32);
+            let io = Arc::new(IoScheduler::new(
+                IoLimits::unlimited(),
+                Some(budget.clone()),
+            ));
+            let object = io.register(ObjectSpec::nvme("callbacks", Some(16)));
+            let scope = io.scope();
+            let submit = |offset, align, retain| {
+                let mut b = ReadBatchBuilder::default();
+                b.add_fetch_placed_opts(
+                    ReadTarget::new(
+                        object,
+                        ByteRead::range_aligned(offset, 8, Alignment::new(align)),
+                    ),
+                    MemoryPlacement::Device(device),
+                    retain,
+                );
+                scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+            };
+            let original = submit(0, 1, true);
+            let mut second = (fault == Fault::Slice).then(|| submit(8, 1, false));
+            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            assert_eq!(read.read.len(), if second.is_some() { 16 } else { 8 });
+            if second.is_none() {
+                second = Some(submit(0, 8, false));
+            }
+            let second = second.unwrap();
+            let signal = second.waiter().unwrap();
+            let mut bytes = MockDeviceBuffer::new(
+                device,
+                vec![7; read.read.len()],
+                Alignment::new(1),
+                Arc::default(),
+            );
+            Arc::get_mut(&mut bytes).unwrap().fault = Some(fault);
+            let parent = ReadResult::new(BufferHandle::new_device(bytes), None);
+            assert!(catch_unwind(AssertUnwindSafe(|| ack.complete(Ok(parent)))).is_err());
+            assert!(signal.has_advanced());
+            assert!(matches!(second.poll(), ReadBatchStep::Ready(Err(_))));
+            assert_eq!(
+                matches!(original.poll(), ReadBatchStep::Ready(Ok(_))),
+                fault != Fault::Align
+            );
+            assert_eq!(budget.device_in_use_bytes(device), 0);
+            assert_eq!(
+                budget.device_cached_bytes(device),
+                if fault == Fault::Upgrade { 8 } else { 0 }
+            );
+            scope.clear();
+            assert_eq!(budget.device_cached_bytes(device), 0);
+            assert!(!io.has_pending_io());
+        }
     }
 
     #[derive(Debug, Default)]

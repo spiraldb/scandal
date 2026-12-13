@@ -311,8 +311,10 @@ impl ReadBatch {
         let mut retained = 0usize;
         for slot in &mut slots {
             let req = match slot {
-                Slot::Filled(req, buf) if !req.placement().is_host() => {
-                    retained = retained.saturating_add(buf.len());
+                Slot::Filled(req, _) if !req.placement().is_host() => {
+                    // Replay estimates are request weights. Never re-enter a device
+                    // implementation just to size an already completed slot.
+                    retained = retained.saturating_add(req.target.read.len());
                     continue;
                 }
                 Slot::Filled(req, _) | Slot::Reclaimed(req) => *req,

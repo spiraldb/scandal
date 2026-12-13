@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use smallvec::SmallVec;
-use vortex_array::buffer::BufferHandle;
 use vortex_error::SharedVortexResult;
 
 use super::super::Settlement;
@@ -56,6 +55,14 @@ impl Deliveries {
         if covered || key.0 == physical {
             let compatible = |fetch: &FetchWaiter| {
                 if key.1.is_host() {
+                    // An unusable speculative input cannot require
+                    // the consumer to pay for two simultaneous buffers.
+                    if speculative
+                        && self.hard_limit
+                        && !physical.preserves_alignment(key.0.with_alignment(fetch.alignment))
+                    {
+                        return false;
+                    }
                     // A retry joining an older slab must not pin more
                     // than its own key. Ordinary subscribers can use it.
                     physical.len() <= key.0.len()
@@ -102,15 +109,15 @@ impl Deliveries {
         self,
         scheduler: &IoScheduler,
         physical: ByteRead,
+        len: usize,
         result: SharedVortexResult<ReadResult>,
     ) -> Settlement {
         let mut settlement = Settlement::default();
-        let mut optional = SmallVec::<[(FetchWaiter, BufferHandle); 2]>::new();
         for (read, usage, waiters) in self.members {
             let member = match &result {
                 Err(err) => Err(Arc::clone(err)),
                 Ok(ok) => {
-                    scheduler.slice_member(&ok.bytes, physical, read, read.alignment(), usage)
+                    scheduler.slice_member(&ok.bytes, len, physical, read, read.alignment(), usage)
                 }
             };
             // One copy for the strongest live sponsor. A stronger
@@ -140,23 +147,12 @@ impl Deliveries {
                         Some((alignment, upgraded)) if *alignment >= fetch.alignment => {
                             upgraded.clone()
                         }
-                        _ if !buf.is_on_device() => {
-                            debug_assert!(fetch.priority.is_none_or(|p| p == Priority::Prefetch));
-                            optional.push((fetch, buf.clone()));
-                            continue;
-                        }
                         _ => scheduler.aligned_handle(buf, fetch.alignment, fetch.priority),
                     },
                 };
                 settlement.push(fetch, delivery);
             }
             let _ = Callbacks::invoke(|| drop(member));
-        }
-        // Optional copies can spend only what remains after every
-        // required member of this physical response has been funded.
-        for (fetch, buf) in optional {
-            let delivery = scheduler.aligned_handle(&buf, fetch.alignment, fetch.priority);
-            settlement.push(fetch, delivery);
         }
         let _ = Callbacks::invoke(|| drop(result));
         settlement.drain(Some(scheduler));
