@@ -2655,6 +2655,7 @@ mod runtime_suite {
             let mut cx = Context::from_waker(&waker);
             let mut rows = Vec::new();
             let mut batches = 0_usize;
+            let mut largest_batch = 0;
             loop {
                 // Every unit of work is preceded by exactly one self-woken yield.
                 let before = wakes.0.load(Ordering::SeqCst);
@@ -2670,6 +2671,7 @@ mod runtime_suite {
                     Poll::Ready(Some(batch)) => {
                         let batch = batch?.execute::<PrimitiveArray>(&mut exec)?;
                         assert!(!batch.is_empty());
+                        largest_batch = largest_batch.max(batch.len());
                         rows.extend_from_slice(batch.as_slice::<i64>());
                         assert!(rows.len() <= total_rows);
                         batches += 1;
@@ -2683,6 +2685,7 @@ mod runtime_suite {
             rows.sort_unstable();
             assert!(rows.into_iter().eq(1..=total_rows as i64));
             vortex_ensure!(batches > 1, "expected several batches, got {batches}");
+            assert_eq!(largest_batch > ROWS_PER_MORSEL as usize, target.is_none());
         }
         Ok(())
     }
