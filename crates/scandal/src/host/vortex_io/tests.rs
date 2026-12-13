@@ -189,10 +189,10 @@ async fn execute_batch_groups_same_object_ranges_into_one_read_ranges_call() {
     let ReadBatchStep::Ready(Ok(bufs)) = batch.poll() else {
         unreachable!("expected ReadBatch to be Ready(Ok(..))");
     };
-    assert_eq!(bufs[s0.0 as usize].as_host().as_ref(), &bytes[0..16]);
-    assert_eq!(bufs[s1.0 as usize].as_host().as_ref(), &bytes[64..88]);
-    assert_eq!(bufs[s2.0 as usize].as_host().as_ref(), &bytes[128..160]);
-    assert_eq!(bufs[s3.0 as usize].as_host().as_ref(), &bytes[236..256]);
+    assert_eq!(bufs[s0.0].as_host().as_ref(), &bytes[0..16]);
+    assert_eq!(bufs[s1.0].as_host().as_ref(), &bytes[64..88]);
+    assert_eq!(bufs[s2.0].as_host().as_ref(), &bytes[128..160]);
+    assert_eq!(bufs[s3.0].as_host().as_ref(), &bytes[236..256]);
 }
 
 #[tokio::test]

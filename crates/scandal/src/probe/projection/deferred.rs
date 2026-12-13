@@ -21,7 +21,7 @@ use super::{Dependencies, ProbeWake, Reads, Selection};
 struct NestedRead {
     index: usize,
     key: Option<NestedCacheKey>,
-    task: NodeTask<VortexResult<ArrayRef>>,
+    task: NodeTask<ArrayRef>,
     submitted: Arc<AtomicUsize>,
 }
 

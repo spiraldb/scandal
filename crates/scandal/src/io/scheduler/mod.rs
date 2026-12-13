@@ -2,7 +2,7 @@
 
 mod admission;
 mod ahead;
-pub(crate) use ahead::ReadAhead;
+pub(crate) use ahead::{InterestSink, ReadAhead};
 mod completion;
 mod demand;
 mod dispatch;
@@ -154,6 +154,24 @@ impl Registry {
 #[repr(align(128))]
 struct PaddedUsize(AtomicUsize);
 
+/// One charge moves with each published fetch, including across retries.
+/// Terminal delivery, withdrawal and rejection all release it by ownership.
+struct LiveFetch(Arc<PaddedUsize>);
+
+impl LiveFetch {
+    fn acquire(count: &Arc<PaddedUsize>) -> Self {
+        count.0.fetch_add(1, Ordering::Release);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for LiveFetch {
+    fn drop(&mut self) {
+        let previous = self.0.0.fetch_sub(1, Ordering::Release);
+        debug_assert_ne!(previous, 0);
+    }
+}
+
 #[repr(align(128))]
 struct PaddedFormable(Mutex<VecDeque<(Arc<ObjectShard>, usize)>>);
 
@@ -183,7 +201,7 @@ pub struct IoScheduler {
     formable_len: PaddedUsize,
     forming_reads: PaddedUsize,
     in_flight_reads: PaddedUsize,
-    pending_fetches: PaddedUsize,
+    pending_fetches: Arc<PaddedUsize>,
     in_flight_bytes: PaddedUsize,
     gap_slab_bytes: PaddedUsize,
     held_host_bytes: PaddedUsize,
@@ -238,7 +256,7 @@ impl IoScheduler {
             formable_len: PaddedUsize(AtomicUsize::new(0)),
             forming_reads: PaddedUsize(AtomicUsize::new(0)),
             in_flight_reads: PaddedUsize(AtomicUsize::new(0)),
-            pending_fetches: PaddedUsize(AtomicUsize::new(0)),
+            pending_fetches: Arc::new(PaddedUsize(AtomicUsize::new(0))),
             in_flight_bytes: PaddedUsize(AtomicUsize::new(0)),
             gap_slab_bytes: PaddedUsize(AtomicUsize::new(0)),
             held_host_bytes: PaddedUsize(AtomicUsize::new(0)),
@@ -577,8 +595,8 @@ impl IoScheduler {
         {
             self.notify_driver();
         }
-        for (_, batch, mut slots) in rejected_batches {
-            batch.complete_slots(&mut slots);
+        for (_, batch, slots) in rejected_batches {
+            batch.complete_slots(&slots);
         }
         for (_, inbox, mut completions) in rejected_inboxes {
             inbox.deliver_batch(&mut completions);
@@ -597,7 +615,12 @@ impl IoScheduler {
     #[must_use]
     pub(super) fn session(&self, scope: &IoScope) -> IoSession {
         let id = SessionId(self.next_session_id.fetch_add(1, Ordering::Relaxed));
-        IoSession::new(id, scope.id(), Arc::clone(&self.active_sessions))
+        IoSession::new(
+            Arc::downgrade(scope.scheduler()),
+            id,
+            scope.id(),
+            Arc::clone(&self.active_sessions),
+        )
     }
 
     /// Number of currently live [`IoSession`]s sharing this scheduler across workers/partitions.
@@ -700,13 +723,6 @@ impl IoScheduler {
     /// cache hints and unacknowledged orphan transfers have no waiting consumer.
     pub(crate) fn has_live_io(&self) -> bool {
         self.pending_fetches.0.load(Ordering::Acquire) != 0
-    }
-
-    fn settle_fetches(&self, count: usize) {
-        if count != 0 {
-            let previous = self.pending_fetches.0.fetch_sub(count, Ordering::Release);
-            debug_assert!(previous >= count);
-        }
     }
 
     /// Whether a seed is queued or another drain could still requeue it.

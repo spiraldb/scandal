@@ -236,8 +236,8 @@ impl IoScheduler {
             self.notify_driver();
         }
 
-        for (_, batch, mut slots) in rejected_batches {
-            batch.complete_slots(&mut slots);
+        for (_, batch, slots) in rejected_batches {
+            batch.complete_slots(&slots);
         }
         for (_, inbox, mut completions) in rejected_inboxes {
             inbox.deliver_batch(&mut completions);
@@ -264,7 +264,7 @@ impl IoScheduler {
                 entry
                     .fetches
                     .iter()
-                    .all(|fetch| fetch.priority == Priority::Prefetch)
+                    .all(|fetch| fetch.priority.is_none_or(|p| p == Priority::Prefetch))
             );
             self.queue_rejected_fetches(
                 entry.fetches.drain(..),
@@ -286,9 +286,7 @@ impl IoScheduler {
         per_session_deliveries: &mut SessionDeliveries,
         per_batch_deliveries: &mut BatchDeliveries,
     ) {
-        let mut rejected = 0;
         for fw in fetches {
-            rejected += 1;
             match fw.sink {
                 CompletionSink::Inbox(inbox) => {
                     if let Some((_, _, list)) = per_session_deliveries
@@ -327,6 +325,5 @@ impl IoScheduler {
                 }
             }
         }
-        self.settle_fetches(rejected);
     }
 }

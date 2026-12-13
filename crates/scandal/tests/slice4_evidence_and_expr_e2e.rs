@@ -842,25 +842,10 @@ impl scandal::plan::DeleteSource for AsyncIoDeleteSource {
         let target = ReadTarget::new(self.object, ByteRead::range(0, 64));
         let mut builder = scandal::io::ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = io.session_mut().submit_batch(builder, Priority::Demand);
-        io.flush();
+        let batch = io.submit_batch(builder, Priority::Demand);
 
         Box::pin(async move {
-            let _read = std::future::poll_fn(|cx| match batch.poll() {
-                scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                scandal::io::ReadBatchStep::Blocked(waiter) => {
-                    if waiter.register(cx.waker().clone()) {
-                        match batch.poll() {
-                            scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                            scandal::io::ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
-                        }
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                }
-            })
-            .await
-            .map_err(|e| vortex_error::vortex_err!("{e}"))?;
+            let _read = batch.wait().await?;
             Ok(out)
         })
     }
@@ -918,25 +903,10 @@ impl scandal::plan::NestedNode for AsyncStructNestedNode {
         let target = ReadTarget::new(self.object, ByteRead::range(0, 64));
         let mut builder = scandal::io::ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = io.session_mut().submit_batch(builder, Priority::Demand);
-        io.flush();
+        let batch = io.submit_batch(builder, Priority::Demand);
 
         Box::pin(async move {
-            let _read = std::future::poll_fn(|cx| match batch.poll() {
-                scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                scandal::io::ReadBatchStep::Blocked(waiter) => {
-                    if waiter.register(cx.waker().clone()) {
-                        match batch.poll() {
-                            scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                            scandal::io::ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
-                        }
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                }
-            })
-            .await
-            .map_err(|e| vortex_error::vortex_err!("{e}"))?;
+            let _read = batch.wait().await?;
             let n = u64::try_from(arr.len()).unwrap_or(0);
             if rows.len() == n {
                 return Ok(arr);

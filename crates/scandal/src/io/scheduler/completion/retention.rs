@@ -48,8 +48,8 @@ impl Interest {
                     .retainers
                     .iter()
                     .any(|r| !matches!(r.hint, Hint::Ahead(..)));
-            shared |= !entry.shared_scopes.is_empty();
-            if !entry.shared_scopes.is_empty()
+            shared |= entry.wants_retention();
+            if entry.wants_retention()
                 || entry.retainers.iter().any(|r| {
                     !entry
                         .fetches

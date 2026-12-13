@@ -1166,11 +1166,9 @@ async fn bench_full_scan_parquet(
         let mut reqs = Vec::new();
         collect_announce_reads(&plan, &proj_mask, &mut reqs)?;
         if is_cloud {
-            let mut b = ReadBatchBuilder::with_capacity(0);
             for r in reqs {
-                b.add_announce(r.target);
+                let _ = retain_sess.submit(r.target, IoIntent::Announce);
             }
-            let _ = retain_sess.submit_batch(b, Priority::Demand);
         } else {
             for r in reqs {
                 let _ = retain_sess.submit(r.target, IoIntent::Prefetch);

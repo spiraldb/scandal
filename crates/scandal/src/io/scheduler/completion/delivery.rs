@@ -32,14 +32,9 @@ enum Member {
 #[derive(Default)]
 pub(super) struct Deliveries {
     members: SmallVec<[(Member, Waiters); 2]>,
-    fetches: usize,
 }
 
 impl Deliveries {
-    pub(super) fn fetch_count(&self) -> usize {
-        self.fetches
-    }
-
     /// A speculative neighbor can extend a physical read past the available
     /// bytes, or shift its base relative to a late device subscriber. Only
     /// retry the required waiters that cannot consume the original result.
@@ -61,10 +56,9 @@ impl Deliveries {
                 physical.preserves_alignment(key.0.with_alignment(fetch.alignment))
             };
             if key.1.is_host()
-                || !entry
-                    .fetches
-                    .iter()
-                    .any(|fetch| fetch.priority != Priority::Prefetch && !compatible(fetch))
+                || !entry.fetches.iter().any(|fetch| {
+                    fetch.priority.is_some_and(|p| p != Priority::Prefetch) && !compatible(fetch)
+                })
             {
                 return None;
             }
@@ -93,7 +87,6 @@ impl Deliveries {
                 retain: entry.has_consumers(),
             },
         };
-        self.fetches += fetches.len();
         self.members.push((member, fetches));
     }
 
@@ -133,6 +126,7 @@ impl Deliveries {
             };
             let single = members == 1 && waiters.len() == 1;
             for fetch in waiters {
+                drop(fetch.live);
                 // Device alignment upgrades can fail independently.
                 let delivery = match &member {
                     Ok(buf) if buf.is_on_device() && !buf.is_aligned_to(fetch.alignment) => {
@@ -175,8 +169,8 @@ impl Deliveries {
                 }
             }
         }
-        for (_, batch, mut slots) in batches {
-            batch.complete_slots(&mut slots);
+        for (_, batch, slots) in batches {
+            batch.complete_slots(&slots);
         }
         for (_, inbox, mut completions) in sessions {
             inbox.deliver_batch(&mut completions);

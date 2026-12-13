@@ -603,14 +603,16 @@ impl<'a> IoCx<'a> {
         self.scheduler().metadata_cache()
     }
 
-    /// Returns a mutable reference to the worker's `IoSession`.
-    pub fn session_mut(&mut self) -> &mut IoSession {
-        self.session
-    }
-
-    /// Publish all staged operations to the owning scope.
-    pub fn flush(&mut self) {
+    /// Publish all slots and sibling hints before exposing the completion
+    /// handle. A format cannot suspend on its own unpublished batch.
+    pub fn submit_batch(
+        &mut self,
+        builder: crate::io::ReadBatchBuilder,
+        priority: crate::io::Priority,
+    ) -> ReadBatch {
+        let batch = self.session.submit_batch(builder, priority);
         self.scope.flush(self.session);
+        batch
     }
 
     /// Stage and publish a batch now. The returned batch owns its completion
@@ -635,9 +637,7 @@ impl<'a> IoCx<'a> {
         for target in targets {
             builder.add_fetch_retained(target, retain);
         }
-        let batch = self.session.submit_batch(builder, priority);
-        self.flush();
-        batch
+        self.submit_batch(builder, priority)
     }
 
     /// Submits `targets` as `Demand` fetches, flushes on `self.session` under `self.scope`,

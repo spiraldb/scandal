@@ -1049,11 +1049,9 @@ async fn bench_dynamic_filter_case(
         if is_cloud && !publish_dynamic {
             let mut reqs = Vec::new();
             collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
-            let mut b = ReadBatchBuilder::with_capacity(0);
             for r in reqs {
-                b.add_announce(r.target);
+                let _ = stage_sess.submit(r.target, IoIntent::Announce);
             }
-            let _ = stage_sess.submit_batch(b, Priority::Demand);
             stage_scope.flush(&mut stage_sess);
         }
 
@@ -1478,11 +1476,9 @@ async fn bench_row_limit_case(
         if is_cloud && row_limit.is_none() {
             let mut reqs = Vec::new();
             collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
-            let mut b = ReadBatchBuilder::with_capacity(0);
             for r in reqs {
-                b.add_announce(r.target);
+                let _ = stage_sess.submit(r.target, IoIntent::Announce);
             }
-            let _ = stage_sess.submit_batch(b, Priority::Demand);
             stage_scope.flush(&mut stage_sess);
         }
 
@@ -2344,11 +2340,9 @@ async fn bench_four_format_unified_stream(
         if is_cloud {
             let mut reqs = Vec::new();
             collect_leaf_requests(&unified_root, &ColMask::all(), &mut reqs)?;
-            let mut b = ReadBatchBuilder::with_capacity(0);
             for r in reqs {
-                b.add_announce(r.target);
+                let _ = stage_sess.submit(r.target, IoIntent::Announce);
             }
-            let _ = stage_sess.submit_batch(b, Priority::Demand);
             stage_scope.flush(&mut stage_sess);
         }
 

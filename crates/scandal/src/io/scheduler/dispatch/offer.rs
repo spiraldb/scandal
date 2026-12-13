@@ -227,7 +227,11 @@ impl ReadOffer {
                         && (self.speculative_span || entry.has_required_seed())
                         && entry.alignment <= self.read.alignment()
                         && (key.1.is_host() || self.read.preserves_alignment(key.0.with_alignment(entry.alignment)))
-                        && session.is_none_or(|id| entry.has_session(id))
+                        && session.is_none_or(|id| if *key == self.seed.key {
+                            entry.seeds_for(id)
+                        } else {
+                            entry.has_session(id)
+                        })
                 })
             })
     }

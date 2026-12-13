@@ -183,18 +183,18 @@ enum PendingNode {
     Delete {
         visit: Visit,
         hold: DiscoveryHold,
-        task: NodeTask<VortexResult<RowSet>>,
+        task: NodeTask<RowSet>,
     },
     Lazy {
         visit: Visit,
         hold: DiscoveryHold,
         step: LazyStep,
-        task: NodeTask<VortexResult<Arc<Plan>>>,
+        task: NodeTask<Arc<Plan>>,
     },
     LeaseNested {
         state: LeaseState,
         carried_bufs: ReadBuffers,
-        tasks: Vec<(NestedCacheKey, NodeTask<VortexResult<ArrayRef>>)>,
+        tasks: Vec<(NestedCacheKey, NodeTask<ArrayRef>)>,
         phase: LeasePhase,
     },
     NestedFilter {
@@ -206,7 +206,7 @@ enum PendingNode {
         eval_rows: RowSet,
         is_partial: bool,
         carried_bufs: ReadBuffers,
-        task: NodeTask<Option<VortexResult<RowSet>>>,
+        task: NodeTask<Option<RowSet>>,
     },
     UnnestElemZones {
         state: LeaseState,
@@ -214,7 +214,7 @@ enum PendingNode {
         offsets_plan: super::unnest::UnnestOffsetsPlan,
         rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         carried_bufs: ReadBuffers,
-        task: NodeTask<VortexResult<(RowSet, u64)>>,
+        task: NodeTask<(RowSet, u64)>,
     },
 }
 
@@ -273,7 +273,6 @@ pub(crate) struct PendingIo {
     pub(crate) state: LeaseState,
     phase: LeasePhase,
     pub(crate) batch: ReadBatch,
-    ahead: Option<crate::io::scheduler::ReadAhead>,
     required: Vec<IoRequest>,
     carried_bufs: ReadBuffers,
 }
@@ -1683,7 +1682,7 @@ impl Worker {
                         .zip(handles)
                         .map(|(req, handle)| ((req.target, req.placement()), handle)),
                 );
-                if let Some(ahead) = pending.ahead {
+                if let Some(ahead) = pending.batch.take_hints() {
                     let mut arrived = 0u64;
                     for (key, handle) in ahead.ready() {
                         arrived = arrived.saturating_add(handle.len() as u64);

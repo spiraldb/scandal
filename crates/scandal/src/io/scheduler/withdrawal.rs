@@ -1,10 +1,12 @@
 //! A subscription can end with a lease, an explicit release, or an entire
 //! scope. Reprice surviving subscribers at the same point in all three cases.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::IoScheduler;
 use super::demand::{DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter};
+use crate::io::session::{CompletionSink, SessionInbox};
 use crate::io::{MemoryPlacement, ReadTarget, ScopeId};
 
 impl DemandEntry {
@@ -19,10 +21,79 @@ impl DemandEntry {
                 index += 1;
             }
         }
+        self.reject_unfunded(withdrawn);
+    }
+
+    /// Existing-only waiters can use a transfer already sent to the host,
+    /// but a queued read needs at least one surviving sponsor.
+    fn reject_unfunded(&mut self, withdrawn: &mut Vec<FetchWaiter>) {
+        if matches!(self.state, EntryState::Wanted { .. })
+            && !self.fetches.is_empty()
+            && self.live_priority().is_none()
+        {
+            debug_assert!(self.fetches.iter().all(|f| f.priority.is_none()));
+            withdrawn.extend(self.fetches.drain(..));
+        }
     }
 }
 
 impl IoScheduler {
+    pub(in crate::io) fn withdraw_batch(
+        &self,
+        owner: usize,
+        targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
+    ) {
+        self.withdraw_fetches(targets, |sink| {
+            matches!(sink,
+                CompletionSink::Batch { batch, .. } if batch.ptr_addr() == owner
+            )
+        });
+    }
+
+    pub(in crate::io) fn withdraw_inbox(
+        &self,
+        inbox: &Arc<SessionInbox>,
+        targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
+    ) {
+        self.withdraw_fetches(targets, |sink| {
+            matches!(sink,
+                CompletionSink::Inbox(other) if Arc::ptr_eq(inbox,other)
+            )
+        });
+    }
+
+    fn withdraw_fetches(
+        &self,
+        targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
+        belongs: impl Fn(&CompletionSink) -> bool,
+    ) {
+        self.withdraw_interest(targets, |entry| {
+            // A batch sink is weak and a departing session still owns its
+            // inbox. Neither removal can run a waker under the stripe lock.
+            entry.fetches.retain(|fetch| !belongs(&fetch.sink));
+        });
+    }
+
+    /// Logical demand ends here. Completion or cancellation acknowledgement
+    /// still owns all charges for transfers which have left the scheduler.
+    pub(super) fn withdraw_interest(
+        &self,
+        targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
+        mut remove: impl FnMut(&mut DemandEntry),
+    ) {
+        let mut withdrawn = Vec::new();
+        let (released, orphaned) = self.withdraw_targets(targets, |entry| {
+            remove(entry);
+            entry.reject_unfunded(&mut withdrawn);
+        });
+        self.cancel_withdrawn(withdrawn);
+        if orphaned {
+            self.notify_orphaned();
+        } else if released && self.may_have_waiting_demand(0) {
+            self.notify_driver();
+        }
+    }
+
     /// Targeted withdrawal takes time proportional to the subscriptions
     /// being released. Aggregate cache and driver notifications per run.
     pub(super) fn withdraw_targets(

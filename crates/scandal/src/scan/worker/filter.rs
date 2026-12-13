@@ -261,7 +261,7 @@ impl Worker {
                 let mut task = self.spawn_nested_filter_task(node, eval_rows.clone(), predicate);
                 // Keep immediate completions in this loop, including unsupported hooks.
                 // Only a suspended filter needs to own the lease and its continuation.
-                match self.poll_nested_filter(&mut task)?.0 {
+                match self.poll_nested_filter(&mut task)? {
                     Poll::Pending => {
                         self.slots.push(PipelineSlot::PendingNode {
                             est_bytes: bufs.total_bytes(),

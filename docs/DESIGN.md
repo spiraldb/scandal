@@ -372,6 +372,14 @@ From inspecting PR [`#12594` (`ngates/io-scheduler`)](https://github.com/vortex-
   3. **Epoch-Checked `Waiter` Instead of `10ms` `Latch`**: Replaces `native_io.rs`'s `LATCH_WAIT = 10ms` polling fallback on blocked flights with zero-latency `Waiter::register(waker)`.
 - **Leave Behind**: V2 `ScanDriver` (`vortex-scan/src/execution/driver.rs`, spawning Tokio per-chunk tasks + `mpsc` + `ordered` full-scan buffering) and `VTable`/`PlanSlots`.
 
+### Consumer and transfer lifetimes
+
+A format stages a wave with `IoCx::submit_batch`. The context publishes all dependencies before returning a handle. One `ReadBatch` owns the unfilled slots and the wave's hints. Passing it to a different worker moves the claim. A producer has a weak sink, so holding the delivery list cannot extend demand. The first failure closes the batch, withdraws pending siblings and drops completed buffers before notifying waiters. Steal queues borrow a waiter without sharing the result. Direct fetches belong to the session inbox, while explicit host announcements belong to the scope. Successful retention is a separate cache decision.
+
+A fetch carries one live-consumer charge through retries. Existing-only subscribers cannot initiate a queued transfer, change its alignment or fund dispatch for their session. They can still consume an issued transfer if the original sponsor leaves. The physical reservation stays with the scheduler through acknowledgment, even when the final consumer leaves. Retirement never implies that hardware has stopped.
+
+Each poll of a format operation must complete, signal a retry, or register a wakeup. A child session or a flight leader can provide the wakeup. Historical fetch counts and unrelated scheduler activity cannot. Scandal checks this contract at the node boundary. A retained waker alone cannot guarantee a well-behaved plug-in will eventually wake it.
+
 ### 4.2 Relaxed Segment-Only `SegmentBudget` & `IoLimits`
 The scheduler reserves transfer capacity through host acknowledgement. A file grant limits concurrent discovery and descendant work. Neither measure establishes a bound on all live memory. Completed input batches, array slices and ordered output can retain backing allocations after a transfer has released its reservation. The scheduler also maintains cache charges and estimates ordered output weight. These categories can overlap. Raw backing allocations, host cache expansion and exported arrays require independent accounting before a hard memory bound can be claimed.
 

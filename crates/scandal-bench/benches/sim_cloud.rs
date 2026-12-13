@@ -43,7 +43,6 @@ use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStream
 use parquet::file::metadata::PageIndexPolicy;
 use scandal::compile::Blueprint;
 use scandal::format::{ScanSpec, ScanTuning};
-use scandal::io::ReadBatchBuilder;
 use scandal::plan::LazyNode;
 use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
@@ -1078,11 +1077,9 @@ async fn run_scandal_parquet_once(
     let mut announce_reqs = Vec::new();
     collect_announce_reads(&plan, &blueprint.masks().total_cols, &mut announce_reqs)?;
     if !announce_reqs.is_empty() {
-        let mut batch = ReadBatchBuilder::with_capacity(0);
         for r in announce_reqs {
-            batch.add_announce(r.target);
+            let _ = retain_sess.submit(r.target, IoIntent::Announce);
         }
-        let _ = retain_sess.submit_batch(batch, Priority::Demand);
         retain_scope.flush(&mut retain_sess);
     }
 

@@ -59,10 +59,10 @@ impl Race {
         assert!(matches!(producer.poll()?, Step::Blocked(_)));
         let scope = io.scope();
         let mut reads = Vec::new();
+        let mut peer = scope.session();
         if shared_page {
             // Another consumer starts the same page after pricing. Neither
             // a byte nor a slot remains available for a second prefetch.
-            let mut peer = scope.session();
             let _ = peer.submit(page, IoIntent::Fetch(Priority::Demand));
             scope.flush(&mut peer);
             assert_eq!(io.take_reads(2, &mut reads), 2);
@@ -73,6 +73,7 @@ impl Race {
             assert_eq!(io.take_reads(2, &mut reads), 2);
         }
         // Only the worker can keep the subscription alive from here.
+        drop(peer);
         drop(scope);
         let issued = |target: ReadTarget| {
             reads

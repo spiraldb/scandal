@@ -48,7 +48,7 @@ const DEFAULT_DATA_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_PINNED_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 type CachedColBoundsMap = FxHashMap<FieldId, Vec<(Option<Scalar>, Option<Scalar>)>>;
-type ZoneBoundsFuture = NodeTask<VortexResult<Vec<Option<Scalar>>>>;
+type ZoneBoundsFuture = NodeTask<Vec<Option<Scalar>>>;
 
 #[derive(Clone, Debug)]
 pub(super) struct ChunkDesc {
@@ -162,7 +162,7 @@ pub(super) enum WaveExecState {
         chunk_idx: usize,
         del_idx: usize,
         surviving: RowSet,
-        task: NodeTask<VortexResult<RowSet>>,
+        task: NodeTask<RowSet>,
     },
     ResolvingZoneBounds {
         pending_wave: ProbeWave,

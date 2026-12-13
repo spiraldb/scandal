@@ -163,7 +163,10 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::{Decoder, KeySpanFetch, KeySpanWave};
-    use crate::io::{BatchSlotId, ByteRead, IoScheduler, ObjectId, ReadBatch, ReadTarget};
+    use crate::io::{
+        ByteRead, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, Priority, ReadBatchBuilder,
+        ReadResult, ReadTarget,
+    };
     use crate::kernel::{SortOrder, ZoneKeySpan};
     use crate::plan::{FieldId, Plan};
 
@@ -229,9 +232,25 @@ mod tests {
 
     #[test]
     fn missing_middle_group_preserves_slot_order_and_other_runs() -> VortexResult<()> {
-        let batch = ReadBatch::with_slots(5);
+        let io = Arc::new(IoScheduler::default());
+        let scope = io.scope();
+        let mut session = scope.session();
+        let mut builder = ReadBatchBuilder::with_capacity(5);
+        let object = io.register(ObjectSpec::new(
+            ObjectIdentity::named("spans"),
+            5,
+            None,
+            Some(5),
+        ));
+        for offset in 0..5 {
+            builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset, 1)));
+        }
+        let batch = session.submit_batch(builder, Priority::Demand);
+        scope.flush(&mut session);
+        let mut reads = Vec::new();
+        assert_eq!(io.take_reads(5, &mut reads), 5);
         let mut wave = KeySpanWave {
-            batch: batch.clone(),
+            batch,
             runs: vec![
                 (0, vec![group(0), group(1), group(2)]),
                 (2, vec![group(0), group(1)]),
@@ -245,9 +264,16 @@ mod tests {
         let order = SortOrder::ascending_sql();
         for (slot, key) in [(4, 52), (2, 33), (0, 11), (3, 41), (1, 0)] {
             assert!(wave.poll(order, &mut install)?.is_some());
-            batch.complete_slot(
-                BatchSlotId(slot),
-                Ok(BufferHandle::new_host(ByteBuffer::full(key, 1))),
+            let read = reads
+                .iter()
+                .find(|r| r.read == ByteRead::range(slot, 1))
+                .expect("published key group");
+            io.complete(
+                read.id,
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::full(key, 1)),
+                    None,
+                )),
             );
         }
         assert!(wave.poll(order, install)?.is_none());

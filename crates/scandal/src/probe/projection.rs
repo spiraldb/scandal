@@ -37,7 +37,7 @@ impl ProbeWake {
     pub(super) fn poll<T: Send + 'static>(
         self: &Arc<Self>,
         task: &mut NodeTask<T>,
-    ) -> (Poll<T>, Waiter) {
+    ) -> (Poll<VortexResult<T>>, Waiter) {
         // Snapshot before polling so a synchronous wake cannot be lost.
         let waiter = self.0.waiter();
         let waker = Waker::from(Arc::clone(self));

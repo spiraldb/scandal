@@ -176,8 +176,8 @@ impl WorkerDeque {
     /// For `PendingIo`, registers `StealPool`'s wake bridge on the batch's non-destructive waiter
     /// so any parked owner or idle thief wakes the instant its I/O completes.
     pub(crate) fn push_back(&self, slot: StealableSlot) {
-        let batch_clone = match &slot {
-            StealableSlot::PendingIo { pending, .. } => Some(pending.batch.clone()),
+        let waiter = match &slot {
+            StealableSlot::PendingIo { pending, .. } => pending.batch.waiter(),
             StealableSlot::ReadyCompute { .. } | StealableSlot::BenchDummy { .. } => None,
         };
         {
@@ -187,13 +187,8 @@ impl WorkerDeque {
             self.len.fetch_add(1, Ordering::Release);
             self.pool.total_len.fetch_add(1, Ordering::AcqRel);
         }
-        let notify_now = match batch_clone {
-            None => true,
-            Some(batch) => match batch.waiter() {
-                None => true,
-                Some(w) => w.register(Waker::from(Arc::clone(&self.pool.wake_bridge))),
-            },
-        };
+        let notify_now =
+            waiter.is_none_or(|w| w.register(Waker::from(Arc::clone(&self.pool.wake_bridge))));
         if notify_now {
             self.pool.notify_one();
         }

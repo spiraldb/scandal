@@ -116,7 +116,7 @@ enum FrontierSlot {
     Unresolved(PlanSegment),
     ExpandingLazy {
         seg: PlanSegment,
-        task: NodeTask<VortexResult<Arc<Plan>>>,
+        task: NodeTask<Arc<Plan>>,
     },
     PruningIndexed {
         seg: PlanSegment,
@@ -126,7 +126,7 @@ enum FrontierSlot {
     FetchingDeletes {
         seg: PlanSegment,
         data: Arc<Plan>,
-        task: NodeTask<VortexResult<RowSet>>,
+        task: NodeTask<RowSet>,
     },
     Ready(PlanSegment),
 }

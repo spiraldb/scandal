@@ -45,7 +45,7 @@ pub(super) struct IndexScope {
 
 #[derive(Debug)]
 pub(super) struct EvidenceTask {
-    node: NodeTask<VortexResult<EvidenceProgress>>,
+    node: NodeTask<EvidenceProgress>,
     pub(super) alternative: Option<Arc<Alternative>>,
 }
 

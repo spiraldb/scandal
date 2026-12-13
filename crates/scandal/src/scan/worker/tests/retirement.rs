@@ -1,5 +1,8 @@
 //! Retirement under stalled input and synchronous notification.
+use std::task::Poll;
+
 use super::*;
+use crate::io::ReadBatchStep;
 
 #[test]
 fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResult<()> {
