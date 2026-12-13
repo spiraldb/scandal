@@ -221,8 +221,10 @@ fn park_matrix() -> VortexResult<()> {
     println!(
         "\npark,metered,inactive,parked,batches,owners,drain_host,parks,queued,submitted,reserved_bytes,first_wakes,publish_ns,admit_ns,settle_ns,cpu_ns,runqueue_ns,total_ns,ns"
     );
-    let repeats = env::var("SCANDAL_REPEATS").map_or(1, |n| n.parse::<usize>().unwrap());
-    let parks = env::var("SCANDAL_PARKS").map_or(4096, |n| n.parse::<usize>().unwrap());
+    let repeats =
+        env::var("SCANDAL_REPEATS").map_or(1, |n| n.parse::<usize>().expect("nonnegative count"));
+    let parks =
+        env::var("SCANDAL_PARKS").map_or(4096, |n| n.parse::<usize>().expect("nonnegative count"));
     assert!(parks > 0);
     for _ in 0..repeats {
         for drain in [Host::Fixed, Host::Tokio] {
@@ -240,6 +242,36 @@ fn park_matrix() -> VortexResult<()> {
                             .run(drain, parks)?;
                         }
                     }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "manual simultaneous publication and parking diagnostic"]
+fn concurrent_pulls() -> VortexResult<()> {
+    println!("\ncycle,host,metered,workers,waves,ns");
+    for _ in 0..12 {
+        for host in [Host::Fixed, Host::Tokio] {
+            let name = match host {
+                Host::Fixed => "fixed",
+                Host::Tokio => "tokio",
+            };
+            for metered in [false, true] {
+                for workers in [1, 8, 16] {
+                    let bytes = Arc::new(HostBytes::default());
+                    let mut budget = SegmentBudget::new(64 << 20);
+                    if metered {
+                        budget = budget
+                            .with_accountant(Arc::clone(&bytes) as Arc<dyn HostMemoryAccountant>);
+                    }
+                    let start = Instant::now();
+                    let waves = super::overlap::concurrent(host, workers, budget)?;
+                    let ns = start.elapsed().as_nanos();
+                    assert_eq!(bytes.0.load(Ordering::Relaxed), 0);
+                    println!("cycle,{name},{metered},{workers},{waves},{ns}");
                 }
             }
         }
