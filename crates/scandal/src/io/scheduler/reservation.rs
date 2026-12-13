@@ -114,20 +114,43 @@ pub(super) struct ReadReservation {
     charge: ReadCharge,
 }
 
-impl ReadReservation {
-    pub(super) fn take_host_permit(&mut self) -> Option<SegmentPermit> {
-        self.charge
-            .permit
-            .take_if(|permit| permit.placement().is_host())
-    }
+/// Once removed from the in-flight table the reservation is owned by
+/// the acknowledgement, including while destructors and wakes can unwind.
+pub(super) struct Acknowledging<'a> {
+    scheduler: &'a IoScheduler,
+    live: Option<&'a Arc<ObjectShard>>,
+    slots: Arc<ReadSlots>,
+    pub(super) charge: ReadCharge,
+}
 
-    pub(super) fn release(self, scheduler: &IoScheduler) -> Option<ObjectId> {
-        scheduler
+impl ReadReservation {
+    pub(super) fn acknowledge<'a>(
+        self,
+        scheduler: &'a IoScheduler,
+        live: Option<&'a Arc<ObjectShard>>,
+    ) -> Acknowledging<'a> {
+        Acknowledging {
+            scheduler,
+            live,
+            slots: self.slots,
+            charge: self.charge,
+        }
+    }
+}
+
+impl Drop for Acknowledging<'_> {
+    fn drop(&mut self) {
+        self.scheduler
             .in_flight_bytes
             .0
             .fetch_sub(self.charge.bytes, Ordering::AcqRel);
-        scheduler.in_flight_reads.0.fetch_sub(1, Ordering::AcqRel);
-        self.slots.release(scheduler)
+        self.scheduler
+            .in_flight_reads
+            .0
+            .fetch_sub(1, Ordering::AcqRel);
+        let owner = self.slots.release(self.scheduler);
+        drop(self.charge.permit.take());
+        self.scheduler.wake_after_release(owner, self.live);
     }
 }
 

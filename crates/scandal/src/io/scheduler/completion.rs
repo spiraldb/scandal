@@ -85,17 +85,17 @@ impl IoScheduler {
     // after a cancellation acknowledgement. Never wake a driver under this lock.
     fn complete_retired(&self, id: PhysicalReadId, result: SharedVortexResult<ReadResult>) {
         let reservation = self.retired_reads.lock().remove(&id);
-        // Even an unwanted response owns physical memory until destruction.
+        let _ack = reservation.map(|r| r.acknowledge(self, None));
         drop(result);
-        if let Some(reservation) = reservation {
-            let owner = reservation.release(self);
-            self.wake_after_release(owner, None);
-        }
     }
 
     // Only the current generation can have dispatchable seeds. A release
     // racing unregister can find its replacement even on the live group path.
-    fn wake_after_release(&self, owner: Option<ObjectId>, live: Option<&Arc<ObjectShard>>) {
+    pub(super) fn wake_after_release(
+        &self,
+        owner: Option<ObjectId>,
+        live: Option<&Arc<ObjectShard>>,
+    ) {
         let replacement;
         let shard = match owner {
             Some(id) if live.is_some_and(|shard| shard.id == id) => live,
@@ -180,8 +180,16 @@ impl IoScheduler {
             });
             (group, interest, conflict, short_suffix)
         };
+        let mut ack = group.reservation.acknowledge(self, Some(&shard));
         let mut result = result.and_then(|read| {
-            if len > group.physical_read.len() {
+            if !group.placement.is_host()
+                && !read.bytes.is_on_device()
+                && self.budget().is_some_and(|b| b.accountant().is_some())
+            {
+                Err(Arc::new(vortex_err!(
+                    "device read returned host memory without a host grant"
+                )))
+            } else if len > group.physical_read.len() {
                 Err(Arc::new(vortex_err!(
                     "read returned more than its admitted range"
                 )))
@@ -202,13 +210,12 @@ impl IoScheduler {
 
         // A synchronous budget callback may unregister, withdraw, or join.
         // Keep every member visible as InFlight until we take the sinks below.
-        let mut reservation = group.reservation;
         // A metered host read changes owners without releasing and buying
         // the same credit again. Even a short suffix retains the full grant.
         let publication = if let Ok(read) = &mut result
             && let Some(bytes) = read.bytes.as_host_opt()
             && !bytes.is_empty()
-            && let Some(permit) = reservation.take_host_permit()
+            && let Some(permit) = ack.charge.permit.take_if(|p| p.placement().is_host())
         {
             let (buffer, publication) = permit.publish(bytes.clone());
             read.bytes = BufferHandle::new_host(buffer);
@@ -218,10 +225,9 @@ impl IoScheduler {
         };
         // Device retention still has a distinct cache grant. Return the
         // device transfer permit first, preserving its existing contract.
-        let mut pending = Some(reservation);
-        let owner = pending
-            .take_if(|_| !group.placement.is_host() && interest.is_some() && result.is_ok())
-            .and_then(|r| r.release(self));
+        if !group.placement.is_host() && interest.is_some() && result.is_ok() {
+            drop(ack.charge.permit.take());
+        }
         let mut retention = match (interest, &result) {
             (Some(interest), Ok(read)) => Some(interest.acquire(
                 self,
@@ -238,10 +244,6 @@ impl IoScheduler {
             if demand.retired {
                 drop(demand);
                 drop(retention);
-                self.wake_after_release(
-                    owner.or_else(|| pending.and_then(|r| r.release(self))),
-                    Some(&shard),
-                );
                 return;
             }
             let had_cache = demand.has_host_cache();
@@ -295,11 +297,13 @@ impl IoScheduler {
             self.reconcile(&shard, sub_idx, &demand);
         }
         let settlement = deliveries.settle(self, group.physical_read, result);
-        let owner = owner.or_else(|| pending.and_then(|r| r.release(self)));
         drop(retention);
-        drop(publication);
+        drop(ack);
+        // Queued continuations are runnable for a waiting thief even
+        // after the original worker stopped pulling. Publish every wake
+        // before classifying their backing as resident.
         settlement.notify(Some(self));
-        self.wake_after_release(owner, Some(&shard));
+        drop(publication);
     }
 
     pub(in crate::io) fn drop_scope(
@@ -389,7 +393,8 @@ impl IoScheduler {
         };
         let bytes = &host.as_slice()[range];
         let grant = if host.alignment() < alignment || !alignment.is_ptr_aligned(bytes.as_ptr()) {
-            Some(budget.reserve_copy(bytes.len()).map_err(Arc::new)?)
+            self.with_reclaim(bytes.len(), || budget.reserve_copy(bytes.len()).map(Some))
+                .map_err(Arc::new)?
         } else if retain && DetachPolicy::should_detach(bytes.len(), host.len()) {
             budget.try_reserve_cached_external(bytes.len())
         } else {

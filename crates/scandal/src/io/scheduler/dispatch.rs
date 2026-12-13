@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use vortex_error::vortex_err;
 
-use crate::io::session::{CompletionSink, SessionId};
+use crate::io::session::SessionId;
 use crate::io::types::{PhysicalRead, Priority};
 
 use self::offer::{Admission, ReadOffer};
@@ -121,6 +121,14 @@ impl IoScheduler {
                 {
                     Admission::DeclineHint
                 } else if let Some(budget) = offer.budget(self) {
+                    // A refusal cannot bind a pull that began while the
+                    // host was pricing an earlier wave. Revalidate below.
+                    let metered = budget.accountant().is_some();
+                    let required = if metered {
+                        offer.required_by(&demand)
+                    } else {
+                        None
+                    };
                     // A funding callback can drain, publish or withdraw on this stripe.
                     self.reconcile(&shard, sub_idx, &demand);
                     drop(demand);
@@ -137,23 +145,25 @@ impl IoScheduler {
                         }
                         break;
                     }
-                    decision
+                    if metered && matches!(decision, Admission::Denied(_)) {
+                        match offer.required_by(&demand) {
+                            None => Admission::Wait,
+                            Some(now) if required.is_some_and(|was| was.same_pull(&now)) => {
+                                decision
+                            }
+                            Some(_) => {
+                                // This pull may have kicked the driver while
+                                // its ticket was temporarily off the queue.
+                                restored |= offer.seed.restore(&mut demand);
+                                invalidated.insert((object, sub_idx));
+                                break;
+                            }
+                        }
+                    } else {
+                        decision
+                    }
                 } else {
                     Admission::Funded(offer.unmetered())
-                };
-                // A host refusal only becomes a query error for an
-                // indispensable input. An early wave can still be useful
-                // when its worker returns and releases another allocation.
-                let admission = if matches!(admission, Admission::Denied(_))
-                    && demand.entries.get(&offer.seed.key).is_some_and(|entry| {
-                        entry.fetches.iter().all(|f| match &f.sink {
-                            CompletionSink::Inbox(..) => false,
-                            CompletionSink::Batch { batch, .. } => !batch.required_now(),
-                        })
-                    }) {
-                    Admission::Wait
-                } else {
-                    admission
                 };
                 let charge = match admission {
                     Admission::Funded(charge) => charge,

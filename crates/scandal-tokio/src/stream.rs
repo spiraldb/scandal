@@ -322,6 +322,7 @@ impl Stream for ScanArrayStream {
                     }
                 }
                 Ok(DriveStep::Yield) => {
+                    worker.pause();
                     this.pump.kick();
                     if let Some(batch) = this.flush_pending() {
                         this.yield_next = true;
@@ -331,18 +332,19 @@ impl Stream for ScanArrayStream {
                     return Poll::Pending;
                 }
                 Ok(DriveStep::Blocked(waiter)) => {
+                    // Withdraw the pull before an inline kick can treat
+                    // lookahead as indispensable or resume this worker.
+                    if !this.pending_batches.is_empty() {
+                        worker.pause();
+                        this.pump.kick();
+                        if let Some(batch) = this.flush_pending() {
+                            return Poll::Ready(Some(Ok(batch)));
+                        }
+                        continue;
+                    }
                     this.pump.kick();
                     if waiter.has_advanced() {
                         continue;
-                    }
-                    // Coalesce ready morsels, but never park with rows the
-                    // worker has already committed. A dropped stream cannot
-                    // hand these rows back to another partition.
-                    if let Some(batch) = this.flush_pending() {
-                        if let StreamState::Active(worker) = &mut this.state {
-                            worker.pause();
-                        }
-                        return Poll::Ready(Some(Ok(batch)));
                     }
                     let Some(reg) = waiter.register_scoped(cx.waker().clone()) else {
                         continue;

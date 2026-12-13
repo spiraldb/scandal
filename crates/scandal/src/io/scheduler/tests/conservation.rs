@@ -1,5 +1,6 @@
 //! Independent accounting at the host boundary. The ledger knows only
 //! granted bytes and actual allocation destruction, never scheduler state.
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Wake, Waker};
@@ -12,8 +13,8 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::budget::{HostMemoryAccountant, SegmentBudget};
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, Priority,
-    ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
+    ByteRead, DeviceId, IoIntent, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity,
+    ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
 };
 
 #[derive(Debug)]
@@ -308,5 +309,147 @@ fn failed_fanout_discards_dead_aliases_before_waking_another_driver() {
     assert!(matches!(failed.poll(), ReadBatchStep::Ready(Err(_))));
     assert_eq!(driver.1.load(Ordering::Acquire), 1);
     assert!(matches!(next.poll(), ReadBatchStep::Ready(Err(_))));
+    assert_eq!(ledger.charged(), 0);
+}
+
+#[test]
+fn late_subscribers_share_one_upgrade_and_cannot_reject_the_original() {
+    for limit in [64, 128] {
+        let ledger = Ledger::new(limit);
+        let budget = SegmentBudget::new(256).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+        let scope = io.scope();
+        let request = |name, read, retain| {
+            let object = io.register(ObjectSpec::nvme(name, Some(64)));
+            let mut b = ReadBatchBuilder::default();
+            b.add_fetch_retained(ReadTarget::new(object, read), retain);
+            scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+        };
+        if limit == 128 {
+            let cached = request("old", ByteRead::range(0, 64), true);
+            io.issue_reads(None, 1)
+                .next()
+                .unwrap()
+                .1
+                .complete(Ok(ledger.read(64)));
+            assert!(matches!(cached.poll(), ReadBatchStep::Ready(Ok(_))));
+            assert_eq!(io.admission().retained_bytes, 64);
+        }
+        let initial = request("late", ByteRead::range(0, 64), false);
+        let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+        let late = [8, 16].map(|n| {
+            request(
+                "late",
+                ByteRead::range_aligned(0, 64, Alignment::new(n)),
+                false,
+            )
+        });
+        let raw = ByteBuffer::from(
+            ByteBuffer::copy_from_aligned([3; 65], Alignment::new(16))
+                .into_bytes()
+                .slice(1..65),
+        );
+        let original = raw.as_ptr();
+        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(raw), None)));
+        let ReadBatchStep::Ready(Ok(plain)) = initial.poll() else {
+            panic!("original delivery lost")
+        };
+        assert_eq!(plain[0].as_host().as_ptr(), original);
+        assert_eq!(io.admission().retained_bytes, 0);
+        assert_eq!(ledger.charged(), limit);
+        let [a, b] = late.map(|batch| batch.poll());
+        if limit == 128 {
+            let (ReadBatchStep::Ready(Ok(x)), ReadBatchStep::Ready(Ok(y))) = (a, b) else {
+                panic!("missing alignment upgrade")
+            };
+            assert_eq!(x[0].as_host().as_ptr(), y[0].as_host().as_ptr());
+            assert!(y[0].is_aligned_to(Alignment::new(16)));
+        } else {
+            assert!(matches!(a, ReadBatchStep::Ready(Err(_))));
+            assert!(matches!(b, ReadBatchStep::Ready(Err(_))));
+        }
+        drop(plain);
+        assert_eq!(ledger.charged(), 0);
+    }
+}
+
+#[test]
+fn unwinding_a_refund_cannot_strand_a_physical_slot() {
+    struct Panic;
+    impl Wake for Panic {
+        fn wake(self: Arc<Self>) {
+            panic!("injected budget wake")
+        }
+    }
+    let ledger = Ledger::new(128);
+    let budget = SegmentBudget::new(128).with_accountant(ledger.clone());
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::new(128, 2),
+        Some(budget.clone()),
+    ));
+    let scope = io.scope();
+    let mut b = ReadBatchBuilder::default();
+    for name in ["first", "second"] {
+        let obj = io.register(ObjectSpec::new(
+            ObjectIdentity::named(name),
+            1,
+            None,
+            Some(64),
+        ));
+        b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
+    }
+    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let mut issued = io.issue_reads(None, 2);
+    let (_, first) = issued.next().unwrap();
+    let (other, second) = issued.next().unwrap();
+    first.complete(Ok(ledger.read(64)));
+    let _reg = budget
+        .waiter()
+        .register_scoped(Waker::from(Arc::new(Panic)))
+        .unwrap();
+    assert!(
+        catch_unwind(AssertUnwindSafe(
+            || second.complete(Err(Arc::new(vortex_err!("transport"))))
+        ))
+        .is_err()
+    );
+    assert_eq!(
+        (io.in_flight_reads(), io.in_flight_bytes(), ledger.charged()),
+        (0, 0, 0)
+    );
+    assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+    let mut b = ReadBatchBuilder::default();
+    b.add_fetch(ReadTarget::new(other.object, ByteRead::range(0, 64)));
+    let _retry = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    assert_eq!(io.issue_reads(None, 1).len(), 1);
+    assert_eq!(ledger.charged(), 0);
+}
+
+#[test]
+fn a_device_transfer_cannot_deliver_unfunded_host_memory() {
+    let ledger = Ledger::new(64);
+    let budget = SegmentBudget::new(64).with_accountant(ledger.clone());
+    let dev = DeviceId(1);
+    budget.set_device_limit(dev, 64);
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(budget.clone()),
+    ));
+    let scope = io.scope();
+    let obj = io.register(ObjectSpec::nvme("device", Some(64)));
+    let mut b = ReadBatchBuilder::default();
+    b.add_fetch_placed(
+        ReadTarget::new(obj, ByteRead::range(0, 64)),
+        MemoryPlacement::Device(dev),
+    );
+    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+    assert_eq!(budget.device_in_use_bytes(dev), 64);
+    ack.complete(Ok(ReadResult::new(
+        BufferHandle::new_host(ByteBuffer::full(3, 64)),
+        None,
+    )));
+    assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+    assert_eq!(budget.device_in_use_bytes(dev), 0);
     assert_eq!(ledger.charged(), 0);
 }

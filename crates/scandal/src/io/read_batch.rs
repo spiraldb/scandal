@@ -28,6 +28,42 @@ pub struct ReadBatch(Arc<BatchState>);
 #[derive(Clone, Debug)]
 pub(crate) struct BatchSink(Weak<BatchState>);
 
+/// A metered worker can stage reads between pulls. Its pending waves
+/// all depend on the same host wait. A new wait has a new identity, even
+/// when it is for the same bytes on the same worker.
+#[derive(Default)]
+pub(crate) struct InputPull(Mutex<Option<Arc<InputWait>>>);
+
+impl InputPull {
+    pub(crate) fn park(&self, wait: Arc<InputWait>) {
+        let mut current = self.0.lock();
+        debug_assert!(current.is_none());
+        *current = Some(wait);
+    }
+
+    pub(crate) fn pause(&self) {
+        let old = self.0.lock().take();
+        drop(old);
+    }
+}
+
+/// A host refusal belongs only to the pull which encountered it.
+/// Holding this witness cannot prolong the wait or keep a consumer alive.
+pub(super) enum RequiredBy {
+    Direct,
+    Pull(Weak<InputWait>),
+}
+
+impl RequiredBy {
+    pub(super) fn same_pull(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Direct, Self::Direct) => true,
+            (Self::Pull(a), Self::Pull(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+}
+
 impl BatchSink {
     pub(super) fn is_live(&self) -> bool {
         self.0
@@ -35,15 +71,20 @@ impl BatchSink {
             .is_some_and(|batch| matches!(batch.wave.lock().output, Outcome::Slots(_)))
     }
 
-    pub(super) fn required_now(&self) -> bool {
-        self.0.upgrade().is_some_and(|batch| {
-            batch
-                .wave
+    pub(super) fn required_by(&self) -> Option<RequiredBy> {
+        let batch = self.0.upgrade()?;
+        let wave = batch.wave.lock();
+        if !matches!(wave.output, Outcome::Slots(_)) {
+            return None;
+        }
+        match &wave.worker {
+            Some(worker) => worker
+                .0
                 .lock()
-                .worker
                 .as_ref()
-                .is_none_or(|worker| worker.strong_count() != 0)
-        })
+                .map(|wait| RequiredBy::Pull(Arc::downgrade(wait))),
+            None => Some(RequiredBy::Direct),
+        }
     }
 
     pub(super) fn ptr_addr(&self) -> usize {
@@ -95,7 +136,7 @@ enum Outcome {
 struct Wave {
     // Public requests are immediately required. A worker can publish its
     // next wave early, before it is dependent on any of those reads.
-    worker: Option<Weak<InputWait>>,
+    worker: Option<Arc<InputPull>>,
     output: Outcome,
     hints: Option<ReadAhead>,
 }
@@ -153,14 +194,6 @@ impl BatchState {
                 Slot::Filled(_) => continue,
             };
             remaining -= 1;
-        }
-        let waiting = if remaining == 0 {
-            wave.worker.as_ref().and_then(Weak::upgrade)
-        } else {
-            None
-        };
-        if let Some(consumer) = &waiting {
-            consumer.resume();
         }
         self.remaining.store(remaining, Ordering::Release);
         drop(wave);
@@ -305,19 +338,10 @@ impl ReadBatch {
         Self(owner)
     }
 
-    /// Only worker payloads have a scheduler-owned continuation. A public
-    /// batch may remain unconsumed forever, even when it has every input.
-    pub(crate) fn for_worker(self) -> Self {
-        self.0.wave.lock().worker = Some(Weak::new());
-        self
-    }
-
-    pub(crate) fn wait_for_input(&self, consumer: &Arc<InputWait>) {
-        let mut wave = self.0.wave.lock();
-        wave.worker = Some(Arc::downgrade(consumer));
-        if self.is_ready() {
-            consumer.resume();
-        }
+    /// Rebind on handoff. A ready steal needs no rebinding since the
+    /// scheduler has already settled every read.
+    pub(crate) fn bind_pull(&self, pull: &Arc<InputPull>) {
+        self.0.wave.lock().worker = Some(Arc::clone(pull));
     }
 
     /// Install sibling interest while the session still has exclusive

@@ -874,6 +874,20 @@ mod runtime_suite {
 
     #[test]
     fn a_peer_waiting_for_storage_can_release_a_ready_siblings_grant() -> VortexResult<()> {
+        for paused in [false, true] {
+            run_peer_release(paused)?;
+        }
+        Ok(())
+    }
+
+    fn run_peer_release(paused: bool) -> VortexResult<()> {
+        struct Retry(Arc<IoScheduler>, AtomicUsize);
+        impl Wake for Retry {
+            fn wake(self: Arc<Self>) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(self.0.issue_reads(None, 1).len(), 0);
+            }
+        }
         const CAP: usize = 32 * 1024;
         let accountant = StrictHostAccountant::new(CAP);
         let rt = ScanRuntime::builder()
@@ -903,7 +917,18 @@ mod runtime_suite {
             panic!("expected a second demand")
         };
         assert!(io.admission().queued_reads > 0);
+        if paused {
+            first.pause();
+        }
+        let retry = Arc::new(Retry(Arc::clone(io), AtomicUsize::new(0)));
+        let reg = rt
+            .budget()
+            .waiter()
+            .register_scoped(Waker::from(retry.clone()))
+            .unwrap();
         ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+        assert_eq!(retry.1.load(Ordering::SeqCst), 1);
+        drop(reg);
         let Progress::Batch(a) = first.step()? else {
             panic!("missing first batch")
         };

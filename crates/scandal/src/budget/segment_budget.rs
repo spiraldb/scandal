@@ -199,7 +199,7 @@ impl Drop for ConsumerTurn {
 }
 
 /// A worker parking on several payloads becomes runnable at most once.
-/// Batches hold a weak reference so abandonment cannot pin the pool.
+/// The worker owns the wait until resumption, pause or retirement.
 pub(crate) struct InputWait {
     wake: Arc<WaitQueue>,
     budget: SegmentBudget,
@@ -208,14 +208,8 @@ pub(crate) struct InputWait {
 
 impl Wake for InputWait {
     fn wake(self: Arc<Self>) {
-        self.resume();
-        self.wake.notify_all();
-    }
-}
-
-impl InputWait {
-    pub(crate) fn resume(&self) {
         self.ready.get_or_init(|| self.budget.start_turn());
+        self.wake.notify_all();
     }
 }
 

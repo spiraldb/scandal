@@ -6,7 +6,8 @@ use vortex_error::VortexError;
 
 use crate::budget::segment_budget::Transfer;
 use crate::budget::{SegmentBudget, SegmentPermit};
-use crate::io::session::SessionId;
+use crate::io::read_batch::RequiredBy;
+use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::{
     ByteRead, CoalesceConfig, MemoryPlacement, PhysicalRead, PhysicalReadId, Priority,
 };
@@ -145,6 +146,18 @@ impl ReadOffer {
         })
     }
 
+    pub fn required_by(&self, demand: &Demand) -> Option<RequiredBy> {
+        demand
+            .entries
+            .get(&self.seed.key)?
+            .fetches
+            .iter()
+            .find_map(|f| match &f.sink {
+                CompletionSink::Inbox(..) => Some(RequiredBy::Direct),
+                CompletionSink::Batch { batch, .. } => batch.required_by(),
+            })
+    }
+
     pub fn budget<'a>(&self, scheduler: &'a IoScheduler) -> Option<&'a SegmentBudget> {
         scheduler.budget().filter(|b| match self.seed.key.1 {
             MemoryPlacement::Host => b.reserves_host_io(),
@@ -196,31 +209,17 @@ impl ReadOffer {
         } else {
             Transfer::Required
         };
-        let mut result = budget.acquire_transfer(bytes, placement, intent);
+        let acquire = || budget.acquire_transfer(bytes, placement, intent);
+        let mut result = if !speculative && placement.is_host() {
+            scheduler.with_reclaim(bytes, acquire)
+        } else {
+            acquire()
+        };
         if let Ok(Some(permit)) = result {
             return granted(permit);
         }
         if speculative {
             return Admission::DeclineHint;
-        }
-        if placement.is_host() {
-            // Index removal does not imply a refund. A consumer may still
-            // hold the slab. Bound the pass by the original index weight
-            // even if callbacks publish new entries while we reclaim.
-            let mut remaining = scheduler.retained_host_bytes();
-            let mut target = bytes;
-            while remaining != 0 {
-                let removed = scheduler.reclaim_cached(target.min(remaining));
-                if removed == 0 {
-                    break;
-                }
-                remaining = remaining.saturating_sub(removed);
-                result = budget.acquire_transfer(bytes, placement, Transfer::Required);
-                if let Ok(Some(permit)) = result {
-                    return granted(permit);
-                }
-                target = target.saturating_mul(2);
-            }
         }
         if matches!(result, Ok(None)) {
             result = budget.acquire_transfer(bytes, placement, Transfer::Progress);

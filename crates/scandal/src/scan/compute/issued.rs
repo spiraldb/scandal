@@ -3,20 +3,32 @@
 use std::fmt;
 use std::sync::{Arc, Weak};
 
+use parking_lot::Mutex;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
-use super::{Computed, ReadyCompute};
-use crate::budget::segment_budget::{ConsumerTurn, SegmentBudget};
+use super::{ComputeTask, Computed, ReadyCompute};
+use crate::budget::segment_budget::ConsumerTurn;
 use crate::scan::driver::Work;
 
 // The worker and its outstanding tickets are the only strong references.
 // Keep this private. Workers can be retired and their host IDs reused.
-struct Origin(Weak<Work>);
+struct Origin {
+    run: Weak<Work>,
+    // Only issued work carrying host input can release a grant. One
+    // outstanding consumer is sufficient until the host returns its last
+    // task. Retirement revokes this right even if a host keeps a ticket.
+    turn: Mutex<Option<ConsumerTurn>>,
+}
 
 impl Origin {
+    fn end_turn(&self) {
+        let turn = self.turn.lock().take();
+        drop(turn);
+    }
     fn abandon(&self) {
-        if let Some(run) = self.0.upgrade() {
+        self.end_turn();
+        if let Some(run) = self.run.upgrade() {
             run.fail_input(vortex_err!("worker lost an outstanding computation"));
         }
     }
@@ -26,7 +38,10 @@ pub(in crate::scan) struct Issuer(Arc<Origin>);
 
 impl Issuer {
     pub(in crate::scan) fn new(run: &Arc<Work>) -> Self {
-        Self(Arc::new(Origin(Arc::downgrade(run))))
+        Self(Arc::new(Origin {
+            run: Arc::downgrade(run),
+            turn: Mutex::new(None),
+        }))
     }
 
     pub(in crate::scan) fn pending(&self) -> bool {
@@ -41,15 +56,20 @@ impl Issuer {
 
     pub(in crate::scan) fn issue(&self, task: ReadyCompute) -> ComputeWork {
         ComputeWork {
-            ticket: Ticket(
-                Some(Arc::clone(&self.0)),
-                self.0.0.upgrade().and_then(|run| {
-                    run.scheduler
-                        .budget()
-                        .and_then(SegmentBudget::consumer_turn)
-                }),
-            ),
+            ticket: Ticket(Some(Arc::clone(&self.0))),
             task,
+        }
+    }
+
+    pub(in crate::scan) fn handoff(&self, work: &ComputeWork, turn: Option<ConsumerTurn>) {
+        if let Some(turn) = turn
+            && match &work.task.inner {
+                ComputeTask::Lease(lease) => lease.bufs.has_host_input(),
+                ComputeTask::Partial(_) => true,
+            }
+        {
+            let old = self.0.turn.lock().replace(turn);
+            drop(old);
         }
     }
 
@@ -68,19 +88,26 @@ impl Issuer {
                 .fail(vortex_err!("compute result belongs to a different worker")));
         }
         result.ticket.0.take();
-        Ok((result.value, result.ticket.1.take()))
+        let turn = if !self.pending() {
+            self.0.turn.lock().take()
+        } else {
+            None
+        };
+        Ok((result.value, turn))
     }
 }
 
-struct Ticket(Option<Arc<Origin>>, Option<ConsumerTurn>);
+struct Ticket(Option<Arc<Origin>>);
 
 impl Ticket {
     fn fail(&mut self, error: VortexError) -> VortexError {
-        let cause = match self.0.as_ref().and_then(|origin| origin.0.upgrade()) {
+        let cause = match self.0.as_ref().and_then(|origin| origin.run.upgrade()) {
             Some(run) => run.fail_input(error),
             None => error,
         };
-        self.0.take();
+        if let Some(origin) = self.0.take() {
+            origin.end_turn();
+        }
         cause
     }
 

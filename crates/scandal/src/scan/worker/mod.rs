@@ -57,13 +57,14 @@ use vortex_error::VortexResult;
 use vortex_expr::bound::lit as bound_lit;
 use vortex_session::VortexSession;
 
-use crate::budget::segment_budget::{InputWait, SegmentBudget};
+use crate::budget::segment_budget::{ConsumerTurn, SegmentBudget};
 use crate::cache::ScanKvCache;
 use crate::compile::dict_pushdown::DictPathPushdownEligibility;
 use crate::compile::{
     Blueprint, CompiledConjunct, DictPushdownCompiler, EvidenceEvaluator, IneligibleReason,
 };
 use crate::host::HostScanTelemetry;
+use crate::io::read_batch::InputPull;
 use crate::io::{IoIntent, IoRequest, IoSession, Priority, ReadBatch};
 use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
 use crate::morsel::ConjunctEwmaTable;
@@ -359,7 +360,7 @@ pub struct Worker {
     slots: Vec<PipelineSlot>,
     wake_queue: Arc<WaitQueue>,
     park: SmallVec<[WaitRegistration; 4]>,
-    waiting_input: Option<Arc<InputWait>>,
+    input_pull: Option<Arc<InputPull>>,
     /// LIFO stack of claimed `PartitionRun`s: top is the deepest active run (e.g. current file's
     /// chunks for DFS low-memory execution); bottom is the outer run (e.g. multi-file `Lazy`
     /// table list, enabling 1-ahead footer overlap without losing DFS locality).
@@ -433,7 +434,11 @@ impl Worker {
             slots: Vec::with_capacity(4),
             wake_queue,
             park: SmallVec::new(),
-            waiting_input: None,
+            input_pull: work
+                .scheduler
+                .budget()
+                .and_then(SegmentBudget::accountant)
+                .map(|_| Arc::new(InputPull::default())),
             local_runs: Vec::with_capacity(2),
             ready_batches: VecDeque::new(),
             stats: WorkerStats::default(),
@@ -765,19 +770,26 @@ impl Worker {
     /// A cooperative turn boundary is reported as an immediately ready waiter.
     /// Hosts using `drive` receive an explicit `DriveStep::Yield`.
     pub fn poll(&mut self) -> VortexResult<Step> {
-        Ok(self
+        let turn = self.begin_turn();
+        let step = self
             .poll_turn()?
-            .unwrap_or_else(|| Step::Blocked(Waiter::ready())))
+            .unwrap_or_else(|| Step::Blocked(Waiter::ready()));
+        if let Step::Compute(work) = &step {
+            self.issuer.handoff(work, turn);
+        }
+        Ok(step)
+    }
+
+    // Acquire before disarming a resumed wait. One turn spans all inline
+    // continuations, including filter-to-decode and pre-output lookahead.
+    fn begin_turn(&self) -> Option<ConsumerTurn> {
+        self.shared
+            .scheduler
+            .budget()
+            .and_then(SegmentBudget::consumer_turn)
     }
 
     fn poll_turn(&mut self) -> VortexResult<Option<Step>> {
-        // Acquire before releasing a resumed park. A driver can already
-        // be retrying on another thread at this handoff.
-        let _turn = self
-            .shared
-            .scheduler
-            .budget()
-            .and_then(SegmentBudget::consumer_turn);
         self.end_park();
         let mut step = if !self.shared.needs_input() {
             None
@@ -877,23 +889,17 @@ impl Worker {
         }
         debug_assert!(self.park.is_empty());
         self.park = pending;
-        if (self.deque.flags().2
-            || self
-                .slots
-                .iter()
-                .any(|slot| matches!(slot, PipelineSlot::PendingIo { .. })))
-            && let Some(wait) = &wait
-        {
-            for slot in &self.slots {
-                if let PipelineSlot::PendingIo { pending, .. } = slot {
-                    pending.batch.wait_for_input(wait);
-                }
+        if let (Some(pull), Some(wait)) = (&self.input_pull, wait) {
+            pull.park(wait);
+            if self.deque.flags().2
+                || self
+                    .slots
+                    .iter()
+                    .any(|s| matches!(s, PipelineSlot::PendingIo { .. }))
+            {
+                self.shared.scheduler.notify_driver();
             }
-            self.deque.wait_for_input(wait);
-
-            self.shared.scheduler.notify_driver();
         }
-        self.waiting_input = wait;
         Some(local)
     }
 
@@ -904,8 +910,10 @@ impl Worker {
     }
 
     fn end_park(&mut self) {
-        self.waiting_input = None;
         if !self.park.is_empty() {
+            if let Some(pull) = &self.input_pull {
+                pull.pause();
+            }
             self.park.clear();
             self.wake_queue.notify_all();
         }
@@ -950,6 +958,7 @@ impl Worker {
     /// `IoScheduler` before returning so downstream operators overlap CPU with next-wave I/O!
     pub fn complete(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>> {
         let (result, _turn) = self.issuer.accept(result)?;
+        self.end_park();
         if !self.shared.needs_input() {
             self.abort_early();
             return self.shared.failure().map_or(Ok(None), Err);
@@ -1007,6 +1016,7 @@ impl Worker {
         exec_ctx: &mut ExecutionCtx,
         exec: &mut impl WorkerExecutor,
     ) -> VortexResult<DriveStep> {
+        let _turn = self.begin_turn();
         let mut remaining = exec.compute_budget().max(1);
         loop {
             let Some(step) = self.poll_turn()? else {
@@ -1052,6 +1062,7 @@ impl Worker {
     /// Convenience wrapper running one `poll` + inline `ComputeWork::execute_with` + `complete`
     /// step for simple synchronous callers and tests.
     pub fn step(&mut self) -> VortexResult<Progress> {
+        let _turn = self.begin_turn();
         let Some(step) = self.poll_turn()? else {
             return Ok(Progress::Yield);
         };
@@ -1164,6 +1175,13 @@ impl Worker {
                 return Ok(Some(Step::Batch(batch)));
             }
             if let Some(Handoff { mut slots, fold }) = self.shared.frontier.take_pending() {
+                if let Some(pull) = &self.input_pull {
+                    for slot in &slots {
+                        if let PipelineSlot::PendingIo { pending, .. } = slot {
+                            pending.batch.bind_pull(pull);
+                        }
+                    }
+                }
                 self.slots.append(&mut slots);
                 if let Some(fold) = fold {
                     self.resume_partial(fold)?;
@@ -2022,6 +2040,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        let _handoff = self.begin_turn();
         self.issuer.retire();
         // The last deque removal can synchronously wake a peer. Keep
         // discovery live until transferred work is visible on the frontier.

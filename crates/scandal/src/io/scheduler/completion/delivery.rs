@@ -124,12 +124,23 @@ impl Deliveries {
                     },
                 ),
             };
+            // All late host joins share at most one realignment. An
+            // already compatible consumer never depends on that copy.
+            let upgrade = if let Ok(buffer) = &member
+                && !buffer.is_on_device()
+                && let Some(strongest) = waiters.iter().map(|f| f.alignment).max()
+                && !buffer.is_aligned_to(strongest)
+            {
+                Some(scheduler.aligned_handle(buffer.clone(), strongest))
+            } else {
+                None
+            };
             for fetch in waiters {
                 // Passive subscribers never upgrade the physical read.
                 let delivery = match &member {
-                    Ok(buf) if !buf.is_aligned_to(fetch.alignment) => {
-                        scheduler.aligned_handle(buf.clone(), fetch.alignment)
-                    }
+                    Ok(buf) if !buf.is_aligned_to(fetch.alignment) => upgrade
+                        .clone()
+                        .unwrap_or_else(|| scheduler.aligned_handle(buf.clone(), fetch.alignment)),
                     _ => member.clone(),
                 };
                 settlement.push(fetch, delivery);
