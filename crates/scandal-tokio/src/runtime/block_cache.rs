@@ -67,10 +67,30 @@ struct ReadThrough<'a> {
     kv: Option<(&'a ScanKvCache, u64)>,
 }
 
-struct Blocks {
+// The response is covered by the issued read. No borrowed cache
+// allocation needs to cross an await for a different block.
+struct Fill {
     range: Range<u64>,
-    first: u64,
-    values: Vec<Option<ByteBuffer>>,
+    out: ByteBufferMut,
+    missing: Vec<u64>,
+}
+
+impl Fill {
+    fn copy(&mut self, span: &Range<u64>, bytes: &[u8]) -> Option<()> {
+        let dst = overlap(&self.range, span)?;
+        let src = overlap(span, &self.range)?;
+        self.out
+            .as_mut_slice()
+            .get_mut(dst)?
+            .copy_from_slice(bytes.get(src)?);
+        Some(())
+    }
+
+    fn finish(self, size: Option<u64>) -> Option<ReadResult> {
+        self.missing
+            .is_empty()
+            .then(|| ReadResult::new(BufferHandle::new_host(self.out.freeze()), size))
+    }
 }
 
 struct Expansion<'a> {
@@ -93,15 +113,13 @@ impl<'a> ReadThrough<'a> {
         meta: RegisteredObjectMeta,
         block_size: u64,
         cache: Option<&'a RuntimeBlockCache>,
-        rtt: Option<u64>,
     ) -> Self {
         let keys = BlockKeys::new(&request.identity, meta.generation, block_size);
         let kv = router
             .kv_cache
             .as_ref()
-            .filter(|_| keys.shared.is_some())
-            .zip(rtt)
-            .map(|((kv, _), cost)| (kv.as_ref(), cost));
+            .filter(|_| meta.is_async && keys.shared.is_some())
+            .map(|(kv, _)| (kv.as_ref(), router.resolve_object_rtt_ns(request)));
         Self {
             scheduler: &router.scheduler,
             request,
@@ -134,7 +152,7 @@ impl<'a> ReadThrough<'a> {
     }
 
     // Async preflight must leave misses uncounted until the real lookup.
-    fn lookup(&self, preflight: bool) -> Option<Blocks> {
+    fn lookup(&self, preflight: bool) -> Option<Fill> {
         let range = self.request.read.response_range(self.size)?;
         let first = range.start / self.keys.block_size;
         let past = if range.is_empty() {
@@ -148,74 +166,68 @@ impl<'a> ReadThrough<'a> {
         {
             return None;
         }
-        let mut values = Vec::new();
+        let len = usize::try_from(range.end - range.start).ok()?;
+        let mut fill = Fill {
+            range,
+            out: ByteBufferMut::zeroed_aligned(len, self.request.read.alignment()),
+            missing: Vec::new(),
+        };
         for b in first..past {
             let key = self.keys.key(b);
-            let hit = if preflight {
+            let cached = if preflight {
                 Some(self.cache?.get_if_present(&key)?)
             } else {
                 self.cache.and_then(|c| c.get(&key))
             };
-            values.push(hit);
+            if let Some(hit) = cached {
+                fill.copy(&self.block(b, self.size), hit.as_slice())?;
+            } else {
+                fill.missing.push(b);
+            }
         }
-        Some(Blocks {
-            range,
-            first,
-            values,
-        })
+        Some(fill)
     }
 
-    async fn probe_kv(&self, blocks: &mut Blocks) {
-        let Some((kv, object_rtt_ns)) = self.kv else {
-            return;
-        };
-        let ctx = CacheLookupCtx {
+    async fn cached(&self, scheduler: Option<&IoScheduler>) -> Option<ReadResult> {
+        let mut fill = self.lookup(false)?;
+        if fill.missing.is_empty() {
+            return fill.finish(self.size);
+        }
+        let (kv, object_rtt_ns) = self.kv?;
+        if !kv.should_lookup(&CacheLookupCtx {
             namespace: CacheNamespace::Block,
             object_rtt_ns,
             row_count: 0,
             has_version_token: true,
-        };
-        if !kv.should_lookup(&ctx) {
-            return;
-        }
-        for (i, slot) in blocks.values.iter_mut().enumerate() {
-            if slot.is_some() {
-                continue;
-            }
-            let b = blocks.first + i as u64;
-            let key = self.keys.key(b);
-            let RuntimeBlockKey::Versioned(token) = key else {
-                continue;
-            };
-            let span = self.block(b, self.size);
-            if let Some(hit) = kv.get_single_flight(token).await
-                && hit.len() as u64 == span.end - span.start
-                && !hit.is_empty()
-            {
-                if let Some(cache) = self.cache {
-                    cache.copy(key, hit.as_slice(), self.tier(b, self.size));
-                }
-                *slot = Some(hit);
-            }
-        }
-    }
-
-    fn hit(&self, blocks: Option<Blocks>) -> Option<ReadResult> {
-        let blocks = blocks?;
-        if blocks.values.iter().any(Option::is_none) {
+        }) {
             return None;
         }
-        let len = usize::try_from(blocks.range.end - blocks.range.start).ok()?;
-        let mut out = ByteBufferMut::with_capacity_aligned(len, self.request.read.alignment());
-        for (i, value) in blocks.values.into_iter().enumerate() {
-            let span = self.block(blocks.first + i as u64, self.size);
-            out.extend_from_slice(value?.as_slice().get(overlap(&span, &blocks.range)?)?);
+        for b in std::mem::take(&mut fill.missing) {
+            let key = self.keys.key(b);
+            let RuntimeBlockKey::Versioned(token) = key else {
+                return None;
+            };
+            let span = self.block(b, self.size);
+            let bytes = usize::try_from(span.end - span.start).ok()?;
+            // One backend value at a time. A backend may return a view into
+            // a larger private allocation. Never import that owner into L1.
+            let _grant = match scheduler.and_then(IoScheduler::budget) {
+                Some(pool) => Some(pool.try_reserve_cached_external(bytes)?),
+                None => match self.cache {
+                    Some(cache) => Some(cache.reserve(bytes)?),
+                    None => None,
+                },
+            };
+            let hit = kv.get_single_flight(token).await?;
+            if hit.len() != bytes {
+                return None;
+            }
+            fill.copy(&span, hit.as_slice())?;
+            if let Some(cache) = self.cache {
+                cache.copy(key, hit.as_slice(), self.tier(b, self.size));
+            }
         }
-        debug_assert_eq!(out.len(), len);
-        Some(ReadResult::new(
-            BufferHandle::new_host(out.freeze()),
-            self.size,
-        ))
+        fill.finish(self.size)
     }
 
     // A wider transfer requires both the entire second allocation and
@@ -355,17 +367,17 @@ impl RuntimeIoRouter {
     pub(super) fn execute_cached_sync(
         &self,
         drv: &Arc<dyn HostIoDriver>,
-        drv_is_sync: bool,
         cache: &Arc<RuntimeBlockCache>,
         block_size: u64,
         meta: RegisteredObjectMeta,
         pr: PhysicalRead,
     ) -> Option<SharedVortexResult<ReadResult>> {
-        let plan = ReadThrough::new(self, &pr, meta, block_size, Some(cache), None);
-        if let Some(hit) = plan.hit(plan.lookup(!drv_is_sync)) {
+        let plan = ReadThrough::new(self, &pr, meta, block_size, Some(cache));
+        // A synchronous lookup has no backend and can only inspect L1.
+        if let Some(hit) = plan.lookup(meta.is_async).and_then(|f| f.finish(plan.size)) {
             return Some(Ok(hit));
         }
-        if !drv_is_sync {
+        if meta.is_async {
             return None;
         }
         let scheduler = self.scheduler.upgrade();
@@ -391,21 +403,18 @@ impl RuntimeIoRouter {
         pr: PhysicalRead,
         scheduler: Option<&'a IoScheduler>,
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
-        let rtt = self.resolve_object_rtt_ns(&pr, drv.is_synchronous());
         Box::pin(async move {
-            let plan = ReadThrough::new(self, &pr, meta, block_size, cache.as_deref(), Some(rtt));
+            let plan = ReadThrough::new(self, &pr, meta, block_size, cache.as_deref());
             if plan.cache.is_none() && plan.kv.is_none() {
                 return drv.execute_read_with_scheduler(pr, scheduler).await;
             }
-            if let Some(mut blocks) = plan.lookup(false) {
-                plan.probe_kv(&mut blocks).await;
-                if let Some(hit) = plan.hit(Some(blocks)) {
-                    return Ok(hit);
-                }
-            }
             let local = self.scheduler.upgrade();
+            let scheduler = scheduler.or(local.as_deref());
+            if let Some(hit) = plan.cached(scheduler).await {
+                return Ok(hit);
+            }
             let mut request = pr.clone();
-            if let Some(extra) = plan.expand(scheduler.or(local.as_deref()), &mut request)
+            if let Some(extra) = plan.expand(scheduler, &mut request)
                 && let Some(result) = plan.expanded(
                     drv.execute_read_with_scheduler(request, scheduler).await,
                     extra,

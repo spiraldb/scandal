@@ -25,6 +25,7 @@
 )]
 
 mod runtime_suite {
+    mod kv_lifetime;
     use scandal::format::ScanSpec;
     use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
     use scandal::scan::{DriveStep, Step, WorkerExecutor};

@@ -41,7 +41,6 @@ static NEXT_ROUTE_GENERATION: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 struct RegisteredRoute {
     driver: Arc<dyn HostIoDriver>,
-    is_async: bool,
     meta: RegisteredObjectMeta,
 }
 #[derive(Default)]
@@ -57,6 +56,7 @@ type KvCacheSlot = (Arc<ScanKvCache>, u64);
 
 #[derive(Copy, Clone, Debug)]
 pub(super) struct RegisteredObjectMeta {
+    pub(super) is_async: bool,
     pub(super) generation: u64,
     pub(super) known_size: Option<u64>,
     pub(super) cacheable: bool,
@@ -140,18 +140,14 @@ impl RuntimeIoRouter {
         }
     }
 
-    pub(super) fn resolve_object_rtt_ns(&self, pr: &PhysicalRead, drv_is_sync: bool) -> u64 {
+    pub(super) fn resolve_object_rtt_ns(&self, pr: &PhysicalRead) -> u64 {
         if let Some(sched) = self.scheduler.upgrade()
             && let Some(p) = sched.latency_profile(pr.object)
             && p.rtt_ns > 0
         {
             return p.rtt_ns;
         }
-        if drv_is_sync {
-            0
-        } else {
-            ObjectLatencyProfile::DEFAULT_OBJECT_STORE_RTT_NS
-        }
+        ObjectLatencyProfile::DEFAULT_OBJECT_STORE_RTT_NS
     }
 
     /// Number of currently routed [`ObjectId`]s.
@@ -192,8 +188,8 @@ impl RuntimeIoRouter {
         let is_async = !driver.is_synchronous();
         let route = RegisteredRoute {
             driver,
-            is_async,
             meta: RegisteredObjectMeta {
+                is_async,
                 generation: NEXT_ROUTE_GENERATION.fetch_add(1, Ordering::Relaxed),
                 known_size,
                 cacheable,
@@ -210,7 +206,7 @@ impl RuntimeIoRouter {
                 previous.retain(|driver| driver.strong_count() > 0 && !driver.ptr_eq(&weak));
                 previous.push(weak);
             }
-            match (prev.as_ref().is_some_and(|old| old.is_async), is_async) {
+            match (prev.as_ref().is_some_and(|old| old.meta.is_async), is_async) {
                 (true, false) => {
                     self.async_route_count.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -234,7 +230,7 @@ impl RuntimeIoRouter {
         let Some(route) = removed else {
             return false;
         };
-        if route.is_async {
+        if route.meta.is_async {
             self.async_route_count.fetch_sub(1, Ordering::AcqRel);
         }
         for old in displaced
@@ -376,14 +372,12 @@ impl HostIoDriver for RuntimeIoRouter {
                 obj
             ))));
         };
-        let drv_is_sync = drv.is_synchronous();
-        if pr.placement == MemoryPlacement::Host && meta.cacheable {
-            if let Some((cache, block_size)) = &self.block_cache {
-                return self.execute_cached_sync(&drv, drv_is_sync, cache, *block_size, meta, pr);
-            }
-            if self.kv_cache.is_some() && !drv_is_sync {
-                return None;
-            }
+        let drv_is_sync = !meta.is_async;
+        if pr.placement == MemoryPlacement::Host
+            && meta.cacheable
+            && let Some((cache, block_size)) = &self.block_cache
+        {
+            return self.execute_cached_sync(&drv, cache, *block_size, meta, pr);
         }
         if drv_is_sync {
             drv.execute_read_sync(pr)
@@ -417,7 +411,7 @@ impl HostIoDriver for RuntimeIoRouter {
             });
         };
         if pr.placement == MemoryPlacement::Host
-            && (self.block_cache.is_some() || self.kv_cache.is_some())
+            && (self.block_cache.is_some() || (meta.is_async && self.kv_cache.is_some()))
             && meta.cacheable
         {
             let l1_cache = self.block_cache.as_ref().map(|(c, _)| Arc::clone(c));
