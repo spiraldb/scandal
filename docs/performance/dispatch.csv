@@ -1,0 +1,150 @@
+experiment,case,metric,base_median,base_mad,candidate_median,candidate_mad,paired_delta_median,paired_delta_mad,ci95_low,ci95_high
+directory-d8,process,wall_ns,1949670617,50764909.5,1685693804,51028692,-230500275.25,40600322.75,-293036012,-136340351.5
+directory-d8,process,cpu_ns,1988747000,51080000,1704999500,53927500,-251050750,42378750,-325085000,-158695500
+directory-d8,process,peak_rss_kib,38496,50,37798,62,-689,155,-874,-346
+directory-d8,case Global 1 0 1 2048 1,issue_ns,495.215,6.25,482.72,4.935,-17.485,3.4175,-21.765,18.77
+directory-d8,case Scoped 1 0 1 2048 1,issue_ns,491.695,6.43,482.605,3.62,-8.7675,3.7175,-18.525,9.215
+directory-d8,case Global 16 0 1 2048 1,issue_ns,740.425,6.53,559.255,6.48,-181.1275,13.2975,-197.505,-150.805
+directory-d8,case Global 16 15 1 2048 1,issue_ns,523.105,9.19,474.52,7.525,-48.9225,6.47,-64.32,-38.925
+directory-d8,case Scoped 16 0 1 2048 1,issue_ns,2578.075,20.27,2291.46,16.655,-277.57,18.58,-339.38,-241.535
+directory-d8,case Scoped 16 15 1 2048 1,issue_ns,528.16,11.01,481.35,7.055,-48.9825,7.3,-59.145,-19.915
+directory-d8,case Miss 16 0 1 2048 0,issue_ns,2280.69,4.875,2173.735,7.675,-105.8075,3.9225,-120.425,-94.455
+directory-d8,case Miss 16 15 1 2048 0,issue_ns,294.425,10.425,253.465,1.925,-43.5,14.34,-88.54,-28.73
+directory-d8,case Saturated 16 1 1 2048 0,issue_ns,246.95,2.52,34.325,1.25,-211.62,2.945,-218.6,-206.645
+directory-d8,case Blocked 16 1 1 2048 1,issue_ns,1657.65,17.41,1525.705,11.81,-133.325,20.1475,-181.895,-109.23
+directory-d8,case Contended 16 1 1 2048 1,issue_ns,4548.935,35.035,2684.455,33.255,-1870.4975,31.29,-2023.255,-1829.62
+directory-d8,case Global 16 0 8 256 8,issue_ns,3336.96,58.385,2870.975,39.39,-469.355,21.265,-578.065,-392.33
+directory-d8,case Global 16 8 8 256 8,issue_ns,3031.32,39.12,2679.24,32.14,-345.45,19.64,-489.315,-321.88
+directory-d8,case Scoped 16 0 8 256 8,issue_ns,4281.715,28.58,3894.23,37.645,-391.085,4.5775,-538.305,-358.695
+directory-d8,case Scoped 16 8 8 256 8,issue_ns,3128.13,28.07,2718.01,28.48,-438.1075,38.96,-588.3,-209.535
+directory-d8,case Global 256 0 1 2048 1,issue_ns,6604.475,72.345,766.035,15.295,-5826.305,31.3525,-5920.555,-5792.2
+directory-d8,case Global 256 255 1 2048 1,issue_ns,1148,7.79,494.145,14.235,-666.5525,10.0525,-680.435,-636.27
+directory-d8,case Scoped 256 0 1 2048 1,issue_ns,36379.145,192.345,33624.08,211.345,-2862.6125,173.3475,-3073.8,-2318.705
+directory-d8,case Scoped 256 255 1 2048 1,issue_ns,1174.33,15.015,488.665,6.215,-693.7975,8.4975,-707.895,-673.46
+directory-d8,case Miss 256 0 1 2048 0,issue_ns,36058.445,165.42,33258.655,216.215,-2780.0625,253.9425,-3274.32,-2349.68
+directory-d8,case Miss 256 255 1 2048 0,issue_ns,913.53,2.53,259.965,4.825,-652.975,3.71,-665.21,-648.085
+directory-d8,case Saturated 256 1 1 2048 0,issue_ns,1766.07,11.34,34.055,0.8,-1740.2675,4.2425,-1760.92,-1726.87
+directory-d8,case Blocked 256 1 1 2048 1,issue_ns,7455.21,44.55,1712.23,34.94,-5764.9325,47.8125,-5901.325,-5708.215
+directory-d8,case Contended 256 1 1 2048 1,issue_ns,11164.26,232.665,2623.17,55.465,-8536.0075,247.555,-13211.125,-6758.255
+directory-d8,case Global 256 0 8 256 8,issue_ns,11440.185,129.73,3718.7,104.505,-7676.4625,94.9075,-7914.55,-7273.07
+directory-d8,case Global 256 248 8 256 8,issue_ns,3864.14,59.41,2731.075,34.235,-1133.22,25.3575,-1182.155,-1082.16
+directory-d8,case Scoped 256 0 8 256 8,issue_ns,38471.37,120.735,35337.38,165.505,-3102.69,285.3225,-3952.775,-1616.64
+directory-d8,case Scoped 256 248 8 256 8,issue_ns,3949.01,79.625,2787.405,30.33,-1112.155,20.66,-1251.7,-1055.5
+directory-d8,case Global 256 0 64 32 64,issue_ns,34976.905,686.675,29392.925,1514,-5623.835,1729.2575,-8671,-2652.43
+directory-d8,case Global 256 192 64 32 64,issue_ns,27147.69,338.52,21638.485,184.97,-5446.81,201.3325,-6576.955,-4605.495
+directory-d8,case Scoped 256 0 64 32 64,issue_ns,53332.845,410.11,50023.94,388.63,-3076.485,289.0275,-4370.19,4536.45
+directory-d8,case Scoped 256 192 64 32 64,issue_ns,27037.565,488.545,22011.125,183.015,-4986.4075,272.7875,-5765.875,-4486.75
+directory-d8,case Global 4096 0 1 128 1,issue_ns,131725.55,1538.66,2367.975,94.08,-129504.4525,981.345,-142586.975,-127087.385
+directory-d8,case Global 4096 4095 1 128 1,issue_ns,12287.585,96.09,529.42,20.43,-11780.35,75.975,-12034.895,-11694.18
+directory-d8,case Scoped 4096 0 1 128 1,issue_ns,1627987.08,192040.79,1330741.175,120285.16,-144003.6725,45732.4875,-231252.47,-72584.96
+directory-d8,case Scoped 4096 4095 1 128 1,issue_ns,12302.88,122.105,537.68,9.59,-11749.335,42.94,-11911.26,-11301.18
+directory-d8,case Miss 4096 0 1 128 0,issue_ns,1608003.255,161429.21,1319111.355,63340.67,-235669.6075,108122.0975,-428750.485,184984.16
+directory-d8,case Miss 4096 4095 1 128 0,issue_ns,11893.91,99.03,273.86,2.455,-11613.3775,89.3175,-11713.595,-11448.79
+directory-d8,case Saturated 4096 1 1 128 0,issue_ns,26385.465,161.755,39.655,0.79,-26517.405,110.2775,-27219.86,-26254.925
+directory-d8,case Blocked 4096 1 1 128 1,issue_ns,132212.855,758.965,2713.795,107.905,-129616.9125,596.9425,-130483.99,-128021.395
+directory-d8,case Global 4096 0 8 128 8,issue_ns,147705.78,970.755,11030.13,468.125,-137265.9825,353.51,-137640.57,-123302.08
+directory-d8,case Global 4096 4088 8 128 8,issue_ns,15517.79,99.915,2989.4,89.64,-12542.8575,103.01,-12889.45,-12200.25
+directory-d8,case Scoped 4096 0 8 128 8,issue_ns,1422373.645,89266.435,1343337.6,119419.46,-82287.215,148315.245,-398551.365,287344.2
+directory-d8,case Scoped 4096 4088 8 128 8,issue_ns,15117.3,81.06,2907.285,102.825,-12189.055,264.1,-13317.045,-11872.065
+directory-d8,case Global 4096 0 64 32 64,issue_ns,241332.625,5150.045,88204.565,1795.855,-153708.5225,1917.31,-161105.16,-146378.015
+directory-d8,case Global 4096 4032 64 32 64,issue_ns,45760.215,600.09,23462.75,242.735,-22687.07,495.04,-23354.44,-21931.965
+directory-d8,case Scoped 4096 0 64 32 64,issue_ns,2329478.905,340929.69,1706744.89,254657.81,-260998.04,163154.1825,-519327.03,208593.62
+directory-d8,case Scoped 4096 4032 64 32 64,issue_ns,46385.065,952.97,24203.095,464.175,-21531.745,1088.8375,-24075.595,-19820.33
+wave-d8,process,wall_ns,862246949.5,1763891,846747020.5,6602580.5,-13334016.5,2917257.5,-19727044.5,-5097980.5
+wave-d8,process,cpu_ns,861721500,1745500,846258500,6645500,-13506000,2878500,-19732500,-5097000
+wave-d8,process,peak_rss_kib,20792,0,20792,0,0,0,0,0
+wave-d8,case 1 SharedAll 2048 2048,total_ns,5969108,15763.75,6026881.75,45559,73311.125,35660.375,28284,202206
+wave-d8,case 1 BeforeIssue 2048 2048,total_ns,6127620.5,24855,6130352.75,49887.25,16955,37262.875,-55384,87644.5
+wave-d8,case 1 AfterIssue 2048 2048,total_ns,6068054.5,31539.75,6084133.25,36833.75,44715.5,58597.875,-38610.5,198058
+wave-d8,case 1 Unshared 2048 2048,total_ns,4214749.75,15129.5,4281800.5,23100.25,88730.375,32617.75,24149.5,128063.25
+wave-d8,case 1 SharedOne 2048 2048,total_ns,5971113.5,15477.75,6022090.75,43614.75,95540.875,17115.625,24550.75,115497.25
+wave-d8,case 8 SharedAll 256 2048,total_ns,3291003,8728.25,3290397.5,8019,9364,8843.875,-1086.25,33510
+wave-d8,case 8 BeforeIssue 256 256,total_ns,1371448.75,3431,1345011.25,5456.5,-16373.75,1810.375,-32212,-13924.75
+wave-d8,case 8 AfterIssue 256 2048,total_ns,2535690.75,6824.25,2516434,9290.75,-24986.875,8117.75,-33502,6559.25
+wave-d8,case 8 Unshared 256 2048,total_ns,2576813.25,4174.25,2592768.25,8230.5,20159.25,6377.125,12434.75,65008.25
+wave-d8,case 8 SharedOne 256 2048,total_ns,2812430.25,8021,2821409.75,3693.25,9675.5,10490.625,-30234.75,37412.75
+wave-d8,case 64 SharedAll 32 2048,total_ns,3286541,16319.25,3160667.25,5395.75,-123277,9061.625,-157484.75,-111333.25
+wave-d8,case 64 BeforeIssue 32 32,total_ns,859719.75,3427.5,827226.75,2703.75,-30521.125,3685.75,-40994.25,-23233.5
+wave-d8,case 64 AfterIssue 32 2048,total_ns,2259591,2623.5,2133418.25,4862.25,-122723.375,6731.125,-137994.75,-108364.75
+wave-d8,case 64 Unshared 32 2048,total_ns,2688638.75,4668.75,2581279.25,6087,-105975.75,5187.25,-119688.75,-89559.5
+wave-d8,case 64 SharedOne 32 2048,total_ns,2719737,8766.25,2605731,2967.75,-108196,2836.625,-131224.75,-103076.75
+wave-d8,case 512 SharedAll 4 2048,total_ns,3560607.5,11519.75,3333506.5,30579.25,-244902.125,34150,-285710.5,-176289.25
+wave-d8,case 512 BeforeIssue 4 4,total_ns,874822,2284,849570.25,6555.25,-22250.875,3879.625,-37853,-18050.25
+wave-d8,case 512 AfterIssue 4 2048,total_ns,2343347.5,9148.75,2193074.5,5577,-143813.375,8599.75,-161820.75,-132124
+wave-d8,case 512 Unshared 4 2048,total_ns,2894005.25,10220.5,2703406.75,9114.5,-186782.25,18860.625,-217108.25,-164501.25
+wave-d8,case 512 SharedOne 4 2048,total_ns,2885661.5,8779,2694553,7778.25,-194399,11301.5,-209247.25,-142041.25
+sql-d8,process,wall_ns,2084485314,16977151.5,2104856178.5,14903878,18642340.75,6090111,446319,49649534
+sql-d8,process,cpu_ns,9122135500,59246500,9050629000,64480500,-98860750,25777500,-124886000,41750500
+sql-d8,process,peak_rss_kib,261858,1588,258590,6152,-4348,584,-5002,7032
+sql-d8,case NVMe Q6 df-parquet fresh,final_ms,89.9515,1.129,87.3955,2.8535,-1.66425,3.08875,-5.1925,2.056
+sql-d8,case NVMe Q6 df-parquet warm,final_ms,80.1755,0.7145,80.188,1.398,0.0355,0.32225,-2.123,2.231
+sql-d8,case NVMe Q6 vortex-datafusion fresh,final_ms,18.8655,0.609,19.3465,0.6405,0.373,0.51825,-1.1885,0.902
+sql-d8,case NVMe Q6 vortex-datafusion warm,final_ms,16.2175,0.4545,16.683,0.9145,0.29575,0.3275,-0.045,1.6475
+sql-d8,case NVMe Q6 scandal-df-pq fresh,final_ms,42.0395,0.7615,41.8395,0.5285,-0.595,1.235,-2.5805,1.1225
+sql-d8,case NVMe Q6 scandal-df-pq warm,final_ms,37.735,1.538,37.6775,0.3915,-0.234,1.4535,-3.2555,1.612
+sql-d8,case NVMe Q6 scandal-df-pq+opt fresh,final_ms,37.9095,0.61,38.458,1.592,1.096,1.952,-2.3665,3.1755
+sql-d8,case NVMe Q6 scandal-df-pq+opt warm,final_ms,37.6235,0.518,39.8835,2.045,2.337,1.7495,-2.224,5.268
+sql-d8,case NVMe Q6 scandal-df-vx fresh,final_ms,13.214,0.696,13.738,0.2825,0.3,0.37425,-0.811,0.887
+sql-d8,case NVMe Q6 scandal-df-vx warm,final_ms,12.7885,0.503,13.686,0.5215,0.59225,0.365,0.17,1.852
+sql-d8,case NVMe Q6 scandal-df-vx+opt fresh,final_ms,13.898,0.622,14.3885,0.7965,0.603,0.644,-1.148,1.822
+sql-d8,case NVMe Q6 scandal-df-vx+opt warm,final_ms,13.2825,0.349,13.304,0.45,-0.2175,0.26075,-0.5645,1.3115
+sql-d8,case NVMe CB-Q2 df-parquet fresh,final_ms,13.498,0.4935,12.9815,0.1885,-0.59625,0.20825,-0.963,0.532
+sql-d8,case NVMe CB-Q2 df-parquet warm,final_ms,12.7205,0.2585,12.824,0.2495,0.01825,0.17175,-0.317,0.3035
+sql-d8,case NVMe CB-Q2 vortex-datafusion fresh,final_ms,11.5655,0.5245,11.077,0.325,0.02375,0.19175,-0.4525,0.3075
+sql-d8,case NVMe CB-Q2 vortex-datafusion warm,final_ms,10.81,0.432,11.114,0.2575,0.338,0.22625,-0.2135,0.65
+sql-d8,case NVMe CB-Q2 scandal-df-pq fresh,final_ms,13.346,0.41,13.2955,0.1575,-0.0785,0.2065,-0.373,0.4245
+sql-d8,case NVMe CB-Q2 scandal-df-pq warm,final_ms,12.799,0.0995,12.8895,0.199,0.024,0.2195,-0.537,0.365
+sql-d8,case NVMe CB-Q2 scandal-df-pq+opt fresh,final_ms,15.3735,0.7605,14.6145,1.368,-0.356,0.9935,-2.989,2.6715
+sql-d8,case NVMe CB-Q2 scandal-df-pq+opt warm,final_ms,14.5765,0.468,14.2345,0.573,0.18625,0.12225,-1.173,0.3275
+sql-d8,case NVMe CB-Q2 scandal-df-vx fresh,final_ms,9.04,0.213,9.1225,0.1325,0.102,0.33125,-0.6885,0.6
+sql-d8,case NVMe CB-Q2 scandal-df-vx warm,final_ms,8.6295,0.2035,8.732,0.1545,0.20125,0.338,-0.6785,1.41
+sql-d8,case NVMe CB-Q2 scandal-df-vx+opt fresh,final_ms,7.8055,0.446,7.907,0.5435,0.1125,0.32225,-1.031,1.973
+sql-d8,case NVMe CB-Q2 scandal-df-vx+opt warm,final_ms,7.0385,0.2035,7.141,0.245,-0.07325,0.088,-0.346,0.506
+sql-d8,case NVMe CB-SUM df-parquet fresh,final_ms,5.3855,0.088,5.704,0.072,0.1845,0.1525,-0.179,0.4345
+sql-d8,case NVMe CB-SUM df-parquet warm,final_ms,5.014,0.119,5.25,0.077,0.2295,0.05125,-0.3045,0.29
+sql-d8,case NVMe CB-SUM vortex-datafusion fresh,final_ms,5.441,0.205,5.704,0.1575,0.265,0.07175,-0.0425,0.7305
+sql-d8,case NVMe CB-SUM vortex-datafusion warm,final_ms,5.3415,0.1285,5.464,0.192,0.183,0.16525,-0.058,0.4315
+sql-d8,case NVMe CB-SUM scandal-df-pq fresh,final_ms,5.3665,0.1755,5.5705,0.092,0.15425,0.08575,-0.0765,0.322
+sql-d8,case NVMe CB-SUM scandal-df-pq warm,final_ms,4.831,0.1345,4.8395,0.2,0.0205,0.0105,-0.1975,0.253
+sql-d8,case NVMe CB-SUM scandal-df-pq+opt fresh,final_ms,5.332,0.197,5.5025,0.2335,0.13725,0.34775,-0.267,0.7445
+sql-d8,case NVMe CB-SUM scandal-df-pq+opt warm,final_ms,4.9745,0.118,4.9785,0.159,0.00025,0.14525,-0.147,0.4525
+sql-d8,case NVMe CB-SUM scandal-df-vx fresh,final_ms,4.8335,0.2365,4.856,0.239,0.1485,0.2545,-0.5965,0.4835
+sql-d8,case NVMe CB-SUM scandal-df-vx warm,final_ms,4.1405,0.1035,4.272,0.1955,0.086,0.16575,-0.3225,0.496
+sql-d8,case NVMe CB-SUM scandal-df-vx+opt fresh,final_ms,3.9345,0.1095,4.045,0.101,0.1365,0.13975,-0.175,0.3745
+sql-d8,case NVMe CB-SUM scandal-df-vx+opt warm,final_ms,2.715,0.0515,2.876,0.094,0.1365,0.078,0.0065,0.334
+sql-d8,case NVMe CB-AVG df-parquet fresh,final_ms,10.4085,0.232,10.5345,0.255,0.1825,0.065,-0.601,0.356
+sql-d8,case NVMe CB-AVG df-parquet warm,final_ms,10.1885,0.1555,10.453,0.2755,0.2075,0.22575,-0.095,0.484
+sql-d8,case NVMe CB-AVG vortex-datafusion fresh,final_ms,6.3965,0.1675,6.7545,0.137,0.446,0.08875,0.288,0.84
+sql-d8,case NVMe CB-AVG vortex-datafusion warm,final_ms,6.4605,0.2145,6.525,0.259,0.1845,0.17725,-0.2895,0.7005
+sql-d8,case NVMe CB-AVG scandal-df-pq fresh,final_ms,10.436,0.2805,10.516,0.127,-0.20325,0.37175,-3.009,0.599
+sql-d8,case NVMe CB-AVG scandal-df-pq warm,final_ms,9.95,0.277,9.8565,0.1315,-0.15,0.177,-0.356,1.2665
+sql-d8,case NVMe CB-AVG scandal-df-pq+opt fresh,final_ms,12.8015,2.2135,12.9675,1.581,0.24525,1.40225,-7.2615,3.9325
+sql-d8,case NVMe CB-AVG scandal-df-pq+opt warm,final_ms,12.1645,0.279,12.0595,0.5595,0.0095,0.58675,-1.341,0.809
+sql-d8,case NVMe CB-AVG scandal-df-vx fresh,final_ms,8.1255,0.975,8.553,0.582,1.3065,0.3255,-1.762,1.6505
+sql-d8,case NVMe CB-AVG scandal-df-vx warm,final_ms,5.4365,0.2235,5.1995,0.2605,-0.3805,0.26475,-1.6305,0.3375
+sql-d8,case NVMe CB-AVG scandal-df-vx+opt fresh,final_ms,5.7465,0.2315,5.7845,0.184,-0.05775,0.165,-0.864,0.1335
+sql-d8,case NVMe CB-AVG scandal-df-vx+opt warm,final_ms,5.209,0.2555,5.177,0.132,-0.01,0.212,-0.49,0.3125
+sql-d8-repeat,case NVMe Q6 df-parquet fresh,final_ms,97.0205,4.588,94.756,4.3615,-1.37075,2.8585,-5.7695,0.9835
+sql-d8-repeat,case NVMe Q6 df-parquet warm,final_ms,82.6885,1.468,82.8415,2.937,0.2405,3.25425,-3.234,5.458
+sql-d8-repeat,case NVMe Q6 vortex-datafusion fresh,final_ms,18.721,0.623,18.5265,0.3405,-0.2505,0.4965,-0.7555,0.551
+sql-d8-repeat,case NVMe Q6 vortex-datafusion warm,final_ms,15.9515,0.6155,16.33,0.764,0.32075,1.07075,-0.792,1.6755
+sql-d8-repeat,case NVMe Q6 scandal-df-pq fresh,final_ms,43.916,2.762,44.159,2.0455,0.4415,2.91375,-2.7035,4.3915
+sql-d8-repeat,case NVMe Q6 scandal-df-pq warm,final_ms,39.983,1.0245,40.369,1.768,0.06025,2.5385,-1.958,3.9055
+sql-d8-repeat,case NVMe Q6 scandal-df-pq+opt fresh,final_ms,38.1525,1.8065,41.1935,2.1035,1.087,2.66275,-1.733,3.9035
+sql-d8-repeat,case NVMe Q6 scandal-df-pq+opt warm,final_ms,37.0325,0.4705,40.773,1.4085,3.14275,2.123,-0.321,4.6465
+sql-d8-repeat,case NVMe Q6 scandal-df-vx fresh,final_ms,12.881,0.4705,13.4415,0.348,0.54275,0.32825,0.1415,0.9805
+sql-d8-repeat,case NVMe Q6 scandal-df-vx warm,final_ms,12.4415,0.4625,12.7775,0.4245,0.447,0.33725,0.154,1.042
+sql-d8-repeat,case NVMe Q6 scandal-df-vx+opt fresh,final_ms,12.7595,0.5545,13.398,0.5225,0.735,0.568,-0,1.27
+sql-d8-repeat,case NVMe Q6 scandal-df-vx+opt warm,final_ms,12.4265,0.354,12.922,0.3685,0.53225,0.27725,0.0935,0.7375
+sql-d8-repeat,case NVMe CB-SUM df-parquet fresh,final_ms,5.573,0.232,5.6245,0.113,0.04175,0.085,-0.1115,0.108
+sql-d8-repeat,case NVMe CB-SUM df-parquet warm,final_ms,5.1045,0.1955,5.276,0.134,0.11375,0.0995,-0.055,0.237
+sql-d8-repeat,case NVMe CB-SUM vortex-datafusion fresh,final_ms,5.2675,0.332,5.3325,0.2575,-0.0085,0.26125,-0.277,0.3355
+sql-d8-repeat,case NVMe CB-SUM vortex-datafusion warm,final_ms,4.9305,0.19,5.166,0.295,0.08825,0.18925,-0.089,0.325
+sql-d8-repeat,case NVMe CB-SUM scandal-df-pq fresh,final_ms,5.552,0.191,5.596,0.2375,0.0375,0.0885,-0.025,0.2385
+sql-d8-repeat,case NVMe CB-SUM scandal-df-pq warm,final_ms,4.9705,0.238,5.08,0.1695,0.0965,0.102,-0.146,0.1405
+sql-d8-repeat,case NVMe CB-SUM scandal-df-pq+opt fresh,final_ms,5.128,0.214,5.1265,0.2475,0.027,0.1615,-0.109,0.215
+sql-d8-repeat,case NVMe CB-SUM scandal-df-pq+opt warm,final_ms,4.6525,0.197,4.596,0.19,-0.079,0.12275,-0.1945,0.1075
+sql-d8-repeat,case NVMe CB-SUM scandal-df-vx fresh,final_ms,4.967,0.2815,5.2785,0.228,0.117,0.268,-0.1605,0.3775
+sql-d8-repeat,case NVMe CB-SUM scandal-df-vx warm,final_ms,4.3345,0.1805,4.6135,0.3605,0.22525,0.18425,-0.03,0.426
+sql-d8-repeat,case NVMe CB-SUM scandal-df-vx+opt fresh,final_ms,3.892,0.1835,3.9555,0.1225,0.056,0.1215,-0.1645,0.147
+sql-d8-repeat,case NVMe CB-SUM scandal-df-vx+opt warm,final_ms,2.7195,0.126,2.6245,0.107,-0.111,0.11875,-0.2515,0.1055

@@ -27,6 +27,7 @@ use super::reservation::ReadReservation;
 use super::seeds::{Seeds, Ticket};
 
 pub(super) type DemandKey = (ByteRead, MemoryPlacement);
+pub(super) type Members = SmallVec<[DemandKey; 1]>;
 pub(super) type SessionDeliveries = SmallVec<[(SessionId, Arc<SessionInbox>, Vec<Completion>); 2]>;
 pub(super) type BatchSlotCompletion = (BatchSlotId, SharedVortexResult<BufferHandle>);
 pub(super) type BatchDeliveries =
@@ -291,7 +292,7 @@ pub(super) struct InFlightGroup {
     pub(super) physical_read: ByteRead,
     pub(super) placement: MemoryPlacement,
     pub(super) reservation: ReadReservation,
-    pub(super) members: Vec<DemandKey>,
+    pub(super) members: Members,
     /// A hint may disappear before completion, but its bytes are still
     /// part of the physical transfer the driver was asked to perform.
     pub(super) speculative_span: bool,
@@ -379,6 +380,7 @@ pub(super) struct Demand {
     /// A seed reissued after a mixed read failed stays out of this index
     /// so it can neither gather neighbors nor be gathered by another seed.
     pub(super) wanted_ranges: BTreeSet<(MemoryPlacement, u64, u32)>,
+    pub(super) position: Option<super::ready::Position>,
     pub(super) seeds: Seeds,
     pub(super) in_flight: HashMap<u32, InFlightGroup, FxBuildHasher>,
     /// Budget-accounted, scope-bound cache of recently completed coalesced reads that bridged
@@ -397,6 +399,7 @@ impl Demand {
             next_read_seq: 1,
             entries: HashMap::with_hasher(FxBuildHasher),
             wanted_ranges: BTreeSet::new(),
+            position: None,
             seeds: Seeds::default(),
             in_flight: HashMap::with_hasher(FxBuildHasher),
             gap_slabs: VecDeque::new(),
@@ -504,11 +507,11 @@ impl Demand {
         seed_align: Alignment,
         cfg: Option<CoalesceConfig>,
         session_filter: Option<SessionId>,
-    ) -> (ByteRead, Vec<DemandKey>) {
+    ) -> (ByteRead, Members) {
         let mut start = seed_offset;
         let mut end = seed_offset.saturating_add(u64::from(seed_len));
         let mut max_align = seed_align;
-        let mut members = Vec::with_capacity(8);
+        let mut members = Members::new();
         members.push((
             ByteRead::range_aligned(seed_offset, seed_len, seed_align),
             seed_placement,

@@ -71,7 +71,7 @@ impl IoScheduler {
         out: &mut Vec<T>,
         bind: impl Fn(PhysicalRead) -> T,
     ) -> usize {
-        if max == 0 || self.ready.len() == 0 {
+        if max == 0 || self.ready.len() == 0 || self.in_flight_reads() >= self.limits.concurrency {
             return 0;
         }
         let _callbacks = Callbacks::enter();
@@ -87,7 +87,7 @@ impl IoScheduler {
         let mut candidates = self.ready.candidates();
         let mut invalidated = BTreeSet::new();
         while out.len() - start_len < max && self.in_flight_reads() < self.limits.concurrency {
-            let Some((pass, (object, sub_idx))) = candidates.next() else {
+            let Some((pass, (object, sub_idx), membership)) = candidates.next() else {
                 break;
             };
             if invalidated.contains(&(object, sub_idx)) {
@@ -104,7 +104,21 @@ impl IoScheduler {
             // Count attempts, not just issued reads. A rejection can run
             // a synchronous callback that publishes replacement work.
             let mut after = None;
+            let mut attempted = None;
             for turn in 0..demand.seeds.len() {
+                // A page or a preceding host callback may predate the
+                // withdrawal and republication of this stripe. Never
+                // spend an earlier membership on the replacement.
+                if !demand
+                    .position
+                    .is_some_and(|p| p.contains(pass, membership))
+                {
+                    // A stale rank did not miss a slot release. In
+                    // particular, repricing a memory-blocked pioneer
+                    // must not wake the driver for its old ordinary rank.
+                    retry_capacity = false;
+                    break;
+                }
                 if out.len() - start_len >= max
                     || !shard.slots.available(&shard)
                     || self.in_flight_reads() >= self.limits.concurrency
@@ -130,7 +144,7 @@ impl IoScheduler {
                     break;
                 };
                 if turn == 0 {
-                    self.ready.attempted(pass, (object, sub_idx));
+                    attempted = Some(pass);
                 }
                 // Idle progress credit exists only to unblock a consumer.
                 // No future completion can make this hint fit the window.
@@ -152,7 +166,7 @@ impl IoScheduler {
                         None
                     };
                     let retry = metered && demand.entries[&offer.seed.key].has_retry();
-                    self.reconcile(&shard, sub_idx, &demand);
+                    self.reconcile_after_offer(&shard, sub_idx, &mut demand, attempted.take());
                     drop(demand);
                     let mut decision = if retry && required.is_none() {
                         Admission::Wait
@@ -265,7 +279,7 @@ impl IoScheduler {
                             Self::decline_hint(&mut demand, key, &mut rejected);
                         }
                         // An error can withdraw the very next candidate.
-                        self.reconcile(&shard, sub_idx, &demand);
+                        self.reconcile_after_offer(&shard, sub_idx, &mut demand, attempted.take());
                         drop(demand);
                         rejected.drain(Some(self));
                         demand = stripe.demand.lock();
@@ -288,7 +302,8 @@ impl IoScheduler {
                     }
                 }
             }
-            let pending = self.reconcile(&shard, sub_idx, &demand);
+            let pending =
+                self.reconcile_after_offer(&shard, sub_idx, &mut demand, attempted.take());
             drop(demand);
             drop(refund);
             if retry_capacity && pending {

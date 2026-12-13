@@ -148,7 +148,7 @@ impl IoScheduler {
                         );
                     }
                     if released {
-                        self.reconcile(&shard, stripe, &demand);
+                        self.reconcile(&shard, stripe, &mut demand);
                     }
 
                     settlement.driver_changed |= released;

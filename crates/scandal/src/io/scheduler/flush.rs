@@ -393,7 +393,7 @@ impl IoScheduler {
                     }
 
                     if dispatch_changed {
-                        settlement.driver_changed |= self.reconcile(shard, sub_idx, &demand);
+                        settlement.driver_changed |= self.reconcile(shard, sub_idx, &mut demand);
                     }
                 }
             }

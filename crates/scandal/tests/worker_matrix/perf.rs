@@ -3,6 +3,8 @@
 //! Keep the raw CSV for paired comparisons across revisions. Timings start before
 //! query binding and tree construction and include dispatch and materialization. Set SCANDAL_PERF_COPY=1 to include a growing row sink.
 //! Exclude host startup, oracle sorting and printing. No storage or SQL adapters.
+//! Direct here includes RowIdLeaf generation. See resident::resident_matrix for
+//! prebuilt Vortex inputs. Both time first production on a worker, before collection.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -28,6 +30,9 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
 use super::{Host, ID, LIMIT, MillionChildren, run_fixed};
+
+#[path = "perf/resident.rs"]
+mod resident;
 
 const GROUPS: usize = 256;
 const ROWS: u64 = 4096;
