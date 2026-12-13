@@ -119,7 +119,18 @@ impl Seeds {
             let Some(previous) = after else {
                 return Some((head, first));
             };
-            let (&next, &candidate) = self.index.range((Excluded(previous), end)).next()?;
+            // A memory wait on either side of the same blocked ticket
+            // must not open a fresh window or charge a later blocker.
+            let resume = match self.bypassed {
+                Some((ticket, _))
+                    if ticket <= previous
+                        && self.index.get(&ticket).is_some_and(|&key| !fits(key)) =>
+                {
+                    Included(ticket)
+                }
+                _ => Excluded(previous),
+            };
+            let (&next, &candidate) = self.index.range((resume, end)).next()?;
             if fits(candidate) {
                 return Some((next, candidate));
             }

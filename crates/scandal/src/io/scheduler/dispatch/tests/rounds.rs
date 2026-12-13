@@ -2,8 +2,8 @@
 use crate::budget::{HostMemoryAccountant, SegmentBudget};
 use crate::io::scheduler::tests::Host;
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoScheduler, IoScope, ObjectIdentity, ObjectSpec, Priority,
-    ReadBatch, ReadBatchBuilder, ReadTarget,
+    ByteRead, DeviceId, IoIntent, IoLimits, IoScheduler, IoScope, MemoryPlacement, ObjectIdentity,
+    ObjectSpec, Priority, ReadBatch, ReadBatchBuilder, ReadTarget,
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -224,18 +224,68 @@ fn a_frozen_turn_still_sees_a_sibling_after_priority_changes() {
 
 #[test]
 fn a_memory_wait_does_not_reset_the_byte_window_bypass_limit() {
+    for sizes in [&[1, 100, 50][..], &[1, 50, 100, 50], &[1, 50, 100, 50, 100]] {
+        let budget = SegmentBudget::new(100).with_host_io_reservation(true);
+        let _active = budget.try_force_acquire(60).unwrap();
+        let io = Arc::new(IoScheduler::new(IoLimits::new(100, 32), Some(budget)));
+        let obj = io.register(ObjectSpec::new(
+            ObjectIdentity::named("limit"),
+            32,
+            None,
+            None,
+        ));
+        let scope = io.scope();
+        let mut session = scope.session();
+        for (i, len) in sizes.iter().copied().chain([1; 20]).enumerate() {
+            let _ = session.submit_placed(
+                ReadTarget::new(obj, ByteRead::range(i as u64 * 128, len)),
+                IoIntent::Fetch(Priority::Demand),
+                if len == 100 {
+                    MemoryPlacement::Device(DeviceId(2))
+                } else {
+                    MemoryPlacement::Host
+                },
+            );
+        }
+        scope.flush(&mut session);
+        let mut reads = Vec::new();
+        let max = if sizes.len() == 5 { 1 } else { 32 };
+        while io.take_reads(max, &mut reads) != 0 {
+            assert!(reads.len() <= 9);
+        }
+        let n = reads.len();
+        assert!((2..=9).contains(&n));
+        assert_eq!(io.take_reads(32, &mut reads), 0);
+        for read in reads {
+            io.complete(read.id, Err(Arc::new(vortex_err!("finished"))));
+        }
+        // Draining the window lets the first device operation advance
+        // despite the earlier host-memory wait.
+        let mut next = Vec::new();
+        assert_eq!(io.take_reads(1, &mut next), 1);
+        assert_eq!(next[0].placement, MemoryPlacement::Device(DeviceId(2)));
+        assert_eq!(
+            next[0].read,
+            ByteRead::range(if sizes[1] == 100 { 128 } else { 256 }, 100)
+        );
+        io.complete(next[0].id, Err(Arc::new(vortex_err!("finished"))));
+    }
+}
+
+#[test]
+fn pure_memory_pressure_does_not_hide_work_beyond_the_byte_lookahead() {
     let budget = SegmentBudget::new(100).with_host_io_reservation(true);
     let _active = budget.try_force_acquire(60).unwrap();
     let io = Arc::new(IoScheduler::new(IoLimits::new(100, 32), Some(budget)));
     let obj = io.register(ObjectSpec::new(
-        ObjectIdentity::named("limit"),
+        ObjectIdentity::named("memory"),
         32,
         None,
         None,
     ));
     let scope = io.scope();
     let mut session = scope.session();
-    for (i, len) in [1, 100, 50].into_iter().chain([1; 20]).enumerate() {
+    for (i, len) in [50; 20].into_iter().chain([1]).enumerate() {
         let _ = session.submit(
             ReadTarget::new(obj, ByteRead::range(i as u64 * 128, len)),
             IoIntent::Fetch(Priority::Demand),
@@ -243,10 +293,7 @@ fn a_memory_wait_does_not_reset_the_byte_window_bypass_limit() {
     }
     scope.flush(&mut session);
     let mut reads = Vec::new();
-    let n = io.take_reads(32, &mut reads);
-    assert!((2..=9).contains(&n));
-    assert_eq!(io.take_reads(32, &mut reads), 0);
-    for read in reads {
-        io.complete(read.id, Err(Arc::new(vortex_err!("finished"))));
-    }
+    assert_eq!(io.take_reads(1, &mut reads), 1);
+    assert_eq!(reads[0].read, ByteRead::range(20 * 128, 1));
+    io.complete(reads[0].id, Err(Arc::new(vortex_err!("finished"))));
 }
