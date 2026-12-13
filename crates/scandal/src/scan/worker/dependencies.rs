@@ -44,7 +44,6 @@ impl Worker {
         for slot in &self.slots {
             match slot {
                 PipelineSlot::AwaitHead(_) => result.nested_count += 1,
-                PipelineSlot::PendingIo { .. } => result.read_batch_count += 1,
                 PipelineSlot::ReadyCompute { .. } => result.ready_compute_count += 1,
                 PipelineSlot::PendingEvidence { .. } => result.evidence_count += 1,
                 PipelineSlot::PendingKv { .. } => result.cache_count += 1,

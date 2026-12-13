@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Wake;
+use vortex_buffer::Alignment;
 use vortex_error::{VortexResult, vortex_err};
 
 #[test]
@@ -140,6 +141,98 @@ impl Wake for Retry {
         let batch = self.submit();
         *self.submitted.lock() = Some(batch);
     }
+}
+
+#[test]
+fn pricing_a_lone_hint_keeps_drivers_available_until_commit_or_replacement() {
+    let host = Arc::new(Host::default());
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(SegmentBudget::new(1024).with_accountant(host.clone())),
+    ));
+    let object = io.register(ObjectSpec::nvme("hint", Some(64)));
+    let scope = io.scope();
+    let mut session = scope.session();
+    let key = ReadTarget::new(object, ByteRead::range(0, 8));
+    let _ = session.submit(key, IoIntent::Prefetch);
+    scope.flush(&mut session);
+    let other = io.scope();
+    let driver = Arc::clone(&io);
+    let (tx, rx) = std::sync::mpsc::channel();
+    *host.on_grant.lock() = Some(Box::new(move || {
+        assert!(!driver.has_formable_io());
+        let needed = driver.needs_driver();
+        let parked = driver.driver_waiter();
+        let mut sibling = other.session();
+        let _ = sibling.submit(key.with_alignment(Alignment::new(8)), IoIntent::Announce);
+        other.flush(&mut sibling);
+        tx.send((needed, parked, other)).unwrap();
+    }));
+    assert_eq!(io.issue_reads(None, 1).len(), 0);
+    let (needed, parked, _sibling) = rx.try_recv().unwrap();
+    assert!(needed);
+    assert!(parked.has_advanced());
+    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+    assert_eq!(read.read.alignment(), Alignment::new(8));
+    drop(ack);
+    assert!(!io.needs_driver());
+    assert_eq!(host.charged.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn another_driver_can_retire_after_the_last_hint_leaves_the_queue() {
+    for decline in [false, true] {
+        let limits = IoLimits::new(if decline { 1 } else { 64 }, 1);
+        let io = Arc::new(IoScheduler::new(limits, None));
+        let object = io.register(ObjectSpec::nvme("hint", Some(64)));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let _ = session.submit(
+            ReadTarget::new(object, ByteRead::range(0, 8)),
+            IoIntent::Prefetch,
+        );
+        scope.flush(&mut session);
+        let parked = io.driver_waiter();
+        assert!(io.needs_driver());
+        let reads = io.issue_reads(None, 1);
+        assert_eq!(reads.len(), usize::from(!decline));
+        // No subscriber exists to wake the parked host. A successful
+        // transfer belongs entirely to this driver until acknowledgement.
+        assert!(!io.needs_driver());
+        assert!(parked.has_advanced());
+        drop(reads);
+        assert_eq!(io.in_flight_reads(), 0);
+    }
+}
+
+#[test]
+fn session_pricing_cannot_hide_another_sessions_required_refusal() {
+    let host = Arc::new(Limited::default());
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(SegmentBudget::new(1024).with_accountant(host.clone())),
+    ));
+    let key = ReadTarget::new(
+        io.register(ObjectSpec::nvme("shared", None)),
+        ByteRead::range(0, 64),
+    );
+    let hint = io.scope().speculative_child();
+    let mut a = hint.session();
+    let _ = a.submit(key, IoIntent::Fetch(Priority::Demand));
+    hint.flush(&mut a);
+    let required = io.scope();
+    let mut b = required.session();
+    let _ = b.submit(key, IoIntent::Fetch(Priority::Demand));
+    required.flush(&mut b);
+    let driver = io.driver_waiter();
+    assert_eq!(io.issue_reads(Some(a.id()), 1).len(), 0);
+    // Pricing may remove the seed while the global driver registers.
+    // A filtered drain must leave it visible or signal the handoff.
+    assert!(host.0.load(Ordering::Relaxed) == 0 || driver.has_advanced());
+    assert_eq!(io.issue_reads(None, 1).len(), 0);
+    let mut done = Vec::new();
+    assert_eq!(b.poll_completions(&mut done), 1);
+    assert!(done[0].result.is_err());
 }
 
 #[test]

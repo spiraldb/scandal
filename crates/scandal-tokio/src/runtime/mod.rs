@@ -2,6 +2,7 @@
 //! [`S3FifoCache`], and multi-table [`RuntimeIoRouter`] / [`SharedIoPump`] across concurrent scans.
 
 mod block_cache;
+mod blocks;
 mod builder;
 mod local;
 mod namespace;
@@ -34,10 +35,11 @@ use scandal::kernel::ObjectLatencyProfile;
 use scandal::plan::Plan;
 use scandal::scan::{OrderMode, Scan, ScanBuilder};
 
+pub use self::blocks::RuntimeBlockCache;
 pub use self::builder::ScanRuntimeBuilder;
 pub use self::local::LocalFileSnapshot;
 pub use self::namespace::StoreNamespace;
-pub use self::router::{RuntimeBlockCache, RuntimeBlockKey, RuntimeIoRouter};
+pub use self::router::{RuntimeBlockKey, RuntimeIoRouter};
 
 /// Default process-wide `SegmentBudget` capacity when none is specified (`256 MiB`).
 pub const DEFAULT_RUNTIME_BUDGET_BYTES: usize = 256 * 1024 * 1024;
@@ -545,7 +547,7 @@ impl ScanRuntime {
         lease
     }
 
-    /// Returns the bytes reclaimed from the runtime's block cache.
+    /// Returns the index weight removed. Live aliases keep their allocation grants.
     /// Active scan scopes own their retained segments independently.
     pub fn clear_caches(&self) -> usize {
         self.block_cache

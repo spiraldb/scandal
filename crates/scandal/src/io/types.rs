@@ -1,10 +1,12 @@
 //! Sans-IO request, priority, coalescing, and completion types (`R4`, `R12`, `R19`).
 
+use std::error::Error;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
-use vortex_error::SharedVortexResult;
+use vortex_error::{SharedVortexResult, VortexError};
 
 use super::object::{ObjectId, ObjectIdentity};
 
@@ -156,6 +158,36 @@ impl ByteRead {
         Self::Suffix { len }
     }
 
+    /// File coordinates of a complete response, clipped to the known
+    /// extent. An unresolved suffix has no absolute cache address.
+    #[must_use]
+    pub fn response_range(self, extent: Option<u64>) -> Option<Range<u64>> {
+        match self {
+            Self::Range { offset, len, .. } => {
+                let end = offset
+                    .saturating_add(u64::from(len))
+                    .min(extent.unwrap_or(u64::MAX));
+                Some(offset.min(end)..end)
+            }
+            Self::Suffix { len } => extent.map(|end| end.saturating_sub(u64::from(len))..end),
+        }
+    }
+
+    /// Positional reads may supply a prefix covering only some of the
+    /// coalesced members. A suffix must end exactly at the reported EOF.
+    pub(crate) fn accepts(self, len: usize, extent: Option<u64>) -> bool {
+        if len > self.len() || extent == Some(u64::MAX) {
+            return false;
+        }
+        self.response_range(extent).is_none_or(|range| {
+            let expected = range.end - range.start;
+            match self {
+                Self::Range { .. } => len as u64 <= expected,
+                Self::Suffix { .. } => len as u64 == expected,
+            }
+        })
+    }
+
     /// Resolve a suffix against one snapshot of the physical extent. Callers
     /// must use that same snapshot to choose a stripe and its demand key.
     pub(crate) fn resolve_suffix(self, object_len: Option<u64>) -> Self {
@@ -183,6 +215,16 @@ impl ByteRead {
                 alignment,
             },
             Self::Suffix { len } => Self::Suffix { len },
+        }
+    }
+
+    /// A successful short prefix can still supply an entire member.
+    pub(super) fn covers(self, member: Self, bytes: usize) -> bool {
+        match (self, member) {
+            (Self::Range { offset: start, .. }, Self::Range { offset, len, .. }) => offset
+                .checked_sub(start)
+                .is_some_and(|at| at.saturating_add(u64::from(len)) <= bytes as u64),
+            _ => self == member,
         }
     }
 
@@ -456,7 +498,47 @@ pub struct ReadResult {
     pub object_len: Option<u64>,
 }
 
+/// A conflicting extent describes a different object. Narrowing the
+/// request cannot make it a valid response for this registration.
+#[derive(Debug)]
+struct ExtentConflict;
+
+impl std::fmt::Display for ExtentConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("conflicting length for registered object")
+    }
+}
+impl Error for ExtentConflict {}
+
 impl ReadResult {
+    /// Check the actual pointer before accepting an extent or seeding a cache.
+    #[must_use]
+    pub fn aligned_host(&self, read: ByteRead) -> bool {
+        self.bytes
+            .as_host_opt()
+            .is_some_and(|buf| buf.is_empty() || read.alignment().is_ptr_aligned(buf.as_ptr()))
+    }
+
+    /// Compare the response with an established object extent before
+    /// publishing a view or interpreting a failed expansion as a miss.
+    pub fn check_extent(&self, known: Option<u64>) -> SharedVortexResult<()> {
+        if let (Some(expected), Some(actual)) = (known, self.object_len)
+            && expected != actual
+        {
+            return Err(std::sync::Arc::new(VortexError::external(ExtentConflict)));
+        }
+        Ok(())
+    }
+
+    /// Only failures specific to a wider physical read can be retried
+    /// by reducing it to the original required range.
+    #[must_use]
+    pub fn conflicts(error: &VortexError) -> bool {
+        error
+            .source()
+            .is_some_and(|source| source.is::<ExtentConflict>())
+    }
+
     /// Wraps a completed `BufferHandle` with optional discovered `object_len`.
     #[must_use]
     pub const fn new(bytes: BufferHandle, object_len: Option<u64>) -> Self {

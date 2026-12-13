@@ -16,10 +16,53 @@ use crate::io::scheduler::{IoScheduler, ObjectShard};
 use crate::io::types::{ByteRead, IoIntent, IoLimits, Priority, ReadResult, ReadTarget};
 
 #[test]
+fn unregister_retires_the_last_subscriber_after_physical_removal() {
+    let io = Arc::new(IoScheduler::default());
+    let object = io.register(ObjectSpec::nvme("removed", Some(8)));
+    let scope = io.scope();
+    let mut session = scope.session();
+    let _ = session.submit(
+        ReadTarget::new(object, ByteRead::range(0, 8)),
+        IoIntent::Fetch(Priority::Demand),
+    );
+    scope.flush(&mut session);
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(1, &mut reads), 1);
+    // Completion owns the transport outside the stripe. Retirement can
+    // still own the subscriber after that transport has been refunded.
+    let shard = io.shard(object).expect("registered");
+    let group = shard
+        .sub_shards
+        .iter()
+        .find_map(|stripe| {
+            stripe
+                .demand
+                .lock()
+                .in_flight
+                .drain()
+                .next()
+                .map(|(_, group)| group)
+        })
+        .expect("issued group");
+    drop(group.reservation.acknowledge(&io, Some(&shard)));
+    assert_eq!(io.in_flight_reads(), 0);
+    let parked = io.driver_waiter();
+    assert!(io.needs_driver());
+    assert!(io.unregister(object));
+    assert!(!io.needs_driver());
+    assert!(parked.has_advanced());
+    let mut done = Vec::new();
+    assert_eq!(session.poll_completions(&mut done), 1);
+    assert!(done[0].result.is_err());
+}
+
+#[test]
 fn cache_grant_rechecks_registration_and_new_waiters() {
     for unregister in [false, true] {
         let host = Arc::new(Host::default());
-        let budget = SegmentBudget::new(1024).with_accountant(Arc::clone(&host) as _);
+        // The 64-byte slab exceeds the cache item limit. A detached
+        // 8-byte member creates a real second allocation and callback.
+        let budget = SegmentBudget::new(100).with_accountant(Arc::clone(&host) as _);
         let scheduler = Arc::new(IoScheduler::new(
             IoLimits::unlimited(),
             Some(budget.clone()),
@@ -27,9 +70,10 @@ fn cache_grant_rechecks_registration_and_new_waiters() {
         let object = scheduler.register(ObjectSpec::nvme("grant", Some(64)));
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let target = ReadTarget::new(object, ByteRead::range(0, 64));
+        let target = ReadTarget::new(object, ByteRead::range(0, 8));
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch_retained(target, true);
+        builder.add_fetch(ReadTarget::new(object, ByteRead::range(8, 56)));
         let original = scope.submit_batch(&mut session, builder, Priority::Demand);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
@@ -57,16 +101,31 @@ fn cache_grant_rechecks_registration_and_new_waiters() {
         scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
         assert!(host.on_grant.lock().is_none());
         assert!(matches!(original.poll(), ReadBatchStep::Ready(Err(_))));
-        assert_eq!(scheduler.take_reads(1, &mut Vec::new()), 0);
+        assert_eq!(budget.total_bytes(), 0);
+        let mut replacements = Vec::new();
+        assert_eq!(
+            scheduler.take_reads(1, &mut replacements),
+            usize::from(!unregister)
+        );
         assert_eq!(scheduler.admission().retained_bytes, 0);
-        assert!(scheduler.cached_stripes.lock().is_empty());
-        assert_eq!(budget.external_cached_bytes(), 0);
-        assert_eq!(host.charged.load(Ordering::Relaxed), 0);
+        assert!(scheduler.retained.is_empty());
         if !unregister {
+            assert_eq!(replacements[0].read, target.read);
+            scheduler.complete(
+                replacements[0].id,
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::full(7, 8)),
+                    None,
+                )),
+            );
+            assert_eq!(budget.resident_bytes(), 8);
+            assert_eq!(host.charged.load(Ordering::Relaxed), 8);
             let mut done = Vec::new();
             assert_eq!(late.lock().poll_completions(&mut done), 1);
             assert!(done[0].result.is_ok());
         }
+        assert_eq!(budget.total_bytes(), 0);
+        assert_eq!(host.charged.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -185,7 +244,7 @@ fn sparse_retained_delivery_outlives_the_slab_without_pinning_it() {
         drop(scope);
         assert_eq!(budget.external_cached_bytes(), 0);
         assert_eq!(scheduler.admission().retained_bytes, 0);
-        assert!(scheduler.cached_stripes.lock().is_empty());
+        assert!(scheduler.retained.is_empty());
         assert!(!(start..start + 64).contains(&retained.as_host().as_ptr().addr()));
         assert_eq!(retained.as_host().as_slice(), vec![5; size as usize]);
     }

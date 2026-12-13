@@ -56,6 +56,7 @@ use vortex_layout::{LayoutId, LayoutRef, LayoutStrategy, initialize as init_layo
 use vortex_scan::initialize as init_scan;
 use vortex_session::VortexSession;
 
+use scandal::budget::SegmentBudget;
 use scandal::compile::Blueprint;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
@@ -528,6 +529,62 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
             scan_gets, 0,
             "tail-preloaded scan must issue 0 additional GETs"
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn reserved_footer_reads_release_each_extent_before_the_next_one() -> VortexResult<()> {
+    vx_block_on(|handle| async {
+        let session = make_vortex_session().with_handle(handle);
+        let column = PrimitiveArray::from_iter(0..2048_i64).into_array();
+        let st = StructArray::from_fields(&[("id", column)])?.into_array();
+        let mut buf = ByteBufferMut::empty();
+        session
+            .write_options()
+            .disable_editions()
+            .write(&mut buf, st.to_array_stream())
+            .await?;
+        let file = buf.freeze();
+        let len = file.len() as u64;
+        for initial in [512, file.len() as u32] {
+            let budget = SegmentBudget::new(file.len());
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));
+            let id = scheduler.register(ObjectSpec::nvme("file", Some(len)));
+            let scope = scheduler.scope();
+            let mut sess = scope.session();
+            let session_id = sess.id();
+            let mut io = IoCx::new(&scope, &mut sess);
+            let mut open = Box::pin(crate::open_footer_sans_io(
+                id,
+                Some(len),
+                Some(initial),
+                &session,
+                &mut io,
+            ));
+            let mut reads = 0;
+            let (footer, preloaded) = poll_fn(|cx| {
+                if let Poll::Ready(result) = open.as_mut().poll(cx) {
+                    return Poll::Ready(result);
+                }
+                assert_eq!(budget.total_bytes(), 0, "a previous extent is still pinned");
+                let (read, ack) = scheduler
+                    .issue_reads(Some(session_id), 1)
+                    .next()
+                    .expect("footer request");
+                reads += 1;
+                assert!(reads <= 2);
+                assert_eq!(budget.total_bytes(), read.read.len());
+                ack.complete(slice_in_memory_read(&file, len, &read.read));
+                Poll::Pending
+            })
+            .await?;
+            assert_eq!(reads, if initial == 512 { 2 } else { 1 });
+            assert_eq!(footer.layout().row_count(), 2048);
+            assert!(!footer.segment_map().is_empty());
+            assert!(preloaded.is_empty());
+            assert_eq!(budget.total_bytes(), 0);
+        }
         Ok(())
     })
 }

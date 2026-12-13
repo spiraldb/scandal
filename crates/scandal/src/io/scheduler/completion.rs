@@ -1,7 +1,9 @@
 //! Physical read completion (`IoScheduler::complete`), Detach-on-Retain slicing, and scope cleanup.
 
+use crate::sync::Callbacks;
+use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use smallvec::{SmallVec, smallvec};
 use vortex_array::buffer::BufferHandle;
@@ -27,9 +29,11 @@ use super::{IoScheduler, ObjectShard};
 /// A cached member charged by its own size must own its backing allocation.
 /// A delivery paid for by the whole slab can share it until consumed.
 enum SliceUse {
+    Detached(BufferHandle),
     Transient,
     Retained,
     Independent,
+    Shared,
 }
 
 impl IoScheduler {
@@ -81,17 +85,19 @@ impl IoScheduler {
 
     // Removal is the exactly-once boundary, including a duplicate completion
     // after a cancellation acknowledgement. Never wake a driver under this lock.
-    fn complete_retired(&self, id: PhysicalReadId) {
+    fn complete_retired(&self, id: PhysicalReadId, result: SharedVortexResult<ReadResult>) {
         let reservation = self.retired_reads.lock().remove(&id);
-        if let Some(reservation) = reservation {
-            let owner = reservation.release(self);
-            self.wake_after_release(owner, None);
-        }
+        let _ack = reservation.map(|r| r.acknowledge(self, None));
+        let _ = Callbacks::invoke(|| drop(result));
     }
 
     // Only the current generation can have dispatchable seeds. A release
     // racing unregister can find its replacement even on the live group path.
-    fn wake_after_release(&self, owner: Option<ObjectId>, live: Option<&Arc<ObjectShard>>) {
+    pub(super) fn wake_after_release(
+        &self,
+        owner: Option<ObjectId>,
+        live: Option<&Arc<ObjectShard>>,
+    ) {
         let replacement;
         let shard = match owner {
             Some(id) if live.is_some_and(|shard| shard.id == id) => live,
@@ -111,7 +117,7 @@ impl IoScheduler {
                 self.revisit(shard, index);
             }
         }
-        if self.may_have_waiting_demand(1) {
+        if self.has_live_io() || self.has_formable_io() {
             self.notify_driver();
         }
     }
@@ -120,52 +126,82 @@ impl IoScheduler {
     /// (`slice_len * 4 < parent_len`, `R4`, `S9`) when retaining into `EntryState::Held` and
     /// delivering completions in batched per-session calls (`R12`, `S2`).
     pub fn complete(&self, id: PhysicalReadId, result: SharedVortexResult<ReadResult>) {
+        self.complete_measured(id, result);
+    }
+
+    pub(crate) fn complete_measured(
+        &self,
+        id: PhysicalReadId,
+        result: SharedVortexResult<ReadResult>,
+    ) -> usize {
         let object_id = id.object();
         let read_seq = id.read_seq();
         let sub_idx = (read_seq as usize) & (super::NUM_SUB_SHARDS - 1);
 
         // Keep `has_pending_io()` true across slicing + completion delivery so no concurrent
         // worker observes `in_flight_reads == 0` before its batch/inbox waiter has been woken.
-        struct CompletingGuard<'a>(&'a AtomicUsize);
-        impl Drop for CompletingGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        self.forming_reads.0.fetch_add(1, Ordering::AcqRel);
-        let _completing = CompletingGuard(&self.forming_reads.0);
+        let _callbacks = Callbacks::enter();
+        let _activity = self.activity();
 
         let Some(shard) = self.shard(object_id) else {
-            self.complete_retired(id);
-            return;
+            self.complete_retired(id, result);
+            return 0;
         };
 
         let stripe = &shard.sub_shards[sub_idx];
-        let len = result.as_ref().map_or(0, |read| read.bytes.len());
-        let (group, interest, conflict, short_suffix) = {
+        // Measuring a device buffer invokes host code.
+        let measured = result
+            .as_ref()
+            .map_or(Some(0), |read| Callbacks::invoke(|| read.bytes.len()));
+        let len = measured.unwrap_or_default();
+        let device_result = result.as_ref().ok().map(|read| read.bytes.is_on_device());
+        let (group, interest, conflict, invalid) = {
             let mut demand = stripe.demand.lock();
             let Some(group) = demand.in_flight.remove(&read_seq) else {
-                if demand.retired {
-                    drop(demand);
-                    self.complete_retired(id);
-                }
-                return;
+                drop(demand);
+                self.complete_retired(id, result);
+                return 0;
             };
-            let conflict = result
-                .as_ref()
-                .ok()
-                .and_then(|r| r.object_len)
-                .is_some_and(|len| !shard.accept_length(len));
+            let mismatch = device_result == Some(group.placement.is_host());
+            // An invalid response cannot establish a file extent.
+            let supplied = result.as_ref().ok().and_then(|r| r.object_len);
+            let valid = |extent| group.physical_read.accepts(len, extent);
+            let mut conflict = match &result {
+                Ok(read) => read.check_extent(shard.object_len()).is_err(),
+                Err(error) => ReadResult::conflicts(error),
+            };
+            let invalid = if measured.is_none() {
+                Some(vortex_err!("device measurement failed"))
+            } else if mismatch {
+                Some(vortex_err!(
+                    "host returned a buffer on the wrong memory placement"
+                ))
+            } else if self.requires_in_place(group.placement)
+                && group.placement.is_host()
+                && result
+                    .as_ref()
+                    .is_ok_and(|read| !read.aligned_host(group.physical_read))
+            {
+                Some(vortex_err!("host violated the issued read alignment"))
+            } else if !valid(supplied) {
+                Some(vortex_err!("invalid response extent for {:?}", object_id))
+            } else if supplied.is_some_and(|size| !shard.accept_length(size)) {
+                conflict = true;
+                Some(vortex_err!(
+                    "conflicting length for registered object {:?}",
+                    object_id
+                ))
+            } else {
+                None
+            };
             let extent = shard.object_len();
-            let short_suffix = matches!(group.physical_read, ByteRead::Suffix { .. })
-                && extent.is_some_and(|total| {
-                    (len as u64) < total.min(group.physical_read.len() as u64)
-                });
-            let interest = result.as_ref().ok().and_then(|_| {
+            let invalid = invalid.or_else(|| {
+                (!valid(extent)).then(|| vortex_err!("invalid response extent for {:?}", object_id))
+            });
+            let interest = result.as_ref().ok().and_then(|read| {
                 // A short range can fail a required member. No cache transaction
                 // may refund the grant before settlement of such failures.
-                if conflict
-                    || short_suffix
+                if invalid.is_some()
                     || (matches!(group.physical_read, ByteRead::Range { .. })
                         && len < group.physical_read.len())
                 {
@@ -179,74 +215,79 @@ impl IoScheduler {
                 }
                 // The same extent must govern validation, stripe and cache
                 // identity even if a sibling publishes a length concurrently.
-                Interest::snapshot(&group, &demand, len, extent)
+                let paid = group.placement.is_host() && self.requires_in_place(group.placement);
+                Interest::snapshot(&group, &demand, len, extent, paid.then_some(read))
             });
-            (group, interest, conflict, short_suffix)
+            (group, interest, conflict, invalid)
         };
-        let result = if conflict {
-            Err(Arc::new(vortex_err!(
-                "conflicting length for registered object {:?}",
-                object_id
-            )))
-        } else if short_suffix && result.is_ok() {
-            Err(Arc::new(vortex_err!(
-                "short suffix for registered object {:?}",
-                object_id
-            )))
-        } else {
-            result
-        };
-
-        // A synchronous budget callback may unregister, withdraw, or join.
-        // Keep every member visible as InFlight until we take the sinks below.
-        // Refund for cache admission on success. On a transport failure,
-        // retire the wave first so a budget wake cannot dispatch its siblings.
-        let mut reservation = Some(group.reservation);
-        let owner = reservation
-            .take_if(|_| interest.is_some() && result.is_ok())
-            .and_then(|r| r.release(self));
-        let mut retention = match (interest, &result) {
-            (Some(interest), Ok(read)) => {
-                Some(interest.acquire(self, group.physical_read, &group.members, &read.bytes))
+        let mut ack = group.reservation.acknowledge(self, Some(&shard));
+        // A rejected or imported payload can re-enter from its destructor.
+        // Keep it until the failed sinks and siblings have been retired.
+        let mut retired = None;
+        let mut result = match (result, invalid) {
+            (Ok(read), Some(error)) => {
+                retired = Some(read);
+                Err(Arc::new(error))
             }
+            (result, _) => result,
+        };
+        let publication = result
+            .as_mut()
+            .ok()
+            .and_then(|read| ack.publish_host(read, group.physical_read.alignment(), &mut retired));
+        let mut retention = match (interest, &result) {
+            (Some(interest), Ok(read)) => Some(interest.acquire(
+                self,
+                group.physical_read,
+                &group.members,
+                &read.bytes,
+                publication.is_some(),
+            )),
             _ => None,
         };
-        let mut deliveries = Deliveries::default();
+        let mut deliveries = Deliveries::new(publication.is_some());
+        let mut superseded = super::demand::DeferredCacheDrops::default();
         {
-            let mut demand = stripe.demand.lock();
+            let mut demand = self.retained.edit(
+                &shard,
+                sub_idx,
+                stripe.demand.lock(),
+                &mut superseded,
+                self.budget(),
+            );
             if demand.retired {
                 drop(demand);
                 drop(retention);
-                self.wake_after_release(
-                    owner.or_else(|| reservation.and_then(|r| r.release(self))),
-                    Some(&shard),
-                );
-                return;
+                let _ = Callbacks::invoke(|| drop((retired, result)));
+                return 0;
             }
-            let had_cache = demand.has_host_cache();
-            for (index, key) in group.members.into_iter().enumerate() {
+
+            // Recheck the complete set after unlocked cache admission.
+            // Publishing even a compatible sibling can pin the full slab
+            // while the same batch waits for a stronger late subscriber.
+            let retry = publication.is_some()
+                && result.as_ref().is_ok_and(|read| {
+                    Deliveries::needs_reissue(&demand, group.physical_read, &group.members, read)
+                });
+            let mut cache = retention.as_mut().filter(|_| !retry);
+            for (index, &key) in group.members.iter().enumerate() {
                 let Some(mut entry) = demand.entries.remove(&key) else {
                     continue;
                 };
-                // A failure in extra bytes must not fail required work.
-                // Keep the original sinks and acquire fresh credit through
-                // ordinary dispatch. Without a range index entry this seed
-                // must run alone, so its next result is terminal.
-                if !conflict
-                    && group.speculative_span
-                    && let Some(priority) = deliveries.isolate_required(
-                        group.physical_read,
-                        result.is_ok().then_some(len),
-                        key,
-                        &mut entry,
-                    )
-                {
+                if let Some(priority) = deliveries.select(
+                    group.physical_read,
+                    key,
+                    &mut entry,
+                    result.as_ref().ok().map(|read| (len, read)),
+                    retry,
+                    group.speculative_span && !conflict,
+                ) {
                     let previous = entry.reopen(Some(demand.seeds.insert(key, priority)));
                     debug_assert!(matches!(previous, EntryState::InFlight));
                     demand.entries.insert(key, entry);
                     continue;
                 }
-                if let Some(cache) = &mut retention {
+                if let Some(cache) = &mut cache {
                     entry.commit_retention();
                     cache.observe(key.0, &entry);
                 }
@@ -256,28 +297,42 @@ impl IoScheduler {
                         .retainers
                         .retain(|r| !fetches.iter().any(|fetch| r.consumed_by(fetch.scope_id)));
                 }
-                let held = retention
+                let held = cache
                     .as_mut()
-                    .is_some_and(|cache| cache.publish_member(self, index, key, &mut entry));
+                    .is_some_and(|cache| cache.publish_member(index, &mut entry, &mut ack));
                 if !fetches.is_empty() {
                     deliveries.push(key.0, &entry, fetches);
                 }
                 if held {
-                    demand.held_host_count += usize::from(key.1.is_host());
+                    if key.1.is_host()
+                        && let EntryState::Held { buffer, .. } = &entry.state
+                    {
+                        demand.retained += buffer.len();
+                    }
                     demand.entries.insert(key, entry);
                 }
             }
-            if let Some(cache) = &mut retention {
-                cache.publish_slab(self, &mut demand);
+            if let Some(cache) = cache {
+                cache.publish_slab(self, &mut demand, &mut superseded);
             }
-            self.cache_transition(&shard, sub_idx, had_cache, demand.has_host_cache());
+
             self.reconcile(&shard, sub_idx, &demand);
         }
-        let settlement = deliveries.settle(group.physical_read, result);
-        let owner = owner.or_else(|| reservation.and_then(|r| r.release(self)));
+        // No provisional cache grant may compete with required fan-out.
         drop(retention);
+        drop(superseded);
+        let settlement = deliveries.settle(self, group.physical_read, len, result);
+        let _ = Callbacks::invoke(|| drop(retired));
+        drop(ack);
+        // A synchronous wake can immediately consume the final alias.
+        // Bridge the transition with runnable interest, so no producer
+        // copy survives into the consumer's wake.
+        let _handoff = publication
+            .as_ref()
+            .and_then(|_| self.budget()?.consumer_turn());
+        drop(publication);
         settlement.notify(Some(self));
-        self.wake_after_release(owner, Some(&shard));
+        len
     }
 
     pub(in crate::io) fn drop_scope(
@@ -300,56 +355,125 @@ impl IoScheduler {
             };
             for index in stripes {
                 let sub = &shard.sub_shards[index];
-                let mut demand = sub.demand.lock();
-                let had_cache = demand.has_host_cache();
+                let mut demand = self.retained.edit(
+                    &shard,
+                    index,
+                    sub.demand.lock(),
+                    &mut settlement.deferred,
+                    self.budget(),
+                );
+
                 let keys: SmallVec<[DemandKey; 1]> = match exact {
                     Some(key) => smallvec![key],
                     None => demand.entries.keys().copied().collect(),
                 };
-                let mut dropped_held_bytes = 0usize;
                 for key in keys {
-                    let (changed, freed_host, lost_consumers) =
+                    let (changed, lost_consumers) =
                         Self::withdraw(&mut demand, key, &mut settlement.deferred, |entry| {
                             entry.remove_scope(scope_id, &mut settlement.cancelled)
                         });
                     settlement.orphaned |= lost_consumers;
                     settlement.driver_changed |= changed;
-                    if freed_host > 0 {
-                        dropped_held_bytes = dropped_held_bytes.saturating_add(freed_host);
-                    }
                 }
                 self.reconcile(&shard, index, &demand);
-                if dropped_held_bytes > 0 {
-                    self.held_host_bytes
-                        .0
-                        .fetch_sub(dropped_held_bytes, Ordering::Relaxed);
-                }
                 settlement.driver_changed |=
                     self.withdraw_slabs(&mut demand, scope_id, None, &mut settlement.deferred);
-                self.cache_transition(&shard, index, had_cache, demand.has_host_cache());
             }
         }
     }
 
+    /// Required metered reads are admitted for their final alignment.
+    /// A compatible pointer needs only a stronger view, never a new grant.
     pub(super) fn aligned_handle(
-        buffer: BufferHandle,
+        &self,
+        buffer: &BufferHandle,
         alignment: Alignment,
     ) -> SharedVortexResult<BufferHandle> {
-        if buffer.is_aligned_to(alignment) {
-            Ok(buffer)
-        } else {
-            buffer.ensure_aligned(alignment).map_err(Arc::new)
+        if let Some(host) = buffer.as_host_opt() {
+            if host.alignment() >= alignment {
+                return Ok(buffer.clone());
+            }
+            if alignment.is_ptr_aligned(host.as_ptr()) {
+                return Ok(BufferHandle::new_host(
+                    host.clone().ensure_aligned(alignment),
+                ));
+            }
+            if self.budget().is_some_and(|b| b.accountant().is_some()) {
+                return Err(Arc::new(vortex_err!(
+                    "host read does not satisfy requested alignment"
+                )));
+            }
+            return self.delivery_slice(buffer, 0..host.len(), alignment, false);
         }
+        Callbacks::invoke(|| {
+            if buffer.is_aligned_to(alignment) {
+                Ok(buffer.clone())
+            } else {
+                buffer.clone().ensure_aligned(alignment).map_err(Arc::new)
+            }
+        })
+        .unwrap_or_else(|| Err(Arc::new(vortex_err!("device alignment failed"))))
+    }
+
+    pub(super) fn delivery_slice(
+        &self,
+        parent: &BufferHandle,
+        range: Range<usize>,
+        alignment: Alignment,
+        retain: bool,
+    ) -> SharedVortexResult<BufferHandle> {
+        let host = parent.as_host();
+        if range.is_empty() {
+            return Ok(BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                [],
+                alignment,
+            )));
+        }
+        let Some(budget) = self.budget().filter(|b| b.reserves_host_io()) else {
+            return Ok(BufferHandle::new_host(DetachPolicy::slice_host(
+                host, range, alignment, retain,
+            )));
+        };
+        let bytes = &host.as_slice()[range];
+        let grant = if host.alignment() < alignment || !alignment.is_ptr_aligned(bytes.as_ptr()) {
+            // Only revocable views are optional under a hard ceiling.
+            // An exported copy could strand a different in-flight read.
+            if budget.accountant().is_some() {
+                return Err(Arc::new(vortex_err!("optional alignment declined")));
+            }
+            Some(
+                budget
+                    .try_reserve_cached_external(bytes.len())
+                    .ok_or_else(|| Arc::new(vortex_err!("optional alignment declined")))?,
+            )
+        } else if retain
+            && budget.accountant().is_none()
+            && DetachPolicy::should_detach(bytes.len(), host.len())
+        {
+            budget.try_reserve_cached_external(bytes.len())
+        } else {
+            None
+        };
+        let buffer = if let Some(permit) = grant {
+            permit.attach(ByteBuffer::copy_from_aligned(bytes, alignment))
+        } else {
+            host.slice_ref_with_alignment(bytes, alignment)
+        };
+        Ok(BufferHandle::new_host(buffer))
     }
 
     fn slice_member(
+        &self,
         parent: &BufferHandle,
+        parent_len: usize,
         phys_read: ByteRead,
         member: ByteRead,
         alignment: Alignment,
         usage: SliceUse,
     ) -> SharedVortexResult<BufferHandle> {
-        let parent_len = parent.len();
+        if let SliceUse::Detached(buffer) = usage {
+            return Ok(buffer);
+        }
         let range = match (phys_read, member) {
             (
                 ByteRead::Range {
@@ -385,20 +509,45 @@ impl IoScheduler {
                 )));
             }
         };
-        if let Some(host) = parent.as_host_opt() {
-            let buffer = if matches!(usage, SliceUse::Independent) && range.len() < parent_len {
-                ByteBuffer::copy_from_aligned(&host.as_slice()[range], alignment)
-            } else {
-                DetachPolicy::slice_host(
-                    host,
-                    range,
-                    alignment,
-                    matches!(usage, SliceUse::Retained),
-                )
-            };
-            Ok(BufferHandle::new_host(buffer))
-        } else {
-            Ok(parent.slice(range))
+        if parent.is_on_device() {
+            if range.len() == parent_len {
+                return Ok(parent.clone());
+            }
+            return Callbacks::invoke(|| parent.slice(range))
+                .ok_or_else(|| Arc::new(vortex_err!("device slice failed")));
         }
+        if matches!(usage, SliceUse::Shared) {
+            let bytes = parent.as_host();
+            let sub = &bytes.as_slice()[range];
+            if !alignment.is_ptr_aligned(sub.as_ptr()) {
+                return Err(Arc::new(vortex_err!("retained slice needs realignment")));
+            }
+            return Ok(BufferHandle::new_host(
+                bytes.slice_ref_with_alignment(sub, alignment),
+            ));
+        }
+        if !matches!(usage, SliceUse::Independent) {
+            // Preserve the natural view first. The live waiters decide
+            // whether a stronger alignment still warrants a copy.
+            let alignment = match parent.as_host_opt() {
+                Some(host)
+                    if host.alignment() < alignment
+                        || !alignment.is_ptr_aligned(host.as_slice()[range.clone()].as_ptr()) =>
+                {
+                    Alignment::new(1)
+                }
+                _ => alignment,
+            };
+            return self.delivery_slice(
+                parent,
+                range,
+                alignment,
+                matches!(usage, SliceUse::Retained),
+            );
+        }
+        // Independent cache members have acquired a dedicated grant.
+        let host = parent.as_host();
+        let buffer = ByteBuffer::copy_from_aligned(&host.as_slice()[range], alignment);
+        Ok(BufferHandle::new_host(buffer))
     }
 }

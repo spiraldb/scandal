@@ -12,7 +12,7 @@ impl Worker {
         deletes: Arc<dyn DeleteSource>,
         live_rows: RowSet,
     ) -> NodeTask<RowSet> {
-        NodeTask::new_in_scope(
+        NodeTask::for_worker(
             deletes,
             live_rows,
             Arc::new(self.shared.io_scope.child()),
@@ -47,7 +47,7 @@ impl Worker {
         lazy: Arc<dyn LazyNode>,
         speculative: bool,
     ) -> NodeTask<Arc<Plan>> {
-        NodeTask::new_in_scope(
+        NodeTask::for_worker(
             lazy,
             self.planner.request.keep_opened.clone(),
             if speculative {
@@ -86,7 +86,7 @@ impl Worker {
         if !self.is_lazy_root(&lazy) {
             request = request.after_file_expansion();
         }
-        NodeTask::new_in_scope(
+        NodeTask::for_worker(
             lazy,
             request,
             Arc::clone(&self.shared.io_scope),
@@ -113,7 +113,7 @@ impl Worker {
         masks: Vec<FieldMask>,
     ) -> NodeTask<ArrayRef> {
         let gate = self.late_mat_gate;
-        NodeTask::new_in_scope(
+        NodeTask::for_worker(
             nested,
             (rows, masks),
             Arc::clone(&self.shared.io_scope),
@@ -145,7 +145,7 @@ impl Worker {
         predicate: BoundExpression,
     ) -> NodeTask<Option<RowSet>> {
         let gate = self.late_mat_gate;
-        NodeTask::new_in_scope(
+        NodeTask::for_worker(
             nested,
             (rows, predicate),
             Arc::clone(&self.shared.io_scope),
@@ -199,14 +199,14 @@ impl Worker {
             elem_conjuncts,
             session: self.shared.request.session().clone(),
         };
-        NodeTask::new_in_scope(
+        NodeTask::for_worker(
             elem_plan,
             args,
             Arc::new(self.shared.io_scope.child()),
             |plan, a, io_cx| {
                 Box::pin(async move {
                     let mut exec_ctx = ExecutionCtx::new(a.session.clone());
-                    super::unnest::prune_elem_zones_async(
+                    super::unnest::prune_elem_zones(
                         plan,
                         a.elem_rows.clone(),
                         &a.elem_conjuncts,
@@ -242,5 +242,38 @@ impl Worker {
         let est_bytes = bufs.total_bytes();
         let work = ReadyCompute::new(false, self.lease_runtime(), state, bufs, kind);
         self.push_ready_compute(work, est_bytes);
+    }
+}
+
+// Local format work follows the continuation, unlike a stealable payload.
+// Visit every sibling because each may have stopped at a different read.
+impl PipelineSlot {
+    pub(super) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
+        match self {
+            Self::PendingEvidence { pending, .. } => match pending {
+                PendingEvidence::Index { task, .. } => task.node.sponsor(wait),
+                PendingEvidence::Fields { tasks, .. } => {
+                    let mut active = false;
+                    for field in tasks {
+                        active |= field.task.node.sponsor(wait);
+                    }
+                    active
+                }
+            },
+            Self::PendingNode { pending, .. } => match pending {
+                PendingNode::Delete { task, .. } => task.sponsor(wait),
+                PendingNode::Lazy { task, .. } => task.sponsor(wait),
+                PendingNode::NestedFilter { task, .. } => task.sponsor(wait),
+                PendingNode::UnnestElemZones { task, .. } => task.sponsor(wait),
+                PendingNode::LeaseNested { tasks, .. } => {
+                    let mut active = false;
+                    for (_, task) in tasks {
+                        active |= task.sponsor(wait);
+                    }
+                    active
+                }
+            },
+            Self::AwaitHead(_) | Self::PendingKv { .. } | Self::ReadyCompute { .. } => false,
+        }
     }
 }

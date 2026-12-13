@@ -25,15 +25,20 @@
 )]
 
 mod runtime_suite {
+    mod kv_lifetime;
     use scandal::format::ScanSpec;
+    use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
+    use scandal::scan::{DriveStep, Step, WorkerExecutor};
+    use std::num::NonZeroUsize;
     use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Wake, Waker};
+    use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 
     use bytes::Bytes;
-    use futures::Stream;
     use futures::future::{BoxFuture, try_join3};
+    use futures::{Stream, StreamExt};
     use parking_lot::RwLock;
     use rustc_hash::FxHashMap;
     use scandal::budget::{BudgetAcquire, BudgetIntent, PioneerKey};
@@ -42,22 +47,26 @@ mod runtime_suite {
     use scandal::host::HostIoDriver;
     use scandal::io::{
         ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
-        ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+        ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadBatchBuilder, ReadBatchStep,
+        ReadResult, ReadTarget,
     };
     use scandal::plan::{
-        ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
-        RowSet, col, lit, lt,
+        ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
+        ReadBuffers, RowSet, col, lit, lt,
     };
     use scandal::scan::{OrderMode, Progress, Scan};
     use scandal::{HostMemoryAccountant, SegmentBudget};
     use scandal_tokio::ScanRuntime;
     use scandal_tokio::runtime::RuntimeBlockKey;
+    use std::time::Duration;
+    use tokio::sync::Notify;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
     use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::validity::Validity;
     use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
-    use vortex_buffer::{Alignment, ByteBuffer};
+    use vortex_buffer::{Alignment, Buffer, ByteBuffer};
     use vortex_error::{SharedVortexResult, VortexResult, vortex_ensure, vortex_err};
 
     /// Exact atomic [`HostMemoryAccountant`] verifying hard ceiling, peak usage, zero underflow, and `0 B` final state.
@@ -721,8 +730,9 @@ mod runtime_suite {
     fn coalesce_fallback_and_held_eviction_never_orphan_entries_or_spurious_oom() -> VortexResult<()>
     {
         // Regression test for #588 (1) & (3):
-        // Soft budget = 128 KiB, external StrictHostAccountant hard cap = 32 KiB!
-        let accountant = StrictHostAccountant::new(32 * 1024);
+        // Keep 16 KiB externally occupied through the first admission.
+        let accountant = StrictHostAccountant::new(48 * 1024);
+        accountant.try_grow(16 * 1024)?;
         let budget = SegmentBudget::new(128 * 1024)
             .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>);
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
@@ -733,78 +743,53 @@ mod runtime_suite {
             Some(256 * 1024),
         ));
 
-        // Part A (#1): Submit three adjacent 16 KiB `Fetch(Demand)` reads (total coalesced = 48 KiB > 32 KiB accountant!).
-        // `plan_coalesced_range` plans 0..48 KiB, `try_reserve_host_checked(48 KiB)` fails on the 32 KiB accountant,
-        // and `take_reads` MUST fall back to uncoalesced `0..16 KiB` WITHOUT orphaning `16..32 KiB` or `32..48 KiB`!
+        // Part A. A dense 48 KiB batch owns all three slices. With only
+        // 32 KiB free, fall back to the seed and preserve both siblings.
         let scope = sched.scope();
         let mut sess = scope.session();
-        let r0 = sess.submit(
-            ReadTarget::new(obj, ByteRead::range(0, 16 * 1024)),
-            IoIntent::Fetch(Priority::Demand),
+        let mut format_session = scope.session();
+        let mut cx = IoCx::new(&scope, &mut format_session);
+        let mut wave = cx.submit_fetch(
+            [0, 1, 2].map(|i| ReadTarget::new(obj, ByteRead::range(i * 16 * 1024, 16 * 1024))),
+            Priority::Demand,
         );
-        let r1 = sess.submit(
-            ReadTarget::new(obj, ByteRead::range(16 * 1024, 16 * 1024)),
-            IoIntent::Fetch(Priority::Demand),
-        );
-        let r2 = sess.submit(
-            ReadTarget::new(obj, ByteRead::range(32 * 1024, 16 * 1024)),
-            IoIntent::Fetch(Priority::Demand),
-        );
-        scope.flush(&mut sess);
-
-        let mut completed_ids = Vec::new();
         let mut phys = Vec::new();
-        for _ in 0..8 {
-            phys.clear();
-            sched.take_reads(4, &mut phys);
-            if phys.is_empty() {
+        while phys.len() < 3 {
+            let Some((read, ack)) = sched.issue_reads(None, 1).next() else {
                 break;
+            };
+            if phys.is_empty() {
+                assert_eq!(read.read.len(), 16 * 1024);
+                assert!(accountant.rejections() > 0);
+                accountant.shrink(16 * 1024);
             }
-            for pr in &phys {
-                vortex_ensure!(
-                    pr.read.len() <= 32 * 1024,
-                    "Dispatched read {} B exceeded 32 KiB accountant",
-                    pr.read.len()
-                );
-                let payload = ByteBuffer::full(0x33, pr.read.len());
-                sched.complete(
-                    pr.id,
-                    Ok(ReadResult::new(BufferHandle::new_host(payload), None)),
-                );
-            }
-            let mut comps = Vec::new();
-            sess.poll_completions(&mut comps);
-            for c in comps {
-                drop(c.result?);
-                completed_ids.push(c.request_id);
-            }
+            ack.complete(Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(0x33, read.read.len())),
+                None,
+            )));
+            phys.push(read);
         }
-        completed_ids.sort_by_key(|id| id.0);
-        let mut expected_ids = vec![r0, r1, r2];
-        expected_ids.sort_by_key(|id| id.0);
-        vortex_ensure!(
-            completed_ids == expected_ids,
-            "Non-seed neighbor reads were orphaned after coalesce fallback: got {completed_ids:?}, expected {expected_ids:?}"
+        let ReadBatchStep::Ready(buffers) = wave.poll() else {
+            panic!("orphaned sibling")
+        };
+        assert_eq!(
+            buffers?.iter().map(|buf| buf.len()).collect::<Vec<_>>(),
+            [16 * 1024; 3]
         );
-        vortex_ensure!(
-            accountant.reserved_bytes() == 0,
-            "expected 0 B after Part A"
-        );
+        drop(wave);
+        assert_eq!(accountant.reserved_bytes(), 0);
 
-        // Part B (#3): Retain 32 KiB in `EntryState::Held` (100% of StrictHostAccountant while `in_use == 0`!),
+        // Part B (#3): Retain 32 KiB backing through `EntryState::Held` (while `in_use == 0`!),
         // then submit a 24 KiB `Fetch(Demand)` read -> `take_reads` MUST evict `EntryState::Held` instead of OOMing!
         let hold_scope = sched.scope();
         let mut hold_sess = hold_scope.session();
-        let f_seed = hold_sess.submit(
-            ReadTarget::new(obj, ByteRead::range(64 * 1024, 1024)),
-            IoIntent::Fetch(Priority::Demand),
-        );
+        let seed = ReadTarget::new(obj, ByteRead::range(64 * 1024, 1024));
         let _ = hold_sess.submit(
             ReadTarget::new(obj, ByteRead::range(65 * 1024, 31 * 1024)),
             IoIntent::Announce,
         );
+        let _ = hold_sess.submit(seed, IoIntent::Prefetch);
         hold_scope.flush(&mut hold_sess);
-
         phys.clear();
         vortex_ensure!(
             sched.take_reads(2, &mut phys) == 1,
@@ -817,20 +802,16 @@ mod runtime_suite {
                 None,
             )),
         );
-        let mut seed_done = Vec::new();
-        let _ = hold_sess.poll_completions(&mut seed_done);
+        hold_sess.release(seed);
+        hold_scope.flush(&mut hold_sess);
         vortex_ensure!(
-            seed_done.len() == 1 && seed_done[0].request_id == f_seed,
-            "seed done"
-        );
-        drop(seed_done);
-        vortex_ensure!(
-            accountant.reserved_bytes() == 31 * 1024,
-            "expected 31 KiB Held in accountant, got {}",
+            sched.admission().retained_bytes == 31 * 1024
+                && accountant.reserved_bytes() == 32 * 1024,
+            "expected 31 KiB indexed on one 32 KiB backing, got {}",
             accountant.reserved_bytes()
         );
 
-        // Now request 24 KiB while `in_use_bytes == 0` and `Held == 31 KiB` (31 + 24 = 55 KiB > 32 KiB cap!).
+        // Now request 24 KiB while `in_use_bytes == 0` and `Held == 31 KiB` (31 + 24 = 55 KiB > 48 KiB cap!).
         let r_after = sess.submit(
             ReadTarget::new(obj, ByteRead::range(128 * 1024, 24 * 1024)),
             IoIntent::Fetch(Priority::Demand),
@@ -868,6 +849,1054 @@ mod runtime_suite {
             accountant.underflows()
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_peer_waiting_for_storage_can_release_a_ready_siblings_grant() -> VortexResult<()> {
+        for paused in [false, true] {
+            run_peer_release(paused)?;
+        }
+        Ok(())
+    }
+
+    fn run_peer_release(paused: bool) -> VortexResult<()> {
+        struct Retry(Arc<IoScheduler>, AtomicUsize);
+        impl Wake for Retry {
+            fn wake(self: Arc<Self>) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(self.0.issue_reads(None, 1).len(), 0);
+            }
+        }
+        const CAP: usize = 32 * 1024;
+        let accountant = StrictHostAccountant::new(CAP);
+        let rt = ScanRuntime::builder()
+            .with_memory_budget_bytes(CAP)
+            .with_accountant(accountant.clone())
+            .with_io_limits(IoLimits::new(CAP, 4))
+            .build();
+        let data = encode_i64_payload(0, 16 * 2048);
+        let obj = rt.register_memory_object(
+            ObjectSpec::new(
+                ObjectIdentity::named("shared-backing"),
+                4,
+                Some(CoalesceConfig::new(CAP as u64, CAP as u64)),
+                Some(data.len() as u64),
+            ),
+            data,
+        );
+        let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 16, 2048);
+        let scan = rt.open_scan(plan, bp, OrderMode::Unordered)?;
+        let mut first = scan.worker();
+        assert!(matches!(first.step()?, Progress::Blocked(_)));
+        let mut peer = scan.worker();
+        let io = rt.scheduler();
+        let mut pair = io.issue_reads(None, 2);
+        let (first_read, first_ack) = pair.next().unwrap();
+        let (read, ack) = pair.next().unwrap();
+        assert_eq!(first_read.read.len(), CAP / 2);
+        assert_eq!(read.read.len(), CAP / 2);
+        let Progress::Blocked(parked) = peer.step()? else {
+            panic!("expected a second demand")
+        };
+        assert!(io.admission().queued_reads > 0);
+        if paused {
+            first.pause();
+        }
+        first_ack.complete(rt.io_router().execute_read_sync(first_read).unwrap());
+        let retry = Arc::new(Retry(Arc::clone(io), AtomicUsize::new(0)));
+        let reg = rt
+            .budget()
+            .waiter()
+            .register_scoped(Waker::from(retry.clone()))
+            .unwrap();
+        ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+        assert_eq!(retry.1.load(Ordering::SeqCst), 1);
+        drop(reg);
+        let Progress::Batch(a) = first.step()? else {
+            panic!("missing first batch")
+        };
+        assert!(parked.has_advanced());
+        // The first batch released its half. An independent allocation
+        // consumes it, leaving the ready sibling as the only local credit.
+        assert_eq!(accountant.reserved_bytes(), CAP / 2);
+        accountant.try_grow(CAP / 2)?;
+        // Stop polling the owner. A host rejection here must not fail the
+        // peer. It has a runnable sibling in the owner's stealable queue.
+        assert_eq!(accountant.reserved_bytes(), CAP);
+        assert_eq!(io.issue_reads(None, 1).len(), 0);
+        let Progress::Batch(b) = peer.step()? else {
+            panic!("peer did not resume the second batch")
+        };
+        let mut ctx = scan.session().create_execution_ctx();
+        let mut out = Vec::new();
+        extract_struct_i64(a, &mut ctx, &mut out)?;
+        extract_struct_i64(b, &mut ctx, &mut out)?;
+        accountant.shrink(CAP / 2);
+        assert_eq!(out, (0..4096).collect::<Vec<i64>>());
+        assert_eq!(accountant.reserved_bytes(), 0);
+        assert_eq!(io.issue_reads(None, 1).len(), 1);
+        scan.cancel();
+        assert_eq!(accountant.underflows(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn paused_lookahead_releases_its_own_backing_and_replays_only_when_claimed() -> VortexResult<()>
+    {
+        const CAP: usize = 32 * 1024;
+        for (handoff, cancel) in [(false, false), (true, false), (true, true)] {
+            let accountant = StrictHostAccountant::new(CAP);
+            let rt = ScanRuntime::builder()
+                .with_memory_budget_bytes(CAP)
+                .with_accountant(accountant.clone())
+                .with_io_limits(IoLimits::new(CAP, 4))
+                .build();
+            let obj = rt.register_memory_object(
+                ObjectSpec::new(
+                    ObjectIdentity::named("paused"),
+                    4,
+                    Some(CoalesceConfig::new(CAP as u64, CAP as u64)),
+                    Some(CAP as u64),
+                ),
+                encode_i64_payload(0, 4096),
+            );
+            let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
+            let scan = rt.open_scan(plan, bp, OrderMode::Unordered)?;
+            let mut owner = scan.worker();
+            let io = rt.scheduler();
+            assert!(matches!(owner.step()?, Progress::Blocked(_)));
+            let reads = io.issue_reads(None, 2);
+            assert_eq!(reads.len(), 2);
+            for (read, ack) in reads {
+                assert_eq!(read.read.len(), CAP / 2);
+                ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            }
+            let Progress::Batch(first) = owner.step()? else {
+                panic!("missing first batch")
+            };
+            let mut ctx = scan.session().create_execution_ctx();
+            let mut out = Vec::new();
+            extract_struct_i64(first, &mut ctx, &mut out)?;
+            assert_eq!(accountant.reserved_bytes(), CAP / 2);
+            let peer = rt.register_memory_object(
+                ObjectSpec::nvme("independent", Some(CAP as u64)),
+                encode_i64_payload(10, 4096),
+            );
+            let scope = io.scope();
+            let mut builder = ReadBatchBuilder::default();
+            builder.add_fetch(ReadTarget::new(peer, ByteRead::range(0, CAP as u32)));
+            let other = scope.submit_batch(&mut scope.session(), builder, Priority::Demand);
+            let (read, ack) = io
+                .issue_reads(None, 1)
+                .next()
+                .expect("idle slab must be reclaimable");
+            assert_eq!(read.object, peer);
+            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            assert!(matches!(other.poll(), ReadBatchStep::Ready(Ok(_))));
+            assert_eq!(accountant.reserved_bytes(), 0);
+            assert!(!io.has_pending_io());
+            if handoff {
+                let successor = scan.worker();
+                drop(owner);
+                owner = successor;
+            }
+            if cancel {
+                scan.cancel();
+                drop(owner);
+                assert_eq!(io.issue_reads(None, 1).len(), 0);
+                assert_eq!(accountant.reserved_bytes(), 0);
+                continue;
+            }
+            assert!(matches!(owner.step()?, Progress::Blocked(_)));
+            let (read, ack) = io
+                .issue_reads(None, 1)
+                .next()
+                .expect("claim must restore one missing range");
+            assert_eq!(read.object, obj);
+            assert_eq!(read.read, ByteRead::range(16384, 16384));
+            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            let Progress::Batch(last) = owner.step()? else {
+                panic!("lost continuation")
+            };
+            extract_struct_i64(last, &mut ctx, &mut out)?;
+            assert_eq!(out, (0..4096).collect::<Vec<i64>>());
+            assert_eq!(accountant.reserved_bytes(), 0);
+            assert_eq!(accountant.underflows(), 0);
+            assert!(matches!(owner.step()?, Progress::Done));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_parked_peer_can_finish_both_payloads_after_a_pause_or_a_lost_pull() -> VortexResult<()> {
+        for metered in [false, true] {
+            for order in [OrderMode::Unordered, OrderMode::RowOrdered] {
+                for (explicit, resume_owner) in [(true, false), (false, true), (false, false)] {
+                    const CAP: usize = 16384;
+                    let accountant = StrictHostAccountant::new(CAP);
+                    let builder = ScanRuntime::builder().with_memory_budget_bytes(2 * CAP);
+                    let rt = if metered {
+                        builder
+                            .with_accountant(accountant.clone())
+                            .with_io_limits(IoLimits::new(2 * CAP, 2))
+                    } else {
+                        builder.with_io_limits(IoLimits::new(CAP, 2))
+                    }
+                    .build();
+                    let obj = rt.register_memory_object(
+                        ObjectSpec::object_storage("adopt", Some((2 * CAP) as u64)),
+                        encode_i64_payload(0, 4096),
+                    );
+                    let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
+                    let scan = rt.open_scan(plan, bp, order)?;
+                    let mut owner = scan.worker();
+                    assert!(matches!(owner.step()?, Progress::Blocked(_)));
+                    let io = rt.scheduler();
+                    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+                    assert_eq!(read.read, ByteRead::range(0, CAP as u32));
+                    let mut peer = scan.worker();
+                    if explicit {
+                        owner.pause();
+                        ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                        assert_eq!(accountant.reserved_bytes(), if metered { CAP } else { 0 });
+                    } else {
+                        let Progress::Blocked(wait) = peer.step()? else {
+                            panic!("peer must park before delivery")
+                        };
+                        ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                        assert!(wait.has_advanced(), "notified owner left peer asleep");
+                    }
+                    let consumer = if resume_owner { &mut owner } else { &mut peer };
+                    let Progress::Batch(head) = consumer.step()? else {
+                        panic!("lost head")
+                    };
+                    let mut out = Vec::new();
+                    extract_struct_i64(head, &mut scan.session().create_execution_ctx(), &mut out)?;
+                    assert_eq!(out, (0..2048).collect::<Vec<_>>());
+                    assert!(matches!(peer.step()?, Progress::Blocked(_)));
+                    let (read, ack) = io
+                        .issue_reads(None, 1)
+                        .next()
+                        .expect("peer must drive the next slot");
+                    assert_eq!(read.read, ByteRead::range(CAP as u64, CAP as u32));
+                    ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                    let Progress::Batch(batch) = peer.step()? else {
+                        panic!("peer lost the second input")
+                    };
+                    extract_struct_i64(
+                        batch,
+                        &mut scan.session().create_execution_ctx(),
+                        &mut out,
+                    )?;
+                    assert_eq!(out, (0..4096).collect::<Vec<_>>());
+                    scan.cancel();
+                    drop((owner, peer));
+                    assert_eq!(accountant.reserved_bytes(), 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct AliasLeaf(Arc<RawI64MorselLeaf>);
+
+    impl LeafNode for AliasLeaf {
+        fn row_count(&self) -> u64 {
+            self.0.row_count()
+        }
+        fn dtype(&self) -> &DType {
+            self.0.dtype()
+        }
+        fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+            self.0.reads(rows, out);
+        }
+        fn decode(
+            &self,
+            rows: &RowSet,
+            bufs: &ReadBuffers,
+            _: &mut EvalCx<'_>,
+        ) -> VortexResult<ArrayRef> {
+            let mut requests = Vec::new();
+            self.reads(rows, &mut requests);
+            let handle = bufs.get(&requests[0].target).unwrap();
+            let buf = Buffer::<i64>::from_byte_buffer(handle.as_host().clone());
+            assert_eq!(rows.len(), self.row_count());
+            Ok(PrimitiveArray::new(buf, Validity::NonNullable).into_array())
+        }
+    }
+
+    #[derive(Debug)]
+    struct Gate {
+        driver: Arc<YieldingAsyncDriver>,
+        resume: Notify,
+    }
+
+    impl HostIoDriver for Gate {
+        fn execute_read<'a>(
+            &'a self,
+            read: PhysicalRead,
+        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+            Box::pin(async move {
+                self.resume.notified().await;
+                self.driver.execute_read(read).await
+            })
+        }
+        fn drive_sync(&self, _: &IoScheduler, _: usize) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn a_conflicting_discovery_cannot_publish_to_the_block_cache() {
+        block_on_rt(async {
+            let rt = ScanRuntime::builder()
+                .with_block_cache_tiered(64, 64, 8)
+                .build();
+            let io = rt.scheduler();
+            let gate = Arc::new(Gate {
+                driver: YieldingAsyncDriver::new(0),
+                resume: Notify::new(),
+            });
+            let id = rt.register_custom_object(
+                ObjectSpec::new(ObjectIdentity::versioned("race", "A"), 2, None, None),
+                gate.clone(),
+            );
+            gate.driver.insert(id, Bytes::from_static(b"rejected"));
+            let scope = io.scope();
+            let fetch = |offset| {
+                let mut b = ReadBatchBuilder::default();
+                b.add_fetch(ReadTarget::new(id, ByteRead::range(offset, 8)));
+                scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+            };
+            let stale = fetch(0);
+            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            let mut task = rt.io_router().execute_read_with_scheduler(read, Some(io));
+            assert!(futures::poll!(&mut task).is_pending());
+            let winner = fetch(8);
+            let (_, other) = io.issue_reads(None, 1).next().unwrap();
+            other.complete(Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(3, 8)),
+                Some(16),
+            )));
+            assert!(matches!(winner.poll(), ReadBatchStep::Ready(Ok(_))));
+            gate.resume.notify_one();
+            ack.complete(task.await);
+            assert!(matches!(stale.poll(), ReadBatchStep::Ready(Err(_))));
+            assert_eq!(io.object_len(id), Some(16));
+            assert_eq!(rt.block_cache_resident_bytes(), 0);
+            gate.driver
+                .insert(id, Bytes::from_static(b"accepted........"));
+            let retry = fetch(0);
+            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            gate.resume.notify_one();
+            ack.complete(
+                rt.io_router()
+                    .execute_read_with_scheduler(read, Some(io))
+                    .await,
+            );
+            let ReadBatchStep::Ready(Ok(out)) = retry.poll() else {
+                panic!("valid read failed")
+            };
+            assert_eq!(out[0].as_host().as_slice(), b"accepted");
+            assert_eq!(gate.driver.physical_reads(), 2);
+            assert_eq!(rt.block_cache_resident_bytes(), 8);
+        });
+    }
+
+    #[derive(Debug)]
+    struct FaultyBlock {
+        synchronous: bool,
+        first: Option<(usize, u64)>,
+        calls: AtomicUsize,
+        accountant: Arc<StrictHostAccountant>,
+    }
+
+    struct CheckedPayload {
+        bytes: Vec<u8>,
+        accountant: Arc<StrictHostAccountant>,
+        charged: usize,
+    }
+    impl AsRef<[u8]> for CheckedPayload {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    impl Drop for CheckedPayload {
+        fn drop(&mut self) {
+            assert!(
+                self.accountant.reserved_bytes() >= self.charged,
+                "payload outlived its grant"
+            );
+        }
+    }
+
+    impl FaultyBlock {
+        fn read(&self, request: PhysicalRead) -> SharedVortexResult<ReadResult> {
+            let (len, size) = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert_eq!(request.read.len(), 8);
+                self.first
+                    .ok_or_else(|| Arc::new(vortex_err!("injected wide read error")))?
+            } else {
+                assert_eq!(self.accountant.reserved_bytes(), request.read.len());
+                (request.read.len(), 8)
+            };
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::from(Bytes::from_owner(CheckedPayload {
+                    bytes: vec![17; len],
+                    accountant: self.accountant.clone(),
+                    charged: self.accountant.reserved_bytes(),
+                }))),
+                Some(size),
+            ))
+        }
+    }
+    impl HostIoDriver for FaultyBlock {
+        fn is_synchronous(&self) -> bool {
+            self.synchronous
+        }
+        fn execute_read_sync(
+            &self,
+            request: PhysicalRead,
+        ) -> Option<SharedVortexResult<ReadResult>> {
+            self.synchronous.then(|| self.read(request))
+        }
+        fn execute_read<'a>(
+            &'a self,
+            request: PhysicalRead,
+        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+            Box::pin(async move { self.read(request) })
+        }
+        fn drive_sync(&self, _: &IoScheduler, _: usize) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn a_route_hint_cannot_override_the_registered_extent_or_hide_a_conflict() {
+        block_on_rt(async {
+            for synchronous in [true, false] {
+                for conflicting in [true, false] {
+                    let rt = ScanRuntime::builder()
+                        .with_block_cache_tiered(64, 64, 8)
+                        .build();
+                    let io = rt.scheduler();
+                    let backend = Arc::new(FaultyBlock {
+                        synchronous,
+                        first: Some((8, if conflicting { 8 } else { 16 })),
+                        calls: AtomicUsize::default(),
+                        accountant: StrictHostAccountant::new(64),
+                    });
+                    let id = rt.register_custom_object(
+                        ObjectSpec::nvme("hint", Some(16)),
+                        backend.clone(),
+                    );
+                    rt.io_router()
+                        .register_driver_with_size(id, backend.clone(), Some(8));
+                    let scope = io.scope();
+                    let mut b = ReadBatchBuilder::default();
+                    b.add_fetch(ReadTarget::new(id, ByteRead::range(0, 4)));
+                    b.add_announce(ReadTarget::new(id, ByteRead::range(4, 4)));
+                    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+                    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+                    assert_eq!(read.read.len(), 8);
+                    let result = if synchronous {
+                        rt.io_router().execute_read_sync(read).unwrap()
+                    } else {
+                        rt.io_router().execute_read(read).await
+                    };
+                    ack.complete(result);
+                    assert_eq!(io.issue_reads(None, 1).len(), 0);
+                    if conflicting {
+                        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+                        assert_eq!(rt.block_cache_resident_bytes(), 0);
+                    } else {
+                        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+                        assert_eq!(rt.block_cache_resident_bytes(), 8);
+                    }
+                    assert_eq!(io.object_len(id), Some(16));
+                    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn only_an_accepted_response_can_teach_the_router_an_extent() {
+        block_on_rt(async {
+            for synchronous in [false, true] {
+                for first in [None, Some((5, 8)), Some((8, 6)), Some((8, u64::MAX))] {
+                    for discovery in [false, true] {
+                        let accountant = StrictHostAccountant::new(16);
+                        let rt = ScanRuntime::builder()
+                            .with_memory_budget_bytes(16)
+                            .with_accountant(accountant.clone())
+                            .with_io_limits(IoLimits::new(8, 1))
+                            .with_block_cache_tiered(16, 16, 8)
+                            .build();
+                        let io = rt.scheduler();
+                        let driver = Arc::new(FaultyBlock {
+                            synchronous,
+                            first,
+                            calls: AtomicUsize::default(),
+                            accountant: accountant.clone(),
+                        });
+                        let id = rt.register_custom_object(
+                            ObjectSpec::new(
+                                ObjectIdentity::versioned("discovery", "v"),
+                                1,
+                                None,
+                                (!discovery).then_some(8),
+                            ),
+                            driver.clone(),
+                        );
+                        let scope = io.scope();
+                        let conflict = !discovery && first.is_some_and(|(_, n)| n != 8);
+                        for attempt in 0..=usize::from(discovery) {
+                            let mut b = ReadBatchBuilder::default();
+                            let target = if discovery {
+                                ByteRead::suffix(8)
+                            } else {
+                                ByteRead::range(3, 1)
+                            };
+                            b.add_fetch(ReadTarget::new(id, target));
+                            let batch =
+                                scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+                            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+                            let result = if synchronous {
+                                rt.io_router().execute_read_sync(read).unwrap()
+                            } else {
+                                rt.io_router()
+                                    .execute_read_with_scheduler(read, Some(io))
+                                    .await
+                            };
+                            assert_eq!(io.in_flight_bytes(), target.len());
+                            ack.complete(result);
+                            if (discovery && attempt == 0) || conflict {
+                                assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+                                assert_eq!(io.object_len(id), conflict.then_some(8));
+                            } else {
+                                let ReadBatchStep::Ready(Ok(out)) = batch.poll() else {
+                                    panic!("exact read did not recover")
+                                };
+                                assert_eq!(out[0].as_host().as_slice(), vec![17; target.len()]);
+                                assert_eq!(io.object_len(id), Some(8));
+                            }
+                            if attempt == 0 {
+                                assert_eq!(
+                                    rt.block_cache_resident_bytes(),
+                                    0,
+                                    "sync={synchronous} discovery={discovery} response={first:?}"
+                                );
+                            }
+                            let _ = rt.clear_caches();
+                            scope.clear();
+                            assert_eq!(accountant.reserved_bytes(), 0);
+                        }
+                        assert_eq!(
+                            driver.calls.load(Ordering::SeqCst),
+                            if conflict { 1 } else { 2 }
+                        );
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_late_join_never_needs_copy_credit_while_another_block_is_expanded() {
+        block_on_rt(async {
+            for (cache, cancel) in [(false, false), (true, false), (true, true)] {
+                let accountant = StrictHostAccountant::new(17);
+                let builder = ScanRuntime::builder()
+                    .with_memory_budget_bytes(32)
+                    .with_accountant(accountant.clone())
+                    .with_io_limits(IoLimits::new(16, 2));
+                let rt = if cache {
+                    builder.with_block_cache_tiered(32, 32, 8)
+                } else {
+                    builder
+                }
+                .build();
+                let io = rt.scheduler();
+                let gate = Arc::new(Gate {
+                    driver: YieldingAsyncDriver::new(0),
+                    resume: Notify::new(),
+                });
+                let block =
+                    rt.register_custom_object(ObjectSpec::nvme("block", Some(8)), gate.clone());
+                gate.driver.insert(block, Bytes::from_static(b"abcdefgh"));
+                let file = io.register(ObjectSpec::nvme("join", Some(8)));
+                let scope = io.scope();
+                let fetch = |id, read| {
+                    let mut b = ReadBatchBuilder::default();
+                    b.add_fetch(ReadTarget::new(id, read));
+                    scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+                };
+                let original = fetch(file, ByteRead::range(0, 8));
+                let (_, weak) = io.issue_reads(None, 1).next().unwrap();
+                let neighbor = fetch(block, ByteRead::range(1, 1));
+                let (request, ack) = io.issue_reads(None, 1).next().unwrap();
+                let mut task = rt
+                    .io_router()
+                    .execute_read_with_scheduler(request, Some(io));
+                assert!(futures::poll!(&mut task).is_pending());
+                assert_eq!(accountant.reserved_bytes(), if cache { 17 } else { 9 });
+                let align = Alignment::new(16);
+                let late = fetch(file, ByteRead::range_aligned(0, 8, align));
+                let raw = ByteBuffer::copy_from_preferred_aligned([7; 9], align, None)
+                    .slice_unaligned(1..);
+                weak.complete(Ok(ReadResult::new(BufferHandle::new_host(raw), None)));
+                assert!(!original.is_ready() && !late.is_ready());
+                let (read, retry) = io.issue_reads(None, 1).next().unwrap();
+                assert_eq!(read.read.alignment(), align);
+                let bytes = ByteBuffer::copy_from_aligned([7; 8], align);
+                retry.complete(Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
+                for b in [original, late] {
+                    let ReadBatchStep::Ready(Ok(out)) = b.poll() else {
+                        panic!("missing funded join")
+                    };
+                    assert!(out[0].is_aligned_to(align));
+                    assert_eq!(out[0].as_host().as_slice(), &[7; 8]);
+                }
+                if cancel {
+                    drop(task);
+                    drop(ack);
+                    assert!(matches!(neighbor.poll(), ReadBatchStep::Ready(Err(_))));
+                } else {
+                    gate.resume.notify_one();
+                    ack.complete(task.await);
+                    assert!(matches!(neighbor.poll(), ReadBatchStep::Ready(Ok(_))));
+                }
+                let _ = rt.clear_caches();
+                assert_eq!(accountant.reserved_bytes(), 0);
+                assert!(!io.has_pending_io());
+            }
+        })
+    }
+
+    #[test]
+    fn block_expansion_charges_one_slot_and_only_the_live_extents() -> VortexResult<()> {
+        block_on_rt(async {
+            for (limit, window, cancel, expanded) in [
+                (9, 8, false, true),
+                (9, 8, true, true),
+                (8, 8, false, false),
+                (9, 7, false, false),
+            ] {
+                let accountant = StrictHostAccountant::new(limit);
+                let rt = ScanRuntime::builder()
+                    .with_memory_budget_bytes(16)
+                    .with_accountant(accountant.clone())
+                    .with_io_limits(IoLimits::new(window, 1))
+                    .with_block_cache_tiered(16, 16, 8)
+                    .build();
+                let io = rt.scheduler();
+                let gate = Arc::new(Gate {
+                    driver: YieldingAsyncDriver::new(0),
+                    resume: Notify::new(),
+                });
+                let identity = ObjectIdentity::versioned("extent", "A");
+                let id = rt.register_custom_object(
+                    ObjectSpec::new(identity.clone(), 1, None, Some(8)),
+                    gate.clone(),
+                );
+                gate.driver.insert(id, Bytes::from_static(b"abcdefgh"));
+                let scope = io.scope();
+                let mut request = ReadBatchBuilder::default();
+                request.add_fetch(ReadTarget::new(id, ByteRead::range(3, 1)));
+                let batch = scope.submit_batch(&mut scope.session(), request, Priority::Demand);
+                let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+                let mut task = rt.io_router().execute_read_with_scheduler(read, Some(io));
+                assert!(futures::poll!(&mut task).is_pending());
+                assert_eq!(io.in_flight_reads(), 1);
+                assert_eq!(io.in_flight_bytes(), if expanded { 8 } else { 1 });
+                assert_eq!(accountant.reserved_bytes(), if expanded { 9 } else { 1 });
+                if cancel {
+                    drop(task);
+                    assert_eq!(io.in_flight_bytes(), 1);
+                    assert_eq!(accountant.reserved_bytes(), 1);
+                    drop(ack);
+                    assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+                } else {
+                    gate.resume.notify_one();
+                    let result = task.await;
+                    assert_eq!(io.in_flight_bytes(), 1);
+                    ack.complete(result);
+                    let ReadBatchStep::Ready(Ok(out)) = batch.poll() else {
+                        panic!("missing output")
+                    };
+                    assert_eq!(out[0].as_host().as_slice(), b"d");
+                    let key = RuntimeBlockKey::Versioned(CanonicalFingerprint::block_key(
+                        &identity, 0, 8,
+                    ));
+                    let alias = rt.block_cache().unwrap().get(&key);
+                    assert_eq!(alias.is_some(), expanded);
+                    assert_eq!(rt.clear_caches(), if expanded { 8 } else { 0 });
+                    drop(out);
+                    assert_eq!(accountant.reserved_bytes(), if expanded { 8 } else { 0 });
+                    drop(alias);
+                }
+                assert_eq!(io.in_flight_reads(), 0);
+                assert_eq!(io.in_flight_bytes(), 0);
+                assert_eq!(accountant.reserved_bytes(), 0);
+            }
+            Ok(())
+        })
+    }
+
+    struct Signalled(Notify);
+    impl Wake for Signalled {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    #[test]
+    fn a_cancelled_next_never_claims_unrelated_host_progress() -> VortexResult<()> {
+        block_on_rt(async {
+            const CAP: usize = 16384;
+            let accountant = StrictHostAccountant::new(CAP);
+            let rt = ScanRuntime::builder()
+                .with_memory_budget_bytes(2 * CAP)
+                .with_accountant(accountant.clone())
+                .with_io_limits(IoLimits::new(CAP, 1))
+                .build();
+            let gate = Arc::new(Gate {
+                driver: YieldingAsyncDriver::new(1),
+                resume: Notify::new(),
+            });
+            let obj = rt
+                .register_custom_object(ObjectSpec::nvme("gated", Some(CAP as u64)), gate.clone());
+            gate.driver.insert(obj, encode_i64_payload(0, 2048));
+            let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 1, 2048);
+            let dtype = plan.dtype().clone();
+            let scan = Arc::new(rt.open_scan(plan, bp, OrderMode::Unordered)?);
+            let mut stream = scandal_tokio::ScanArrayStream::new(scan, rt.pump().clone(), dtype)
+                .with_yield_next(false);
+            let signal = Arc::new(Signalled(Notify::new()));
+            let waker = Waker::from(signal.clone());
+            {
+                let mut next = stream.next();
+                assert!(
+                    Pin::new(&mut next)
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            gate.resume.notify_one();
+            tokio::time::timeout(Duration::from_secs(3), signal.0.notified())
+                .await
+                .expect("stream was never notified");
+            assert_eq!(accountant.reserved_bytes(), CAP);
+            let peer = rt.register_memory_object(
+                ObjectSpec::nvme("peer", Some(CAP as u64)),
+                encode_i64_payload(0, 2048),
+            );
+            let scope = rt.scheduler().scope();
+            let mut b = ReadBatchBuilder::default();
+            b.add_fetch(ReadTarget::new(peer, ByteRead::range(0, CAP as u32)));
+            let wave = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+            rt.pump().kick();
+            let values = tokio::time::timeout(Duration::from_secs(3), wave.wait())
+                .await
+                .expect("unpolled stream suppressed a direct consumer")?;
+            assert_eq!(values[0].len(), CAP);
+            drop(values);
+            gate.resume.notify_one();
+            let result = tokio::time::timeout(Duration::from_secs(3), stream.next())
+                .await
+                .expect("stream failed to restore input")
+                .unwrap()?;
+            assert_eq!(result.len(), 2048);
+            assert_eq!(gate.driver.physical_reads(), 2);
+            drop((result, stream));
+            assert_eq!(accountant.reserved_bytes(), 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn lost_compute_returns_its_payload_before_the_ticket_wakes_waiters() -> VortexResult<()> {
+        struct Retry(Arc<ScanRuntime>);
+        impl Wake for Retry {
+            fn wake(self: Arc<Self>) {
+                let (read, ack) = self
+                    .0
+                    .scheduler()
+                    .issue_reads(None, 1)
+                    .next()
+                    .expect("discarded input still pinned");
+                ack.complete(self.0.io_router().execute_read_sync(read).unwrap());
+            }
+        }
+        const CAP: usize = 16384;
+        struct Fault;
+        impl Wake for Fault {
+            fn wake(self: Arc<Self>) {
+                panic!("injected failed budget wake");
+            }
+        }
+        for mode in 0..5 {
+            let accountant = StrictHostAccountant::new(CAP);
+            let rt = ScanRuntime::builder()
+                .with_memory_budget_bytes(2 * CAP)
+                .with_accountant(accountant.clone())
+                .with_io_limits(IoLimits::new(CAP, 1))
+                .build();
+            let obj = rt.register_memory_object(
+                ObjectSpec::nvme("offload", Some(CAP as u64)),
+                encode_i64_payload(0, 2048),
+            );
+            let leaf = AliasLeaf(RawI64MorselLeaf::new(obj, 0, 2048));
+            let bp = Arc::new(Blueprint::project_all(leaf.dtype(), None));
+            let scan = rt.open_scan(
+                Arc::new(Plan::Leaf(Arc::new(leaf))),
+                bp,
+                OrderMode::Unordered,
+            )?;
+            let mut worker = scan.worker();
+            let io = rt.scheduler();
+            assert!(matches!(worker.poll()?, Step::Blocked(_)));
+            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            let held_scope = io.scope();
+            let alias = (mode >= 3).then(|| {
+                let mut b = ReadBatchBuilder::default();
+                b.add_fetch(ReadTarget::new(obj, read.read));
+                held_scope.submit_batch(&mut held_scope.session(), b, Priority::Demand)
+            });
+            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            let Step::Compute(work) = worker.poll()? else {
+                panic!("expected decode")
+            };
+            let peer = rt.register_memory_object(
+                ObjectSpec::nvme("next", Some(CAP as u64)),
+                encode_i64_payload(0, 2048),
+            );
+            let scope = io.scope();
+            let mut b = ReadBatchBuilder::default();
+            b.add_fetch(ReadTarget::new(peer, ByteRead::range(0, CAP as u32)));
+            let wave = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+            assert_eq!(io.issue_reads(None, 1).len(), 0);
+            if mode >= 3 {
+                let _registration = rt
+                    .budget()
+                    .waiter()
+                    .register_scoped(Waker::from(Arc::new(Fault)))
+                    .unwrap();
+                let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if mode == 3 {
+                        drop(work);
+                    } else {
+                        drop(work.execute().unwrap());
+                    }
+                }));
+                assert!(lost.is_err());
+                assert!(worker.poll().is_err());
+                drop(alias);
+                drop(wave);
+                assert_eq!(accountant.reserved_bytes(), 0);
+                continue;
+            }
+            let _reg = rt
+                .budget()
+                .waiter()
+                .register_scoped(Waker::from(Arc::new(Retry(rt.clone()))))
+                .unwrap();
+            match mode {
+                0 => drop(work),
+                1 => drop(work.execute()?),
+                _ => assert!(scan.worker().complete(work.execute()?).is_err()),
+            }
+            assert_eq!(accountant.reserved_bytes(), CAP);
+            assert!(matches!(wave.poll(), ReadBatchStep::Ready(Ok(_))));
+            assert_eq!(accountant.reserved_bytes(), 0);
+        }
+        Ok(())
+    }
+
+    struct OneCompute;
+
+    impl WorkerExecutor for OneCompute {
+        fn compute_budget(&self) -> usize {
+            1
+        }
+    }
+
+    #[test]
+    fn partial_computation_stays_runnable_across_host_turns() -> VortexResult<()> {
+        const CAP: usize = 16384;
+        for mode in 0..3 {
+            let accountant = StrictHostAccountant::new(CAP);
+            let rt = ScanRuntime::builder()
+                .with_memory_budget_bytes(2 * CAP)
+                .with_accountant(accountant.clone())
+                .with_io_limits(IoLimits::new(CAP, 1))
+                .build();
+            let obj = rt.register_memory_object(
+                ObjectSpec::nvme("sum", Some(CAP as u64)),
+                encode_i64_payload(0, 2048),
+            );
+            let leaf = AliasLeaf(RawI64MorselLeaf::new(obj, 0, 2048));
+            let sum = AggRequest::root(
+                leaf.dtype().clone(),
+                SumV2.bind(NumericalAggregateOpts::default()),
+            );
+            let bp = Blueprint::compile_aggregates(None, vec![sum])
+                .with_reorderable_aggregates(|req| req.func.is::<SumV2>());
+            let scan = rt
+                .scan_builder(
+                    Arc::new(Plan::Leaf(Arc::new(leaf))),
+                    Arc::new(bp),
+                    OrderMode::Unordered,
+                )?
+                .start_partials(NonZeroUsize::new(2048).unwrap())?;
+            let mut worker = scan.worker();
+            let io = rt.scheduler();
+            assert!(matches!(worker.step()?, Progress::Blocked(_)));
+            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            let mut ctx = scan.session().create_execution_ctx();
+            match mode {
+                0 => assert!(matches!(worker.step()?, Progress::Yield)),
+                1 => assert!(matches!(
+                    worker.drive(&mut ctx, &mut OneCompute)?,
+                    DriveStep::Yield
+                )),
+                _ => {
+                    let Step::Compute(work) = worker.poll()? else {
+                        panic!("expected decode")
+                    };
+                    assert!(worker.complete(work.execute_with(&mut ctx)?)?.is_none());
+                }
+            }
+            assert_eq!(accountant.reserved_bytes(), CAP);
+            let peer = rt.register_memory_object(
+                ObjectSpec::nvme("peer", Some(CAP as u64)),
+                encode_i64_payload(0, 2048),
+            );
+            let scope = io.scope();
+            let mut request = ReadBatchBuilder::default();
+            request.add_fetch(ReadTarget::new(peer, ByteRead::range(0, CAP as u32)));
+            let batch = scope.submit_batch(&mut scope.session(), request, Priority::Demand);
+            let wake = rt.budget().waiter();
+            assert_eq!(io.issue_reads(None, 1).len(), 0);
+            assert!(
+                !batch.is_ready(),
+                "runnable partial mistaken for a pinned export"
+            );
+            assert!(matches!(worker.step()?, Progress::Batch(_)));
+            assert!(wake.has_advanced());
+            let (read, ack) = io
+                .issue_reads(None, 1)
+                .next()
+                .expect("partial released its input");
+            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+            assert_eq!(accountant.reserved_bytes(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_zero_copy_payload_yields_credit_to_the_delivery_head() -> VortexResult<()> {
+        const ROWS: usize = 2048;
+        const CAP: usize = ROWS * 8;
+        const PARTS: usize = 8;
+        for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
+            let accountant = StrictHostAccountant::new(CAP);
+            let rt = ScanRuntime::builder()
+                .with_memory_budget_bytes(2 * CAP)
+                .with_accountant(accountant.clone())
+                .with_io_limits(IoLimits::new(CAP, 1))
+                .build();
+            let obj = rt.register_memory_object(
+                ObjectSpec::nvme("ordered", Some((PARTS * CAP) as u64)),
+                encode_i64_payload(0, PARTS * ROWS),
+            );
+            let dtype = DType::struct_(
+                [(
+                    "val",
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                )],
+                Nullability::NonNullable,
+            );
+            let parts = (0..PARTS)
+                .map(|i| {
+                    let leaf = RawI64MorselLeaf::new(obj, (i * CAP) as u64, ROWS as u64);
+                    let fields = Arc::new(SingleI64Table {
+                        dtype: dtype.clone(),
+                        col: Arc::new(Plan::Leaf(Arc::new(AliasLeaf(leaf)))),
+                    });
+                    Arc::new(Plan::Struct {
+                        row_count: ROWS as u64,
+                        fields,
+                    })
+                })
+                .collect();
+            let plan = Plan::from_partitions(dtype.clone(), parts);
+            let scan = rt.open_scan(plan, Arc::new(Blueprint::project_all(&dtype, None)), order)?;
+            let mut head = scan.worker();
+            let mut later = scan.worker();
+            let io = rt.scheduler();
+            let Progress::Blocked(head_wait) = head.step()? else {
+                panic!("expected head demand")
+            };
+            assert!(matches!(later.step()?, Progress::Blocked(_)));
+            let (read, ack) = io
+                .issue_reads(Some(later.session_id()), 1)
+                .next()
+                .expect("admit later input first");
+            let start = if order == OrderMode::Reverse {
+                (PARTS - 1) * CAP
+            } else {
+                0
+            };
+            assert_ne!(read.read, ByteRead::range(start as u64, CAP as u32));
+            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            let Progress::Blocked(later_wait) = later.step()? else {
+                panic!("expected ordered wait")
+            };
+            let mut waits = [Some(head_wait), Some(later_wait)];
+            assert_eq!(accountant.reserved_bytes(), CAP);
+            let mut out = Vec::new();
+            let mut ctx = scan.session().create_execution_ctx();
+            let mut done = [false; 2];
+            for _ in 0..128 {
+                for (idx, worker) in [&mut head, &mut later].into_iter().enumerate() {
+                    if done[idx] || waits[idx].as_ref().is_some_and(|w| !w.has_advanced()) {
+                        continue;
+                    }
+                    waits[idx] = None;
+                    match worker.step()? {
+                        Progress::Batch(array) => extract_struct_i64(array, &mut ctx, &mut out)?,
+                        Progress::Done => done[idx] = true,
+                        Progress::Yield => {}
+                        Progress::Blocked(w) => waits[idx] = Some(w),
+                    }
+                }
+                if done == [true, true] {
+                    break;
+                }
+                if let Some((read, ack)) = io.issue_reads(None, 1).next() {
+                    ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                }
+            }
+            assert_eq!(
+                done,
+                [true, true],
+                "{order:?} stalled at {} rows",
+                out.len()
+            );
+            let mut expected = (0..(PARTS * ROWS) as i64).collect::<Vec<_>>();
+            if order == OrderMode::Reverse {
+                expected.reverse();
+            }
+            assert_eq!(out, expected);
+            assert_eq!(accountant.reserved_bytes(), 0);
+            assert_eq!(accountant.underflows(), 0);
+        }
         Ok(())
     }
 
@@ -1210,7 +2239,9 @@ mod runtime_suite {
                 .await
                 .map_err(|e| vortex_err!("{e}"))?;
             assert_eq!(eof_res.bytes.as_host().len(), 100 * 1024);
-            assert_eq!(runtime.block_cache_misses() - misses_pre_eof, 3);
+            // A single unresolved block requires the original read. No
+            // additional cache probes are issued for its remaining spans.
+            assert_eq!(runtime.block_cache_misses() - misses_pre_eof, 1);
             assert_eq!(runtime.block_cache_resident_bytes(), (256 + 100) * 1024);
             assert_eq!(
                 accountant.reserved_bytes(),
@@ -1329,8 +2360,10 @@ mod runtime_suite {
             const TOTAL_ROWS: usize = MORSELS * (ROWS_PER_MORSEL as usize);
 
             let tight_acc = StrictHostAccountant::new(TIGHT_CAP);
+            // Leave enough soft capacity to reach the independent hard
+            // accountant on every attempted block insertion.
             let rt_oom = ScanRuntime::builder()
-                .with_memory_budget_bytes(TIGHT_CAP)
+                .with_memory_budget_bytes(2 * BLOCK_BYTES)
                 .with_accountant(Arc::clone(&tight_acc) as Arc<dyn HostMemoryAccountant>)
                 .with_io_limits(IoLimits::new(BLOCK_BYTES, 1))
                 .with_block_cache(512 * 1024, BLOCK_BYTES)
@@ -1388,7 +2421,30 @@ mod runtime_suite {
             );
             driver.insert(obj_1, payload);
             let (p1, b1) = SingleI64Table::build_morsel_plan(obj_1, MORSELS, ROWS_PER_MORSEL);
-            drop(drain_scan_values(&rt_evict, p1, b1, 2).await?);
+            assert_eq!(drain_scan_values(&rt_evict, p1, b1, 2).await?, expected);
+            assert_eq!(
+                shared_acc.reserved_bytes(),
+                rt_evict.block_cache_resident_bytes()
+            );
+            // Concurrent results can still own their 32 KiB when the last
+            // cache copy is offered. Warm the full working set with a
+            // single outstanding read before forcing the 64 KiB eviction.
+            let scope = rt_evict.scheduler().scope();
+            let mut session = scope.session();
+            for i in 0..MORSELS {
+                let target = ReadTarget::new(
+                    obj_1,
+                    ByteRead::range((i * BLOCK_BYTES) as u64, BLOCK_BYTES as u32),
+                );
+                let _ = session.submit(target, IoIntent::Fetch(Priority::Demand));
+                let waiter = scope.inbox_waiter(&mut session);
+                rt_evict.pump().kick();
+                waiter.wait().await;
+                let mut done = Vec::new();
+                assert_eq!(session.poll_completions(&mut done), 1);
+                assert_eq!(done[0].result.as_ref().unwrap().len(), BLOCK_BYTES);
+            }
+            drop((session, scope));
             assert_eq!(rt_evict.block_cache_resident_bytes(), 192 * 1024);
             assert_eq!(shared_acc.reserved_bytes(), 192 * 1024);
 

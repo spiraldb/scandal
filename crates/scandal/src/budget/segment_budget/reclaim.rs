@@ -1,0 +1,78 @@
+//! A pool may serve many independent drivers. A cache owns optional
+//! references, and the backing grant alone proves what can be refunded.
+use super::{Claim, Denied, SegmentBudget};
+use crate::io::MemoryPlacement;
+use crate::sync::Callbacks;
+use std::sync::{Arc, Weak};
+
+pub(crate) trait Reclaimable: Send + Sync + 'static {
+    fn weight(&self) -> usize;
+    fn evict(&self, budget: &SegmentBudget, target: usize) -> usize;
+}
+
+impl SegmentBudget {
+    pub(crate) fn register_cache<T: Reclaimable>(&self, cache: &Arc<T>) {
+        let weak = Arc::downgrade(cache);
+        let weak: Weak<dyn Reclaimable> = weak;
+        let mut owners = self.inner.caches.lock();
+        owners.retain(|old| old.strong_count() != 0);
+        if !owners.iter().any(|old| old.ptr_eq(&weak)) {
+            owners.push(weak);
+        }
+    }
+
+    // Only required host claims can shed optional references. No registry
+    // or demand lock crosses a cache callback. Limit each pass to the
+    // original index weight so concurrent additions cannot extend it.
+    pub(super) fn reserve_required(
+        &self,
+        bytes: usize,
+        placement: MemoryPlacement,
+        claim: Claim,
+    ) -> Result<bool, Denied> {
+        let acquire = || self.reserve(bytes, placement, claim);
+        let mut result = acquire();
+        if matches!(result, Ok(true)) || !placement.is_host() {
+            return result;
+        }
+        let owners = self.inner.caches.lock().clone();
+        let snapshot: Vec<_> = owners
+            .into_iter()
+            .filter_map(|owner| {
+                let weight = owner.upgrade()?.weight();
+                (weight != 0).then_some((owner, weight))
+            })
+            .collect();
+        for (owner, mut remaining) in snapshot {
+            let Some(cache) = owner.upgrade() else {
+                continue;
+            };
+            let mut target = bytes;
+            while remaining != 0 {
+                let removed =
+                    Callbacks::invoke(|| cache.evict(self, target.min(remaining))).unwrap_or(0);
+                // Even an empty index may have raced a concurrent retirement.
+                result = acquire();
+                if matches!(result, Ok(true)) {
+                    return result;
+                }
+                if removed == 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(removed);
+                target = target.saturating_mul(2);
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+impl<F: Fn() -> usize + Send + Sync + 'static> Reclaimable for F {
+    fn weight(&self) -> usize {
+        1
+    }
+    fn evict(&self, _: &SegmentBudget, _: usize) -> usize {
+        self()
+    }
+}

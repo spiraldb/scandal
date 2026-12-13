@@ -183,51 +183,22 @@ impl Worker {
         if !page_offsets.raw_elem_rows.is_empty() && !cu.elem_conjuncts.is_empty() {
             let elem_conjuncts =
                 snapshot_elem_conjuncts(&cu.elem_conjuncts, self.shared.request.session());
-            let sync_res = {
-                let mut io_cx = IoCx::new(&self.shared.io_scope, &mut self.io_session);
-                super::unnest::try_prune_elem_zones_sync(
-                    &target.elements,
-                    &page_offsets.raw_elem_rows,
-                    &elem_conjuncts,
-                    &mut io_cx,
-                    &mut self.exec_ctx,
-                )
+            let task = self.spawn_unnest_elem_zones_task(
+                Arc::clone(&target.elements),
+                page_offsets.raw_elem_rows.clone(),
+                elem_conjuncts,
+            );
+            let est_bytes = bufs.total_bytes();
+            let pending = PendingNode::UnnestElemZones {
+                state,
+                target,
+                offsets_plan: page_offsets,
+                rem_offsets,
+                carried_bufs: bufs.clone(),
+                task,
             };
-            match sync_res {
-                Some(Ok((surv_rows, pruned_zones))) => {
-                    if pruned_zones > 0 {
-                        self.stats.zones_pruned_static += pruned_zones;
-                        self.flush_telemetry();
-                    }
-                    return self.after_unnest_elem_zones_pruned(
-                        state,
-                        target,
-                        page_offsets,
-                        rem_offsets,
-                        surv_rows,
-                        bufs,
-                    );
-                }
-                Some(Err(e)) => return Err(e),
-                None => {
-                    let task = self.spawn_unnest_elem_zones_task(
-                        Arc::clone(&target.elements),
-                        page_offsets.raw_elem_rows.clone(),
-                        elem_conjuncts,
-                    );
-                    let est_bytes = bufs.total_bytes();
-                    let pending = PendingNode::UnnestElemZones {
-                        state,
-                        target,
-                        offsets_plan: page_offsets,
-                        rem_offsets,
-                        carried_bufs: bufs.clone(),
-                        task,
-                    };
-                    let _ = self.poll_pending_node_slot(pending, est_bytes)?;
-                    return Ok(());
-                }
-            }
+            let _ = self.poll_pending_node_slot(pending, est_bytes)?;
+            return Ok(());
         }
         let raw_rows = page_offsets.raw_elem_rows.clone();
         self.after_unnest_elem_zones_pruned(

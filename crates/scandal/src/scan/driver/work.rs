@@ -167,7 +167,10 @@ impl Work {
             observer: config.observer,
             partials: None,
             frontier,
-            steal_pool: StealPool::new(),
+            steal_pool: StealPool::new(
+                scheduler.budget().is_some_and(|b| b.accountant().is_some()),
+                output.order_buffer().cloned(),
+            ),
             scheduler,
             io_scope,
             bindings: Arc::new(LeaseBindings {

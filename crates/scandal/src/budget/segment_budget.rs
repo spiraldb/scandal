@@ -1,18 +1,28 @@
 //! Relaxed segment-only `SegmentBudget` with Global Pioneer overshoot & 75% Prefetch gate (`R3`, `R4`, `S0`, `S9`).
 
+use crate::sync::Callbacks;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Wake;
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
+use crate::io::read_batch::unclaimed::Unclaimed;
 use crate::io::{DeviceId, MemoryPlacement};
 use crate::sync::{WaitQueue, Waiter};
 
+mod backing;
 mod pool;
+mod reclaim;
+pub(crate) use reclaim::Reclaimable;
+
+use backing::HostPool;
+pub(crate) use backing::{Publication, guard_host, import_host};
 
 use pool::{Claim, Pool};
 
@@ -99,8 +109,6 @@ struct PioneerRegistry {
     active: BTreeMap<PioneerKey, u32>,
 }
 
-type AuxCacheEvictor = Arc<dyn Fn(usize) -> usize + Send + Sync>;
-
 struct Denied {
     error: VortexError,
     outstanding: bool,
@@ -135,10 +143,9 @@ impl Default for DevicePool {
 }
 
 struct SegmentBudgetInner {
-    host: Pool,
-    accountant: Option<Arc<dyn HostMemoryAccountant>>,
-    aux_evictor: RwLock<Option<AuxCacheEvictor>>,
-    reserve_host_io: bool,
+    unclaimed: Unclaimed,
+    host: Arc<HostPool>,
+    caches: Mutex<Vec<std::sync::Weak<dyn Reclaimable>>>,
     device_pools: Arc<RwLock<FxHashMap<DeviceId, DevicePool>>>,
     pioneers: Mutex<PioneerRegistry>,
     queue: WaitQueue,
@@ -149,8 +156,9 @@ impl SegmentBudgetInner {
         if bytes == 0 {
             return;
         }
+        let _callbacks = Callbacks::enter();
         match placement {
-            MemoryPlacement::Host => self.host.release(bytes, cached, self.accountant.as_deref()),
+            MemoryPlacement::Host => self.host.release(bytes, cached),
             MemoryPlacement::Device(dev) => {
                 if let Some(device) = self.device_pools.read().get(&dev) {
                     device.pool.release(bytes, cached, None);
@@ -158,17 +166,6 @@ impl SegmentBudgetInner {
             }
         }
         let _ = self.queue.notify_all();
-    }
-}
-
-impl Drop for SegmentBudgetInner {
-    fn drop(&mut self) {
-        if let Some(host) = &self.accountant {
-            let rem = self.host.reported();
-            if rem > 0 {
-                host.shrink(rem);
-            }
-        }
     }
 }
 
@@ -180,6 +177,7 @@ impl Drop for SegmentBudgetInner {
 /// still fit the external [`HostMemoryAccountant`] hard ceiling.
 #[derive(Clone)]
 pub struct SegmentBudget {
+    reserve_host_io: bool,
     inner: Arc<SegmentBudgetInner>,
 }
 
@@ -189,8 +187,93 @@ impl fmt::Debug for SegmentBudget {
             .field("capacity_bytes", &self.capacity_bytes())
             .field("in_use_bytes", &self.in_use_bytes())
             .field("cached_bytes", &self.cached_bytes())
-            .field("has_accountant", &self.inner.accountant.is_some())
+            .field("has_accountant", &self.inner.host.accountant.is_some())
             .finish()
+    }
+}
+
+/// A consumer can release input without waiting for more storage. This
+/// obligation carries no byte charge and ends at the next suspension.
+pub(crate) struct ConsumerTurn(Arc<SegmentBudgetInner>);
+
+impl Drop for ConsumerTurn {
+    fn drop(&mut self) {
+        if self.0.host.pool.end_turn() {
+            let _ = self.0.queue.notify_all();
+        }
+    }
+}
+
+/// The first notification consumes this wait. A wake does not promise
+/// that the host will poll again (e.g. a dropped stream next() future).
+pub(crate) struct InputWait {
+    wake: Arc<WaitQueue>,
+    epoch: u64,
+    refunds: WaitQueue,
+    protected: AtomicBool,
+}
+
+impl InputWait {
+    pub(crate) fn waiter(&self) -> Waiter {
+        self.wake.waiter_at(self.epoch)
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.wake.epoch() == self.epoch
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let _callbacks = Callbacks::enter();
+        self.wake.notify_all();
+        self.release_progress();
+    }
+
+    // Publish interest first. Even if the worker never resumes, either
+    // we see the advanced epoch or the wake releases this protection.
+    pub(crate) fn protect_progress(&self) -> bool {
+        self.protected.swap(true, Ordering::AcqRel);
+        self.pending()
+    }
+
+    pub(crate) fn release_progress(&self) {
+        if self.protected.swap(false, Ordering::SeqCst) {
+            let _ = self.refunds.notify_all();
+        }
+    }
+}
+
+impl Wake for InputWait {
+    fn wake(self: Arc<Self>) {
+        self.invalidate();
+    }
+}
+
+impl SegmentBudget {
+    pub(crate) fn host_can_release(&self) -> bool {
+        self.inner.host.pool.can_still_release()
+    }
+
+    pub(crate) fn unclaimed(&self) -> &Unclaimed {
+        &self.inner.unclaimed
+    }
+
+    fn start_turn(&self) -> ConsumerTurn {
+        self.inner.host.pool.begin_turn();
+        ConsumerTurn(Arc::clone(&self.inner))
+    }
+
+    pub(crate) fn consumer_turn(&self) -> Option<ConsumerTurn> {
+        self.accountant().map(|_| self.start_turn())
+    }
+
+    pub(crate) fn input_wait(&self, wake: &Arc<WaitQueue>) -> Arc<InputWait> {
+        debug_assert!(self.accountant().is_some());
+        Arc::new(InputWait {
+            wake: Arc::clone(wake),
+            epoch: wake.epoch(),
+            refunds: self.inner.queue.clone(),
+            protected: AtomicBool::new(false),
+        })
     }
 }
 
@@ -200,7 +283,6 @@ pub(crate) enum Transfer {
     Prefetch,
     Coalesced,
     Required,
-    Progress,
 }
 
 impl SegmentBudget {
@@ -208,11 +290,11 @@ impl SegmentBudget {
     #[must_use]
     pub fn new(capacity_bytes: usize) -> Self {
         Self {
+            reserve_host_io: capacity_bytes < usize::MAX,
             inner: Arc::new(SegmentBudgetInner {
-                host: Pool::new(capacity_bytes),
-                accountant: None,
-                aux_evictor: RwLock::new(None),
-                reserve_host_io: capacity_bytes < usize::MAX,
+                unclaimed: Unclaimed::default(),
+                host: HostPool::new(capacity_bytes, None),
+                caches: Mutex::default(),
                 device_pools: Arc::default(),
                 pioneers: Mutex::new(PioneerRegistry {
                     active: BTreeMap::new(),
@@ -225,18 +307,19 @@ impl SegmentBudget {
     /// Attaches an external [`HostMemoryAccountant`] (e.g. DataFusion's `MemoryPool` adapter) and
     /// enables Reserve-Before-Dispatch for Host physical I/O in `IoScheduler`.
     #[must_use]
-    pub fn with_accountant(mut self, accountant: Arc<dyn HostMemoryAccountant>) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.accountant = Some(accountant);
-            inner.reserve_host_io = true;
+    pub fn with_accountant(self, accountant: Arc<dyn HostMemoryAccountant>) -> Self {
+        if self
+            .accountant()
+            .is_some_and(|current| Arc::ptr_eq(current, &accountant))
+        {
             return self;
         }
         Self {
+            reserve_host_io: true,
             inner: Arc::new(SegmentBudgetInner {
-                host: Pool::new(self.capacity_bytes()),
-                accountant: Some(accountant),
-                aux_evictor: RwLock::new(self.inner.aux_evictor.read().clone()),
-                reserve_host_io: true,
+                unclaimed: Unclaimed::default(),
+                host: HostPool::new(self.capacity_bytes(), Some(accountant)),
+                caches: Mutex::default(),
                 device_pools: Arc::clone(&self.inner.device_pools),
                 pioneers: Mutex::new(PioneerRegistry {
                     active: BTreeMap::new(),
@@ -249,44 +332,17 @@ impl SegmentBudget {
     /// Returns the attached [`HostMemoryAccountant`], if any.
     #[must_use]
     pub fn accountant(&self) -> Option<&Arc<dyn HostMemoryAccountant>> {
-        self.inner.accountant.as_ref()
-    }
-
-    /// Registers an auxiliary cache eviction callback (e.g. `ScandalRuntime`'s `S3FifoCache`)
-    /// invoked when the external [`HostMemoryAccountant`] pushes back on a Host reservation.
-    pub fn set_aux_evictor(&self, evictor: AuxCacheEvictor) {
-        *self.inner.aux_evictor.write() = Some(evictor);
-    }
-
-    fn evict_aux_cache(&self, target_bytes: usize) -> usize {
-        let evictor_opt = self.inner.aux_evictor.read().clone();
-        match evictor_opt {
-            Some(evict) => evict(target_bytes),
-            None => 0,
-        }
+        self.inner.host.accountant.as_ref()
     }
 
     /// Enables or disables Reserve-Before-Dispatch for `MemoryPlacement::Host` physical reads in
     /// `IoScheduler` (enabled automatically by [`Self::with_accountant`] and `ScandalRuntime`).
     #[must_use]
     pub fn with_host_io_reservation(mut self, enabled: bool) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.reserve_host_io = enabled || inner.accountant.is_some();
-            return self;
-        }
-        Self {
-            inner: Arc::new(SegmentBudgetInner {
-                host: Pool::new(self.capacity_bytes()),
-                accountant: self.inner.accountant.clone(),
-                aux_evictor: RwLock::new(self.inner.aux_evictor.read().clone()),
-                reserve_host_io: enabled || self.inner.accountant.is_some(),
-                device_pools: Arc::clone(&self.inner.device_pools),
-                pioneers: Mutex::new(PioneerRegistry {
-                    active: BTreeMap::new(),
-                }),
-                queue: self.inner.queue.clone(),
-            }),
-        }
+        // Binding policy belongs to this handle. Outstanding claims, pioneer
+        // registrations and wakeups still belong to the original pool.
+        self.reserve_host_io = enabled || self.accountant().is_some();
+        self
     }
 
     /// Returns `true` when `IoScheduler` should reserve `MemoryPlacement::Host` physical reads
@@ -294,40 +350,47 @@ impl SegmentBudget {
     #[inline]
     #[must_use]
     pub fn reserves_host_io(&self) -> bool {
-        self.inner.reserve_host_io
+        self.reserve_host_io
     }
 
     /// Necessary size condition for retaining one speculative host segment.
     /// Admission still checks current charges and the host accountant.
     pub(crate) fn can_cache_segment(&self, bytes: usize) -> bool {
-        self.inner.host.can_cache_segment(bytes)
+        self.inner.host.pool.can_cache_segment(bytes)
     }
 
     /// Configured soft/hard capacity in bytes.
     #[must_use]
     pub fn capacity_bytes(&self) -> usize {
-        self.inner.host.capacity()
+        self.inner.host.pool.capacity()
     }
 
     /// Bytes currently held by active [`SegmentPermit`]s (`in_use_bytes`).
     #[inline]
     #[must_use]
     pub fn in_use_bytes(&self) -> usize {
-        self.inner.host.active()
+        self.inner.host.pool.active()
     }
 
-    /// Bytes retained by external cache permits, including held slices.
+    /// Live backing bytes after publication, including cached segments.
+    /// An exported alias keeps its entire allocation charged after eviction.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.inner.host.pool.cached()
+    }
+
+    /// Historical name for the resident subset of total bytes.
     #[inline]
     #[must_use]
     pub fn cached_bytes(&self) -> usize {
-        self.inner.host.cached()
+        self.resident_bytes()
     }
 
     /// Bytes currently retained via external [`CachedPermit`]s (e.g. `IoScheduler` `EntryState::Held`).
     #[inline]
     #[must_use]
     pub fn external_cached_bytes(&self) -> usize {
-        self.inner.host.cached()
+        self.resident_bytes()
     }
 
     /// Read-only fast check for whether a speculative `Prefetch` of `bytes` fits below the 75% ceiling
@@ -335,7 +398,7 @@ impl SegmentBudget {
     #[inline]
     #[must_use]
     pub fn allows_prefetch(&self, bytes: usize) -> bool {
-        self.total_bytes().saturating_add(bytes) <= self.inner.host.prefetch_ceiling()
+        self.total_bytes().saturating_add(bytes) <= self.inner.host.pool.prefetch_ceiling()
     }
 
     /// Lock-free remaining byte headroom below the 75% Host prefetch ceiling (`R3`).
@@ -344,6 +407,7 @@ impl SegmentBudget {
     pub fn prefetch_headroom_bytes(&self) -> usize {
         self.inner
             .host
+            .pool
             .prefetch_ceiling()
             .saturating_sub(self.total_bytes())
     }
@@ -450,14 +514,11 @@ impl SegmentBudget {
         placement: MemoryPlacement,
         transfer: Transfer,
     ) -> VortexResult<Option<SegmentPermit>> {
+        let _callbacks = self.accountant().map(|_| Callbacks::enter());
         let acquired = match transfer {
             Transfer::Prefetch => self.try_reserve_prefetch(bytes, placement),
             Transfer::Coalesced => self.try_reserve_optional_for_dispatch(bytes, placement)?,
-            Transfer::Required | Transfer::Progress => self.try_reserve_for_dispatch(
-                bytes,
-                placement,
-                matches!(transfer, Transfer::Progress),
-            )?,
+            Transfer::Required => self.try_reserve_for_dispatch(bytes, placement, true)?,
         };
         Ok(acquired.then(|| self.permit(bytes, placement)))
     }
@@ -504,10 +565,10 @@ impl SegmentBudget {
             return Ok(true);
         }
         match placement {
-            MemoryPlacement::Host => self.inner.host.reserve(
+            MemoryPlacement::Host => self.inner.host.pool.reserve(
                 bytes,
                 claim,
-                self.inner.accountant.as_deref(),
+                self.inner.host.accountant.as_deref(),
                 &self.inner.queue,
             ),
             MemoryPlacement::Device(dev) => {
@@ -531,19 +592,11 @@ impl SegmentBudget {
         placement: MemoryPlacement,
         overshoot: impl FnOnce() -> Option<Claim>,
     ) -> VortexResult<bool> {
-        let mut claim = Claim::Demand;
-        let mut attempt = self.reserve(bytes, placement, claim);
+        let mut attempt = self.reserve_required(bytes, placement, Claim::Demand);
         if matches!(attempt, Ok(false))
             && let Some(progress) = overshoot()
         {
-            claim = progress;
-            attempt = self.reserve(bytes, placement, claim);
-        }
-        // Only a refusal by the external host can be helped by returning
-        // auxiliary buffers. They do not spend this pool's soft limit.
-        if attempt.is_err() && placement == MemoryPlacement::Host && self.evict_aux_cache(bytes) > 0
-        {
-            attempt = self.reserve(bytes, placement, claim);
+            attempt = self.reserve(bytes, placement, progress);
         }
         match attempt {
             Ok(granted) => Ok(granted),
@@ -559,11 +612,7 @@ impl SegmentBudget {
 
     /// Bypass soft capacity, evicting auxiliary buffers on hard host pressure.
     fn try_force_reserve_for(&self, bytes: usize, placement: MemoryPlacement) -> VortexResult<()> {
-        let mut attempt = self.reserve(bytes, placement, Claim::Pioneer);
-        if attempt.is_err() && self.evict_aux_cache(bytes) > 0 {
-            attempt = self.reserve(bytes, placement, Claim::Pioneer);
-        }
-        match attempt {
+        match self.reserve_required(bytes, placement, Claim::Pioneer) {
             Ok(true) => Ok(()),
             Ok(false) => Err(vortex_err!("segment reservation overflow")),
             Err(denied) => Err(denied.error),
@@ -579,7 +628,7 @@ impl SegmentBudget {
     /// Total tracked raw segment bytes (`in_use_bytes + cached_bytes`).
     #[must_use]
     pub fn total_bytes(&self) -> usize {
-        self.inner.host.total()
+        self.inner.host.pool.total()
     }
 
     /// Registers an active worker/morsel rank in the Pioneer set, returning an RAII [`PioneerGuard`].
@@ -656,6 +705,7 @@ impl SegmentBudget {
         placement: MemoryPlacement,
         intent: BudgetIntent,
     ) -> VortexResult<BudgetAcquire> {
+        let _callbacks = self.accountant().map(|_| Callbacks::enter());
         if matches!(intent, BudgetIntent::Prefetch) {
             return Ok(if self.try_reserve_prefetch(bytes, placement) {
                 BudgetAcquire::Granted(self.permit(bytes, placement))
@@ -694,6 +744,7 @@ impl SegmentBudget {
         bytes: usize,
         placement: MemoryPlacement,
     ) -> VortexResult<SegmentPermit> {
+        let _callbacks = self.accountant().map(|_| Callbacks::enter());
         self.try_force_reserve_for(bytes, placement)?;
         Ok(self.permit(bytes, placement))
     }
@@ -711,6 +762,7 @@ impl SegmentBudget {
         bytes: usize,
         placement: MemoryPlacement,
     ) -> Option<CachedPermit> {
+        let _callbacks = self.accountant().map(|_| Callbacks::enter());
         let granted = self.reserve(bytes, placement, Claim::Cache).ok()?;
         granted.then(|| CachedPermit {
             inner: Arc::clone(&self.inner),
@@ -822,6 +874,28 @@ impl SegmentPermit {
     #[must_use]
     pub const fn placement(&self) -> MemoryPlacement {
         self.placement
+    }
+
+    /// Move the exact transfer charge into an optional device cache
+    /// entry without exposing a refund between the two owners. The
+    /// publisher wakes blocked drivers once the entry is visible.
+    pub(crate) fn retain_device(&mut self) -> Option<(CachedPermit, WaitQueue)> {
+        let MemoryPlacement::Device(id) = self.placement else {
+            return None;
+        };
+        let pools = self.inner.device_pools.read();
+        let pool = &pools.get(&id)?.pool;
+        if self.bytes == 0 || !pool.can_cache_segment(self.bytes) || pool.total() > pool.capacity()
+        {
+            return None;
+        }
+        pool.publish(self.bytes);
+        let permit = CachedPermit {
+            inner: Arc::clone(&self.inner),
+            bytes: std::mem::take(&mut self.bytes),
+            placement: self.placement,
+        };
+        Some((permit, self.inner.queue.clone()))
     }
 
     /// Splits `split_bytes` off into an independent `SegmentPermit` without touching atomics.

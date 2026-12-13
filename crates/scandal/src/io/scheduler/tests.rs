@@ -24,6 +24,7 @@ use crate::io::types::{
 use super::IoScheduler;
 
 mod cancellation;
+mod conservation;
 mod gap_slabs;
 mod live_cost;
 mod placed;
@@ -163,12 +164,16 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     // Sparse announcements keep their detached slices without pinning the
     // parent slab as well.
     assert_eq!(completed.retained_bytes, 9 * 4096);
-    assert_eq!(budget.cached_bytes(), completed.retained_bytes);
+    assert_eq!(
+        budget.resident_bytes(),
+        completed.retained_bytes + phys[0].read.len()
+    );
 
     let mut completions = Vec::new();
     assert_eq!(session.poll_completions(&mut completions), 1);
     assert_eq!(completions[0].request_id, fetch_pioneer);
-    drop(completions); // Drop active Fetch slice so giant_buf has 0 active Fetch refs!
+    drop(completions);
+    assert_eq!(budget.resident_bytes(), completed.retained_bytes);
 
     // Now Fetch the previously `Announce`d 4 KiB slice -> MUST hit `EntryState::Held` in 0 I/O
     // AND its pointer MUST be detached outside `giant_addr_range` (`S9`!).
@@ -190,10 +195,11 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
         "EntryState::Held pinned coalesced 14 MiB backing instead of detaching!"
     );
 
-    // Dropping `IoScope` cleans up remaining `Held` slices -> cached_bytes returns to 0!
     drop(scope);
-    assert_eq!(budget.cached_bytes(), 0);
     assert_eq!(sched.admission().retained_bytes, 0);
+    assert_eq!(budget.resident_bytes(), 4096);
+    drop(hit_out);
+    assert_eq!(budget.total_bytes(), 0);
 }
 
 #[test]
@@ -424,9 +430,12 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     assert!(batch3.is_ready());
     assert_eq!(sched.take_reads(4, &mut phys), 0);
 
-    // Dropping `scope` deterministically releases the shared cached segment.
     drop(scope);
-    assert_eq!(budget.cached_bytes(), 0);
+    assert_eq!(sched.admission().retained_bytes, 0);
+    drop((batch1, batch3));
+    assert_eq!(budget.resident_bytes(), 65_536);
+    drop(batch2);
+    assert_eq!(budget.total_bytes(), 0);
 }
 
 #[test]

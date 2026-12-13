@@ -6,6 +6,8 @@ use core::ffi::{c_int, c_void};
 use std::fmt;
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -25,33 +27,6 @@ use crate::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadId, R
 /// individual read in a [`HostIoDriver::execute_batch`] submission finishes.
 pub type HostIoBatchStream = BoxStream<'static, (PhysicalReadId, SharedVortexResult<ReadResult>)>;
 
-// A popped read owns its scheduler reservation even before its future is first polled.
-struct SubmittedRead<'a> {
-    scheduler: &'a IoScheduler,
-    id: PhysicalReadId,
-    completed: bool,
-}
-
-impl SubmittedRead<'_> {
-    fn complete(mut self, result: SharedVortexResult<ReadResult>) {
-        self.completed = true;
-        self.scheduler.complete(self.id, result);
-    }
-}
-
-impl Drop for SubmittedRead<'_> {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.scheduler.complete(
-                self.id,
-                Err(Arc::new(vortex_err!(
-                    "host read cancelled before completion"
-                ))),
-            );
-        }
-    }
-}
-
 impl IoScheduler {
     /// Drive one batch of reads, acknowledging every issued ID even if the
     /// batch is dropped mid-flight. Dropping a read future must cancel its I/O.
@@ -63,8 +38,7 @@ impl IoScheduler {
     where
         F: Future<Output = SharedVortexResult<ReadResult>>,
     {
-        let mut reads = Vec::new();
-        self.take_reads(max_batch, &mut reads);
+        let reads = self.issue_reads(None, max_batch);
         let count = reads.len();
         if count == 0 {
             return 0;
@@ -72,16 +46,9 @@ impl IoScheduler {
         let execute = &execute;
         let mut pending: FuturesUnordered<_> = reads
             .into_iter()
-            .map(|read| {
-                let submission = SubmittedRead {
-                    scheduler: self,
-                    id: read.id,
-                    completed: false,
-                };
-                async move {
-                    let result = execute(read).await;
-                    submission.complete(result);
-                }
+            .map(|(read, submission)| async move {
+                let result = execute(read).await;
+                submission.complete(result);
             })
             .collect();
         while pending.next().await.is_some() {}
@@ -122,6 +89,8 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
         self.execute_read(pr)
     }
 
+    /// Transport only. Retain the corresponding [`super::ReadAck`] tokens
+    /// until each result or until the stream has stopped the operations.
     /// Submits a batch of popped [`PhysicalRead`]s together and yields each `(PhysicalReadId, result)`
     /// as soon as it completes (avoiding per-read async task spawns when the underlying storage
     /// supports multi-range batching such as `VortexReadAt::read_ranges`).
@@ -139,7 +108,19 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
 
     /// Drains up to `max_batch` queued [`PhysicalRead`]s from `scheduler` and completes them synchronously.
     /// Returns the number of physical reads completed.
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize;
+    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
+        let reads = scheduler.issue_reads(None, max_batch);
+        let count = reads.len();
+        for (read, ack) in reads {
+            let result = self.execute_read_sync(read).unwrap_or_else(|| {
+                Err(Arc::new(vortex_err!(
+                    "asynchronous transport needs an I/O pump"
+                )))
+            });
+            ack.complete(result);
+        }
+        count
+    }
 
     /// Releases any driver-internal file descriptor, path entry, or memory buffer associated with `id`.
     fn unregister_object(&self, _id: ObjectId) {}
@@ -180,9 +161,12 @@ impl MemoryObjectDriver {
 
     /// Inserts an in-memory object buffer for `id`.
     pub fn insert(&self, id: ObjectId, data: Bytes) {
-        self.objects
+        // A foreign owner may reenter the registry when its last alias goes.
+        let old = self
+            .objects
             .write()
             .insert(id, (data, Arc::new(ObjectCounter::default())));
+        drop(old);
     }
 
     /// Removes the in-memory object buffer bound to `id`, dropping its backing [`Bytes`] outside the lock.
@@ -281,18 +265,6 @@ impl HostIoDriver for MemoryObjectDriver {
         Box::pin(async move { res })
     }
 
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
-        let mut reads = Vec::new();
-        scheduler.take_reads(max_batch, &mut reads);
-        let count = reads.len();
-        for pr in reads {
-            let id = pr.id;
-            let res = self.exec_sync_one(&pr);
-            scheduler.complete(id, res);
-        }
-        count
-    }
-
     fn drive_async<'a>(
         &'a self,
         scheduler: &'a Arc<IoScheduler>,
@@ -332,7 +304,8 @@ impl LocalFileDriver {
 
     /// Registers an already-opened `Arc<File>` with known `file_len` under `id`.
     pub fn insert(&self, id: ObjectId, file: Arc<File>, file_len: u64) {
-        self.files.write().insert(id, (file, file_len));
+        let old = self.files.write().insert(id, (file, file_len));
+        drop(old);
     }
 
     /// Unregisters `id`, dropping its `Arc<File>` handle outside the lock so the OS file descriptor
@@ -363,7 +336,7 @@ impl LocalFileDriver {
     }
 
     fn pread_one(&self, pr: &PhysicalRead) -> SharedVortexResult<ReadResult> {
-        let (file_ptr, raw_fd, file_len) = {
+        let (file_ptr, file_len) = {
             let guard = self.files.read();
             let Some((file, file_len)) = guard.get(&pr.object) else {
                 return Err(Arc::new(vortex_err!(
@@ -371,16 +344,7 @@ impl LocalFileDriver {
                     pr.object
                 )));
             };
-            #[cfg(unix)]
-            {
-                use std::os::fd::AsRawFd;
-                // Keep `Arc<File>` alive across the `pread` syscall without holding the RwLock!
-                (Arc::clone(file), file.as_raw_fd(), *file_len)
-            }
-            #[cfg(not(unix))]
-            {
-                (Arc::clone(file), 0_i32, *file_len)
-            }
+            (Arc::clone(file), *file_len)
         };
         let (offset, length, align, obj_len) = match pr.read {
             ByteRead::Range {
@@ -398,11 +362,23 @@ impl LocalFileDriver {
                 )
             }
         };
-        let buf = read_exact_positional_aligned(&file_ptr, raw_fd, length, align, offset)?;
+        let buf = Self::read_at(&file_ptr, offset, length, align)?;
         self.total_gets.fetch_add(1, Ordering::AcqRel);
         self.total_bytes
             .fetch_add(u64::try_from(length).unwrap_or(0), Ordering::AcqRel);
         Ok(ReadResult::new(BufferHandle::new_host(buf), obj_len))
+    }
+
+    /// Read into one aligned allocation without moving the file cursor.
+    /// The borrow covers the entire synchronous transfer, even if its
+    /// caller is an asynchronous adapter with a cancellable future.
+    pub fn read_at(
+        file: &File,
+        offset: u64,
+        length: usize,
+        align: Alignment,
+    ) -> SharedVortexResult<ByteBuffer> {
+        read_exact_positional_aligned(file, length, align, offset)
     }
 }
 
@@ -412,8 +388,7 @@ impl LocalFileDriver {
 /// have been initialized by the kernel.
 #[cfg(unix)]
 fn read_exact_positional_aligned(
-    _keep_alive: &Arc<File>,
-    raw_fd: c_int,
+    file: &File,
     length: usize,
     align: Alignment,
     offset: u64,
@@ -445,12 +420,12 @@ fn read_exact_positional_aligned(
                     "LocalFileDriver pread offset overflow at {offset} + {done}"
                 ))
             })?;
-        // SAFETY: `done < length <= spare.len()`, `raw_fd` is kept open by `_keep_alive: &Arc<File>`,
+        // SAFETY: `done < length <= spare.len()`, the file is borrowed through the syscall,
         // and `base_ptr.add(done)` points to `length - done` valid writable uninitialized bytes
         // exclusively owned by `buf`.
         let rc = unsafe {
             pread(
-                raw_fd,
+                file.as_raw_fd(),
                 base_ptr.add(done).cast::<c_void>(),
                 length - done,
                 cur_off,
@@ -491,8 +466,7 @@ fn read_exact_positional_aligned(
 
 #[cfg(not(unix))]
 fn read_exact_positional_aligned(
-    file: &Arc<File>,
-    _raw_fd: i32,
+    file: &File,
     length: usize,
     align: Alignment,
     mut offset: u64,
@@ -546,18 +520,6 @@ impl HostIoDriver for LocalFileDriver {
         Box::pin(async move { res })
     }
 
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
-        let mut reads = Vec::new();
-        scheduler.take_reads(max_batch, &mut reads);
-        let count = reads.len();
-        for pr in reads {
-            let id = pr.id;
-            let res = self.pread_one(&pr);
-            scheduler.complete(id, res);
-        }
-        count
-    }
-
     fn drive_async<'a>(
         &'a self,
         scheduler: &'a Arc<IoScheduler>,
@@ -591,7 +553,33 @@ mod tests {
         PhysicalRead, PhysicalReadId, Priority, ReadResult, ReadTarget,
     };
 
-    use super::{HostIoDriver, LocalFileDriver};
+    use super::{Bytes, HostIoDriver, LocalFileDriver, MemoryObjectDriver};
+    use std::sync::Weak;
+
+    #[test]
+    fn retired_memory_owners_can_observe_the_new_mapping() {
+        struct Owner(Weak<MemoryObjectDriver>, ObjectId);
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                b"old"
+            }
+        }
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                let driver = self.0.upgrade().unwrap();
+                let objects = driver
+                    .objects
+                    .try_read()
+                    .expect("retired inside registry write");
+                assert_eq!(objects[&self.1].0.as_ref(), b"new");
+            }
+        }
+        let driver = Arc::new(MemoryObjectDriver::new());
+        let id = IoScheduler::default().register(ObjectSpec::nvme("replacement", Some(3)));
+        driver.insert(id, Bytes::from_owner(Owner(Arc::downgrade(&driver), id)));
+        driver.insert(id, Bytes::from_static(b"new"));
+        assert!(driver.unregister(id));
+    }
 
     #[derive(Debug)]
     struct PendingDriver;

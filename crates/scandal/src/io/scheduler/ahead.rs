@@ -8,7 +8,7 @@ use vortex_array::buffer::BufferHandle;
 
 use super::demand::{CoalescedSlab, EntryState, Hint};
 use super::{IoScheduler, Settlement};
-use crate::budget::DetachPolicy;
+
 use crate::io::session::Destination;
 use crate::io::{IoIntent, IoRequest, IoSession, MemoryPlacement, ReadTarget};
 
@@ -107,23 +107,25 @@ impl IoScheduler {
         let key = (read, req.placement());
         let stripe = shard.sub_shard_for_read(read);
         let demand = shard.sub_shards[stripe].demand.lock();
+        let exact = self.hard_host(req.placement());
         if let Some(entry) = demand.entries.get(&key)
-            && let EntryState::Held { buffer, .. } = &entry.state
+            && let EntryState::Held {
+                buffer,
+                alignment,
+                backing,
+                ..
+            } = &entry.state
+            && self.cache_fits(key, *alignment, 0, *backing, exact)
         {
             let buffer = buffer.clone();
             drop(demand);
-            return Self::aligned_handle(buffer, req.alignment()).ok();
+            return self.aligned_handle(&buffer, req.alignment()).ok();
         }
-        let (index, range) = CoalescedSlab::lookup(&demand.gap_slabs, key)?;
+        let (index, range) = CoalescedSlab::lookup(self, &demand.gap_slabs, key, exact)?;
         let buffer = demand.gap_slabs[index].buffer.clone();
         drop(demand);
-        let detach = DetachPolicy::should_detach(range.len(), buffer.len());
-        Some(DetachPolicy::slice_handle(
-            &buffer,
-            range,
-            req.alignment(),
-            detach,
-        ))
+        self.delivery_slice(&buffer, range, req.alignment(), true)
+            .ok()
     }
 }
 

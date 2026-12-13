@@ -34,9 +34,8 @@ const DEFAULT_WRITER_CONCURRENCY: usize = 4;
 ///   leader future cancels mid-flight!).
 /// - **Graceful degradation**: any `KvCache::get` error increments `stats.errors` and degrades to a
 ///   clean cache miss (`None`) so transient cache outages never fail user queries.
-/// - **Zero-blocking out-of-band writes**: [`Self::maybe_enqueue_write`] evaluates
-///   [`CachePolicy::should_store`], constructs the [`CacheWritePayload`] *only* when admitted, and
-///   pushes it into [`CacheWriteSink`] in $O(1)$ without blocking scan workers.
+/// - **Bounded writes**. [`Self::maybe_enqueue_write`] checks policy and reserves queue
+///   capacity before encoding. Backend latency stays off the reader path.
 #[derive(Clone)]
 pub struct ScanKvCache {
     backend: Arc<dyn KvCache>,
@@ -221,7 +220,7 @@ impl ScanKvCache {
     }
 
     /// Evaluates [`CachePolicy::should_store`] on `candidate`; if admitted, invokes `make_payload`
-    /// once and enqueues the job non-blockingly into [`CacheWriteSink`].
+    /// once after reserving capacity in [`CacheWriteSink`].
     ///
     /// Returns `true` iff the job was both admitted by policy and accepted into the write queue.
     pub fn maybe_enqueue_write(
@@ -238,9 +237,10 @@ impl ScanKvCache {
             }
             StoreDecision::Store { ttl_secs, priority } => {
                 self.stats.writes_admitted.fetch_add(1, Ordering::Relaxed);
-                let payload = make_payload();
-                let job = CacheWriteJob::new(candidate.key, payload, ttl_secs, priority);
-                self.write_sink.try_enqueue(job, &self.stats)
+                self.write_sink
+                    .try_enqueue_with(candidate.estimated_bytes, &self.stats, || {
+                        CacheWriteJob::new(candidate.key, make_payload(), ttl_secs, priority)
+                    })
             }
         }
     }
@@ -289,14 +289,16 @@ impl ScanKvCache {
         max_concurrency: usize,
     ) -> CacheWriterGuard {
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop);
+        let owner = Arc::downgrade(&stop);
         let sink = Arc::clone(&self.write_sink);
         let sink_guard = Arc::clone(&self.write_sink);
         let backend = Arc::clone(&self.backend);
         let stats = Arc::clone(&self.stats);
         let task = handle.spawn(async move {
-            CacheWriteDriver::run_until(sink, backend, stats, max_concurrency, Some(stop_clone))
-                .await;
+            CacheWriteDriver::drive(sink, backend, stats, max_concurrency, move || {
+                owner.upgrade().map(|flag| flag.load(Ordering::Acquire))
+            })
+            .await;
         });
         CacheWriterGuard::new(stop, sink_guard, task)
     }

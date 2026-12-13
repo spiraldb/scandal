@@ -111,6 +111,9 @@ impl Worker {
                 .iter()
                 .map(|req| (req.target, req.placement(), req.scope_retain())),
         );
+        if self.shared.steal_pool.metered {
+            batch.track();
+        }
         let ahead = (!reads.optional().is_empty()).then(|| {
             ReadAhead::stage_with_hints(
                 &self.shared.scheduler,

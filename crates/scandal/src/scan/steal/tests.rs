@@ -43,7 +43,7 @@ fn mixed_slot_removals_undo_saturation_and_clear_only_the_last_ready_flag() {
 
 #[test]
 fn owner_pops_peer_thefts_and_handoffs_match_fifo_rescan() {
-    let pool = StealPool::new();
+    let pool = StealPool::new(false, None);
     let owner = pool.register();
     let peer = pool.register();
     let mut hint = 0;
@@ -73,7 +73,7 @@ fn owner_pops_peer_thefts_and_handoffs_match_fifo_rescan() {
 
 #[test]
 fn idle_probe_recovers_missed_work_without_another_notification() {
-    let pool = StealPool::new();
+    let pool = StealPool::new(false, None);
     let workers: Vec<_> = (0..9).map(|_| pool.register()).collect();
     let thief = &workers[0];
     let victim = &workers[8];
@@ -114,7 +114,7 @@ impl Wake for RetireOnWake {
 
 #[test]
 fn final_steal_can_wake_a_retiring_worker() {
-    let pool = StealPool::new();
+    let pool = StealPool::new(false, None);
     let owner = pool.register();
     let peer = pool.register();
     owner.push_back(StealableSlot::BenchDummy { est_bytes: 1 });

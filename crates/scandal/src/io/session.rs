@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use vortex_error::vortex_err;
 
+use crate::budget::SegmentBudget;
 use crate::sync::WaitQueue;
 
 use super::read_batch::{BatchSink, BatchSlotId};
@@ -34,15 +35,15 @@ pub(crate) enum Destination {
 impl Destination {
     pub(super) fn live(&self) -> bool {
         match self {
-            Self::Session(_) => true,
+            Self::Session(..) => true,
             Self::Batch(sink, _) => sink.is_live(),
             Self::Ahead(sink) => sink.live(),
         }
     }
 
-    pub(super) fn into_sink(self, inbox: &Arc<SessionInbox>) -> CompletionSink {
+    pub(super) fn into_sink(self, route: &SessionRoute) -> CompletionSink {
         match self {
-            Self::Session(id) => CompletionSink::Inbox(Arc::clone(inbox), id),
+            Self::Session(id) => CompletionSink::Inbox(Arc::clone(&route.inbox), id),
             Self::Batch(batch, slot) => CompletionSink::Batch { batch, slot },
             Self::Ahead(_) => unreachable!("a hint has no completion"),
         }
@@ -51,7 +52,9 @@ impl Destination {
 
 /// Shared completion inbox populated in batched `deliver()` calls by `IoScheduler::complete`.
 pub(crate) struct SessionInbox {
-    pub(super) arrived: Mutex<Vec<Completion>>,
+    // Only the session can take the inbox. A producer already detached
+    // from the demand table can still race the final withdrawal.
+    arrived: Mutex<Option<Vec<Completion>>>,
     pub(super) queue: WaitQueue,
 }
 
@@ -64,27 +67,53 @@ impl fmt::Debug for SessionInbox {
 impl SessionInbox {
     pub(crate) fn new() -> Self {
         Self {
-            arrived: Mutex::new(Vec::new()),
+            arrived: Mutex::new(Some(Vec::new())),
             queue: WaitQueue::new(),
         }
     }
 
-    /// Delivers standalone session completions in one lock acquisition and wakes once!
-    pub(crate) fn deliver_batch(&self, completions: &mut Vec<Completion>) {
-        if completions.is_empty() {
-            return;
+    pub(super) fn is_empty(&self) -> bool {
+        self.arrived.lock().as_ref().is_none_or(Vec::is_empty)
+    }
+
+    fn close(&self, settlement: &mut Settlement) {
+        let arrived = self.arrived.lock().take();
+        if let Some(arrived) = arrived {
+            settlement.discard(arrived);
         }
-        {
-            let mut arrived = self.arrived.lock();
-            arrived.append(completions);
+        settlement.wakes.push(self.queue.clone());
+    }
+
+    /// Publication and withdrawal have a single order. Both paths return
+    /// discarded grants through the caller's unlocked settlement.
+    pub(super) fn deliver_batch(
+        &self,
+        mut completions: Vec<Completion>,
+        settlement: &mut Settlement,
+    ) {
+        let mut inbox = self.arrived.lock();
+        if let Some(arrived) = inbox.as_mut() {
+            arrived.append(&mut completions);
+            settlement.wakes.push(self.queue.clone());
+        } else {
+            drop(inbox);
+            settlement.discard(completions);
         }
-        let _ = self.queue.notify_all();
     }
 }
 
 /// Unique identifier for a worker `IoSession`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionId(pub u64);
+
+/// A batch can publish a replacement on its original route without
+/// borrowing the session's staging buffers or owning its inbox lifetime.
+#[derive(Clone)]
+pub(super) struct SessionRoute {
+    pub(super) id: SessionId,
+    pub(super) inbox: Arc<SessionInbox>,
+    pub(super) flushed_fetches: Arc<AtomicUsize>,
+}
 
 /// Worker-local swap-buffer I/O session (`DESIGN.md` §4.1, `PR #12594`).
 ///
@@ -93,10 +122,10 @@ pub struct SessionId(pub u64);
 /// capacities are recycled across morsels (~0 steady-state allocations!).
 pub struct IoSession {
     pub(super) scheduler: Weak<IoScheduler>,
-    id: SessionId,
+    pub(super) budget: Option<SegmentBudget>,
+    pub(super) route: SessionRoute,
     scope_id: ScopeId,
     next_req_seq: u64,
-    pub(crate) inbox: Arc<SessionInbox>,
     // Only inbox requests belong to this session. A batch can be moved
     // to another worker without transferring the producing session.
     direct: FxHashMap<IoRequestId, (ReadTarget, MemoryPlacement)>,
@@ -104,7 +133,6 @@ pub struct IoSession {
     pub(super) flushing: Vec<(IoRequest, Destination)>,
     pub(crate) releases: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) releasing: Vec<(ReadTarget, MemoryPlacement)>,
-    pub(crate) flushed_fetches: Arc<AtomicUsize>,
     pub(super) active_sessions: Arc<AtomicUsize>,
 }
 
@@ -117,10 +145,17 @@ impl Drop for IoSession {
         let io = self.scheduler.upgrade();
         let mut settlement = Settlement::default();
         if !self.direct.is_empty() {
-            if let Some(io) = &io {
-                io.withdraw_inbox(&self.inbox, self.direct.values().copied(), &mut settlement);
+            if let Some(budget) = &self.budget {
+                settlement.protect(budget);
             }
-            settlement.wakes.push(self.inbox.queue.clone());
+            if let Some(io) = &io {
+                io.withdraw_inbox(
+                    &self.route.inbox,
+                    self.direct.values().copied(),
+                    &mut settlement,
+                );
+            }
+            self.route.inbox.close(&mut settlement);
         }
         // Published slots follow the consumer. Only this session can settle
         // batches that never made it to a flush.
@@ -130,7 +165,7 @@ impl Drop for IoSession {
                 let error = cancelled
                     .get_or_insert_with(|| Arc::new(vortex_err!("unpublished batch cancelled")));
                 settlement.queue(
-                    self.id,
+                    self.route.id,
                     CompletionSink::Batch { batch, slot },
                     Err(Arc::clone(error)),
                 );
@@ -143,7 +178,7 @@ impl Drop for IoSession {
 impl fmt::Debug for IoSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IoSession")
-            .field("id", &self.id)
+            .field("id", &self.route.id)
             .field("scope_id", &self.scope_id)
             .field("staged_submits", &self.submits.len())
             .field("staged_releases", &self.releases.len())
@@ -153,38 +188,44 @@ impl fmt::Debug for IoSession {
 
 impl IoSession {
     pub(crate) fn new(
-        scheduler: Weak<IoScheduler>,
+        scheduler: &Arc<IoScheduler>,
         id: SessionId,
         scope_id: ScopeId,
         active_sessions: Arc<AtomicUsize>,
     ) -> Self {
         active_sessions.fetch_add(1, Ordering::AcqRel);
         Self {
-            scheduler,
-            id,
+            scheduler: Arc::downgrade(scheduler),
+            budget: scheduler
+                .budget()
+                .filter(|b| b.accountant().is_some())
+                .cloned(),
+            route: SessionRoute {
+                id,
+                inbox: Arc::new(SessionInbox::new()),
+                flushed_fetches: Arc::new(AtomicUsize::new(0)),
+            },
             scope_id,
             next_req_seq: 1,
-            inbox: Arc::new(SessionInbox::new()),
             direct: FxHashMap::default(),
             submits: Vec::with_capacity(32),
             flushing: Vec::with_capacity(32),
             releases: Vec::with_capacity(32),
             releasing: Vec::with_capacity(32),
-            flushed_fetches: Arc::new(AtomicUsize::new(0)),
             active_sessions,
         }
     }
 
     #[inline]
     pub(crate) fn flushed_fetches_counter(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.flushed_fetches)
+        Arc::clone(&self.route.flushed_fetches)
     }
 
     /// Unique identifier of this session.
     #[inline]
     #[must_use]
     pub const fn id(&self) -> SessionId {
-        self.id
+        self.route.id
     }
 
     /// Owning `ScopeId` for RAII interest cleanup.
@@ -250,8 +291,10 @@ impl IoSession {
     pub fn poll_completions(&mut self, out: &mut Vec<Completion>) -> usize {
         let before = out.len();
         {
-            let mut arrived = self.inbox.arrived.lock();
-            out.append(&mut *arrived);
+            let mut arrived = self.route.inbox.arrived.lock();
+            if let Some(arrived) = arrived.as_mut() {
+                out.append(arrived);
+            }
         }
         for completion in &out[before..] {
             self.direct.remove(&completion.request_id);

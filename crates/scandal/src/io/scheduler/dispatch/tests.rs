@@ -42,6 +42,10 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
         let (tx, rx) = mpsc::channel();
         let callback = Arc::clone(&sched);
         *host.on_grant.lock() = Some(Box::new(move || {
+            // A competing pump kicked from the host callback cannot
+            // retire while a provisional offer owns the only ticket.
+            assert!(!callback.has_formable_io());
+            assert!(callback.needs_driver());
             let shard = callback.shard(object).unwrap_or_else(|| unreachable!());
             for stripe in &shard.sub_shards {
                 assert!(stripe.demand.try_lock().is_some());
@@ -59,7 +63,7 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
         let mut reads = Vec::new();
         assert_eq!(sched.take_reads(1, &mut reads), 0);
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
-        let _replacement_consumer = rx.try_recv().ok();
+        let replacement_consumer = rx.try_recv().ok();
         assert_eq!(sched.admission().queued_reads, usize::from(!retire));
         assert_eq!(host.charged.load(Ordering::Relaxed), 0);
         if !retire {
@@ -72,6 +76,8 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
                     None,
                 )),
             );
+            assert_eq!(host.charged.load(Ordering::Relaxed), 64);
+            drop(replacement_consumer);
             assert_eq!(host.charged.load(Ordering::Relaxed), 0);
         }
         assert_eq!(budget.total_bytes(), 0);
@@ -397,9 +403,11 @@ fn announcement_cannot_inherit_the_last_fetch_credit() {
         assert_eq!(sched.take_reads(1, &mut reads), 0);
         assert_eq!(host.charged.load(Ordering::Relaxed), 0);
         assert!(!sched.has_pending_io());
-        let _ = session.submit(
+        let _wave = crate::io::ReadBatch::subscribe_at(
+            &mut session,
             ReadTarget::new(object, ByteRead::range(64, 64)),
-            IoIntent::Fetch(Priority::Demand),
+            crate::io::MemoryPlacement::Host,
+            Priority::Demand,
         );
         scope.flush(&mut session);
         assert_eq!(sched.take_reads(1, &mut reads), 1);

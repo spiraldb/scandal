@@ -12,7 +12,7 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, Priority, ReadBatch, ReadTarget};
+use scandal::io::{ByteRead, FormatBatch, IoIntent, IoRequest, ObjectId, Priority, ReadTarget};
 use scandal::plan::{
     DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
     ReadBuffers, RowSet, SeekGranularity, SortOrder,
@@ -660,24 +660,24 @@ pub(crate) fn build_single_row_group_plan(
     }
 }
 
-pub(crate) enum StagedOpenRound1 {
+pub(crate) enum StagedOpenRound1<'s> {
     SmallWholeFile {
         len_usize: usize,
-        batch: ReadBatch,
+        batch: FormatBatch<'s>,
     },
     HeaderAndTail {
         spec_tail_info: Option<(i64, usize)>,
-        batch: ReadBatch,
+        batch: FormatBatch<'s>,
     },
 }
 
 /// Synchronously stages Round-Trip 1 of [`DuckDbDatabase::open_with_options`] onto `io` (so
 /// `NodeTask::flushed_fetches()` increments immediately with zero duplicate GETs).
-pub(crate) fn stage_open_round1_sync(
+pub(crate) fn stage_open_round1_sync<'s>(
     object_id: ObjectId,
     options: DuckDbOpenOptions,
-    io: &mut IoCx<'_>,
-) -> StagedOpenRound1 {
+    io: &mut IoCx<'s>,
+) -> StagedOpenRound1<'s> {
     let known_len = io.scheduler().object_len(object_id);
 
     if let Some(file_len) = known_len
@@ -728,7 +728,7 @@ pub(crate) fn stage_open_round1_sync(
 pub(crate) async fn finish_open_after_round1(
     object_id: ObjectId,
     options: DuckDbOpenOptions,
-    staged: StagedOpenRound1,
+    staged: StagedOpenRound1<'_>,
     io: &mut IoCx<'_>,
 ) -> VortexResult<DuckDbDatabase> {
     match staged {
@@ -912,20 +912,20 @@ async fn satisfy_from_speculative_or_fetch(
     Ok(())
 }
 
-pub(crate) struct PendingMetaBatch {
+pub(crate) struct PendingMetaBatch<'s> {
     unique_ids: Vec<i64>,
     offsets: Vec<u64>,
     alloc_usize: usize,
-    batch: ReadBatch,
+    batch: FormatBatch<'s>,
 }
 
-pub(crate) fn submit_meta_blocks_sync(
+pub(crate) fn submit_meta_blocks_sync<'s>(
     object_id: ObjectId,
     header: &DuckDbFileHeader,
     block_ids: &[i64],
     store: &MetadataBlockStore,
-    io: &mut IoCx<'_>,
-) -> VortexResult<Option<PendingMetaBatch>> {
+    io: &mut IoCx<'s>,
+) -> VortexResult<Option<PendingMetaBatch<'s>>> {
     let mut unique_ids = Vec::with_capacity(block_ids.len());
     for &bid in block_ids {
         if bid >= 0 && !store.contains(bid) && !unique_ids.contains(&bid) {
@@ -959,7 +959,7 @@ pub(crate) fn submit_meta_blocks_sync(
 }
 
 pub(crate) async fn complete_meta_blocks_batch(
-    pending: PendingMetaBatch,
+    pending: PendingMetaBatch<'_>,
     store: &MetadataBlockStore,
 ) -> VortexResult<()> {
     let handles = pending.batch.wait().await?;

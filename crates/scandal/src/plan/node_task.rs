@@ -10,6 +10,8 @@ use futures::task::{ArcWake, waker_ref};
 use vortex_error::{VortexResult, vortex_err};
 
 use super::IoCx;
+use crate::budget::segment_budget::InputWait;
+use crate::io::read_batch::TaskInputs;
 use crate::io::{IoScheduler, IoScope};
 
 /// A Pending operation must retain a wake path or already have woken.
@@ -38,6 +40,7 @@ impl ArcWake for TaskWake {
 pub(crate) struct NodeTask<Out> {
     // A stale format waker cannot retain a retired worker.
     parent: Option<Arc<Waker>>,
+    inputs: Option<Arc<TaskInputs>>,
     future: Option<BoxFuture<'static, VortexResult<Out>>>,
 
     // Probe reports this count as a metric. Only the current poll can authorize a wait.
@@ -82,14 +85,63 @@ impl<Out: Send + 'static> NodeTask<Out> {
             + Send
             + 'static,
     {
+        Self::build(owner, arg, scope, None, start)
+    }
+
+    pub(crate) fn for_worker<T, Arg, F>(
+        owner: Arc<T>,
+        arg: Arg,
+        scope: Arc<IoScope>,
+        start: F,
+    ) -> Self
+    where
+        T: ?Sized + Send + Sync + 'static,
+        Arg: Send + Sync + 'static,
+        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
+            + Send
+            + 'static,
+    {
+        let inputs = scope
+            .scheduler()
+            .budget()
+            .filter(|b| b.accountant().is_some())
+            .map(|_| Arc::new(TaskInputs::default()));
+        Self::build(owner, arg, scope, inputs, start)
+    }
+
+    pub(crate) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
+        self.inputs
+            .as_ref()
+            .is_some_and(|inputs| inputs.sponsor(wait))
+    }
+
+    fn build<T, Arg, F>(
+        owner: Arc<T>,
+        arg: Arg,
+        scope: Arc<IoScope>,
+        inputs: Option<Arc<TaskInputs>>,
+        start: F,
+    ) -> Self
+    where
+        T: ?Sized + Send + Sync + 'static,
+        Arg: Send + Sync + 'static,
+        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
+            + Send
+            + 'static,
+    {
         let mut session = scope.session();
         let flushed_fetches = session.flushed_fetches_counter();
+        let task = inputs.clone();
         let future = Box::pin(async move {
             let mut io = IoCx::new(&scope, &mut session);
+            if task.is_some() {
+                io.task_inputs = task.as_ref();
+            }
             start(&owner, &arg, &mut io).await
         });
         Self {
             parent: None,
+            inputs,
             future: Some(future),
             flushed_fetches,
         }

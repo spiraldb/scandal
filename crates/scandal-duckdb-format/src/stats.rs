@@ -14,7 +14,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::ZoneStats;
-use scandal::io::{IoScope, ObjectId};
+use scandal::io::ObjectId;
 use scandal::plan::{
     AggRequest, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps, IoCx, ZoneBounds,
     ZoneSelection,
@@ -125,11 +125,11 @@ impl DuckDbRowGroupEvidence {
         })
     }
 
-    fn stage_or_resolve_zone_stats(
+    fn stage_or_resolve_zone_stats<'s>(
         &self,
         col: FieldId,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<Result<Option<ZoneStats>, PendingMetaBatch>> {
+        io: &mut IoCx<'s>,
+    ) -> VortexResult<Result<Option<ZoneStats>, PendingMetaBatch<'s>>> {
         loop {
             match self.try_column_zone_stats_sync(col) {
                 Ok(st) => return Ok(Ok(st)),
@@ -152,8 +152,8 @@ impl DuckDbRowGroupEvidence {
     async fn finish_pending_zone_stats(
         &self,
         col: FieldId,
-        first_pending: PendingMetaBatch,
-        sub_scope: IoScope,
+        first_pending: PendingMetaBatch<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Option<ZoneStats>> {
         complete_meta_blocks_batch(first_pending, &self.meta_store).await?;
         let mut need = match self.try_column_zone_stats_sync(col) {
@@ -165,11 +165,8 @@ impl DuckDbRowGroupEvidence {
             .object_id
             .ok_or_else(|| vortex_err!("Missing prefetched DuckDB metadata block {need}"))?;
         let header = self.table.header_copy(&self.meta_store)?;
-        let mut sub_sess = sub_scope.session();
-        let mut sub_io = IoCx::new(&sub_scope, &mut sub_sess);
         loop {
-            fetch_and_insert_meta_blocks(oid, &header, &[need], &self.meta_store, &mut sub_io)
-                .await?;
+            fetch_and_insert_meta_blocks(oid, &header, &[need], &self.meta_store, io).await?;
             match self.try_column_zone_stats_sync(col) {
                 Ok(st) => return Ok(st),
                 Err(MetaReadError::NeedBlock(next_bid)) => need = next_bid,
@@ -220,13 +217,13 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
         })
     }
 
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+    fn bind_zone_stat<'a>(
+        &'a self,
+        input: &'a BoundExpression,
+        agg: &'a AggregateFnRef,
+        stat_dtype: &'a DType,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         let Some(col) = FieldMaskOps::physical_field(input, &self.table.struct_dtype) else {
             return Box::pin(async { Ok(None) });
         };
@@ -243,25 +240,22 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
                 ZoneStats::bind_stat_array(&[st], &bounds, &in_dt, &agg, &stat_dt)
             }),
             Err(err) => Box::pin(async move { Err(err) }),
-            Ok(Err(pending)) => {
-                let scope = io.child_scope();
-                Box::pin(async move {
-                    let st = self.finish_pending_zone_stats(col, pending, scope).await?;
-                    if st.is_none() {
-                        return Ok(None);
-                    }
-                    ZoneStats::bind_stat_array(&[st], &bounds, &in_dt, &agg, &stat_dt)
-                })
-            }
+            Ok(Err(pending)) => Box::pin(async move {
+                let st = self.finish_pending_zone_stats(col, pending, io).await?;
+                if st.is_none() {
+                    return Ok(None);
+                }
+                ZoneStats::bind_stat_array(&[st], &bounds, &in_dt, &agg, &stat_dt)
+            }),
         }
     }
 
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneSelection,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
+    fn eval_aggregate<'a>(
+        &'a self,
+        req: &'a AggRequest,
+        live_zones: &'a ZoneSelection,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let n = live_zones.selected_count();
         if live_zones.zone_count() != self.zone_bounds().len() {
             return Box::pin(async move { Ok(vec![None; n]) });
@@ -289,17 +283,13 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
             }
             Ok(Ok(None)) => Box::pin(async move { Ok(vec![None; n]) }),
             Err(err) => Box::pin(async move { Err(err) }),
-            Ok(Err(pending)) => {
-                let scope = io.child_scope();
-                Box::pin(async move {
-                    let Some(st) = self.finish_pending_zone_stats(col, pending, scope).await?
-                    else {
-                        return Ok(vec![None; n]);
-                    };
-                    let partial = req_owned.try_satisfy_from_zone_stats(Some(&st), rg_rows, None);
-                    Ok(vec![partial])
-                })
-            }
+            Ok(Err(pending)) => Box::pin(async move {
+                let Some(st) = self.finish_pending_zone_stats(col, pending, io).await? else {
+                    return Ok(vec![None; n]);
+                };
+                let partial = req_owned.try_satisfy_from_zone_stats(Some(&st), rg_rows, None);
+                Ok(vec![partial])
+            }),
         }
     }
 }

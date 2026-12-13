@@ -18,7 +18,6 @@ pub(super) use settlement::Settlement;
 mod tests;
 mod withdrawal;
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -32,12 +31,13 @@ use crate::budget::SegmentBudget;
 use crate::io::object::{ObjectId, ObjectIdentity, ObjectSpec};
 use crate::io::scope::{IoScope, ScopeId};
 use crate::io::session::{IoSession, SessionId};
-use crate::io::types::{ByteRead, IoLimits, MemoryPlacement, PhysicalReadId};
+use crate::io::types::{ByteRead, IoLimits, PhysicalRead, PhysicalReadId, ReadResult};
 use crate::kernel::ObjectLatencyProfile;
 use crate::sync::{WaitQueue, Waiter};
 
 pub use self::admission::IoAdmission;
 use self::demand::{Demand, EntryState};
+pub use self::reservation::ReadExpansion;
 use self::reservation::{ReadReservation, ReadSlots};
 use self::shards::ShardIndex;
 
@@ -149,6 +149,31 @@ impl Registry {
 #[repr(align(128))]
 struct PaddedUsize(AtomicUsize);
 
+struct Activity<'a>(&'a IoScheduler);
+
+impl Drop for Activity<'_> {
+    fn drop(&mut self) {
+        let io = self.0;
+        let previous = io.forming_reads.0.fetch_sub(1, Ordering::AcqRel);
+        debug_assert_ne!(previous, 0);
+        // A competing driver may be parked for a provisional hint without
+        // any subscriber to signal its departure. Retire only after all
+        // restoration, publication and withdrawal callbacks are complete.
+        if previous == 1 && !io.needs_driver() {
+            io.notify_driver();
+        }
+    }
+}
+
+impl IoScheduler {
+    // Cover transitions where neither queue ownership nor in-flight
+    // reservations alone account for the work being driven.
+    fn activity(&self) -> Activity<'_> {
+        self.forming_reads.0.fetch_add(1, Ordering::AcqRel);
+        Activity(self)
+    }
+}
+
 /// One charge moves with each published fetch, including across retries.
 /// Terminal delivery, withdrawal and rejection all release it by ownership.
 struct LiveFetch(Arc<PaddedUsize>);
@@ -184,15 +209,13 @@ pub struct IoScheduler {
     budget: Option<SegmentBudget>,
     registry: RwLock<Registry>,
     shards: ShardIndex,
-    cached_stripes: Mutex<BTreeSet<(ObjectId, usize)>>,
+    retained: Arc<reclaim::Retained>,
     retired_reads: Mutex<HashMap<PhysicalReadId, ReadReservation, FxBuildHasher>>,
     ready: ready::Ready,
     forming_reads: PaddedUsize,
     in_flight_reads: PaddedUsize,
     pending_fetches: Arc<PaddedUsize>,
     in_flight_bytes: PaddedUsize,
-    gap_slab_bytes: PaddedUsize,
-    held_host_bytes: PaddedUsize,
     next_owner_id: AtomicU64,
     active_sessions: Arc<AtomicUsize>,
     driver_queue: WaitQueue,
@@ -221,24 +244,26 @@ impl IoScheduler {
     /// Creates a new `IoScheduler` governed by `limits` and optional [`SegmentBudget`].
     #[must_use]
     pub fn new(limits: IoLimits, budget: Option<SegmentBudget>) -> Self {
+        let retained = Arc::new(reclaim::Retained::default());
+        if let Some(pool) = &budget {
+            pool.register_cache(&retained);
+        }
         Self {
             limits,
             budget,
+            retained,
             registry: RwLock::new(Registry {
                 by_id: HashMap::with_hasher(FxBuildHasher),
                 by_identity: HashMap::with_hasher(FxBuildHasher),
                 next_id: 1,
             }),
             shards: ShardIndex::default(),
-            cached_stripes: Mutex::default(),
             retired_reads: Mutex::new(HashMap::with_hasher(FxBuildHasher)),
             ready: ready::Ready::default(),
             forming_reads: PaddedUsize(AtomicUsize::new(0)),
             in_flight_reads: PaddedUsize(AtomicUsize::new(0)),
             pending_fetches: Arc::new(PaddedUsize(AtomicUsize::new(0))),
             in_flight_bytes: PaddedUsize(AtomicUsize::new(0)),
-            gap_slab_bytes: PaddedUsize(AtomicUsize::new(0)),
-            held_host_bytes: PaddedUsize(AtomicUsize::new(0)),
             next_owner_id: AtomicU64::new(1),
             active_sessions: Arc::new(AtomicUsize::new(0)),
             driver_queue: WaitQueue::new(),
@@ -499,23 +524,26 @@ impl IoScheduler {
         // Keep the old slot reachable by completions until every demand lock
         // has transferred its charges. Object IDs are never reused. A caller
         // that pinned the slot sees either the live group or a retired demand.
-        let mut orphaned = false;
-        let mut removed_seeds = false;
-        let mut drained_slab_bytes = 0usize;
-        let mut drained_held_bytes = 0usize;
         for (sub_idx, sub) in shard.sub_shards.iter().enumerate() {
-            let mut demand = sub.demand.lock();
+            let mut demand = self.retained.edit(
+                &shard,
+                sub_idx,
+                sub.demand.lock(),
+                &mut rejected.deferred,
+                self.budget(),
+            );
             demand.retired = true;
-            self.cache_transition(&shard, sub_idx, demand.has_host_cache(), false);
-            demand.held_host_count = 0;
-            removed_seeds |= !demand.seeds.is_empty();
+            // A concurrent completion can already own the physical
+            // group. Its subscribers still leave with this settlement.
+            rejected.driver_changed |= !demand.entries.is_empty() || !demand.gap_slabs.is_empty();
+            demand.retained = 0;
             let slabs = std::mem::take(&mut demand.gap_slabs);
             let entries = std::mem::take(&mut demand.entries);
             demand.wanted_ranges.clear();
             demand.seeds = Default::default();
 
             if !demand.in_flight.is_empty() {
-                orphaned = true;
+                rejected.orphaned = true;
                 let mut retired = self.retired_reads.lock();
                 for (seq, group) in demand.in_flight.drain() {
                     retired.insert(PhysicalReadId::pack(id, seq), group.reservation);
@@ -525,16 +553,10 @@ impl IoScheduler {
             drop(demand);
             // Cached permits can wake a host that reenters complete(). Settle
             // them only after the ID handoff and outside every demand lock.
-            let slabs: usize = slabs
-                .into_iter()
-                .map(|s| {
-                    let len = s.buffer.len();
-                    rejected.deferred.slab(s);
-                    len
-                })
-                .sum();
-            let mut held = 0usize;
-            for (k, entry) in entries {
+            for slab in slabs {
+                rejected.deferred.slab(slab);
+            }
+            for (_, entry) in entries {
                 if !entry.fetches.is_empty() {
                     rejected.reject(entry.fetches, Arc::clone(&unreg_err));
                 }
@@ -542,35 +564,16 @@ impl IoScheduler {
                     buffer, _permit, ..
                 } = entry.state
                 {
-                    if k.1 == MemoryPlacement::Host {
-                        held = held.saturating_add(buffer.len());
-                    }
                     rejected.deferred.buffer(buffer, _permit);
                 }
             }
-            drained_slab_bytes = drained_slab_bytes.saturating_add(slabs);
-            drained_held_bytes = drained_held_bytes.saturating_add(held);
         }
         self.shards.publish(id, None);
-
-        if drained_slab_bytes > 0 {
-            self.gap_slab_bytes
-                .0
-                .fetch_sub(drained_slab_bytes, Ordering::Relaxed);
-        }
-        if drained_held_bytes > 0 {
-            self.held_host_bytes
-                .0
-                .fetch_sub(drained_held_bytes, Ordering::Relaxed);
-        }
-        rejected.orphaned |= orphaned;
-        rejected.driver_changed |=
-            removed_seeds || drained_slab_bytes > 0 || drained_held_bytes > 0;
         rejected.finish(Some(self));
         true
     }
 
-    fn allocate_owner(&self) -> u64 {
+    pub(super) fn allocate_owner(&self) -> u64 {
         // Zero marks exhaustion. Never recycle a live scope or inbox.
         let id = self
             .next_owner_id
@@ -592,7 +595,7 @@ impl IoScheduler {
     pub(super) fn session(&self, scope: &IoScope) -> IoSession {
         let id = SessionId(self.allocate_owner());
         IoSession::new(
-            Arc::downgrade(scope.scheduler()),
+            scope.scheduler(),
             id,
             scope.id(),
             Arc::clone(&self.active_sessions),
@@ -643,16 +646,8 @@ impl IoScheduler {
         let bdp_headroom = self.prefetch_window();
         match &self.budget {
             Some(budget) => {
-                // Evictable `gap_slabs` and Host `EntryState::Held` slices are reclaimed on demand,
-                // so exclude them before comparing against the 75% prefetch ceiling (never letting
-                // `in_use` above the ceiling look like positive headroom).
-                let reclaimable = self.retained_host_bytes();
-                let ceiling = budget
-                    .capacity_bytes()
-                    .saturating_sub(budget.capacity_bytes() / 4);
-                let non_reclaimable = budget.total_bytes().saturating_sub(reclaimable);
-                let effective = ceiling.saturating_sub(non_reclaimable);
-                bdp_headroom.min(effective)
+                // An index entry can share its backing with live outputs.
+                bdp_headroom.min(budget.prefetch_headroom_bytes())
             }
             None => bdp_headroom,
         }
@@ -701,22 +696,6 @@ impl IoScheduler {
         self.pending_fetches.0.load(Ordering::Acquire) != 0
     }
 
-    /// Whether a seed is queued or another drain could still requeue it.
-    /// A driver parking after a drain needs budget wakeups only in these cases.
-    #[must_use]
-    pub fn has_waiting_demand(&self) -> bool {
-        self.may_have_waiting_demand(0)
-    }
-
-    // A global drain temporarily removes a seed from formable before it
-    // reserves memory and read slots. Notify a concurrent drain too, so
-    // releasing the last grant cannot race a failed reservation and requeue.
-    fn may_have_waiting_demand(&self, own_operations: usize) -> bool {
-        // Read the guard first. Acquiring a drain's final decrement makes
-        // its republished seed visible to the subsequent queue check.
-        self.forming_reads.0.load(Ordering::Acquire) > own_operations || self.has_formable_io()
-    }
-
     /// Epoch-checked [`Waiter`] notified whenever new formable demand arrives for the I/O driver.
     #[must_use]
     pub fn driver_waiter(&self) -> Waiter {
@@ -733,6 +712,31 @@ impl IoScheduler {
     #[must_use]
     pub fn object_len(&self, object_id: ObjectId) -> Option<u64> {
         self.shard(object_id)?.object_len()
+    }
+
+    /// Confirm an addressed host response before making its bytes available
+    /// to other readers. Discovery and ordinary completion share the same
+    /// one-way extent decision, even when the responses race on different stripes.
+    /// This does not acknowledge or release the physical read.
+    #[must_use]
+    pub fn confirm_cache_extent(&self, read: &PhysicalRead, result: &ReadResult) -> bool {
+        let Some(shard) = self.shard(read.object) else {
+            return false;
+        };
+        let Some(bytes) = result.bytes.as_host_opt() else {
+            return false;
+        };
+        let Some(size) = result.object_len.or_else(|| shard.object_len()) else {
+            return false;
+        };
+        read.placement.is_host()
+            && result.aligned_host(read.read)
+            && shard.spec.identity == read.identity
+            && read
+                .read
+                .response_range(Some(size))
+                .is_some_and(|r| r.end - r.start == bytes.len() as u64)
+            && shard.accept_length(size)
     }
 
     /// Returns the identity `object_id` was registered with, for keying caches across queries.

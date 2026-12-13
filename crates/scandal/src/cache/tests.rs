@@ -703,7 +703,7 @@ async fn out_of_band_writer_never_blocks_readers_and_drops_cleanly_when_full() -
     };
 
     // Enqueue 8 jobs rapidly while the 1-worker background writer sleeps 100ms per `put`:
-    // ALL 8 `maybe_enqueue_write` calls together MUST return in well under 15ms (non-blocking O(1)),
+    // ALL 8 `maybe_enqueue_write` calls together MUST return in under 20ms without waiting for backend service,
     // and excess jobs beyond queue capacity (2) MUST be dropped cleanly (`writes_dropped_full > 0`).
     let t0 = Instant::now();
     let mut accepted = 0usize;

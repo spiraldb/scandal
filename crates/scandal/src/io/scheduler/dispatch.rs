@@ -1,8 +1,8 @@
 //! Physical read formation (`IoScheduler::take_reads`), budget reservation, and coalescing fallback.
 
+use crate::sync::Callbacks;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vortex_error::vortex_err;
 
@@ -19,11 +19,15 @@ mod offer;
 mod tests;
 
 impl IoScheduler {
+    /// Low-level driver API. The host must acknowledge every returned ID on
+    /// this scheduler, including on early exit. Prefer [`Self::issue_reads`]
+    /// or [`Self::issue_owned_reads`] for automatic cancellation.
+    ///
     /// Pulls up to `max` coalesced [`PhysicalRead`]s ready for execution, respecting per-object
     /// concurrency, global `IoLimits::concurrency`, and `IoLimits::in_flight_bytes` (with Pioneer
     /// priority ordering `(Priority::{Pioneer, Demand, Prefetch}, seq)`).
     pub fn take_reads(&self, max: usize, out: &mut Vec<PhysicalRead>) -> usize {
-        self.take_reads_inner(None, max, out)
+        self.take_raw(None, max, out)
     }
 
     /// Pulls up to `max` coalesced [`PhysicalRead`]s whose seed belongs to `session_id`.
@@ -37,26 +41,41 @@ impl IoScheduler {
         max: usize,
         out: &mut Vec<PhysicalRead>,
     ) -> usize {
-        self.take_reads_inner(Some(session_id), max, out)
+        self.take_raw(Some(session_id), max, out)
     }
 
-    fn take_reads_inner(
+    // Even a raw caller cannot accept ownership until dispatch returns
+    // successfully. Retain the same guards as structured drivers until then.
+    fn take_raw(
+        &self,
+        session: Option<SessionId>,
+        max: usize,
+        out: &mut Vec<PhysicalRead>,
+    ) -> usize {
+        let issued = self.issue_reads(session, max);
+        let count = issued.len();
+        out.reserve(count);
+        for (read, ack) in issued {
+            out.push(read);
+            ack.into_raw();
+        }
+        count
+    }
+
+    // The mapper runs under the demand lock. It only binds an internal
+    // acknowledgement or passes through the descriptor for raw drivers.
+    pub(crate) fn take_reads_inner<T>(
         &self,
         session_filter: Option<SessionId>,
         max: usize,
-        out: &mut Vec<PhysicalRead>,
+        out: &mut Vec<T>,
+        bind: impl Fn(PhysicalRead) -> T,
     ) -> usize {
         if max == 0 || self.ready.len() == 0 {
             return 0;
         }
-        struct FormingGuard<'a>(&'a AtomicUsize);
-        impl Drop for FormingGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        self.forming_reads.0.fetch_add(1, Ordering::AcqRel);
-        let _forming = FormingGuard(&self.forming_reads.0);
+        let _callbacks = Callbacks::enter();
+        let _activity = self.activity();
 
         let start_len = out.len();
 
@@ -116,16 +135,55 @@ impl IoScheduler {
                 // Idle progress credit exists only to unblock a consumer.
                 // No future completion can make this hint fit the window.
                 let limit = self.limits.in_flight_bytes;
+                let mut refusing = None;
+                let mut handoff = false;
                 let admission = if offer.seed.priority == Priority::Prefetch
                     && limit != 0
                     && offer.seed.key.0.len() > limit
                 {
                     Admission::DeclineHint
                 } else if let Some(budget) = offer.budget(self) {
-                    // A funding callback can drain, publish or withdraw on this stripe.
+                    // A refusal cannot bind a pull that began while the
+                    // host was pricing an earlier wave. Revalidate below.
+                    let metered = budget.accountant().is_some();
+                    let required = if metered {
+                        offer.required_by(&demand, session_filter)
+                    } else {
+                        None
+                    };
+                    let retry = metered && demand.entries[&offer.seed.key].has_retry();
                     self.reconcile(&shard, sub_idx, &demand);
                     drop(demand);
-                    let decision = offer.fund(self, budget);
+                    let mut decision = if retry && required.is_none() {
+                        Admission::Wait
+                    } else {
+                        offer.fund(budget)
+                    };
+                    let mut protected = None;
+                    if matches!(decision, Admission::Denied(_))
+                        && let Some((_, sponsor)) = &required
+                        && offer.seed.key.1.is_host()
+                    {
+                        let driver = sponsor
+                            .pull()
+                            .map(|(batch, wait)| (self, session_filter, batch, wait));
+                        let (released, owner) = budget.reclaim_unclaimed(driver, || {
+                            decision = offer.fund(budget);
+                            !matches!(decision, Admission::Denied(_))
+                        });
+                        protected = owner;
+                        // A consumer may have claimed the very last slot,
+                        // or a refund callback may have delivered a new one.
+                        // A stale denial must never outlive either transition.
+                        if matches!(decision, Admission::Denied(_))
+                            && (released
+                                || budget.host_can_release()
+                                || memory.as_ref().is_some_and(|w| w.has_advanced()))
+                        {
+                            decision = Admission::Wait;
+                            restored |= released;
+                        }
+                    }
                     demand = stripe.demand.lock();
                     if !offer.valid(&demand, session_filter) {
                         // A callback changed the dependencies of this offer.
@@ -137,6 +195,37 @@ impl IoScheduler {
                             refund = Some(charge);
                         }
                         break;
+                    }
+                    if metered && matches!(decision, Admission::Denied(_) | Admission::Wait) {
+                        let current = offer.required_by(&demand, session_filter);
+                        let changed = match (&required, &current) {
+                            (Some((_, a)), Some((_, b))) => !a.same_pull(b),
+                            (None, None) => false,
+                            _ => true,
+                        };
+                        if changed {
+                            // A new pull may have kicked the driver while
+                            // its ticket was temporarily off the queue.
+                            restored |= offer.seed.restore(&mut demand);
+                            invalidated.insert((object, sub_idx));
+                            break;
+                        }
+                        // A scoped drain cannot settle another session's
+                        // refusal. A global driver may have parked while
+                        // this offer held the only visible ticket.
+                        handoff = session_filter.is_some()
+                            && current.is_none()
+                            && offer.required_by(&demand, None).is_some();
+                        if matches!(decision, Admission::Denied(_)) {
+                            refusing = current
+                                .filter(|(_, s)| {
+                                    protected.as_ref().is_none_or(|owner| s.owns(owner))
+                                })
+                                .map(|(i, _)| i);
+                            if refusing.is_none() {
+                                decision = Admission::Wait;
+                            }
+                        }
                     }
                     decision
                 } else {
@@ -151,13 +240,24 @@ impl IoScheduler {
                         // Restore immediately for a competing driver, but
                         // advance this turn past the blocked operation.
                         after = Some(offer.seed.ticket());
-                        offer.seed.restore(&mut demand);
+                        restored |= offer.seed.restore(&mut demand) && handoff;
                         continue;
                     }
                     Admission::DeclineHint | Admission::Denied(_) => {
                         let key = offer.seed.key;
                         if let Admission::Denied(error) = admission {
-                            if let Some(entry) = demand.entries.remove(&key) {
+                            if let Some(index) = refusing {
+                                // Reuse withdrawal to reprice every surviving
+                                // sponsor and retire unsupported passive joins.
+                                offer.seed.restore(&mut demand);
+                                let mut failed = Vec::new();
+                                Self::withdraw(&mut demand, key, &mut rejected.deferred, |entry| {
+                                    failed.push(entry.fetches.remove(index));
+                                    entry.reject_unfunded(&mut failed);
+                                });
+                                rejected.reject(failed, Arc::new(error));
+                                restored |= !demand.seeds.is_empty();
+                            } else if let Some(entry) = demand.entries.remove(&key) {
                                 demand.remove_wanted(key);
                                 rejected.reject(entry.fetches, Arc::new(error));
                             }
@@ -167,14 +267,19 @@ impl IoScheduler {
                         // An error can withdraw the very next candidate.
                         self.reconcile(&shard, sub_idx, &demand);
                         drop(demand);
-                        rejected.drain();
+                        rejected.drain(Some(self));
                         demand = stripe.demand.lock();
                         continue;
                     }
                 };
                 match self.try_admit_read(&shard, charge, offer.can_borrow_bytes()) {
                     Ok(reservation) => {
-                        out.push(offer.commit(&mut demand, &shard, sub_idx, reservation))
+                        out.push(bind(offer.commit(
+                            &mut demand,
+                            &shard,
+                            sub_idx,
+                            reservation,
+                        )));
                     }
                     Err(charge) => {
                         restored |= offer.seed.restore(&mut demand);
@@ -190,17 +295,13 @@ impl IoScheduler {
                 retry_capacity_after_drain = true;
             }
         }
-        // All losing interests close during the turn. Wake their owners
-        // together so synchronous retries cannot monopolize this drain.
-        rejected.notify(Some(self));
-        // A concurrent grant may have returned while a provisional
-        // ticket was out of the directory. Preserve the budget epoch.
-        if restored
+        // An offer may have missed a release while it was outside the directory.
+        rejected.driver_changed |= restored
             || (retry_capacity_after_drain && self.in_flight_reads() == 0)
-            || (waiting_for_memory && memory.is_some_and(|w| w.has_advanced()))
-        {
-            self.notify_driver();
-        }
+            || (waiting_for_memory && memory.is_some_and(|w| w.has_advanced()));
+        // Wake once after closing all losing interests. A synchronous retry
+        // cannot extend the turn that rejected its predecessor.
+        rejected.notify(Some(self));
 
         out.len() - start_len
     }

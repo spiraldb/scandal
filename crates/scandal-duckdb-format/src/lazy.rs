@@ -264,21 +264,16 @@ impl LazyNode for DuckDbLazyRowGroup {
             complete_meta_blocks_batch(first_pending, &self.meta_store).await?;
 
             let mut missing = self.collect_missing_for_columns(&col_indices)?;
-            if !missing.is_empty() {
-                let sub_scope = io.child_scope();
-                let mut sub_sess = sub_scope.session();
-                let mut sub_io = IoCx::new(&sub_scope, &mut sub_sess);
-                while !missing.is_empty() {
-                    fetch_and_insert_meta_blocks(
-                        self.object_id,
-                        &header,
-                        &missing,
-                        &self.meta_store,
-                        &mut sub_io,
-                    )
-                    .await?;
-                    missing = self.collect_missing_for_columns(&col_indices)?;
-                }
+            while !missing.is_empty() {
+                fetch_and_insert_meta_blocks(
+                    self.object_id,
+                    &header,
+                    &missing,
+                    &self.meta_store,
+                    io,
+                )
+                .await?;
+                missing = self.collect_missing_for_columns(&col_indices)?;
             }
             Ok(self.get_or_build_concrete())
         })
@@ -388,12 +383,7 @@ impl LazyNode for DuckDbLazyTable {
         // directly on `io` so `NodeTask::flushed_fetches()` > 0 with zero duplicate GETs!
         let staged = stage_open_round1_sync(self.object_id, self.options, io);
         Box::pin(async move {
-            let sub_scope = io.child_scope();
-            let mut sub_sess = sub_scope.session();
-            let mut sub_io = IoCx::new(&sub_scope, &mut sub_sess);
-
-            let db =
-                finish_open_after_round1(self.object_id, self.options, staged, &mut sub_io).await?;
+            let db = finish_open_after_round1(self.object_id, self.options, staged, io).await?;
             if let Some(existing) = self.cached_plan.read().as_ref() {
                 return Ok(Arc::clone(existing));
             }

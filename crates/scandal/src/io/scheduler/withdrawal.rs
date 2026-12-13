@@ -3,7 +3,6 @@
 
 use smallvec::SmallVec;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use super::demand::{DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter};
 use super::{IoScheduler, ObjectShard, Settlement};
@@ -27,7 +26,7 @@ impl DemandEntry {
 
     /// Existing-only waiters can use a transfer already sent to the host,
     /// but a queued read needs at least one surviving sponsor.
-    fn reject_unfunded(&mut self, withdrawn: &mut Vec<FetchWaiter>) {
+    pub(super) fn reject_unfunded(&mut self, withdrawn: &mut Vec<FetchWaiter>) {
         if matches!(self.state, EntryState::Wanted { .. })
             && !self.fetches.is_empty()
             && self.live_priority().is_none()
@@ -109,7 +108,6 @@ impl IoScheduler {
                 run.for_each(drop);
                 continue;
             };
-            let mut freed_bytes = 0usize;
             for (target, placement) in &mut run {
                 let extent = shard.object_len();
                 let resolved = target.read.resolve_suffix(extent);
@@ -123,9 +121,15 @@ impl IoScheduler {
                 };
                 for read in aliases.into_iter().chain(std::iter::once(resolved)) {
                     let stripe = shard.sub_shard_for_read(read);
-                    let mut demand = shard.sub_shards[stripe].demand.lock();
-                    let had_cache = demand.has_host_cache();
-                    let (released, freed, lost) = Self::withdraw(
+                    let mut demand = self.retained.edit(
+                        &shard,
+                        stripe,
+                        shard.sub_shards[stripe].demand.lock(),
+                        &mut settlement.deferred,
+                        self.budget(),
+                    );
+
+                    let (released, lost) = Self::withdraw(
                         &mut demand,
                         (read, placement),
                         &mut settlement.deferred,
@@ -146,16 +150,10 @@ impl IoScheduler {
                     if released {
                         self.reconcile(&shard, stripe, &demand);
                     }
-                    self.cache_transition(&shard, stripe, had_cache, demand.has_host_cache());
-                    freed_bytes = freed_bytes.saturating_add(freed);
+
                     settlement.driver_changed |= released;
                     settlement.orphaned |= lost;
                 }
-            }
-            if freed_bytes != 0 {
-                self.held_host_bytes
-                    .0
-                    .fetch_sub(freed_bytes, Ordering::Relaxed);
             }
         }
     }
@@ -189,9 +187,7 @@ impl IoScheduler {
                 slabs.push_back(slab);
             }
         }
-        if released > 0 {
-            self.gap_slab_bytes.0.fetch_sub(released, Ordering::Relaxed);
-        }
+        demand.retained -= released;
         released > 0
     }
 
@@ -200,13 +196,13 @@ impl IoScheduler {
         key: DemandKey,
         deferred: &mut DeferredCacheDrops,
         remove: impl FnOnce(&mut DemandEntry),
-    ) -> (bool, usize, bool) {
+    ) -> (bool, bool) {
         let mut orphaned = false;
         let mut changed = false;
-        let mut freed_host_held = 0usize;
         let should_remove = if let Some(entry) = demand.entries.get_mut(&key) {
             // Passive coalescing interest cannot keep a flight active.
             let was_active = matches!(entry.state, EntryState::InFlight) && entry.needs_flight();
+            let subscribers = entry.fetches.len();
             remove(entry);
             let unused = !entry.has_consumers();
             match &mut entry.state {
@@ -214,8 +210,7 @@ impl IoScheduler {
                     if unused {
                         changed = true;
                         if key.1 == MemoryPlacement::Host {
-                            demand.held_host_count -= 1;
-                            freed_host_held = buffer.len();
+                            demand.retained -= buffer.len();
                         }
                     }
                     unused
@@ -223,6 +218,9 @@ impl IoScheduler {
                 EntryState::Wanted {
                     seed_key: Some((priority, _)),
                 } => {
+                    // A removed subscriber may have been the only reason
+                    // this ticket was waiting for a worker to resume.
+                    changed = entry.fetches.len() != subscribers;
                     // A declined hint stays passive until a new sponsor arrives.
                     let old = *priority;
                     let live = entry.live_priority();
@@ -236,6 +234,7 @@ impl IoScheduler {
                 }
                 EntryState::Wanted { seed_key: None } => unused,
                 EntryState::InFlight => {
+                    changed = entry.fetches.len() != subscribers;
                     orphaned = was_active && !entry.needs_flight();
                     false
                 }
@@ -248,7 +247,7 @@ impl IoScheduler {
             demand.remove_wanted(key);
             deferred.entry(demand.entries.remove(&key));
         }
-        (changed, freed_host_held, orphaned)
+        (changed, orphaned)
     }
 }
 

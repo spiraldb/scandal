@@ -2,11 +2,14 @@
 //! single seed off its queue. Its demand entry stays visible to subscribers
 //! until the offer commits, becomes stale, or returns its place in the queue.
 
+use crate::io::read_batch::unclaimed::Pull;
 use vortex_error::VortexError;
 
 use crate::budget::segment_budget::Transfer;
 use crate::budget::{SegmentBudget, SegmentPermit};
-use crate::io::session::SessionId;
+use crate::io::IoRequestId;
+use crate::io::read_batch::{BatchSink, BatchSlotId, RequiredBy};
+use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::{
     ByteRead, CoalesceConfig, MemoryPlacement, PhysicalRead, PhysicalReadId, Priority,
 };
@@ -15,6 +18,36 @@ use super::super::demand::{Demand, DemandKey, EntryState, InFlightGroup};
 use super::super::reservation::{ReadCharge, ReadReservation};
 use super::super::seeds::{Pass, Ticket};
 use super::super::{IoScheduler, ObjectShard};
+
+/// A refusal belongs to the requesting subscriber. Physical errors,
+/// in contrast, belong to everyone who joined the issued transfer.
+pub(super) enum Sponsor {
+    Inbox(SessionId, IoRequestId),
+    Batch(BatchSink, BatchSlotId, RequiredBy),
+}
+
+impl Sponsor {
+    pub fn pull(&self) -> Option<(&BatchSink, &Pull)> {
+        match self {
+            Self::Batch(batch, _, RequiredBy::Pull(wait, _)) => Some((batch, wait)),
+            _ => None,
+        }
+    }
+
+    pub fn owns(&self, owner: &BatchSink) -> bool {
+        matches!(self,Self::Batch(batch,..) if batch.ptr_addr()==owner.ptr_addr())
+    }
+
+    pub fn same_pull(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Inbox(a, x), Self::Inbox(b, y)) => a == b && x == y,
+            (Self::Batch(a, x, l), Self::Batch(b, y, r)) => {
+                a.ptr_addr() == b.ptr_addr() && x == y && l.same_pull(r)
+            }
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Seed {
@@ -122,7 +155,18 @@ impl ReadOffer {
                     }
                     c
                 });
-                demand.plan_coalesced_range(placement, offset, len, alignment, config, session)
+                let (physical, members) =
+                    demand.plan_coalesced_range(placement, offset, len, alignment, config, session);
+                if scheduler.requires_in_place(placement)
+                    && (!demand.accepts_backing(physical, &members, physical.len())
+                        || members.iter().any(|key| {
+                            !physical.preserves_alignment(key.0) || demand.entries[key].has_retry()
+                        }))
+                {
+                    (read.with_alignment(alignment), vec![members[0]])
+                } else {
+                    (physical, members)
+                }
             }
         };
         // A prefetch joining a required range costs nothing extra. If a
@@ -145,6 +189,40 @@ impl ReadOffer {
         })
     }
 
+    pub fn required_by(
+        &self,
+        demand: &Demand,
+        session: Option<SessionId>,
+    ) -> Option<(usize, Sponsor)> {
+        demand
+            .entries
+            .get(&self.seed.key)?
+            .fetches
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                session.is_none_or(|id| id == f.session_id)
+                    && matches!(f.priority, Some(Priority::Pioneer | Priority::Demand))
+            })
+            .filter_map(|(index, f)| {
+                let sponsor = match &f.sink {
+                    CompletionSink::Inbox(_, id) => Sponsor::Inbox(f.session_id, *id),
+                    CompletionSink::Batch { batch, slot } => {
+                        Sponsor::Batch(batch.clone(), *slot, batch.required_by()?)
+                    }
+                };
+                Some((index, sponsor))
+            })
+            // A shared dependency of the oldest incomplete retry must
+            // be priced for that same pull even when it subscribed last.
+            .min_by_key(|(_, s)| match s {
+                Sponsor::Batch(_, _, RequiredBy::Pull(_, partial)) => {
+                    (true, partial.unwrap_or(u64::MAX))
+                }
+                _ => (false, 0),
+            })
+    }
+
     pub fn budget<'a>(&self, scheduler: &'a IoScheduler) -> Option<&'a SegmentBudget> {
         scheduler.budget().filter(|b| match self.seed.key.1 {
             MemoryPlacement::Host => b.reserves_host_io(),
@@ -161,20 +239,20 @@ impl ReadOffer {
     pub fn unmetered(&self) -> ReadCharge {
         ReadCharge {
             bytes: self.read.len(),
-            _permit: None,
+            permit: None,
         }
     }
 
     /// The physical range is a performance choice. A shortage can strip
     /// neighbors from the offer, never from their own outstanding demand.
     /// Only an indispensable seed can evict cached data or request progress.
-    pub fn fund(&mut self, scheduler: &IoScheduler, budget: &SegmentBudget) -> Admission {
+    pub fn fund(&mut self, budget: &SegmentBudget) -> Admission {
         let speculative = self.seed.priority == Priority::Prefetch;
         let placement = self.seed.key.1;
         let granted = |permit: SegmentPermit| {
             Admission::Funded(ReadCharge {
                 bytes: permit.bytes(),
-                _permit: Some(permit),
+                permit: Some(permit),
             })
         };
         if self.members.len() > 1 {
@@ -196,24 +274,9 @@ impl ReadOffer {
         } else {
             Transfer::Required
         };
-        let mut result = budget.acquire_transfer(bytes, placement, intent);
-        if let Ok(Some(permit)) = result {
-            return granted(permit);
-        }
-        if speculative {
-            return Admission::DeclineHint;
-        }
-        if placement == MemoryPlacement::Host
-            && budget.external_cached_bytes() > 0
-            && scheduler.reclaim_cached(bytes) > 0
-        {
-            result = budget.acquire_transfer(bytes, placement, Transfer::Required);
-        }
-        if matches!(result, Ok(None)) {
-            result = budget.acquire_transfer(bytes, placement, Transfer::Progress);
-        }
-        match result {
+        match budget.acquire_transfer(bytes, placement, intent) {
             Ok(Some(permit)) => granted(permit),
+            _ if speculative => Admission::DeclineHint,
             Ok(None) => Admission::Wait,
             Err(err) => Admission::Denied(err),
         }
@@ -225,6 +288,7 @@ impl ReadOffer {
     pub fn valid(&self, demand: &Demand, session: Option<SessionId>) -> bool {
         !demand.retired
             && self.seed.is_current(demand)
+            && demand.accepts_backing(self.read, &self.members, self.read.len())
             && self.members.iter().all(|key| {
                 demand.entries.get(key).is_some_and(|entry| {
                     matches!(entry.state, EntryState::Wanted { .. })

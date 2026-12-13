@@ -3,8 +3,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::budget::SegmentPermit;
+use crate::budget::segment_budget::{Publication, guard_host, import_host};
+use crate::budget::{CachedPermit, SegmentPermit};
 use crate::io::object::{ObjectId, ObjectIdentity};
+use crate::io::types::ReadResult;
+use crate::sync::WaitQueue;
+use vortex_array::buffer::BufferHandle;
+use vortex_buffer::{Alignment, ByteBuffer};
 
 use super::{IoScheduler, ObjectShard};
 
@@ -103,7 +108,7 @@ impl ReadSlots {
 #[must_use]
 pub(super) struct ReadCharge {
     pub(super) bytes: usize,
-    pub(super) _permit: Option<SegmentPermit>,
+    pub(super) permit: Option<SegmentPermit>,
 }
 
 /// Owned by exactly one live group or retired read. No reference back to the
@@ -114,14 +119,138 @@ pub(super) struct ReadReservation {
     charge: ReadCharge,
 }
 
+/// Once removed from the in-flight table the reservation is owned by
+/// the acknowledgement, including while destructors and wakes can unwind.
+pub(super) struct Acknowledging<'a> {
+    device_wake: Option<WaitQueue>,
+    scheduler: &'a IoScheduler,
+    live: Option<&'a Arc<ObjectShard>>,
+    slots: Arc<ReadSlots>,
+    charge: ReadCharge,
+}
+
 impl ReadReservation {
-    pub(super) fn release(self, scheduler: &IoScheduler) -> Option<ObjectId> {
-        scheduler
+    pub(super) fn acknowledge<'a>(
+        self,
+        scheduler: &'a IoScheduler,
+        live: Option<&'a Arc<ObjectShard>>,
+    ) -> Acknowledging<'a> {
+        Acknowledging {
+            device_wake: None,
+            scheduler,
+            live,
+            slots: self.slots,
+            charge: self.charge,
+        }
+    }
+}
+
+impl Acknowledging<'_> {
+    /// A device cache keeps the original transfer grant. The queue
+    /// notification is delayed until acknowledgement leaves the lock.
+    pub(super) fn retain_device(&mut self, slot: &mut Option<CachedPermit>) -> bool {
+        let Some(transfer) = self.charge.permit.as_mut() else {
+            return self.scheduler.budget().is_none();
+        };
+        let Some((permit, wake)) = transfer.retain_device() else {
+            return false;
+        };
+        self.device_wake = Some(wake);
+        *slot = Some(permit);
+        true
+    }
+
+    pub(super) fn publish_host(
+        &mut self,
+        read: &mut ReadResult,
+        alignment: Alignment,
+        retired: &mut Option<ReadResult>,
+    ) -> Option<Publication> {
+        let bytes = read.bytes.as_host_opt()?;
+        if let Some(permit) = self.charge.permit.take_if(|_| !bytes.is_empty()) {
+            let raw =
+                std::mem::replace(&mut read.bytes, BufferHandle::new_host(ByteBuffer::empty()))
+                    .unwrap_host();
+            let (owned, foreign) = import_host(raw, alignment);
+            *retired = foreign
+                .map(|bytes| ReadResult::new(BufferHandle::new_host(bytes), read.object_len));
+            let (buffer, pin) = permit.publish(owned);
+            read.bytes = BufferHandle::new_host(buffer);
+            Some(pin)
+        } else {
+            read.bytes = BufferHandle::new_host(guard_host(bytes.clone()));
+            None
+        }
+    }
+}
+
+impl Drop for Acknowledging<'_> {
+    fn drop(&mut self) {
+        self.scheduler
             .in_flight_bytes
             .0
             .fetch_sub(self.charge.bytes, Ordering::AcqRel);
-        scheduler.in_flight_reads.0.fetch_sub(1, Ordering::AcqRel);
-        self.slots.release(scheduler)
+        self.scheduler
+            .in_flight_reads
+            .0
+            .fetch_sub(1, Ordering::AcqRel);
+        let owner = self.slots.release(self.scheduler);
+        self.scheduler.wake_after_release(owner, self.live);
+        drop(self.charge.permit.take());
+        if let Some(queue) = self.device_wake.take() {
+            let _ = queue.notify_all();
+        }
+    }
+}
+
+/// Additional bytes carried by an already admitted transport. Keep this
+/// guard until the larger operation stops, including on cancellation.
+/// The original acknowledgement continues to own the slot and base bytes.
+#[must_use]
+pub struct ReadExpansion<'a> {
+    scheduler: &'a IoScheduler,
+    extra: usize,
+}
+
+impl Drop for ReadExpansion<'_> {
+    fn drop(&mut self) {
+        let old = self
+            .scheduler
+            .in_flight_bytes
+            .0
+            .fetch_sub(self.extra, Ordering::AcqRel);
+        debug_assert!(old >= self.extra);
+        self.scheduler.notify_driver();
+    }
+}
+
+impl IoScheduler {
+    /// Admit an optional increase in transfer size. The caller separately
+    /// owns storage for the larger response. Expansion cannot borrow
+    /// past the window or consume another concurrency slot.
+    pub fn try_expand_read(&self, extra: usize) -> Option<ReadExpansion<'_>> {
+        if extra == 0 || !self.reserve_window(extra, false) {
+            return None;
+        }
+        Some(ReadExpansion {
+            scheduler: self,
+            extra,
+        })
+    }
+
+    fn reserve_window(&self, bytes: usize, allow_oversize: bool) -> bool {
+        let limit = self.limits.in_flight_bytes;
+        let in_flight = &self.in_flight_bytes.0;
+        if limit == 0 {
+            in_flight.fetch_add(bytes, Ordering::AcqRel);
+            return true;
+        }
+        in_flight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                let total = used.checked_add(bytes)?;
+                (total <= limit || (allow_oversize && used == 0)).then_some(total)
+            })
+            .is_ok()
     }
 }
 
@@ -147,17 +276,10 @@ impl IoScheduler {
                 Err(_) => return Err(charge),
             }
         };
-        let limit = self.limits.in_flight_bytes;
         let in_flight = &self.in_flight_bytes.0;
-        if limit == 0 || can_borrow_bytes {
+        if can_borrow_bytes {
             in_flight.fetch_add(bytes, Ordering::AcqRel);
-        } else if in_flight
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                let total = used.checked_add(bytes)?;
-                (total <= limit || (previous == 0 && used == 0)).then_some(total)
-            })
-            .is_err()
-        {
+        } else if !self.reserve_window(bytes, previous == 0) {
             reads.fetch_sub(1, Ordering::AcqRel);
             return Err(charge);
         }

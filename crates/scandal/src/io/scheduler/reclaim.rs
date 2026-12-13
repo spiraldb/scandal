@@ -1,81 +1,148 @@
-//! Reclaim optional reads without holding the lock that protects a new
-//! request. A pool can span many objects, most of which never cache data.
+//! A scheduler indexes only stripes with resident host data. Its budget
+//! can ask any such index to shed references without owning a scheduler.
+use super::ObjectShard;
+use super::demand::{DeferredCacheDrops, Demand};
+use crate::budget::SegmentBudget;
+use crate::budget::segment_budget::Reclaimable;
+use crate::io::ObjectId;
+use parking_lot::Mutex;
+use parking_lot::MutexGuard;
+use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
-use std::sync::atomic::Ordering;
+#[derive(Default)]
+pub(super) struct Retained {
+    stripes: Mutex<BTreeMap<(ObjectId, usize), Weak<ObjectShard>>>,
+    weight: AtomicUsize,
+}
 
-use super::demand::DeferredCacheDrops;
-use super::{IoScheduler, ObjectShard};
+/// The lock and its original weight travel together. Every path,
+/// including early exits, publishes the stripe delta before unlocking.
+pub(super) struct Stripe<'a> {
+    owner: &'a Retained,
+    shard: &'a Arc<ObjectShard>,
+    index: usize,
+    before: usize,
+    demand: MutexGuard<'a, Demand>,
+}
 
-impl IoScheduler {
-    /// The stripe lock serializes publication, consumption and retirement.
-    /// A large table with only a handful of live buffers needs only those
-    /// stripes indexed, even if every object has served reads in the past.
-    pub(super) fn cache_transition(
-        &self,
-        shard: &ObjectShard,
+impl Deref for Stripe<'_> {
+    type Target = Demand;
+    fn deref(&self) -> &Demand {
+        &self.demand
+    }
+}
+impl DerefMut for Stripe<'_> {
+    fn deref_mut(&mut self) -> &mut Demand {
+        &mut self.demand
+    }
+}
+impl Drop for Stripe<'_> {
+    fn drop(&mut self) {
+        self.owner
+            .update(self.shard, self.index, self.before, self.demand.retained);
+    }
+}
+
+impl Retained {
+    pub(super) fn edit<'a>(
+        &'a self,
+        shard: &'a Arc<ObjectShard>,
         index: usize,
-        before: bool,
-        after: bool,
-    ) {
-        if before == after || self.budget.is_none() {
-            return;
+        demand: MutexGuard<'a, Demand>,
+        retired: &mut DeferredCacheDrops,
+        budget: Option<&SegmentBudget>,
+    ) -> Stripe<'a> {
+        if demand.retained != 0 {
+            retired.protect(budget);
         }
-        let key = (shard.id, index);
-        if after {
-            self.cached_stripes.lock().insert(key);
-        } else {
-            self.cached_stripes.lock().remove(&key);
+        Stripe {
+            owner: self,
+            shard,
+            index,
+            before: demand.retained,
+            demand,
         }
     }
 
-    /// Only visit stripes which published cache entries. A scope may have
-    /// already consumed them. Never hold the index or another demand lock
-    /// while waiting for a stripe. Permit returns may wake a host inline.
-    pub(super) fn reclaim_cached(&self, bytes: usize) -> usize {
-        if bytes == 0 || self.retained_host_bytes() == 0 {
-            return 0;
+    pub(super) fn bytes(&self) -> usize {
+        self.weight.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.stripes.lock().is_empty()
+    }
+
+    // Caller holds the stripe lock. Publish membership and diagnostic
+    // weight together, regardless of how many entries changed.
+    fn update(&self, shard: &Arc<ObjectShard>, index: usize, before: usize, after: usize) {
+        if before == after {
+            return;
         }
-        let mut freed = 0_usize;
+        let key = (shard.id, index);
+        if after > before {
+            if before == 0 {
+                self.stripes.lock().insert(key, Arc::downgrade(shard));
+            }
+            self.weight.fetch_add(after - before, Ordering::Relaxed);
+        } else {
+            if after == 0 {
+                self.stripes.lock().remove(&key);
+            }
+            let old = self.weight.fetch_sub(before - after, Ordering::Relaxed);
+            debug_assert!(old >= before - after);
+        }
+    }
+}
+
+impl Reclaimable for Retained {
+    fn weight(&self) -> usize {
+        self.bytes()
+    }
+
+    fn evict(&self, budget: &SegmentBudget, bytes: usize) -> usize {
+        let mut removed = 0;
         let mut cursor = None;
-        // New producers cannot extend this pass indefinitely.
-        let stripe_count = self.cached_stripes.lock().len();
-        for _ in 0..stripe_count {
+        // Never wait for a stripe under the index lock. Concurrent additions
+        // cannot extend this pass indefinitely.
+        let count = self.stripes.lock().len();
+        for _ in 0..count {
             let next = {
-                let cached = self.cached_stripes.lock();
-                match cursor {
-                    None => cached.first().copied(),
-                    Some(last) => cached
+                let stripes = self.stripes.lock();
+                let entry = match cursor {
+                    None => stripes.first_key_value(),
+                    Some(last) => stripes
                         .range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded))
-                        .next()
-                        .copied(),
-                }
+                        .next(),
+                };
+                entry.map(|(&key, weak)| (key, weak.clone()))
             };
-            let Some((id, index)) = next else { break };
-            cursor = next;
-            let Some(shard) = self.shard(id) else {
+            let Some((key, weak)) = next else { break };
+            cursor = Some(key);
+            let Some(shard) = weak.upgrade() else {
                 continue;
             };
+            let index = key.1;
             let mut retired = DeferredCacheDrops::default();
-            let mut demand = shard.sub_shards[index].demand.lock();
-            let had_cache = demand.has_host_cache();
-            let needed = bytes - freed;
-            let (released, slabs) = demand.evict_held_host_bytes(needed, &mut retired);
-            self.cache_transition(&shard, index, had_cache, demand.has_host_cache());
-            if slabs != 0 {
-                self.gap_slab_bytes.0.fetch_sub(slabs, Ordering::Relaxed);
-            }
-            if released > slabs {
-                self.held_host_bytes
-                    .0
-                    .fetch_sub(released - slabs, Ordering::Relaxed);
-            }
+            let mut demand = self.edit(
+                &shard,
+                index,
+                shard.sub_shards[index].demand.lock(),
+                &mut retired,
+                Some(budget),
+            );
+            let before = demand.retained;
+            demand.evict_held_host_bytes(bytes - removed, &mut retired);
+            removed += before - demand.retained;
             drop(demand);
             drop(retired);
-            freed = freed.saturating_add(released);
-            if freed >= bytes {
+            if removed >= bytes {
                 break;
             }
         }
-        freed
+        removed
     }
 }

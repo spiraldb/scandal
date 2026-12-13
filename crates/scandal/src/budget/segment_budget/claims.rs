@@ -273,10 +273,11 @@ fn optional_reads_and_cache_insertions_do_not_evict_auxiliary_data() {
     let active = budget.try_force_acquire(80).expect("active");
     let evictions = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&evictions);
-    budget.set_aux_evictor(Arc::new(move |_| {
+    let cache = Arc::new(move || {
         count.fetch_add(1, Ordering::Relaxed);
         0
-    }));
+    });
+    budget.register_cache(&cache);
     assert!(matches!(
         budget.try_reserve_optional_for_dispatch(30, HOST),
         Ok(false)

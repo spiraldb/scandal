@@ -10,7 +10,7 @@ license.workspace = true
 arc-swap = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true, features = ["alloc"] }
-object_store = { workspace = true }
+object_store = { workspace = true, features = ["fs"] }
 parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
 scandal = { workspace = true, features = ["tokio"] }
@@ -21,7 +21,6 @@ vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 
 [dev-dependencies]
-object_store = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 vortex-expr = { workspace = true }
 

@@ -8,6 +8,7 @@ use crate::budget::SegmentBudget;
 use crate::io::scheduler::IoScheduler;
 use crate::io::scheduler::tests::Host;
 use crate::io::types::{ByteRead, IoIntent, IoLimits, Priority, ReadTarget};
+use crate::io::{MemoryPlacement, ReadBatch};
 
 #[test]
 fn only_live_subscribers_can_seed_and_borrow_credit() {
@@ -52,21 +53,29 @@ fn neighbor_losing_its_required_subscriber_invalidates_the_grant() {
     let seed = target(&sched, "shared", 40);
     let neighbor = ReadTarget::new(seed.object, ByteRead::range(40, 40));
     let scope = sched.scope();
-    let sibling = sched.scope();
+    let sibling = Arc::new(sched.scope());
     let speculative = scope.speculative_child();
     let mut primary = scope.session();
     let mut required = sibling.session();
     let mut optional = speculative.session();
-    let _ = primary.submit(seed, IoIntent::Fetch(Priority::Pioneer));
-    let _ = required.submit(neighbor, IoIntent::Fetch(Priority::Demand));
-    let _ = optional.submit(neighbor, IoIntent::Fetch(Priority::Demand));
+    let _primary =
+        ReadBatch::subscribe_at(&mut primary, seed, MemoryPlacement::Host, Priority::Pioneer);
     scope.flush(&mut primary);
+
+    let _required = ReadBatch::subscribe_at(
+        &mut required,
+        neighbor,
+        MemoryPlacement::Host,
+        Priority::Demand,
+    );
     sibling.flush(&mut required);
+    let _ = optional.submit(neighbor, IoIntent::Fetch(Priority::Demand));
     speculative.flush(&mut optional);
 
     // The neighbor still wants the same bytes, but the 80-byte grant now
     // exceeds the speculative ceiling of 75. Reprice before committing.
     let observer = Arc::clone(&host);
+    let sibling = Arc::clone(&sibling);
     *host.on_grant.lock() = Some(Box::new(move || {
         assert_eq!(observer.charged.load(Ordering::Relaxed), 80);
         sibling.clear();
@@ -88,13 +97,19 @@ fn racing_pioneers_cannot_both_reserve_their_optional_neighbors() {
     let speculative = scope.speculative_child();
     let mut primary = scope.session();
     let mut optional = speculative.session();
+    let mut waves = Vec::new();
     for name in ["first", "second"] {
         let seed = target(&sched, name, 4);
         let neighbor = ReadTarget::new(seed.object, ByteRead::range(4, 4));
-        let _ = primary.submit(seed, IoIntent::Fetch(Priority::Pioneer));
+        waves.push(ReadBatch::subscribe_at(
+            &mut primary,
+            seed,
+            MemoryPlacement::Host,
+            Priority::Pioneer,
+        ));
+        scope.flush(&mut primary);
         let _ = optional.submit(neighbor, IoIntent::Fetch(Priority::Demand));
     }
-    scope.flush(&mut primary);
     speculative.flush(&mut optional);
 
     // Both offers see an idle window. Commit the second while the first

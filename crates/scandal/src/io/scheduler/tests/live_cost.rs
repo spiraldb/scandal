@@ -182,13 +182,13 @@ fn discovery_never_retains_unreachable_or_short_suffix_bytes() {
         io.complete(
             reads[0].id,
             Ok(ReadResult::new(
-                BufferHandle::new_host(ByteBuffer::full(1, len)),
+                BufferHandle::new_host(ByteBuffer::full(1, len).aligned(reads[0].read.alignment())),
                 extent,
             )),
         );
         assert_eq!(
             matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))),
-            len == 64
+            len == 64 && placement.is_host()
         );
         assert_eq!(io.admission().retained_bytes, cache);
         assert_eq!(budget.device_cached_bytes(device), 0);

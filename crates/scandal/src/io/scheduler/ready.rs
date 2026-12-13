@@ -95,6 +95,20 @@ impl Ready {
 }
 
 impl IoScheduler {
+    /// A live subscriber can require a retry, even while another driver
+    /// prices or performs its read. Queued hints also need a driver, including
+    /// those parked on object slots. Orphaned transfers own their own ack.
+    #[must_use]
+    pub fn needs_driver(&self) -> bool {
+        // A drain publishes its Activity before removing a seed, and
+        // republishes any restored seed before retirement. Sample under
+        // the directory lock to include both sides of that handoff.
+        let directory = self.ready.directory.lock();
+        !directory.stripes.is_empty()
+            || self.forming_reads.0.load(Ordering::Acquire) != 0
+            || self.has_live_io()
+    }
+
     /// The seed mask is a directory of potential work, including stripes
     /// blocked on object credit. Publish it before the slot-release handshake.
     pub(super) fn reconcile(

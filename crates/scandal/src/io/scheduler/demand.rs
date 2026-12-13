@@ -1,5 +1,6 @@
 //! Per-object `Demand` state machine, ordered seed index, and bidirectional range coalescing.
 
+use crate::io::read_batch::unclaimed::Extent;
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -11,14 +12,17 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_error::SharedVortexResult;
 
-use crate::budget::CachedPermit;
+use crate::budget::segment_budget::ConsumerTurn;
+use crate::budget::{CachedPermit, SegmentBudget};
 use crate::io::read_batch::{BatchSink, BatchSlotId};
 use crate::io::scope::ScopeId;
 use crate::io::session::{CompletionSink, SessionId, SessionInbox};
 use crate::io::types::{
     ByteRead, CoalesceConfig, Completion, IoIntent, IoRequestId, MemoryPlacement, Priority,
 };
+use crate::sync::Callbacks;
 
+use super::IoScheduler;
 use super::reservation::ReadReservation;
 use super::seeds::{Seeds, Ticket};
 
@@ -31,11 +35,36 @@ pub(super) type BatchDeliveries =
 /// Buffer owners and budget wakers can reenter the scheduler. Keep both
 /// alive until the demand guard protecting their removal has been dropped.
 #[derive(Default)]
-pub(super) struct DeferredCacheDrops(SmallVec<[(BufferHandle, Option<CachedPermit>); 2]>);
+pub(super) struct DeferredCacheDrops {
+    values: SmallVec<[(BufferHandle, Option<CachedPermit>); 2]>,
+    refunds: Option<ConsumerTurn>,
+}
+
+impl Drop for DeferredCacheDrops {
+    fn drop(&mut self) {
+        for item in self.values.drain(..) {
+            let _ = Callbacks::invoke(|| drop(item));
+        }
+    }
+}
 
 impl DeferredCacheDrops {
+    // Start before unlinking a paid reference. The turn outlives the
+    // last destructor, including a synchronously re-entering refund.
+    pub(super) fn protect(&mut self, budget: Option<&SegmentBudget>) {
+        if self.refunds.is_none() {
+            self.refunds = budget.and_then(SegmentBudget::consumer_turn);
+        }
+    }
+
+    pub(super) fn dispose(mut self, budget: Option<&SegmentBudget>) {
+        if self.values.len() > 1 {
+            self.protect(budget);
+        }
+    }
+
     pub(super) fn buffer(&mut self, buffer: BufferHandle, permit: Option<CachedPermit>) {
-        self.0.push((buffer, permit));
+        self.values.push((buffer, permit));
     }
 
     pub(super) fn entry(&mut self, removed: Option<DemandEntry>) {
@@ -44,18 +73,18 @@ impl DeferredCacheDrops {
                 buffer, _permit, ..
             } = entry.state
         {
-            self.0.push((buffer, _permit));
+            self.values.push((buffer, _permit));
         }
     }
 
     pub(super) fn slab(&mut self, slab: CoalescedSlab) {
-        self.0.push((slab.buffer, slab._permit));
+        self.values.push((slab.buffer, slab._permit));
     }
 }
 
 pub(super) type ImmediateHit = (
     CompletionSink,
-    SharedVortexResult<(BufferHandle, Alignment)>,
+    SharedVortexResult<(BufferHandle, Alignment, Option<std::ops::Range<usize>>)>,
 );
 
 /// Explicit lifecycle state of a logical [`ByteRead`] entry inside an `ObjectShard` (`AGENTS.md` #3).
@@ -68,6 +97,7 @@ pub(super) enum EntryState {
     Held {
         // Capture declared alignment outside the lock, including for devices.
         alignment: Alignment,
+        backing: usize,
         buffer: BufferHandle,
         _permit: Option<CachedPermit>,
     },
@@ -78,6 +108,8 @@ pub(super) struct FetchWaiter {
     /// available to a queued transfer.
     /// A passive join has no authority to start a transfer.
     pub(super) priority: Option<Priority>,
+    /// This consumer cannot shed a wider allocation under hard pressure.
+    pub(super) extent: Extent,
     pub(super) live: super::LiveFetch,
     /// A device might be unable to satisfy a stronger sibling or hint.
     pub(super) alignment: Alignment,
@@ -122,14 +154,24 @@ pub(super) struct DemandEntry {
 }
 
 impl DemandEntry {
-    /// The range index describes membership only. Price a transfer using
-    /// live sponsors. A speculative join cannot expand a required span.
-    pub(super) fn alignment(&self) -> Alignment {
+    pub(super) fn has_retry(&self) -> bool {
+        self.fetches
+            .iter()
+            .any(|fetch| fetch.extent == Extent::Retry)
+    }
+
+    pub(super) fn required_alignment(&self) -> Option<Alignment> {
         self.fetches
             .iter()
             .filter(|f| f.priority.is_some_and(|p| p != Priority::Prefetch))
             .map(|f| f.alignment)
             .max()
+    }
+
+    /// The range index describes membership only. Price a transfer using
+    /// live sponsors. A speculative join cannot expand a required span.
+    pub(super) fn alignment(&self) -> Alignment {
+        self.required_alignment()
             .or_else(|| {
                 self.fetches
                     .iter()
@@ -139,10 +181,6 @@ impl DemandEntry {
                     .max()
             })
             .unwrap_or(Alignment::new(1))
-    }
-
-    pub(super) fn wants_retention(&self) -> bool {
-        !self.shared_scopes.is_empty() || self.fetches.iter().any(|f| f.retain)
     }
 
     pub(super) fn commit_retention(&mut self) {
@@ -260,6 +298,7 @@ pub(super) struct InFlightGroup {
 }
 
 pub(super) struct CoalescedSlab {
+    pub(super) backing: usize,
     pub(super) placement: MemoryPlacement,
     pub(super) offset: u64,
     pub(super) end: u64,
@@ -267,35 +306,72 @@ pub(super) struct CoalescedSlab {
     /// Each cache grant has a scope and a normalized target. Multiple grants
     /// on the same backing still consume just one permit.
     pub(super) owners: FxHashSet<(ScopeId, ByteRead)>,
-    pub(super) sessions: SmallVec<[SessionId; 2]>,
     pub(super) _permit: Option<CachedPermit>,
+}
+
+impl IoScheduler {
+    pub(super) fn requires_in_place(&self, placement: MemoryPlacement) -> bool {
+        !placement.is_host() || self.budget().is_some_and(|b| b.reserves_host_io())
+    }
+
+    pub(super) fn hard_host(&self, placement: MemoryPlacement) -> bool {
+        placement.is_host() && self.budget().is_some_and(|b| b.accountant().is_some())
+    }
+
+    /// A metered host can always choose a correctly aligned transfer over
+    /// holding an optional allocation while trying to fund a second copy.
+    /// Devices cannot rely on the core to copy the cached bytes.
+    pub(super) fn cache_fits(
+        &self,
+        (read, placement): DemandKey,
+        alignment: Alignment,
+        start: usize,
+        backing: usize,
+        exact: bool,
+    ) -> bool {
+        (!exact || backing <= read.len())
+            && (!self.requires_in_place(placement)
+                || (alignment >= read.alignment()
+                    && start.is_multiple_of(usize::from(read.alignment()))))
+    }
 }
 
 impl CoalescedSlab {
     /// Locate the newest full hit for a normalized key in this object's stripe.
-    /// Alignment is applied when delivering the slice, just as for held entries.
+    /// Check the alignment at the actual interior offset.
     pub(super) fn lookup(
+        scheduler: &IoScheduler,
         slabs: &VecDeque<Self>,
         (read, placement): DemandKey,
+        exact: bool,
     ) -> Option<(usize, Range<usize>)> {
         let ByteRead::Range { offset, len, .. } = read else {
             return None;
         };
         let end = offset.checked_add(u64::from(len))?;
-        let index = slabs
-            .iter()
-            .rposition(|s| s.placement == placement && s.offset <= offset && end <= s.end)?;
-        let slab = &slabs[index];
-        let start = usize::try_from(offset - slab.offset).ok()?;
-        let stop = start.checked_add(len as usize)?;
-        (stop <= slab.buffer.len()).then_some((index, start..stop))
+        slabs.iter().enumerate().rev().find_map(|(index, slab)| {
+            if slab.placement != placement || end > slab.end {
+                return None;
+            }
+            let start = usize::try_from(offset.checked_sub(slab.offset)?).ok()?;
+            let stop = start.checked_add(len as usize)?;
+            (stop <= slab.buffer.len()
+                && scheduler.cache_fits(
+                    (read, placement),
+                    slab.buffer.alignment(),
+                    start,
+                    slab.backing,
+                    exact,
+                ))
+            .then_some((index, start..stop))
+        })
     }
 }
 
 pub(super) struct Demand {
     /// Set under the demand lock before draining, including for flushes that pinned the old shard.
     pub(super) retired: bool,
-    pub(super) held_host_count: usize,
+    pub(super) retained: usize,
     pub(super) next_read_seq: u32,
     pub(super) entries: HashMap<DemandKey, DemandEntry, FxBuildHasher>,
     /// Only coalescing objects index positional reads. Membership changes
@@ -317,7 +393,7 @@ impl Demand {
     pub(super) fn new() -> Self {
         Self {
             retired: false,
-            held_host_count: 0,
+            retained: 0,
             next_read_seq: 1,
             entries: HashMap::with_hasher(FxBuildHasher),
             wanted_ranges: BTreeSet::new(),
@@ -327,18 +403,90 @@ impl Demand {
         }
     }
 
-    #[inline]
-    pub(super) fn has_host_cache(&self) -> bool {
-        self.held_host_count != 0 || !self.gap_slabs.is_empty()
-    }
-
     pub(super) fn remove_wanted(&mut self, (read, placement): DemandKey) {
         if let ByteRead::Range { offset, len, .. } = read {
             self.wanted_ranges.remove(&(placement, offset, len));
         }
     }
 
+    /// An irrevocable alias cannot pin a neighbor's bytes. A dense
+    /// transfer for a single batch is already covered by its slots.
+    /// Check the live members again after unlocked admission callbacks.
+    pub(super) fn accepts_backing(
+        &self,
+        physical: ByteRead,
+        members: &[DemandKey],
+        available: usize,
+    ) -> bool {
+        if members.len() <= 1 {
+            return true;
+        }
+        let ByteRead::Range {
+            offset: start, len, ..
+        } = physical
+        else {
+            return false;
+        };
+        let mut owner = None;
+        let mut spans = SmallVec::<[(u64, u64); 4]>::new();
+        for key in members {
+            // Coverage comes only from slots which can take this result.
+            // An uncovered suffix may be reissued under a separate grant.
+            if !physical.covers(key.0, available) {
+                continue;
+            }
+            let Some(entry) = self.entries.get(key) else {
+                continue;
+            };
+            let ByteRead::Range { offset, len, .. } = key.0 else {
+                return false;
+            };
+            let mut direct = false;
+            for fetch in &entry.fetches {
+                // Optional waiters cannot expand or veto a required transfer.
+                if fetch.extent != Extent::Covered
+                    || fetch.priority.is_none_or(|p| p == Priority::Prefetch)
+                {
+                    continue;
+                }
+                let CompletionSink::Batch { batch, .. } = &fetch.sink else {
+                    if key.0.len() < physical.len() {
+                        return false;
+                    }
+                    continue;
+                };
+                if *owner.get_or_insert(batch.ptr_addr()) != batch.ptr_addr() {
+                    return false;
+                }
+                direct = true;
+            }
+            if direct {
+                spans.push((offset, offset.saturating_add(u64::from(len))));
+            }
+        }
+        if spans.is_empty() {
+            return true;
+        }
+        spans.sort_unstable();
+        let mut end = start;
+        for (lo, hi) in spans {
+            if lo > end {
+                return false;
+            }
+            end = end.max(hi);
+        }
+        end >= start.saturating_add(u64::from(len))
+    }
+
     pub(super) fn can_coalesce(&self, (read, placement): DemandKey) -> bool {
+        if self
+            .entries
+            .get(&(read, placement))
+            .is_some_and(DemandEntry::has_retry)
+        {
+            return false;
+        }
+
         matches!(read, ByteRead::Range { offset, len, .. }
             if self.wanted_ranges.contains(&(placement, offset, len)))
     }
@@ -497,15 +645,6 @@ impl Demand {
 
         let phys_len = u32::try_from(end - start).unwrap_or(u32::MAX);
         let physical = ByteRead::range_aligned(start, phys_len, max_align);
-        if !seed_placement.is_host()
-            && members.len() > 1
-            && members
-                .iter()
-                .any(|(read, _)| !physical.preserves_alignment(*read))
-        {
-            members.truncate(1);
-            return (members[0].0, members);
-        }
         (physical, members)
     }
 
@@ -533,29 +672,25 @@ impl Demand {
     }
 
     /// Evicts retained `gap_slabs` (first) and `EntryState::Held` Host slices up to `target_bytes`.
-    /// Returns `(total_freed_bytes, freed_gap_slab_bytes)`.
     pub(super) fn evict_held_host_bytes(
         &mut self,
         target_bytes: usize,
         retired: &mut DeferredCacheDrops,
-    ) -> (usize, usize) {
-        if target_bytes == 0 {
-            return (0, 0);
-        }
-        let mut freed_slabs = 0usize;
-        while freed_slabs < target_bytes {
+    ) {
+        let target = self.retained.saturating_sub(target_bytes);
+        while self.retained > target {
             let Some(slab) = self.gap_slabs.pop_front() else {
                 break;
             };
-            freed_slabs = freed_slabs.saturating_add(slab.buffer.len());
+            self.retained -= slab.buffer.len();
             retired.slab(slab);
         }
-        let mut freed = freed_slabs;
-        if freed >= target_bytes {
-            return (freed, freed_slabs);
+        if self.retained <= target {
+            return;
         }
         let mut held_keys: SmallVec<[DemandKey; 8]> = SmallVec::new();
-        let mut planned_reclaim = freed;
+        let mut planned_reclaim = 0usize;
+        let target_bytes = self.retained - target;
         for (&key, entry) in &self.entries {
             if key.1 == MemoryPlacement::Host
                 && let EntryState::Held { buffer, .. } = &entry.state
@@ -570,11 +705,9 @@ impl Demand {
         for key in held_keys {
             let removed = self.entries.remove(&key);
             if let Some(EntryState::Held { buffer, .. }) = removed.as_ref().map(|e| &e.state) {
-                self.held_host_count -= 1;
-                freed = freed.saturating_add(buffer.len());
+                self.retained -= buffer.len();
             }
             retired.entry(removed);
         }
-        (freed, freed_slabs)
     }
 }

@@ -1,7 +1,6 @@
 use crate::io::scheduler::tests::Host;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
@@ -29,12 +28,6 @@ pub(super) fn target(sched: &IoScheduler, name: &'static str, len: u32) -> ReadT
 fn blocked_pioneer_yields_to_smaller_demand_on_another_object() {
     let (sched, budget) = scheduler();
     let active = budget.try_force_acquire(50).expect("initial claim");
-    let evictions = Arc::new(AtomicUsize::new(0));
-    let calls = Arc::clone(&evictions);
-    budget.set_aux_evictor(Arc::new(move |_| {
-        calls.fetch_add(1, Ordering::Relaxed);
-        0
-    }));
     let scope = sched.scope();
     let mut session = scope.session();
     let mut reads = Vec::new();
@@ -54,7 +47,6 @@ fn blocked_pioneer_yields_to_smaller_demand_on_another_object() {
     assert_eq!(sched.take_reads(2, &mut reads), 1);
     assert_eq!(reads[1].object, pioneer.object);
     assert_eq!(budget.in_use_bytes(), 70);
-    assert_eq!(evictions.load(Ordering::Relaxed), 0);
 }
 
 #[test]

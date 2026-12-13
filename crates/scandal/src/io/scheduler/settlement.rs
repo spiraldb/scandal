@@ -2,6 +2,7 @@ use super::IoScheduler;
 use super::demand::{BatchDeliveries, DeferredCacheDrops, FetchWaiter, SessionDeliveries};
 use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::Completion;
+use crate::sync::Callbacks;
 use crate::sync::WaitQueue;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -26,8 +27,20 @@ pub(in crate::io) struct Settlement {
 }
 
 impl Settlement {
+    pub(in crate::io) fn protect(&mut self, budget: &crate::budget::SegmentBudget) {
+        self.deferred.protect(Some(budget));
+    }
+
     pub(in crate::io) fn defer(&mut self, buffer: BufferHandle) {
         self.deferred.buffer(buffer, None);
+    }
+
+    pub(in crate::io) fn discard(&mut self, completions: Vec<Completion>) {
+        for done in completions {
+            if let Ok(buffer) = done.result {
+                self.defer(buffer);
+            }
+        }
     }
 
     pub(super) fn reject(
@@ -74,7 +87,7 @@ impl Settlement {
 
     /// A withdrawn sponsor can invalidate another operation. Follow those
     /// edges iteratively. Each batch can retire its owned slots only once.
-    pub(super) fn drain(&mut self) {
+    pub(super) fn drain(&mut self, scheduler: Option<&IoScheduler>) {
         while !self.cancelled.is_empty() || !self.batches.is_empty() {
             if !self.cancelled.is_empty() {
                 let cancelled = std::mem::take(&mut self.cancelled);
@@ -83,24 +96,35 @@ impl Settlement {
             self.batch_index.clear();
             for (_, batch, slots) in std::mem::take(&mut self.batches) {
                 batch.settle(&slots, self);
+                // A declined delivery or wake-only slot may own the final
+                // copy grant. Reentrant refunds must see every sibling closed.
+                for (_, result) in slots {
+                    if let Ok(buffer) = result {
+                        self.defer(buffer);
+                    }
+                }
             }
         }
+        self.session_index.clear();
+        for (_, inbox, completions) in std::mem::take(&mut self.sessions) {
+            inbox.deliver_batch(completions, self);
+        }
+        // Disposal-only aliases leave before the publishing producer
+        // retires. They cannot justify rejecting an unrelated hard claim.
+        std::mem::take(&mut self.deferred).dispose(scheduler.and_then(IoScheduler::budget));
     }
 
     pub(in crate::io) fn finish(mut self, scheduler: Option<&IoScheduler>) {
-        self.drain();
+        let _callbacks = Callbacks::enter();
+        self.drain(scheduler);
         self.notify(scheduler);
     }
 
     pub(super) fn notify(self, scheduler: Option<&IoScheduler>) {
         debug_assert!(self.batches.is_empty() && self.cancelled.is_empty());
-        // Cache permits and the final backing owner may reenter too.
-        drop(self.deferred);
+
         for queue in self.wakes {
             let _ = queue.notify_all();
-        }
-        for (_, inbox, mut completions) in self.sessions {
-            inbox.deliver_batch(&mut completions);
         }
         if let Some(io) = scheduler {
             if self.orphaned {

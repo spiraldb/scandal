@@ -1,0 +1,291 @@
+//! Only a live pull can convert a temporary refusal into a format error.
+use super::*;
+use crate::scan::{DriveStep, WorkerExecutor};
+use crate::{HostMemoryAccountant, SegmentBudget};
+use std::task::{Wake, Waker};
+use vortex_mask::Mask;
+#[derive(Debug, Default)]
+struct Ceiling(AtomicUsize, usize);
+impl HostMemoryAccountant for Ceiling {
+    fn try_grow(&self, n: usize) -> VortexResult<()> {
+        self.0
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                v.checked_add(n).filter(|n| *n <= self.1)
+            })
+            .map(|_| ())
+            .map_err(|_| vortex_error::vortex_err!("one input"))
+    }
+    fn shrink(&self, n: usize) {
+        assert!(self.0.fetch_sub(n, Ordering::SeqCst) >= n);
+    }
+}
+
+struct Buffered;
+impl WorkerExecutor for Buffered {
+    fn has_buffered_output(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug)]
+struct OpenChild(Arc<Plan>, ReadTarget);
+impl LazyNode for OpenChild {
+    fn dtype(&self) -> &DType {
+        self.0.dtype()
+    }
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+    fn row_count(&self) -> u64 {
+        1
+    }
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+    fn expand<'a>(
+        &'a self,
+        _: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        Box::pin(async move {
+            let child = io.child_scope();
+            let mut session = child.session();
+            IoCx::new(&child, &mut session).fetch([self.1]).await?;
+            Ok(self.0.clone())
+        })
+    }
+}
+
+#[test]
+fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<()> {
+    for (buffered, release) in [(true, false), (false, false), (false, true)] {
+        let ceiling = Arc::new(Ceiling(AtomicUsize::new(0), 4));
+        let pool = SegmentBudget::new(16).with_accountant(ceiling.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool)));
+        let target = ReadTarget::new(
+            io.register(ObjectSpec::nvme("footer", Some(4))),
+            ByteRead::range(0, 4),
+        );
+        let plan = Arc::new(Plan::Lazy(Arc::new(OpenChild(
+            TrackingLeaf::new(PrimitiveArray::from_iter([10_i64]).into_array()).0,
+            target,
+        ))));
+        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+        let scan =
+            Scan::builder_with_scheduler(plan, spec, io.clone(), OrderMode::Unordered)?.start();
+        let mut owner = scan.worker();
+        let mut peer = scan.worker();
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        ceiling.try_grow(4)?;
+        if buffered {
+            assert!(matches!(
+                owner.drive(&mut ctx, &mut Buffered)?,
+                DriveStep::Blocked(_)
+            ));
+        } else {
+            assert!(matches!(owner.step()?, Progress::Blocked(_)));
+            owner.pause();
+        }
+        assert!(matches!(peer.step()?, Progress::Blocked(_)));
+        for _ in 0..3 {
+            assert_eq!(io.issue_reads(None, 1).len(), 0);
+            assert_eq!(io.admission().queued_reads, 1);
+        }
+        drop(owner);
+        assert_eq!(io.issue_reads(None, 1).len(), 0);
+        assert_eq!(io.admission().queued_reads, 1);
+        let Progress::Blocked(wait) = peer.step()? else {
+            panic!("lost nested wait")
+        };
+        if release {
+            ceiling.shrink(4);
+            let (read, ack) = io.issue_reads(None, 1).next().expect("resumed input");
+            assert_eq!(read.object, target.object);
+            ack.complete(Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::zeroed(4)),
+                None,
+            )));
+            assert!(wait.has_advanced());
+            assert!(matches!(peer.step()?, Progress::Batch(_)));
+            assert!(matches!(peer.step()?, Progress::Done));
+        } else {
+            assert_eq!(io.issue_reads(None, 1).len(), 0);
+            assert!(wait.has_advanced());
+            let error = peer
+                .step()
+                .expect_err("a live pull observes a permanent refusal");
+            assert!(error.to_string().contains("one input"), "{error}");
+            ceiling.shrink(4);
+        }
+        assert!(!io.has_pending_io());
+        assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Export(ReadTarget, DType);
+impl LeafNode for Export {
+    fn dtype(&self) -> &DType {
+        &self.1
+    }
+    fn row_count(&self) -> u64 {
+        4
+    }
+    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
+        out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
+    }
+    fn decode(&self, _: &RowSet, bufs: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+        let bytes = bufs.get(&self.0).unwrap().as_host().clone();
+        Ok(PrimitiveArray::new(bytes, Validity::NonNullable).into_array())
+    }
+}
+
+#[test]
+fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> VortexResult<()> {
+    for headroom in [false, true] {
+        let ceiling = Arc::new(Ceiling(AtomicUsize::new(0), if headroom { 8 } else { 4 }));
+        let pool = SegmentBudget::new(16).with_accountant(ceiling.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool)));
+        let key = |name| {
+            ReadTarget::new(
+                io.register(ObjectSpec::nvme(name, Some(4))),
+                ByteRead::range(0, 4),
+            )
+        };
+        let payload = key("payload");
+        let footer = key("metadata");
+        let dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
+        let first = Arc::new(Plan::Leaf(Arc::new(Export(payload, dtype.clone()))));
+        let next = TrackingLeaf::new(PrimitiveArray::from_iter([7_u8]).into_array()).0;
+        let last = Arc::new(Plan::Lazy(Arc::new(OpenChild(next, footer))));
+        let root = Plan::from_partitions(dtype.clone(), vec![first, last]);
+        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        let scan =
+            Scan::builder_with_scheduler(root, spec, io.clone(), OrderMode::RowOrdered)?.start();
+        let mut worker = scan.worker();
+        assert!(matches!(worker.step()?, Progress::Blocked(_)));
+        let (read, ack) = io
+            .issue_reads(Some(worker.session_id()), 1)
+            .next()
+            .expect("payload staged");
+        assert_eq!(read.object, payload.object);
+        let complete = || {
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::zeroed(4)),
+                None,
+            ))
+        };
+        ack.complete(complete());
+        let Progress::Batch(first) = worker.step()? else {
+            panic!("expected first output")
+        };
+        assert_eq!(first.len(), 4);
+        assert_eq!(ceiling.0.load(Ordering::SeqCst), 4);
+        assert_eq!(io.admission().queued_reads, 1);
+        let mut held = Some(first);
+        if !headroom {
+            for _ in 0..3 {
+                assert_eq!(io.issue_reads(None, 1).len(), 0);
+                assert_eq!(io.admission().queued_reads, 1);
+            }
+            drop(held.take());
+        }
+        let (read, ack) = io
+            .issue_reads(None, 1)
+            .next()
+            .expect("eager discovery survives");
+        assert_eq!(read.object, footer.object);
+        assert_eq!(
+            ceiling.0.load(Ordering::SeqCst),
+            if headroom { 8 } else { 4 }
+        );
+        ack.complete(complete());
+        drop(held);
+        assert!(matches!(worker.step()?,Progress::Batch(a) if a.len()==1));
+        assert!(matches!(worker.step()?, Progress::Done));
+        assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ColdZone(ReadTarget, AtomicUsize);
+impl EvidenceSource for ColdZone {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 4,
+            row_count: 4,
+        }
+    }
+    fn eval_proof_cached<'a>(
+        &'a self,
+        _: &'a BoundExpression,
+        _: &'a ZoneBounds,
+        io: &'a mut IoCx<'_>,
+        _: &'a mut ExecutionCtx,
+    ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
+        Some(Box::pin(async move {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            let bytes = io.submit_fetch([self.0], Priority::Pioneer).wait().await?;
+            Ok(Some(if bytes[0].as_host().as_slice()[0] != 0 {
+                Mask::new_true(1)
+            } else {
+                Mask::new_false(1)
+            }))
+        }))
+    }
+}
+
+struct Drain(Arc<IoScheduler>, AtomicUsize);
+impl Wake for Drain {
+    fn wake(self: Arc<Self>) {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(self.0.issue_reads(None, 1).len(), 0);
+    }
+}
+
+#[test]
+fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() -> VortexResult<()>
+{
+    let ceiling = Arc::new(Ceiling(AtomicUsize::new(0), 4));
+    let pool = SegmentBudget::new(16).with_accountant(ceiling.clone());
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool)));
+    let target = ReadTarget::new(
+        io.register(ObjectSpec::nvme("proof", Some(4))),
+        ByteRead::range(0, 4),
+    );
+    let proof = Arc::new(ColdZone(target, AtomicUsize::new(0)));
+    let (root, bp, reads, decodes) = super::pruned_pages::element_view(4, proof.clone())?;
+    let scan =
+        Scan::builder_with_scheduler(root, ScanSpec::new(bp), io.clone(), OrderMode::RowOrdered)?
+            .start();
+    let mut worker = scan.worker();
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    ceiling.try_grow(4)?;
+    let driver = Arc::new(Drain(io.clone(), AtomicUsize::new(0)));
+    let _reg = io
+        .driver_waiter()
+        .register_scoped(Waker::from(driver.clone()))
+        .unwrap();
+    assert!(matches!(
+        worker.drive(&mut ctx, &mut Buffered)?,
+        DriveStep::Blocked(_)
+    ));
+    assert_eq!(driver.1.load(Ordering::SeqCst), 1);
+    assert_eq!(io.admission().queued_reads, 1);
+    assert_eq!(proof.1.load(Ordering::SeqCst), 1);
+    ceiling.shrink(4);
+    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+    assert_eq!(read.object, target.object);
+    ack.complete(Ok(ReadResult::new(
+        BufferHandle::new_host(ByteBuffer::full(1, 4)),
+        None,
+    )));
+    assert!(matches!(worker.step()?, Progress::Done));
+    assert_eq!(proof.1.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(decodes.load(Ordering::SeqCst), 0);
+    assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
+    Ok(())
+}

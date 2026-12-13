@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use vortex_error::vortex_err;
 
-use crate::sync::WaitQueue;
+use crate::sync::{Callbacks, WaitQueue};
 
 use super::{Denied, HostMemoryAccountant};
 
@@ -27,6 +27,8 @@ pub(super) enum Claim {
 #[derive(Default)]
 struct Balance {
     spare: usize,
+    consumers: usize,
+    consumer_wait: bool,
     callbacks: usize,
     /// A grant can be acquired and returned wholly inside another try_grow.
     refunds: u64,
@@ -143,7 +145,7 @@ impl Pool {
         let Some(next) = used.checked_add(bytes) else {
             return Err(Denied {
                 error: vortex_err!("host reservation overflow"),
-                outstanding: used != 0,
+                outstanding: self.active() != 0,
             });
         };
         if next > self.limit(claim, bytes) {
@@ -164,11 +166,12 @@ impl Pool {
         drop(balance);
         let exact = bytes - credit;
         let rounded = exact + (self.rounded(next) - next);
-        let growth = match host.try_grow(rounded) {
+        let growth = Callbacks::invoke(|| match host.try_grow(rounded) {
             Ok(()) => Ok(rounded),
             Err(_) if rounded > exact => host.try_grow(exact).map(|()| exact),
             Err(error) => Err(error),
-        };
+        })
+        .unwrap_or_else(|| Err(vortex_err!("host memory accountant panicked")));
 
         // Capacity or pioneer eligibility may have changed during try_grow.
         // Return any surplus, including credit restored on rejection.
@@ -198,20 +201,21 @@ impl Pool {
                 // A concurrent callback can hold the only host grant while
                 // neither transfer has published its bytes. If both fail,
                 // wake the first waiter when the last callback completes.
-                let outstanding = used != 0 || current != 0 || refunds != balance.refunds;
-                if balance.callbacks > 1 {
-                    balance.waiting = true;
-                }
+                // A delivered buffer can be owned by the very batch
+                // awaiting this read. Only ongoing producers, callbacks or
+                // a racing refund give a waiter a reason to retry.
                 Err(Denied {
                     error,
-                    outstanding: outstanding || balance.callbacks > 1,
+                    outstanding: self.can_release(&mut balance, 1)
+                        || refunds != balance.refunds
+                        || balance.spare > credit,
                 })
             }
         };
         let surplus = self.trim(&mut balance.spare);
         if surplus > 0 {
             drop(balance);
-            host.shrink(surplus);
+            let _ = Callbacks::invoke(|| host.shrink(surplus));
             balance = self.balance.lock();
             // A rolled-back grant also frees host capacity. Publish it
             // before waking even if other callbacks are still in flight.
@@ -223,6 +227,20 @@ impl Pool {
             let _ = queue.notify_all();
         }
         result
+    }
+
+    /// A grant can change hands while the scheduler inspects unclaimed
+    /// waves. Only reject once the same check still holds after that walk.
+    pub(super) fn can_still_release(&self) -> bool {
+        self.can_release(&mut self.balance.lock(), 0)
+    }
+
+    fn can_release(&self, balance: &mut Balance, own_callbacks: usize) -> bool {
+        let runnable = balance.consumers != 0 && self.cached() != 0;
+        balance.consumer_wait |= runnable;
+        let other_callback = balance.callbacks > own_callbacks;
+        balance.waiting |= other_callback;
+        runnable || self.active() != 0 || other_callback
     }
 
     /// Accounted mutations always hold the spare-credit lock.
@@ -238,6 +256,23 @@ impl Pool {
         let surplus = spare.saturating_sub(self.rounded(total) - total);
         *spare -= surplus;
         surplus
+    }
+
+    pub(super) fn begin_turn(&self) {
+        self.balance.lock().consumers += 1;
+    }
+
+    pub(super) fn end_turn(&self) -> bool {
+        let mut balance = self.balance.lock();
+        balance.consumers -= 1;
+        balance.consumers == 0 && std::mem::take(&mut balance.consumer_wait)
+    }
+
+    /// Publication changes progress eligibility without refunding credit.
+    pub(super) fn publish(&self, bytes: usize) {
+        let _balance = self.balance.lock();
+        debug_assert!(self.active() >= bytes);
+        self.cached.fetch_add(bytes, Ordering::Release);
     }
 
     pub(super) fn release(
@@ -257,7 +292,7 @@ impl Pool {
             if surplus > 0 {
                 balance.callbacks += 1;
                 drop(balance);
-                host.shrink(surplus);
+                let _ = Callbacks::invoke(|| host.shrink(surplus));
                 // The caller always wakes the queue on release.
                 balance = self.balance.lock();
                 let _ = balance.finish();

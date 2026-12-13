@@ -17,7 +17,7 @@ pub(in crate::scan) struct PartialWork {
     cursor: PartialCursor,
     // Advisory scheduler charge. Slices may share their backing allocation
     // throughout the cursor's lifetime, so estimate once before slicing.
-    input_bytes: usize,
+    pub(super) input_bytes: usize,
     state: ScanAggState,
     grant: Option<LazyScoutPermit>,
 }

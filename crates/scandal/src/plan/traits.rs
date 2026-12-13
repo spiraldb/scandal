@@ -1,6 +1,6 @@
 //! The 6 plain dyn-compatible plug-in traits and plan-facing descriptor types.
 
-use crate::io::read_batch::PlacedBuffer;
+use crate::io::read_batch::{PlacedBuffer, TaskInputs};
 use std::borrow::Borrow;
 use std::fmt;
 use std::ops::Range;
@@ -61,7 +61,9 @@ use vortex_session::registry::CachedId;
 
 pub use super::unnest::{UnnestNullHandling, UnnestSpec};
 pub use crate::io::IoRequest;
-use crate::io::{IoScheduler, IoScope, IoSession, ObjectId, ObjectSpec, ReadBatch, ReadTarget};
+use crate::io::{
+    FormatBatch, IoScheduler, IoScope, IoSession, ObjectId, ObjectSpec, ReadBatch, ReadTarget,
+};
 pub use crate::kernel::{RowSet, SortOrder};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::Plan;
@@ -555,6 +557,7 @@ impl From<FieldPathSet> for ColMask {
 pub struct IoCx<'a> {
     scope: &'a IoScope,
     session: &'a mut IoSession,
+    pub(super) task_inputs: Option<&'a Arc<TaskInputs>>,
     late_mat_gate: crate::kernel::LateMatCostGate,
 }
 
@@ -565,6 +568,7 @@ impl<'a> IoCx<'a> {
         Self {
             scope,
             session,
+            task_inputs: scope.task_inputs.as_ref(),
             late_mat_gate: crate::kernel::LateMatCostGate::new(),
         }
     }
@@ -595,7 +599,9 @@ impl<'a> IoCx<'a> {
     /// Isolate a nested operation's I/O lifetime while retaining the host binding.
     #[must_use]
     pub fn child_scope(&self) -> IoScope {
-        self.scope.child()
+        let mut child = self.scope.child();
+        child.task_inputs = self.task_inputs.cloned();
+        child
     }
 
     /// Returns the format-agnostic scan-global [`crate::io::MetadataCache`].
@@ -610,7 +616,25 @@ impl<'a> IoCx<'a> {
         &mut self,
         builder: crate::io::ReadBatchBuilder,
         priority: crate::io::Priority,
+    ) -> FormatBatch<'a> {
+        FormatBatch::submit(
+            self.scope,
+            self.session,
+            self.task_inputs.map(Arc::as_ref),
+            builder,
+            priority,
+        )
+    }
+
+    /// A detached consumer drives its own completion after this context
+    /// expires. Its results must remain available without a scope retry.
+    pub fn submit_detached(
+        &mut self,
+        target: ReadTarget,
+        priority: crate::io::Priority,
     ) -> ReadBatch {
+        let mut builder = crate::io::ReadBatchBuilder::with_capacity(1);
+        builder.add_fetch(target);
         self.scope.submit_batch(self.session, builder, priority)
     }
 
@@ -621,7 +645,7 @@ impl<'a> IoCx<'a> {
         &mut self,
         targets: T,
         priority: crate::io::Priority,
-    ) -> ReadBatch {
+    ) -> FormatBatch<'a> {
         self.submit_fetches(targets, priority, false)
     }
 
@@ -630,7 +654,7 @@ impl<'a> IoCx<'a> {
         targets: T,
         priority: crate::io::Priority,
         retain: bool,
-    ) -> ReadBatch {
+    ) -> FormatBatch<'a> {
         let targets = targets.into_iter();
         let mut builder = crate::io::ReadBatchBuilder::with_capacity(targets.size_hint().0);
         for target in targets {
@@ -668,10 +692,7 @@ impl<'a> IoCx<'a> {
         retain_in_scope: bool,
     ) -> VortexResult<ReadBuffers> {
         let batch = self.submit_fetches(targets, priority, retain_in_scope);
-        while let Some(waiter) = batch.waiter() {
-            waiter.wait().await;
-        }
-        let mut entries = batch.take_entries()?;
+        let mut entries = batch.entries().await?;
         for ((target, _), _) in &mut entries {
             if matches!(target.read, crate::io::ByteRead::Suffix { .. }) {
                 target.read = target
@@ -788,6 +809,12 @@ impl ReadBuffers {
     #[must_use]
     pub fn into_entries(self) -> Vec<(ReadTarget, BufferHandle)> {
         self.entries.into_iter().map(|((t, _), b)| (t, b)).collect()
+    }
+
+    pub(crate) fn has_host_input(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|(_, buffer)| !buffer.is_on_device() && !buffer.is_empty())
     }
 
     /// Total byte length across all buffered entries.

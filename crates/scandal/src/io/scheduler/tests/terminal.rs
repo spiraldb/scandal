@@ -217,14 +217,14 @@ fn retry_needs_a_sponsor_but_issued_bytes_survive_its_departure() {
             let mut reads = Vec::new();
             assert_eq!(io.take_reads(2, &mut reads), 1);
             assert_eq!(reads[0].read, ByteRead::range(0, 64));
-            let check = |active, cache| {
+            let check = |active, cache, resident| {
                 assert_eq!(io.in_flight_bytes(), active);
                 assert_eq!(io.in_flight_reads(), usize::from(active != 0));
                 assert_eq!(budget.in_use_bytes(), active);
                 assert_eq!(io.admission().retained_bytes, cache);
-                assert_eq!(budget.external_cached_bytes(), cache);
+                assert_eq!(budget.resident_bytes(), resident);
             };
-            check(64, 0);
+            check(64, 0, 0);
             if abandon_at == 0 {
                 drop(sponsor.take());
             }
@@ -237,7 +237,7 @@ fn retry_needs_a_sponsor_but_issued_bytes_survive_its_departure() {
                 Err(Arc::new(vortex_err!("neighbor failed")))
             };
             io.complete(reads[0].id, failed);
-            check(0, 0);
+            check(0, 0, 0);
             if abandon_at == 1 {
                 drop(sponsor.take());
             }
@@ -255,8 +255,9 @@ fn retry_needs_a_sponsor_but_issued_bytes_survive_its_departure() {
             }
             assert!(!io.retire_if_unused(reads[1].id));
             io.complete(reads[0].id, Err(Arc::new(vortex_err!("duplicate"))));
-            check(32, 0);
-            let bytes = ByteBuffer::full(9, 33).slice(1..33);
+            check(32, 0, 0);
+            let bytes = ByteBuffer::copy_from_preferred_aligned([9; 33], align, None)
+                .slice_unaligned(1..33);
             io.complete(
                 reads[1].id,
                 Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),
@@ -269,11 +270,13 @@ fn retry_needs_a_sponsor_but_issued_bytes_survive_its_departure() {
             assert!(!io.has_live_io());
             if let Some(sponsor) = sponsor {
                 assert!(matches!(sponsor.poll(), ReadBatchStep::Ready(Ok(_))));
-                check(0, 32);
+                check(0, 32, 64);
                 owner.release(page);
                 scope.flush(&mut owner);
             }
-            check(0, 0);
+            check(0, 0, 32);
+            drop(output);
+            check(0, 0, 0);
         }
     }
 }

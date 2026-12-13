@@ -1668,7 +1668,7 @@ async fn drive_or_wait(scheduler: &Arc<IoScheduler>, driver: &dyn HostIoDriver, 
     }
 
     let progress = select(blocked.wait(), demand.wait());
-    if let Some(grant) = budget.filter(|_| scheduler.has_waiting_demand()) {
+    if let Some(grant) = budget.filter(|_| scheduler.needs_driver()) {
         let _ = select(progress, grant.wait()).await;
     } else {
         let _ = progress.await;

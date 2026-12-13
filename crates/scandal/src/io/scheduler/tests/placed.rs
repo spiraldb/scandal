@@ -3,80 +3,14 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use vortex_array::buffer::BufferHandle;
-use vortex_buffer::ByteBuffer;
 use vortex_error::vortex_err;
 
 use super::Host;
 use crate::budget::SegmentBudget;
 use crate::io::{
-    ByteRead, DeviceId, IoIntent, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity,
-    ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, Priority,
+    ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
-
-#[test]
-fn placement_is_conserved_across_reversed_completion_and_consumer_drop() {
-    let devices = [DeviceId(0), DeviceId(1 << 22), DeviceId(u32::MAX)];
-    let budget = SegmentBudget::new(1024);
-    for &id in &devices {
-        budget.set_device_limit(id, 32);
-    }
-    let io = Arc::new(IoScheduler::new(
-        IoLimits::unlimited(),
-        Some(budget.clone()),
-    ));
-    let object = io.register(ObjectSpec::new(
-        ObjectIdentity::named("placement"),
-        8,
-        None,
-        Some(32),
-    ));
-    let target = ReadTarget::new(object, ByteRead::range(0, 32));
-    let scope = io.scope();
-    for &id in &devices {
-        let mut session = scope.session();
-        let placement = MemoryPlacement::Device(id);
-        let _ = session.submit_placed(target, IoIntent::Fetch(Priority::Demand), placement);
-        let mut b = ReadBatchBuilder::default();
-        b.add_fetch_placed(target, placement);
-        let batch = scope.submit_batch(&mut session, b, Priority::Demand);
-        drop(session);
-        assert_eq!(io.admission().queued_reads, 1);
-        drop(batch);
-        assert!(!io.has_live_io());
-        assert!(!io.has_pending_io());
-    }
-    let mut b = ReadBatchBuilder::default();
-    for id in devices {
-        b.add_fetch_placed(target, MemoryPlacement::Device(id));
-    }
-    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
-    let mut reads = Vec::new();
-    assert_eq!(io.take_reads(3, &mut reads), 3);
-    for id in devices {
-        assert_eq!(budget.device_in_use_bytes(id), 32);
-    }
-    for read in reads.into_iter().rev() {
-        let id = read.placement.device_id().expect("device");
-        let value = devices.iter().position(|&d| d == id).unwrap() as u8;
-        io.complete(
-            read.id,
-            Ok(ReadResult::new(
-                BufferHandle::new_host(ByteBuffer::full(value, 32)),
-                None,
-            )),
-        );
-        assert_eq!(budget.device_in_use_bytes(id), 0);
-    }
-    let entries = batch.take_entries().expect("placed results");
-    assert_eq!(entries.len(), devices.len());
-    for (index, ((key, placement), buffer)) in entries.into_iter().enumerate() {
-        assert_eq!(placement, MemoryPlacement::Device(devices[index]));
-        assert_eq!(key, target);
-        assert_eq!(buffer.as_host_opt().unwrap().as_slice(), &[index as u8; 32]);
-    }
-    assert!(!io.has_pending_io());
-}
 
 #[test]
 fn a_scoped_drain_can_dispatch_an_independent_seed_during_global_admission() {

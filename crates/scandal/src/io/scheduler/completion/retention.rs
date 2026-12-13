@@ -1,26 +1,43 @@
 //! Optional retention is a two-phase transaction. The snapshot owns no interests.
 //! Grants are provisional until publication rechecks the live demand entries.
 
-use std::sync::atomic::Ordering;
-
 use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 
+use super::super::reservation::Acknowledging;
 use crate::budget::{CachedPermit, DetachPolicy};
-use crate::io::types::{ByteRead, MemoryPlacement};
+use crate::io::scope::ScopeId;
+use crate::io::types::{ByteRead, MemoryPlacement, ReadResult};
+use crate::sync::Callbacks;
 
 use super::super::demand::{
-    CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, Hint,
-    InFlightGroup,
+    CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter,
+    Hint, InFlightGroup,
 };
+use super::delivery::Recipient;
 use super::{IoScheduler, SliceUse};
 
 #[derive(Default)]
 pub(super) struct Interest {
     slab: Option<(u64, u64)>,
-    shared_only: bool,
+    gap: bool,
     slices: SmallVec<[(usize, Alignment); 2]>,
+}
+
+impl DemandEntry {
+    fn hint_alignment(&self, view: impl Fn(&FetchWaiter) -> bool) -> Option<Alignment> {
+        self.retainers
+            .iter()
+            .filter(|r| {
+                !self
+                    .fetches
+                    .iter()
+                    .any(|f| r.consumed_by(f.scope_id) && view(f))
+            })
+            .map(|r| r.alignment)
+            .max()
+    }
 }
 
 impl Interest {
@@ -29,6 +46,7 @@ impl Interest {
         demand: &Demand,
         len: usize,
         object_len: Option<u64>,
+        paid: Option<&ReadResult>,
     ) -> Option<Self> {
         let mut interest = Self::default();
         let mut useful = 0usize;
@@ -40,27 +58,36 @@ impl Interest {
             let Some(entry) = demand.entries.get(key) else {
                 continue;
             };
+            let view = |f: &FetchWaiter| {
+                paid.is_none_or(|read| {
+                    matches!(
+                        f.recipient(group.physical_read, key.0, read),
+                        Recipient::View
+                    )
+                })
+            };
             // A lease can withdraw only individual ranges. It must not pin
             // a whole slab for the rest of the scan.
-            scope_owned |= !entry.fetches.is_empty()
+            scope_owned |= entry.fetches.iter().any(view)
                 || !entry.shared_scopes.is_empty()
                 || entry
                     .retainers
                     .iter()
                     .any(|r| !matches!(r.hint, Hint::Ahead(..)));
-            shared |= entry.wants_retention();
-            if entry.wants_retention()
-                || entry.retainers.iter().any(|r| {
-                    !entry
-                        .fetches
-                        .iter()
-                        .any(|fetch| r.consumed_by(fetch.scope_id))
-                })
-            {
-                // Discovery replaces suffix keys with absolute ranges. Only
-                // an addressable host slab can outlive this publication.
+            let requested = entry
+                .fetches
+                .iter()
+                .filter(|f| f.retain && view(f))
+                .map(|f| f.alignment)
+                .max();
+            let explicit = !entry.shared_scopes.is_empty() || requested.is_some();
+            shared |= explicit;
+            let hint = entry.hint_alignment(view);
+            if explicit || hint.is_some() {
+                // Only an addressable member can outlive its publication.
                 if matches!(key.0, ByteRead::Range { .. }) {
-                    interest.slices.push((index, entry.alignment()));
+                    let alignment = requested.max(hint).unwrap_or(key.0.alignment());
+                    interest.slices.push((index, alignment));
                 }
                 retained = retained.saturating_add(key.0.len());
             }
@@ -70,8 +97,7 @@ impl Interest {
         // except when a few one-shot hints would pin a large backing allocation.
         if scope_owned && group.placement == MemoryPlacement::Host && len > 0 {
             let useful_gap = len > useful && !DetachPolicy::should_detach(retained, len);
-            interest.shared_only =
-                !useful_gap && matches!(group.physical_read, ByteRead::Range { .. });
+            interest.gap = len > useful || matches!(group.physical_read, ByteRead::Suffix { .. });
             interest.slab = match group.physical_read {
                 ByteRead::Range { offset, .. }
                     if len == group.physical_read.len() && (shared || useful_gap) =>
@@ -87,7 +113,7 @@ impl Interest {
         (interest.slab.is_some() || !interest.slices.is_empty()).then_some(interest)
     }
 
-    // Called only after refunding the physical reservation. Reclamation, host
+    // The original grant already pays for metered host aliases. Host
     // accounting, copies and device slicing can all run without a demand lock.
     pub(super) fn acquire(
         self,
@@ -95,19 +121,46 @@ impl Interest {
         physical: ByteRead,
         members: &[DemandKey],
         parent: &BufferHandle,
+        funded: bool,
     ) -> Retention {
         let mut retention = Retention::default();
+        if parent.is_on_device() {
+            // A subview could pin the entire device backing. A full
+            // member can instead own the physical transfer's permit.
+            if let Some((index, _)) = self
+                .slices
+                .into_iter()
+                .find(|(i, _)| members[*i].0 == physical)
+                && let Some(alignment) = Callbacks::invoke(|| parent.alignment())
+            {
+                retention.held.push((
+                    index,
+                    Some(EntryState::Held {
+                        backing: physical.len(),
+                        buffer: parent.clone(),
+                        alignment,
+                        _permit: None,
+                    }),
+                ));
+            }
+            return retention;
+        }
         if let Some((offset, end)) = self.slab
-            && let Some(grant) = Grant::acquire(scheduler, parent.len(), MemoryPlacement::Host)
+            && let Some(grant) =
+                Grant::acquire(scheduler, parent.len(), MemoryPlacement::Host, funded)
         {
-            retention.shared_only = self.shared_only;
+            retention.gap = self.gap.then(Gap::default);
             retention.slab = Some(CoalescedSlab {
+                backing: physical.len(),
                 placement: MemoryPlacement::Host,
                 offset,
                 end,
-                buffer: parent.clone(),
+                buffer: if grant.0.is_some() {
+                    BufferHandle::new_host(parent.as_host().detach())
+                } else {
+                    parent.clone()
+                },
                 owners: Default::default(),
-                sessions: SmallVec::new(),
                 _permit: grant.0,
             });
             return retention;
@@ -117,23 +170,43 @@ impl Interest {
         for (index, alignment) in self.slices {
             let (read, placement) = members[index];
             let len = read.len().min(parent.len());
-            // A device slice keeps its parent alive and cannot be copied by
-            // the sans-IO core. Decline partial retention in that case.
-            if parent.is_on_device() && len < parent.len() {
+            if len == 0 {
                 continue;
             }
-            if let Some(grant) = Grant::acquire(scheduler, len, placement)
-                && let Ok(buffer) = IoScheduler::slice_member(
+            // Reuse a paid dense parent when it fits the cache item
+            // policy. A sparse member must qualify for a separate grant.
+            let shared = funded
+                && !DetachPolicy::should_detach(len, parent.len())
+                && parent.is_aligned_to(alignment)
+                && scheduler
+                    .budget()
+                    .is_some_and(|b| b.can_cache_segment(parent.len()));
+            if let Some(mut grant) = Grant::acquire(scheduler, len, placement, shared)
+                && let Ok(buffer) = scheduler.slice_member(
                     parent,
+                    parent.len(),
                     physical,
                     read,
                     alignment,
-                    SliceUse::Independent,
+                    if shared {
+                        SliceUse::Shared
+                    } else {
+                        SliceUse::Independent
+                    },
                 )
             {
+                let buffer = if funded
+                    && let Some(permit) = grant.0.take()
+                    && let Some(bytes) = buffer.as_host_opt()
+                {
+                    BufferHandle::new_host(permit.attach(bytes.clone()))
+                } else {
+                    buffer
+                };
                 retention.held.push((
                     index,
                     Some(EntryState::Held {
+                        backing: if shared { physical.len() } else { len },
                         alignment: buffer.alignment(),
                         buffer,
                         _permit: grant.0,
@@ -145,14 +218,23 @@ impl Interest {
     }
 }
 
-/// An absent permit means unlimited caching. A failed acquisition yields no grant.
+/// An absent permit means an already paid alias or unlimited caching.
+/// A failed acquisition yields no grant.
 struct Grant(Option<CachedPermit>);
 
 impl Grant {
-    fn acquire(scheduler: &IoScheduler, len: usize, placement: MemoryPlacement) -> Option<Self> {
+    fn acquire(
+        scheduler: &IoScheduler,
+        len: usize,
+        placement: MemoryPlacement,
+        shared: bool,
+    ) -> Option<Self> {
         let Some(budget) = &scheduler.budget else {
             return Some(Self(None));
         };
+        if shared {
+            return budget.can_cache_segment(len).then_some(Self(None));
+        }
         // Optional retention only uses spare capacity. Reclamation for
         // required work belongs to dispatch, where demand is known.
         let permit = budget.try_reserve_cached_external_for(len, placement)?;
@@ -160,13 +242,20 @@ impl Grant {
     }
 }
 
+// A provisional slab grant carries no authority to pin bytes on behalf
+// of a one-shot reader. Decide that only after selecting every recipient.
+#[derive(Default)]
+struct Gap {
+    candidates: SmallVec<[(ScopeId, ByteRead); 2]>,
+    retained: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Retention {
     slab: Option<CoalescedSlab>,
-    shared_only: bool,
+    gap: Option<Gap>,
     held: SmallVec<[(usize, Option<EntryState>); 2]>,
     next: usize,
-    superseded: DeferredCacheDrops,
 }
 
 impl Retention {
@@ -176,17 +265,15 @@ impl Retention {
         };
         // A suffix slab's end is the extent used to validate its stripe.
         let read = read.resolve_suffix(Some(slab.end));
-        for fetch in &entry.fetches {
-            if !slab.sessions.contains(&fetch.session_id) {
-                slab.sessions.push(fetch.session_id);
-            }
-        }
         slab.owners
             .extend(entry.shared_scopes.iter().map(|&scope| (scope, read)));
         // Only a real gap (or a discovered suffix) gives a one-shot consumer
         // an independent reason to keep the entire transfer.
-        if !self.shared_only {
-            slab.owners.extend(
+        if let Some(gap) = &mut self.gap {
+            if !entry.shared_scopes.is_empty() || entry.hint_alignment(|_| true).is_some() {
+                gap.retained = gap.retained.saturating_add(read.len());
+            }
+            gap.candidates.extend(
                 entry
                     .retainers
                     .iter()
@@ -200,10 +287,9 @@ impl Retention {
     // Traverse the sorted grants once. A withdrawn grant stays here until unlock.
     pub(super) fn publish_member(
         &mut self,
-        scheduler: &IoScheduler,
         index: usize,
-        key: DemandKey,
         entry: &mut DemandEntry,
+        ack: &mut Acknowledging<'_>,
     ) -> bool {
         while self
             .held
@@ -222,22 +308,33 @@ impl Retention {
         if !entry.has_consumers() {
             return false;
         }
+        if let Some(EntryState::Held {
+            buffer, _permit, ..
+        }) = state
+            && buffer.is_on_device()
+            && !ack.retain_device(_permit)
+        {
+            return false;
+        }
         let Some(held) = state.take() else {
             return false;
         };
-        if key.1 == MemoryPlacement::Host
-            && let EntryState::Held { buffer, .. } = &held
-        {
-            scheduler
-                .held_host_bytes
-                .0
-                .fetch_add(buffer.len(), Ordering::Relaxed);
-        }
         entry.state = held;
         true
     }
 
-    pub(super) fn publish_slab(&mut self, scheduler: &IoScheduler, demand: &mut Demand) {
+    pub(super) fn publish_slab(
+        &mut self,
+        scheduler: &IoScheduler,
+        demand: &mut Demand,
+        superseded: &mut DeferredCacheDrops,
+    ) {
+        if let Some(gap) = self.gap.take()
+            && let Some(slab) = &mut self.slab
+            && !DetachPolicy::should_detach(gap.retained, slab.buffer.len())
+        {
+            slab.owners.extend(gap.candidates);
+        }
         let Some(slab) = self.slab.take_if(|slab| !slab.owners.is_empty()) else {
             return;
         };
@@ -247,10 +344,10 @@ impl Retention {
             while slabs.len() >= 2 {
                 if let Some(old) = slabs.pop_front() {
                     released += old.buffer.len();
-                    self.superseded.slab(old);
+                    superseded.slab(old);
                 }
             }
-        } else if !slab.sessions.is_empty() {
+        } else {
             // Keep the newest previous wave and every slab with sibling
             // owners. Rotate backwards once, preserving lookup order.
             let mut kept_previous = false;
@@ -259,27 +356,21 @@ impl Retention {
                     break;
                 };
                 let previous = old.end <= slab.offset
-                    && !old.sessions.is_empty()
-                    && old.sessions.iter().all(|id| slab.sessions.contains(id));
+                    && old
+                        .owners
+                        .iter()
+                        .all(|(owner, _)| slab.owners.iter().any(|(scope, _)| scope == owner));
                 if previous && kept_previous {
                     released += old.buffer.len();
-                    self.superseded.slab(old);
+                    superseded.slab(old);
                 } else {
                     kept_previous |= previous;
                     slabs.push_front(old);
                 }
             }
         }
-        if released > 0 {
-            scheduler
-                .gap_slab_bytes
-                .0
-                .fetch_sub(released, Ordering::Relaxed);
-        }
-        scheduler
-            .gap_slab_bytes
-            .0
-            .fetch_add(slab.buffer.len(), Ordering::Relaxed);
+        demand.retained -= released;
+        demand.retained += slab.buffer.len();
         slabs.push_back(slab);
     }
 }

@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{SharedVortexResult, VortexError, VortexResult, vortex_err};
 
+use crate::budget::SegmentBudget;
 use crate::sync::{WaitQueue, Waiter};
 
 use super::scheduler::{IoScheduler, ReadAhead, Settlement};
@@ -27,11 +28,27 @@ pub struct ReadBatch(Arc<BatchState>);
 #[derive(Clone, Debug)]
 pub(crate) struct BatchSink(Weak<BatchState>);
 
+pub(crate) mod unclaimed;
+use unclaimed::Binding;
+pub(super) use unclaimed::RequiredBy;
+
 impl BatchSink {
     pub(super) fn is_live(&self) -> bool {
         self.0
             .upgrade()
             .is_some_and(|batch| matches!(batch.wave.lock().output, Outcome::Slots(_)))
+    }
+
+    pub(super) fn required_by(&self) -> Option<RequiredBy> {
+        let batch = self.0.upgrade()?;
+        let wave = batch.wave.lock();
+        let Outcome::Slots(slots) = &wave.output else {
+            return None;
+        };
+        match &wave.consumer {
+            Consumer::Replay(worker) => worker.required_by(slots),
+            Consumer::Direct(_) => Some(RequiredBy::Direct),
+        }
     }
 
     pub(super) fn ptr_addr(&self) -> usize {
@@ -58,18 +75,19 @@ impl BatchSink {
 pub(crate) type PlacedBuffer = ((ReadTarget, MemoryPlacement), BufferHandle);
 
 enum Slot {
-    Fetch(ReadTarget, MemoryPlacement),
-    Notify(ReadTarget, MemoryPlacement),
-    Filled(Option<PlacedBuffer>),
+    Fetch(IoRequest),
+    Notify(IoRequest),
+    Filled(IoRequest, BufferHandle),
+    Notified,
+    // Only the worker can claim this slot. It no longer owns a subscription.
+    Reclaimed(IoRequest),
 }
 
 impl Slot {
     fn pending(&self) -> Option<(ReadTarget, MemoryPlacement)> {
         match self {
-            Self::Fetch(target, placement) | Self::Notify(target, placement) => {
-                Some((*target, *placement))
-            }
-            Self::Filled(_) => None,
+            Self::Fetch(req) | Self::Notify(req) => Some((req.target, req.placement())),
+            _ => None,
         }
     }
 }
@@ -80,9 +98,49 @@ enum Outcome {
     Taken,
 }
 
+enum Consumer {
+    Direct(Option<SegmentBudget>),
+    Replay(Binding),
+}
+
+impl Consumer {
+    fn budget(&self) -> Option<&SegmentBudget> {
+        match self {
+            Self::Direct(budget) => budget.as_ref(),
+            Self::Replay(binding) => Some(binding.budget()),
+        }
+    }
+}
+
 struct Wave {
+    // Public requests are immediately required. A worker can publish its
+    // next wave early, before it is dependent on any of those reads.
+    consumer: Consumer,
     output: Outcome,
     hints: Option<ReadAhead>,
+}
+
+impl Wave {
+    /// Transfer the right to reclaim a filled input from the visible wave
+    /// to its settlement before a sibling withdrawal can block or reenter.
+    fn close(&mut self, output: Outcome, settlement: &mut Settlement) -> Self {
+        if let Some(budget) = self.consumer.budget()
+            && let Outcome::Slots(slots) = &self.output
+            && slots
+                .iter()
+                .any(|slot| matches!(slot, Slot::Filled(req, _) if req.placement().is_host()))
+        {
+            settlement.protect(budget);
+        }
+        std::mem::replace(
+            self,
+            Self {
+                output,
+                hints: None,
+                consumer: Consumer::Direct(None),
+            },
+        )
+    }
 }
 
 struct BatchState {
@@ -112,13 +170,7 @@ impl BatchState {
             let slot = &mut slots[id.0];
             let buffer = match result {
                 Err(err) => {
-                    let retired = std::mem::replace(
-                        &mut *wave,
-                        Wave {
-                            output: Outcome::Failed(Arc::clone(err)),
-                            hints: None,
-                        },
-                    );
+                    let retired = wave.close(Outcome::Failed(Arc::clone(err)), settlement);
                     // Failed closes further publication under the wave lock.
                     // Independent pollers can see the error only after this
                     // wave's subscriptions have left the demand tables.
@@ -130,11 +182,9 @@ impl BatchState {
                 Ok(buffer) => buffer,
             };
             *slot = match slot {
-                Slot::Fetch(target, placement) => {
-                    Slot::Filled(Some(((*target, *placement), buffer.clone())))
-                }
-                Slot::Notify(..) => Slot::Filled(None),
-                Slot::Filled(_) => continue,
+                Slot::Fetch(req) => Slot::Filled(*req, buffer.clone()),
+                Slot::Notify(_) => Slot::Notified,
+                _ => continue,
             };
             remaining -= 1;
         }
@@ -156,7 +206,7 @@ impl BatchState {
                 );
             }
             for slot in slots {
-                if let Slot::Filled(Some((_, buffer))) = slot {
+                if let Slot::Filled(_, buffer) = slot {
                     settlement.defer(buffer);
                 }
             }
@@ -174,19 +224,17 @@ impl Drop for ReadBatch {
         if matches!(wave.output, Outcome::Failed(_)) {
             return;
         }
-        let retired = std::mem::replace(
-            &mut *wave,
-            Wave {
-                output: Outcome::Taken,
-                hints: None,
-            },
-        );
+        let mut settlement = Settlement::default();
+        let retired = wave.close(Outcome::Taken, &mut settlement);
         let pending = self.0.remaining.swap(0, Ordering::AcqRel) != 0;
         drop(wave);
         // A successful result can still own hints. Retire them before
         // releasing filled slots whose backing owners can run the driver.
-        if pending || retired.hints.is_some() {
-            let mut settlement = Settlement::default();
+        if pending
+            || retired.consumer.budget().is_some()
+            || retired.hints.is_some()
+            || matches!(&retired.output,Outcome::Slots(s) if s.len()>1)
+        {
             self.0.retire(retired, &mut settlement);
             if pending {
                 settlement.wakes.push(self.0.queue.clone());
@@ -206,13 +254,16 @@ impl fmt::Debug for ReadBatch {
 }
 
 mod builder;
+mod format;
 pub use builder::ReadBatchBuilder;
+pub use format::FormatBatch;
+pub(crate) use format::TaskInputs;
 
 /// Non-blocking poll result of [`ReadBatch::poll`].
 #[derive(Debug)]
-pub enum ReadBatchStep {
+pub enum ReadBatchStep<T = Vec<BufferHandle>> {
     /// All slots completed (or first error short-circuited); returns the contiguous buffer vector.
-    Ready(SharedVortexResult<Vec<BufferHandle>>),
+    Ready(SharedVortexResult<T>),
     /// Still waiting for in-flight reads; wake once `remaining == 0` via epoch-checked [`Waiter`].
     Blocked(Waiter),
 }
@@ -235,9 +286,18 @@ impl ReadBatch {
         target: ReadTarget,
         placement: MemoryPlacement,
     ) -> Self {
+        Self::subscribe_at(session, target, placement, Priority::Prefetch)
+    }
+
+    pub(in crate::io) fn subscribe_at(
+        session: &mut IoSession,
+        target: ReadTarget,
+        placement: MemoryPlacement,
+        priority: Priority,
+    ) -> Self {
         Self::stage_slots(
             session,
-            Priority::Prefetch,
+            priority,
             std::iter::once((target, placement, true)),
             Slot::Notify,
         )
@@ -247,31 +307,53 @@ impl ReadBatch {
         session: &mut IoSession,
         priority: Priority,
         fetches: impl ExactSizeIterator<Item = (ReadTarget, MemoryPlacement, bool)>,
-        slot: fn(ReadTarget, MemoryPlacement) -> Slot,
+        slot: fn(IoRequest) -> Slot,
     ) -> Self {
-        session.submits.reserve(fetches.len());
-        // Staging has exclusive access to the session. Its producers
-        // cannot publish until this batch is fully initialized.
+        let slots = fetches.map(|(target, placement, retain)| {
+            slot(
+                IoRequest::new(target, IoIntent::Fetch(priority))
+                    .with_placement(placement)
+                    .with_scope_retain(retain),
+            )
+        });
+        Self::stage_ordered(
+            &session.scheduler,
+            session.budget.as_ref(),
+            &mut session.submits,
+            slots,
+        )
+    }
+
+    // A replay retains delivered device slots in place. Only dependencies
+    // without results get new sinks and count toward readiness.
+    fn stage_ordered(
+        scheduler: &Weak<IoScheduler>,
+        budget: Option<&SegmentBudget>,
+        submits: &mut Vec<(IoRequest, Destination)>,
+        slots: impl ExactSizeIterator<Item = Slot>,
+    ) -> Self {
+        submits.reserve(slots.len());
         let owner = Arc::new_cyclic(|sink| {
-            let slots: Vec<_> = fetches
+            let start = submits.len();
+            let slots = slots
                 .enumerate()
-                .map(|(idx, (target, placement, retain))| {
-                    let req = IoRequest::new(target, IoIntent::Fetch(priority))
-                        .with_placement(placement)
-                        .with_scope_retain(retain);
-                    let id = BatchSlotId(idx);
-                    session
-                        .submits
-                        .push((req, Destination::Batch(BatchSink(sink.clone()), id)));
-                    slot(target, placement)
+                .map(|(idx, slot)| {
+                    if let Slot::Fetch(req) | Slot::Notify(req) = &slot {
+                        submits.push((
+                            *req,
+                            Destination::Batch(BatchSink(sink.clone()), BatchSlotId(idx)),
+                        ));
+                    }
+                    slot
                 })
                 .collect();
             BatchState {
-                scheduler: session.scheduler.clone(),
-                remaining: AtomicUsize::new(slots.len()),
+                scheduler: scheduler.clone(),
+                remaining: AtomicUsize::new(submits.len() - start),
                 wave: Mutex::new(Wave {
                     output: Outcome::Slots(slots),
                     hints: None,
+                    consumer: Consumer::Direct(budget.cloned()),
                 }),
                 queue: WaitQueue::new(),
             }
@@ -284,14 +366,6 @@ impl ReadBatch {
     pub(crate) fn with_hints(self, hints: Option<ReadAhead>) -> Self {
         self.0.wave.lock().hints = hints;
         self
-    }
-
-    /// The continuation takes its submitted keys, buffers and surviving
-    /// hints together. No second request vector survives the handoff.
-    pub(crate) fn into_ready(self) -> VortexResult<(Vec<PlacedBuffer>, Option<ReadAhead>)> {
-        let entries = self.take_entries()?;
-        let hints = self.0.wave.lock().hints.take();
-        Ok((entries, hints))
     }
 
     pub(crate) fn take_entries(&self) -> VortexResult<Vec<PlacedBuffer>> {
@@ -357,16 +431,24 @@ impl ReadBatch {
 }
 
 impl Wave {
-    fn take(&mut self) -> SharedVortexResult<impl Iterator<Item = PlacedBuffer> + use<>> {
+    fn take_slots(&mut self) -> SharedVortexResult<Vec<Slot>> {
         if let Outcome::Failed(error) = &self.output {
             return Err(Arc::clone(error));
         }
         let Outcome::Slots(slots) = std::mem::replace(&mut self.output, Outcome::Taken) else {
             return Err(Arc::new(vortex_err!("read batch already consumed")));
         };
-        Ok(slots.into_iter().filter_map(|slot| match slot {
-            Slot::Filled(value) => value,
-            _ => unreachable!("batch published with unfilled slots"),
-        }))
+        Ok(slots)
+    }
+
+    fn take(&mut self) -> SharedVortexResult<impl Iterator<Item = PlacedBuffer> + use<>> {
+        Ok(self
+            .take_slots()?
+            .into_iter()
+            .filter_map(|slot| match slot {
+                Slot::Filled(req, buf) => Some(((req.target, req.placement()), buf)),
+                Slot::Notified => None,
+                _ => unreachable!("batch published with unfilled slots"),
+            }))
     }
 }

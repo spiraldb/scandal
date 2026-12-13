@@ -232,6 +232,7 @@ pub(crate) const COMPUTE_PER_TURN: usize = 16;
 pub(crate) struct PumpExecutor<'a> {
     pub(crate) pump: &'a Arc<SharedIoPump>,
     pub(crate) remaining: &'a mut usize,
+    pub(crate) buffered: bool,
 }
 
 impl PumpExecutor<'_> {
@@ -255,6 +256,9 @@ impl PumpExecutor<'_> {
 }
 
 impl WorkerExecutor for PumpExecutor<'_> {
+    fn has_buffered_output(&self) -> bool {
+        self.buffered
+    }
     fn compute_budget(&self) -> usize {
         *self.remaining
     }
@@ -301,6 +305,7 @@ impl Stream for ScanArrayStream {
             let exec = PumpExecutor {
                 pump: &this.pump,
                 remaining: &mut remaining,
+                buffered: !this.pending_batches.is_empty(),
             };
             match exec.drive(worker, &mut this.exec_ctx) {
                 Ok(DriveStep::Batch(array)) => {
@@ -322,6 +327,9 @@ impl Stream for ScanArrayStream {
                     }
                 }
                 Ok(DriveStep::Yield) => {
+                    // A host can discard next() after a self-wake. No
+                    // runnable promise survives the executor turn.
+                    worker.pause();
                     this.pump.kick();
                     if let Some(batch) = this.flush_pending() {
                         this.yield_next = true;
@@ -331,15 +339,19 @@ impl Stream for ScanArrayStream {
                     return Poll::Pending;
                 }
                 Ok(DriveStep::Blocked(waiter)) => {
+                    // Withdraw the pull before an inline kick can treat
+                    // lookahead as indispensable or resume this worker.
+                    if !this.pending_batches.is_empty() {
+                        worker.pause();
+                        this.pump.kick();
+                        if let Some(batch) = this.flush_pending() {
+                            return Poll::Ready(Some(Ok(batch)));
+                        }
+                        continue;
+                    }
                     this.pump.kick();
                     if waiter.has_advanced() {
                         continue;
-                    }
-                    // Coalesce ready morsels, but never park with rows the
-                    // worker has already committed. A dropped stream cannot
-                    // hand these rows back to another partition.
-                    if let Some(batch) = this.flush_pending() {
-                        return Poll::Ready(Some(Ok(batch)));
                     }
                     let Some(reg) = waiter.register_scoped(cx.waker().clone()) else {
                         continue;

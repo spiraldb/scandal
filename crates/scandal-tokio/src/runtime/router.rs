@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
+use super::RuntimeBlockCache;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use object_store::ObjectStore;
@@ -14,12 +15,10 @@ use object_store::path::Path as ObjectPath;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use tokio::runtime::Handle as TokioHandle;
-use vortex_buffer::ByteBuffer;
 use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::ObjectStoreDriver;
 use crate::object_store_driver::ObjectRevision;
-use scandal::budget::S3FifoCache;
 use scandal::cache::{CacheKey, ScanKvCache};
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoScheduler, MemoryPlacement, ObjectId, PhysicalRead, ReadResult};
@@ -37,15 +36,11 @@ pub enum RuntimeBlockKey {
     },
 }
 
-/// Block-aligned [`S3FifoCache`] storing detached [`ByteBuffer`] blocks.
-pub type RuntimeBlockCache = S3FifoCache<RuntimeBlockKey, ByteBuffer>;
-
 static NEXT_ROUTE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 struct RegisteredRoute {
     driver: Arc<dyn HostIoDriver>,
-    is_async: bool,
     meta: RegisteredObjectMeta,
 }
 #[derive(Default)]
@@ -61,6 +56,7 @@ type KvCacheSlot = (Arc<ScanKvCache>, u64);
 
 #[derive(Copy, Clone, Debug)]
 pub(super) struct RegisteredObjectMeta {
+    pub(super) is_async: bool,
     pub(super) generation: u64,
     pub(super) known_size: Option<u64>,
     pub(super) cacheable: bool,
@@ -68,7 +64,7 @@ pub(super) struct RegisteredObjectMeta {
 
 /// Unified [`HostIoDriver`] multiplexer routing each [`ObjectId`] on a shared [`IoScheduler`]
 /// to its backing storage driver (`LocalFileDriver`, `ObjectStoreDriver`, `MemoryObjectDriver`,
-/// or a custom [`HostIoDriver`]), with optional native block-aligned [`S3FifoCache`] serving.
+/// or a custom [`HostIoDriver`]), with optional native block-aligned [`RuntimeBlockCache`] serving.
 ///
 /// Store-level [`ObjectStoreDriver`] instances are cached via [`Weak`] pointers so dropping the
 /// last registered [`ObjectId`] for an [`ObjectStore`] immediately releases the driver and store.
@@ -79,7 +75,7 @@ pub struct RuntimeIoRouter {
     routes: RwLock<RouteTable>,
     pub(super) block_cache: Option<BlockCacheSlot>,
     pub(super) kv_cache: Option<KvCacheSlot>,
-    scheduler: Weak<IoScheduler>,
+    pub(super) scheduler: Weak<IoScheduler>,
     async_route_count: AtomicUsize,
 }
 
@@ -144,18 +140,14 @@ impl RuntimeIoRouter {
         }
     }
 
-    pub(super) fn resolve_object_rtt_ns(&self, pr: &PhysicalRead, drv_is_sync: bool) -> u64 {
+    pub(super) fn resolve_object_rtt_ns(&self, pr: &PhysicalRead) -> u64 {
         if let Some(sched) = self.scheduler.upgrade()
             && let Some(p) = sched.latency_profile(pr.object)
             && p.rtt_ns > 0
         {
             return p.rtt_ns;
         }
-        if drv_is_sync {
-            0
-        } else {
-            ObjectLatencyProfile::DEFAULT_OBJECT_STORE_RTT_NS
-        }
+        ObjectLatencyProfile::DEFAULT_OBJECT_STORE_RTT_NS
     }
 
     /// Number of currently routed [`ObjectId`]s.
@@ -196,8 +188,8 @@ impl RuntimeIoRouter {
         let is_async = !driver.is_synchronous();
         let route = RegisteredRoute {
             driver,
-            is_async,
             meta: RegisteredObjectMeta {
+                is_async,
                 generation: NEXT_ROUTE_GENERATION.fetch_add(1, Ordering::Relaxed),
                 known_size,
                 cacheable,
@@ -214,7 +206,7 @@ impl RuntimeIoRouter {
                 previous.retain(|driver| driver.strong_count() > 0 && !driver.ptr_eq(&weak));
                 previous.push(weak);
             }
-            match (prev.as_ref().is_some_and(|old| old.is_async), is_async) {
+            match (prev.as_ref().is_some_and(|old| old.meta.is_async), is_async) {
                 (true, false) => {
                     self.async_route_count.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -238,7 +230,7 @@ impl RuntimeIoRouter {
         let Some(route) = removed else {
             return false;
         };
-        if route.is_async {
+        if route.meta.is_async {
             self.async_route_count.fetch_sub(1, Ordering::AcqRel);
         }
         for old in displaced
@@ -308,7 +300,7 @@ impl RuntimeIoRouter {
         self.register_object_store_path_with_size(id, store, path, None);
     }
 
-    /// Binds `(store, path, size)` to `id`, enabling block-aligned [`S3FifoCache`] serving.
+    /// Binds `(store, path, size)` to `id`, enabling block-aligned [`RuntimeBlockCache`] serving.
     pub fn register_object_store_path_with_size(
         &self,
         id: ObjectId,
@@ -358,15 +350,6 @@ impl RuntimeIoRouter {
     fn lookup_route(&self, id: ObjectId) -> Option<RegisteredRoute> {
         self.routes.read().active.get(&id).cloned()
     }
-
-    pub(super) fn record_known_size(&self, id: ObjectId, generation: u64, total_size: u64) {
-        if let Some(route) = self.routes.write().active.get_mut(&id)
-            && route.meta.generation == generation
-            && route.meta.known_size.is_none()
-        {
-            route.meta.known_size = Some(total_size);
-        }
-    }
 }
 
 impl HostIoDriver for RuntimeIoRouter {
@@ -389,14 +372,12 @@ impl HostIoDriver for RuntimeIoRouter {
                 obj
             ))));
         };
-        let drv_is_sync = drv.is_synchronous();
-        if pr.placement == MemoryPlacement::Host && meta.cacheable {
-            if let Some((cache, block_size)) = &self.block_cache {
-                return self.execute_cached_sync(&drv, drv_is_sync, cache, *block_size, meta, pr);
-            }
-            if self.kv_cache.is_some() && !drv_is_sync {
-                return None;
-            }
+        let drv_is_sync = !meta.is_async;
+        if pr.placement == MemoryPlacement::Host
+            && meta.cacheable
+            && let Some((cache, block_size)) = &self.block_cache
+        {
+            return self.execute_cached_sync(&drv, cache, *block_size, meta, pr);
         }
         if drv_is_sync {
             drv.execute_read_sync(pr)
@@ -430,7 +411,7 @@ impl HostIoDriver for RuntimeIoRouter {
             });
         };
         if pr.placement == MemoryPlacement::Host
-            && (self.block_cache.is_some() || self.kv_cache.is_some())
+            && (self.block_cache.is_some() || (meta.is_async && self.kv_cache.is_some()))
             && meta.cacheable
         {
             let l1_cache = self.block_cache.as_ref().map(|(c, _)| Arc::clone(c));
@@ -443,22 +424,5 @@ impl HostIoDriver for RuntimeIoRouter {
             return self.execute_cached_async(drv, l1_cache, block_size, meta, pr, scheduler);
         }
         Box::pin(async move { drv.execute_read_with_scheduler(pr, scheduler).await })
-    }
-
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
-        let mut reads = Vec::new();
-        scheduler.take_reads(max_batch, &mut reads);
-        let count = reads.len();
-        for pr in reads {
-            let id = pr.id;
-            let res = match self.execute_read_sync(pr) {
-                Some(r) => r,
-                None => Err(Arc::new(vortex_err!(
-                    "Cannot drive async ObjectStore read via synchronous drive_sync without pump"
-                ))),
-            };
-            scheduler.complete(id, res);
-        }
-        count
     }
 }

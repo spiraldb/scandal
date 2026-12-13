@@ -861,12 +861,12 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
             })
         }
 
-        fn eval_index(
-            &self,
-            _predicate: &BoundExpression,
+        fn eval_index<'a>(
+            &'a self,
+            _predicate: &'a BoundExpression,
             _row_span: Range<u64>,
-            io: &mut IoCx<'_>,
-        ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
+            io: &'a mut IoCx<'_>,
+        ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             let mut b = ReadBatchBuilder::with_capacity(1);
             let _ = b.add_fetch(target);
@@ -1288,7 +1288,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let obj = sched.register(ObjectSpec::nvme(
         "mem://prio_compute.vortex",
-        Some(256 * 1024),
+        Some(3_004_096),
     ));
 
     // Two chunks far apart so each chunk's filter and payload reads are distinct PhysicalReads:
@@ -1570,7 +1570,7 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
         OrderMode::Unordered,
     )?;
 
-    // Worker 0 starts alone and stages Chunk 0 (local) + Chunks 1..7 (stealable deque) into 1 read.
+    // Worker 0 stages all eight unclaimed chunks in one coalesced read.
     let mut w0 = scan.worker();
     assert!(matches!(w0.poll()?, Step::Blocked(_)));
 
@@ -1583,8 +1583,8 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
     );
     assert_eq!(
         scan.unclaimed_work(),
-        7,
-        "stealable lookahead chunks must remain visible to host thread-join checks"
+        8,
+        "every unclaimed input must remain visible to host thread-join checks"
     );
 
     // Worker 1 joins while the coalesced read is still in flight: must block on StealPool, NOT Done!
@@ -6539,6 +6539,7 @@ mod deferred;
 mod offload;
 mod partitions;
 mod preclaim;
+mod pulls;
 mod ranked;
 mod retirement;
 

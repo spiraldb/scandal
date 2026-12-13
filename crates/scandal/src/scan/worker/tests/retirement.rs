@@ -169,7 +169,7 @@ impl LazyNode for BusyFile {
         _: &'a ScanRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        let batch = io.submit_fetch([self.1], Priority::Demand);
+        let mut batch = io.submit_fetch([self.1], Priority::Demand);
         let mut polls = 0;
         Box::pin(std::future::poll_fn(move |cx| {
             polls += 1;

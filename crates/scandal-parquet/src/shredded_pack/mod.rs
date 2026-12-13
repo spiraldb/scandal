@@ -559,12 +559,12 @@ impl NestedNode for ShreddedPack {
         &self.dtype
     }
 
-    fn execute(
-        &self,
-        rows: &RowSet,
-        masks: &[FieldMask],
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
+    fn execute<'a>(
+        &'a self,
+        rows: &'a RowSet,
+        masks: &'a [FieldMask],
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         let rows = rows.clone();
         // Stage reads before returning so the caller can drive I/O before polling this future.
         let prep = self.resolve_projected(masks).and_then(|proj| {

@@ -9,7 +9,7 @@ use rustc_hash::FxBuildHasher;
 use vortex_error::VortexResult;
 
 use super::object::{ObjectId, ObjectSpec};
-use super::read_batch::{ReadBatch, ReadBatchBuilder};
+use super::read_batch::{ReadBatch, ReadBatchBuilder, TaskInputs};
 use super::scheduler::{IoScheduler, Settlement};
 use super::session::IoSession;
 use super::types::{ByteRead, MemoryPlacement, Priority};
@@ -31,7 +31,15 @@ pub trait ObjectBinding: Send + Sync + fmt::Debug + 'static {
 pub struct ScopeId(pub u64);
 
 // None permanently closes publication. Empty scopes can be reused after clear.
-type Interests = Arc<Mutex<Option<Touched>>>;
+type Interests = Arc<Mutex<Option<Generation>>>;
+
+// The public scope identity is stable for session routing. Its current
+// demand owner changes on clear, so the old withdrawal cannot delete a
+// concurrent new publication, even when it names the same physical key.
+struct Generation {
+    id: ScopeId,
+    keys: Touched,
+}
 type Members = HashMap<ScopeId, Interests, FxBuildHasher>;
 
 /// Remember the exact published key for single-read scopes. A wide scan
@@ -83,7 +91,7 @@ impl Touched {
 /// Only registration, scope drop and cancellation take the group lock.
 /// Published reads continue to synchronize through their own scope.
 struct CancellationGroup {
-    root: (ScopeId, Interests),
+    root: Interests,
     children: Mutex<Option<Members>>,
 }
 
@@ -105,6 +113,7 @@ pub struct IoScope {
     pub(super) admission: FetchAdmission,
     scheduler: Arc<IoScheduler>,
     binding: Option<Arc<dyn ObjectBinding>>,
+    pub(crate) task_inputs: Option<Arc<TaskInputs>>,
     touched: Interests,
     group: Option<Arc<CancellationGroup>>,
 }
@@ -119,7 +128,7 @@ impl fmt::Debug for IoScope {
                     .touched
                     .lock()
                     .as_ref()
-                    .map_or(0, Touched::object_count),
+                    .map_or(0, |g| g.keys.object_count()),
             )
             .finish()
     }
@@ -131,8 +140,12 @@ impl IoScope {
             id,
             scheduler,
             binding: None,
+            task_inputs: None,
             admission: FetchAdmission::Normal,
-            touched: Arc::new(Mutex::new(Some(Touched::Empty))),
+            touched: Arc::new(Mutex::new(Some(Generation {
+                id,
+                keys: Touched::Empty,
+            }))),
             group: None,
         }
     }
@@ -147,7 +160,7 @@ impl IoScope {
     pub(crate) fn with_cancellation_group(mut self) -> Self {
         // Allocate the table only on the first child.
         self.group = Some(Arc::new(CancellationGroup {
-            root: (self.id, Arc::clone(&self.touched)),
+            root: Arc::clone(&self.touched),
             children: Mutex::new(Some(Members::with_hasher(FxBuildHasher))),
         }));
         self
@@ -166,8 +179,8 @@ impl IoScope {
         // Close every scope before any withdrawal can re-enter a sibling
         // through a wake callback.
         let withdrawals = std::iter::once(group.root.clone())
-            .chain(children)
-            .filter_map(|(id, touched)| touched.lock().take().map(|keys| (id, keys)))
+            .chain(children.into_values())
+            .filter_map(|touched| touched.lock().take().map(|g| (g.id, g.keys)))
             .collect::<Vec<_>>();
         let mut settlement = Settlement::default();
         for (id, keys) in withdrawals {
@@ -182,6 +195,7 @@ impl IoScope {
         let mut child = self.scheduler.scope();
         child.binding.clone_from(&self.binding);
         child.admission = self.admission;
+        child.task_inputs.clone_from(&self.task_inputs);
         if let Some(group) = &self.group {
             child.group = Some(Arc::clone(group));
             if let Some(members) = group.children.lock().as_mut() {
@@ -256,8 +270,8 @@ impl IoScope {
     #[must_use]
     pub fn inbox_waiter(&self, session: &mut IoSession) -> Waiter {
         self.flush(session);
-        let waiter = session.inbox.queue.waiter();
-        if session.inbox.arrived.lock().is_empty() {
+        let waiter = session.route.inbox.queue.waiter();
+        if session.route.inbox.is_empty() {
             waiter
         } else {
             Waiter::ready()
@@ -270,7 +284,11 @@ impl IoScope {
     /// # Panics
     /// Panics if the session belongs to a different scope.
     pub fn flush(&self, session: &mut IoSession) {
-        self.scheduler.flush(session, self);
+        self.scheduler.flush(session, self, None);
+    }
+
+    pub(super) fn generation(&self) -> ScopeId {
+        self.touched.lock().as_ref().map_or(self.id, |g| g.id)
     }
 
     /// Called under the stripe demand lock. Cancellation either observes
@@ -279,22 +297,42 @@ impl IoScope {
         &self,
         object: ObjectId,
         key: Option<(ByteRead, MemoryPlacement)>,
+        generation: ScopeId,
     ) -> bool {
         let mut touched = self.touched.lock();
         let Some(objects) = touched.as_mut() else {
             return false;
         };
-        objects.record(object, key);
+        if objects.id != generation {
+            return false;
+        }
+        objects.keys.record(object, key);
         true
     }
 
     /// Synchronously purges all `Announce`, `Prefetch`, `EntryState::Held`, and gap-slab interests
     /// recorded under this scope and fails outstanding published fetches.
     pub fn clear(&self) {
-        let touched = self.touched.lock().as_mut().map(std::mem::take);
-        if let Some(keys) = touched {
+        let previous = self.rotate();
+        self.retire(previous);
+    }
+
+    fn rotate(&self) -> Option<Generation> {
+        self.touched.lock().as_mut().map(|g| {
+            std::mem::replace(
+                g,
+                Generation {
+                    id: ScopeId(self.scheduler.allocate_owner()),
+                    keys: Touched::Empty,
+                },
+            )
+        })
+    }
+
+    fn retire(&self, previous: Option<Generation>) {
+        if let Some(Generation { id, keys }) = previous {
             let mut settlement = Settlement::default();
-            keys.withdraw(&self.scheduler, self.id, &mut settlement);
+            keys.withdraw(&self.scheduler, id, &mut settlement);
             settlement.finish(Some(&self.scheduler));
         }
     }
@@ -302,11 +340,58 @@ impl IoScope {
 
 impl Drop for IoScope {
     fn drop(&mut self) {
-        self.clear();
+        let previous = self.touched.lock().take();
+        self.retire(previous);
         if let Some(group) = &self.group
             && let Some(members) = group.children.lock().as_mut()
         {
             members.remove(&self.id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{ReadBatchStep, ReadResult, ReadTarget};
+    use vortex_array::buffer::BufferHandle;
+    use vortex_buffer::ByteBuffer;
+
+    #[test]
+    fn delayed_cleanup_cannot_cancel_a_new_subscriber_on_the_same_key() {
+        for issued in [true, false] {
+            let io = Arc::new(IoScheduler::default());
+            let scope = io.scope().with_cancellation_group();
+            let child = scope.child();
+            let target = ReadTarget::new(
+                io.register(ObjectSpec::nvme("generation", Some(4))),
+                ByteRead::range(0, 4),
+            );
+            let mut session = child.session();
+            let mut submit = || {
+                let mut b = ReadBatchBuilder::default();
+                b.add_fetch(target);
+                child.submit_batch(&mut session, b, Priority::Demand)
+            };
+            let old = submit();
+            let flight = issued.then(|| io.issue_reads(None, 1).next().unwrap());
+            // Interleave a new flush after clear's linearization point
+            // but before its first stripe withdrawal.
+            let previous = child.rotate();
+            let fresh = submit();
+            child.retire(previous);
+            assert!(matches!(old.poll(), ReadBatchStep::Ready(Err(_))));
+            assert_eq!(fresh.remaining(), 1);
+            let (_, ack) = flight.unwrap_or_else(|| io.issue_reads(None, 1).next().unwrap());
+            ack.complete(Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(8, 4)),
+                None,
+            )));
+            assert!(matches!(fresh.poll(), ReadBatchStep::Ready(Ok(_))));
+            let last = submit();
+            scope.cancel_group();
+            assert!(matches!(last.poll(), ReadBatchStep::Ready(Err(_))));
+            assert!(!io.has_pending_io());
         }
     }
 }

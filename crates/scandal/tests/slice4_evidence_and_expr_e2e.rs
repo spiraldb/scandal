@@ -832,11 +832,11 @@ struct AsyncIoDeleteSource {
 }
 
 impl scandal::plan::DeleteSource for AsyncIoDeleteSource {
-    fn fetch_deleted(
-        &self,
-        surviving: &RowSet,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<RowSet>> {
+    fn fetch_deleted<'a>(
+        &'a self,
+        surviving: &'a RowSet,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>> {
         let out = surviving.intersect(&self.deleted);
         let target = ReadTarget::new(self.object, ByteRead::range(0, 64));
         let mut builder = scandal::io::ReadBatchBuilder::with_capacity(1);
@@ -854,11 +854,11 @@ impl scandal::plan::DeleteSource for AsyncIoDeleteSource {
 struct FailingDeleteSource;
 
 impl scandal::plan::DeleteSource for FailingDeleteSource {
-    fn fetch_deleted(
-        &self,
-        _surviving: &RowSet,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<RowSet>> {
+    fn fetch_deleted<'a>(
+        &'a self,
+        _surviving: &'a RowSet,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async { vortex_bail!("Simulated Puffin DV corrupt footer error") })
     }
 }
@@ -867,11 +867,11 @@ impl scandal::plan::DeleteSource for FailingDeleteSource {
 struct ZeroIoPendingDeleteSource;
 
 impl scandal::plan::DeleteSource for ZeroIoPendingDeleteSource {
-    fn fetch_deleted(
-        &self,
-        _surviving: &RowSet,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<RowSet>> {
+    fn fetch_deleted<'a>(
+        &'a self,
+        _surviving: &'a RowSet,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(futures::future::pending())
     }
 }
@@ -891,12 +891,12 @@ impl scandal::plan::NestedNode for AsyncStructNestedNode {
         self.array.dtype()
     }
 
-    fn execute(
-        &self,
-        rows: &RowSet,
-        _masks: &[FieldMask],
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
+    fn execute<'a>(
+        &'a self,
+        rows: &'a RowSet,
+        _masks: &'a [FieldMask],
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         let rows = rows.clone();
         let arr = self.array.clone();
         let target = ReadTarget::new(self.object, ByteRead::range(0, 64));

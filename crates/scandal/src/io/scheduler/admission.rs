@@ -46,19 +46,18 @@ impl IoScheduler {
         let index = shard.sub_shard_for_read(read);
         let demand = shard.sub_shards[index].demand.lock();
         let key = (read, request.placement());
+        let exact = self.hard_host(request.placement());
         match demand.entries.get(&key).map(|entry| &entry.state) {
             Some(EntryState::Wanted { seed_key: None }) => None,
-            Some(EntryState::Held { .. }) => Some(Commitment::Resident),
+            Some(EntryState::Held {
+                alignment, backing, ..
+            }) => self
+                .cache_fits(key, *alignment, 0, *backing, exact)
+                .then_some(Commitment::Resident),
             Some(_) => Some(Commitment::Pending),
-            None => CoalescedSlab::lookup(&demand.gap_slabs, key).map(|_| Commitment::Resident),
+            None => CoalescedSlab::lookup(self, &demand.gap_slabs, key, exact)
+                .map(|_| Commitment::Resident),
         }
-    }
-
-    pub(super) fn retained_host_bytes(&self) -> usize {
-        self.gap_slab_bytes
-            .0
-            .load(Ordering::Relaxed)
-            .saturating_add(self.held_host_bytes.0.load(Ordering::Relaxed))
     }
 
     /// Samples live admission for diagnostics. The snapshot can span concurrent transitions.
@@ -97,7 +96,7 @@ impl IoScheduler {
             queued_bytes,
             submitted_reads: self.in_flight_reads(),
             submitted_bytes: self.in_flight_bytes(),
-            retained_bytes: self.retained_host_bytes(),
+            retained_bytes: self.retained.bytes(),
         }
     }
 }
