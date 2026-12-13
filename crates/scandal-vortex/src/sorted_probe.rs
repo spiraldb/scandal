@@ -155,7 +155,7 @@ impl VortexSemiJoinZones {
         let Some(spec) = Self::resolve_spec(footer, key_col, object_id, session)? else {
             return Ok(None);
         };
-        let batch = io.submit_fetch([spec.target], Priority::Pioneer);
+        let batch = io.submit_detached(spec.target, Priority::Pioneer);
         Ok(Some(VortexZoneMetaFetch { batch, spec }))
     }
 

@@ -255,7 +255,7 @@ fn alternating_completions_allow_claim_without_pinning_an_abandoned_pull() {
         let (b, second) = stage("b");
         let arm = |pull: &InputPull, batch: &ReadBatch| {
             pull.pause();
-            let wait = budget.input_wait(&Arc::new(WaitQueue::new())).unwrap();
+            let wait = budget.input_wait(&Arc::new(WaitQueue::new()));
             let waiter = wait.waiter();
             let bridge = batch
                 .waiter()

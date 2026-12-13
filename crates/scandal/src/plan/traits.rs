@@ -61,7 +61,9 @@ use vortex_session::registry::CachedId;
 
 pub use super::unnest::{UnnestNullHandling, UnnestSpec};
 pub use crate::io::IoRequest;
-use crate::io::{IoScheduler, IoScope, IoSession, ObjectId, ObjectSpec, ReadBatch, ReadTarget};
+use crate::io::{
+    FormatBatch, IoScheduler, IoScope, IoSession, ObjectId, ObjectSpec, ReadBatch, ReadTarget,
+};
 pub use crate::kernel::{RowSet, SortOrder};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::Plan;
@@ -610,7 +612,19 @@ impl<'a> IoCx<'a> {
         &mut self,
         builder: crate::io::ReadBatchBuilder,
         priority: crate::io::Priority,
+    ) -> FormatBatch<'a> {
+        FormatBatch::submit(self.scope, self.session, builder, priority)
+    }
+
+    /// A detached consumer drives its own completion after this context
+    /// expires. Its results must remain available without a scope retry.
+    pub fn submit_detached(
+        &mut self,
+        target: ReadTarget,
+        priority: crate::io::Priority,
     ) -> ReadBatch {
+        let mut builder = crate::io::ReadBatchBuilder::with_capacity(1);
+        builder.add_fetch(target);
         self.scope.submit_batch(self.session, builder, priority)
     }
 
@@ -621,7 +635,7 @@ impl<'a> IoCx<'a> {
         &mut self,
         targets: T,
         priority: crate::io::Priority,
-    ) -> ReadBatch {
+    ) -> FormatBatch<'a> {
         self.submit_fetches(targets, priority, false)
     }
 
@@ -630,7 +644,7 @@ impl<'a> IoCx<'a> {
         targets: T,
         priority: crate::io::Priority,
         retain: bool,
-    ) -> ReadBatch {
+    ) -> FormatBatch<'a> {
         let targets = targets.into_iter();
         let mut builder = crate::io::ReadBatchBuilder::with_capacity(targets.size_hint().0);
         for target in targets {
@@ -668,10 +682,7 @@ impl<'a> IoCx<'a> {
         retain_in_scope: bool,
     ) -> VortexResult<ReadBuffers> {
         let batch = self.submit_fetches(targets, priority, retain_in_scope);
-        while let Some(waiter) = batch.waiter() {
-            waiter.wait().await;
-        }
-        let mut entries = batch.take_entries()?;
+        let mut entries = batch.entries().await?;
         for ((target, _), _) in &mut entries {
             if matches!(target.read, crate::io::ByteRead::Suffix { .. }) {
                 target.read = target

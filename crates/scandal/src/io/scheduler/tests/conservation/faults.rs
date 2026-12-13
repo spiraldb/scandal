@@ -148,8 +148,8 @@ fn denial_from_an_earlier_pull_cannot_reject_a_new_wait() {
     ));
     let pull = Arc::new(InputPull::default());
     let wake = Arc::new(WaitQueue::new());
-    pull.park(budget.input_wait(&wake).unwrap());
-    *host.0.lock() = Some((pull.clone(), budget.input_wait(&wake).unwrap()));
+    pull.park(budget.input_wait(&wake));
+    *host.0.lock() = Some((pull.clone(), budget.input_wait(&wake)));
     let obj = io.register(ObjectSpec::nvme("reentrant", Some(64)));
     let scope = io.scope();
     let mut b = ReadBatchBuilder::default();

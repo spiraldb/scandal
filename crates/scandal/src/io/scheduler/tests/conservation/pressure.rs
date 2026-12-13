@@ -22,13 +22,13 @@ fn worker_wave(
 fn claim_retry(wave: ReadBatch, session: &mut IoSession) -> ReadBatch {
     let Claim::Restaged {
         batch,
-        devices,
+        retained,
         bytes,
     } = wave.claim(session).unwrap()
     else {
         panic!("expected a whole input retry")
     };
-    assert!(devices.is_empty());
+    assert_eq!(retained, 0);
     assert_eq!(bytes, 8);
     batch
 }
@@ -48,9 +48,9 @@ fn two_active_partial_waves_cannot_deadlock_each_other() {
         };
         let wake = Arc::new(WaitQueue::new());
         let park = || {
-            a.park(budget.input_wait(&wake).unwrap());
+            a.park(budget.input_wait(&wake));
             if !shared_pull {
-                b.park(budget.input_wait(&wake).unwrap());
+                b.park(budget.input_wait(&wake));
             }
         };
         let mut one = scope.session();
@@ -112,7 +112,7 @@ fn two_active_partial_waves_cannot_deadlock_each_other() {
             assert_eq!(out[1].0.0, keys[1]);
             drop(out);
             if shared_pull {
-                pull.park(budget.input_wait(&wake).unwrap());
+                pull.park(budget.input_wait(&wake));
             }
         }
         a.pause();
@@ -141,7 +141,7 @@ fn a_shared_slab_does_not_inflate_the_minimum_working_set() {
         let batch = worker_wave(&mut session, &budget, &pull, &[first, last]);
         scope.flush(&mut session);
         let wake = Arc::new(WaitQueue::new());
-        pull.park(budget.input_wait(&wake).unwrap());
+        pull.park(budget.input_wait(&wake));
         let (read, ack) = io.issue_reads(None, 1).next().unwrap();
         assert_eq!(read.read.len(), 8);
         ack.complete(Ok(ledger.read(8)));
@@ -155,7 +155,7 @@ fn a_shared_slab_does_not_inflate_the_minimum_working_set() {
         assert_eq!(bytes, 4 + u64::from(size));
         assert_eq!(ledger.charged(), 0);
         scope.flush(&mut session);
-        pull.park(budget.input_wait(&wake).unwrap());
+        pull.park(budget.input_wait(&wake));
         if size == 4 {
             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
             assert_eq!(read.read.len(), 4);
@@ -163,7 +163,7 @@ fn a_shared_slab_does_not_inflate_the_minimum_working_set() {
             pull.pause();
             assert_eq!(ledger.charged(), 4);
             ack.complete(Ok(ledger.read(4)));
-            pull.park(budget.input_wait(&wake).unwrap());
+            pull.park(budget.input_wait(&wake));
             let (_, ack) = io.issue_reads(None, 1).next().unwrap();
             ack.complete(Ok(ledger.read(4)));
             assert!(matches!(batch.claim(&mut session), Ok(Claim::Ready(..))));
@@ -225,9 +225,9 @@ fn overlapping_retries_only_pay_for_the_transfers_they_issue() {
         scope.flush(&mut first);
         scope.flush(&mut two);
         scope.flush(&mut one);
-        a.park(budget.input_wait(&wake).unwrap());
+        a.park(budget.input_wait(&wake));
         if !shared {
-            b.park(budget.input_wait(&wake).unwrap());
+            b.park(budget.input_wait(&wake));
         }
         let (read, ack) = io.issue_reads(Some(one.id()), 1).next().unwrap();
         assert_eq!(read.object, x.object);
@@ -307,7 +307,7 @@ fn recovery_uses_the_resolved_key_and_never_pins_a_late_slab() {
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 8);
     scope.flush(&mut session);
-    pull.park(budget.input_wait(&Arc::new(WaitQueue::new())).unwrap());
+    pull.park(budget.input_wait(&Arc::new(WaitQueue::new())));
     ack.complete(Ok(ledger.read(8)));
     assert!(matches!(other.poll(), ReadBatchStep::Ready(Ok(_))));
     assert_eq!(ledger.charged(), 0);

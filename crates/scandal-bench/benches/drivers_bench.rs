@@ -1835,11 +1835,11 @@ struct LazyObjectPuffinDvSource {
 }
 
 impl DeleteSource for LazyObjectPuffinDvSource {
-    fn fetch_deleted(
-        &self,
-        surviving: &RowSet,
-        io: &mut IoCx<'_>,
-    ) -> futures::future::BoxFuture<'_, vortex::error::VortexResult<RowSet>> {
+    fn fetch_deleted<'a>(
+        &'a self,
+        surviving: &'a RowSet,
+        io: &'a mut IoCx<'_>,
+    ) -> futures::future::BoxFuture<'a, vortex::error::VortexResult<RowSet>> {
         self.fetch_calls.fetch_add(1, Ordering::SeqCst);
         self.bytes_read
             .fetch_add(u64::from(self.dv_len), Ordering::SeqCst);

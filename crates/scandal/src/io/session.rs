@@ -26,7 +26,7 @@ pub(super) enum CompletionSink {
 /// batch or hint is a weak producer until publication under the stripe lock.
 #[derive(Debug)]
 pub(crate) enum Destination {
-    Session(IoRequestId),
+    Session(Arc<SessionInbox>, IoRequestId),
     Batch(BatchSink, BatchSlotId),
     Ahead(InterestSink),
 }
@@ -34,15 +34,15 @@ pub(crate) enum Destination {
 impl Destination {
     pub(super) fn live(&self) -> bool {
         match self {
-            Self::Session(_) => true,
+            Self::Session(..) => true,
             Self::Batch(sink, _) => sink.is_live(),
             Self::Ahead(sink) => sink.live(),
         }
     }
 
-    pub(super) fn into_sink(self, inbox: &Arc<SessionInbox>) -> CompletionSink {
+    pub(super) fn into_sink(self) -> CompletionSink {
         match self {
-            Self::Session(id) => CompletionSink::Inbox(Arc::clone(inbox), id),
+            Self::Session(inbox, id) => CompletionSink::Inbox(inbox, id),
             Self::Batch(batch, slot) => CompletionSink::Batch { batch, slot },
             Self::Ahead(_) => unreachable!("a hint has no completion"),
         }
@@ -246,7 +246,10 @@ impl IoSession {
         if intent.delivers_completion() {
             self.direct.insert(request_id, (target, placement));
         }
-        self.submits.push((req, Destination::Session(request_id)));
+        self.submits.push((
+            req,
+            Destination::Session(Arc::clone(&self.inbox), request_id),
+        ));
         request_id
     }
 

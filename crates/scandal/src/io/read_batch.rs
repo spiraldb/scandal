@@ -230,13 +230,15 @@ impl fmt::Debug for ReadBatch {
 }
 
 mod builder;
+mod format;
 pub use builder::ReadBatchBuilder;
+pub use format::FormatBatch;
 
 /// Non-blocking poll result of [`ReadBatch::poll`].
 #[derive(Debug)]
-pub enum ReadBatchStep {
+pub enum ReadBatchStep<T = Vec<BufferHandle>> {
     /// All slots completed (or first error short-circuited); returns the contiguous buffer vector.
-    Ready(SharedVortexResult<Vec<BufferHandle>>),
+    Ready(SharedVortexResult<T>),
     /// Still waiting for in-flight reads; wake once `remaining == 0` via epoch-checked [`Waiter`].
     Blocked(Waiter),
 }
@@ -273,26 +275,41 @@ impl ReadBatch {
         fetches: impl ExactSizeIterator<Item = (ReadTarget, MemoryPlacement, bool)>,
         slot: fn(IoRequest) -> Slot,
     ) -> Self {
-        session.submits.reserve(fetches.len());
-        // Staging has exclusive access to the session. Its producers
-        // cannot publish until this batch is fully initialized.
+        let slots = fetches.map(|(target, placement, retain)| {
+            slot(
+                IoRequest::new(target, IoIntent::Fetch(priority))
+                    .with_placement(placement)
+                    .with_scope_retain(retain),
+            )
+        });
+        Self::stage_ordered(&session.scheduler, &mut session.submits, slots)
+    }
+
+    // A replay retains delivered device slots in place. Only dependencies
+    // without results get new sinks and count toward readiness.
+    fn stage_ordered(
+        scheduler: &Weak<IoScheduler>,
+        submits: &mut Vec<(IoRequest, Destination)>,
+        slots: impl ExactSizeIterator<Item = Slot>,
+    ) -> Self {
+        submits.reserve(slots.len());
         let owner = Arc::new_cyclic(|sink| {
-            let slots: Vec<_> = fetches
+            let start = submits.len();
+            let slots = slots
                 .enumerate()
-                .map(|(idx, (target, placement, retain))| {
-                    let req = IoRequest::new(target, IoIntent::Fetch(priority))
-                        .with_placement(placement)
-                        .with_scope_retain(retain);
-                    let id = BatchSlotId(idx);
-                    session
-                        .submits
-                        .push((req, Destination::Batch(BatchSink(sink.clone()), id)));
-                    slot(req)
+                .map(|(idx, slot)| {
+                    if let Slot::Fetch(req) | Slot::Notify(req) = &slot {
+                        submits.push((
+                            *req,
+                            Destination::Batch(BatchSink(sink.clone()), BatchSlotId(idx)),
+                        ));
+                    }
+                    slot
                 })
                 .collect();
             BatchState {
-                scheduler: session.scheduler.clone(),
-                remaining: AtomicUsize::new(slots.len()),
+                scheduler: scheduler.clone(),
+                remaining: AtomicUsize::new(submits.len() - start),
                 wave: Mutex::new(Wave {
                     output: Outcome::Slots(slots),
                     hints: None,

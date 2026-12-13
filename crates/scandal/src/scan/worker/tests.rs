@@ -861,12 +861,12 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
             })
         }
 
-        fn eval_index(
-            &self,
-            _predicate: &BoundExpression,
+        fn eval_index<'a>(
+            &'a self,
+            _predicate: &'a BoundExpression,
             _row_span: Range<u64>,
-            io: &mut IoCx<'_>,
-        ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
+            io: &'a mut IoCx<'_>,
+        ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             let mut b = ReadBatchBuilder::with_capacity(1);
             let _ = b.add_fetch(target);

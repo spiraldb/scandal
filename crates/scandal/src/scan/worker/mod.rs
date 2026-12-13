@@ -909,7 +909,8 @@ impl Worker {
             .shared
             .scheduler
             .budget()
-            .and_then(|b| b.input_wait(&Arc::new(WaitQueue::new())));
+            .filter(|_| self.input_pull.is_some())
+            .map(|b| b.input_wait(&Arc::new(WaitQueue::new())));
         let bridge = match &wait {
             Some(wait) => Waker::from(Arc::clone(wait)),
             None => Waker::from(Arc::clone(&self.wake_queue)),
@@ -1828,10 +1829,9 @@ impl Worker {
             }
             Claim::Restaged {
                 batch,
-                devices,
+                retained,
                 bytes,
             } => {
-                entries.extend(devices);
                 self.io_dirty = true;
                 pending.state.record_storage_bytes_read(bytes);
                 pending.batch = batch;
@@ -1839,6 +1839,7 @@ impl Worker {
                 let estimate = pending
                     .carried_bufs
                     .total_bytes()
+                    .saturating_add(retained)
                     .saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
                 self.push_pending_io(pending, estimate);
                 return Ok(());

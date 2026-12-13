@@ -31,7 +31,13 @@ pub trait ObjectBinding: Send + Sync + fmt::Debug + 'static {
 pub struct ScopeId(pub u64);
 
 // None permanently closes publication. Empty scopes can be reused after clear.
-type Interests = Arc<Mutex<Option<Touched>>>;
+type Interests = Arc<Mutex<Option<Generation>>>;
+
+#[derive(Default)]
+struct Generation {
+    epoch: u64,
+    keys: Touched,
+}
 type Members = HashMap<ScopeId, Interests, FxBuildHasher>;
 
 /// Remember the exact published key for single-read scopes. A wide scan
@@ -119,7 +125,7 @@ impl fmt::Debug for IoScope {
                     .touched
                     .lock()
                     .as_ref()
-                    .map_or(0, Touched::object_count),
+                    .map_or(0, |g| g.keys.object_count()),
             )
             .finish()
     }
@@ -132,7 +138,7 @@ impl IoScope {
             scheduler,
             binding: None,
             admission: FetchAdmission::Normal,
-            touched: Arc::new(Mutex::new(Some(Touched::Empty))),
+            touched: Arc::new(Mutex::new(Some(Generation::default()))),
             group: None,
         }
     }
@@ -167,7 +173,7 @@ impl IoScope {
         // through a wake callback.
         let withdrawals = std::iter::once(group.root.clone())
             .chain(children)
-            .filter_map(|(id, touched)| touched.lock().take().map(|keys| (id, keys)))
+            .filter_map(|(id, touched)| touched.lock().take().map(|g| (id, g.keys)))
             .collect::<Vec<_>>();
         let mut settlement = Settlement::default();
         for (id, keys) in withdrawals {
@@ -270,7 +276,11 @@ impl IoScope {
     /// # Panics
     /// Panics if the session belongs to a different scope.
     pub fn flush(&self, session: &mut IoSession) {
-        self.scheduler.flush(session, self);
+        self.scheduler.flush(session, self, None);
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.touched.lock().as_ref().map_or(0, |g| g.epoch)
     }
 
     /// Called under the stripe demand lock. Cancellation either observes
@@ -279,19 +289,26 @@ impl IoScope {
         &self,
         object: ObjectId,
         key: Option<(ByteRead, MemoryPlacement)>,
+        epoch: Option<u64>,
     ) -> bool {
         let mut touched = self.touched.lock();
         let Some(objects) = touched.as_mut() else {
             return false;
         };
-        objects.record(object, key);
+        if epoch.is_some_and(|e| e != objects.epoch) {
+            return false;
+        }
+        objects.keys.record(object, key);
         true
     }
 
     /// Synchronously purges all `Announce`, `Prefetch`, `EntryState::Held`, and gap-slab interests
     /// recorded under this scope and fails outstanding published fetches.
     pub fn clear(&self) {
-        let touched = self.touched.lock().as_mut().map(std::mem::take);
+        let touched = self.touched.lock().as_mut().map(|g| {
+            g.epoch = g.epoch.wrapping_add(1);
+            std::mem::take(&mut g.keys)
+        });
         if let Some(keys) = touched {
             let mut settlement = Settlement::default();
             keys.withdraw(&self.scheduler, self.id, &mut settlement);

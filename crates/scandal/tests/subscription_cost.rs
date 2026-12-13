@@ -41,7 +41,7 @@ fn subscription_lifetimes() {
                 for _ in 0..waves {
                     let mut cx = IoCx::new(&scope, &mut session);
                     let batch = cx.submit_fetch((0..width).map(target), Priority::Demand);
-                    let shared = cx.submit_fetch([target(0)], Priority::Demand);
+                    let mut shared = cx.submit_fetch([target(0)], Priority::Demand);
                     let active = if withdraw {
                         drop(batch);
                         None
@@ -53,7 +53,7 @@ fn subscription_lifetimes() {
                         io.complete(read.id, Ok(ReadResult::new(buffer.clone(), None)));
                     }
                     assert!(matches!(shared.poll(), ReadBatchStep::Ready(Ok(b)) if b.len()==1));
-                    if let Some(batch) = active {
+                    if let Some(mut batch) = active {
                         assert!(
                             matches!(batch.poll(), ReadBatchStep::Ready(Ok(b)) if b.len()==width)
                         );

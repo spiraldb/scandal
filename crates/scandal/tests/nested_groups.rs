@@ -148,12 +148,12 @@ impl NestedNode for FilterableNestedNode {
         &self.dtype
     }
 
-    fn execute(
-        &self,
-        rows: &RowSet,
-        _masks: &[FieldMask],
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
+    fn execute<'a>(
+        &'a self,
+        rows: &'a RowSet,
+        _masks: &'a [FieldMask],
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         self.execute_calls.fetch_add(1, Ordering::Relaxed);
         let out: Vec<i32> = row_indices(rows)
             .map(|r| self.values[usize::try_from(r).unwrap()])
@@ -299,12 +299,12 @@ impl NestedNode for AsyncIoNestedNode {
         &self.dtype
     }
 
-    fn execute(
-        &self,
-        rows: &RowSet,
-        _masks: &[FieldMask],
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
+    fn execute<'a>(
+        &'a self,
+        rows: &'a RowSet,
+        _masks: &'a [FieldMask],
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         let len = usize::try_from(rows.len()).unwrap();
         let target = ReadTarget::new(
             self.object,
@@ -651,11 +651,11 @@ impl LazyNode for AsyncLazyFile {
         &self.dtype
     }
 
-    fn expand(
-        &self,
-        _request: &scandal::format::ScanRequest,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
+    fn expand<'a>(
+        &'a self,
+        _request: &'a scandal::format::ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let target = ReadTarget::new(
             self.object,
             ByteRead::range(

@@ -13,8 +13,9 @@ use crate::budget::SegmentBudget;
 use crate::budget::segment_budget::InputWait;
 use crate::io::scheduler::IoScheduler;
 use crate::io::scheduler::ReadAhead;
+use crate::io::session::Destination;
 use crate::io::session::SessionId;
-use crate::io::{IoIntent, IoSession, ReadDependencies};
+use crate::io::{IoRequest, IoSession};
 
 /// A metered worker can stage reads between pulls. Its pending waves
 /// all depend on the same host wait. A new wait has a new identity, even
@@ -23,6 +24,14 @@ use crate::io::{IoIntent, IoSession, ReadDependencies};
 pub(crate) struct InputPull(Mutex<Option<Arc<InputWait>>>);
 
 impl InputPull {
+    pub(super) fn pending_waiter(&self) -> Option<crate::sync::Waiter> {
+        self.0
+            .lock()
+            .as_ref()
+            .filter(|w| w.pending())
+            .map(|w| w.waiter())
+    }
+
     pub(crate) fn park(&self, wait: Arc<InputWait>) {
         let mut current = self.0.lock();
         debug_assert!(current.is_none());
@@ -175,7 +184,7 @@ pub(crate) enum Claim {
     Ready(Vec<PlacedBuffer>, Option<ReadAhead>),
     Restaged {
         batch: ReadBatch,
-        devices: Vec<PlacedBuffer>,
+        retained: usize,
         bytes: u64,
     },
 }
@@ -236,47 +245,53 @@ impl ReadBatch {
     /// surviving sibling may pin the same oversized allocation. Return all
     /// host aliases and reissue the exact set together. Device inputs stay.
     pub(crate) fn claim(self, session: &mut IoSession) -> VortexResult<Claim> {
+        self.claim_into(session.id(), &mut session.submits)
+    }
+
+    pub(super) fn claim_into(
+        &self,
+        id: SessionId,
+        submits: &mut Vec<(IoRequest, Destination)>,
+    ) -> VortexResult<Claim> {
         debug_assert!(self.is_ready());
         let mut wave = self.0.wave.lock();
-        let slots = wave.take_slots().map_err(|e| vortex_err!("{e}"))?;
+        let mut slots = wave.take_slots().map_err(|e| vortex_err!("{e}"))?;
         let hints = wave.hints.take();
-        let worker = wave.worker.take();
+        let binding = wave.worker.take();
         drop(wave);
-        let retry = slots.iter().any(|s| matches!(s, Slot::Reclaimed(_)));
-        let mut delivered = Vec::with_capacity(slots.len());
-        let mut requests = Vec::new();
-        for slot in slots {
-            match slot {
-                Slot::Filled(req, _) if retry && req.placement().is_host() => requests.push(req),
-                Slot::Filled(req, buf) => delivered.push(((req.target, req.placement()), buf)),
-                Slot::Reclaimed(req) => requests.push(req),
-                _ => unreachable!("worker payloads have only fetch slots"),
-            }
-        }
-        let Some(first) = requests.first() else {
+        if !slots.iter().any(|s| matches!(s, Slot::Reclaimed(_))) {
+            let delivered = slots
+                .into_iter()
+                .map(|slot| {
+                    let Slot::Filled(req, buf) = slot else {
+                        unreachable!("claim requires completed fetch slots")
+                    };
+                    ((req.target, req.placement()), buf)
+                })
+                .collect();
             return Ok(Claim::Ready(delivered, hints));
-        };
-        let IoIntent::Fetch(priority) = first.intent else {
-            unreachable!("payload is required")
-        };
-        let binding = worker.ok_or_else(|| vortex_err!("reclaimed public batch"))?;
-        let bytes = ReadDependencies::bytes(&requests);
-        let batch = Self::stage(
-            session,
-            priority,
-            requests
-                .iter()
-                .map(|r| (r.target, r.placement(), r.scope_retain())),
-        )
-        .with_hints(hints);
-        batch.bind(
-            &binding.pull,
-            &binding.registration.index,
-            Some(session.id()),
-        );
+        }
+        let binding = binding.ok_or_else(|| vortex_err!("reclaimed public batch"))?;
+        let mut bytes = 0u64;
+        let mut retained = 0usize;
+        for slot in &mut slots {
+            let req = match slot {
+                Slot::Filled(req, buf) if !req.placement().is_host() => {
+                    retained = retained.saturating_add(buf.len());
+                    continue;
+                }
+                Slot::Filled(req, _) | Slot::Reclaimed(req) => *req,
+                _ => unreachable!("claim requires completed fetch slots"),
+            };
+            bytes = bytes.saturating_add(req.target.read.len() as u64);
+            *slot = Slot::Fetch(req);
+        }
+        let batch =
+            Self::stage_ordered(&self.0.scheduler, submits, slots.into_iter()).with_hints(hints);
+        batch.bind(&binding.pull, &binding.registration.index, Some(id));
         Ok(Claim::Restaged {
             batch,
-            devices: delivered,
+            retained,
             bytes,
         })
     }

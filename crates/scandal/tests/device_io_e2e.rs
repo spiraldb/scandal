@@ -47,16 +47,18 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Alignment, Buffer, ByteBuffer};
 use vortex_error::{SharedVortexResult, VortexResult, vortex_bail, vortex_err};
 
-use scandal::budget::SegmentBudget;
+use scandal::budget::{HostMemoryAccountant, SegmentBudget};
 use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, CoalesceConfig, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoScheduler,
     MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
-    ReadBatchBuilder, ReadResult, ReadTarget,
+    ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
 };
-use scandal::plan::{ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet};
+use scandal::plan::{
+    ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
+};
 use scandal::scan::{OrderMode, Progress, Scan};
 
 // ============================================================================
@@ -538,6 +540,83 @@ mod vortex_io_mocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, Default)]
+    struct OneHostSlot(AtomicUsize);
+
+    impl HostMemoryAccountant for OneHostSlot {
+        fn try_grow(&self, bytes: usize) -> VortexResult<()> {
+            self.0
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                    (used + bytes <= 8).then_some(used + bytes)
+                })
+                .map(|_| ())
+                .map_err(|_| vortex_err!("host full"))
+        }
+        fn shrink(&self, bytes: usize) {
+            assert!(self.0.fetch_sub(bytes, Ordering::SeqCst) >= bytes);
+        }
+    }
+
+    #[test]
+    fn format_replay_preserves_interleaved_devices_and_duplicate_slots() {
+        let host = Arc::new(OneHostSlot::default());
+        let budget = SegmentBudget::new(8).with_accountant(host.clone());
+        let device = DeviceId(7);
+        budget.set_device_limit(device, 8);
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+        let copies = Arc::new(AtomicUsize::new(0));
+        let driver = MockDeviceIoDriver::new(copies.clone());
+        let target = |name| {
+            let object = io.register(ObjectSpec::nvme(name, Some(8)));
+            driver.insert(object, vec![7; 8]);
+            ReadTarget::new(object, ByteRead::range(0, 8))
+        };
+        let scope = io.scope();
+        let mut session = scope.session();
+        let a = target("mixed");
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch(a);
+        b.add_fetch_placed(a, MemoryPlacement::Device(device));
+        b.add_fetch(a);
+        let mut cx = IoCx::new(&scope, &mut session);
+        let mut batch = cx.submit_batch(b, Priority::Demand);
+        let drive = |count| {
+            let reads = io.issue_reads(None, count);
+            assert_eq!(reads.len(), count);
+            for (read, ack) in reads {
+                ack.complete(poll_ready(driver.execute_read(read)));
+            }
+        };
+        drive(2);
+        let mut other = cx.submit_fetch([target("evict")], Priority::Pioneer);
+        drive(1);
+        assert!(matches!(other.poll(), ReadBatchStep::Ready(Ok(_))));
+        assert!(matches!(batch.poll(), ReadBatchStep::Blocked(_)));
+        drive(1);
+        let ReadBatchStep::Ready(Ok(buffers)) = batch.poll() else {
+            panic!("replay did not finish")
+        };
+        assert_eq!(
+            buffers
+                .iter()
+                .map(BufferHandle::is_on_device)
+                .collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        assert_eq!(
+            driver
+                .take_dispatched()
+                .iter()
+                .filter(|(_, _, p)| !p.is_host())
+                .count(),
+            1
+        );
+        assert_eq!(copies.load(Ordering::SeqCst), 0);
+        assert_eq!(host.0.load(Ordering::SeqCst), 8);
+        drop(buffers);
+        assert_eq!(host.0.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn device_scan_zero_host_bounce_end_to_end() -> VortexResult<()> {

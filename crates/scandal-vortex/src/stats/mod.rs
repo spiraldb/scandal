@@ -20,7 +20,7 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
-use scandal::io::{ByteRead, ObjectId, Priority, ReadBatch, ReadBatchBuilder, ReadTarget};
+use scandal::io::{ByteRead, FormatBatch, ObjectId, Priority, ReadBatchBuilder, ReadTarget};
 use scandal::plan::{IoCx, Plan};
 
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
@@ -133,22 +133,22 @@ pub(super) fn decode_flat_stats_handle(
     arr.execute::<StructArray>(&mut exec_ctx)
 }
 
-pub(super) fn stage_zone_read_batch(
-    io: &mut IoCx<'_>,
+pub(super) fn stage_zone_read_batch<'s>(
+    io: &mut IoCx<'s>,
     target: ReadTarget,
     retain: bool,
-) -> ReadBatch {
+) -> FormatBatch<'s> {
     let mut b = ReadBatchBuilder::with_capacity(1);
     b.add_fetch_retained(target, retain);
     io.submit_batch(b, Priority::Pioneer)
 }
 
-pub(super) async fn await_zone_read_batch(batch: ReadBatch) -> VortexResult<BufferHandle> {
+pub(super) async fn await_zone_read_batch(batch: FormatBatch<'_>) -> VortexResult<BufferHandle> {
     batch
         .wait()
         .await?
         .pop()
-        .ok_or_else(|| vortex_err!("empty zone ReadBatch"))
+        .ok_or_else(|| vortex_err!("empty zone FormatBatch"))
 }
 
 pub(super) async fn resolve_preloaded_or_fetch_segment(

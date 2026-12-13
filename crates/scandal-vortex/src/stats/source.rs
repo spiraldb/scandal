@@ -24,7 +24,7 @@ use vortex_session::VortexSession;
 
 use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
-use scandal::io::{ByteRead, ObjectId, ReadBatch, ReadTarget};
+use scandal::io::{ByteRead, FormatBatch, ObjectId, ReadTarget};
 use scandal::plan::{
     AggRequest, DynamicExprUpdates, EvidenceCost, EvidenceSource, Field, FieldMaskOps, IntegerSum,
     IoCx, ZoneBounds, ZoneSelection,
@@ -193,7 +193,7 @@ impl VortexZoneSource {
         Ok(Some(decoded))
     }
 
-    fn stage_stats_table_fetch(&self, io: &mut IoCx<'_>) -> Option<ReadBatch> {
+    fn stage_stats_table_fetch<'s>(&self, io: &mut IoCx<'s>) -> Option<FormatBatch<'s>> {
         let seg_id = self.stats_segment_id()?;
         let spec = usize::try_from(seg_id)
             .ok()
@@ -205,10 +205,10 @@ impl VortexZoneSource {
         Some(stage_zone_read_batch(io, target, true))
     }
 
-    fn prepare_stats_table(
+    fn prepare_stats_table<'s>(
         &self,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<(Option<StructArray>, Option<ReadBatch>)> {
+        io: &mut IoCx<'s>,
+    ) -> VortexResult<(Option<StructArray>, Option<FormatBatch<'s>>)> {
         match self.try_decode_preloaded_stats()? {
             Some(st) => Ok((Some(st), None)),
             None => Ok((None, self.stage_stats_table_fetch(io))),
@@ -218,7 +218,7 @@ impl VortexZoneSource {
     async fn resolve_stats_table(
         &self,
         pre_decoded: Option<StructArray>,
-        staged_batch: Option<ReadBatch>,
+        staged_batch: Option<FormatBatch<'_>>,
     ) -> VortexResult<Option<StructArray>> {
         if let Some(st) = pre_decoded {
             return Ok(Some(st));
@@ -324,13 +324,13 @@ impl EvidenceSource for VortexZoneSource {
         })
     }
 
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
+    fn bind_zone_stat<'a>(
+        &'a self,
+        input: &'a BoundExpression,
+        agg: &'a AggregateFnRef,
+        stat_dtype: &'a DType,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         let nzones = bounds.len();
         let is_col_root = nzones > 0 && self.describes(input);

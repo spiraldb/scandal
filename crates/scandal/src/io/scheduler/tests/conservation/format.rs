@@ -1,0 +1,115 @@
+//! Run the actual format boundary against a hard host ceiling.
+use super::*;
+use crate::plan::IoCx;
+
+fn key(io: &IoScheduler, name: &str, bytes: u32) -> ReadTarget {
+    ReadTarget::new(
+        io.register(ObjectSpec::nvme(name, Some(bytes as u64))),
+        ByteRead::range(0, bytes),
+    )
+}
+
+#[test]
+fn reclaimed_metadata_preserves_session_slot_order_and_scope_generation() {
+    for clear in [false, true] {
+        let ledger = Ledger::new(8);
+        let budget = SegmentBudget::new(8).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::new(8, 2), Some(budget)));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let id = session.id();
+        let count = session.flushed_fetches_counter();
+        let a = key(&io, "a", 3);
+        let b = key(&io, "b", 5);
+        let mut metadata =
+            IoCx::new(&scope, &mut session).submit_fetch([b, a, b], Priority::Pioneer);
+        let ReadBatchStep::Blocked(initial) = metadata.poll() else {
+            panic!("initial input")
+        };
+        for (read, ack) in io
+            .issue_reads(Some(id), 2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            ack.complete(Ok(ledger.read(read.read.len())));
+        }
+        assert!(initial.has_advanced());
+        assert_eq!(ledger.charged(), 8);
+        assert_eq!(count.load(Ordering::Acquire), 3);
+        let mut driver = scope.session();
+        let driver_id = driver.id();
+        let mut direct = ReadBatchBuilder::default();
+        direct.add_fetch(key(&io, "direct", 8));
+        let need = scope.submit_batch(&mut driver, direct, Priority::Demand);
+        let (_, ack) = io.issue_reads(Some(driver_id), 1).next().unwrap();
+        ack.complete(Ok(ledger.read(8)));
+        assert!(matches!(need.poll(), ReadBatchStep::Ready(Ok(_))));
+        assert_eq!(ledger.charged(), 0);
+        if clear {
+            scope.clear();
+        }
+        let mut peer = IoCx::new(&scope, &mut driver).submit_fetch([a], Priority::Demand);
+        let ReadBatchStep::Blocked(retry) = metadata.poll() else {
+            panic!("replacement must publish before returning")
+        };
+        if clear {
+            assert!(retry.has_advanced());
+            assert!(matches!(metadata.poll(), ReadBatchStep::Ready(Err(_))));
+            assert_eq!(io.issue_reads(Some(id), 2).len(), 0);
+            let (_, ack) = io.issue_reads(Some(driver_id), 1).next().unwrap();
+            ack.complete(Ok(ledger.read(3)));
+        } else {
+            assert_eq!(count.load(Ordering::Acquire), 6);
+            let reads = io.issue_reads(Some(id), 2);
+            assert_eq!(reads.len(), 2);
+            for (read, ack) in reads {
+                ack.complete(Ok(ledger.read(read.read.len())));
+            }
+            assert!(retry.has_advanced());
+            let ReadBatchStep::Ready(Ok(out)) = metadata.poll() else {
+                panic!("retry did not settle")
+            };
+            assert_eq!(
+                out.iter().map(BufferHandle::len).collect::<Vec<_>>(),
+                [5, 3, 5]
+            );
+        }
+        assert!(matches!(peer.poll(), ReadBatchStep::Ready(Ok(_))));
+        assert_eq!(ledger.charged(), 0);
+        assert!(!io.has_pending_io());
+    }
+}
+
+#[test]
+fn abandoned_format_replay_withdraws_unissued_and_preserves_inflight_credit() {
+    for issue in [false, true] {
+        let ledger = Ledger::new(8);
+        let budget = SegmentBudget::new(8).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget)));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let mut cx = IoCx::new(&scope, &mut session);
+        let mut one = cx.submit_fetch([key(&io, "footer", 8)], Priority::Pioneer);
+        let mut two = cx.submit_fetch([key(&io, "evidence", 8)], Priority::Demand);
+        for _ in 0..2 {
+            let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+            ack.complete(Ok(ledger.read(8)));
+        }
+        assert!(matches!(two.poll(), ReadBatchStep::Ready(Ok(_))));
+        let ReadBatchStep::Blocked(wait) = one.poll() else {
+            panic!("expected replay")
+        };
+        let ack = issue.then(|| io.issue_reads(None, 1).next().unwrap().1);
+        assert!(!wait.has_advanced());
+        drop(one);
+        assert!(wait.has_advanced());
+        assert_eq!(ledger.charged(), if issue { 8 } else { 0 });
+        assert_eq!(io.issue_reads(None, 1).len(), 0);
+        if let Some(ack) = ack {
+            ack.complete(Ok(ledger.read(8)));
+        }
+        assert_eq!(ledger.charged(), 0);
+        assert!(!io.has_pending_io());
+    }
+}

@@ -3,14 +3,14 @@
 use crate::sync::Callbacks;
 use std::mem;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use smallvec::SmallVec;
 use vortex_error::vortex_err;
 
 use crate::io::scope::{FetchAdmission, IoScope};
-use crate::io::session::{Destination, IoSession};
-use crate::io::types::{ByteRead, IoIntent, MemoryPlacement, Priority};
+use crate::io::session::{Destination, IoSession, SessionId};
+use crate::io::types::{ByteRead, IoIntent, IoRequest, MemoryPlacement, Priority};
 
 use super::demand::{
     CoalescedSlab, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter, Hint, ImmediateHit,
@@ -24,7 +24,12 @@ impl IoScheduler {
     /// Hits against `EntryState::Held` resolve synchronously into `session` (`0` extra physical I/O!).
     /// Groups consecutive submits targeting the same `ObjectId` into a single `shard.demand.lock()`
     /// acquisition so 5,000-column `ReadBatch` flushes take 1 lock instead of 5,000!
-    pub(in crate::io) fn flush(&self, session: &mut IoSession, scope: &IoScope) {
+    pub(in crate::io) fn flush(
+        &self,
+        session: &mut IoSession,
+        scope: &IoScope,
+        epoch: Option<u64>,
+    ) {
         assert!(
             session.scope_id() == scope.id()
                 && Arc::ptr_eq(&self.active_sessions, &session.active_sessions),
@@ -41,8 +46,7 @@ impl IoScheduler {
         mem::swap(&mut session.releases, &mut session.releasing);
 
         let scope_id = session.scope_id();
-        let session_id = session.id();
-        let optional = scope.admission != FetchAdmission::Normal;
+
         let mut settlement = Settlement::default();
         self.withdraw_targets(
             session.releasing.drain(..),
@@ -53,12 +57,35 @@ impl IoScheduler {
         // Old releases close staged siblings before this flush can publish them.
         settlement.drain(Some(self));
 
+        self.publish(
+            scope,
+            epoch,
+            session.id(),
+            &session.flushed_fetches,
+            &mut session.flushing,
+            settlement,
+        );
+    }
+
+    /// Replays use the same session routing and publication checks, even
+    /// when the original session is already staging a different operation.
+    pub(in crate::io) fn publish(
+        &self,
+        scope: &IoScope,
+        epoch: Option<u64>,
+        session_id: SessionId,
+        counter: &AtomicUsize,
+        submits: &mut Vec<(IoRequest, Destination)>,
+        mut settlement: Settlement,
+    ) {
+        let scope_id = scope.id();
+        let optional = scope.admission != FetchAdmission::Normal;
         // Batch consecutive submissions to the same stripe.
-        if !session.flushing.is_empty() {
+        if !submits.is_empty() {
             let mut fetch_cnt = 0;
             let mut immediate_hits: SmallVec<[ImmediateHit; 4]> = SmallVec::new();
 
-            let mut pending = session.flushing.drain(..);
+            let mut pending = submits.drain(..);
             while let Some(&(first, _)) = pending.as_slice().first() {
                 let obj_id = first.target.object;
                 let guard = self.shards.get(obj_id).map(|slot| slot.load());
@@ -93,7 +120,7 @@ impl IoScheduler {
                         let req = first;
                         (req.target.read.resolve_suffix(object_len), req.placement())
                     });
-                    scope.record_touched(obj_id, key)
+                    scope.record_touched(obj_id, key, epoch)
                 }) else {
                     let error = Arc::new(if registered {
                         vortex_err!("I/O scope {:?} cancelled", scope_id)
@@ -103,10 +130,7 @@ impl IoScheduler {
                     for (req, destination) in run {
                         if req.intent.delivers_completion() && destination.live() {
                             fetch_cnt += 1;
-                            immediate_hits.push((
-                                destination.into_sink(&session.inbox),
-                                Err(Arc::clone(&error)),
-                            ));
+                            immediate_hits.push((destination.into_sink(), Err(Arc::clone(&error))));
                         }
                     }
                     continue;
@@ -195,7 +219,7 @@ impl IoScheduler {
                         };
                         let refused = |destination: Destination| {
                             (
-                                destination.into_sink(&session.inbox),
+                                destination.into_sink(),
                                 Err(Arc::new(vortex_err!("optional I/O declined"))),
                             )
                         };
@@ -258,17 +282,16 @@ impl IoScheduler {
                                             entry.retainers.retain(|r| !r.consumed_by(scope_id));
                                         }
                                         immediate_hits.push((
-                                            destination.into_sink(&session.inbox),
+                                            destination.into_sink(),
                                             Ok((buf_clone, req_align, None)),
                                         ));
                                     }
                                 }
                                 EntryState::InFlight => {
                                     if let Some(priority) = fetch_priority {
-                                        entry.fetches.push(subscriber(
-                                            priority,
-                                            destination.into_sink(&session.inbox),
-                                        ));
+                                        entry
+                                            .fetches
+                                            .push(subscriber(priority, destination.into_sink()));
                                     }
                                 }
                                 EntryState::Wanted { seed_key } => {
@@ -277,10 +300,9 @@ impl IoScheduler {
                                         // even though this exact ticket is queued.
                                         dispatch_changed |=
                                             may_seed && priority != Priority::Prefetch;
-                                        entry.fetches.push(subscriber(
-                                            priority,
-                                            destination.into_sink(&session.inbox),
-                                        ));
+                                        entry
+                                            .fetches
+                                            .push(subscriber(priority, destination.into_sink()));
                                     }
 
                                     if let Some(new_prio) = seed_priority.filter(|_| may_seed) {
@@ -311,7 +333,7 @@ impl IoScheduler {
                                 let buffer = &slab.buffer;
                                 if req.intent.delivers_completion() {
                                     immediate_hits.push((
-                                        destination.into_sink(&session.inbox),
+                                        destination.into_sink(),
                                         Ok((buffer.clone(), req_align, Some(range))),
                                     ));
                                 }
@@ -335,10 +357,7 @@ impl IoScheduler {
                                 shared_scopes.push(scope_id);
                             }
                             if let Some(priority) = fetch_priority {
-                                fetches.push(subscriber(
-                                    priority,
-                                    destination.into_sink(&session.inbox),
-                                ));
+                                fetches.push(subscriber(priority, destination.into_sink()));
                             } else {
                                 retainers.push(hint);
                             }
@@ -369,9 +388,7 @@ impl IoScheduler {
             }
 
             if fetch_cnt != 0 {
-                session
-                    .flushed_fetches
-                    .fetch_add(fetch_cnt, Ordering::Release);
+                counter.fetch_add(fetch_cnt, Ordering::Release);
             }
 
             for (sink, res) in immediate_hits {
