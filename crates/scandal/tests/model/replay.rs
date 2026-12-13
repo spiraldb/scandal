@@ -170,6 +170,12 @@ fn execute(c: &Case, policy: Policy<'_>, budget: usize) -> Record {
     }
 }
 
+/// Force a critical ordering, then drain under the same fairness rules.
+/// An impossible prefix is a divergence even if the remaining output matches.
+pub fn after(c: &Case, prefix: &[Action]) -> Record {
+    execute(c, Policy::Prefix(prefix), MAX_EVENTS)
+}
+
 pub fn run(c: &Case) -> Record {
     let first = execute(c, Policy::Generate, MAX_EVENTS / 2);
     if first.failed_as(Kind::StepLimit) {

@@ -316,3 +316,34 @@ fn materialization_and_coalescing_change_physical_reads() {
     c.layout.merge = 65536;
     assert_eq!(extents(&c), vec![0..112]);
 }
+
+#[test]
+fn the_only_worker_can_leave_across_a_storage_callback() {
+    let mut c = witness();
+    c.schedule.handoff = true;
+    for gap in [
+        &[Action::Join(1), Action::Complete(0)][..],
+        &[Action::Complete(0), Action::Join(1)],
+        &[
+            Action::Join(1),
+            Action::Poll(1),
+            Action::Register(1, 1),
+            Action::Complete(0),
+        ],
+    ] {
+        let mut script = vec![
+            Action::Poll(0),
+            Action::Register(0, 0),
+            Action::Issue(0),
+            Action::Retire(0),
+        ];
+        script.extend_from_slice(gap);
+        let record = replay::after(&c, &script);
+        assert_eq!(record.failure, None, "{:?}", record.events);
+        assert!(record.interactions().parked_retirement);
+        if gap.len() == 4 {
+            assert_eq!(record.events[6].observed, Some(Observed::Parked));
+        }
+        record.strict().expect("handoff replay");
+    }
+}
