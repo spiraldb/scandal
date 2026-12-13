@@ -16,7 +16,7 @@ use vortex_error::VortexResult;
 use super::ScanRequest;
 use crate::compile::Blueprint;
 use crate::format::ScanSpec;
-use crate::plan::{AggRequest, IoCx, LazyNode, Plan, RowDomain};
+use crate::plan::{AggRequest, IoCx, LazyLayout, LazyNode, Plan, RowDomain};
 use crate::scan::{OrderMode, Scan};
 
 const INT: DType = DType::Primitive(PType::I32, Nullability::Nullable);
@@ -28,6 +28,10 @@ struct File {
 }
 
 impl LazyNode for File {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+
     fn row_count(&self) -> u64 {
         self.extent.estimate()
     }

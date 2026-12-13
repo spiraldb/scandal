@@ -18,8 +18,8 @@ use crate::compile::Blueprint;
 use crate::format::{ScanRequest, ScanSpec};
 use crate::kernel::RowSet;
 use crate::plan::{
-    DeleteSource, IoCx, LazyNode, PartitionIndex, PartitionSource, Plan, PreloadedDeletes,
-    PruneDecision, RowIdLeaf, ScanQuery,
+    DeleteSource, IoCx, LazyLayout, LazyNode, PartitionIndex, PartitionSource, Plan,
+    PreloadedDeletes, PruneDecision, RowIdLeaf, ScanQuery,
 };
 
 static DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -70,6 +70,10 @@ enum File {
 }
 
 impl LazyNode for File {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+
     fn row_count(&self) -> u64 {
         5
     }

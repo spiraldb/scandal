@@ -11,14 +11,13 @@ use vortex_mask::Mask;
 use crate::cache::CacheKey;
 use crate::compile::Blueprint;
 use crate::io::{IoRequest, scheduler::ReadAhead};
+use crate::morsel::CanonicalSlots;
 use crate::plan::{
     ColMask, Field, FieldId, FieldMask, FieldMaskOps, LeafNode, NestedNode, PinnedArcKey, Plan,
     ReadBuffers, RowSet, ShareId,
 };
-use crate::scan::driver::DeliveryBatch;
 use crate::scan::frontier::{Lease, SatisfactionVec};
 use crate::scan::unnest::UnnestResume;
-use crate::sync::SpanGuard;
 
 use super::SelectionState;
 use super::fields::ProjectedFields;
@@ -118,7 +117,7 @@ impl PlanPath {
 }
 
 /// Pinned identity key for dictionary values [`Plan`] / [`LeafNode`] instances in
-/// [`SharedDictFilterCache`], preventing ABA pointer reuse without raw `usize` addresses.
+/// [`DictionaryCache`], preventing ABA pointer reuse without raw `usize` addresses.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DictValuesKey {
     Leaf(PinnedArcKey<dyn LeafNode>),
@@ -143,12 +142,6 @@ pub(crate) struct CachedDictFilter {
     pub(crate) dyn_gen: u64,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct CachedDictFilterEntry {
-    pub(crate) dyn_gen: u64,
-    pub(crate) cached: CachedDictFilter,
-}
-
 pub(crate) const DICT_FILTER_CACHE_SHARDS: usize = 64;
 pub(crate) const MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD: usize = 64;
 #[cfg(test)]
@@ -158,7 +151,7 @@ pub(crate) const MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES: usize =
 #[repr(align(64))]
 #[derive(Debug, Default)]
 struct DictFilterShard {
-    map: RwLock<FxHashMap<(ShareId, DictValuesKey, usize), CachedDictFilterEntry>>,
+    map: RwLock<FxHashMap<(ShareId, DictValuesKey, usize), CachedDictFilter>>,
 }
 
 /// 64-way cache-line-padded sharded cache of dictionary-values filter evaluations
@@ -166,20 +159,22 @@ struct DictFilterShard {
 /// duplicate `Like(OnPair)` / `Like(FSST)` work and cross-core `.write()` eviction thrashing
 /// across concurrent worker threads scanning the same file.
 #[derive(Debug)]
-pub(crate) struct ShardedDictFilterCache {
+pub(crate) struct DictionaryCache {
+    pub(crate) values: CanonicalSlots,
     shards: Box<[DictFilterShard; DICT_FILTER_CACHE_SHARDS]>,
 }
 
-impl Default for ShardedDictFilterCache {
+impl Default for DictionaryCache {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ShardedDictFilterCache {
+impl DictionaryCache {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
+            values: CanonicalSlots::new(),
             shards: Box::new(std::array::from_fn(|_| DictFilterShard::default())),
         }
     }
@@ -200,29 +195,38 @@ impl ShardedDictFilterCache {
         let shard = &self.shards[Self::shard_for(key)];
         let guard = shard.map.read();
         let entry = guard.get(key)?;
-        (entry.dyn_gen == cur_gen).then(|| entry.cached.clone())
+        (entry.dyn_gen == cur_gen).then(|| entry.clone())
     }
 
-    pub(crate) fn insert(
-        &self,
-        key: (ShareId, DictValuesKey, usize),
-        dyn_gen: u64,
-        cached: CachedDictFilter,
-    ) {
+    pub(crate) fn insert(&self, key: (ShareId, DictValuesKey, usize), cached: CachedDictFilter) {
         let shard = &self.shards[Self::shard_for(&key)];
-        let mut guard = shard.map.write();
-        if !guard.contains_key(&key)
-            && guard.len() >= MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD
-            && let Some(evict_key) = guard.keys().next().cloned()
-        {
-            guard.remove(&evict_key);
-        }
-        guard.insert(key, CachedDictFilterEntry { dyn_gen, cached });
+        // The keys pin arbitrary format nodes. Drop replaced keys and
+        // arrays only after unlocking, including on capacity eviction.
+        let displaced = {
+            let mut guard = shard.map.write();
+            if self.values.is_closed() {
+                return;
+            }
+            let old = guard.remove_entry(&key).or_else(|| {
+                if guard.len() < MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD {
+                    return None;
+                }
+                let victim = guard.keys().next()?.clone();
+                guard.remove_entry(&victim)
+            });
+            guard.insert(key, cached);
+            old
+        };
+        drop(displaced);
     }
 
-    pub(crate) fn clear(&self) {
+    pub(crate) fn close(&self) {
+        self.values.close();
         for shard in self.shards.iter() {
-            shard.map.write().clear();
+            // PinnedArcKey hashes pointer identity, independent of node contents.
+            #[expect(clippy::mutable_key_type)]
+            let old = std::mem::take(&mut *shard.map.write());
+            drop(old);
         }
     }
 
@@ -231,8 +235,6 @@ impl ShardedDictFilterCache {
         self.shards.iter().map(|s| s.map.read().len()).sum()
     }
 }
-
-pub(crate) type SharedDictFilterCache = Arc<ShardedDictFilterCache>;
 
 pub(crate) type NestedCacheKey = (PlanPath, RowSet, Vec<FieldMask>);
 pub(crate) type PendingNestedNode = (
@@ -260,11 +262,9 @@ pub(crate) struct LeaseState {
     pub(crate) lease: Lease,
     pub(crate) aggregate_inputs: Option<Box<super::AggregateInputs>>,
     pub(crate) satisfaction: SatisfactionVec,
-    pub(crate) span_guard: Option<SpanGuard<DeliveryBatch>>,
     pub(crate) selection: SelectionState,
     pub(crate) evaluated_col_evidence: FxHashSet<(usize, FieldPath, u64)>,
     pub(crate) unnest_resume: Option<UnnestResume>,
-    pub(crate) pending_unnest_subpages: Vec<ArrayRef>,
     /// Tracks whether this lease has already been credited in `fused_single_rtt_morsels` or
     /// `late_mat_morsels` once it reached row-level filter I/O scheduling.
     pub(crate) late_mat_recorded: bool,
@@ -272,7 +272,7 @@ pub(crate) struct LeaseState {
     pub(crate) read_ahead: Option<ReadAhead>,
     pub(crate) wave1_fused_filters: bool,
     pub(crate) wave1_fused_payload: bool,
-    /// Optional Tier-2 result cache write metadata established at `start_lease` on a cache miss.
+    /// Optional Tier-2 result cache write metadata established at `start_payload` on a cache miss.
     pub(crate) pending_result_cache: Option<PendingResultCacheMeta>,
     /// Static conjunct ordinals already probed against Tier-1 (`PredicateBitmap`) on this lease.
     pub(crate) kv_probed_conjuncts: SmallVec<[usize; 4]>,
@@ -286,11 +286,9 @@ impl LeaseState {
         Self {
             lease,
             satisfaction,
-            span_guard: None,
             selection: SelectionState::default(),
             evaluated_col_evidence: FxHashSet::default(),
             unnest_resume: None,
-            pending_unnest_subpages: Vec::new(),
             late_mat_recorded: false,
             read_ahead: None,
             wave1_fused_filters: false,
@@ -310,10 +308,10 @@ impl LeaseState {
         }
     }
 
-    /// Physical selections and nested values are valid for a single output
-    /// page. A split parent can have many pages within one lease.
+    /// A page owns all its selections, including column and format caches.
+    /// Published arrays keep their own references across page retirement.
     pub(crate) fn finish_unnest_page(&mut self) {
-        self.selection.finish_page();
+        self.selection = SelectionState::default();
     }
 
     pub(crate) fn collect_reads(

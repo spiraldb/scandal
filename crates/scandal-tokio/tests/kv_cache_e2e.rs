@@ -69,7 +69,7 @@ mod kv_cache_e2e_suite {
     use scandal::kernel::LateMaterializationMode;
     use scandal::plan::{
         AggRequest, BoundExpression, ColMask, DeleteSource, DynamicExpressionSource, Emit, EvalCx,
-        FieldMask, FieldMaskOps, FieldPath, FieldTable, IoCx, LazyNode, LeafNode,
+        FieldMask, FieldMaskOps, FieldPath, FieldTable, IoCx, LazyLayout, LazyNode, LeafNode,
         NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, and, col,
         dynamic_expression, get_item, lit, lt, root,
     };
@@ -784,6 +784,10 @@ mod kv_cache_e2e_suite {
     }
 
     impl LazyNode for CountingLazyNode {
+        fn layout(&self) -> LazyLayout<'_> {
+            LazyLayout::Opaque
+        }
+
         fn row_count(&self) -> u64 {
             self.inner.row_count()
         }

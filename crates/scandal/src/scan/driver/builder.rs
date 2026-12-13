@@ -15,7 +15,7 @@ use crate::cache::ScanKvCache;
 use crate::format::{IndexProbeCounters, KeepOpened, PrunedZones, ScanRequest, ScanSpec};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
-use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
+use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{Chunking, Plan};
 use crate::sync::{OrderBuffer, RowLimit};
 
@@ -143,12 +143,6 @@ impl ScanBuilder {
     /// Cache opened file metadata in the host for this execution.
     pub fn with_keep_opened(mut self, cache: Arc<dyn KeepOpened>) -> Self {
         self.keep_opened = Some(cache);
-        self
-    }
-
-    /// Share canonical dictionary values across file partitions.
-    pub fn with_canonical_slots(mut self, slots: Arc<CanonicalSlots>) -> Self {
-        self.config.canonical_slots = Some(slots);
         self
     }
 
@@ -364,18 +358,9 @@ impl BoundScan {
             mut config,
         } = self;
         let reduction = request.blueprint().is_reduction();
-        let frontier = shape.frontier(&request, config.index.take());
         let file_limit = config.options.max_scan_lazy_scouts;
-        if file_limit != usize::MAX {
-            frontier.set_lazy_scout_limit(file_limit);
-        }
-        let output = OutputControl::new(
-            &shape,
-            reduction,
-            &scheduler,
-            file_limit != usize::MAX,
-            segment_ends,
-        );
+        let output = OutputControl::new(&shape, reduction, &scheduler, segment_ends);
+        let frontier = shape.frontier(&request, config.index.take(), &output, file_limit);
         let mut work = Work::configured(frontier, request, scheduler, output, config);
         work.partials = partials;
         if !reduction && shape.requested_limit == Some(0) && shape.root.row_count() > 0 {
@@ -393,7 +378,6 @@ impl OutputControl {
         shape: &ScanShape,
         is_reduction: bool,
         scheduler: &IoScheduler,
-        file_cap: bool,
         segment_ends: Option<Arc<[u64]>>,
     ) -> Self {
         let total_rows = shape.root.row_count();
@@ -409,9 +393,7 @@ impl OutputControl {
             let buffer = OrderBuffer::new(total_rows, requested_limit);
             // Reordering is optional. Respect small host grants, while the
             // earliest required span remains eligible even at zero headroom.
-            if (requested_limit.is_some() || file_cap || segment_ends.is_some())
-                && let Some(budget) = scheduler.budget()
-            {
+            if let Some(budget) = scheduler.budget() {
                 buffer.set_reorder_ceiling_bytes(
                     buffer.reorder_ceiling_bytes().min(budget.capacity_bytes()),
                 );

@@ -1,6 +1,9 @@
 use super::*;
 use crate::format::ScanNeeds;
-use crate::scan::{DriveStep, InlineExecutor};
+use crate::plan::RowSequence;
+use crate::scan::{DriveStep, InlineExecutor, PartitionRun};
+
+mod traversal;
 
 /// A directory knows the number of visits but no physical offsets.
 #[derive(Debug)]
@@ -82,6 +85,19 @@ fn deferred_visits_use_child_local_extents_and_delete_positions() -> VortexResul
             let scan = Scan::open(deferred.clone(), request(&deferred), OrderMode::Unordered)?;
             assert_eq!(values(&scan)?, expected);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn reverse_directory_visits_do_not_require_root_row_addresses() -> VortexResult<()> {
+    let children = vec![leaf(&[1]), leaf(&[2, 3])];
+    let sequence = RowSequence::OnDemand(Arc::new(Deferred::new(children.clone(), true)));
+    let run = PartitionRun::from_sequence(0, &sequence, true, SeekGranularity::Row);
+    for (i, expected) in children.iter().rev().enumerate() {
+        let (local, plan) = run.materialize_child(i, None)?.unwrap();
+        assert!(Arc::ptr_eq(&plan, expected));
+        assert_eq!(local, 0..expected.row_count());
     }
     Ok(())
 }
@@ -245,5 +261,68 @@ fn synchronous_pruning_yields_and_observes_cancellation() -> VortexResult<()> {
         DriveStep::Done
     ));
     assert_eq!(manifest.0.load(Ordering::Relaxed), first_turn);
+    Ok(())
+}
+
+/// Only one child has a physical row. All the empty seams before it
+/// share the same delivery start as the first real child.
+#[derive(Debug)]
+struct EmptySeams {
+    data: Arc<Plan>,
+    live: usize,
+    materialized: AtomicUsize,
+}
+
+impl PartitionSource for EmptySeams {
+    fn region_count(&self) -> usize {
+        513
+    }
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
+    }
+    fn dtype(&self) -> &DType {
+        self.data.dtype()
+    }
+    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        self.materialized.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            idx, self.live,
+            "retire the known empty seam before opening a file"
+        );
+        Ok(self.data.clone())
+    }
+}
+
+impl PartitionIndex for EmptySeams {
+    fn row_count(&self) -> u64 {
+        1
+    }
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        u64::from(idx > self.live)..u64::from(idx >= self.live)
+    }
+}
+
+#[test]
+fn empty_seams_share_no_opening_rights_with_the_pioneer() -> VortexResult<()> {
+    for (mode, live) in [(OrderMode::RowOrdered, 512), (OrderMode::Reverse, 0)] {
+        let source = Arc::new(EmptySeams {
+            data: leaf(&[7]),
+            live,
+            materialized: AtomicUsize::default(),
+        });
+        let input = Plan::from_partition_source(source.clone());
+        let scan = Scan::builder(input.clone(), request(&input), mode)?
+            .with_row_limit(1)
+            .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+            .start();
+        let mut worker = scan.worker();
+        assert!(matches!(worker.step()?, Progress::Yield));
+        assert_eq!(source.materialized.load(Ordering::Relaxed), 0);
+        assert_eq!(scan.admission().active_file_count, 0);
+        drop(worker);
+        assert_eq!(values(&scan)?, [7]);
+        assert_eq!(source.materialized.load(Ordering::Relaxed), 1);
+        assert_eq!(scan.admission().active_file_count, 0);
+    }
     Ok(())
 }

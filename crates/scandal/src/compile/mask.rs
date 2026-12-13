@@ -74,20 +74,29 @@ impl QueryMasks {
 
         let (project_cols, agg_cols) = match emit {
             Emit::Project(proj_expr) => {
-                if let Some(explicit) = explicit_project_masks {
-                    Self::merge_masks(&mut union_masks, &mut union_all, explicit);
-                    (
-                        Self::masks_to_col_mask(explicit, root_dt),
-                        ColMask::from_indices(Vec::new()),
-                    )
-                } else {
-                    let p_masks = Self::referenced_field_masks(proj_expr);
-                    Self::merge_masks(&mut union_masks, &mut union_all, &p_masks);
-                    (
-                        Self::masks_to_col_mask(&p_masks, root_dt),
-                        ColMask::from_indices(Vec::new()),
-                    )
-                }
+                // An empty mask names no fields. The projection expression
+                // still determines whether the root or its validity is owed.
+                // Only the final projection can synthesize an empty required
+                // struct. A nested Select still expects its typed input.
+                let masks = match explicit_project_masks {
+                    Some(masks) if !masks.is_empty() => Cow::Borrowed(masks),
+                    _ if proj_expr.as_opt::<Select>().is_some()
+                        && proj_expr.child(0).is_root()
+                        && !proj_expr.child(0).dtype().is_nullable()
+                        && proj_expr
+                            .dtype()
+                            .as_struct_fields_opt()
+                            .is_some_and(|sf| sf.nfields() == 0) =>
+                    {
+                        Cow::Borrowed(&[][..])
+                    }
+                    _ => Cow::Owned(Self::referenced_field_masks(proj_expr)),
+                };
+                Self::merge_masks(&mut union_masks, &mut union_all, &masks);
+                (
+                    Self::masks_to_col_mask(&masks, root_dt),
+                    ColMask::from_indices(Vec::new()),
+                )
             }
             Emit::Aggregate(requests) => {
                 let a_masks = Self::aggregate_masks(requests);

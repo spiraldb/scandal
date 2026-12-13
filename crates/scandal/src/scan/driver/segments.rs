@@ -12,6 +12,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::kernel::row_set::SelectedSegments;
 use crate::plan::RowSet;
+use crate::sync::order_buffer::Portion;
 use crate::sync::{ByteWeighted, OrderBuffer, OrderedStep, Waiter};
 
 /// A batch usually has no need for physical ordinals after projection.
@@ -19,6 +20,11 @@ use crate::sync::{ByteWeighted, OrderBuffer, OrderedStep, Waiter};
 #[derive(Debug)]
 pub(crate) enum DeliveryBatch {
     Whole(ArrayRef),
+    Page {
+        array: ArrayRef,
+        offset: usize,
+        terminal: bool,
+    },
     Selected(ArrayRef, Box<RowSet>),
 }
 
@@ -31,17 +37,48 @@ impl From<ArrayRef> for DeliveryBatch {
 impl ByteWeighted for DeliveryBatch {
     fn byte_weight(&self) -> usize {
         match self {
-            Self::Whole(a) => a.byte_weight(),
+            Self::Whole(a) | Self::Page { array: a, .. } => a.byte_weight(),
             Self::Selected(a, rows) => a.byte_weight().saturating_add(rows.selection_bytes()),
         }
+        .max(size_of::<Self>())
     }
 }
 
 impl DeliveryBatch {
-    pub(in crate::scan) fn into_array(self) -> VortexResult<ArrayRef> {
-        match self {
-            Self::Whole(array) => Ok(array),
-            Self::Selected(..) => vortex_bail!("missing segmented consumer"),
+    pub(super) fn is_terminal(&self) -> bool {
+        !matches!(
+            self,
+            Self::Page {
+                terminal: false,
+                ..
+            }
+        )
+    }
+
+    pub(in crate::scan) fn claim(&mut self, remaining: u64, max_rows: usize) -> Portion<Self> {
+        let Self::Page {
+            array,
+            offset,
+            terminal,
+        } = self
+        else {
+            return Portion::Whole;
+        };
+        if remaining > max_rows as u64 {
+            let payload = Self::Page {
+                array: array.clone(),
+                offset: *offset,
+                terminal: false,
+            };
+            *offset += max_rows;
+            Portion::Prefix {
+                payload,
+                rows: max_rows as u64,
+            }
+        } else if *terminal {
+            Portion::Whole
+        } else {
+            Portion::EndPage
         }
     }
 }
@@ -185,6 +222,9 @@ impl SegmentDelivery {
                     Some(OrderedStep::Blocked(waiter)) => return Ok(Drain::Blocked(waiter)),
                     Some(OrderedStep::Done) => return Ok(Drain::Done),
                     Some(OrderedStep::Batch { range, payload, .. }) => match payload {
+                        DeliveryBatch::Page { .. } => {
+                            vortex_bail!("UNNEST cannot deliver physical segments")
+                        }
                         DeliveryBatch::Whole(array) => (range, array),
                         DeliveryBatch::Selected(array, rows) => {
                             if rows.checked_row_count_within(range.end - range.start)

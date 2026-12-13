@@ -1,4 +1,4 @@
-//! Resume a suspended scout, lease or field evidence wave.
+//! Resume a suspended region index or field evidence wave.
 
 use super::*;
 
@@ -35,6 +35,7 @@ impl Worker {
                                 &mut active_rows,
                                 &mut state.satisfaction,
                             ) {
+                                self.prune_lease(state);
                                 return Ok(true);
                             }
                         }
@@ -53,39 +54,24 @@ impl Worker {
                     tasks,
                 }
             }
-            PendingEvidence::Scout {
-                lease,
+            PendingEvidence::Index {
+                mut visit,
                 index,
-                satisfaction,
+                hold,
                 mut task,
             } => {
                 if let Poll::Ready(result) = task.poll(&mut cx) {
-                    let finished = result.and_then(|resolved| {
-                        self.finish_scout_indexed(lease, index, satisfaction, Some(resolved))
-                    });
-                    self.shared.frontier.finish_scout();
-                    finished?;
-                    return Ok(true);
-                }
-                PendingEvidence::Scout {
-                    lease,
-                    index,
-                    satisfaction,
-                    task,
-                }
-            }
-            PendingEvidence::Lease {
-                state,
-                index,
-                mut task,
-            } => {
-                if let Poll::Ready(result) = task.poll(&mut cx) {
-                    if let Some(state) = self.apply_lease_evidence(state, index, Some(result?))? {
-                        self.start_lease(state)?;
+                    if self.resolve_index(&mut visit, &index, Some(result?))? {
+                        self.shared.frontier.publish(visit, None);
                     }
                     return Ok(true);
                 }
-                PendingEvidence::Lease { state, index, task }
+                PendingEvidence::Index {
+                    visit,
+                    index,
+                    hold,
+                    task,
+                }
             }
         };
         self.slots
@@ -121,8 +107,9 @@ impl Worker {
         *active_rows = decision.rows;
         if active_rows.is_empty() && decision.dynamic_pruned != 0 {
             let generation = self.conjunct_dyn_gen(c_idx);
-            self.bindings.ewma.record(c_idx, 0, 100, 0);
-            self.bindings
+            self.shared.bindings.ewma.record(c_idx, 0, 100, 0);
+            self.shared
+                .bindings
                 .ewma
                 .record_dynamic_selectivity(c_idx, generation, 0);
         }

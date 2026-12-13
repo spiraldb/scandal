@@ -16,12 +16,11 @@ use vortex_error::VortexResult;
 use super::FieldMaskOps;
 use crate::compile::Blueprint;
 use crate::io::IoRequest;
-use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
+use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{EvalCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
 use crate::scan::Lease;
 use crate::scan::compute::{
-    LeaseBindings, LeaseRuntime, LeaseState, ShardedDictFilterCache, decode_plan_with_masks,
-    resolve_ready_lists,
+    LeaseBindings, LeaseRuntime, LeaseState, decode_plan_with_masks, resolve_ready_lists,
 };
 use crate::scan::worker::WORKER_SESSION;
 
@@ -100,11 +99,9 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
     let runtime = LeaseRuntime {
         bindings: Arc::new(LeaseBindings {
             blueprint: Arc::new(Blueprint::project_all(plan.dtype(), None)),
-            canonical_slots: Arc::new(CanonicalSlots::new()),
             ewma: Arc::new(ConjunctEwmaTable::new()),
-            dict_filter_cache: Arc::new(ShardedDictFilterCache::new()),
+            dictionaries: Default::default(),
             row_idx_offset: 0,
-            reverse_row_count: None,
             segment_ends: None,
             session: WORKER_SESSION.clone(),
         }),

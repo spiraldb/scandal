@@ -29,7 +29,7 @@ use crate::scan::compute::{LeaseState, PendingResultCacheMeta};
 use crate::scan::frontier::{RegionContext, SatisfactionVec, SourcePosition};
 use crate::split::WindowedPlan;
 
-use super::{PendingNode, PipelineSlot, Worker};
+use super::{DiscoveryHold, PendingNode, PipelineSlot, Visit, Worker};
 
 pub(super) struct ActiveKvLookup {
     fut: BoxFuture<'static, Option<ByteBuffer>>,
@@ -39,10 +39,7 @@ pub(super) struct ActiveKvLookup {
 impl ActiveKvLookup {
     #[inline]
     pub(super) const fn is_scout_lazy(&self) -> bool {
-        matches!(
-            self.continuation,
-            KvLookupContinuation::ScoutLazyResult { .. }
-        )
+        matches!(self.continuation, KvLookupContinuation::LazyResult { .. })
     }
 }
 
@@ -56,12 +53,10 @@ impl fmt::Debug for ActiveKvLookup {
 
 #[derive(Debug)]
 pub(super) enum KvLookupContinuation {
-    ScoutLazyResult {
-        row_range: Range<u64>,
-        lazy: Arc<dyn LazyNode>,
+    LazyResult {
+        visit: Visit,
+        hold: DiscoveryHold,
         query: crate::format::Region,
-        satisfaction: SatisfactionVec,
-        retained_evidence: RegionContext,
         meta: PendingResultCacheMeta,
     },
     LeaseResult {
@@ -175,93 +170,47 @@ impl Worker {
         ActiveKvLookup { fut, continuation }
     }
 
-    /// Attempts a Tier-2 (`ScanResult` / `AggregatePartial`) lookup on `Plan::Lazy` BEFORE footer
-    /// expansion (`lazy.expand_query`). Returns `Ok(true)` if handled (either via immediate hit or
-    /// queued async `ActiveKvLookup`), or `Ok(false)` to proceed with normal `expand_query`.
-    pub(super) fn try_start_scout_lazy_kv_lookup(
-        &mut self,
-        row_range: &Range<u64>,
-        lazy: &Arc<dyn LazyNode>,
-        satisfaction: &SatisfactionVec,
-        retained_evidence: &RegionContext,
-    ) -> VortexResult<bool> {
-        let Some(kv) = self.kv_cache.clone() else {
-            return Ok(false);
-        };
-        if !self.cacheable_lazy_result(lazy, retained_evidence)
-            || self.bindings.crosses_segment(row_range)
-            || self.shared.output.has_row_limit()
-        {
-            return Ok(false);
-        }
-        let Some(plan_id) = lazy.cache_identity() else {
-            return Ok(false);
-        };
-        let Some(unsatisfied) = self.collect_unsatisfied_static_conjuncts(satisfaction) else {
-            return Ok(false);
-        };
-        let root_dt = self
-            .planner
-            .request
-            .blueprint()
-            .root_dtype()
-            .unwrap_or_else(|| lazy.dtype());
-        let Some(key) = CanonicalFingerprint::scan_result_key(
-            &plan_id,
-            &unsatisfied,
-            self.planner.request.blueprint(),
-            root_dt,
-        ) else {
-            return Ok(false);
-        };
-        let object_rtt_ns = self.resolve_object_rtt_ns(&plan_id, None);
+    pub(super) fn lazy_lookup(
+        &self,
+        meta: &PendingResultCacheMeta,
+        range: &Range<u64>,
+    ) -> Option<Arc<ScanKvCache>> {
+        let kv = self.kv_cache.as_ref()?;
         let ctx = CacheLookupCtx {
-            namespace: key.namespace,
-            object_rtt_ns,
-            row_count: lazy.row_count(),
-            has_version_token: plan_id.has_version_token(),
+            namespace: meta.key.namespace,
+            object_rtt_ns: meta.object_rtt_ns,
+            row_count: meta.rows_scanned,
+            has_version_token: meta.has_version_token,
         };
-        if !kv.should_lookup(&ctx) {
-            return Ok(false);
-        }
+        (!self.shared.bindings.crosses_segment(range) && kv.should_lookup(&ctx)).then(|| kv.clone())
+    }
 
-        let query = self.planner.lazy_scan_query(
-            lazy.dtype(),
-            satisfaction,
-            !retained_evidence.evidence.is_empty(),
-            &retained_evidence.aggregates,
-        );
-        if query.is_empty() {
-            return Ok(false);
-        }
-
-        let meta = PendingResultCacheMeta {
-            key,
-            has_version_token: plan_id.has_version_token(),
-            object_rtt_ns,
-            rows_scanned: lazy.row_count(),
-            storage_bytes_read: 0,
-        };
+    pub(super) fn lookup_visit(
+        &mut self,
+        kv: Arc<ScanKvCache>,
+        visit: Visit,
+        hold: DiscoveryHold,
+        query: crate::format::Region,
+        meta: PendingResultCacheMeta,
+    ) -> VortexResult<()> {
         let active = Self::spawn_kv_lookup(
             &kv,
-            key,
-            KvLookupContinuation::ScoutLazyResult {
-                row_range: row_range.clone(),
-                lazy: Arc::clone(lazy),
+            meta.key,
+            KvLookupContinuation::LazyResult {
+                visit,
+                hold,
                 query,
-                satisfaction: satisfaction.clone(),
-                retained_evidence: retained_evidence.clone(),
                 meta,
             },
         );
-        let _ = self.poll_pending_kv_slot(active, 0)?;
-        Ok(true)
+        self.poll_pending_kv_slot(active, 0)?;
+        Ok(())
     }
 
     /// Computes Tier-2 (`ScanResult` / `AggregatePartial`) store metadata for a `Plan::Lazy` node
     /// even when lookup was skipped by policy (`SecondHitPolicy`), so single-lease `LazyNode`s
     /// whose inner expanded plan omits `cache_identity()` still record/populate Tier 2!
-    pub(super) fn build_scout_lazy_fallback_cache_meta(
+    pub(super) fn lazy_result_meta(
         &self,
         lazy: &Arc<dyn LazyNode>,
         satisfaction: &[ConjunctSatisfaction],
@@ -297,7 +246,7 @@ impl Worker {
         })
     }
 
-    /// Attempts a Tier-2 (`ScanResult` / `AggregatePartial`) lookup at `start_lease` once
+    /// Attempts a Tier-2 (`ScanResult` / `AggregatePartial`) lookup at `start_payload` once
     /// `Plan::Deleted`, `Plan::Indexed`, and `Plan::Lazy` wrappers have been unwrapped.
     ///
     /// Returns `Ok(true)` if handled (either hit or parked on async `ActiveKvLookup`), or
@@ -311,10 +260,13 @@ impl Worker {
         };
         let lease = &state.lease;
         let whole_input = !lease.lease_evidence.partitioned
-            && lease.row_range == (0..lease.plan.row_count())
+            && lease.row_range() == (0..lease.plan.row_count())
             && lease.live_rows.len() == lease.plan.row_count();
         if !self.cacheable_result(Some(lease.live_rows.len()), whole_input)
-            || self.bindings.crosses_segment(&state.lease.row_range)
+            || self
+                .shared
+                .bindings
+                .crosses_segment(&state.lease.row_range())
             || state.lease.has_opaque_deletes
         {
             return Ok(false);
@@ -541,21 +493,16 @@ impl Worker {
         let waker = Waker::from(Arc::clone(&self.wake_bridge));
         let mut cx = Context::from_waker(&waker);
 
-        loop {
-            let waiter = self.wake_queue.waiter();
-            match pending.fut.as_mut().poll(&mut cx) {
-                Poll::Pending => {
-                    if waiter.has_advanced() {
-                        continue;
-                    }
-                    self.slots
-                        .push(PipelineSlot::PendingKv { pending, est_bytes });
-                    return Ok(false);
-                }
-                Poll::Ready(hit_opt) => {
-                    self.on_kv_lookup_ready(pending.continuation, hit_opt)?;
-                    return Ok(true);
-                }
+        let waiter = self.wake_queue.waiter();
+        match pending.fut.as_mut().poll(&mut cx) {
+            Poll::Pending => {
+                self.slots
+                    .push(PipelineSlot::PendingKv { pending, est_bytes });
+                Ok(waiter.has_advanced())
+            }
+            Poll::Ready(hit_opt) => {
+                self.on_kv_lookup_ready(pending.continuation, hit_opt)?;
+                Ok(true)
             }
         }
     }
@@ -566,40 +513,43 @@ impl Worker {
         hit_opt: Option<ByteBuffer>,
     ) -> VortexResult<()> {
         match continuation {
-            KvLookupContinuation::ScoutLazyResult {
-                row_range,
-                lazy,
+            KvLookupContinuation::LazyResult {
+                visit,
+                hold,
                 query,
-                satisfaction,
-                retained_evidence,
                 meta,
             } => {
                 if let Some(bytes) = hit_opt
-                    && self
-                        .try_apply_cached_scan_output_scout(
-                            row_range.clone(),
-                            &retained_evidence.position,
-                            bytes,
-                        )
-                        .inspect_err(|_| self.shared.frontier.finish_scout())?
+                    && self.try_apply_cached_visit(
+                        visit.context.placement.delivery(),
+                        &visit.context.position,
+                        bytes,
+                    )?
                 {
-                    self.shared.frontier.finish_scout();
                     return Ok(());
                 }
-                let task = self.spawn_lazy_task(lazy, query);
-                let pending_node = PendingNode::ScoutLazy {
-                    row_range,
-                    satisfaction,
-                    retained_evidence,
-                    step: super::LazyStep::Expand(Some(meta)),
-                    task,
+                let Plan::Lazy(lazy) = visit.plan.as_ref() else {
+                    unreachable!()
                 };
-                let _ = self.poll_pending_node_slot(pending_node, 0)?;
+                let task = self.spawn_lazy_task(lazy.clone(), query);
+                self.poll_pending_node_slot(
+                    PendingNode::Lazy {
+                        visit,
+                        hold,
+                        step: super::LazyStep::Expand(Some(meta)),
+                        task,
+                    },
+                    0,
+                )?;
                 Ok(())
             }
             KvLookupContinuation::LeaseResult { mut state, meta } => {
                 if let Some(bytes) = hit_opt
-                    && self.try_apply_cached_scan_output_lease(&mut state, bytes)?
+                    && self.try_apply_cached_visit(
+                        state.lease.row_range(),
+                        &state.lease.lease_evidence.position,
+                        bytes,
+                    )?
                 {
                     return Ok(());
                 }
@@ -624,21 +574,16 @@ impl Worker {
                         .saturating_mul(1_000_000)
                         .checked_div(prev_len)
                         .unwrap_or(0);
-                    self.bindings.ewma.record(c_idx, 0, 100, sel_ppm);
+                    self.shared.bindings.ewma.record(c_idx, 0, 100, sel_ppm);
                     if next_rows.is_empty() {
-                        let row_range = state.lease.row_range.clone();
-                        let span_guard = state.span_guard.take();
+                        let row_range = state.lease.row_range();
                         let result_cache = state.pending_result_cache.take();
                         drop(carried_bufs);
                         drop(state);
                         if let Some(rc) = result_cache {
                             self.maybe_enqueue_empty_result_cache(rc);
                         }
-                        if let Some(guard) = span_guard {
-                            drop(guard);
-                        } else {
-                            self.shared.output.mark_pruned(row_range);
-                        }
+                        self.shared.output.mark_pruned(row_range);
                         return Ok(());
                     }
                     if next_rows.len() < prev_len {
@@ -701,7 +646,7 @@ impl Worker {
         Ok(true)
     }
 
-    fn try_apply_cached_scan_output_scout(
+    fn try_apply_cached_visit(
         &mut self,
         row_range: Range<u64>,
         position: &SourcePosition,
@@ -721,43 +666,7 @@ impl Worker {
         let Ok(arr) = decode_array(bytes, &expected_dt, self.shared.request.session()) else {
             return Ok(false);
         };
-        self.stage_folded_batch(row_range, None, arr)?;
-        Ok(true)
-    }
-
-    fn try_apply_cached_scan_output_lease(
-        &mut self,
-        state: &mut LeaseState,
-        bytes: ByteBuffer,
-    ) -> VortexResult<bool> {
-        if self.planner.request.blueprint().is_aggregate() {
-            let position = state
-                .lease
-                .lease_evidence
-                .position
-                .at_row(state.lease.row_range.start);
-            if !self.try_fold_cached_aggregate(&position, bytes)? {
-                return Ok(false);
-            }
-            if let Some(guard) = state.span_guard.take() {
-                drop(guard);
-            } else {
-                self.shared
-                    .output
-                    .mark_pruned(state.lease.row_range.clone());
-            }
-            return Ok(true);
-        }
-
-        let Some(expected_dt) = self.planner.request.blueprint().expected_output_dtype() else {
-            return Ok(false);
-        };
-        let Ok(arr) = decode_array(bytes, &expected_dt, self.shared.request.session()) else {
-            return Ok(false);
-        };
-        let span_guard = state.span_guard.take();
-        let row_range = state.lease.row_range.clone();
-        self.stage_folded_batch(row_range, span_guard, arr)?;
+        self.stage_folded_batch(row_range, arr)?;
         Ok(true)
     }
 

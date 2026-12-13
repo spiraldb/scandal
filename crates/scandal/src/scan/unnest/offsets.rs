@@ -259,14 +259,12 @@ pub(crate) fn resolve_unnest_offsets(
     )?;
 
     // A dynamic predicate can discard a split parent. Never resume its
-    // element boundary or emit its buffered pages for a different parent.
+    // element boundary on a different parent.
     let mut plan = UnnestOffsetsPlan::from_entries(selection.parents, parent_ords, entries);
-    if let Some(resume) = state.unnest_resume {
-        if plan.parent_rows.contains(resume.parent) {
-            plan.partial_span_offset = resume.partial_span_offset;
-        } else {
-            state.pending_unnest_subpages.clear();
-        }
+    if let Some(resume) = state.unnest_resume
+        && plan.parent_rows.contains(resume.parent)
+    {
+        plan.partial_span_offset = resume.partial_span_offset;
     }
     Ok(plan)
 }

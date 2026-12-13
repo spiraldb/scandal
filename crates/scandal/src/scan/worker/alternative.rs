@@ -66,7 +66,7 @@ impl Alternative {
         if matches!(*self.state.lock(), State::Spent | State::Submitted(..)) {
             return None;
         }
-        Some(self.owner.upgrade()?.evidence_peers())
+        Some(self.owner.upgrade()?.peers())
     }
 
     /// A resolved operation always wins a tie, including its error. On data
@@ -89,6 +89,7 @@ impl Alternative {
         *self.state.lock() = State::Offered(Candidate { read, id, complete });
         let retired = {
             let mut operation = pin!(operation);
+            let mut subscription = None;
             poll_fn(|cx| {
                 if let Poll::Ready(answer) = operation.as_mut().poll(cx) {
                     return Poll::Ready(answer.map(|()| false));
@@ -97,7 +98,8 @@ impl Alternative {
                     State::Submitted(waiter) => waiter.clone(),
                     _ => return Poll::Pending,
                 };
-                if !waiter.register(cx.waker().clone()) {
+                subscription = waiter.register_scoped(cx.waker().clone());
+                if subscription.is_some() {
                     return Poll::Pending;
                 }
                 *self.state.lock() = State::Spent;
@@ -157,7 +159,7 @@ impl Alternative {
             return;
         }
         let scheduler = &work.scheduler;
-        if region.speculative.is_some() {
+        if region.resources.speculative.is_some() {
             return;
         }
         // A peer can start this page after pricing, consuming the last
@@ -175,7 +177,7 @@ impl Alternative {
                 return;
             };
             if idle.issued != 0
-                || Opportunity::room(scheduler, read, work.evidence_peers(), 1, profile).is_none()
+                || Opportunity::room(scheduler, read, work.peers(), 1, profile).is_none()
             {
                 return;
             }
@@ -191,15 +193,15 @@ impl Alternative {
             // The scheduler owns delivery. Retain only the wakeup so an
             // evicted page cannot leave an uncharged buffer in this task.
             if let Some(waiter) = batch.waiter() {
-                *self.state.lock() = State::Submitted(waiter.clone());
-                idle.recheck |= waiter.register(idle.waker.clone());
+                *self.state.lock() = State::Submitted(waiter);
+                idle.recheck = true;
             }
         } else {
             let _ = session.submit(read.target, IoIntent::Prefetch);
             *self.state.lock() = State::Spent;
         }
         scope.flush(&mut session);
-        region.speculative = Some(Arc::new(scope));
+        region.resources.speculative = Some(Arc::new(scope));
         if joining {
             return;
         }
@@ -215,7 +217,6 @@ impl Alternative {
 
 struct Idle<'a> {
     work: &'a Work,
-    waker: Waker,
     issued: usize,
     recheck: bool,
 }
@@ -224,7 +225,6 @@ impl Worker {
     pub(super) fn reconsider_evidence(&mut self) {
         let mut idle = Idle {
             work: &self.shared,
-            waker: Waker::from(Arc::clone(&self.wake_bridge)),
             issued: 0,
             recheck: false,
         };
@@ -233,14 +233,9 @@ impl Worker {
                 continue;
             };
             match pending {
-                PendingEvidence::Scout { task, lease, .. } => {
+                PendingEvidence::Index { task, visit, .. } => {
                     if let Some(alt) = &task.alternative {
-                        alt.consider(&mut idle, &mut lease.lease_evidence);
-                    }
-                }
-                PendingEvidence::Lease { task, state, .. } => {
-                    if let Some(alt) = &task.alternative {
-                        alt.consider(&mut idle, &mut state.lease.lease_evidence);
+                        alt.consider(&mut idle, &mut visit.context);
                     }
                 }
                 PendingEvidence::Fields { tasks, state, .. } => {

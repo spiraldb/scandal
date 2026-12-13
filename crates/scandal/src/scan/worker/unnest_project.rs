@@ -88,7 +88,7 @@ impl Worker {
             }
         };
         let est_bytes = carried.total_bytes();
-        let work = ComputeWork::new(true, self.lease_runtime(), state, carried, kind);
+        let work = ReadyCompute::new(true, self.lease_runtime(), state, carried, kind);
         self.push_ready_compute(work, est_bytes);
         Ok(())
     }
@@ -137,7 +137,7 @@ impl Worker {
             )?;
         if parent_has_lists || elem_has_lists {
             let est_bytes = bufs.total_bytes();
-            let work = ComputeWork::new(
+            let work = ReadyCompute::new(
                 true,
                 self.lease_runtime(),
                 state,

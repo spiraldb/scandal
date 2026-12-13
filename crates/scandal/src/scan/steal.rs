@@ -19,7 +19,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::sync::{WaitQueue, Waiter};
 
-use super::compute::ComputeWork;
+use super::compute::ReadyCompute;
 use super::scheduling::turn::MIN_PENDING_BYTES;
 use super::worker::PendingIo;
 
@@ -35,13 +35,11 @@ pub(crate) enum StealableSlot {
         est_bytes: usize,
     },
     ReadyCompute {
-        work: ComputeWork,
+        work: ReadyCompute,
         est_bytes: usize,
     },
     #[doc(hidden)]
-    BenchDummy {
-        est_bytes: usize,
-    },
+    BenchDummy { est_bytes: usize },
 }
 
 #[derive(Debug)]
@@ -255,7 +253,7 @@ impl WorkerDeque {
     pub(crate) fn pop_best_ready_compute(
         &self,
         upper_bound_key: Option<(u8, u64)>,
-    ) -> Option<ComputeWork> {
+    ) -> Option<ReadyCompute> {
         if self.len.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -345,7 +343,6 @@ impl WorkerDeque {
         let slot = guard.remove(idx)?;
         self.len.fetch_sub(1, Ordering::Release);
         drop(guard);
-        self.pool.dec_total(1);
         Some(slot)
     }
 
@@ -525,6 +522,9 @@ impl StealPool {
             }
             if let Some(stolen) = peer.try_steal_ready() {
                 *victim_hint = (idx + 1) % n;
+                // The final removal may synchronously retire a worker.
+                drop(guard);
+                self.dec_total(1);
                 return Some(stolen);
             }
         }

@@ -1,8 +1,7 @@
-use std::mem;
 use std::sync::Arc;
 
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, ChunkedArray, StructArray};
+use vortex_array::arrays::{BoolArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::Field;
 use vortex_array::scalar_fn::builtin::literal::Literal;
@@ -19,19 +18,21 @@ use crate::scan::group_by::group_by_field_names;
 use crate::scan::planner::fields::FieldDemand;
 use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolve_unnest_offsets};
 
+use super::apply_residual_filters_to_decoded;
+use super::decode::decode_plan_with_cols;
 use super::{
-    CachedDictFilter, ComputeKind, ComputeOutcome, ComputeResult, ComputeTask, ComputeWork,
-    ComputeWorkInner, DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, ReadGoal,
+    CachedDictFilter, ComputeKind, ComputeOutcome, ComputeTask, ComputeWorkInner, Computed,
+    DecodedOutput, DictValuesKey, LeaseRuntime, LeaseState, PlanPath, ReadGoal, ReadyCompute,
     apply_dict_codes_filter, cache_remaining_filter_cols, compute_live_slots, decode_column_plan,
     decode_plan_at_plan_path, eval_conjunct_mask, eval_dict_values_mask, execute_decode_lease,
     masks_for_plan, narrow_active_rows, resolve_ready_lists, resolve_ready_lists_at_plan_path,
     should_use_full_span, subset_positional_mask,
 };
 
-impl ComputeWork {
-    /// Executes this pure-CPU work unit (zero I/O, zero blocking) and returns a [`ComputeResult`]
+impl ReadyCompute {
+    /// Executes this pure-CPU work unit (zero I/O, zero blocking) and returns a [`Computed`]
     /// to pass back to [`crate::scan::Worker::complete`].
-    pub fn execute(self) -> VortexResult<ComputeResult> {
+    pub(super) fn execute(self) -> VortexResult<Computed> {
         let session = match &self.inner {
             ComputeTask::Lease(work) => &work.runtime.bindings.session,
             ComputeTask::Partial(work) => &work.bindings.session,
@@ -41,7 +42,7 @@ impl ComputeWork {
     }
 
     /// Executes this pure-CPU work unit reusing an existing [`ExecutionCtx`].
-    pub fn execute_with(self, exec_ctx: &mut ExecutionCtx) -> VortexResult<ComputeResult> {
+    pub(super) fn execute_with(self, exec_ctx: &mut ExecutionCtx) -> VortexResult<Computed> {
         let ComputeWorkInner {
             runtime,
             mut state,
@@ -52,7 +53,7 @@ impl ComputeWork {
             ComputeTask::Partial(work) => return work.execute(self.row_start, exec_ctx),
         };
 
-        let grant = state.lease.lease_evidence.grant.clone();
+        let grant = state.lease.lease_evidence.resources.file.clone();
         let outcome = match kind {
             ComputeKind::FilterStep {
                 order,
@@ -85,15 +86,13 @@ impl ComputeWork {
                         .is_some_and(|b| b.value() != Some(true))
                     {
                         runtime.record_conjunct_ewma(c_idx, 100, 0);
-                        let row_range = state.lease.row_range.clone();
-                        let span_guard = state.span_guard.take();
+                        let row_range = state.lease.row_range();
                         drop(bufs);
                         drop(state);
-                        return Ok(ComputeResult {
+                        return Ok(Computed {
                             grant,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 row_range,
-                                span_guard,
                                 kv_empty_filter: None,
                                 result_cache: None,
                             }),
@@ -162,7 +161,7 @@ impl ComputeWork {
                         {
                             drop(bufs);
                             drop(state);
-                            return Ok(ComputeResult {
+                            return Ok(Computed {
                                 grant,
                                 outcome: Box::new(outcome),
                             });
@@ -178,27 +177,23 @@ impl ComputeWork {
                             kv_filter_bitmap,
                         }
                     } else {
-                        let row_range = state.lease.row_range.clone();
-                        let span_guard = state.span_guard.take();
+                        let row_range = state.lease.row_range();
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
                         drop(state);
                         ComputeOutcome::Pruned {
                             row_range,
-                            span_guard,
                             kv_empty_filter: kv_store_meta,
                             result_cache,
                         }
                     }
                 } else {
-                    let row_range = state.lease.row_range.clone();
-                    let span_guard = state.span_guard.take();
+                    let row_range = state.lease.row_range();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Pruned {
                         row_range,
-                        span_guard,
                         kv_empty_filter: kv_store_meta,
                         result_cache,
                     }
@@ -221,7 +216,7 @@ impl ComputeWork {
                 let values_key = DictValuesKey::from_values_plan(&values_plan);
                 let cached_hit = runtime
                     .bindings
-                    .dict_filter_cache
+                    .dictionaries
                     .get(&(share_id, values_key.clone(), c_idx), gen_before);
                 let cached = if let Some(hit) = cached_hit {
                     hit
@@ -247,11 +242,10 @@ impl ComputeWork {
                         val_mask,
                         dyn_gen: gen_before,
                     };
-                    runtime.bindings.dict_filter_cache.insert(
-                        (share_id, values_key, c_idx),
-                        gen_before,
-                        cached.clone(),
-                    );
+                    runtime
+                        .bindings
+                        .dictionaries
+                        .insert((share_id, values_key, c_idx), cached.clone());
                     cached
                 };
                 if matches!(cached.val_mask, Mask::Values(_))
@@ -331,12 +325,12 @@ impl ComputeWork {
                                 {
                                     drop(bufs);
                                     drop(state);
-                                    return Ok(ComputeResult {
+                                    return Ok(Computed {
                                         grant,
                                         outcome: Box::new(outcome),
                                     });
                                 }
-                                return Ok(ComputeResult {
+                                return Ok(Computed {
                                     grant,
                                     outcome: Box::new(ComputeOutcome::FilterStep {
                                         state,
@@ -349,16 +343,14 @@ impl ComputeWork {
                                 });
                             }
                         }
-                        let row_range = state.lease.row_range.clone();
-                        let span_guard = state.span_guard.take();
+                        let row_range = state.lease.row_range();
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
                         drop(state);
-                        return Ok(ComputeResult {
+                        return Ok(Computed {
                             grant,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 row_range,
-                                span_guard,
                                 kv_empty_filter: None,
                                 result_cache,
                             }),
@@ -374,9 +366,7 @@ impl ComputeWork {
                     top_col,
                     ancestor_validities,
                     codes_plan,
-                    values_plan,
                     share_id,
-                    gen_before,
                     cached,
                     bufs,
                 }
@@ -451,7 +441,7 @@ impl ComputeWork {
                         {
                             drop(bufs);
                             drop(state);
-                            return Ok(ComputeResult {
+                            return Ok(Computed {
                                 grant,
                                 outcome: Box::new(outcome),
                             });
@@ -467,27 +457,23 @@ impl ComputeWork {
                             kv_filter_bitmap,
                         }
                     } else {
-                        let row_range = state.lease.row_range.clone();
-                        let span_guard = state.span_guard.take();
+                        let row_range = state.lease.row_range();
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
                         drop(state);
                         ComputeOutcome::Pruned {
                             row_range,
-                            span_guard,
                             kv_empty_filter: kv_store_meta,
                             result_cache,
                         }
                     }
                 } else {
-                    let row_range = state.lease.row_range.clone();
-                    let span_guard = state.span_guard.take();
+                    let row_range = state.lease.row_range();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Pruned {
                         row_range,
-                        span_guard,
                         kv_empty_filter: kv_store_meta,
                         result_cache,
                     }
@@ -547,13 +533,39 @@ impl ComputeWork {
                     kv_filter_bitmap: None,
                 }
             }
-            ComputeKind::ResolveProjectLists { masks } => {
+            ComputeKind::FilterParents { columns, target } => {
+                let mut rows = state.lease.live_rows.clone();
+                let mut parents =
+                    decode_plan_with_cols(&mut state, &runtime, &rows, &bufs, &columns, exec_ctx)?;
+                if apply_residual_filters_to_decoded(
+                    &mut state,
+                    &runtime,
+                    &mut parents,
+                    &mut rows,
+                    exec_ctx,
+                )? {
+                    state.lease.live_rows = rows;
+                    state.finish_unnest_page();
+                    ComputeOutcome::ParentsFiltered {
+                        state,
+                        target,
+                        bufs,
+                    }
+                } else {
+                    ComputeOutcome::Pruned {
+                        row_range: state.lease.row_range(),
+                        kv_empty_filter: None,
+                        result_cache: state.pending_result_cache.take(),
+                    }
+                }
+            }
+            ComputeKind::ResolveProjectLists { masks, input } => {
                 let plan = Arc::clone(&state.lease.plan);
                 let rows = state.lease.live_rows.clone();
                 let _ = resolve_ready_lists(
                     &mut state, &runtime, &plan, &rows, &masks, true, &bufs, exec_ctx,
                 )?;
-                ComputeOutcome::ProjectListsResolved { state, bufs }
+                ComputeOutcome::ProjectListsResolved { state, bufs, input }
             }
             ComputeKind::DecodeDistinctDictValues {
                 values_plan,
@@ -584,22 +596,19 @@ impl ComputeWork {
                     .into_array();
                     DecodedOutput::Project(st)
                 };
-                let row_range = state.lease.row_range.clone();
-                let span_guard = state.span_guard.take();
+                let row_range = state.lease.row_range();
                 let result_cache = state.pending_result_cache.take();
                 drop(bufs);
                 drop(state);
                 ComputeOutcome::Decoded {
                     row_range,
-                    span_guard,
                     output: decoded,
                     result_cache,
                 }
             }
             ComputeKind::DecodeLease => {
                 let decoded = execute_decode_lease(&mut state, &runtime, &bufs, exec_ctx)?;
-                let row_range = state.lease.row_range.clone();
-                let span_guard = state.span_guard.take();
+                let row_range = state.lease.row_range();
                 let result_cache = state.pending_result_cache.take();
                 // Drop `bufs` and per-lease caches immediately so `SegmentBudget` permits return
                 // right when CPU decode completes!
@@ -607,7 +616,6 @@ impl ComputeWork {
                 drop(state);
                 ComputeOutcome::Decoded {
                     row_range,
-                    span_guard,
                     output: decoded,
                     result_cache,
                 }
@@ -619,14 +627,12 @@ impl ComputeWork {
                 let offsets_plan =
                     resolve_unnest_offsets(&mut state, &runtime, &target, &spec, &bufs, exec_ctx)?;
                 if offsets_plan.raw_elem_rows.is_empty() && !offsets_plan.has_any_synth_null {
-                    let row_range = state.lease.row_range.clone();
-                    let span_guard = state.span_guard.take();
+                    let row_range = state.lease.row_range();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Decoded {
                         row_range,
-                        span_guard,
                         output: DecodedOutput::Empty,
                         result_cache,
                     }
@@ -694,27 +700,23 @@ impl ComputeWork {
                         bufs,
                     }
                 } else if let Some(next_offsets) = rem_offsets {
+                    state.pending_result_cache = None;
                     state.finish_unnest_page();
                     drop(bufs);
-                    ComputeOutcome::UnnestPageContinue {
+                    ComputeOutcome::UnnestPage {
+                        output: None,
                         state,
                         target,
                         next_offsets: *next_offsets,
                     }
                 } else {
-                    let output = flush_terminal_unnest_output(
-                        &mut state,
-                        DecodedOutput::Empty,
-                        runtime.bindings.reverse_row_count.is_some(),
-                    )?;
-                    let row_range = state.lease.row_range.clone();
-                    let span_guard = state.span_guard.take();
+                    let output = DecodedOutput::Empty;
+                    let row_range = state.lease.row_range();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Decoded {
                         row_range,
-                        span_guard,
                         output,
                         result_cache,
                     }
@@ -769,33 +771,22 @@ impl ComputeWork {
                 )?;
                 if let Some(next_offsets) = rem_offsets {
                     state.pending_result_cache = None;
-                    let next_uncompleted_parent = next_offsets.next_parent_offset(
-                        runtime.bindings.reverse_row_count.is_some(),
-                        state.lease.row_range.end - state.lease.row_range.start,
-                    );
                     state.finish_unnest_page();
                     drop(bufs);
-                    ComputeOutcome::UnnestPageDecoded {
+                    ComputeOutcome::UnnestPage {
                         state,
                         target,
                         next_offsets: *next_offsets,
-                        next_uncompleted_parent,
                         output: decoded,
                     }
                 } else {
-                    let output = flush_terminal_unnest_output(
-                        &mut state,
-                        decoded,
-                        runtime.bindings.reverse_row_count.is_some(),
-                    )?;
-                    let row_range = state.lease.row_range.clone();
-                    let span_guard = state.span_guard.take();
+                    let output = decoded.map_or(DecodedOutput::Empty, DecodedOutput::Project);
+                    let row_range = state.lease.row_range();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
                     ComputeOutcome::Decoded {
                         row_range,
-                        span_guard,
                         output,
                         result_cache,
                     }
@@ -803,47 +794,10 @@ impl ComputeWork {
             }
         };
 
-        Ok(ComputeResult {
+        Ok(Computed {
             grant,
             outcome: Box::new(outcome),
         })
-    }
-}
-
-fn flush_terminal_unnest_output(
-    state: &mut LeaseState,
-    tail: DecodedOutput,
-    reverse: bool,
-) -> VortexResult<DecodedOutput> {
-    if state.pending_unnest_subpages.is_empty() {
-        return Ok(tail);
-    }
-    let mut chunks = mem::take(&mut state.pending_unnest_subpages);
-    if let DecodedOutput::Project(arr) = tail
-        && !arr.is_empty()
-    {
-        chunks.push(arr);
-    }
-    Ok(DecodedOutput::Project(LeaseState::combine_unnest_pages(
-        chunks, reverse,
-    )?))
-}
-
-impl LeaseState {
-    /// Pages arrive in delivery order, each decoded in physical order. Restore
-    /// physical page order before the normal ordered emitter reverses rows.
-    pub(crate) fn combine_unnest_pages(
-        mut chunks: Vec<ArrayRef>,
-        reverse: bool,
-    ) -> VortexResult<ArrayRef> {
-        if chunks.len() == 1 {
-            return Ok(chunks.remove(0));
-        }
-        if reverse {
-            chunks.reverse();
-        }
-        let dtype = chunks[0].dtype().clone();
-        Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
     }
 }
 
@@ -1306,7 +1260,7 @@ fn run_sync_filter_loop(
                 crate::compile::DictPushdownEligibility::Eligible(_)
             )
             && let Some((target_path, _)) = &next_conjunct.single_path_expr
-            && let Some(cached) = runtime.bindings.dict_filter_cache.get(
+            && let Some(cached) = runtime.bindings.dictionaries.get(
                 &(*share_id, DictValuesKey::from_values_plan(values), next_c),
                 0,
             )
@@ -1531,12 +1485,10 @@ fn try_chain_decode_lease(
     }
     state.lease.live_rows = active_rows.clone();
     let decoded = execute_decode_lease(state, runtime, bufs, exec_ctx)?;
-    let row_range = state.lease.row_range.clone();
-    let span_guard = state.span_guard.take();
+    let row_range = state.lease.row_range();
     let result_cache = state.pending_result_cache.take();
     Ok(Some(ComputeOutcome::Decoded {
         row_range,
-        span_guard,
         output: decoded,
         result_cache,
     }))

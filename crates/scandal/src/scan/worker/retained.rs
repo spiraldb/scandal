@@ -72,19 +72,16 @@ impl Worker {
         Ok(Some(mask))
     }
 
-    /// Checks whether all overlapping zones of `scout_range` are falsified by `retained_evidence`
-    /// after a mid-scan dynamic filter advance. Returns `Ok(true)` if the entire `Scout` span is
-    /// pruned (crediting `zones_pruned_dynamic` once per falsified zone starting in `scout_range`).
-    /// If any zone survives, leaves `evaluated_dyn_gens` untouched so `start_lease` narrows
-    /// `Lease::live_rows` to the exact surviving zones.
-    pub(super) fn is_scout_pruned_by_retained_evidence(
+    /// A whole visit can skip materialization. Partial rechecks are applied
+    /// when a selection becomes available or payload execution starts.
+    pub(super) fn fully_pruned_by_retained_evidence(
         &mut self,
-        scout_range: &Range<u64>,
+        physical: &Range<u64>,
         retained_evidence: &RegionContext,
     ) -> VortexResult<bool> {
         if !self.planner.has_any_dynamic_conjunct()
             || retained_evidence.evidence.is_empty()
-            || scout_range.start >= scout_range.end
+            || physical.start >= physical.end
         {
             return Ok(false);
         }
@@ -104,7 +101,7 @@ impl Worker {
                 &ret.zones.bounds,
                 &falsified,
                 ret.zones.base_row_offset,
-                scout_range,
+                physical,
             ) && let Some(pruned_zones) = window.fully_pruned()
             {
                 if pruned_zones > 0 {

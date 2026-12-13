@@ -38,14 +38,13 @@ use crate::io::{
     ObjectSpec, PhysicalRead, Priority, ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
 };
 use crate::kernel::CoalesceConfig;
-use crate::morsel::CanonicalSlots;
 use crate::plan::ListMapping;
 use crate::plan::{
     AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx,
     EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable,
-    IndexEvidence, IoCx, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers,
-    RowSet, ScalarFnExprExt, ScalarFnVTable, ScanQuery, SeekGranularity, ShareId,
+    IndexEvidence, IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan,
+    ReadBuffers, RowSet, ScalarFnExprExt, ScalarFnVTable, ScanQuery, SeekGranularity, ShareId,
     UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneSelection, and, cast, col, dynamic, eq,
     get_item, gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
@@ -435,6 +434,10 @@ struct EphemeralDictLazyNode {
 }
 
 impl LazyNode for EphemeralDictLazyNode {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }
@@ -547,10 +550,10 @@ fn ephemeral_lazy_dicts_with_colliding_share_id_never_aba_and_bound_cache_size()
         .collect();
     assert_eq!(got, expected);
     assert!(
-        worker.bindings.dict_filter_cache.len()
+        worker.shared.bindings.dictionaries.len()
             <= super::super::compute::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES,
         "dict_filter_cache len ({}) exceeded MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES ({})",
-        worker.bindings.dict_filter_cache.len(),
+        worker.shared.bindings.dictionaries.len(),
         super::super::compute::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES,
     );
     Ok(())
@@ -564,6 +567,10 @@ struct IoBlockingLazy {
 }
 
 impl LazyNode for IoBlockingLazy {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+
     fn row_count(&self) -> u64 {
         0
     }
@@ -1083,6 +1090,10 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
     }
 
     impl LazyNode for LazyFile {
+        fn layout(&self) -> LazyLayout<'_> {
+            LazyLayout::Opaque
+        }
+
         fn row_count(&self) -> u64 {
             0
         }
@@ -2092,12 +2103,10 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
     assert!(!bp.should_canonicalize_dict_field(FieldId(1)));
     assert!(bp.should_canonicalize_dict_field(FieldId(0)));
 
-    let canonical_slots = Arc::new(CanonicalSlots::new());
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan =
         Scan::builder_with_scheduler(root_plan, ScanSpec::new(bp), sched, OrderMode::RowOrdered)?
             .with_session(session.clone())
-            .with_canonical_slots(Arc::clone(&canonical_slots))
             .start();
 
     let mut worker = scan.worker();
@@ -2106,6 +2115,10 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
     loop {
         match worker.step()? {
             Progress::Batch(b) => {
+                if got_lens.is_empty() {
+                    assert_eq!(worker.shared.bindings.dictionaries.values.len(), 0);
+                    assert_eq!(worker.shared.bindings.dictionaries.values.eval_len(), 1);
+                }
                 let st = b.as_::<vortex_array::arrays::Struct>();
                 let len_col = st.unmasked_field(1);
                 assert!(
@@ -2121,17 +2134,8 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
         }
     }
 
+    assert!(worker.shared.bindings.dictionaries.values.is_empty());
     assert_eq!(got_lens, expected_lens);
-    assert_eq!(
-        canonical_slots.len(),
-        0,
-        "Dict::values must NOT be canonicalized into VarBinView when only byte_length is projected!"
-    );
-    assert_eq!(
-        canonical_slots.eval_len(),
-        1,
-        "Evaluated inner(values) must be cached once in CanonicalSlots across all 8 morsels!"
-    );
     assert_eq!(
         byte_len_calls.load(Ordering::Relaxed),
         1,
@@ -2240,6 +2244,7 @@ impl DynamicExpressionSource for EvolvingDynamicSource {
         let mode = *self.mode.lock();
         let expr = match mode {
             0 => lit(true),
+            3 => crate::plan::list_contains(get_item("0", root()), lit(3_i64)),
             1 => and(
                 gt_eq(get_item("0", root()), lit(200_i64)),
                 lt_eq(get_item("0", root()), lit(299_i64)),
@@ -2300,6 +2305,10 @@ struct QueryRecordingLazyFile {
 }
 
 impl LazyNode for QueryRecordingLazyFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+
     fn has_exact_row_count(&self) -> bool {
         self.inner.has_exact_row_count()
     }
@@ -3944,10 +3953,8 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     }
     assert_eq!(all_v, vec![20, 30, 40, 50, 6, 7, 8, 9, 10]);
 
-    // 4. `RowOrdered` + `with_row_limit(6)` + `with_chunking(Chunking::Aligned { max_rows: 4 })`:
-    //    `OrderBuffer::pop_next` marks `is_done() == true` when popping the 9-row span with
-    //    `row_limit_take == 6`, and `Worker::poll` MUST drain BOTH `[4, 2]` chunks from
-    //    `ready_batches` before returning `Step::Done`!
+    // LIMIT spans two slices. Retiring the first worker must leave the
+    // second slice at the shared head for its successor.
     let lim_chunked_scan = Scan::builder(build_concat(), ScanSpec::new(bp), OrderMode::RowOrdered)?
         .with_row_limit(6)
         .with_chunking(Chunking::Aligned { max_rows: 4 })
@@ -4421,15 +4428,22 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
     let url_fp = FieldPath::from_name("a").push("b").push("url");
     assert!(!bp.should_canonicalize_dict_path(&url_fp));
 
-    let canonical_slots = Arc::new(CanonicalSlots::new());
     let scan = Scan::builder(concat_plan, ScanSpec::new(bp), OrderMode::RowOrdered)?
         .with_session(session.clone())
-        .with_canonical_slots(Arc::clone(&canonical_slots))
         .start();
-    let (batches, _) = collect_all_batches(&scan)?;
+    let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut got_lens = Vec::new();
-    for b in batches {
+    loop {
+        let b = match worker.step()? {
+            Progress::Batch(batch) => batch,
+            Progress::Yield | Progress::Blocked(_) => continue,
+            Progress::Done => break,
+        };
+        if got_lens.is_empty() {
+            assert_eq!(worker.shared.bindings.dictionaries.values.len(), 0);
+            assert_eq!(worker.shared.bindings.dictionaries.values.eval_len(), 1);
+        }
         let st = b.as_::<vortex_array::arrays::Struct>();
         let len_col = st.unmasked_field(1);
         assert!(
@@ -4452,8 +4466,6 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
         "slot_for_path col_cache must reuse filtered DictArray in Project without re-decoding codes!"
     );
     assert_eq!(unused_decodes.load(Ordering::Relaxed), 0);
-    assert_eq!(canonical_slots.len(), 0);
-    assert_eq!(canonical_slots.eval_len(), 1);
     assert_eq!(byte_len_calls.load(Ordering::Relaxed), 1);
 
     // Part B: Nullable enclosing struct `a` (`validity = [true, false, true, false]`) where
@@ -5492,6 +5504,81 @@ struct SynthesizingListAndNestedTable {
     nested_arr: ArrayRef,
 }
 
+#[test]
+fn empty_root_selection_in_filter_still_evaluates_on_a_struct() -> VortexResult<()> {
+    let packed = StructArray::try_new(
+        FieldNames::from(["id"]),
+        vec![PrimitiveArray::from_iter([11_i64, 22]).into_array()],
+        2,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let (plan, _, _, _) = TrackingLeaf::new(packed);
+    let empty = crate::plan::select(FieldNames::empty(), root());
+    let filter = crate::plan::is_not_null(empty.clone()).bind(plan.dtype())?;
+    let bp = Blueprint::compile_project(Some(filter), empty.bind(plan.dtype())?);
+    let scan = Scan::open(plan, ScanSpec::new(Arc::new(bp)), OrderMode::RowOrdered)?;
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    let (mut batches, _) = collect_all_batches(&scan)?;
+    assert_eq!(batches.len(), 1);
+    let st = batches.remove(0).execute::<StructArray>(&mut ctx)?;
+    assert_eq!(st.len(), 2);
+    assert_eq!(st.iter_unmasked_fields().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn empty_projection_keeps_root_validity_across_physical_layouts() -> VortexResult<()> {
+    let packed = StructArray::try_new(
+        FieldNames::from(["id"]),
+        vec![PrimitiveArray::from_iter([10_i64, 20]).into_array()],
+        2,
+        Validity::from_iter([false, true]),
+    )?
+    .into_array();
+    for plan in [
+        Arc::new(Plan::Nested(Arc::new(FreshNestedNode(packed.clone())))),
+        TrackingLeaf::new(packed.clone()).0,
+    ] {
+        for filter in [Some(eq(lit(1_i32), lit(1_i32)).bind(plan.dtype())?), None] {
+            let bp = Blueprint::compile_masks(plan.dtype(), filter, &[])?;
+            let scan = Scan::open(
+                plan.clone(),
+                ScanSpec::new(Arc::new(bp)),
+                OrderMode::RowOrdered,
+            )?;
+            let mut ctx = ExecutionCtx::new(scan.session().clone());
+            let (mut batches, _) = collect_all_batches(&scan)?;
+            assert_eq!(batches.len(), 1);
+            let st = batches.remove(0).execute::<StructArray>(&mut ctx)?;
+            assert_eq!(st.len(), 2);
+            assert_eq!(st.iter_unmasked_fields().count(), 0);
+            let valid = st.struct_validity().execute_mask(st.len(), &mut ctx)?;
+            assert!(!valid.value(0));
+            assert!(valid.value(1));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_mask_on_a_scalar_is_a_root_projection() -> VortexResult<()> {
+    let (plan, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([17_i64, 23]).into_array());
+    let bp = Blueprint::compile_masks(plan.dtype(), None, &[])?;
+    let scan = Scan::open(plan, ScanSpec::new(Arc::new(bp)), OrderMode::RowOrdered)?;
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    let (mut batches, _) = collect_all_batches(&scan)?;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches
+            .remove(0)
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
+        &[17, 23]
+    );
+    Ok(())
+}
+
 #[derive(Debug)]
 struct FreshNestedNode(ArrayRef);
 
@@ -5778,9 +5865,16 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
             false,
             vec![9, 8, 4, 3, 2, 1, 0],
         ),
-        // A nested predicate may need residual evaluation on a later generation.
-        // The entire parent batch is already decoded before its first chunk leaves.
-        (OrderMode::RowOrdered, 5, [250, 400], true, (0..7).collect()),
+        // A residual on an unrelated nested field must preserve the list cursor.
+        (OrderMode::RowOrdered, 5, [250, 400], true, (0..5).collect()),
+        (
+            OrderMode::Reverse,
+            5,
+            [400, 250],
+            true,
+            (5..10).rev().collect(),
+        ),
+        (OrderMode::RowOrdered, 5, [400, 250], true, vec![0, 1, 5, 6]),
     ] {
         let end = if split == 2 {
             4
@@ -6000,13 +6094,12 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
         None,
         Emit::Project(root().bind(&dt)?),
     ));
-    let shared_slots = Arc::new(CanonicalSlots::new());
-    let scan = Scan::builder(plan, ScanSpec::new(bp), OrderMode::RowOrdered)?
-        .with_canonical_slots(Arc::clone(&shared_slots))
-        .start();
+    let scan = Scan::builder(plan, ScanSpec::new(bp), OrderMode::RowOrdered)?.start();
     let mut w = scan.worker();
 
-    // Populate dict_filter_cache & canonical_slots on chunk 0:
+    let bindings = Arc::clone(&w.shared.bindings);
+    let shared_slots = &bindings.dictionaries.values;
+    // Populate dictionary values on chunk 0:
     let _first = loop {
         match w.poll()? {
             Step::Batch(b) => break b,
@@ -6022,10 +6115,18 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
     };
     assert!(!shared_slots.is_empty());
 
+    let Step::Compute(held) = w.poll()? else {
+        panic!("expected outstanding projection")
+    };
     // `Scan::cancel()` MUST immediately purge `OrderBuffer`, `canonical_slots`, `dict_filter_cache`, and `io_scope`!
     scan.cancel();
     assert!(scan.is_cancelled());
     assert!(shared_slots.is_empty());
+    assert!(w.complete(held.execute()?)?.is_none());
+    assert!(
+        shared_slots.is_empty(),
+        "late decode repopulated closed cache"
+    );
     assert!(matches!(w.poll()?, Step::Done));
     Ok(())
 }
@@ -6482,9 +6583,11 @@ fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexRes
 mod aggregate_order;
 mod boundaries;
 mod deferred;
+mod offload;
 mod partitions;
 mod preclaim;
 mod ranked;
+mod retirement;
 
 mod list_access;
 mod pruned_pages;

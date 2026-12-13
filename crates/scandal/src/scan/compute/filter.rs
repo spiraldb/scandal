@@ -427,7 +427,7 @@ pub(crate) fn apply_dict_codes_filter(
                 && !values_arr.is_canonical()
                 && !CanonicalSlots::should_sparse_take(surv, values_arr.len())
             {
-                values_arr = runtime.bindings.canonical_slots.get_or_insert_with(
+                values_arr = runtime.bindings.dictionaries.values.get_or_insert_with(
                     share_id,
                     &values_arr,
                     |v| {
@@ -461,7 +461,7 @@ pub(crate) fn apply_dict_codes_filter(
             && !values_arr.is_canonical()
             && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())
         {
-            values_arr = runtime.bindings.canonical_slots.get_or_insert_with(
+            values_arr = runtime.bindings.dictionaries.values.get_or_insert_with(
                 share_id,
                 &values_arr,
                 |v| {
@@ -481,7 +481,7 @@ pub(crate) fn apply_dict_codes_filter(
 }
 
 pub(crate) fn apply_residual_filters_to_decoded(
-    state: &LeaseState,
+    state: &mut LeaseState,
     runtime: &LeaseRuntime,
     decoded: &mut ArrayRef,
     live_rows: &mut RowSet,
@@ -521,6 +521,14 @@ pub(crate) fn apply_residual_filters_to_decoded(
             .checked_div(len)
             .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
         runtime.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
+        if let Some(proof) = state.satisfaction.get_mut(c_idx) {
+            *proof = ConjunctSatisfaction::satisfied_for(
+                runtime
+                    .conjunct_dyn_gens
+                    .as_ref()
+                    .and_then(|g| g.get(c_idx).copied().flatten()),
+            );
+        }
         if surv == 0 {
             return Ok(false);
         }

@@ -428,6 +428,14 @@ fn checked_sum_finishes_both_lazy_siblings_before_resident_suffix() -> VortexRes
     panic!("nested checked sum failed to finish")
 }
 
+#[derive(Default)]
+struct FoldWake(std::sync::atomic::AtomicBool);
+impl std::task::Wake for FoldWake {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[test]
 fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
     let scan = checked_sum_scan(vec![singleton(i64::MAX), singleton(1), singleton(-1)]);
@@ -436,11 +444,27 @@ fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
     let Step::Compute(first) = owner.poll()? else {
         panic!("expected resident prefix computation");
     };
+    for _ in 0..8 {
+        let mut idle = scan.worker();
+        let Step::Blocked(wait) = idle.poll()? else {
+            panic!("checked fold already owned")
+        };
+        let host = Arc::new(FoldWake::default());
+        assert!(!wait.register(host.clone().into()));
+        drop(idle);
+        assert_eq!(
+            Arc::strong_count(&host),
+            1,
+            "retired peer retained its host"
+        );
+    }
     // Reducing [1, -1] separately would yield zero and hide MAX + 1.
     assert!(matches!(owner.poll()?, Step::Blocked(_)));
     let Step::Blocked(turnover) = peer.poll()? else {
         panic!("peer overtook outstanding checked sum")
     };
+    let host = Arc::new(FoldWake::default());
+    assert!(!turnover.register(host.clone().into()));
     assert!(owner.complete(first.execute()?)?.is_none());
     assert!(
         !turnover.has_advanced(),
@@ -448,6 +472,7 @@ fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
     );
     assert_sum_overflow(finish_pair(owner, peer, false));
     assert!(turnover.has_advanced());
+    assert!(host.0.load(std::sync::atomic::Ordering::Acquire));
     Ok(())
 }
 
@@ -473,8 +498,79 @@ fn checked_sum_handoff_preserves_prior_prefix() -> VortexResult<()> {
     panic!("replacement worker failed to finish")
 }
 
+#[derive(Debug)]
+struct Manifest(Arc<Plan>, bool);
+impl LazyNode for Manifest {
+    fn layout(&self) -> LazyLayout<'_> {
+        if self.1 {
+            LazyLayout::ResidentDirectory(&self.0)
+        } else {
+            LazyLayout::Directory
+        }
+    }
+    fn dtype(&self) -> &DType {
+        self.0.dtype()
+    }
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+    fn row_count(&self) -> u64 {
+        self.0.row_count()
+    }
+    fn expand<'a>(
+        &'a self,
+        _: &'a ScanRequest,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        ready(Ok(self.0.clone())).boxed()
+    }
+}
+
 #[test]
-fn checked_sum_releases_manifest_grant_before_nested_files() -> VortexResult<()> {
+fn nested_directory_cannot_revoke_an_opaque_parent_grant() -> VortexResult<()> {
+    for resident in [true, false] {
+        let opaque = |inner: Arc<Plan>| {
+            Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
+                dtype: inner.dtype().clone(),
+                inner,
+                recorded_filters: Arc::default(),
+            })))
+        };
+        let dtype = singleton(7).dtype().clone();
+        let prefix = Plan::from_partitions(
+            dtype.clone(),
+            vec![opaque(singleton(11)), opaque(singleton(22))],
+        );
+        let directory = Arc::new(Plan::Lazy(Arc::new(Manifest(prefix, resident))));
+        let input = opaque(Plan::from_partitions(
+            dtype.clone(),
+            vec![directory, singleton(33)],
+        ));
+        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        let scan = Scan::builder(input, spec, OrderMode::RowOrdered)?
+            .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+            .start();
+        let mut worker = scan.worker();
+        let mut values = Vec::new();
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        for _ in 0..32 {
+            match worker.step()? {
+                Progress::Done => break,
+                Progress::Batch(batch) => values.extend_from_slice(
+                    batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+                ),
+                Progress::Yield | Progress::Blocked(_) => {}
+            }
+        }
+        assert_eq!(values, [11, 22, 33]);
+        assert_eq!(scan.admission().active_file_count, 0);
+        assert_eq!(scan.admission().peak_file_count, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn checked_sum_inherits_one_grant_through_nested_files() -> VortexResult<()> {
     let lazy = |inner: Arc<Plan>| {
         Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
             dtype: inner.dtype().clone(),
@@ -488,8 +584,8 @@ fn checked_sum_releases_manifest_grant_before_nested_files() -> VortexResult<()>
         dtype.clone(),
         vec![lazy(singleton(i64::MAX)), lazy(singleton(1))],
     );
-    // Neither direct child needs a grant. Retaining the manifest grant until
-    // the suffix is claimed would prevent the prefix from ever opening a file.
+    // An intermediate directory cannot release the opaque parent's grant.
+    let prefix = Arc::new(Plan::Lazy(Arc::new(Manifest(prefix, false))));
     let manifest = lazy(Plan::from_partitions(dtype.clone(), vec![prefix, suffix]));
     let sum = AggRequest::root(dtype, SumV2.bind(NumericalAggregateOpts::default()));
     let query = Blueprint::compile_aggregates(None, vec![sum]);
@@ -553,10 +649,12 @@ fn abandoned_compute_cannot_publish_a_truncated_sum() -> VortexResult<()> {
         .chain([checked_sum_scan(vec![singleton(1), singleton(2)])])
     {
         let mut owner = scan.worker();
-        assert!(matches!(owner.poll()?, Step::Compute(_)));
-        drop(owner);
-        assert!(scan.has_unclaimed_work());
-        assert!(scan.unclaimed_work() >= 1);
+        let Step::Compute(work) = owner.poll()? else {
+            panic!("missing computation")
+        };
+        drop(work);
+        assert!(scan.is_cancelled());
+        assert!(owner.poll().is_err());
         assert!(scan.worker().poll().is_err());
         assert!(scan.is_cancelled());
         assert!(!scan.has_unclaimed_work());
@@ -593,11 +691,7 @@ fn final_prefix_remains_available_until_collected() -> VortexResult<()> {
 
 struct RejectCompute;
 impl crate::scan::WorkerExecutor for RejectCompute {
-    fn execute_compute(
-        &mut self,
-        _: crate::scan::ComputeWork,
-        _: &mut ExecutionCtx,
-    ) -> VortexResult<crate::scan::ComputeResult> {
+    fn before_compute(&mut self) -> VortexResult<()> {
         vortex_error::vortex_bail!("injected host failure")
     }
 }

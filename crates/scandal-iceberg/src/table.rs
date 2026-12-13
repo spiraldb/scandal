@@ -5,7 +5,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use scandal::format::{PlanPart, ScanRequest, ZoneAnswers, ZoneGrain};
-use scandal::plan::{AggRequest, FieldId, IoCx, LazyNode, Plan};
+use scandal::plan::{AggRequest, FieldId, IoCx, LazyLayout, LazyNode, Plan};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
@@ -71,8 +71,8 @@ impl IcebergTable {
 }
 
 impl LazyNode for IcebergTable {
-    fn file_layout(&self) -> Option<&Arc<Plan>> {
-        Some(&self.files)
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::ResidentDirectory(&self.files)
     }
 
     fn has_exact_row_count(&self) -> bool {

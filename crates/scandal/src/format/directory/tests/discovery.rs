@@ -12,7 +12,7 @@ use super::{CountKept, int};
 use crate::compile::Blueprint;
 use crate::format::{Directory, FileFormat, ScanNeeds, ScanRequest, ScanSpec};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
-use crate::plan::{FieldId, IoCx, LazyNode, Plan, RowSet, col, eq, lit};
+use crate::plan::{FieldId, IoCx, LazyLayout, LazyNode, Plan, RowSet, col, eq, lit};
 use crate::split::ResolvedDeleteSource;
 
 #[derive(Debug)]
@@ -43,6 +43,10 @@ struct Footer {
 }
 
 impl LazyNode for Footer {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+
     fn is_reusable_metadata(&self) -> bool {
         true
     }
@@ -111,14 +115,15 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
     let kept = Arc::new(CountKept::default());
-    let opened = node
-        .discovery()
-        .expect("deferred file")
+    let crate::plan::LazyLayout::Descriptor(descriptor) = node.layout() else {
+        panic!("deferred file")
+    };
+    let opened = descriptor
         .open(Some(kept.as_ref()), &mut io)
         .now_or_never()
         .expect("resident footer")?;
     assert_eq!(footer.expansions.load(Ordering::Relaxed), 0);
-    assert!(opened.discovery().is_none());
+    assert!(matches!(opened.layout(), crate::plan::LazyLayout::Opaque));
     assert_eq!(opened.dtype(), &table);
     let filter = eq(col("a"), lit(8_i64)).bind(&table)?;
     let request = ScanSpec::new(Arc::new(Blueprint::project_all(&table, Some(filter)))).with_needs(

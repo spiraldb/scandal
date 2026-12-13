@@ -109,6 +109,18 @@ impl Admission {
         }
     }
 
+    /// A worker can inherit later pending reads while the earliest
+    /// continuation is ready. Only that head may cross a closed window.
+    pub fn pioneer(demand: RegionDemand, stop: AdmissionStop) -> Self {
+        debug_assert!(demand.prefix);
+        Self {
+            demand,
+            payload: Err(stop),
+            allow_file: false,
+            lazy_capacity: false,
+        }
+    }
+
     pub fn fallback(self) -> AdmissionStop {
         self.payload.err().unwrap_or(AdmissionStop::NoCandidate)
     }
@@ -128,12 +140,6 @@ impl Admission {
         }
         if source == Discovery && !self.lazy_capacity {
             return Err(AdmissionStop::FileGrant);
-        }
-        if source == OrderedPrefix
-            && self.payload == Ok(Overlap)
-            && self.demand.feedback != Feedback::None
-        {
-            return Err(AdmissionStop::AwaitFeedback);
         }
         self.payload
     }
@@ -280,7 +286,7 @@ impl RunScheduler {
         } else {
             pipeline.metadata
         };
-        if !demand.prefix && pipeline.waiting_only_for(waiting) {
+        if pipeline.waiting_only_for(waiting) {
             return Ok(Admission {
                 demand,
                 allow_file,
@@ -295,9 +301,6 @@ impl RunScheduler {
                     && retained < resources.headroom))
         {
             return Err(AdmissionStop::Memory);
-        }
-        if demand.prefix && (turn.claims != 0 || !allow_file) {
-            return Err(AdmissionStop::OrderedHead);
         }
         let payload = self.payload_window(work, demand.limited, share, cold_filter);
         if let Err(stop) = payload

@@ -11,7 +11,7 @@ use vortex_error::VortexResult;
 
 use super::SchemaProjection;
 use crate::format::{ScanRequest, ZoneAnswers, ZoneGrain};
-use crate::plan::{AggRequest, FieldId, IoCx, LazyNode, Plan};
+use crate::plan::{AggRequest, FieldId, IoCx, LazyLayout, LazyNode, Plan};
 
 /// A changed schema preserves positions. Only unchanged columns can also
 /// retain physical facts, and only after translating the table ordinal.
@@ -53,6 +53,10 @@ impl SchemaProjection {
 }
 
 impl LazyNode for ProjectedNode {
+    fn layout(&self) -> LazyLayout<'_> {
+        self.input.layout().wrapped()
+    }
+
     fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
         self.input.summarize(&self.projection.rebind(request)?)
     }
@@ -81,10 +85,6 @@ impl LazyNode for ProjectedNode {
             .map(|r| AggRequest::top_field(self.input.dtype(), source, r.func.clone()).ok())
             .collect::<Option<Vec<_>>>()?;
         self.input.zone_aggregates(&rebound, grain)
-    }
-
-    fn is_unopened_file(&self) -> bool {
-        self.input.is_unopened_file()
     }
 
     fn is_reusable_metadata(&self) -> bool {

@@ -4,30 +4,30 @@ use super::*;
 use crate::scan::planner::fields::{FieldDemand, Projection};
 
 impl Worker {
-    // A later generation may require residual filtering on decoded parents.
-    // Array-level UNNEST cannot resume a partly emitted physical list, so use
-    // the array path from the outset for these dynamic parent predicates.
-    fn needs_nested_parent_decode(&self, plan: &Plan) -> bool {
-        self.planner.has_any_dynamic_conjunct()
-            && self
-                .planner
-                .request
-                .blueprint()
-                .conjuncts
-                .iter()
-                .zip(self.planner.updates.iter())
-                .any(|(conj, updates)| {
-                    updates.is_some()
-                        && ReadGoal::Collect
-                            .needs_stage(plan, &masks_for_plan(plan, &conj.filter_cols))
-                })
-    }
-
     pub(super) fn start_project_phase(
         &mut self,
         mut state: LeaseState,
         bufs: &ReadBuffers,
     ) -> VortexResult<()> {
+        if let Some((target, parents)) = FieldDemand::physical_list(
+            self.planner.request.blueprint(),
+            &state.lease.plan,
+            self.planner.residuals(&state.satisfaction),
+        )? {
+            if let Some(columns) = parents {
+                self.ensure_satisfaction_len(&mut state.satisfaction);
+                return self.project_columns(
+                    state,
+                    ProjectInput::Parents {
+                        columns,
+                        target: Box::new(target),
+                    },
+                    bufs,
+                    true,
+                );
+            }
+            return self.start_unnest_offsets_phase(state, target, bufs);
+        }
         let FieldDemand {
             columns: mut needed_cols,
             projection,
@@ -40,7 +40,6 @@ impl Worker {
         {
             let residual = projection == Projection::Decode;
             if self.plan_aggregate_inputs(&mut state, residual)? {
-                let _ = state.span_guard.take();
                 return Ok(());
             }
             if let Some(inputs) = &mut state.aggregate_inputs {
@@ -62,7 +61,7 @@ impl Worker {
             return Ok(());
         }
         match projection {
-            Projection::RowsOnly | Projection::FoldAggregates => {}
+            Projection::Decode | Projection::RowsOnly | Projection::FoldAggregates => {}
             Projection::FoldGroups => {
                 if self.try_fold_struct_indexed_group_by(&mut state)? {
                     return Ok(());
@@ -80,50 +79,20 @@ impl Worker {
                     );
                 }
             }
-            Projection::Unnest => {
-                if !self.needs_nested_parent_decode(&state.lease.plan)
-                    && let Some(spec) = self.planner.request.blueprint().unnest_spec()
-                    && let Some(target) = super::unnest::try_resolve_unnest_list_target(
-                        &state.lease.plan,
-                        &spec.list_path,
-                    )?
-                {
-                    return self.start_unnest_offsets_phase(state, target, bufs);
-                }
-            }
-            Projection::Decode => {}
         }
 
-        self.project_columns(state, needed_cols, bufs, true)
+        self.project_columns(state, ProjectInput::Output(needed_cols), bufs, true)
     }
 
-    pub(super) fn finish_project_io(
+    pub(super) fn project_columns(
         &mut self,
         state: LeaseState,
+        input: ProjectInput,
         bufs: &ReadBuffers,
         check_missing_reads: bool,
     ) -> VortexResult<()> {
-        let needed_cols = match &state.aggregate_inputs {
-            Some(inputs) => inputs.columns.clone(),
-            None => {
-                FieldDemand::choose(
-                    self.planner.request.blueprint(),
-                    self.planner.residuals(&state.satisfaction),
-                )
-                .columns
-            }
-        };
-        self.project_columns(state, needed_cols, bufs, check_missing_reads)
-    }
-
-    fn project_columns(
-        &mut self,
-        state: LeaseState,
-        needed_cols: ColMask,
-        bufs: &ReadBuffers,
-        check_missing_reads: bool,
-    ) -> VortexResult<()> {
-        let masks = masks_for_plan(&state.lease.plan, &needed_cols);
+        let needed_cols = input.columns();
+        let masks = masks_for_plan(&state.lease.plan, needed_cols);
         if state.has_ready_unresolved_lists(
             self.planner.request.blueprint(),
             &state.lease.plan,
@@ -133,12 +102,12 @@ impl Worker {
             bufs,
         )? {
             let est_bytes = bufs.total_bytes();
-            let work = ComputeWork::new(
+            let work = ReadyCompute::new(
                 true,
                 self.lease_runtime(),
                 state,
                 bufs.clone(),
-                ComputeKind::ResolveProjectLists { masks },
+                ComputeKind::ResolveProjectLists { masks, input },
             );
             self.push_ready_compute(work, est_bytes);
             return Ok(());
@@ -167,22 +136,22 @@ impl Worker {
                     bp,
                     &state.lease.plan,
                     &state.lease.live_rows,
-                    &needed_cols,
+                    needed_cols,
                     &mut reqs,
                 )?;
             }
             if !reqs.is_empty() {
                 let (carried, mut missing) = bufs.prepare_reads(reqs);
                 if missing.is_empty() {
-                    return self.finish_project_io(state, &carried, false);
+                    return self.project_columns(state, input, &carried, false);
                 }
                 self.maybe_append_speculative_list_reads(
                     &state,
-                    &needed_cols,
+                    needed_cols,
                     &carried,
                     &mut missing,
                 );
-                return self.submit_io(state, LeasePhase::Project, missing, carried);
+                return self.submit_io(state, LeasePhase::Project(input), missing, carried);
             }
         }
 
@@ -196,9 +165,23 @@ impl Worker {
             &mut uncached_nested,
         )?;
         if !uncached_nested.is_empty() {
-            return self.submit_nested(state, bufs, uncached_nested, LeasePhase::Project);
+            return self.submit_nested(state, bufs, uncached_nested, LeasePhase::Project(input));
         }
-        self.queue_decode(state, bufs.clone(), ComputeKind::DecodeLease);
+        match input {
+            ProjectInput::Output(_) => {
+                self.queue_decode(state, bufs.clone(), ComputeKind::DecodeLease)
+            }
+            ProjectInput::Parents { columns, target } => {
+                let work = ReadyCompute::new(
+                    true,
+                    self.lease_runtime(),
+                    state,
+                    bufs.clone(),
+                    ComputeKind::FilterParents { columns, target },
+                );
+                self.push_ready_compute(work, bufs.total_bytes());
+            }
+        }
         Ok(())
     }
 

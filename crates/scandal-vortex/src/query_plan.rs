@@ -21,7 +21,7 @@ use scandal::io::{
 use scandal::kernel::RowSet;
 use scandal::plan::{
     AggRequest, DeleteSource, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx,
-    LazyNode, Plan, ScanQuery, ValueBound, ZoneSelection,
+    LazyLayout, LazyNode, Plan, ScanQuery, ValueBound, ZoneSelection,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -724,6 +724,10 @@ impl VortexLazyTableFile {
 }
 
 impl LazyNode for VortexLazyTableFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+
     fn has_exact_row_count(&self) -> bool {
         self.known_row_count.is_some()
     }

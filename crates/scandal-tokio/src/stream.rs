@@ -14,9 +14,7 @@ use std::time::{Duration, Instant};
 use crate::lease::StreamLease;
 use futures::Stream;
 use scandal::host::HostScanTelemetry;
-use scandal::scan::{
-    ComputeResult, ComputeWork, DriveStep, OrderMode, Scan, ScanAdmission, Worker, WorkerExecutor,
-};
+use scandal::scan::{DriveStep, OrderMode, Scan, ScanAdmission, Worker, WorkerExecutor};
 use scandal::sync::WaitRegistration;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::DType;
@@ -261,13 +259,9 @@ impl WorkerExecutor for PumpExecutor<'_> {
         *self.remaining
     }
 
-    fn execute_compute(
-        &mut self,
-        work: ComputeWork,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ComputeResult> {
+    fn before_compute(&mut self) -> VortexResult<()> {
         *self.remaining -= 1;
-        work.execute_with(exec_ctx)
+        Ok(())
     }
 
     #[inline]

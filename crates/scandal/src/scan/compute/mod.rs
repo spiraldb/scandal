@@ -7,6 +7,9 @@
 
 mod decode;
 mod execute;
+mod issued;
+pub(super) use issued::Issuer;
+pub use issued::{ComputeResult, ComputeWork};
 mod fields;
 mod filter;
 mod lease_state;
@@ -26,20 +29,18 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, FieldPath};
-use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::compile::Blueprint;
-use crate::morsel::{CanonicalSlots, ConjunctEwmaTable};
-use crate::plan::{
-    ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, RowSpan, ShareId,
-};
-use crate::scan::driver::DeliveryBatch;
-use crate::sync::{SpanGuard, Waiter};
+use crate::morsel::ConjunctEwmaTable;
+use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId};
+use crate::sync::Waiter;
 
 use super::frontier::Lease;
+use super::planner::fields::ProjectInput;
 use super::planner::fold::AggregateInputs;
 use super::unnest::{UnnestFinalPlan, UnnestListTarget, UnnestOffsetsPlan};
 
@@ -53,8 +54,8 @@ pub(crate) use self::filter::{
 #[cfg(test)]
 pub(crate) use self::lease_state::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES;
 pub(crate) use self::lease_state::{
-    CachedDictFilter, DictValuesKey, LeaseState, NestedCacheKey, PendingNestedNode,
-    PendingResultCacheMeta, PlanPath, PlanStep, ShardedDictFilterCache, SharedDictFilterCache,
+    CachedDictFilter, DictValuesKey, DictionaryCache, LeaseState, NestedCacheKey,
+    PendingNestedNode, PendingResultCacheMeta, PlanPath, PlanStep,
 };
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
 pub(crate) use self::project::{
@@ -105,7 +106,8 @@ pub enum DriveStep {
 
 /// Minimal host execution hooks for [`super::Worker::drive`].
 ///
-/// Hosts can bound a turn, submit I/O, or offload [`ComputeWork`] onto a custom CPU/GPU pool.
+/// Hosts can bound a turn or submit I/O. Use [`super::Worker::poll`] and
+/// [`super::Worker::complete`] directly to offload work to a compute pool.
 pub trait WorkerExecutor {
     /// Maximum compute units in one drive call. Dedicated threads can run until
     /// output or a dependency returns control. Cooperative hosts use a finite budget.
@@ -118,13 +120,9 @@ pub trait WorkerExecutor {
     /// is emitted with formable lookahead reads staged.
     fn kick_io(&mut self) {}
 
-    /// Runs a pure-CPU [`ComputeWork`] unit. Defaults to inline execution reusing `exec_ctx`.
-    fn execute_compute(
-        &mut self,
-        work: ComputeWork,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ComputeResult> {
-        work.execute_with(exec_ctx)
+    /// Charge the next inline computation against the host's turn budget.
+    fn before_compute(&mut self) -> VortexResult<()> {
+        Ok(())
     }
 }
 
@@ -146,17 +144,14 @@ pub(super) struct ComputeWorkInner {
     pub(super) kind: ComputeKind,
 }
 
-/// Concrete, `Send`, zero-I/O CPU work unit emitted by [`super::Worker::poll`].
-///
-/// Internal stages (filter evaluation, dict pushdown, dynamic filter, list offset compaction,
-/// terminal projection/aggregate decode) stay private inside `scandal`.
-pub struct ComputeWork {
+/// Unissued work can be queued, revalidated, handed off or stolen.
+pub(crate) struct ReadyCompute {
     unlocks_io: bool,
     row_start: u64,
     pub(super) inner: ComputeTask,
 }
 
-impl fmt::Debug for ComputeWork {
+impl fmt::Debug for ReadyCompute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ComputeWork")
             .field("unlocks_io", &self.unlocks_io)
@@ -165,7 +160,7 @@ impl fmt::Debug for ComputeWork {
     }
 }
 
-impl ComputeWork {
+impl ReadyCompute {
     #[inline]
     pub(crate) fn new(
         unlocks_io: bool,
@@ -174,7 +169,7 @@ impl ComputeWork {
         bufs: ReadBuffers,
         kind: ComputeKind,
     ) -> Self {
-        let row_start = state.lease.row_range.start;
+        let row_start = state.lease.row_range().start;
         Self {
             unlocks_io,
             row_start,
@@ -203,16 +198,9 @@ impl ComputeWork {
     }
 }
 
-/// Opaque result returned by [`ComputeWork::execute`] and consumed by [`super::Worker::complete`].
-pub struct ComputeResult {
+pub(super) struct Computed {
     pub(super) grant: Option<super::frontier::LazyScoutPermit>,
     pub(crate) outcome: Box<ComputeOutcome>,
-}
-
-impl fmt::Debug for ComputeResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ComputeResult").finish_non_exhaustive()
-    }
 }
 
 /// Per-dispatch snapshot. Dynamic generations must follow the work even when stolen.
@@ -225,11 +213,9 @@ pub(crate) struct LeaseRuntime {
 /// Clone one handle per dispatch, keeping immutable bindings separate from live generations.
 pub(crate) struct LeaseBindings {
     pub(crate) blueprint: Arc<Blueprint>,
-    pub(crate) canonical_slots: Arc<CanonicalSlots>,
     pub(crate) ewma: Arc<ConjunctEwmaTable>,
-    pub(crate) dict_filter_cache: SharedDictFilterCache,
+    pub(crate) dictionaries: DictionaryCache,
     pub(crate) row_idx_offset: u64,
-    pub(crate) reverse_row_count: Option<u64>,
     pub(crate) segment_ends: Option<Arc<[u64]>>,
     pub(crate) session: VortexSession,
 }
@@ -246,17 +232,10 @@ impl LeaseBindings {
 }
 
 impl LeaseRuntime {
-    /// Lease ranges follow delivery order, but live rows are always local
-    /// physical ordinals. Reflect the span once before adding those ordinals.
     pub(crate) fn row_idx_base(&self, lease: &Lease) -> u64 {
-        let span = RowSpan::new(lease.row_range.clone());
-        let physical = self
-            .bindings
-            .reverse_row_count
-            .map_or(span, |total| span.reversed(total));
         self.bindings
             .row_idx_offset
-            .saturating_add(physical.rows().start)
+            .saturating_add(lease.lease_evidence.placement.physical().start)
     }
 
     #[inline]
@@ -334,7 +313,12 @@ pub(crate) enum ComputeKind {
         filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
         col_needs_full: Vec<bool>,
     },
+    FilterParents {
+        columns: crate::plan::ColMask,
+        target: Box<UnnestListTarget>,
+    },
     ResolveProjectLists {
+        input: ProjectInput,
         masks: Vec<FieldMask>,
     },
     DecodeDistinctDictValues {
@@ -378,11 +362,10 @@ pub(crate) enum DecodedOutput {
 pub(crate) enum ComputeOutcome {
     Partial {
         batch: ArrayRef,
-        next: Option<(ComputeWork, usize)>,
+        next: Option<(ReadyCompute, usize)>,
     },
     Pruned {
         row_range: Range<u64>,
-        span_guard: Option<SpanGuard<DeliveryBatch>>,
         kv_empty_filter: Option<PendingResultCacheMeta>,
         result_cache: Option<PendingResultCacheMeta>,
     },
@@ -403,14 +386,18 @@ pub(crate) enum ComputeOutcome {
         top_col: FieldId,
         ancestor_validities: Vec<Arc<Plan>>,
         codes_plan: Arc<Plan>,
-        values_plan: Arc<Plan>,
         share_id: ShareId,
-        gen_before: u64,
         cached: CachedDictFilter,
+        bufs: ReadBuffers,
+    },
+    ParentsFiltered {
+        state: LeaseState,
+        target: Box<UnnestListTarget>,
         bufs: ReadBuffers,
     },
     ProjectListsResolved {
         state: LeaseState,
+        input: ProjectInput,
         bufs: ReadBuffers,
     },
     UnnestOffsetsResolved {
@@ -433,21 +420,14 @@ pub(crate) enum ComputeOutcome {
         final_plan: UnnestFinalPlan,
         bufs: ReadBuffers,
     },
-    UnnestPageContinue {
+    UnnestPage {
         state: LeaseState,
         target: UnnestListTarget,
         next_offsets: UnnestOffsetsPlan,
-    },
-    UnnestPageDecoded {
-        state: LeaseState,
-        target: UnnestListTarget,
-        next_offsets: UnnestOffsetsPlan,
-        next_uncompleted_parent: Option<u64>,
-        output: DecodedOutput,
+        output: Option<ArrayRef>,
     },
     Decoded {
         row_range: Range<u64>,
-        span_guard: Option<SpanGuard<DeliveryBatch>>,
         output: DecodedOutput,
         result_cache: Option<PendingResultCacheMeta>,
     },

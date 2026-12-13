@@ -12,7 +12,7 @@ use vortex_error::VortexResult;
 use crate::compile::Blueprint;
 use crate::format::{ScanNeeds, ScanRequest, ScanSpec, ScanTuning};
 use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
+use crate::plan::{ColMask, FieldId, IoCx, LazyLayout, LazyNode, Plan};
 
 use super::{OrderMode, Progress, Scan};
 
@@ -28,6 +28,10 @@ struct PrunedFile {
 }
 
 impl LazyNode for PrunedFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+
     fn row_count(&self) -> u64 {
         self.rows
     }

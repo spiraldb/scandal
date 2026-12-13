@@ -4,6 +4,7 @@ use vortex_error::vortex_bail;
 
 use super::*;
 use crate::format::Region;
+use crate::plan::LazyLayout;
 
 impl Worker {
     pub(super) fn spawn_delete_task(
@@ -28,17 +29,17 @@ impl Worker {
     /// A resident directory is available before any projection. Its
     /// descriptors must describe the same input as the parent.
     pub(super) fn directory(node: &dyn LazyNode) -> VortexResult<Option<&Arc<Plan>>> {
-        let layout = node.file_layout();
-        if let Some(files) = layout
-            && files.dtype() != node.dtype()
-        {
+        let LazyLayout::ResidentDirectory(files) = node.layout() else {
+            return Ok(None);
+        };
+        if files.dtype() != node.dtype() {
             vortex_bail!(
                 "directory changed its declared type from {} to {}",
                 node.dtype(),
                 files.dtype()
             );
         }
-        Ok(layout)
+        Ok(Some(files))
     }
 
     pub(super) fn open_metadata(
@@ -58,7 +59,7 @@ impl Worker {
             },
             |node, keep, io| {
                 Box::pin(async move {
-                    let Some(source) = node.discovery() else {
+                    let LazyLayout::Descriptor(source) = node.layout() else {
                         vortex_bail!("file no longer offers metadata discovery");
                     };
                     let file = source.open(keep.as_deref(), io).await?;
@@ -69,9 +70,7 @@ impl Worker {
                             file.dtype()
                         );
                     }
-                    if file.discovery().is_some() {
-                        vortex_bail!("metadata discovery returned another unopened file");
-                    }
+                    file.layout().validate_opened()?;
                     Ok(Arc::new(Plan::Lazy(file)))
                 })
             },
@@ -161,26 +160,19 @@ impl Worker {
         &self,
         task: &mut NodeTask<Option<VortexResult<RowSet>>>,
     ) -> VortexResult<(Poll<Option<RowSet>>, bool)> {
-        let mut progressed = false;
         let waker = Waker::from(Arc::clone(&self.wake_bridge));
         let mut cx = Context::from_waker(&waker);
-        loop {
-            let waiter = self.wake_queue.waiter();
-            if let Poll::Ready(outcome) = task.poll(&mut cx) {
-                return Ok((Poll::Ready(outcome.transpose()?), true));
-            }
-            let has_io = task.flushed_fetches() > 0 || self.shared.scheduler.has_pending_io();
-            if waiter.has_advanced() {
-                progressed = true;
-                continue;
-            }
-            if !has_io {
-                vortex_bail!(
-                    "NestedNode::eval_filter returned Poll::Pending with zero I/O submitted or in flight"
-                );
-            }
-            return Ok((Poll::Pending, progressed));
+        let waiter = self.wake_queue.waiter();
+        if let Poll::Ready(outcome) = task.poll(&mut cx) {
+            return Ok((Poll::Ready(outcome.transpose()?), true));
         }
+        let has_io = task.flushed_fetches() > 0 || self.shared.scheduler.has_pending_io();
+        if !has_io && !waiter.has_advanced() {
+            vortex_bail!(
+                "NestedNode::eval_filter returned Poll::Pending with zero I/O submitted or in flight"
+            );
+        }
+        Ok((Poll::Pending, waiter.has_advanced()))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -200,7 +192,8 @@ impl Worker {
         } else {
             matched
         };
-        self.bindings
+        self.shared
+            .bindings
             .ewma
             .record(c_idx, next_active.len(), active_rows.len().max(1), 0);
         if let Some(slot) = state.satisfaction.get_mut(c_idx) {
@@ -261,7 +254,7 @@ impl Worker {
 
     pub(super) fn queue_decode(&mut self, state: LeaseState, bufs: ReadBuffers, kind: ComputeKind) {
         let est_bytes = bufs.total_bytes();
-        let work = ComputeWork::new(false, self.lease_runtime(), state, bufs, kind);
+        let work = ReadyCompute::new(false, self.lease_runtime(), state, bufs, kind);
         self.push_ready_compute(work, est_bytes);
     }
 }

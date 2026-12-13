@@ -137,11 +137,6 @@ impl SelectionState {
             .map(|(_, _, array)| array)
     }
 
-    pub(super) fn finish_page(&mut self) {
-        self.nested_cache.clear();
-        self.list_resolved.clear();
-    }
-
     #[inline]
     pub(crate) fn get_resolved_list(
         &self,

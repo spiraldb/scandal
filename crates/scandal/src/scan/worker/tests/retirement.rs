@@ -1,0 +1,213 @@
+//! Retirement under stalled input and synchronous notification.
+use super::*;
+
+#[test]
+fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResult<()> {
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        let first = TrackingLeaf::new(PrimitiveArray::from_iter([0_i64]).into_array()).0;
+        let dtype = first.dtype().clone();
+        let last = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
+            inner: TrackingLeaf::new(PrimitiveArray::from_iter([1_i64]).into_array()).0,
+            dtype: dtype.clone(),
+            recorded_filters: Arc::default(),
+        })));
+        let parts = if mode == OrderMode::Reverse {
+            vec![last, first]
+        } else {
+            vec![first, last]
+        };
+        let predicate = gt(root(), lit(0_i64)).bind(&dtype)?;
+        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(predicate))));
+        let scan = Scan::builder(Plan::from_partitions(dtype, parts), spec, mode)?
+            .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+            .start();
+        let mut owner = scan.worker();
+        let Step::Compute(head) = owner.poll()? else {
+            panic!("expected first filter")
+        };
+        let mut peer = scan.worker();
+        let Step::Blocked(waiter) = peer.poll()? else {
+            panic!("file must wait for the pioneer")
+        };
+        assert!(!waiter.has_advanced());
+        assert!(owner.complete(head.execute()?)?.is_none());
+        drop(owner);
+        assert!(
+            waiter.has_advanced(),
+            "pruned prefix stranded a waiting file"
+        );
+        drop(peer);
+        let (out, _) = collect_all_batches(&scan)?;
+        assert_eq!(out.iter().map(ArrayRef::len).sum::<usize>(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn parked_peers_do_not_outlive_their_wait() -> VortexResult<()> {
+    let (root, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([1_i64]).into_array());
+    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
+    let scan = Scan::builder(root, spec, OrderMode::RowOrdered)?.start();
+    let mut worker = scan.worker();
+    let Step::Compute(held) = worker.poll()? else {
+        panic!("expected first leaf")
+    };
+    for _ in 0..32 {
+        let mut peer = scan.worker();
+        let bridge = Arc::downgrade(&peer.wake_bridge);
+        let Step::Blocked(waiter) = peer.poll()? else {
+            panic!("missing head")
+        };
+        assert!(!waiter.has_advanced());
+        drop(peer);
+        assert!(bridge.upgrade().is_none());
+    }
+    assert_eq!(worker.complete(held.execute()?)?.unwrap().len(), 1);
+    Ok(())
+}
+
+struct ObserveTransfer {
+    scan: Arc<Scan>,
+    wakes: AtomicUsize,
+}
+
+impl std::task::Wake for ObserveTransfer {
+    fn wake(self: Arc<Self>) {
+        assert!(
+            !self.scan.is_exhausted(),
+            "lost work between deque and handoff"
+        );
+        self.wakes.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+    let object = scheduler.register(ObjectSpec::nvme("mem://handoff", Some(8)));
+    let children = (0..8)
+        .map(|v| {
+            Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+                arr: PrimitiveArray::from_iter([v as i64]).into_array(),
+                object: Some(object),
+                byte_len: 8,
+                decodes: Arc::default(),
+            })))
+        })
+        .collect::<Vec<_>>();
+    let dtype = children[0].dtype().clone();
+    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let scan = Arc::new(
+        Scan::builder_with_scheduler(
+            Plan::from_partitions(dtype, children),
+            spec,
+            scheduler.clone(),
+            OrderMode::Unordered,
+        )?
+        .start(),
+    );
+    let mut owner = scan.worker();
+    assert!(matches!(owner.poll()?, Step::Blocked(_)));
+    assert!(!owner.deque.is_empty());
+    let mut peer = scan.worker();
+    let Step::Blocked(wait) = peer.poll()? else {
+        panic!("peer must park")
+    };
+    let observer = Arc::new(ObserveTransfer {
+        scan: scan.clone(),
+        wakes: AtomicUsize::new(0),
+    });
+    assert!(!wait.register(std::task::Waker::from(observer.clone())));
+    drop(owner);
+    assert!(observer.wakes.load(Ordering::Relaxed) > 0);
+    assert!(matches!(peer.poll()?, Step::Blocked(_)));
+    let mut reads = Vec::new();
+    assert_eq!(scheduler.take_reads(8, &mut reads), 1);
+    scheduler.complete(
+        reads[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::zeroed(8)),
+            None,
+        )),
+    );
+    let mut rows = 0;
+    for _ in 0..32 {
+        match peer.step()? {
+            Progress::Batch(arr) => rows += arr.len(),
+            Progress::Yield => {}
+            Progress::Done => break,
+            Progress::Blocked(_) => panic!("lost completed batch"),
+        }
+    }
+    assert_eq!(rows, 8);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct BusyFile(Arc<Plan>, ReadTarget);
+impl LazyNode for BusyFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+    fn row_count(&self) -> u64 {
+        1
+    }
+    fn dtype(&self) -> &DType {
+        self.0.dtype()
+    }
+    fn expand<'a>(
+        &'a self,
+        _: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        let batch = io.submit_fetch([self.1], Priority::Demand);
+        let mut polls = 0;
+        Box::pin(std::future::poll_fn(move |cx| {
+            polls += 1;
+            assert!(
+                polls < 1024,
+                "worker never returned control to the I/O driver"
+            );
+            match batch.poll() {
+                ReadBatchStep::Blocked(_) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                ReadBatchStep::Ready(result) => Poll::Ready(
+                    result
+                        .map(|_| self.0.clone())
+                        .map_err(|e| vortex_error::vortex_err!("{e}")),
+                ),
+            }
+        }))
+    }
+}
+
+#[test]
+fn self_waking_file_yields_to_its_io_driver() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::default());
+    let target = ReadTarget::new(
+        io.register(ObjectSpec::nvme("mem://busy", Some(4))),
+        ByteRead::range(0, 4),
+    );
+    let plan = Arc::new(Plan::Lazy(Arc::new(BusyFile(
+        TrackingLeaf::new(PrimitiveArray::from_iter([10_i64]).into_array()).0,
+        target,
+    ))));
+    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+    let scan = Scan::builder_with_scheduler(plan, spec, io.clone(), OrderMode::Unordered)?.start();
+    let mut worker = scan.worker();
+    assert!(matches!(worker.step()?, Progress::Yield));
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(1, &mut reads), 1);
+    io.complete(
+        reads[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::zeroed(4)),
+            None,
+        )),
+    );
+    assert!(matches!(worker.step()?, Progress::Batch(_)));
+    assert!(matches!(worker.step()?, Progress::Done));
+    Ok(())
+}

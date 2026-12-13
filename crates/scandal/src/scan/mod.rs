@@ -22,7 +22,7 @@ pub use driver::{
     EvidencePolicy, OrderMode, PriorityOrder, Progress, Scan, ScanAdmission, ScanBuilder,
     ScanOptions, ScanPlan,
 };
-pub use frontier::{Frontier, FrontierWork, Lease, PartitionRun, SatisfactionVec, Scout};
+pub use frontier::{Frontier, Lease, PartitionRun, SatisfactionVec};
 pub use worker::{Worker, WorkerDependencies, WorkerStats};
 
 #[cfg(test)]
@@ -344,23 +344,34 @@ mod tests {
     }
 
     #[test]
-    fn concat_cursor_bisect_steal_scales_across_workers() {
+    fn concat_cursor_shares_work_across_workers() {
+        for mode in [
+            OrderMode::Unordered,
+            OrderMode::RowOrdered,
+            OrderMode::Reverse,
+        ] {
+            share_concat(mode);
+        }
+    }
+
+    fn share_concat(mode: OrderMode) {
         let scheduler = Arc::new(crate::io::IoScheduler::new(
             crate::io::IoLimits::default(),
             None,
         ));
-        let obj = scheduler.register(ObjectSpec::new(
-            ObjectIdentity::named("mem://concat32.bin"),
-            192,
-            None,
-            None,
-        ));
         let i32_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let children: Vec<Arc<Plan>> = (0..32)
+        // Keep adjacent claims observable even when the host coalesces reads.
+        let objects: Vec<_> = (0..32)
             .map(|idx| {
+                scheduler.register(ObjectSpec::nvme(format!("mem://concat/{idx}"), Some(40)))
+            })
+            .collect();
+        let children: Vec<Arc<Plan>> = objects
+            .iter()
+            .map(|&object| {
                 Arc::new(Plan::Leaf(Arc::new(IoLeaf {
-                    object: obj,
-                    offset: idx * 40,
+                    object,
+                    offset: 0,
                     rows: 10,
                     dtype: i32_dtype.clone(),
                 })))
@@ -368,13 +379,13 @@ mod tests {
             .collect();
         let plan = Plan::from_partitions(i32_dtype.clone(), children);
         let bp = Arc::new(Blueprint::project_all(&i32_dtype, None));
-        let scan =
-            Scan::open_with_scheduler(plan, ScanSpec::new(bp), scheduler, OrderMode::RowOrdered)
-                .expect("valid scan");
+        let scan = Scan::open_with_scheduler(plan, ScanSpec::new(bp), scheduler, mode)
+            .expect("valid scan");
 
         let mut workers = [scan.worker(), scan.worker(), scan.worker(), scan.worker()];
         let mut total_rows = 0usize;
         let mut phys_reads = Vec::new();
+        let mut first_wave = None;
 
         for _ in 0..64 {
             let mut any_active = false;
@@ -392,6 +403,11 @@ mod tests {
             }
             phys_reads.clear();
             scan.scheduler().take_reads(32, &mut phys_reads);
+            first_wave.get_or_insert_with(|| {
+                let mut objects: Vec<_> = phys_reads.iter().map(|read| read.object.0).collect();
+                objects.sort_unstable();
+                objects
+            });
             for pr in &phys_reads {
                 let len = match pr.read {
                     ByteRead::Range { len, .. } | ByteRead::Suffix { len } => {
@@ -418,10 +434,30 @@ mod tests {
         }
         assert_eq!(total_rows, 320);
         let total_steals: u64 = workers.iter().map(|w| w.stats().steals).sum();
-        assert!(
-            total_steals > 0,
-            "expected bisect-on-steal across 4 workers"
-        );
+        if mode == OrderMode::Unordered {
+            assert!(
+                total_steals > 0,
+                "expected bisect-on-steal across 4 workers"
+            );
+        } else {
+            // The steal counter includes payloads that change owners after
+            // admission. Check the actual children claimed before any I/O.
+            let ids = first_wave.unwrap();
+            assert!(
+                ids.len() >= 4,
+                "all four workers can claim before completion"
+            );
+            let len = ids.len();
+            let first = if mode == OrderMode::Reverse {
+                32 - len
+            } else {
+                0
+            };
+            assert!(
+                ids.into_iter()
+                    .eq(objects[first..first + len].iter().map(|object| object.0))
+            );
+        }
     }
 
     #[test]

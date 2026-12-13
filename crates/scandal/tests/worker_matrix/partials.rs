@@ -8,7 +8,8 @@ use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
 use scandal::format::{ScanRequest, ScanSpec};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, IoCx, LazyNode, NumericalAggregateOpts, Plan, RowIdLeaf,
+    AggRequest, AggregateFnVTableExt, IoCx, LazyLayout, LazyNode, NumericalAggregateOpts, Plan,
+    RowIdLeaf,
 };
 use scandal::plan::{AggregateEmptyOptions, CompareOperator, dynamic};
 use scandal::scan::{OrderMode, Progress, Scan, ScanAggState, ScanOptions, Step};
@@ -211,6 +212,10 @@ struct WindowedFile {
 }
 
 impl LazyNode for WindowedFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }

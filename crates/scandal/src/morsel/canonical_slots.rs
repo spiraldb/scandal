@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
@@ -184,6 +185,7 @@ struct CanonicalShard {
 #[derive(Debug)]
 pub struct CanonicalSlots {
     shards: Box<[CanonicalShard]>,
+    closed: AtomicBool,
 }
 
 impl Default for CanonicalSlots {
@@ -192,7 +194,10 @@ impl Default for CanonicalSlots {
             .map(|_| CanonicalShard::default())
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Self { shards }
+        Self {
+            shards,
+            closed: AtomicBool::new(false),
+        }
     }
 }
 
@@ -286,6 +291,10 @@ impl CanonicalSlots {
                 let mut evicted: Vec<Arc<SlotCell>> = Vec::new();
                 let inserted = {
                     let mut guard = self.shards[shard_idx].inner.write();
+                    if self.is_closed() {
+                        drop(guard);
+                        return canonicalize(values);
+                    }
                     if let Some(existing) = guard.map.get(&key).filter(|c| c.matches(values)) {
                         Arc::clone(existing)
                     } else {
@@ -366,6 +375,10 @@ impl CanonicalSlots {
                 let mut evicted: Vec<Arc<RawSlotCell>> = Vec::new();
                 let inserted = {
                     let mut guard = self.shards[shard_idx].inner.write();
+                    if self.is_closed() {
+                        drop(guard);
+                        return decode();
+                    }
                     if let Some(existing) =
                         guard.raw_map.get(&key).filter(|c| c.matches(values_plan))
                     {
@@ -445,6 +458,10 @@ impl CanonicalSlots {
                 let mut evicted: Vec<Arc<SlotCell>> = Vec::new();
                 let inserted = {
                     let mut guard = self.shards[shard_idx].inner.write();
+                    if self.is_closed() {
+                        drop(guard);
+                        return evaluate(values);
+                    }
                     if let Some(existing) = guard.eval_map.get(&key).filter(|c| c.matches(values)) {
                         Arc::clone(existing)
                     } else {
@@ -514,6 +531,17 @@ impl CanonicalSlots {
         } else {
             DictShortCircuit::Mixed
         }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    // Close publication before detaching any entries. Previously acquired
+    // cells can finish without repopulating the cache or holding a shard.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.clear();
     }
 
     /// Non-blockingly clears all cached entries (e.g., on scan completion or `Scan::cancel`),

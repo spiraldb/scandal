@@ -176,14 +176,23 @@ impl RowSequence {
         index: usize,
         query: Option<&ScanQuery>,
     ) -> VortexResult<(Arc<Plan>, Option<RowSpan>)> {
+        let span = self.known_span(index)?;
+        Ok((self.discover_at(index, span, query)?, span))
+    }
+
+    /// The caller validated the seams before applying physical proofs.
+    pub(crate) fn discover_at(
+        &self,
+        index: usize,
+        span: Option<RowSpan>,
+        query: Option<&ScanQuery>,
+    ) -> VortexResult<Arc<Plan>> {
         match self {
             Self::Stored(children) => children
                 .get(index)
                 .cloned()
-                .map(|child| (child, None))
                 .ok_or_else(|| vortex_err!("partition {index} is outside the sequence")),
             Self::OnDemand(source) => {
-                let span = self.known_span(index)?;
                 let child = source.materialize(index, query)?;
                 if child.dtype() != source.dtype() {
                     vortex_bail!(
@@ -203,9 +212,22 @@ impl RowSequence {
                         child.row_domain()
                     );
                 }
-                Ok((child, span))
+                Ok(child)
             }
         }
+    }
+
+    /// A format can accelerate lookup, but a single false hit would
+    /// silently remove selected rows before a worker can claim them.
+    pub(crate) fn locate(&self, row: u64) -> VortexResult<(usize, RowSpan)> {
+        let index = self
+            .child_index_at_row(row)
+            .ok_or_else(|| vortex_err!("no partition covers physical row {row}"))?;
+        let span = self.partition_span(index)?;
+        if !span.rows().contains(&row) {
+            vortex_bail!("invalid partition lookup for physical row {row}");
+        }
+        Ok((index, span))
     }
 
     /// Iterate only partitions touched by a selection, in physical order.
@@ -240,11 +262,8 @@ impl RowSequence {
         {
             (adjacent, span)
         } else {
-            let index = self
-                .child_index_at_row(row)
-                .ok_or_else(|| vortex_err!("no partition covers physical row {row}"))?;
-            let span = self.partition_span(index)?;
-            if index < adjacent || !span.rows().contains(&row) {
+            let (index, span) = self.locate(row)?;
+            if index < adjacent {
                 vortex_bail!("invalid partition lookup for physical row {row}");
             }
             (index, span)

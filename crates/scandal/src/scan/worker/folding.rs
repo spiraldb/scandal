@@ -76,15 +76,14 @@ impl Worker {
 
     pub(super) fn fold_region(
         &mut self,
-        lease: &mut Lease,
-        selected: bool,
+        visit: &mut Visit,
         source: &dyn EvidenceSource,
         bounds: &ZoneBounds,
         decision: &RegionDecision,
-        satisfaction: &[ConjunctSatisfaction],
     ) -> VortexResult<Option<Reduction>> {
         let bp = self.planner.request.blueprint();
-        let data = &lease.plan;
+        let data = &visit.plan;
+        let selected = visit.selection.is_some();
         if !bp.is_reduction() || source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
             return Ok(None);
         }
@@ -96,7 +95,7 @@ impl Worker {
         let Some(fold) = ZoneFold::selected(bounds, data.row_count(), &decision.rows) else {
             return Ok(None);
         };
-        let fold = fold.require_proofs(self.planner.residuals(satisfaction));
+        let fold = fold.require_proofs(self.planner.residuals(&visit.satisfaction));
         let require_all = !self.planner.request.can_reorder_all();
         if let Some(group) = group {
             if !(require_all && (selected || decision.restricted))
@@ -110,7 +109,7 @@ impl Worker {
         }
         let live_count = decision.live.count() as u64;
         let requests = bp.aggregates();
-        let demand = &mut lease.lease_evidence.aggregates;
+        let demand = &mut visit.context.aggregates;
         let mut reduction = None;
         let mut folded_count = 0;
         let measures = MeasureRequests::select(requests, |slot| {
@@ -148,7 +147,10 @@ impl Worker {
                 }
             }
             if inputs.changed() && (inputs.complete() || !self.planner.has_any_dynamic_conjunct()) {
-                let position = lease.lease_evidence.position.at_row(lease.row_range.start);
+                let position = visit
+                    .context
+                    .position
+                    .at_row(visit.context.placement.physical().start);
                 self.reduce_ready(&position, None, |state, _| state.fold_partials(&inputs))?;
                 let residual = inputs.split(&decision.rows, demand);
                 folded_count = live_count
@@ -336,7 +338,10 @@ impl Worker {
             }
             return Ok(false);
         }
-        let position = lease.lease_evidence.position.at_row(lease.row_range.start);
+        let position = lease
+            .lease_evidence
+            .position
+            .at_row(lease.row_range().start);
         let cache = state
             .pending_result_cache
             .take()
@@ -393,7 +398,7 @@ impl Worker {
             if let Some(rc) = state.pending_result_cache.take() {
                 self.maybe_enqueue_array_result_cache(rc, &batch);
             }
-            self.stage_folded_batch(lease.row_range.clone(), state.span_guard.take(), batch)?;
+            self.stage_folded_batch(lease.row_range(), batch)?;
             return Ok(true);
         }
         state.pending_result_cache = None;

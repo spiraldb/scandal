@@ -9,7 +9,7 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use super::{PrunedZones, ScanRequest, ZoneAnswers, ZoneGrain};
-use crate::plan::{AggRequest, FieldId, IoCx, LazyNode, Plan, SchemaProjection};
+use crate::plan::{AggRequest, FieldId, IoCx, LazyLayout, LazyNode, Plan, SchemaProjection};
 
 /// A file's expanded plan and what expanding it learned.
 #[derive(Clone, Debug)]
@@ -131,6 +131,10 @@ struct ZonedPlan {
 }
 
 impl LazyNode for ZonedPlan {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::InFile
+    }
+
     fn has_exact_row_count(&self) -> bool {
         self.plan.has_exact_row_count()
     }

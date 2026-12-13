@@ -2063,6 +2063,50 @@ pub trait FileDiscovery: Send + Sync + fmt::Debug {
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
 }
 
+/// Physical boundary exposed by a lazy operation. Describe only this node,
+/// without opening it or walking its descendants. File ownership is independent
+/// of the number, representation and depth of the partitions it reveals.
+#[derive(Debug, Clone, Copy)]
+pub enum LazyLayout<'a> {
+    /// A self-contained file or opaque operation. Its grant covers the
+    /// entire result, including refinements exposed by later expansion.
+    Opaque,
+    /// One file with a separate, query-independent metadata operation.
+    /// Opening the descriptor continues the same file.
+    Descriptor(&'a dyn FileDiscovery),
+    /// Expansion publishes independently admitted children. An adapter that
+    /// eagerly opens the files itself must instead declare an opaque operation.
+    Directory,
+    /// A directory already in memory in the same physical domain, with all
+    /// restrictions and deletes. Direct expansion without this shortcut is
+    /// opaque, as it may already have opened the files.
+    ResidentDirectory(&'a Arc<Plan>),
+    /// A refinement within a file. Inherits the file's lifetime.
+    InFile,
+}
+
+impl LazyLayout<'_> {
+    pub(crate) fn needs_grant(self) -> bool {
+        !matches!(self, Self::InFile)
+    }
+
+    pub(crate) fn validate_opened(self) -> VortexResult<()> {
+        if !matches!(self, Self::Opaque) {
+            vortex_bail!("metadata discovery must return a self-contained file");
+        }
+        Ok(())
+    }
+
+    /// Wrappers adapt expansion. Raw metadata and directory shortcuts have
+    /// the wrong schema or coordinates until the wrapper adapts them too.
+    pub(crate) fn wrapped(self) -> Self {
+        match self {
+            Self::Descriptor(_) | Self::ResidentDirectory(_) => Self::Opaque,
+            other => other,
+        }
+    }
+}
+
 /// A part of a plan not planned yet: a file, a directory of files, a table, or a sub-layout of
 /// one, which plans itself when the scan reaches it.
 ///
@@ -2072,11 +2116,8 @@ pub trait FileDiscovery: Send + Sync + fmt::Debug {
 /// [`Plan::zone_aggregates`]) rather than inspecting footers or manifests. [`Self::expand`]
 /// plans the node for one query's [`ScanRequest`], reading what metadata it needs.
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
-    /// A separate metadata step, when supported. Direct callers of
-    /// [`Self::expand`] may still open and plan in one operation.
-    fn discovery(&self) -> Option<&dyn FileDiscovery> {
-        None
-    }
+    /// The physical boundary of this operation, available before expansion.
+    fn layout(&self) -> LazyLayout<'_>;
 
     /// Like [`FieldTable::preview_reads`], without expansion. Only return
     /// targets already bound to this scan's host and physical row domain.
@@ -2087,19 +2128,6 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         _rows: &RowSet,
     ) -> Option<ReadPreview> {
         None
-    }
-    /// A resident directory in the same physical row domain, with all file
-    /// restrictions and deletes represented by its children. Streaming scans
-    /// admit the files individually after trying whole-node proofs. Return
-    /// `None` for a single file or when opening the node requires host work.
-    /// This is a cheap structural lookup and must not enumerate children.
-    fn file_layout(&self) -> Option<&Arc<Plan>> {
-        None
-    }
-
-    /// Whether expansion needs a file discovery grant. In-file refinements return false.
-    fn is_unopened_file(&self) -> bool {
-        self.file_layout().is_none()
     }
 
     /// Can this node be shared by unrelated scans on independent hosts?

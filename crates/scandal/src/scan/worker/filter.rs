@@ -14,23 +14,10 @@ impl Worker {
     ) -> Option<CachedDictFilter> {
         let values_key = DictValuesKey::from_values_plan(values_plan);
         let cur_gen = self.conjunct_dyn_gen(c_idx);
-        self.bindings
-            .dict_filter_cache
+        self.shared
+            .bindings
+            .dictionaries
             .get(&(share_id, values_key, c_idx), cur_gen)
-    }
-
-    pub(super) fn insert_dict_filter_cache(
-        &mut self,
-        share_id: ShareId,
-        values_plan: &Arc<Plan>,
-        c_idx: usize,
-        dyn_gen: u64,
-        cached: CachedDictFilter,
-    ) {
-        let values_key = DictValuesKey::from_values_plan(values_plan);
-        self.bindings
-            .dict_filter_cache
-            .insert((share_id, values_key, c_idx), dyn_gen, cached);
     }
 
     #[inline]
@@ -42,7 +29,7 @@ impl Worker {
     }
 
     pub(super) fn start_filter_then_project(&mut self, state: LeaseState) -> VortexResult<()> {
-        let order = self.bindings.ewma.ordered_conjuncts_with_priors(
+        let order = self.shared.bindings.ewma.ordered_conjuncts_with_priors(
             self.planner.request.blueprint().conjuncts.len(),
             0,
             &self.planner.request.blueprint().conjunct_priors,
@@ -92,10 +79,12 @@ impl Worker {
                     .is_some_and(|b| b.value() != Some(true))
                 {
                     let cur_gen = self.conjunct_dyn_gen(c_idx);
-                    self.bindings.ewma.record(c_idx, 0, 100, 0);
-                    self.bindings
+                    self.shared.bindings.ewma.record(c_idx, 0, 100, 0);
+                    self.shared
+                        .bindings
                         .ewma
                         .record_dynamic_selectivity(c_idx, cur_gen, 0);
+                    self.prune_lease(state);
                     return Ok(());
                 }
             }
@@ -103,6 +92,7 @@ impl Worker {
                 io_candidates.push(candidate);
             }
             if active_rows.is_empty() {
+                self.prune_lease(state);
                 return Ok(());
             }
         }
@@ -168,10 +158,12 @@ impl Worker {
                     .is_some_and(|b| b.value() != Some(true))
                 {
                     let cur_gen = self.conjunct_dyn_gen(c_idx);
-                    self.bindings.ewma.record(c_idx, 0, 100, 0);
-                    self.bindings
+                    self.shared.bindings.ewma.record(c_idx, 0, 100, 0);
+                    self.shared
+                        .bindings
                         .ewma
                         .record_dynamic_selectivity(c_idx, cur_gen, 0);
+                    self.prune_lease(state);
                     return Ok(());
                 }
             }
@@ -299,7 +291,7 @@ impl Worker {
                             matched,
                         );
                         if active_rows.is_empty() {
-                            let _ = state.span_guard.take();
+                            self.prune_lease(state);
                             return Ok(());
                         }
                         if self.revalidate_satisfaction(&mut state.satisfaction) {
@@ -339,6 +331,7 @@ impl Worker {
                         return Ok(());
                     }
                     if active_rows.is_empty() {
+                        self.prune_lease(state);
                         return Ok(());
                     }
                     if state
@@ -659,7 +652,7 @@ impl Worker {
                 }
                 if has_ready_list {
                     let est_bytes = carried.total_bytes();
-                    let work = ComputeWork::new(
+                    let work = ReadyCompute::new(
                         true,
                         self.lease_runtime(),
                         state,
@@ -679,7 +672,7 @@ impl Worker {
                     return Ok(());
                 }
 
-                // Hand pure-CPU filter decode + evaluation back to the host as `ComputeWork`!
+                // Hand pure-CPU filter decode + evaluation back to the host as `ReadyCompute`!
                 let kv_store_meta = self.build_filter_bitmap_store_meta(
                     &state,
                     c_idx,
@@ -688,7 +681,7 @@ impl Worker {
                     filter_req_bytes,
                 );
                 let est_bytes = carried.total_bytes();
-                let work = ComputeWork::new(
+                let work = ReadyCompute::new(
                     true,
                     self.lease_runtime(),
                     state,
@@ -750,7 +743,7 @@ impl Worker {
         }
         let gen_before = self.conjunct_dyn_gen(c_idx);
         let est_bytes = bufs.total_bytes();
-        let work = ComputeWork::new(
+        let work = ReadyCompute::new(
             true,
             self.lease_runtime(),
             state,
@@ -796,12 +789,14 @@ impl Worker {
             .and_then(Option::as_ref)
             .is_some();
         if cached.val_mask.true_count() == 0 {
-            self.bindings.ewma.record(c_idx, 0, 1_000, 0);
+            self.shared.bindings.ewma.record(c_idx, 0, 1_000, 0);
             if is_dyn {
-                self.bindings
+                self.shared
+                    .bindings
                     .ewma
                     .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
             }
+            self.prune_lease(state);
             return Ok(());
         }
         let root_dtype = state.lease.plan.dtype();
@@ -821,11 +816,13 @@ impl Worker {
             && ancestor_validities.is_empty()
             && !still_needed
         {
-            self.bindings.ewma.record(c_idx, 0, 1_000, 1_000_000);
+            self.shared.bindings.ewma.record(c_idx, 0, 1_000, 1_000_000);
             if is_dyn {
-                self.bindings
-                    .ewma
-                    .record_dynamic_selectivity(c_idx, cached.dyn_gen, 1_000_000);
+                self.shared.bindings.ewma.record_dynamic_selectivity(
+                    c_idx,
+                    cached.dyn_gen,
+                    1_000_000,
+                );
             }
             if let Some(slot) = state.satisfaction.get_mut(c_idx) {
                 *slot = ConjunctSatisfaction::satisfied_for(is_dyn.then_some(cached.dyn_gen));
@@ -892,7 +889,7 @@ impl Worker {
             );
         }
         let est_bytes = carried.total_bytes();
-        let work = ComputeWork::new(
+        let work = ReadyCompute::new(
             true,
             self.lease_runtime(),
             state,
@@ -994,7 +991,7 @@ impl Worker {
             {
                 continue;
             }
-            observed_ppms.push(self.bindings.ewma.selectivity_ppm(c_idx, 0));
+            observed_ppms.push(self.shared.bindings.ewma.selectivity_ppm(c_idx, 0));
         }
         let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
         let remaining_conjuncts = observed_ppms.len().saturating_sub(1) as u64;

@@ -10,7 +10,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::WindowedPlan;
 use crate::format::ScanRequest;
-use crate::plan::{FieldMask, IoCx, LazyNode, NestedNode, Plan, RowSet};
+use crate::plan::{FieldMask, IoCx, LazyLayout, LazyNode, NestedNode, Plan, RowSet};
 
 #[derive(Debug)]
 pub(super) struct Window<T: ?Sized> {
@@ -44,6 +44,10 @@ impl NestedNode for Window<dyn NestedNode> {
 }
 
 impl LazyNode for Window<dyn LazyNode> {
+    fn layout(&self) -> LazyLayout<'_> {
+        self.inner.layout().wrapped()
+    }
+
     fn dtype(&self) -> &DType {
         self.inner.dtype()
     }

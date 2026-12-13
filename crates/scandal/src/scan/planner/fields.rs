@@ -12,6 +12,7 @@ use crate::compile::{Blueprint, QueryMasks};
 use crate::plan::{ColMask, ConjunctSatisfaction, Emit, FieldMaskOps, Plan, RowSequence, RowSet};
 use crate::scan::Lease;
 use crate::scan::compute::{dtype_contains_list, peel_dict_plan, resolve_path_in_plan};
+use crate::scan::unnest::{UnnestListTarget, try_resolve_unnest_list_target};
 
 /// A shortcut may decline at execution time. The fallback always reads `columns`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +21,25 @@ pub(in crate::scan) enum Projection {
     RowsOnly,
     FoldAggregates,
     FoldGroups,
-    Unnest,
+}
+
+/// A resolved physical list keeps its cursor even if a new generation
+/// requires decoding the parent first. The purpose travels with the I/O.
+#[derive(Debug)]
+pub(crate) enum ProjectInput {
+    Output(ColMask),
+    Parents {
+        columns: ColMask,
+        target: Box<UnnestListTarget>,
+    },
+}
+
+impl ProjectInput {
+    pub(in crate::scan) fn columns(&self) -> &ColMask {
+        match self {
+            Self::Output(columns) | Self::Parents { columns, .. } => columns,
+        }
+    }
 }
 
 pub(in crate::scan) struct FieldDemand {
@@ -73,6 +92,27 @@ impl FieldDemand {
                 || peel_dict_plan(plan).is_some())
     }
 
+    pub(in crate::scan) fn physical_list(
+        bp: &Blueprint,
+        plan: &Arc<Plan>,
+        residuals: ResidualConjuncts<'_>,
+    ) -> VortexResult<Option<(UnnestListTarget, Option<ColMask>)>> {
+        let Some(spec) = bp.unnest_spec() else {
+            return Ok(None);
+        };
+        let Some(target) = try_resolve_unnest_list_target(plan, &spec.list_path)? else {
+            return Ok(None);
+        };
+        let parents = residuals.any_remaining().then(|| {
+            bp.masks.with_filters(
+                &ColMask::from_indices(Vec::new()),
+                plan.dtype(),
+                residuals.remaining(),
+            )
+        });
+        Ok(Some((target, parents)))
+    }
+
     pub(in crate::scan) fn choose(bp: &Blueprint, residuals: ResidualConjuncts<'_>) -> Self {
         if residuals.any_remaining() {
             return Self {
@@ -86,8 +126,7 @@ impl FieldDemand {
             Emit::Aggregate(_) if columns.is_empty() => Projection::RowsOnly,
             Emit::Aggregate(_) => Projection::FoldAggregates,
             Emit::GroupBy { .. } => Projection::FoldGroups,
-            Emit::Project(_) => Projection::Decode,
-            Emit::Unnest(_) => Projection::Unnest,
+            Emit::Project(_) | Emit::Unnest(_) => Projection::Decode,
         };
         Self {
             columns,

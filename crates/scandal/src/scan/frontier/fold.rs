@@ -19,7 +19,6 @@ pub(super) enum FoldOwner {
     Active(Option<WaitQueue>),
     Paused(ScanAggState),
     Finished,
-    Abandoned,
 }
 
 impl FoldOwner {
@@ -30,26 +29,19 @@ impl FoldOwner {
     }
 
     pub(super) fn needs_driver(&self) -> bool {
-        matches!(self, Self::Paused(_) | Self::Abandoned)
+        matches!(self, Self::Paused(_))
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::scan) enum FoldTurn {
     Bypass,
-    Independent {
-        outstanding: usize,
-        waiting: bool,
-        contributed: bool,
-    },
+    Independent { contributed: bool },
     AwaitOwner,
     Driving,
-    Computing,
     // Done is a poll outcome. Ownership transfers only on collection.
     FinalPrefix,
-    Finished {
-        contributed: bool,
-    },
+    Finished { contributed: bool },
     Collected,
 }
 
@@ -58,40 +50,33 @@ impl FoldTurn {
         &mut self,
         frontier: &Frontier,
         state: &mut ScanAggState,
-    ) -> VortexResult<Option<Step>> {
+    ) -> Option<Step> {
         match self {
-            Self::Bypass | Self::Independent { .. } | Self::Driving => return Ok(None),
+            Self::Bypass | Self::Independent { .. } | Self::Driving => return None,
             Self::FinalPrefix | Self::Finished { .. } | Self::Collected => {
-                return Ok(Some(Step::Done));
+                return Some(Step::Done);
             }
-            Self::AwaitOwner | Self::Computing => {}
+            Self::AwaitOwner => {}
         }
         let mut shared = frontier.state.lock();
         if shared.closed || shared.cancelled {
-            return Ok(Some(Step::Done));
+            return Some(Step::Done);
         }
         match &mut shared.fold {
             FoldOwner::Active(queue) => {
-                let waiter = if *self == Self::Computing {
-                    frontier.waiters.waiter()
-                } else {
-                    queue.get_or_insert_with(WaitQueue::new).waiter()
-                };
-                return Ok(Some(Step::Blocked(waiter)));
+                let waiter = queue.get_or_insert_with(WaitQueue::new).waiter();
+                return Some(Step::Blocked(waiter));
             }
             FoldOwner::Finished => {
                 *self = Self::Finished { contributed: false };
-                return Ok(Some(Step::Done));
-            }
-            FoldOwner::Abandoned => {
-                vortex_bail!("Sequential aggregate lost its running state");
+                return Some(Step::Done);
             }
             FoldOwner::Paused(previous) => std::mem::swap(state, previous),
             FoldOwner::Available => {}
         }
         shared.fold = FoldOwner::Active(None);
         *self = Self::Driving;
-        Ok(None)
+        None
     }
 
     pub(in crate::scan) fn collect(&mut self) -> VortexResult<()> {
@@ -103,75 +88,17 @@ impl FoldTurn {
         Ok(())
     }
 
-    pub(in crate::scan) fn can_complete(self) -> bool {
-        matches!(
-            self,
-            Self::Bypass
-                | Self::Computing
-                | Self::Independent {
-                    outstanding: 1..,
-                    ..
-                }
-        )
-    }
-
     pub(in crate::scan) fn contributed(&mut self) {
         if let Self::Independent { contributed, .. } = self {
             *contributed = true;
         }
     }
 
-    pub(in crate::scan) fn after_poll(&mut self, frontier: &Frontier, step: &mut Option<Step>) {
-        if let Self::Independent {
-            outstanding,
-            waiting,
-            contributed,
-        } = self
-        {
-            match step {
-                Some(Step::Compute(_)) => *outstanding += 1,
-                // The host can pipeline several computes. Exhaustion of the
-                // frontier alone does not transfer ownership of this partial.
-                Some(Step::Done) if *outstanding != 0 => {
-                    let shared = frontier.state.lock();
-                    if !shared.closed && !shared.cancelled {
-                        *waiting = true;
-                        *step = Some(Step::Blocked(frontier.waiters.waiter()));
-                    }
-                }
-                Some(Step::Done) => {
-                    *self = Self::Finished {
-                        contributed: *contributed,
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        if *self != Self::Driving {
-            return;
-        }
-        match step {
-            Some(Step::Compute(_)) => *self = Self::Computing,
-            Some(Step::Done) => self.release(frontier, FoldOwner::Finished),
+    pub(in crate::scan) fn finish(&mut self, frontier: &Frontier) {
+        match *self {
+            Self::Independent { contributed } => *self = Self::Finished { contributed },
+            Self::Driving => self.release(frontier, FoldOwner::Finished),
             _ => {}
-        }
-    }
-
-    pub(in crate::scan) fn completed(&mut self, frontier: &Frontier) {
-        if let Self::Independent {
-            outstanding,
-            waiting,
-            ..
-        } = self
-        {
-            *outstanding -= 1;
-            if std::mem::take(waiting) {
-                frontier.notify_waiters();
-            }
-        } else if *self == Self::Computing {
-            *self = Self::Driving;
-            frontier.notify_waiters();
         }
     }
 
@@ -180,9 +107,6 @@ impl FoldTurn {
             Self::FinalPrefix | Self::Driving => {
                 self.release(frontier, FoldOwner::Paused(std::mem::take(state)))
             }
-            // The host still holds a consumed input. Never return a prefix
-            // that would let another worker silently skip this contribution.
-            Self::Computing => self.release(frontier, FoldOwner::Abandoned),
             _ => {}
         }
     }
@@ -212,14 +136,16 @@ impl Frontier {
         Some(Arc::clone(run))
     }
 
-    pub(crate) fn begin_fold_child(
-        &self,
+    pub(crate) fn begin_child(
+        self: &Arc<Self>,
         run: &PartitionRun,
         index: usize,
-    ) -> Option<Option<LazyScoutPermit>> {
+    ) -> Option<(Option<LazyScoutPermit>, super::DiscoveryHold)> {
         let mut state = self.state.lock();
-        let permit = self.reserve(run.needs_grant(index), false)?;
-        state.active_scouts += 1;
-        Some(permit)
+        let permit = self.reserve(
+            self.route == super::Route::SequentialFold && run.needs_grant(index),
+            false,
+        )?;
+        Some((permit, self.hold(&mut state)))
     }
 }

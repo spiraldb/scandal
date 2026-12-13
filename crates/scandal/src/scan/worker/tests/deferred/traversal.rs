@@ -1,0 +1,299 @@
+//! Visit ownership and physical extent across metadata and payload boundaries.
+use super::*;
+use crate::format::KeepOpened;
+use crate::plan::{FileDiscovery, PruneDecision};
+use vortex_error::vortex_err;
+
+#[derive(Debug)]
+struct SelectedGroups(IoBlockingLazy);
+
+mod ordered;
+
+impl LazyNode for SelectedGroups {
+    fn layout(&self) -> crate::plan::LazyLayout<'_> {
+        crate::plan::LazyLayout::InFile
+    }
+
+    fn row_count(&self) -> u64 {
+        2
+    }
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+    fn dtype(&self) -> &DType {
+        self.0.dtype()
+    }
+    fn expand<'a>(
+        &'a self,
+        request: &'a ScanRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        self.0.expand(request, io)
+    }
+}
+
+#[test]
+fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let object = scheduler.register(ObjectSpec::nvme("mem://selected", Some(16)));
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let groups = SelectedGroups(IoBlockingLazy {
+        split: true,
+        object,
+        dtype: dtype.clone(),
+    });
+    let file = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
+        dtype,
+        recorded_filters: Arc::default(),
+        inner: Arc::new(Plan::Deleted {
+            data: Arc::new(Plan::Lazy(Arc::new(groups))),
+            deletes: Arc::new(StaticDeleteSource(RowSet::from_range(0..1))),
+        }),
+    })));
+    let scan = Scan::builder_with_scheduler(
+        file.clone(),
+        request(&file),
+        scheduler.clone(),
+        OrderMode::Unordered,
+    )?
+    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+    .start();
+    let mut owner = scan.worker();
+    let mut peer = scan.worker();
+    assert!(matches!(owner.step()?, Progress::Blocked(_)));
+    let mut reads = Vec::new();
+    assert_eq!(scheduler.take_reads(2, &mut reads), 1);
+    assert_eq!(scan.admission().active_file_count, 1);
+    let Progress::Blocked(wait) = peer.step()? else {
+        panic!("pending selected discovery can still publish work");
+    };
+    assert!(!wait.has_advanced());
+    drop(owner);
+    assert!(wait.has_advanced());
+    assert!(matches!(peer.step()?, Progress::Blocked(_)));
+    assert_eq!(scan.admission().active_file_count, 1);
+    scheduler.complete(
+        reads[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::zeroed(16)),
+            None,
+        )),
+    );
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    let mut actual = Vec::new();
+    for _ in 0..32 {
+        match peer.step()? {
+            Progress::Batch(batch) => {
+                let fields = batch.execute::<StructArray>(&mut ctx)?;
+                let x = fields
+                    .unmasked_field(0)
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut ctx)?;
+                actual.extend_from_slice(x.as_slice::<i64>());
+            }
+            Progress::Yield => continue,
+            Progress::Blocked(_) => panic!("only read already completed"),
+            Progress::Done => {
+                assert_eq!(actual, [20]);
+                let drained = scan.admission();
+                assert_eq!(drained.active_file_count, 0);
+                assert_eq!(drained.peak_file_count, 1);
+                assert_eq!(drained.scheduler.submitted_bytes, 0);
+                return Ok(());
+            }
+        }
+    }
+    panic!("selected run did not drain")
+}
+
+#[derive(Debug)]
+struct Descriptor {
+    inner: Arc<Plan>,
+    decision: PruneDecision,
+    exact: bool,
+}
+
+impl LazyNode for Descriptor {
+    fn layout(&self) -> crate::plan::LazyLayout<'_> {
+        crate::plan::LazyLayout::Descriptor(self)
+    }
+
+    fn row_count(&self) -> u64 {
+        if self.exact { 4 } else { 0 }
+    }
+    fn has_exact_row_count(&self) -> bool {
+        self.exact
+    }
+    fn dtype(&self) -> &DType {
+        self.inner.dtype()
+    }
+    fn prune(&self, _: &ScanQuery) -> PruneDecision {
+        self.decision
+    }
+    fn expand<'a>(
+        &'a self,
+        _: &'a ScanRequest,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        panic!("expanded descriptor without discovery")
+    }
+}
+
+impl FileDiscovery for Descriptor {
+    fn open<'a>(
+        &'a self,
+        _: Option<&'a dyn KeepOpened>,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+        if self.decision == PruneDecision::Prune {
+            return ready(Err(vortex_err!("opened pruned descriptor"))).boxed();
+        }
+        let opened: Arc<dyn LazyNode> = Arc::new(QueryRecordingLazyFile {
+            dtype: self.dtype().clone(),
+            inner: self.inner.clone(),
+            recorded_filters: Arc::default(),
+        });
+        ready(Ok(opened)).boxed()
+    }
+}
+
+fn selected_descriptor(decision: PruneDecision, rows: usize) -> VortexResult<Vec<i64>> {
+    let file = Descriptor {
+        inner: leaf(&[10, 20, 30, 40][..rows]),
+        decision,
+        exact: true,
+    };
+    let input = Arc::new(Plan::Deleted {
+        data: Arc::new(Plan::Lazy(Arc::new(file))),
+        deletes: Arc::new(StaticDeleteSource(RowSet::from_range(3..4))),
+    });
+    values(&Scan::open(
+        input.clone(),
+        request(&input),
+        OrderMode::Unordered,
+    )?)
+}
+
+#[test]
+fn selected_descriptor_prunes_before_required_open() -> VortexResult<()> {
+    assert!(selected_descriptor(PruneDecision::Prune, 4)?.is_empty());
+    assert_eq!(selected_descriptor(PruneDecision::Keep, 4)?, [10, 20, 30]);
+    Ok(())
+}
+
+#[test]
+fn selected_open_preserves_the_entire_physical_extent() {
+    for rows in [3, 0] {
+        let error = selected_descriptor(PruneDecision::Keep, rows).unwrap_err();
+        assert!(error.to_string().contains("physical"), "{error}");
+    }
+}
+
+#[derive(Debug)]
+struct InvalidTail {
+    data: Arc<Plan>,
+    wrong_lookup: bool,
+}
+
+impl PartitionIndex for InvalidTail {
+    fn row_count(&self) -> u64 {
+        2
+    }
+    fn child_row_range(&self, idx: usize) -> Range<u64> {
+        if idx == 0 {
+            0..1
+        } else if self.wrong_lookup {
+            1..2
+        } else {
+            1..3
+        }
+    }
+    fn child_index_at_row(&self, _: u64) -> Option<usize> {
+        Some(1)
+    }
+}
+
+impl PartitionSource for InvalidTail {
+    fn region_count(&self) -> usize {
+        2
+    }
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
+    }
+    fn dtype(&self) -> &DType {
+        self.data.dtype()
+    }
+    fn materialize(&self, i: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        assert_eq!(i, 0, "bad placement reached materialization");
+        Ok(self.data.clone())
+    }
+}
+
+#[test]
+fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<()> {
+    for limit in [Some(1), Some(2), None] {
+        let input = Plan::from_partition_source(Arc::new(InvalidTail {
+            data: leaf(&[7]),
+            wrong_lookup: false,
+        }));
+        let mut builder = Scan::builder(input.clone(), request(&input), OrderMode::RowOrdered)?
+            .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1));
+        if let Some(n) = limit {
+            builder = builder.with_row_limit(n);
+        }
+        let scan = builder.start();
+        let mut worker = scan.worker();
+        let mut peer = scan.worker();
+        let mut rows = 0;
+        let mut outcome = None;
+        for _ in 0..16 {
+            match worker.step() {
+                Ok(Progress::Batch(batch)) => rows += batch.len(),
+                Ok(Progress::Yield) => continue,
+                Ok(Progress::Done) => {
+                    outcome = Some(Ok(rows));
+                    break;
+                }
+                Err(e) => {
+                    outcome = Some(Err(e));
+                    break;
+                }
+                Ok(Progress::Blocked(_)) => panic!("no outstanding I/O or peer"),
+            }
+        }
+        let outcome = outcome.expect("prefix failed to retire");
+        if limit == Some(1) {
+            assert_eq!(outcome?, 1);
+        } else {
+            let error = outcome.unwrap_err();
+            assert!(error.to_string().contains("invalid span"), "{error}");
+            assert!(matches!(peer.step(),Err(e) if e.to_string().contains("invalid span")));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_seeks_must_prove_containment_before_retiring_gaps() {
+    for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        let input = Arc::new(Plan::Deleted {
+            data: Plan::from_partition_source(Arc::new(InvalidTail {
+                data: leaf(&[7]),
+                wrong_lookup: true,
+            })),
+            deletes: Arc::new(StaticDeleteSource(RowSet::from_range(1..2))),
+        });
+        let scan = Scan::open(input.clone(), request(&input), order).unwrap();
+        let error = values(&scan).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid partition lookup"),
+            "{error}"
+        );
+    }
+}

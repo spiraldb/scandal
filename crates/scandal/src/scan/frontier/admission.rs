@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
-use super::{Frontier, FrontierWork, PartitionRun, RetainedEvidence};
-use crate::plan::{Plan, RegionIndex, RowSequence, RowSpan};
+use super::{Frontier, PartitionRun, Placement, RetainedEvidence};
+use crate::plan::{LazyLayout, Plan, RegionIndex, RowSequence};
 use crate::scan::planner::fold::AggregateDemand;
 use crate::sync::WaitQueue;
 
@@ -89,13 +89,12 @@ impl SourcePosition {
     }
 }
 
-/// Values inherited by scouts, leases, pending operations and stolen work.
+/// Values inherited by visits, payloads, pending operations and stolen work.
 /// Only the evidence vector determines whether proofs need revalidation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RegionContext {
-    // Only an unbroken chain of validated physical spans can carry this
-    // offer. A scheduling range is never a substitute for placement.
-    pub(super) index: Option<(Arc<dyn RegionIndex>, RowSpan)>,
+    pub(crate) placement: Placement,
+    pub(crate) index: Option<Arc<dyn RegionIndex>>,
     pub(crate) aggregates: AggregateDemand,
     pub(crate) position: SourcePosition,
     /// A physical child may have its own exact extent without covering the scan.
@@ -105,48 +104,48 @@ pub(crate) struct RegionContext {
     /// within this particular visit when a dynamic proof advances.
     pub(crate) visit_offset: u64,
     pub(super) hints: Option<Arc<super::visits::ZoneHints>>,
-    pub(crate) grant: Option<LazyScoutPermit>,
+    pub(crate) resources: RegionResources,
+}
+
+/// Ownership moves with execution. A traversal cursor can outlive its claims.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RegionResources {
+    pub(crate) file: Option<LazyScoutPermit>,
     /// Retain a racing filter page only until its region is pruned or consumed.
     pub(crate) speculative: Option<Arc<crate::io::IoScope>>,
 }
 
 impl RegionContext {
-    pub(crate) fn offer_index(&mut self, index: Arc<dyn RegionIndex>, root: &Plan) {
-        self.index = root
-            .row_domain()
-            .exact_count()
-            .map(|n| (index, RowSpan::new(0..n)));
-    }
-
-    pub(crate) fn descend_index(&mut self, seq: &RowSequence, child: usize) {
-        self.index = self.index.take().and_then(|(index, parent)| {
-            if seq.domain().exact_count() != Some(parent.row_count()) {
-                return None;
-            }
-            // This offer is optional. Demand discovery reports invalid seams.
-            let local = seq.known_span(child).ok()??;
-            Some((index, RowSpan::new(parent.to_parent(local.rows()))))
-        });
+    pub(crate) fn root(plan: &Plan, reverse: bool, index: Option<Arc<dyn RegionIndex>>) -> Self {
+        Self {
+            placement: Placement::root(0, plan.row_domain(), reverse),
+            index,
+            ..Self::default()
+        }
     }
 
     /// Transparent wrappers keep their physical domain even when they
     /// restrict the live selection. Bind once at the first compacting
     /// expansion or terminal, after crossing any directory boundaries.
     pub(crate) fn bind_index(&mut self, plan: &mut Arc<Plan>, root_deletes: bool) {
-        let Some((_, span)) = &self.index else { return };
+        if self.index.is_none() {
+            return;
+        }
         match plan.as_ref() {
             Plan::RowSequence(_) | Plan::Indexed { .. } | Plan::Deleted { .. } => return,
             Plan::Lazy(node)
                 if !root_deletes
-                    && (node.discovery().is_some() || node.file_layout().is_some()) =>
+                    && (matches!(
+                        node.layout(),
+                        LazyLayout::Descriptor(_) | LazyLayout::ResidentDirectory(_)
+                    )) =>
             {
                 return;
             }
             _ => {}
         }
-        let placed = plan.row_domain().exact_count() == Some(span.row_count());
-        if let Some((index, span)) = self.index.take()
-            && placed
+        if let Some(index) = self.index.take()
+            && let Placement::Root { span, .. } = self.placement
             && let Some(evidence) = index.bind(span.rows())
         {
             *plan = Arc::new(Plan::Indexed {
@@ -155,107 +154,66 @@ impl RegionContext {
             });
         }
     }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.index.is_none()
-            && self.aggregates.shared()
-            && !self.partitioned
-            && self.position.path.is_none()
-            && self.evidence.is_empty()
-            && self.hints.is_none()
-            && self.grant.is_none()
-            && self.speculative.is_none()
-    }
 }
 
 /// A split shares the outstanding claim count. Stale cursors may outlive
 /// their last claim, so the final child takes the run's reference.
 #[derive(Debug)]
-pub(super) struct RunGrant {
+pub(super) struct RunClaims {
     remaining: usize,
-    grant: Option<LazyScoutPermit>,
+    resources: RegionResources,
 }
 
 impl PartitionRun {
-    pub(crate) fn with_retained_evidence(mut self, mut context: RegionContext) -> Self {
-        // A lazy manifest initially needs a file slot itself. Once it
-        // reveals independent files, each child competes for its own slot.
-        // Only partitions inside the same open file share its grant.
-        if self
-            .source
-            .children()
-            .is_some_and(RowSequence::may_open_files)
-        {
-            context.grant = None;
+    pub(super) fn share_resources(mut self) -> Self {
+        let resources = std::mem::take(&mut self.retained_evidence.resources);
+        let remaining = self.claim_count();
+        if remaining != 0 && (resources.file.is_some() || resources.speculative.is_some()) {
+            self.claims = Some(Arc::new(Mutex::new(RunClaims {
+                remaining,
+                resources,
+            })));
         }
-        self.grant = context.grant.take().map(|grant| {
-            Arc::new(Mutex::new(RunGrant {
-                remaining: self.grant_count(),
-                grant: Some(grant),
-            }))
-        });
-        self.retained_evidence = context;
         self
     }
 
-    pub(crate) fn child_context(
-        &self,
-        ordinal: usize,
-        permit: Option<LazyScoutPermit>,
-    ) -> RegionContext {
+    pub(crate) fn child_context(&self, physical: usize, placement: Placement) -> RegionContext {
         let mut context = self.retained_evidence.clone();
         context.partitioned = true;
-        let physical = self.physical_index(ordinal);
         context.position.descend(physical);
-        if let Some(seq) = self.source.children() {
-            context.descend_index(seq, physical);
+        context.placement = placement;
+        if let Some(shared) = &self.claims {
+            let mut claims = shared.lock();
+            debug_assert!(claims.remaining > 0);
+            claims.remaining -= 1;
+            context.resources = if claims.remaining == 0 {
+                std::mem::take(&mut claims.resources)
+            } else {
+                claims.resources.clone()
+            };
         }
-        context.grant = match &self.grant {
-            None => permit,
-            Some(shared) => {
-                let mut run = shared.lock();
-                run.remaining -= 1;
-                if run.remaining == 0 {
-                    run.grant.take()
-                } else {
-                    run.grant.clone()
-                }
-            }
-        };
         context
     }
 
     pub(crate) fn needs_admission(&self) -> bool {
-        self.grant.is_none() && self.is_lazy_parent
+        self.is_lazy_parent
+            && self
+                .claims
+                .as_ref()
+                .is_none_or(|c| c.lock().resources.file.is_none())
     }
 
     pub(super) fn needs_grant(&self, idx: usize) -> bool {
-        self.grant.is_none()
+        self.needs_admission()
             && match self.source.children() {
                 None => false,
                 Some(RowSequence::Stored(children)) => {
-                    children[self.physical_index(idx)].is_unopened_file()
+                    children.needs_file_grant(self.physical_index(idx))
                 }
                 // A sequence may reveal a file only after materialization. Reserve
                 // before advancing its cursor to bound discovery on virtual tables.
                 Some(RowSequence::OnDemand(_)) => self.is_lazy_parent,
             }
-    }
-}
-
-impl FrontierWork {
-    pub(super) fn needs_grant(&self, context: &RegionContext) -> bool {
-        match self {
-            Self::Lease(l) => l.lease_evidence.grant.is_none() && l.plan.is_unopened_file(),
-            Self::Scout(s) => context.grant.is_none() && s.plan.is_unopened_file(),
-        }
-    }
-
-    pub(super) fn attach(&mut self, context: &mut RegionContext, grant: LazyScoutPermit) {
-        match self {
-            Self::Lease(l) => l.lease_evidence.grant = Some(grant),
-            Self::Scout(_) => context.grant = Some(grant),
-        }
     }
 }
 

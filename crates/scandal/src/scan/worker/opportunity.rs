@@ -17,15 +17,6 @@ pub(super) enum FilterInput<'a> {
     Field { data: &'a Plan, can_race: bool },
 }
 
-impl Work {
-    pub(super) fn evidence_peers(&self) -> usize {
-        self.active_workers
-            .load(Ordering::Relaxed)
-            .max(self.options.expected_workers)
-            .max(1)
-    }
-}
-
 impl Worker {
     // Match the bound input by name and type, not by query ordinal. A bare
     // root, nested access or references to multiple physical fields make
@@ -51,7 +42,8 @@ impl Worker {
 
     pub(super) fn opportunity(
         &self,
-        lease: &Lease,
+        plan: &Plan,
+        context: &RegionContext,
         live: &RowSet,
         input: FilterInput<'_>,
     ) -> Opportunity {
@@ -68,9 +60,9 @@ impl Worker {
             return offer;
         }
         let mut requests = Vec::new();
-        let mut can_overlap = lease.lease_evidence.speculative.is_none();
+        let mut can_overlap = context.resources.speculative.is_none();
         let (mut data, columns) = match input {
-            FilterInput::Root(_, columns) => (lease.plan.as_ref(), columns),
+            FilterInput::Root(_, columns) => (plan, columns),
             FilterInput::Field { data, can_race } => {
                 can_overlap &= can_race;
                 (data, &ColMask::all())
@@ -204,7 +196,7 @@ impl Worker {
                 .len()
                 .saturating_mul(Self::leaf_row_elem_bytes(data, columns));
             if matches!(input, FilterInput::Field { .. })
-                && let Plan::Struct { fields, .. } = lease.plan.as_ref()
+                && let Plan::Struct { fields, .. } = plan
                 && let Some(ids) = fields.object_ids()
                 && let [id] = ids.as_slice()
             {
@@ -213,7 +205,7 @@ impl Worker {
         }
         offer.profile = profile.unwrap_or_else(ObjectLatencyProfile::in_memory);
         if offer.overlap.is_some() {
-            offer.price_race(&self.shared.scheduler, Some(self.shared.evidence_peers()));
+            offer.price_race(&self.shared.scheduler, Some(self.shared.peers()));
         }
         if offer.profile.is_high_latency() {
             offer.independent_work =

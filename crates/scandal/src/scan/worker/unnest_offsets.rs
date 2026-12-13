@@ -5,7 +5,75 @@ use vortex_error::vortex_bail;
 use super::*;
 use crate::compile::evidence::CompiledProof;
 
+#[derive(Debug)]
+pub(super) struct PagedLease {
+    pub(super) state: LeaseState,
+    target: super::unnest::UnnestListTarget,
+    page: super::unnest::UnnestOffsetsPlan,
+    tail: Option<Box<super::unnest::UnnestOffsetsPlan>>,
+    pub(super) bufs: ReadBuffers,
+}
+
 impl Worker {
+    pub(super) fn resume_paged_lease(&mut self, page: PagedLease) -> VortexResult<()> {
+        let PagedLease {
+            mut state,
+            target,
+            page,
+            tail,
+            bufs,
+        } = page;
+        if self.revalidate_satisfaction(&mut state.satisfaction) {
+            return self.rerun_invalidated_dynamic_filter(state, &bufs);
+        }
+        self.start_unnest_page(state, target, page, tail, &bufs)
+    }
+
+    /// Publishing a parent interval is separate from consuming a physical
+    /// page. A single parent may span several pages in either direction.
+    pub(super) fn complete_unnest_page(
+        &mut self,
+        mut state: LeaseState,
+        target: super::unnest::UnnestListTarget,
+        next_offsets: super::unnest::UnnestOffsetsPlan,
+        page: Option<ArrayRef>,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if !self.shared.needs_input() {
+            return Ok(None);
+        }
+        let reverse = self.shared.output.is_reverse_rows();
+        if self.planner.has_any_dynamic_conjunct() {
+            state.unnest_resume = Some(next_offsets.resume_point(reverse));
+        }
+        // No sibling can interleave with this interval. Keep its original
+        // position until the last page, including after dynamic revalidation.
+        let ready = if let Some(arr) = page {
+            if let Some(buffer) = self.shared.output.order_buffer() {
+                self.publish_ordered(buffer, state.lease.row_range(), arr, false)?;
+                self.try_pop_ordered_batch()?
+            } else {
+                self.stage_unordered(arr)?;
+                self.pop_ready_batch()?
+            }
+        } else {
+            None
+        };
+        if self.shared.needs_input() {
+            // The previous claim is irrevocable even if input closes during setup.
+            let next = self.after_unnest_offsets_resolved(
+                state,
+                target,
+                next_offsets,
+                &ReadBuffers::empty(),
+            );
+            self.settle_input(next)?;
+            if !self.has_ready_unlock() {
+                self.flush_io_if_dirty();
+            }
+        }
+        Ok(ready)
+    }
+
     pub(super) fn start_unnest_offsets_phase(
         &mut self,
         state: LeaseState,
@@ -39,7 +107,7 @@ impl Worker {
         bufs: ReadBuffers,
     ) -> VortexResult<()> {
         let est_bytes = bufs.total_bytes();
-        let work = ComputeWork::new(
+        let work = ReadyCompute::new(
             true,
             self.lease_runtime(),
             state,
@@ -50,21 +118,6 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) fn finish_terminal_empty_unnest(
-        &mut self,
-        mut state: LeaseState,
-    ) -> VortexResult<()> {
-        if !state.pending_unnest_subpages.is_empty() {
-            let chunks = mem::take(&mut state.pending_unnest_subpages);
-            let batch =
-                LeaseState::combine_unnest_pages(chunks, self.shared.output.is_reverse_rows())?;
-            let span_guard = state.span_guard.take();
-            return self.stage_folded_batch(state.lease.row_range, span_guard, batch);
-        }
-        self.prune_lease(state);
-        Ok(())
-    }
-
     pub(super) fn after_unnest_offsets_resolved(
         &mut self,
         state: LeaseState,
@@ -72,8 +125,8 @@ impl Worker {
         mut offsets_plan: super::unnest::UnnestOffsetsPlan,
         bufs: &ReadBuffers,
     ) -> VortexResult<()> {
-        if self.shared.cancelled.load(Ordering::Acquire) || self.shared.output.is_done() {
-            return self.finish_terminal_empty_unnest(state);
+        if !self.shared.needs_input() {
+            return Ok(());
         }
         let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
@@ -93,10 +146,40 @@ impl Worker {
         let Some(page_offsets) =
             offsets_plan.take_next_page(page_raw_rows, self.shared.output.is_reverse_rows())
         else {
-            return self.finish_terminal_empty_unnest(state);
+            self.prune_lease(state);
+            return Ok(());
         };
         let rem_offsets = (!offsets_plan.is_exhausted()).then(|| Box::new(offsets_plan));
 
+        match (self.shared.output.order_buffer(), rem_offsets) {
+            (Some(buffer), tail)
+                if buffer.await_head(state.lease.row_range().start, tail.is_some()) =>
+            {
+                self.slots
+                    .push(PipelineSlot::AwaitHead(Box::new(PagedLease {
+                        state,
+                        target,
+                        page: page_offsets,
+                        tail,
+                        bufs: bufs.clone(),
+                    })));
+                Ok(())
+            }
+            (_, tail) => self.start_unnest_page(state, target, page_offsets, tail, bufs),
+        }
+    }
+
+    fn start_unnest_page(
+        &mut self,
+        state: LeaseState,
+        target: super::unnest::UnnestListTarget,
+        page_offsets: super::unnest::UnnestOffsetsPlan,
+        rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
+        bufs: &ReadBuffers,
+    ) -> VortexResult<()> {
+        let Some(cu) = self.planner.request.blueprint().compiled_unnest().cloned() else {
+            vortex_bail!("missing compiled UNNEST");
+        };
         if !page_offsets.raw_elem_rows.is_empty() && !cu.elem_conjuncts.is_empty() {
             let elem_conjuncts =
                 snapshot_elem_conjuncts(&cu.elem_conjuncts, self.shared.request.session());
@@ -170,7 +253,8 @@ impl Worker {
             vortex_bail!("Internal error: unnest phase on non-Unnest Blueprint");
         };
         if elem_rows.is_empty() && rem_offsets.is_none() && !offsets_plan.has_any_synth_null {
-            return self.finish_terminal_empty_unnest(state);
+            self.prune_lease(state);
+            return Ok(());
         }
 
         if !elem_rows.is_empty()
@@ -190,7 +274,7 @@ impl Worker {
         // Resume remaining pages through compute completion so a run of
         // immediately available proofs consumes bounded worker turns.
         if elem_rows.is_empty() {
-            let work = ComputeWork::new(
+            let work = ReadyCompute::new(
                 true,
                 self.lease_runtime(),
                 state,

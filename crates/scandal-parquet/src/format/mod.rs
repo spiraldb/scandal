@@ -18,7 +18,7 @@ use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, LazyNode, Plan};
+use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, LazyLayout, LazyNode, Plan};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
@@ -165,6 +165,10 @@ impl ParquetFile {
 }
 
 impl LazyNode for ParquetFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+
     fn is_reusable_metadata(&self) -> bool {
         true
     }

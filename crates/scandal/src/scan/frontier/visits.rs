@@ -33,10 +33,16 @@ impl Visits {
         }
     }
 
-    pub(super) fn child_index_at_row(&self, row: u64) -> Option<usize> {
+    pub(super) fn locate(&self, row: u64) -> VortexResult<(usize, RowSpan)> {
         match self {
-            Self::Children(seq) => seq.child_index_at_row(row),
-            Self::Spans { bounds, .. } => bounds.overlapping(row..row.checked_add(1)?).next(),
+            Self::Children(seq) => seq.locate(row),
+            Self::Spans { bounds, .. } => {
+                let index = bounds
+                    .overlapping(row..row.saturating_add(1))
+                    .next()
+                    .ok_or_else(|| vortex_err!("no window covers physical row {row}"))?;
+                Ok((index, self.partition_span(index)?))
+            }
         }
     }
 

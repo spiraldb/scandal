@@ -17,8 +17,8 @@ use futures::future::BoxFuture;
 use scandal::format::FilePlan;
 use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, IoCx};
+use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
@@ -100,6 +100,10 @@ impl OrcFile {
 }
 
 impl LazyNode for OrcFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+
     fn is_reusable_metadata(&self) -> bool {
         true
     }

@@ -31,6 +31,10 @@ struct RankedFile {
 }
 
 impl LazyNode for RankedFile {
+    fn layout(&self) -> crate::plan::LazyLayout<'_> {
+        crate::plan::LazyLayout::Opaque
+    }
+
     fn row_count(&self) -> u64 {
         self.declared
     }

@@ -29,7 +29,8 @@ mod tests {
     use scandal::format::{IndexProbeCounters, PrunedZones, ScanNeeds, ScanSpec, ScanTuning};
     use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity};
     use scandal::plan::{
-        DeleteSource, EvalCx, FieldId, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet, bound,
+        DeleteSource, EvalCx, FieldId, IoCx, LazyLayout, LazyNode, LeafNode, Plan, ReadBuffers,
+        RowSet, bound,
     };
     use scandal::scan::{OrderMode, Progress, Scan};
 
@@ -207,6 +208,10 @@ mod tests {
         }
 
         impl LazyNode for RecordingLazyFile {
+            fn layout(&self) -> LazyLayout<'_> {
+                LazyLayout::Opaque
+            }
+
             fn row_count(&self) -> u64 {
                 self.rows
             }

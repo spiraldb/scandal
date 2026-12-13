@@ -2,7 +2,6 @@
 //! The frontier rechecks ownership at claim time because a peer may win a race.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use vortex_error::VortexResult;
 
 use super::{LazyStep, PendingNode, PipelineSlot, Worker};
@@ -28,8 +27,8 @@ impl Worker {
                 pipeline.metadata += usize::from(matches!(
                     slot,
                     PipelineSlot::PendingNode {
-                        pending: PendingNode::ScoutLazy {
-                            step: LazyStep::Metadata | LazyStep::Prefetch(_),
+                        pending: PendingNode::Lazy {
+                            step: LazyStep::Metadata | LazyStep::Prefetch,
                             ..
                         },
                         ..
@@ -52,19 +51,15 @@ impl Worker {
         pipeline
     }
 
-    fn peers(&self) -> usize {
-        self.shared
-            .active_workers
-            .load(Ordering::Relaxed)
-            .max(self.expected_workers)
-            .max(1)
-    }
-
     pub(super) fn resources(&self) -> Resources {
         let headroom = self.shared.scheduler.prefetch_headroom_bytes();
         Resources {
             headroom,
-            share: headroom / self.peers().max(self.shared.scheduler.active_sessions()),
+            share: headroom
+                / self
+                    .shared
+                    .peers()
+                    .max(self.shared.scheduler.active_sessions()),
             file_slots: self.max_concurrent_lazy_scouts,
         }
     }
@@ -73,13 +68,13 @@ impl Worker {
         let mut pipeline = self.pipeline();
         let mut turn = self.scheduling.begin(pipeline);
         let demand = self.planner.region_demand(
-            self.uses_ordered_prefix(),
+            self.shared.frontier.uses_prefix(),
             self.shared.output.has_row_limit(),
             self.priority_order.as_ref(),
         );
         let mut progressed = false;
         loop {
-            if *fuel == 0 || self.shared.cancelled.load(Ordering::Acquire) {
+            if *fuel == 0 || self.shared.cancelled() {
                 self.scheduling.stopped = Some(AdmissionStop::PublishReads);
                 break;
             }
@@ -102,11 +97,19 @@ impl Worker {
                             && self.stats.fused_single_rtt_morsels == 0
                             && self.late_mat_gate.mode == LateMaterializationMode::Adaptive
                             && !conjuncts.is_empty()
-                            && (0..conjuncts.len())
-                                .all(|idx| self.bindings.ewma.selectivity_ppm(idx, 0).is_none())
+                            && (0..conjuncts.len()).all(|idx| {
+                                self.shared.bindings.ewma.selectivity_ppm(idx, 0).is_none()
+                            })
                     });
                 match decision {
                     Ok(admission) => admission,
+                    Err(reason)
+                        if demand.prefix
+                            && pipeline.work.ready_count == 0
+                            && matches!(reason, AdmissionStop::Window | AdmissionStop::Memory) =>
+                    {
+                        Admission::pioneer(demand, reason)
+                    }
                     Err(reason) => {
                         self.scheduling.stopped = Some(reason);
                         break;
@@ -124,9 +127,9 @@ impl Worker {
                 break;
             };
             let after = self.pipeline();
-            if after.work.pending_count <= pipeline.work.pending_count {
-                *fuel -= 1;
-            }
+            // Every successful claim spends one transition, even if it
+            // leaves outstanding work for the host to drive.
+            *fuel -= 1;
             self.scheduling.offered(&mut turn, source, pipeline, after);
             progressed = true;
             pipeline = after;
@@ -148,6 +151,9 @@ impl Worker {
                 continue;
             }
             let purpose = match admission.purpose(source) {
+                // A closed optional window can still admit the earliest
+                // required row. Check its position under the claim lock.
+                Err(_) if source == WorkSource::OrderedPrefix => Purpose::Demand,
                 Ok(purpose) => purpose,
                 Err(reason) => {
                     *stop = reason;
@@ -158,7 +164,7 @@ impl Worker {
             let claimed = match source {
                 WorkSource::OrderedPrefix => {
                     *stop = AdmissionStop::OrderedHead;
-                    self.admit_prefix(purpose)?
+                    self.admit_prefix(admission, turn, purpose, stop)?
                 }
                 WorkSource::ReadyRegion => {
                     let ready = self.shared.frontier.pop_front_if(|start, step| {
@@ -166,22 +172,10 @@ impl Worker {
                             *stop = reason;
                             return false;
                         }
-                        if ahead && self.is_past_limit_cutoff(start) {
-                            return false;
-                        }
-                        if self
-                            .shared
-                            .output
-                            .order_buffer()
-                            .is_some_and(|buffer| !buffer.can_admit(start))
-                        {
-                            *stop = AdmissionStop::OrderedHead;
-                            return false;
-                        }
-                        true
+                        !(ahead && self.is_past_limit_cutoff(start))
                     });
-                    if let Some((work, proofs, context)) = ready {
-                        self.start_ready(work, proofs, context, ahead)?;
+                    if let Some((visit, hold)) = ready {
+                        self.advance_visit(visit, hold, ahead)?;
                         true
                     } else {
                         false
@@ -196,37 +190,21 @@ impl Worker {
                         *stop = AdmissionStop::RetryHead;
                         return Ok(None);
                     }
-                    if ahead && let Err(reason) = admission.admits(run.next_step(index)) {
+                    if let Err(reason) = self.admit_step(
+                        admission,
+                        turn,
+                        purpose,
+                        run.next_step(index),
+                        Some(run.visit_count),
+                    ) {
                         *stop = reason;
                         continue;
                     }
-                    if purpose == Purpose::Overlap
-                        && !self.shared.frontier.has_discovery()
-                        && turn.local_share_used(
-                            run.visit_count,
-                            self.peers(),
-                            self.scheduling.rtt_ns > 0
-                                && self.scheduling.rtt_ns
-                                    < self.late_mat_gate.min_rtt_ns_for_fusion,
-                        )
+                    if ahead
+                        && run
+                            .row_range(index)
+                            .is_none_or(|range| self.is_past_limit_cutoff(range.start))
                     {
-                        *stop = AdmissionStop::FairShare;
-                        continue;
-                    }
-                    if let Some(range) = run.row_range(index) {
-                        if ahead && self.is_past_limit_cutoff(range.start) {
-                            continue;
-                        }
-                        if self
-                            .shared
-                            .output
-                            .order_buffer()
-                            .is_some_and(|buffer| !buffer.can_admit(range.start))
-                        {
-                            *stop = AdmissionStop::OrderedHead;
-                            return Ok(None);
-                        }
-                    } else if ahead {
                         continue;
                     }
                     // A lost claim invalidates the candidate. Recompute the
@@ -239,9 +217,6 @@ impl Worker {
                     true
                 }
                 WorkSource::Discovery => {
-                    if *stop == AdmissionStop::OrderedHead {
-                        continue;
-                    }
                     if purpose == Purpose::Overlap
                         && self
                             .local_runs
@@ -253,9 +228,6 @@ impl Worker {
                     self.discover_child(purpose, admission.allow_file, stop)?
                 }
                 WorkSource::SharedRun => {
-                    if *stop == AdmissionStop::OrderedHead {
-                        continue;
-                    }
                     let claim = if self.planner.ordered_reduction {
                         self.shared
                             .frontier

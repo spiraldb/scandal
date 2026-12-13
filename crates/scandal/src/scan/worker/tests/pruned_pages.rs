@@ -61,3 +61,397 @@ fn unnest_resumes_many_fully_pruned_pages_of_one_view() -> VortexResult<()> {
     assert_eq!(decodes.load(Ordering::Relaxed), 0);
     Ok(())
 }
+
+#[test]
+fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<()> {
+    const ELEMENTS: i64 = 4097;
+    let item = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let list = DType::List(Arc::new(item), Nullability::NonNullable);
+    let dtype = DType::Struct(
+        StructFields::new(FieldNames::from(["items"]), vec![list.clone()]),
+        Nullability::NonNullable,
+    );
+    let path = FieldPath::from_name("items");
+    let virtual_dt = UnnestSpec::virtual_row_dtype(&dtype, &path, UnnestNullHandling::Drop)?;
+    let projection = pack([("item", col("items"))], Nullability::NonNullable).bind(&virtual_dt)?;
+    let spec = UnnestSpec::new(path, projection);
+    let bp = Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec.clone())));
+    let parent = |first: i64, count: i64| {
+        let (elements, _, _, decoded) =
+            TrackingLeaf::new(PrimitiveArray::from_iter(first..first + count).into_array());
+        let data = Arc::new(Plan::List {
+            row_count: 1,
+            dtype: list.clone(),
+            mapping: ListMapping::Views {
+                offsets: TrackingLeaf::new(PrimitiveArray::from_iter([0_u64]).into_array()).0,
+                sizes: TrackingLeaf::new(PrimitiveArray::from_iter([count as u64]).into_array()).0,
+            },
+            elements,
+            validity: None,
+        });
+        (
+            Arc::new(Plan::Struct {
+                row_count: 1,
+                fields: Arc::new(VecFieldTable {
+                    dtype: dtype.clone(),
+                    cols: vec![data],
+                }),
+            }),
+            decoded,
+        )
+    };
+    // Two independently completed suffix parents can satisfy the rest
+    // of LIMIT after the head arrives. No single batch has to cover it.
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        let mut children = vec![
+            parent(0, 2).0,
+            parent(2, 1).0,
+            parent(3, 1).0,
+            parent(4, 1).0,
+        ];
+        if mode == OrderMode::Reverse {
+            children.reverse();
+        }
+        let scan = Scan::builder(
+            Plan::from_partitions(dtype.clone(), children),
+            ScanSpec::new(bp.clone()),
+            mode,
+        )?
+        .with_row_limit(4)
+        .with_chunking(Chunking::Aligned { max_rows: 2 })
+        .start();
+        let mut worker = scan.worker();
+        let mut held = Vec::new();
+        for _ in 0..32 {
+            let Step::Compute(work) = worker.poll()? else {
+                break;
+            };
+            match work.row_start() {
+                0 | 3 => held.push(work),
+                _ => assert!(worker.complete(work.execute()?)?.is_none()),
+            }
+        }
+        assert_eq!(held.len(), 2);
+        let first = held.remove(0);
+        assert_eq!(first.row_start(), 0);
+        assert!(worker.complete(first.execute()?)?.is_none());
+        let first = loop {
+            match worker.step()? {
+                Progress::Yield => continue,
+                Progress::Batch(arr) => break arr,
+                other => panic!("head did not complete {other:?}"),
+            }
+        };
+        assert_eq!(first.len(), 2);
+        drop(held);
+        drop(worker);
+        let (tail, _) = collect_all_batches(&scan)?;
+        assert_eq!(tail.iter().map(ArrayRef::len).sum::<usize>(), 2);
+        assert!(!scan.is_cancelled());
+    }
+    let pass =
+        gt_eq(root(), lit(0_i64)).bind(&DType::Primitive(PType::I64, Nullability::NonNullable))?;
+    let filtered = Arc::new(Blueprint::compile_emit(
+        None,
+        Emit::unnest(spec.with_element_filter(pass)),
+    ));
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        for (n, limit) in [(6, None), (6, Some(7)), (17, None), (17, Some(5))] {
+            let (early, _) = parent(0, n);
+            let (late, _) = parent(n, 2);
+            let children = if mode == OrderMode::Reverse {
+                vec![late, early]
+            } else {
+                vec![early, late]
+            };
+            let builder = Scan::builder(
+                Plan::from_partitions(dtype.clone(), children),
+                ScanSpec::new(filtered.clone()),
+                mode,
+            )?
+            .with_chunking(Chunking::Aligned { max_rows: 2 });
+            let scan = if let Some(n) = limit {
+                builder.with_row_limit(n)
+            } else {
+                builder
+            }
+            .start();
+            let mut workers = [scan.worker(), scan.worker()];
+            // Hold an issued suffix across a winning LIMIT. Its owner can
+            // retire immediately, even while the shared page still has rows.
+            let mut suffix = if limit == Some(5) {
+                let Step::Compute(first) = workers[0].poll()? else {
+                    panic!("missing head")
+                };
+                let Step::Compute(second) = workers[1].poll()? else {
+                    panic!("missing suffix")
+                };
+                assert!(first.row_start() < second.row_start());
+                assert!(workers[0].complete(first.execute()?)?.is_none());
+                Some(second)
+            } else {
+                None
+            };
+            let mut actual = Vec::new();
+            let mut ctx = ExecutionCtx::new(scan.session().clone());
+            let mut turn = 0;
+            for _ in 0..256 {
+                let slot = turn % 2;
+                match workers[slot].step()? {
+                    Progress::Batch(batch) => {
+                        assert!(batch.len() <= 2);
+                        if let Some(ticket) = suffix.take() {
+                            let charged = scan.admission().ordered_bytes;
+                            assert!(charged > 0 && !scan.is_exhausted());
+                            workers[1] = scan.worker();
+                            drop(ticket);
+                            assert!(!scan.is_cancelled());
+                            assert_eq!(scan.admission().ordered_bytes, charged);
+                        }
+                        let fields = batch.execute::<StructArray>(&mut ctx)?;
+                        let items = fields
+                            .unmasked_field(0)
+                            .clone()
+                            .execute::<PrimitiveArray>(&mut ctx)?;
+                        actual.extend_from_slice(items.as_slice::<i64>());
+                        turn += 1;
+                    }
+                    Progress::Done if scan.is_exhausted() => break,
+                    Progress::Done | Progress::Blocked(_) => turn += 1,
+                    Progress::Yield => {}
+                }
+            }
+            let mut expected = (0..n + 2).collect::<Vec<_>>();
+            if mode == OrderMode::Reverse {
+                expected[..n as usize].reverse();
+                expected[n as usize..].reverse();
+            }
+            if let Some(n) = limit {
+                expected.truncate(n as usize);
+            }
+            assert_eq!(actual, expected, "{mode:?} {n} {limit:?}");
+            assert_eq!(scan.admission().ordered_bytes, 0);
+            assert!(scan.is_exhausted());
+        }
+    }
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        for limit in [None, Some(17)] {
+            let (early, _) = parent(0, 1);
+            let (late, decoded) = parent(1, ELEMENTS);
+            let children = if mode == OrderMode::Reverse {
+                vec![late, early]
+            } else {
+                vec![early, late]
+            };
+            let input = Plan::from_partitions(dtype.clone(), children);
+            let builder = Scan::builder(input, ScanSpec::new(bp.clone()), mode)?
+                .with_chunking(Chunking::Aligned { max_rows: 8 });
+            let scan = if let Some(n) = limit {
+                builder.with_row_limit(n)
+            } else {
+                builder
+            }
+            .start();
+            let mut owner = scan.worker();
+            let Step::Compute(head) = owner.poll()? else {
+                panic!("expected first parent")
+            };
+            let mut peer = scan.worker();
+            for _ in 0..64 {
+                match peer.step()? {
+                    Progress::Blocked(_) => break,
+                    Progress::Yield => {}
+                    other => panic!("suffix escaped before head: {other:?}"),
+                }
+            }
+            assert_eq!(
+                decoded.load(Ordering::Relaxed),
+                0,
+                "split parent decoded off head"
+            );
+            drop(peer);
+            let mut actual = Vec::new();
+            let mut ctx = ExecutionCtx::new(scan.session().clone());
+            let mut collect = |batch: ArrayRef| -> VortexResult<()> {
+                let fields = batch.execute::<StructArray>(&mut ctx)?;
+                let items = fields
+                    .unmasked_field(0)
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut ctx)?;
+                actual.extend_from_slice(items.as_slice::<i64>());
+                Ok(())
+            };
+            if let Some(batch) = owner.complete(head.execute()?)? {
+                collect(batch)?;
+            }
+            for _ in 0..4096 {
+                match owner.step()? {
+                    Progress::Done => break,
+                    Progress::Batch(batch) => collect(batch)?,
+                    Progress::Blocked(_) | Progress::Yield => {}
+                }
+            }
+            let mut expected: Vec<_> = (1..=ELEMENTS).collect();
+            if mode == OrderMode::Reverse {
+                expected.reverse();
+            }
+            expected.insert(0, 0);
+            if let Some(n) = limit {
+                expected.truncate(n as usize);
+                assert_eq!(decoded.load(Ordering::Relaxed), 16);
+            }
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual, expected);
+            assert!(matches!(owner.step()?, Progress::Done));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        let item = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let dtype = DType::List(Arc::new(item.clone()), Nullability::NonNullable);
+        let plan = Arc::new(Plan::List {
+            row_count: 1,
+            dtype: dtype.clone(),
+            mapping: ListMapping::Offsets(
+                TrackingLeaf::new(PrimitiveArray::from_iter([0_u32, 5]).into_array()).0,
+            ),
+            elements: TrackingLeaf::new(PrimitiveArray::from_iter(0_i64..5).into_array()).0,
+            validity: None,
+        });
+        let source = Arc::new(EvolvingDynamicSource {
+            generation: AtomicU64::new(0),
+            mode: Mutex::new(0),
+        });
+        let predicate = DynamicExpression.try_new_bound_expr(
+            DynamicExpressionOptions::new(source.clone() as Arc<dyn DynamicExpressionSource>),
+            [root().bind(&dtype)?],
+        )?;
+        let spec = UnnestSpec::new(FieldPath::root(), root().bind(&item)?);
+        let bp = Blueprint::compile_emit(Some(predicate), Emit::unnest(spec));
+        let scan = Scan::builder(plan, ScanSpec::new(Arc::new(bp)), mode)?
+            .with_row_limit(4)
+            .with_chunking(Chunking::Aligned { max_rows: 2 })
+            .start();
+        let mut worker = scan.worker();
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        let mut values = Vec::new();
+        for _ in 0..64 {
+            match worker.step()? {
+                Progress::Batch(batch) => {
+                    if values.is_empty() {
+                        *source.mode.lock() = 3;
+                        source.generation.store(1, Ordering::Release);
+                    }
+                    values.extend_from_slice(
+                        batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+                    );
+                }
+                Progress::Yield => {}
+                Progress::Blocked(_) => panic!("stalled list"),
+                Progress::Done => break,
+            }
+        }
+        assert_eq!(
+            values,
+            if mode == OrderMode::Reverse {
+                vec![4, 3, 2, 1]
+            } else {
+                vec![0, 1, 2, 3]
+            }
+        );
+    }
+    Ok(())
+}
+
+/// A format can share offsets or validity between fields on one page.
+/// The next decode must not find that allocation in the execution cache.
+#[derive(Debug)]
+struct PagedElements {
+    item: DType,
+    previous: Mutex<Option<RowSet>>,
+}
+
+impl LeafNode for PagedElements {
+    fn row_count(&self) -> u64 {
+        32
+    }
+    fn dtype(&self) -> &DType {
+        &self.item
+    }
+    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
+    fn decode(
+        &self,
+        rows: &RowSet,
+        _: &ReadBuffers,
+        cx: &mut EvalCx<'_>,
+    ) -> VortexResult<ArrayRef> {
+        if let Some(old) = self.previous.lock().replace(rows.clone()) {
+            assert!(
+                cx.col_cache().get_shared(9, &old).is_none(),
+                "completed page still cached"
+            );
+        }
+        let elements =
+            PrimitiveArray::from_iter(rows.to_runs_vec().into_iter().flatten()).into_array();
+        cx.col_cache_mut()
+            .insert_shared(9, rows.clone(), elements.clone());
+        Ok(elements)
+    }
+}
+
+fn stream_constant_parent(predicate: Option<bool>) -> VortexResult<()> {
+    let item = DType::Primitive(PType::U64, Nullability::NonNullable);
+    let dtype = DType::List(Arc::new(item.clone()), Nullability::NonNullable);
+    let elements = Arc::new(PagedElements {
+        item: item.clone(),
+        previous: Mutex::new(None),
+    });
+    let (offsets, reads, decoded, _) =
+        TrackingLeaf::new(PrimitiveArray::from_iter([0_u32, 32]).into_array());
+    let plan = Arc::new(Plan::List {
+        row_count: 1,
+        dtype: dtype.clone(),
+        mapping: ListMapping::Offsets(offsets),
+        elements: Arc::new(Plan::Leaf(elements.clone())),
+        validity: None,
+    });
+    let spec = UnnestSpec::new(FieldPath::root(), root().bind(&item)?);
+    let filter = predicate.map(|keep| lit(keep).bind(&dtype)).transpose()?;
+    let bp = Blueprint::compile_emit(filter, Emit::unnest(spec));
+    let scan = Scan::builder(plan, ScanSpec::new(Arc::new(bp)), OrderMode::RowOrdered)?
+        .with_chunking(Chunking::Aligned { max_rows: 2 })
+        .start();
+    let (batches, _) = collect_all_batches(&scan)?;
+    if predicate == Some(false) {
+        assert!(batches.is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert_eq!(decoded.load(Ordering::Relaxed), 0);
+        assert!(elements.previous.lock().is_none());
+    } else {
+        assert_eq!(batches.len(), 16);
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        for (n, batch) in batches.into_iter().enumerate() {
+            let start = n as u64 * 2;
+            assert_eq!(
+                batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>(),
+                &[start, start + 1]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn page_inputs_expire_while_output_slices_survive() -> VortexResult<()> {
+    stream_constant_parent(None)
+}
+
+#[test]
+fn page_inputs_follow_only_the_parent_fields_requested() -> VortexResult<()> {
+    stream_constant_parent(Some(false))?;
+    stream_constant_parent(Some(true))
+}

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 
-use super::{ComputeOutcome, ComputeResult, ComputeTask, ComputeWork, LeaseBindings};
+use super::{ComputeOutcome, ComputeTask, Computed, LeaseBindings, ReadyCompute};
 use crate::scan::agg::{AggregateBatch, PartialCursor, PartialWindow, ScanAggState};
 use crate::scan::frontier::LazyScoutPermit;
 
@@ -22,7 +22,7 @@ pub(in crate::scan) struct PartialWork {
     grant: Option<LazyScoutPermit>,
 }
 
-impl ComputeWork {
+impl ReadyCompute {
     pub(in crate::scan) fn partial(
         row_start: u64,
         bindings: Arc<LeaseBindings>,
@@ -69,7 +69,7 @@ impl PartialWork {
         mut self: Box<Self>,
         row_start: u64,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ComputeResult> {
+    ) -> VortexResult<Computed> {
         let more = self.cursor.advance(
             &mut self.state,
             self.bindings.blueprint.aggregates(),
@@ -78,11 +78,11 @@ impl PartialWork {
         )?;
         let batch = self.window.flush(&mut self.state)?;
         let (grant, next) = if more {
-            (None, Some(ComputeWork::resume(row_start, self)))
+            (None, Some(ReadyCompute::resume(row_start, self)))
         } else {
             (self.grant, None)
         };
-        Ok(ComputeResult {
+        Ok(Computed {
             grant,
             outcome: Box::new(ComputeOutcome::Partial { batch, next }),
         })
