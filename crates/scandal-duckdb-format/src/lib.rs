@@ -10,10 +10,12 @@
 pub mod catalog;
 pub mod codec;
 pub mod deser;
+mod discovery;
 pub mod format;
 pub mod header;
 pub mod lazy;
 pub mod merge;
+mod metadata;
 pub mod plan;
 pub mod probe;
 pub mod stats;

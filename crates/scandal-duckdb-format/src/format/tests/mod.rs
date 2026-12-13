@@ -20,6 +20,7 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::DuckDbSession;
 
+mod discovery;
 mod fixture;
 
 use fixture::{COLUMNS, Fixture, ROWS, blueprint, col};

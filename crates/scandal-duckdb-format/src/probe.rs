@@ -5,38 +5,26 @@ use std::cmp::Ordering as CmpOrdering;
 use std::ops::Range;
 use std::sync::Arc;
 
-use bytes::Bytes;
-use futures::future::BoxFuture;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::{ExtensionArray, PrimitiveArray, VarBinViewArray};
-use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, VortexSessionExecute};
-use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use scandal::budget::{CacheTier, PinnedKind, S3FifoCache};
-use scandal::io::{ByteRead, IoScheduler, ObjectId, Priority, ReadTarget};
+use scandal::io::{IoScheduler, ObjectId};
 use scandal::kernel::{ProbeKey, SortOrder, ZoneGallop, ZoneKeySpan};
-use scandal::plan::{
-    ColMask, DeleteSource, FieldId, IoCx, KeySlice, LeafNode, Plan, ReadBuffers, RowSequence,
-    RowSet,
-};
+use scandal::plan::{ColMask, FieldId, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
+use scandal::probe::ProbeCache;
 use scandal::probe::random::RandomProbe;
 use scandal::probe::sorted::{SortedProbe, SortedProbeOrderMode};
 
 use crate::DuckDbSession;
-use crate::catalog::{DuckDbCatalog, DuckDbSegmentDesc, DuckDbStatsVecExt, DuckDbTableMeta};
+use crate::catalog::{DuckDbSegmentDesc, DuckDbStatsVecExt, DuckDbTableMeta};
 use crate::codec::DuckDbColumnDecoder;
-use crate::deser::{MetaBlockPointer, MetaReadError, MetadataBlockStore};
-use crate::header::{BLOCK_START, DuckDbChecksum, DuckDbFileHeader};
-use crate::lazy::DuckDbOpenOptions;
+use crate::deser::{MetaReadError, MetadataBlockStore};
 use crate::plan::{DuckDbColumnLeaf, DuckDbDatabase, DuckDbPlanBuilder};
 use crate::types::{DuckDbCompression, DuckDbStatValue, DuckDbStats};
-
-const DEFAULT_DUCKDB_DATA_CACHE_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_DUCKDB_PINNED_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 impl DuckDbTableMeta {
     /// Returns `true` iff any `RowGroup` in this table has committed `RowVersionManager` delete vectors.
@@ -152,260 +140,23 @@ impl DuckDbTableMeta {
         object_id: ObjectId,
         store: &Arc<MetadataBlockStore>,
     ) -> VortexResult<Arc<Plan>> {
-        let base_plan =
-            DuckDbPlanBuilder::new(object_id, Arc::new(self.clone()), Arc::clone(store))
-                .with_lazy_row_groups(false)
-                .build()?;
-        Ok(DuckDbProbeDeleteSource::adapt_plan(&base_plan, self))
-    }
-}
-
-/// Zero-I/O `DeleteSource` adapter for [`RandomProbe`] (`ResolvingDeletes` resolves `fetch_deleted`
-/// synchronously in 0 I/O and caches chunk-local `deleted_rows` across waves).
-#[derive(Clone, Debug)]
-struct DuckDbProbeDeleteSource {
-    deleted_rows: RowSet,
-}
-
-impl DuckDbProbeDeleteSource {
-    fn adapt_plan(plan: &Arc<Plan>, table: &DuckDbTableMeta) -> Arc<Plan> {
-        let non_empty_deletes: Vec<Option<RowSet>> = table
-            .row_groups
-            .iter()
-            .filter(|rg| rg.tuple_count > 0)
-            .map(|rg| rg.deleted_rows.clone())
-            .collect();
-
-        match plan.as_ref() {
-            Plan::Deleted { data, .. } => {
-                if let Some(Some(deleted)) = non_empty_deletes.first() {
-                    return Arc::new(Plan::Deleted {
-                        data: Arc::clone(data),
-                        deletes: Arc::new(Self {
-                            deleted_rows: deleted.clone(),
-                        }),
-                    });
-                }
-                Arc::clone(plan)
-            }
-            Plan::RowSequence(RowSequence::Stored(children)) => {
-                let adapted: Vec<Arc<Plan>> = children
-                    .iter()
-                    .enumerate()
-                    .map(
-                        |(idx, child)| match (child.as_ref(), non_empty_deletes.get(idx)) {
-                            (Plan::Deleted { data, .. }, Some(Some(deleted))) => {
-                                Arc::new(Plan::Deleted {
-                                    data: Arc::clone(data),
-                                    deletes: Arc::new(Self {
-                                        deleted_rows: deleted.clone(),
-                                    }),
-                                })
-                            }
-                            _ => Arc::clone(child),
-                        },
-                    )
-                    .collect();
-                Plan::from_partitions(children.dtype().clone(), adapted)
-            }
-            _ => Arc::clone(plan),
-        }
-    }
-}
-
-impl DeleteSource for DuckDbProbeDeleteSource {
-    fn fetch_deleted(
-        &self,
-        surviving: &RowSet,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<RowSet>> {
-        let out = self.deleted_rows.intersect(surviving);
-        Box::pin(async move { Ok(out) })
+        DuckDbPlanBuilder::new(object_id, Arc::new(self.clone()), Arc::clone(store))
+            .with_lazy_row_groups(false)
+            .build()
     }
 }
 
 impl DuckDbDatabase {
-    /// Pins this database's `12 KiB` header (`PinnedKind::Footer`) and all loaded `MetadataManager`
-    /// blocks (`PinnedKind::ZoneMap`) into `cache` so cold `CacheTier::Data` point-lookup churn
-    /// never evicts `.duckdb` structural metadata.
-    pub fn pin_metadata_in_cache(
-        &self,
-        cache: &S3FifoCache<ReadTarget, BufferHandle>,
-    ) -> VortexResult<usize> {
-        let mut pinned_count = 0_usize;
-        if let Some(raw_hdr) = self.metadata_store().raw_header()
-            && let Ok(hdr_len_u32) = u32::try_from(raw_hdr.len())
-        {
-            let hdr_target = ReadTarget::new(self.object_id(), ByteRead::range(0, hdr_len_u32));
-            let weight = raw_hdr.len();
-            let handle = BufferHandle::new_host(ByteBuffer::from(raw_hdr));
-            if cache.insert(
-                hdr_target,
-                handle,
-                weight,
-                CacheTier::Pinned(PinnedKind::Footer),
-            ) {
-                pinned_count += 1;
-            }
-        }
-
-        let header = &self.catalog().header;
-        let alloc_u32 = u32::try_from(header.active_db.block_alloc_size)
-            .map_err(|e| vortex_err!("block_alloc_size exceeds u32: {e}"))?;
-        for (bid, raw_block) in self.metadata_store().raw_blocks_snapshot() {
-            let off = header.active_db.block_file_offset(bid)?;
-            let target = ReadTarget::new(self.object_id(), ByteRead::range(off, alloc_u32));
-            let weight = raw_block.len();
-            let handle = BufferHandle::new_host(ByteBuffer::from(raw_block));
-            if cache.insert(
-                target,
-                handle,
-                weight,
-                CacheTier::Pinned(PinnedKind::ZoneMap),
-            ) {
-                pinned_count += 1;
-            }
-        }
-        Ok(pinned_count)
-    }
-
-    /// Opens a `.duckdb` database consulting `cache` (`S3FifoCache`) before issuing physical I/O
-    /// and pinning newly fetched header + metadata blocks under `CacheTier::Pinned`.
-    pub async fn open_cached(
-        object_id: ObjectId,
-        cache: &S3FifoCache<ReadTarget, BufferHandle>,
-        options: DuckDbOpenOptions,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<Self> {
-        let hdr_u32 = u32::try_from(BLOCK_START).unwrap_or(12_288);
-        let hdr_usize = hdr_u32 as usize;
-        let hdr_target = ReadTarget::new(object_id, ByteRead::range(0, hdr_u32));
-
-        let raw_hdr = if let Some(hit) = cache.get(&hdr_target) {
-            let host = hit
-                .as_host_opt()
-                .ok_or_else(|| vortex_err!("Expected host BufferHandle for cached header"))?;
-            vortex_ensure!(
-                host.len() >= hdr_usize,
-                "Short cached DuckDB header: expected {hdr_usize}, got {}",
-                host.len()
-            );
-            Bytes::from_owner(host.slice(0..hdr_usize))
-        } else {
-            let batch = io.submit_fetch([hdr_target], Priority::Pioneer);
-            let handles = batch.wait().await?;
-            let host = handles[0]
-                .as_host_opt()
-                .ok_or_else(|| vortex_err!("Expected host BufferHandle for header read"))?;
-            vortex_ensure!(
-                host.len() >= hdr_usize,
-                "Short DuckDB header read: expected {hdr_usize}, got {}",
-                host.len()
-            );
-            let sliced = host.slice(0..hdr_usize);
-            let _ = cache.insert(
-                hdr_target,
-                BufferHandle::new_host(sliced.clone()),
-                hdr_usize,
-                CacheTier::Pinned(PinnedKind::Footer),
-            );
-            Bytes::from_owner(sliced)
-        };
-
-        let header = DuckDbFileHeader::parse_prefix(raw_hdr.as_ref())?;
-        let meta_store = MetadataBlockStore::with_header(header.clone());
-        meta_store.set_raw_header(raw_hdr);
-
-        if !header.active_db.has_meta_block() {
-            let catalog = DuckDbCatalog::parse(header, &meta_store)
-                .map_err(|e| vortex_err!("Catalog parse error: {e:?}"))?;
-            return Ok(Self::from_raw_parts(
-                object_id,
-                Arc::new(catalog),
-                Arc::new(meta_store),
-                options,
-            ));
-        }
-
-        if !options.defer_column_metadata {
-            let mut initial_blocks = Vec::new();
-            let free_ptr = MetaBlockPointer::new(header.active_db.free_list, 0);
-            if free_ptr.is_valid() {
-                initial_blocks.push(free_ptr.block_id());
-            }
-            let root_ptr = MetaBlockPointer::new(header.active_db.meta_block, 0);
-            if root_ptr.is_valid() && !initial_blocks.contains(&root_ptr.block_id()) {
-                initial_blocks.push(root_ptr.block_id());
-            }
-            fetch_or_pin_meta_blocks(object_id, &header, &initial_blocks, cache, &meta_store, io)
-                .await?;
-
-            loop {
-                match DuckDbCatalog::read_registered_metadata_blocks(&header, &meta_store) {
-                    Ok(all_ids) => {
-                        let missing: Vec<i64> = all_ids
-                            .into_iter()
-                            .filter(|&bid| !meta_store.contains(bid))
-                            .collect();
-                        if !missing.is_empty() {
-                            fetch_or_pin_meta_blocks(
-                                object_id,
-                                &header,
-                                &missing,
-                                cache,
-                                &meta_store,
-                                io,
-                            )
-                            .await?;
-                        }
-                        break;
-                    }
-                    Err(MetaReadError::NeedBlock(bid)) => {
-                        fetch_or_pin_meta_blocks(
-                            object_id,
-                            &header,
-                            &[bid],
-                            cache,
-                            &meta_store,
-                            io,
-                        )
-                        .await?;
-                    }
-                    Err(MetaReadError::Corrupt(err)) => return Err(err),
-                }
-            }
-        } else {
-            let root_ptr = MetaBlockPointer::new(header.active_db.meta_block, 0);
-            if root_ptr.is_valid() {
-                fetch_or_pin_meta_blocks(
-                    object_id,
-                    &header,
-                    &[root_ptr.block_id()],
-                    cache,
-                    &meta_store,
-                    io,
-                )
-                .await?;
-            }
-        }
-
-        let catalog = loop {
-            match DuckDbCatalog::parse(header.clone(), &meta_store) {
-                Ok(cat) => break cat,
-                Err(MetaReadError::NeedBlock(bid)) => {
-                    fetch_or_pin_meta_blocks(object_id, &header, &[bid], cache, &meta_store, io)
-                        .await?;
-                }
-                Err(MetaReadError::Corrupt(err)) => return Err(err),
-            }
-        };
-
-        Ok(Self::from_raw_parts(
-            object_id,
-            Arc::new(catalog),
-            Arc::new(meta_store),
-            options,
-        ))
+    // In-memory images have a caller-supplied object id. An I/O open
+    // already knows the unique registry in which that id was allocated.
+    fn check_registry(&self, scheduler: &Arc<IoScheduler>) -> VortexResult<()> {
+        vortex_ensure!(
+            self.registry
+                .as_ref()
+                .is_none_or(|id| id.ptr_eq(&Arc::downgrade(scheduler))),
+            "DuckDB object belongs to another I/O scheduler"
+        );
+        Ok(())
     }
 
     /// Extracts `(plan_row_range, ZoneKeySpan<K>)` bounds for `table_name` from `BaseStatistics`.
@@ -433,6 +184,7 @@ impl DuckDbDatabase {
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<SortedProbe<K>> {
+        self.check_registry(&scheduler)?;
         let tbl = self
             .catalog()
             .table(table_name)
@@ -452,34 +204,31 @@ impl DuckDbDatabase {
     }
 
     /// Opens a [`RandomProbe`] (`ProbeWave::RowIds` & `ProbeWave::Keys`) over `table_name` with a
-    /// dedicated `S3FifoCache` (`32 MiB` data + `8 MiB` pinned reserve) pre-seeded with `.duckdb` metadata.
+    /// dedicated `S3FifoCache` (`32 MiB` data + `8 MiB` pinned reserve).
     pub fn open_random_probe(
         &self,
         table_name: &str,
         proj_cols: ColMask,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<RandomProbe> {
-        let cache = Arc::new(S3FifoCache::new(
-            DEFAULT_DUCKDB_DATA_CACHE_BYTES,
-            DEFAULT_DUCKDB_PINNED_CACHE_BYTES,
-        ));
+        let cache = ProbeCache::for_scheduler(&scheduler);
         self.open_random_probe_with_cache(table_name, proj_cols, scheduler, cache)
     }
 
-    /// Opens a [`RandomProbe`] over `table_name` sharing `cache` and pinning all `.duckdb` metadata
-    /// blocks under `CacheTier::Pinned`.
+    /// Opens a [`RandomProbe`] over `table_name` sharing the structural cache used by `open_cached`.
     pub fn open_random_probe_with_cache(
         &self,
         table_name: &str,
         proj_cols: ColMask,
         scheduler: Arc<IoScheduler>,
-        cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>,
+        cache: ProbeCache,
     ) -> VortexResult<RandomProbe> {
+        self.check_registry(&scheduler)?;
         let tbl = self
             .catalog()
             .table(table_name)
             .ok_or_else(|| vortex_err!("DuckDB table {table_name:?} not found in catalog"))?;
-        let _ = self.pin_metadata_in_cache(&cache)?;
+        cache.check_scheduler(&scheduler)?;
         let plan = tbl.random_probe_plan(self.object_id(), self.metadata_store())?;
         Ok(
             RandomProbe::open_files_with_cache(vec![plan], proj_cols, None, scheduler, cache)
@@ -504,7 +253,7 @@ pub trait DuckDbRandomProbeExt: Sized {
         table_name: &str,
         proj_cols: ColMask,
         scheduler: Arc<IoScheduler>,
-        cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>,
+        cache: ProbeCache,
     ) -> VortexResult<Self>;
 }
 
@@ -523,86 +272,10 @@ impl DuckDbRandomProbeExt for RandomProbe {
         table_name: &str,
         proj_cols: ColMask,
         scheduler: Arc<IoScheduler>,
-        cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>,
+        cache: ProbeCache,
     ) -> VortexResult<Self> {
         db.open_random_probe_with_cache(table_name, proj_cols, scheduler, cache)
     }
-}
-
-async fn fetch_or_pin_meta_blocks(
-    object_id: ObjectId,
-    header: &DuckDbFileHeader,
-    block_ids: &[i64],
-    cache: &S3FifoCache<ReadTarget, BufferHandle>,
-    store: &MetadataBlockStore,
-    io: &mut IoCx<'_>,
-) -> VortexResult<()> {
-    let alloc_u32 = u32::try_from(header.active_db.block_alloc_size)
-        .map_err(|e| vortex_err!("block_alloc_size exceeds u32: {e}"))?;
-    let alloc_usize = alloc_u32 as usize;
-
-    let mut uncached_ids = Vec::new();
-    let mut uncached_offsets = Vec::new();
-    let mut uncached_targets = Vec::new();
-
-    for &bid in block_ids {
-        if bid < 0 || store.contains(bid) || uncached_ids.contains(&bid) {
-            continue;
-        }
-        let off = header.active_db.block_file_offset(bid)?;
-        let target = ReadTarget::new(object_id, ByteRead::range(off, alloc_u32));
-        if let Some(hit) = cache.get(&target) {
-            let host = hit
-                .as_host_opt()
-                .ok_or_else(|| vortex_err!("Expected host BufferHandle for cached meta block"))?;
-            vortex_ensure!(
-                host.len() >= alloc_usize,
-                "Short cached DuckDB metadata block {bid}: need {alloc_usize}, got {}",
-                host.len()
-            );
-            store.insert_raw(bid, Bytes::from_owner(host.slice(0..alloc_usize)));
-        } else {
-            uncached_ids.push(bid);
-            uncached_offsets.push(off);
-            uncached_targets.push(target);
-        }
-    }
-
-    if uncached_targets.is_empty() {
-        return Ok(());
-    }
-
-    // Sort by block_id so `IoScheduler` coalesces adjacent metadata blocks cleanly.
-    let mut order_idx: Vec<usize> = (0..uncached_ids.len()).collect();
-    order_idx.sort_unstable_by_key(|&i| uncached_ids[i]);
-    let sorted_targets: Vec<ReadTarget> = order_idx.iter().map(|&i| uncached_targets[i]).collect();
-
-    let batch = io.submit_fetch(sorted_targets.iter().copied(), Priority::Pioneer);
-    let handles = batch.wait().await?;
-
-    for (&orig_i, handle) in order_idx.iter().zip(handles.iter()) {
-        let bid = uncached_ids[orig_i];
-        let off = uncached_offsets[orig_i];
-        let target = uncached_targets[orig_i];
-        let host = handle
-            .as_host_opt()
-            .ok_or_else(|| vortex_err!("Expected host BufferHandle for meta block {bid}"))?;
-        vortex_ensure!(
-            host.len() >= alloc_usize,
-            "Short DuckDB metadata block {bid}: need {alloc_usize}, got {}",
-            host.len()
-        );
-        let sliced = host.slice(0..alloc_usize);
-        DuckDbChecksum::verify_block(sliced.as_slice(), off)?;
-        let _ = cache.insert(
-            target,
-            BufferHandle::new_host(sliced.clone()),
-            alloc_usize,
-            CacheTier::Pinned(PinnedKind::ZoneMap),
-        );
-        store.insert_raw(bid, Bytes::from_owner(sliced));
-    }
-    Ok(())
 }
 
 /// Stateless sorted key-stream prober implementing [`scandal::plan::LeafNode::probe_sorted`] for [`DuckDbColumnLeaf`].

@@ -404,6 +404,12 @@ The Tokio object-store adapter reads an already-open local file synchronously in
 
 Each poll of a format operation must complete, signal a retry, or register a wakeup. A child session or a flight leader can provide the wakeup. Historical fetch counts and unrelated scheduler activity cannot. Scandal checks this contract at the node boundary. A retained waker alone cannot guarantee a well-behaved plug-in will eventually wake it.
 
+#### Reusable probe reads and catalog ownership
+
+Random and sorted probes share `ProbeCache`. Its scheduler defines the namespace of every `ReadTarget`. Rebinding that cache to another scheduler is an error even if the two schedulers share a budget. A metered index registers for reclamation and holds aliases of the physical transfer. Cache weight controls replacement. It creates no second charge. Structural reads validate hits as well as fresh results before exposing them to a parser.
+
+DuckDB scans, probes and resident images follow the same catalog cursor. The cursor requests missing physical blocks. Only `open_cached` publishes structural reads into the probe cache. An execution-funded open releases the header before submitting the next batch, skips whole-file and speculative tail reads, and owns the verified payloads until its last alias drops. A file with such payloads cannot enter `KeepOpened`. Deferred row groups and evidence share parsed column descriptors. A metered continuation owns its own missing raw inputs and can drop them on cancellation without modifying a reusable root. Parsed Rust descriptors and allocator overhead remain outside the host payload budget.
+
 ### 4.2 Relaxed Segment-Only `SegmentBudget` & `IoLimits`
 A file grant limits discovery and descendant work. A physical reservation limits outstanding host operations through acknowledgement. When host I/O is metered, its segment permit passes into the returned allocation. The allocation stays active through fan-out and then becomes resident. Its final byte alias returns the grant, even after cache eviction, execution teardown or a zero-copy export. A short suffix conservatively holds the admitted length. Metered reads are planned for in-place delivery. A stronger requirement arriving during a transfer can use an already aligned pointer. If a new alignment cannot be satisfied, all required members of that slab return to admission before any alias escapes. A compatible sibling could otherwise pin the entire slab while awaiting its replacement. This can cost another read. A malformed exact response cannot authorize another attempt.
 

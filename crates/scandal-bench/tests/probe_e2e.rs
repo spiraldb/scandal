@@ -52,7 +52,6 @@ use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
-use scandal::budget::S3FifoCache;
 use scandal::format::{FileFormat, ScanNeeds, ScanTuning};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
@@ -60,6 +59,7 @@ use scandal::io::{
 };
 use scandal::kernel::SortOrder;
 use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, Plan, RowSet};
+use scandal::probe::ProbeCache;
 use scandal::probe::{
     CompositeKey, KeySchema, PointProbeProgress, Probe, ProbeBatch, ProbeWave, RowAddress,
 };
@@ -407,7 +407,7 @@ fn unsorted_multi_file_row_id_probe_vortex_and_parquet_with_deletes_and_coalesci
         }),
     });
 
-    let cache = Arc::new(S3FifoCache::new(8 << 20, 2 << 20));
+    let cache = ProbeCache::new(&scheduler, 8 << 20, 2 << 20);
     let mut probe = Probe::open_files_with_cache(
         vec![vx_deleted, pq_deleted],
         proj,
@@ -509,13 +509,13 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
             open_vortex_zoned_plan(&vx_sess, &scheduler, obj, raw, &[FieldId(0), FieldId(1)])?
         };
 
-        let cache = Arc::new(S3FifoCache::new(512 * 1024, 256 * 1024));
+        let cache = ProbeCache::new(&scheduler, 512 * 1024, 256 * 1024);
         let mut probe = Probe::open_files_with_cache(
             vec![plan],
             proj.clone(),
             Some(key_schema.clone()),
             Arc::clone(&scheduler),
-            Arc::clone(&cache),
+            cache.clone(),
         );
 
         // Hot working set: 12 keys concentrated in Zones 2 & 11, mixed with deliberate misses

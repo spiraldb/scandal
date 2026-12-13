@@ -229,7 +229,7 @@ impl LazyNode for DuckDbFile {
     }
 
     fn is_reusable_metadata(&self) -> bool {
-        true
+        self.meta_store.reusable()
     }
 
     fn has_exact_row_count(&self) -> bool {

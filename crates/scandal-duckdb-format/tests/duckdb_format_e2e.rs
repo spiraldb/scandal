@@ -2006,8 +2006,8 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
 
 #[test]
 fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -> VortexResult<()> {
-    use scandal::budget::S3FifoCache;
     use scandal::kernel::{CoalesceConfig, SortOrder};
+    use scandal::probe::ProbeCache;
     use scandal::probe::random::{
         KeySchema, PointProbeProgress, ProbeWave, RandomProbe, RowAddress,
     };
@@ -2049,12 +2049,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     // Tight `1.5 MiB` Data tier (holds ~6 `256 KiB` data blocks across ~9-12 blocks in 4 RowGroups,
     // forcing `Data`-tier S3-FIFO evictions while keeping the newest RowGroup's 3 column blocks hot!)
     // + `2 MiB` Pinned tier so `.duckdb` metadata blocks in `CacheTier::Pinned` NEVER get evicted!
-    let cache = Arc::new(S3FifoCache::with_shards(
-        1536 * 1024,
-        2 * 1024 * 1024,
-        1,
-        512,
-    ));
+    let cache = ProbeCache::for_block_size(&sched, 1536 * 1024, 2 * 1024 * 1024, 256 * 1024);
 
     let db = {
         let scope = sched.scope();
@@ -2077,7 +2072,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
         "rand_tbl",
         ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
         Arc::clone(&sched),
-        Arc::clone(&cache),
+        cache.clone(),
     )?;
 
     // Wave 1: Unsorted `_row_id`s across all 4 RowGroups, including:
@@ -2214,7 +2209,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
             "rand_tbl",
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
             Arc::clone(&sched),
-            Arc::clone(&cache),
+            cache,
         )?
         .with_key_schema(KeySchema::sorted_primary(
             FieldId(0),

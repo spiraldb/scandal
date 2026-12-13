@@ -7,22 +7,20 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use rustc_hash::FxHashMap;
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
-use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
-use crate::io::{IoLimits, IoScheduler, IoScope, IoSession, ReadTarget};
+use crate::io::{IoLimits, IoScheduler, IoScope, IoSession};
 use crate::kernel::{
     CompositeKeySpec, CompressedProbe, ProbeKey, RowKey, SortDirection, SortOrder, SortedNullSpan,
     ZoneKeySpan,
 };
 use crate::morsel::CanonicalSlots;
 use crate::plan::{ColMask, FieldId, FieldMaskOps, KeySlice, Plan, RowSet};
+use crate::probe::ProbeCache;
 use crate::probe::projection::{Projection, Projections, logical_keys};
-use crate::probe::reads::Cache;
 use crate::probe::sorted::key_spans::{KeySpanFetch, KeySpanWave};
 
 use super::file_cursor::{FileCursor, SortedFileState};
@@ -101,7 +99,7 @@ pub struct SortedProbe<K = i64> {
     io_session: IoSession,
     canonical_slots: CanonicalSlots,
     exec_ctx: ExecutionCtx,
-    hot_buffers: FxHashMap<ReadTarget, BufferHandle>,
+    cache: ProbeCache,
     key_io_requests: usize,
     payload_io_requests: usize,
     key_runs_probed: usize,
@@ -289,12 +287,12 @@ impl<K: ProbeKey> SortedProbe<K> {
             wave: ActiveWave::Idle,
             exclude_emitted_upto,
             exclude_matched,
+            cache: ProbeCache::for_scheduler(&scheduler),
             scheduler,
             io_scope,
             io_session,
             canonical_slots: CanonicalSlots::new(),
             exec_ctx: ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone()),
-            hot_buffers: FxHashMap::default(),
             key_io_requests: 0,
             payload_io_requests: 0,
             key_runs_probed: 0,
@@ -642,7 +640,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                 }
                 ActiveWave::FetchingKeys { tasks, mut wave } => {
                     if let Some(waiter) = wave.poll(
-                        Cache::Sorted(&mut self.hot_buffers),
+                        &self.cache,
                         &self.io_scope,
                         &mut self.io_session,
                         &mut self.key_io_requests,
@@ -656,7 +654,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                 }
                 ActiveWave::FetchingPayload { matches, mut wave } => {
                     if let Some(waiter) = wave.poll(
-                        Cache::Sorted(&mut self.hot_buffers),
+                        &self.cache,
                         &self.io_scope,
                         &mut self.io_session,
                         &mut self.payload_io_requests,
