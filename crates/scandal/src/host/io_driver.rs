@@ -25,33 +25,6 @@ use crate::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadId, R
 /// individual read in a [`HostIoDriver::execute_batch`] submission finishes.
 pub type HostIoBatchStream = BoxStream<'static, (PhysicalReadId, SharedVortexResult<ReadResult>)>;
 
-// A popped read owns its scheduler reservation even before its future is first polled.
-struct SubmittedRead<'a> {
-    scheduler: &'a IoScheduler,
-    id: PhysicalReadId,
-    completed: bool,
-}
-
-impl SubmittedRead<'_> {
-    fn complete(mut self, result: SharedVortexResult<ReadResult>) {
-        self.completed = true;
-        self.scheduler.complete(self.id, result);
-    }
-}
-
-impl Drop for SubmittedRead<'_> {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.scheduler.complete(
-                self.id,
-                Err(Arc::new(vortex_err!(
-                    "host read cancelled before completion"
-                ))),
-            );
-        }
-    }
-}
-
 impl IoScheduler {
     /// Drive one batch of reads, acknowledging every issued ID even if the
     /// batch is dropped mid-flight. Dropping a read future must cancel its I/O.
@@ -63,8 +36,7 @@ impl IoScheduler {
     where
         F: Future<Output = SharedVortexResult<ReadResult>>,
     {
-        let mut reads = Vec::new();
-        self.take_reads(max_batch, &mut reads);
+        let reads = self.issue_reads(None, max_batch);
         let count = reads.len();
         if count == 0 {
             return 0;
@@ -72,16 +44,9 @@ impl IoScheduler {
         let execute = &execute;
         let mut pending: FuturesUnordered<_> = reads
             .into_iter()
-            .map(|read| {
-                let submission = SubmittedRead {
-                    scheduler: self,
-                    id: read.id,
-                    completed: false,
-                };
-                async move {
-                    let result = execute(read).await;
-                    submission.complete(result);
-                }
+            .map(|(read, submission)| async move {
+                let result = execute(read).await;
+                submission.complete(result);
             })
             .collect();
         while pending.next().await.is_some() {}
@@ -122,6 +87,8 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
         self.execute_read(pr)
     }
 
+    /// Transport only. Retain the corresponding [`super::ReadAck`] tokens
+    /// until each result or until the stream has stopped the operations.
     /// Submits a batch of popped [`PhysicalRead`]s together and yields each `(PhysicalReadId, result)`
     /// as soon as it completes (avoiding per-read async task spawns when the underlying storage
     /// supports multi-range batching such as `VortexReadAt::read_ranges`).
@@ -139,7 +106,19 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
 
     /// Drains up to `max_batch` queued [`PhysicalRead`]s from `scheduler` and completes them synchronously.
     /// Returns the number of physical reads completed.
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize;
+    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
+        let reads = scheduler.issue_reads(None, max_batch);
+        let count = reads.len();
+        for (read, ack) in reads {
+            let result = self.execute_read_sync(read).unwrap_or_else(|| {
+                Err(Arc::new(vortex_err!(
+                    "asynchronous transport needs an I/O pump"
+                )))
+            });
+            ack.complete(result);
+        }
+        count
+    }
 
     /// Releases any driver-internal file descriptor, path entry, or memory buffer associated with `id`.
     fn unregister_object(&self, _id: ObjectId) {}
@@ -279,18 +258,6 @@ impl HostIoDriver for MemoryObjectDriver {
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
         let res = self.exec_sync_one(&pr);
         Box::pin(async move { res })
-    }
-
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
-        let mut reads = Vec::new();
-        scheduler.take_reads(max_batch, &mut reads);
-        let count = reads.len();
-        for pr in reads {
-            let id = pr.id;
-            let res = self.exec_sync_one(&pr);
-            scheduler.complete(id, res);
-        }
-        count
     }
 
     fn drive_async<'a>(
@@ -544,18 +511,6 @@ impl HostIoDriver for LocalFileDriver {
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
         let res = self.pread_one(&pr);
         Box::pin(async move { res })
-    }
-
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
-        let mut reads = Vec::new();
-        scheduler.take_reads(max_batch, &mut reads);
-        let count = reads.len();
-        for pr in reads {
-            let id = pr.id;
-            let res = self.pread_one(&pr);
-            scheduler.complete(id, res);
-        }
-        count
     }
 
     fn drive_async<'a>(

@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
-use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{
     GetOptions, GetRange, GetResultPayload, ObjectMeta, ObjectStore, collect_bytes,
@@ -256,30 +255,9 @@ impl HostIoDriver for ObjectStoreDriver {
         let Some(handle) = &self.runtime else {
             return 0;
         };
-        let mut reads = Vec::new();
-        scheduler.take_reads(max_batch, &mut reads);
-        let count = reads.len();
-        if count == 0 {
-            return 0;
-        }
-        let results: Vec<_> = handle.block_on(async {
-            let mut futs: FuturesUnordered<_> = reads
-                .into_iter()
-                .map(|pr| {
-                    let id = pr.id;
-                    async move { (id, self.fetch_result(pr, Some(scheduler)).await) }
-                })
-                .collect();
-            let mut done = Vec::with_capacity(count);
-            while let Some(item) = futs.next().await {
-                done.push(item);
-            }
-            done
-        });
-        for (id, res) in results {
-            scheduler.complete(id, res);
-        }
-        count
+        handle.block_on(
+            scheduler.drive_reads(max_batch, |read| self.fetch_result(read, Some(scheduler))),
+        )
     }
 
     fn unregister_object(&self, id: ObjectId) {

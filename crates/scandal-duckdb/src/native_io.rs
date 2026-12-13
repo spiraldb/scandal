@@ -38,6 +38,7 @@ use std::thread::ThreadId;
 
 use parking_lot::Condvar;
 use parking_lot::Mutex;
+use scandal::host::{IssuedReads, ReadAck};
 use scandal::io::ByteRead;
 use scandal::io::IoScheduler;
 use scandal::io::ObjectId;
@@ -502,15 +503,15 @@ impl DuckDbIo {
     /// thread (`DrainOutcome::PerformedInline`). Remote VFS reads are wrapped in [`DuckDbReadTask`]
     /// so DuckDB executes them on its async task pool (`DrainOutcome::Blocked`).
     fn try_drain_or_defer<T>(&self, session_id: scandal::io::SessionId) -> DrainOutcome<T> {
-        let mut reads = Vec::with_capacity(8);
-        self.0
+        let reads = self
+            .0
             .scheduler
-            .take_reads_for_session(session_id, MAX_READ_TASKS, &mut reads);
-        if reads.is_empty() {
+            .issue_owned_reads(Some(session_id), MAX_READ_TASKS);
+        if reads.len() == 0 {
             return DrainOutcome::Empty;
         }
         if reads
-            .iter()
+            .descriptors()
             .all(|r| is_local_location(&r.identity.location))
         {
             if cfg!(test) {
@@ -523,15 +524,7 @@ impl DuckDbIo {
             }
             return DrainOutcome::PerformedInline;
         }
-        let origin = thread::current().id();
-        let tasks: Vec<DuckDbReadTask> = reads
-            .into_iter()
-            .map(|read| DuckDbReadTask {
-                read: Some(read),
-                io: self.clone(),
-                origin,
-            })
-            .collect();
+        let tasks = self.tasks(reads);
         NATIVE_IO_STATS
             .blocked_on_reads
             .fetch_add(1, Ordering::Relaxed);
@@ -555,11 +548,12 @@ impl DuckDbIo {
 
     /// One task for each read the scheduler can form now, up to `max`. Never blocks.
     pub(crate) fn take_tasks(&self, max: usize) -> Vec<DuckDbReadTask> {
-        let mut reads = Vec::new();
-        self.0.scheduler.take_reads(max, &mut reads);
+        self.tasks(self.0.scheduler.issue_owned_reads(None, max))
+    }
+
+    fn tasks(&self, reads: IssuedReads<Arc<IoScheduler>>) -> Vec<DuckDbReadTask> {
         let origin = thread::current().id();
         reads
-            .into_iter()
             .map(|read| DuckDbReadTask {
                 read: Some(read),
                 io: self.clone(),
@@ -587,9 +581,7 @@ impl DuckDbIo {
 
     /// Performs the next formable read, if any. Returns whether there was one.
     fn perform_next(&self) -> bool {
-        let mut reads = Vec::with_capacity(1);
-        self.0.scheduler.take_reads(1, &mut reads);
-        let Some(read) = reads.pop() else {
+        let Some(read) = self.0.scheduler.issue_owned_reads(None, 1).next() else {
             return false;
         };
         self.perform(read);
@@ -597,7 +589,7 @@ impl DuckDbIo {
     }
 
     /// Performs `read` and completes it. A reader that panics fails the read.
-    fn perform(&self, read: PhysicalRead) {
+    fn perform(&self, (read, ack): (PhysicalRead, ReadAck)) {
         if cfg!(test) {
             NATIVE_IO_STATS.reads.fetch_add(1, Ordering::Relaxed);
         }
@@ -611,14 +603,14 @@ impl DuckDbIo {
                 panic_message(&*panic)
             ))
         });
-        self.0.scheduler.complete(read.id, result.map_err(Arc::new));
+        ack.complete(result.map_err(Arc::new));
     }
 }
 
 /// One read for DuckDB to run. Dropped without running, it fails the read, so no fetch of it
 /// waits forever.
 pub(crate) struct DuckDbReadTask {
-    read: Option<PhysicalRead>,
+    read: Option<(PhysicalRead, ReadAck)>,
     io: DuckDbIo,
     /// The thread that stepped the worker and formed the read.
     origin: ThreadId,
@@ -629,7 +621,7 @@ impl DuckDbReadTask {
     pub(crate) fn io_size(&self) -> u64 {
         self.read
             .as_ref()
-            .map_or(0, |read| u64::try_from(read.read.len()).unwrap_or(0))
+            .map_or(0, |(read, _)| u64::try_from(read.read.len()).unwrap_or(0))
     }
 
     /// Performs the read, then every read that became formable meanwhile.
@@ -651,23 +643,10 @@ impl DuckDbReadTask {
     }
 }
 
-impl Drop for DuckDbReadTask {
-    fn drop(&mut self) {
-        if let Some(read) = self.read.take() {
-            self.io.0.scheduler.complete(
-                read.id,
-                Err(Arc::new(vortex_err!(
-                    "DuckDB dropped the read's task before running it"
-                ))),
-            );
-        }
-    }
-}
-
 impl fmt::Debug for DuckDbReadTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DuckDbReadTask")
-            .field("read", &self.read)
+            .field("read", &self.read.as_ref().map(|(read, _)| read))
             .finish_non_exhaustive()
     }
 }

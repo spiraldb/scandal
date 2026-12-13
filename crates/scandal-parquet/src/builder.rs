@@ -661,18 +661,17 @@ impl ParquetIoPump {
     /// Synchronously satisfies all queued `PhysicalRead`s in `scheduler` from an in-memory `Bytes` buffer.
     /// Returns `(reads_completed, total_bytes_transferred)`.
     pub fn pump_in_memory(scheduler: &IoScheduler, file_bytes: &Bytes) -> (usize, u64) {
-        let mut reads = Vec::new();
-        scheduler.take_reads(usize::MAX, &mut reads);
+        let reads = scheduler.issue_reads(None, usize::MAX);
         let count = reads.len();
         let mut transferred = 0u64;
         let total_len = u64::try_from(file_bytes.len()).unwrap_or(u64::MAX);
 
-        for pr in reads {
+        for (pr, ack) in reads {
             let res = Self::slice_bytes_read(file_bytes, total_len, &pr.read);
             if let Ok(ref r) = res {
                 transferred = transferred.saturating_add(u64::try_from(r.bytes.len()).unwrap_or(0));
             }
-            scheduler.complete(pr.id, res);
+            ack.complete(res);
         }
         (count, transferred)
     }

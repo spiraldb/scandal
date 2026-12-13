@@ -11,7 +11,7 @@ use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::host::HostIoDriver;
-use scandal::io::{IoScheduler, ObjectId, PhysicalRead, ReadResult};
+use scandal::io::{ObjectId, PhysicalRead, ReadResult};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
@@ -219,18 +219,6 @@ impl HostIoDriver for CallbackIoDriver {
     ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
         let res = self.exec_sync_one(&pr);
         Box::pin(async move { res })
-    }
-
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
-        let mut reads = Vec::new();
-        scheduler.take_reads(max_batch, &mut reads);
-        let count = reads.len();
-        for pr in reads {
-            let id = pr.id;
-            let res = self.exec_sync_one(&pr);
-            scheduler.complete(id, res);
-        }
-        count
     }
 
     fn unregister_object(&self, id: ObjectId) {

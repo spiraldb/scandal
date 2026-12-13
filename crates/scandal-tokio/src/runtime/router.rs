@@ -444,21 +444,4 @@ impl HostIoDriver for RuntimeIoRouter {
         }
         Box::pin(async move { drv.execute_read_with_scheduler(pr, scheduler).await })
     }
-
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
-        let mut reads = Vec::new();
-        scheduler.take_reads(max_batch, &mut reads);
-        let count = reads.len();
-        for pr in reads {
-            let id = pr.id;
-            let res = match self.execute_read_sync(pr) {
-                Some(r) => r,
-                None => Err(Arc::new(vortex_err!(
-                    "Cannot drive async ObjectStore read via synchronous drive_sync without pump"
-                ))),
-            };
-            scheduler.complete(id, res);
-        }
-        count
-    }
 }

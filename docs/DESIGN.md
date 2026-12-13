@@ -380,6 +380,8 @@ A format stages a wave with `IoCx::submit_batch`. The context publishes all depe
 
 A fetch carries one live-consumer charge through retries. Existing-only subscribers cannot initiate a queued transfer, change its alignment or fund dispatch for their session. They can still consume an issued transfer if the original sponsor leaves. The range index stores membership. Transfer alignment comes from the current sponsors and is checked again after funding. The physical reservation stays with the scheduler through acknowledgment, even when the final consumer leaves. Retirement never implies that hardware has stopped.
 
+Host drivers use `issue_reads` for scoped work and `issue_owned_reads` when moving an operation to an independent task. Each issued batch owns its unstarted tail. Each started operation carries a single `ReadAck` bound to the issuing scheduler. Dropping either cancels the corresponding reads. A transport must stop accessing the resource before it releases the acknowledgement, including during unwinding. A detached transport must carry the acknowledgement through termination. Dropping its join handle alone cannot provide that guarantee. Raw `take_reads` callers must uphold the same protocol manually.
+
 Each poll of a format operation must complete, signal a retry, or register a wakeup. A child session or a flight leader can provide the wakeup. Historical fetch counts and unrelated scheduler activity cannot. Scandal checks this contract at the node boundary. A retained waker alone cannot guarantee a well-behaved plug-in will eventually wake it.
 
 ### 4.2 Relaxed Segment-Only `SegmentBudget` & `IoLimits`

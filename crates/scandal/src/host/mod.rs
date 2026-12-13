@@ -5,12 +5,14 @@
 //!   early-cancellation flag.
 
 pub mod io_driver;
+mod issued;
 pub mod sync_scanner;
 pub mod telemetry;
 #[cfg(feature = "vortex-io")]
 pub mod vortex_io;
 
 pub use io_driver::{HostIoBatchStream, HostIoDriver, LocalFileDriver, MemoryObjectDriver};
+pub use issued::{IssuedReads, ReadAck};
 pub use sync_scanner::SyncArrayScanner;
 pub use telemetry::HostScanTelemetry;
 #[cfg(feature = "vortex-io")]

@@ -44,6 +44,21 @@ impl Wake for ThreadUnparker {
 pub struct ScandalRunner;
 
 impl ScandalRunner {
+    #[cfg(unix)]
+    fn drive_local(
+        scheduler: &scandal::io::IoScheduler,
+        file: &std::fs::File,
+        file_len: u64,
+        max: usize,
+    ) -> bool {
+        let reads = scheduler.issue_reads(None, max);
+        let advanced = reads.len() != 0;
+        for (read, ack) in reads {
+            ack.complete(exec_local_pread_fast(file, file_len, read.read));
+        }
+        advanced
+    }
+
     /// Runs `scan` with `num_workers` concurrent workers and `io_concurrency` in-flight I/O reads.
     pub async fn run(
         scan: Arc<Scan>,
@@ -106,18 +121,7 @@ impl ScandalRunner {
         if let Some((ref file, file_len)) = local_file {
             // Drain any pre-seeded `IoIntent::Prefetch` / `Demand` reads upfront so sub-ms NVMe
             // scans hit `EntryState::Held` immediately with 0 `Progress::Blocked` transitions!
-            let mut prime_reads = Vec::with_capacity(32);
-            loop {
-                prime_reads.clear();
-                scan.scheduler().take_reads(32, &mut prime_reads);
-                if prime_reads.is_empty() {
-                    break;
-                }
-                for pr in prime_reads.drain(..) {
-                    let res = exec_local_pread_fast(file, file_len, pr.read);
-                    scan.scheduler().complete(pr.id, res);
-                }
-            }
+            while Self::drive_local(scan.scheduler(), file, file_len, 32) {}
         }
 
         #[cfg(unix)]
@@ -131,24 +135,14 @@ impl ScandalRunner {
                 let file_pf = Arc::clone(file);
                 let stop_pf = Arc::clone(&stop_prefetch);
                 pumps.push(tokio::task::spawn_blocking(move || {
-                    let mut pf_reads = Vec::with_capacity(8);
                     while !stop_pf.load(Ordering::Relaxed) {
-                        pf_reads.clear();
-                        sched_pf.take_reads(8, &mut pf_reads);
-                        if pf_reads.is_empty() {
+                        if !Self::drive_local(&sched_pf, &file_pf, file_len, 8) {
                             std::thread::yield_now();
-                            if stop_pf.load(Ordering::Relaxed) {
+                            if stop_pf.load(Ordering::Relaxed)
+                                || !Self::drive_local(&sched_pf, &file_pf, file_len, 8)
+                            {
                                 break;
                             }
-                            pf_reads.clear();
-                            sched_pf.take_reads(8, &mut pf_reads);
-                            if pf_reads.is_empty() {
-                                break;
-                            }
-                        }
-                        for pr in pf_reads.drain(..) {
-                            let res = exec_local_pread_fast(&file_pf, file_len, pr.read);
-                            sched_pf.complete(pr.id, res);
                         }
                     }
                 }));
@@ -167,7 +161,6 @@ impl ScandalRunner {
                     let mut w = scan_w.worker();
                     let unparker = Arc::new(ThreadUnparker(std::thread::current()));
                     let waker = Waker::from(unparker);
-                    let mut inline_reads = Vec::with_capacity(8);
                     let mut cpu_ns = 0_u64;
                     let mut wait_ns = 0_u64;
                     loop {
@@ -181,23 +174,16 @@ impl ScandalRunner {
                             Progress::Blocked(waiter) => {
                                 let block_t0 = Instant::now();
                                 #[cfg(unix)]
-                                if let Some((ref file, file_len)) = local_c {
-                                    inline_reads.clear();
-                                    scan_w.scheduler().take_reads(8, &mut inline_reads);
-                                    if !inline_reads.is_empty() {
-                                        for pr in inline_reads.drain(..) {
-                                            let res =
-                                                exec_local_pread_fast(file, file_len, pr.read);
-                                            scan_w.scheduler().complete(pr.id, res);
-                                        }
-                                        wait_ns = wait_ns.saturating_add(
-                                            u64::try_from(block_t0.elapsed().as_nanos())
-                                                .unwrap_or(u64::MAX),
-                                        );
-                                        continue;
-                                    }
+                                if let Some((ref file, file_len)) = local_c
+                                    && Self::drive_local(scan_w.scheduler(), file, file_len, 8)
+                                {
+                                    wait_ns = wait_ns.saturating_add(
+                                        u64::try_from(block_t0.elapsed().as_nanos())
+                                            .unwrap_or(u64::MAX),
+                                    );
+                                    continue;
                                 }
-                                let _ = (&local_c, &mut inline_reads);
+                                let _ = &local_c;
                                 if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                     std::thread::park();
                                 }
@@ -216,17 +202,14 @@ impl ScandalRunner {
 
         if local_file.is_none() {
             let mut in_flight = FuturesUnordered::new();
-            let mut phys_reads = Vec::new();
             loop {
                 let drv_waiter = scan.scheduler().driver_waiter();
                 while in_flight.len() < max_io {
-                    phys_reads.clear();
-                    scan.scheduler()
-                        .take_reads(max_io - in_flight.len(), &mut phys_reads);
-                    if phys_reads.is_empty() {
+                    let reads = scan.scheduler().issue_reads(None, max_io - in_flight.len());
+                    if reads.len() == 0 {
                         break;
                     }
-                    for pr in phys_reads.drain(..) {
+                    for (pr, ack) in reads {
                         let store_c = Arc::clone(&store);
                         let loc_c = location.clone();
                         in_flight.push(async move {
@@ -252,7 +235,7 @@ impl ScandalRunner {
                                     }
                                 }
                             };
-                            (pr.id, res)
+                            (ack, res)
                         });
                     }
                 }
@@ -261,22 +244,16 @@ impl ScandalRunner {
                     let waiter_fut = drv_waiter.wait();
                     futures::pin_mut!(waiter_fut);
                     match select(in_flight.next(), waiter_fut).await {
-                        Either::Left((Some((id, res)), _)) => match res {
+                        Either::Left((Some((ack, res)), _)) => match res {
                             Ok((bytes, object_len)) => {
                                 let buf = ByteBuffer::from(bytes);
-                                scan.scheduler().complete(
-                                    id,
-                                    Ok(scandal::ReadResult {
-                                        bytes: BufferHandle::new_host(buf),
-                                        object_len,
-                                    }),
-                                );
+                                ack.complete(Ok(scandal::ReadResult {
+                                    bytes: BufferHandle::new_host(buf),
+                                    object_len,
+                                }));
                             }
                             Err(e) => {
-                                scan.scheduler().complete(
-                                    id,
-                                    Err(Arc::new(vortex_err!("object_store error: {e}"))),
-                                );
+                                ack.complete(Err(Arc::new(vortex_err!("object_store error: {e}"))));
                             }
                         },
                         Either::Left((None, _)) | Either::Right(((), _)) => {}
@@ -290,16 +267,8 @@ impl ScandalRunner {
         } else {
             #[cfg(unix)]
             if let Some((ref file, file_len)) = local_file {
-                let mut drv_reads = Vec::with_capacity(16);
                 while !handles.iter().all(tokio::task::JoinHandle::is_finished) {
-                    drv_reads.clear();
-                    scan.scheduler().take_reads(16, &mut drv_reads);
-                    if !drv_reads.is_empty() {
-                        for pr in drv_reads.drain(..) {
-                            let res = exec_local_pread_fast(file, file_len, pr.read);
-                            scan.scheduler().complete(pr.id, res);
-                        }
-                    } else {
+                    if !Self::drive_local(scan.scheduler(), file, file_len, 16) {
                         tokio::task::yield_now().await;
                     }
                 }

@@ -19,6 +19,10 @@ mod offer;
 mod tests;
 
 impl IoScheduler {
+    /// Low-level driver API. The host must acknowledge every returned ID on
+    /// this scheduler, including on early exit. Prefer [`Self::issue_reads`]
+    /// or [`Self::issue_owned_reads`] for automatic cancellation.
+    ///
     /// Pulls up to `max` coalesced [`PhysicalRead`]s ready for execution, respecting per-object
     /// concurrency, global `IoLimits::concurrency`, and `IoLimits::in_flight_bytes` (with Pioneer
     /// priority ordering `(Priority::{Pioneer, Demand, Prefetch}, seq)`).
