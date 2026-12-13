@@ -143,7 +143,6 @@ impl Interest {
                 end,
                 buffer: parent.clone(),
                 owners: Default::default(),
-                sessions: SmallVec::new(),
                 _permit: grant.0,
             });
             return retention;
@@ -238,11 +237,6 @@ impl Retention {
         };
         // A suffix slab's end is the extent used to validate its stripe.
         let read = read.resolve_suffix(Some(slab.end));
-        for fetch in &entry.fetches {
-            if !slab.sessions.contains(&fetch.session_id) {
-                slab.sessions.push(fetch.session_id);
-            }
-        }
         slab.owners
             .extend(entry.shared_scopes.iter().map(|&scope| (scope, read)));
         // Only a real gap (or a discovered suffix) gives a one-shot consumer
@@ -265,7 +259,6 @@ impl Retention {
         index: usize,
         entry: &mut DemandEntry,
         ack: &mut Acknowledging<'_>,
-        metered: bool,
     ) -> bool {
         while self
             .held
@@ -284,16 +277,13 @@ impl Retention {
         if !entry.has_consumers() {
             return false;
         }
-        if metered
-            && let Some(EntryState::Held {
-                buffer, _permit, ..
-            }) = state
+        if let Some(EntryState::Held {
+            buffer, _permit, ..
+        }) = state
             && buffer.is_on_device()
+            && !ack.retain_device(_permit)
         {
-            let Some(permit) = ack.retain_device() else {
-                return false;
-            };
-            *_permit = Some(permit);
+            return false;
         }
         let Some(held) = state.take() else {
             return false;
@@ -320,7 +310,7 @@ impl Retention {
                     superseded.slab(old);
                 }
             }
-        } else if !slab.sessions.is_empty() {
+        } else {
             // Keep the newest previous wave and every slab with sibling
             // owners. Rotate backwards once, preserving lookup order.
             let mut kept_previous = false;
@@ -329,8 +319,10 @@ impl Retention {
                     break;
                 };
                 let previous = old.end <= slab.offset
-                    && !old.sessions.is_empty()
-                    && old.sessions.iter().all(|id| slab.sessions.contains(id));
+                    && old
+                        .owners
+                        .iter()
+                        .all(|(owner, _)| slab.owners.iter().any(|(scope, _)| scope == owner));
                 if previous && kept_previous {
                     released += old.buffer.len();
                     superseded.slab(old);

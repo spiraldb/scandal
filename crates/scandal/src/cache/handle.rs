@@ -221,7 +221,7 @@ impl ScanKvCache {
     }
 
     /// Evaluates [`CachePolicy::should_store`] on `candidate`; if admitted, invokes `make_payload`
-    /// once and enqueues the job non-blockingly into [`CacheWriteSink`].
+    /// once after reserving capacity in [`CacheWriteSink`].
     ///
     /// Returns `true` iff the job was both admitted by policy and accepted into the write queue.
     pub fn maybe_enqueue_write(
@@ -238,9 +238,10 @@ impl ScanKvCache {
             }
             StoreDecision::Store { ttl_secs, priority } => {
                 self.stats.writes_admitted.fetch_add(1, Ordering::Relaxed);
-                let payload = make_payload();
-                let job = CacheWriteJob::new(candidate.key, payload, ttl_secs, priority);
-                self.write_sink.try_enqueue(job, &self.stats)
+                self.write_sink
+                    .try_enqueue_with(candidate.estimated_bytes, &self.stats, || {
+                        CacheWriteJob::new(candidate.key, make_payload(), ttl_secs, priority)
+                    })
             }
         }
     }

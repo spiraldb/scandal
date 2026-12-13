@@ -1,11 +1,12 @@
 //! Sans-IO request, priority, coalescing, and completion types (`R4`, `R12`, `R19`).
 
+use std::error::Error;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
-use vortex_error::SharedVortexResult;
+use vortex_error::{SharedVortexResult, VortexError};
 
 use super::object::{ObjectId, ObjectIdentity};
 
@@ -487,7 +488,39 @@ pub struct ReadResult {
     pub object_len: Option<u64>,
 }
 
+/// A conflicting extent describes a different object. Narrowing the
+/// request cannot make it a valid response for this registration.
+#[derive(Debug)]
+struct ExtentConflict;
+
+impl std::fmt::Display for ExtentConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("conflicting length for registered object")
+    }
+}
+impl Error for ExtentConflict {}
+
 impl ReadResult {
+    /// Compare the response with an established object extent before
+    /// publishing a view or interpreting a failed expansion as a miss.
+    pub fn check_extent(&self, known: Option<u64>) -> SharedVortexResult<()> {
+        if let (Some(expected), Some(actual)) = (known, self.object_len)
+            && expected != actual
+        {
+            return Err(std::sync::Arc::new(VortexError::external(ExtentConflict)));
+        }
+        Ok(())
+    }
+
+    /// Only failures specific to a wider physical read can be retried
+    /// by reducing it to the original required range.
+    #[must_use]
+    pub fn conflicts(error: &VortexError) -> bool {
+        error
+            .source()
+            .is_some_and(|source| source.is::<ExtentConflict>())
+    }
+
     /// Wraps a completed `BufferHandle` with optional discovered `object_len`.
     #[must_use]
     pub const fn new(bytes: BufferHandle, object_len: Option<u64>) -> Self {

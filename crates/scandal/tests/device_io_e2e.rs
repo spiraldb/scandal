@@ -661,6 +661,46 @@ mod tests {
     }
 
     #[test]
+    fn device_publication_wakes_another_driver_without_refunding_the_cache() {
+        let device = DeviceId(5);
+        let pool = SegmentBudget::new(8).with_device_limit(device, 16);
+        let [a, b] = std::array::from_fn(|_| {
+            Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool.clone())))
+        });
+        let submit = |io: &Arc<IoScheduler>, len, retain| {
+            let id = io.register(ObjectSpec::nvme("device", Some(16)));
+            let scope = io.scope();
+            let mut batch = ReadBatchBuilder::default();
+            batch.add_fetch_placed_opts(
+                ReadTarget::new(id, ByteRead::range(0, len)),
+                MemoryPlacement::Device(device),
+                retain,
+            );
+            let pending = scope.submit_batch(&mut scope.session(), batch, Priority::Demand);
+            (scope, pending)
+        };
+        let (owner, first) = submit(&a, 8, true);
+        let (_, ack) = a.issue_reads(None, 1).next().unwrap();
+        let (_peer, other) = submit(&b, 16, false);
+        let waiting = pool.waiter();
+        assert_eq!(b.issue_reads(None, 1).len(), 0);
+        assert!(!waiting.has_advanced());
+        let bytes = MockDeviceBuffer::new(device, vec![7; 8], Alignment::new(1), Arc::default());
+        ack.complete(Ok(ReadResult::new(BufferHandle::new_device(bytes), None)));
+        assert!(waiting.has_advanced());
+        assert!(matches!(first.poll(), ReadBatchStep::Ready(Ok(_))));
+        assert_eq!(pool.device_in_use_bytes(device), 0);
+        assert_eq!(pool.device_cached_bytes(device), 8);
+        let (_, second) = b.issue_reads(None, 1).next().unwrap();
+        assert_eq!(pool.device_in_use_bytes(device), 16);
+        drop(second);
+        assert!(matches!(other.poll(), ReadBatchStep::Ready(Err(_))));
+        owner.clear();
+        assert_eq!(pool.device_in_use_bytes(device), 0);
+        assert_eq!(pool.device_cached_bytes(device), 0);
+    }
+
+    #[test]
     fn device_callbacks_cannot_interrupt_independent_delivery_or_credit_transfer() {
         for fault in [Fault::Slice, Fault::Align, Fault::Upgrade] {
             let device = DeviceId(9);

@@ -551,22 +551,17 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         max_ghost_entries: usize,
     ) -> Self {
         let shards_pow2 = num_shards.clamp(1, 64).next_power_of_two();
-        let per_shard_data = if data_cap_bytes == 0 {
-            0
-        } else {
-            (data_cap_bytes / shards_pow2).max(1)
-        };
-        let per_shard_pinned = if pinned_cap_bytes == 0 {
-            0
-        } else {
-            (pinned_cap_bytes / shards_pow2).max(1)
+        // Distribute each byte once, even when a tiny tier gets
+        // fewer bytes than there are shards.
+        let share = |capacity: usize, index: usize| {
+            capacity / shards_pow2 + usize::from(index < capacity % shards_pow2)
         };
         let per_shard_ghost = (max_ghost_entries / shards_pow2).max(64);
         let shards = (0..shards_pow2)
-            .map(|_| S3FifoShard {
+            .map(|index| S3FifoShard {
                 inner: RwLock::new(S3FifoInner::new(
-                    per_shard_data,
-                    per_shard_pinned,
+                    share(data_cap_bytes, index),
+                    share(pinned_cap_bytes, index),
                     per_shard_ghost,
                 )),
             })
@@ -834,6 +829,23 @@ mod tests {
             let cache = self.cache.upgrade().expect("live index");
             assert!(cache.shards[0].inner.try_write().is_some());
             self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn tiny_tiers_never_round_up_once_per_shard() {
+        for (data, pinned) in [(0, 1), (3, 0), (3, 2)] {
+            let cache = S3FifoCache::with_shards(data, pinned, 16, 64);
+            for id in 0..128u64 {
+                let tier = if id % 2 == 0 {
+                    CacheTier::Pinned(PinnedKind::Footer)
+                } else {
+                    CacheTier::Data
+                };
+                cache.insert(id, id, 1, tier);
+                assert!(cache.resident_bytes() <= data + pinned);
+            }
+            assert_eq!(cache.resident_bytes(), data + pinned);
         }
     }
 

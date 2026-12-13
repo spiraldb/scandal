@@ -295,7 +295,6 @@ pub(super) struct CoalescedSlab {
     /// Each cache grant has a scope and a normalized target. Multiple grants
     /// on the same backing still consume just one permit.
     pub(super) owners: FxHashSet<(ScopeId, ByteRead)>,
-    pub(super) sessions: SmallVec<[SessionId; 2]>,
     pub(super) _permit: Option<CachedPermit>,
 }
 
@@ -327,15 +326,20 @@ impl CoalescedSlab {
             return None;
         };
         let end = offset.checked_add(u64::from(len))?;
-        let index = slabs
-            .iter()
-            .rposition(|s| s.placement == placement && s.offset <= offset && end <= s.end)?;
-        let slab = &slabs[index];
-        let start = usize::try_from(offset - slab.offset).ok()?;
-        let stop = start.checked_add(len as usize)?;
-        (stop <= slab.buffer.len()
-            && scheduler.usable_cache_alignment((read, placement), slab.buffer.alignment(), start))
-        .then_some((index, start..stop))
+        slabs.iter().enumerate().rev().find_map(|(index, slab)| {
+            if slab.placement != placement || end > slab.end {
+                return None;
+            }
+            let start = usize::try_from(offset.checked_sub(slab.offset)?).ok()?;
+            let stop = start.checked_add(len as usize)?;
+            (stop <= slab.buffer.len()
+                && scheduler.usable_cache_alignment(
+                    (read, placement),
+                    slab.buffer.alignment(),
+                    start,
+                ))
+            .then_some((index, start..stop))
+        })
     }
 }
 

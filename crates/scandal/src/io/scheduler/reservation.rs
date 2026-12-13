@@ -147,10 +147,16 @@ impl ReadReservation {
 impl Acknowledging<'_> {
     /// A device cache keeps the original transfer grant. The queue
     /// notification is delayed until acknowledgement leaves the lock.
-    pub(super) fn retain_device(&mut self) -> Option<CachedPermit> {
-        let (permit, wake) = self.charge.permit.as_mut()?.retain_device()?;
+    pub(super) fn retain_device(&mut self, slot: &mut Option<CachedPermit>) -> bool {
+        let Some(transfer) = self.charge.permit.as_mut() else {
+            return self.scheduler.budget().is_none();
+        };
+        let Some((permit, wake)) = transfer.retain_device() else {
+            return false;
+        };
         self.device_wake = Some(wake);
-        Some(permit)
+        *slot = Some(permit);
+        true
     }
 
     pub(super) fn publish_host(&mut self, read: &mut ReadResult) -> Option<Publication> {

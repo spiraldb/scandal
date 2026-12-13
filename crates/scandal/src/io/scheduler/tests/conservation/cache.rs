@@ -262,3 +262,46 @@ fn optional_copies_cannot_spend_a_sibling_members_required_credit() {
         assert_eq!(ledger.charged(), 0);
     }
 }
+
+#[test]
+fn a_weaker_covering_slab_does_not_hide_or_retire_a_live_owners_view() {
+    let pool = SegmentBudget::new(256);
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool.clone())));
+    let obj = io.register(ObjectSpec::nvme("overlap", Some(64)));
+    let producer = io.scope();
+    let consumer = io.scope();
+    let fetch = |scope: &crate::io::IoScope, read| {
+        let mut batch = ReadBatchBuilder::default();
+        batch.add_fetch_retained(ReadTarget::new(obj, read), true);
+        scope.submit_batch(&mut scope.session(), batch, Priority::Demand)
+    };
+    let align = Alignment::new(8);
+    let original = ByteRead::range_aligned(8, 8, align);
+    for read in [
+        original,
+        ByteRead::range(7, 9),
+        ByteRead::range(24, 8),
+        ByteRead::range(32, 8),
+    ] {
+        let batch = fetch(&producer, read);
+        let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+        let bytes = ByteBuffer::copy_from_aligned(vec![3; read.len()], read.alignment());
+        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+        if read == original {
+            assert!(matches!(
+                fetch(&consumer, read).poll(),
+                ReadBatchStep::Ready(Ok(_))
+            ));
+        }
+        let passive = consumer.subscribing_child();
+        let ReadBatchStep::Ready(Ok(out)) = fetch(&passive, original).poll() else {
+            panic!("lost retained view")
+        };
+        assert!(out[0].is_aligned_to(align));
+    }
+    drop(producer);
+    assert_eq!(pool.total_bytes(), 8);
+    drop(consumer);
+    assert_eq!(pool.total_bytes(), 0);
+}

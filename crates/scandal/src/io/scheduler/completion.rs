@@ -158,7 +158,10 @@ impl IoScheduler {
             // An invalid response cannot establish a file extent.
             let supplied = result.as_ref().ok().and_then(|r| r.object_len);
             let valid = |extent| group.physical_read.accepts(len, extent);
-            let mut conflict = false;
+            let mut conflict = match &result {
+                Ok(read) => read.check_extent(shard.object_len()).is_err(),
+                Err(error) => ReadResult::conflicts(error),
+            };
             let invalid = if measured.is_none() {
                 Some(vortex_err!("device measurement failed"))
             } else if mismatch {
@@ -276,9 +279,9 @@ impl IoScheduler {
                         .retainers
                         .retain(|r| !fetches.iter().any(|fetch| r.consumed_by(fetch.scope_id)));
                 }
-                let held = retention.as_mut().is_some_and(|cache| {
-                    cache.publish_member(index, &mut entry, &mut ack, self.budget().is_some())
-                });
+                let held = retention
+                    .as_mut()
+                    .is_some_and(|cache| cache.publish_member(index, &mut entry, &mut ack));
                 if !fetches.is_empty() {
                     deliveries.push(key.0, &entry, fetches);
                 }

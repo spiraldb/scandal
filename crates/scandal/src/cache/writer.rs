@@ -8,14 +8,12 @@
 //! time without blocking or running serialization on the query hot path. Serialization and
 //! `KvCache::put` I/O execute asynchronously inside [`CacheWriteDriver`].
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use parking_lot::Mutex;
 use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
 use vortex_buffer::ByteBuffer;
@@ -23,7 +21,6 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::kernel::RowSet;
-use crate::sync::waiter::WaitQueue;
 
 use super::codec::{encode_aggregate_partials, encode_array, encode_row_set};
 use super::{CacheKey, KvCache, KvCacheStats};
@@ -131,145 +128,11 @@ impl CacheWriteJob {
     }
 }
 
-struct QueuedItem {
-    job: CacheWriteJob,
-    charged_bytes: usize,
-}
-
-#[derive(Default)]
-struct SinkQueue {
-    items: VecDeque<QueuedItem>,
-    queued_bytes: usize,
-}
-
-/// Bounded, non-blocking FIFO queue decoupling scan workers from cache serialization and `put` I/O.
-pub struct CacheWriteSink {
-    queue: Mutex<SinkQueue>,
-    max_queued_jobs: usize,
-    max_queued_bytes: usize,
-    closed: AtomicBool,
-    wake: WaitQueue,
-}
-
-impl fmt::Debug for CacheWriteSink {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CacheWriteSink")
-            .field("max_queued_jobs", &self.max_queued_jobs)
-            .field("max_queued_bytes", &self.max_queued_bytes)
-            .field("pending_jobs", &self.pending_jobs())
-            .field("pending_bytes", &self.pending_bytes())
-            .field("closed", &self.is_closed())
-            .finish()
-    }
-}
-
-impl Default for CacheWriteSink {
-    fn default() -> Self {
-        Self::new(1_024, 64 * 1024 * 1024)
-    }
-}
-
-impl CacheWriteSink {
-    /// Creates a bounded [`CacheWriteSink`] accepting up to `max_queued_jobs` and `max_queued_bytes`.
-    #[must_use]
-    pub fn new(max_queued_jobs: usize, max_queued_bytes: usize) -> Self {
-        Self {
-            queue: Mutex::new(SinkQueue::default()),
-            max_queued_jobs,
-            max_queued_bytes,
-            closed: AtomicBool::new(false),
-            wake: WaitQueue::new(),
-        }
-    }
-
-    /// Returns `true` if [`Self::close`] has been called.
-    #[inline]
-    #[must_use]
-    pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
-    }
-
-    /// Closes the sink so future [`Self::try_enqueue`] calls return `false` and any parked
-    /// [`CacheWriteDriver::run`] loop drains remaining items and exits cleanly.
-    pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        let _ = self.wake.notify_all();
-    }
-
-    /// Enqueues `job` in strictly $O(1)$ without blocking.
-    ///
-    /// Returns `false` immediately if the sink is closed (`!stats.writes_dropped_full` bumped) or
-    /// if adding `job` would exceed `max_queued_jobs` or `max_queued_bytes` (incrementing
-    /// `stats.writes_dropped_full`).
-    pub fn try_enqueue(&self, job: CacheWriteJob, stats: &KvCacheStats) -> bool {
-        if self.is_closed() {
-            return false;
-        }
-        if self.max_queued_jobs == 0 || self.max_queued_bytes == 0 {
-            stats.writes_dropped_full.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-
-        let est_bytes = job.payload.estimated_bytes().max(1);
-        if est_bytes > self.max_queued_bytes {
-            stats.writes_dropped_full.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-
-        {
-            let mut guard = self.queue.lock();
-            if self.is_closed() {
-                return false;
-            }
-            if guard.items.len() >= self.max_queued_jobs
-                || guard.queued_bytes.saturating_add(est_bytes) > self.max_queued_bytes
-            {
-                drop(guard);
-                stats.writes_dropped_full.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-            guard.queued_bytes = guard.queued_bytes.saturating_add(est_bytes);
-            guard.items.push_back(QueuedItem {
-                job,
-                charged_bytes: est_bytes,
-            });
-        }
-
-        let _ = self.wake.notify_one();
-        true
-    }
-
-    /// Pops the oldest queued [`CacheWriteJob`] in $O(1)$, decrementing `pending_bytes`.
-    pub fn pop_next(&self) -> Option<CacheWriteJob> {
-        let mut guard = self.queue.lock();
-        let item = guard.items.pop_front()?;
-        guard.queued_bytes = guard.queued_bytes.saturating_sub(item.charged_bytes);
-        Some(item.job)
-    }
-
-    /// Returns the number of jobs currently queued.
-    #[must_use]
-    pub fn pending_jobs(&self) -> usize {
-        self.queue.lock().items.len()
-    }
-
-    /// Returns the estimated total bytes of jobs currently queued.
-    #[must_use]
-    pub fn pending_bytes(&self) -> usize {
-        self.queue.lock().queued_bytes
-    }
-
-    #[inline]
-    pub(crate) fn waiter(&self) -> crate::sync::Waiter {
-        self.wake.waiter()
-    }
-
-    #[cfg(feature = "tokio")]
-    #[inline]
-    pub(crate) fn notify_waiters(&self) {
-        let _ = self.wake.notify_all();
-    }
-}
+mod sink;
+#[cfg(test)]
+mod tests;
+pub use sink::CacheWriteSink;
+use sink::Pending;
 
 /// RAII guard for a scoped background [`CacheWriteDriver`] task (e.g. owned by a [`crate::runtime::ScanRuntime`]).
 ///
@@ -352,57 +215,30 @@ impl CacheWriteDriver {
     ) {
         let limit = max_concurrency.max(1);
         let mut inflight = FuturesUnordered::new();
-        let is_stopping = || {
-            sink.is_closed()
+        loop {
+            // Observe closure before the final pop. Commit and close
+            // serialize on the same lock. A wake covers later commits.
+            let waiter = sink.waiter();
+            let stopping = sink.is_closed()
                 || stop
                     .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::Acquire))
-        };
-
-        loop {
+                    .is_some_and(|flag| flag.load(Ordering::Acquire));
             while inflight.len() < limit {
-                if let Some(job) = sink.pop_next() {
-                    let b = Arc::clone(&backend);
-                    let st = Arc::clone(&stats);
-                    inflight.push(Self::execute_owned(job, b, st));
-                } else {
-                    break;
-                }
+                let Some(item) = sink.pop_next() else { break };
+                inflight.push(Self::execute_one(item, backend.as_ref(), stats.as_ref()));
             }
-
             if inflight.is_empty() {
-                let waiter = sink.waiter();
-                if let Some(job) = sink.pop_next() {
-                    let b = Arc::clone(&backend);
-                    let st = Arc::clone(&stats);
-                    inflight.push(Self::execute_owned(job, b, st));
-                    continue;
-                }
-                if is_stopping() {
+                if stopping {
                     break;
                 }
                 waiter.wait().await;
-            } else if inflight.len() >= limit || is_stopping() {
+            } else if stopping || inflight.len() == limit {
                 let _ = inflight.next().await;
             } else {
-                let waiter = sink.waiter();
-                if sink.pending_jobs() > 0 || is_stopping() {
-                    continue;
-                }
-                let wait_fut = std::pin::pin!(waiter.wait());
-                let _ = futures::future::select(inflight.next(), wait_fut).await;
+                let waiting = std::pin::pin!(waiter.wait());
+                let _ = futures::future::select(inflight.next(), waiting).await;
             }
         }
-
-        while inflight.next().await.is_some() {}
-    }
-
-    async fn execute_owned(
-        job: CacheWriteJob,
-        backend: Arc<dyn KvCache>,
-        stats: Arc<KvCacheStats>,
-    ) {
-        Self::execute_one(job, backend.as_ref(), stats.as_ref()).await;
     }
 
     /// Deterministically encodes and flushes every job currently queued in `sink` without closing it.
@@ -416,7 +252,8 @@ impl CacheWriteDriver {
         }
     }
 
-    async fn execute_one(job: CacheWriteJob, backend: &dyn KvCache, stats: &KvCacheStats) {
+    async fn execute_one(item: Pending, backend: &dyn KvCache, stats: &KvCacheStats) {
+        let Pending { job, mut permit } = item;
         let bytes = match job.payload.encode() {
             Ok(b) => b,
             Err(_) => {
@@ -424,6 +261,10 @@ impl CacheWriteDriver {
                 return;
             }
         };
+        if !permit.resize(bytes.len()) {
+            stats.writes_dropped_full.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         match backend
             .put(job.key, bytes, job.ttl_secs, job.priority)

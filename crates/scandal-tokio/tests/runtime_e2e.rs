@@ -1266,6 +1266,55 @@ mod runtime_suite {
     }
 
     #[test]
+    fn a_route_hint_cannot_override_the_registered_extent_or_hide_a_conflict() {
+        block_on_rt(async {
+            for synchronous in [true, false] {
+                for conflicting in [true, false] {
+                    let rt = ScanRuntime::builder()
+                        .with_block_cache_tiered(64, 64, 8)
+                        .build();
+                    let io = rt.scheduler();
+                    let backend = Arc::new(FaultyBlock {
+                        synchronous,
+                        first: Some((8, if conflicting { 8 } else { 16 })),
+                        calls: AtomicUsize::default(),
+                        accountant: StrictHostAccountant::new(64),
+                    });
+                    let id = rt.register_custom_object(
+                        ObjectSpec::nvme("hint", Some(16)),
+                        backend.clone(),
+                    );
+                    rt.io_router()
+                        .register_driver_with_size(id, backend.clone(), Some(8));
+                    let scope = io.scope();
+                    let mut b = ReadBatchBuilder::default();
+                    b.add_fetch(ReadTarget::new(id, ByteRead::range(0, 4)));
+                    b.add_announce(ReadTarget::new(id, ByteRead::range(4, 4)));
+                    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+                    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+                    assert_eq!(read.read.len(), 8);
+                    let result = if synchronous {
+                        rt.io_router().execute_read_sync(read).unwrap()
+                    } else {
+                        rt.io_router().execute_read(read).await
+                    };
+                    ack.complete(result);
+                    assert_eq!(io.issue_reads(None, 1).len(), 0);
+                    if conflicting {
+                        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+                        assert_eq!(rt.block_cache_resident_bytes(), 0);
+                    } else {
+                        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+                        assert_eq!(rt.block_cache_resident_bytes(), 8);
+                    }
+                    assert_eq!(io.object_len(id), Some(16));
+                    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn only_an_accepted_response_can_teach_the_router_an_extent() {
         block_on_rt(async {
             for synchronous in [false, true] {
@@ -1295,6 +1344,7 @@ mod runtime_suite {
                             driver.clone(),
                         );
                         let scope = io.scope();
+                        let conflict = !discovery && first.is_some_and(|(_, n)| n != 8);
                         for attempt in 0..=usize::from(discovery) {
                             let mut b = ReadBatchBuilder::default();
                             let target = if discovery {
@@ -1315,9 +1365,9 @@ mod runtime_suite {
                             };
                             assert_eq!(io.in_flight_bytes(), target.len());
                             ack.complete(result);
-                            if discovery && attempt == 0 {
+                            if (discovery && attempt == 0) || conflict {
                                 assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
-                                assert_eq!(io.object_len(id), None);
+                                assert_eq!(io.object_len(id), conflict.then_some(8));
                             } else {
                                 let ReadBatchStep::Ready(Ok(out)) = batch.poll() else {
                                     panic!("exact read did not recover")
@@ -1336,7 +1386,10 @@ mod runtime_suite {
                             scope.clear();
                             assert_eq!(accountant.reserved_bytes(), 0);
                         }
-                        assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
+                        assert_eq!(
+                            driver.calls.load(Ordering::SeqCst),
+                            if conflict { 1 } else { 2 }
+                        );
                     }
                 }
             }

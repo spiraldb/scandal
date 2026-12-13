@@ -106,9 +106,12 @@ impl<'a> ReadThrough<'a> {
             scheduler: &router.scheduler,
             request,
             keys,
-            size: meta
-                .known_size
-                .or_else(|| router.scheduler.upgrade()?.object_len(request.object)),
+            // A routed registration can outlive or replace a driver.
+            // Only a standalone router owns the route's size hint.
+            size: router
+                .scheduler
+                .upgrade()
+                .map_or(meta.known_size, |io| io.object_len(request.object)),
             cache,
             kv,
         }
@@ -253,18 +256,25 @@ impl<'a> ReadThrough<'a> {
         })
     }
 
+    // A failed optional widening falls back to the exact request.
+    // A different object extent is terminal even for that request.
+    fn expanded(
+        &self,
+        response: SharedVortexResult<ReadResult>,
+        grant: Expansion<'_>,
+    ) -> Option<SharedVortexResult<ReadResult>> {
+        match response.and_then(|read| self.publish(read, Some(grant))) {
+            Err(error) if !ReadResult::conflicts(&error) => None,
+            result => Some(result),
+        }
+    }
+
     fn publish(
         &self,
         read: ReadResult,
         expansion: Option<Expansion<'_>>,
     ) -> SharedVortexResult<ReadResult> {
-        if let (Some(expected), Some(actual)) = (self.size, read.object_len)
-            && expected != actual
-        {
-            return Err(Arc::new(vortex_err!(
-                "block read returned conflicting object length"
-            )));
-        }
+        read.check_extent(self.size)?;
         let size = self.size.or(read.object_len);
         // Extent discovery belongs to the scheduler. The router can use a
         // complete, well-formed response to cache its own addressed bytes.
@@ -364,10 +374,10 @@ impl RuntimeIoRouter {
         let scheduler = self.scheduler.upgrade();
         let mut request = pr.clone();
         if let Some(extra) = plan.expand(scheduler.as_deref(), &mut request)
-            && let Some(Ok(response)) = drv.execute_read_sync(request)
-            && let Ok(hit) = plan.publish(response, Some(extra))
+            && let Some(response) = drv.execute_read_sync(request)
+            && let Some(result) = plan.expanded(response, extra)
         {
-            return Some(Ok(hit));
+            return Some(result);
         }
         Some(
             drv.execute_read_sync(pr.clone())?
@@ -399,10 +409,12 @@ impl RuntimeIoRouter {
             let local = self.scheduler.upgrade();
             let mut request = pr.clone();
             if let Some(extra) = plan.expand(scheduler.or(local.as_deref()), &mut request)
-                && let Ok(response) = drv.execute_read_with_scheduler(request, scheduler).await
-                && let Ok(hit) = plan.publish(response, Some(extra))
+                && let Some(result) = plan.expanded(
+                    drv.execute_read_with_scheduler(request, scheduler).await,
+                    extra,
+                )
             {
-                return Ok(hit);
+                return result;
             }
             let response = drv
                 .execute_read_with_scheduler(pr.clone(), scheduler)
