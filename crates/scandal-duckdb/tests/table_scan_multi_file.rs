@@ -629,5 +629,45 @@ fn common_subplans_distinguish_pushed_filters() -> VortexResult<()> {
         &format!("scandal_parquet('{path}')"),
         "SELECT avg(balance) FROM {t} WHERE balance > 0.00
          UNION ALL SELECT avg(balance) FROM {t} ORDER BY 1",
-    )
+    )?;
+
+    // Equal cardinalities hide accidental reuse unless the branch and its values stay paired.
+    let query = "SELECT 1 AS tag, balance FROM {t} WHERE balance BETWEEN -30.00 AND -21.00
+                 UNION ALL
+                 SELECT 2 AS tag, balance FROM {t} WHERE balance BETWEEN 11.00 AND 20.00
+                 ORDER BY tag, balance";
+    let sql = query.replace("{t}", &format!("scandal_parquet('{path}')"));
+    let tagged = |sql: &str| -> VortexResult<Vec<(i32, i128)>> {
+        rows(&conn, sql)?
+            .into_iter()
+            .map(|row| match row.as_slice() {
+                [
+                    ExtractedValue::Integer(tag),
+                    ExtractedValue::Decimal(15, 2, cents),
+                ] => Ok((*tag, *cents)),
+                _ => Err(vortex_err!(
+                    "expected integer and decimal(15,2), got {row:?}"
+                )),
+            })
+            .collect()
+    };
+    let expected = tagged(&query.replace("{t}", "native"))?;
+    assert_eq!(expected.len(), 20);
+    let explain = rows(&conn, &format!("EXPLAIN (FORMAT JSON) {sql}"))?;
+    let plan = explain
+        .iter()
+        .find_map(|row| match row.as_slice() {
+            [ExtractedValue::Varchar(key), ExtractedValue::Varchar(json)]
+                if key.as_str() == "physical_plan" =>
+            {
+                Some(json.as_str())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| vortex_err!("missing physical plan: {explain:?}"))?;
+    assert_eq!(plan.matches("\"Filters\"").count(), 2, "{plan}");
+    assert_eq!(tagged(&sql)?, expected, "optimizer enabled");
+    conn.query("PRAGMA disable_optimizer")?;
+    assert_eq!(tagged(&sql)?, expected, "optimizer disabled");
+    Ok(())
 }
