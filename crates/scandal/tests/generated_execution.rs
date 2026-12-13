@@ -347,3 +347,56 @@ fn the_only_worker_can_leave_across_a_storage_callback() {
         record.strict().expect("handoff replay");
     }
 }
+
+#[test]
+fn ordered_output_survives_independent_compute_and_return_order() {
+    let mut c = witness();
+    c.layout.partitions = vec![4];
+    c.layout.materialization = Materialization::Eager;
+    c.layout.merge = 65536;
+    c.schedule.offload = true;
+    c.schedule.newest_first = true;
+    let r = checked(&c);
+    let seen = r.interactions();
+    assert!(
+        seen.reversed_execution && seen.reversed_return && seen.parked_return,
+        "{:?}",
+        r.events
+    );
+    r.strict().expect("replay reversed offload");
+
+    // Hold the first result through the second execution. Return the
+    // suffix first, regardless of the order the deque issued the leases.
+    let mut script = Vec::new();
+    let mut issued = Vec::new();
+    for event in &r.events {
+        if matches!(event.action, Action::Execute(_)) {
+            break;
+        }
+        script.push(event.action);
+        if let Some(Observed::Compute { ticket, row }) = event.observed {
+            issued.push((row, ticket));
+        }
+    }
+    issued.sort_unstable();
+    let [(0, prefix), (4, suffix)] = issued[..] else {
+        panic!("expected both partitions before execution: {:?}", r.events);
+    };
+    script.extend([
+        Action::Execute(prefix),
+        Action::Execute(suffix),
+        Action::Return(suffix),
+        Action::Return(prefix),
+    ]);
+    let held = replay::after(&c, &script);
+    assert_eq!(held.failure, None, "{:?}", held.events);
+    assert_eq!(held.events[script.len() - 2].observed, Some(Observed::Ok));
+    assert!(held.interactions().held_result);
+    held.strict().expect("deferred return replay");
+
+    script.pop();
+    script.push(Action::Return(suffix));
+    assert!(replay::after(&c, &script).failed_as(Kind::Divergence));
+    c.limit = Some(5);
+    checked(&c).strict().expect("ordered LIMIT prefix");
+}

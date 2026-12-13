@@ -32,6 +32,7 @@ enum Policy<'a> {
 
 struct Driver {
     last: usize,
+    deferred: usize,
     choices: Choices,
 }
 
@@ -69,6 +70,24 @@ impl Driver {
         if let Some(a) = find(|a| matches!(a, Action::Deliver(..))) {
             return a;
         }
+        // Give issuers a chance to park or dispatch more work, but bound
+        // deferral even if a worker repeatedly yields a ready waiter.
+        let mut tasks = enabled
+            .iter()
+            .copied()
+            .filter(|a| matches!(a, Action::Execute(_) | Action::Return(_)));
+        let task = if c.schedule.newest_first {
+            tasks.next_back()
+        } else {
+            tasks.next()
+        };
+        if let Some(action) = task {
+            if self.deferred >= 8 || find(|a| matches!(a, Action::Poll(_))).is_none() {
+                self.deferred = 0;
+                return action;
+            }
+            self.deferred += 1;
+        }
         // After storage and notifications settle, rotate across live worker IDs.
         let next = enabled
             .iter()
@@ -87,6 +106,7 @@ fn drive(c: &Case, policy: Policy<'_>, trace: &mut Vec<Event>, budget: usize) ->
     let mut host = Host::new(c)?;
     let mut driver = Driver {
         last: usize::MAX,
+        deferred: 0,
         choices: Choices::schedule(c.seed),
     };
     while !host.finished() {

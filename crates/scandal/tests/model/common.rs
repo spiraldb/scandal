@@ -77,6 +77,8 @@ pub struct Schedule {
     pub newest_first: bool,
     pub handoff: bool,
     pub late_registration: bool,
+    #[serde(default)]
+    pub offload: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -12,6 +12,12 @@ pub struct Interactions {
     pub before_registration: bool,
     pub replaced: bool,
     pub overtaken: bool,
+    pub compute: bool,
+    pub reversed_execution: bool,
+    pub reversed_return: bool,
+    pub held_result: bool,
+    pub parked_return: bool,
+    pub abandoned: bool,
     pub advanced_epoch: bool,
     pub read: bool,
     pub suppressed: bool,
@@ -26,6 +32,8 @@ impl Record {
         let mut result = Interactions::default();
         let mut parked = BTreeSet::new();
         let mut pending = BTreeSet::new();
+        let mut tasks = BTreeMap::new();
+        let mut unexecuted = BTreeSet::new();
         for event in &self.events {
             match (event.action, event.observed) {
                 (Action::Register(id, _), Some(Observed::Parked)) => {
@@ -39,6 +47,32 @@ impl Record {
                     parked.remove(&id);
                 }
                 (Action::Deliver(..), Some(Observed::Suppressed)) => result.suppressed = true,
+                (Action::Poll(id), Some(Observed::Compute { ticket, .. })) => {
+                    result.compute = true;
+                    tasks.insert(ticket, id);
+                    unexecuted.insert(ticket);
+                }
+                (Action::Execute(ticket), Some(Observed::Ok)) => {
+                    result.held_result |= tasks.len() > unexecuted.len();
+                    result.reversed_execution |= unexecuted.first().is_some_and(|&t| t < ticket);
+                    unexecuted.remove(&ticket);
+                }
+                (Action::Return(ticket), Some(_)) => {
+                    result.reversed_return |=
+                        tasks.first_key_value().is_some_and(|(&t, _)| t < ticket);
+                    if let Some(issuer) = tasks.remove(&ticket) {
+                        result.parked_return |= parked.contains(&issuer);
+                    }
+                }
+                (Action::Poll(id), Some(Observed::Done)) => {
+                    tasks.retain(|ticket, issuer| {
+                        if *issuer == id {
+                            result.abandoned = true;
+                            unexecuted.remove(ticket);
+                        }
+                        *issuer != id
+                    });
+                }
                 (Action::Issue(id), Some(Observed::Read { .. })) => {
                     pending.insert(id);
                     result.read = true;
@@ -84,6 +118,12 @@ impl Counts {
             ("retire_before_registration", seen.before_registration),
             ("replacement", seen.replaced),
             ("overtaken", seen.overtaken),
+            ("compute", seen.compute),
+            ("reversed_execution", seen.reversed_execution),
+            ("reversed_return", seen.reversed_return),
+            ("held_result", seen.held_result),
+            ("parked_return", seen.parked_return),
+            ("abandoned", seen.abandoned),
             ("advanced_epoch", seen.advanced_epoch),
             ("issued", seen.read),
             ("cancelled", seen.cancelled),
