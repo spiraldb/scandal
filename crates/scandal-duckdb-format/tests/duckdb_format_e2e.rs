@@ -1350,6 +1350,64 @@ fn duckdb_zone_stats_soundness_regressions_619() -> VortexResult<()> {
     Ok(())
 }
 
+/// Compare the unordered multiset, preserving the association between id and payload.
+fn assert_wide_projection(
+    batches: Vec<vortex_array::ArrayRef>,
+    fields: &[&str],
+    limit: i64,
+) -> VortexResult<()> {
+    let session = DuckDbSession::new();
+    let mut ctx = session.create_execution_ctx();
+    let mut actual = Vec::new();
+    for batch in batches {
+        let batch = batch.execute::<StructArray>(&mut ctx)?;
+        assert_eq!(batch.struct_fields().nfields(), fields.len());
+        let mut rows = vec![(None, None); batch.len()];
+        for (index, &name) in fields.iter().enumerate() {
+            assert_eq!(
+                batch.struct_fields().field_name(index).map(AsRef::as_ref),
+                Some(name)
+            );
+            let column = batch.unmasked_field(index).clone();
+            let valid = column.validity()?.execute_mask(batch.len(), &mut ctx)?;
+            assert!(valid.all_true(), "unexpected null in {name}");
+            match name {
+                "id" => {
+                    let ids = column.execute::<PrimitiveArray>(&mut ctx)?;
+                    for (row, &id) in rows.iter_mut().zip(ids.as_slice::<i64>()) {
+                        row.0 = Some(id);
+                    }
+                }
+                "c23" => {
+                    let values = column.execute::<VarBinViewArray>(&mut ctx)?;
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        let bytes = values.bytes_at(i);
+                        let text = std::str::from_utf8(bytes.as_slice())
+                            .map_err(|e| vortex_err!("{e}"))?;
+                        row.1 = Some(text.to_owned());
+                    }
+                }
+                _ => vortex_bail!("unknown fixture column {name}"),
+            }
+        }
+        actual.extend(rows);
+    }
+    let mut expected: Vec<_> = (0..limit)
+        .map(|id| {
+            (
+                fields.contains(&"id").then_some(id),
+                fields
+                    .contains(&"c23")
+                    .then(|| format!("col_23_payload_prefix_{}", (id + 23) % 500)),
+            )
+        })
+        .collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
 #[test]
 fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> VortexResult<()> {
     use scandal::kernel::CoalesceConfig;
@@ -1514,8 +1572,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         2,
         OrderMode::Unordered,
     )?;
-    let proj_rows: usize = proj_batches.iter().map(|b| b.len()).sum();
-    assert_eq!(proj_rows, 500);
+    assert_wide_projection(proj_batches, &["id"], 500)?;
     assert!(
         lazy_db.metadata_store().len() < all_meta_ids.len(),
         "Narrow 1-of-24 column scan over DuckDbLazyRowGroup must NOT fetch all {} metadata blocks (loaded {})",
@@ -1576,7 +1633,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
             2,
             OrderMode::Unordered,
         )?;
-        assert_eq!(batches.iter().map(|b| b.len()).sum::<usize>(), 500);
+        assert_wide_projection(batches, &["c23"], 500)?;
     }
 
     // 3. Verify unopened `DuckDbLazyTable` (`0` GETs before `Scan`, `0` GETs for `COUNT(*)` with
@@ -1715,8 +1772,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         4,
         OrderMode::Unordered,
     )?;
-    let tbl_rows: usize = tbl_batches.iter().map(|b| b.len()).sum();
-    assert_eq!(tbl_rows, 1_000);
+    assert_wide_projection(tbl_batches, &["id", "c23"], 1_000)?;
 
     // 4. Regression #640.2: Small-file 1-GET fast path under `s3_lazy_row_groups()` must retain all
     //    `free_list` metadata blocks from GET #1 without re-fetching metadata on `DuckDbLazyRowGroup::expand`!

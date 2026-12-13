@@ -58,11 +58,17 @@ fn plans_return_the_bridge_rows_filtered_and_unfiltered() -> VortexResult<()> {
             let got = fixture.scan(plan, Arc::clone(&bp))?;
             let bridge = fixture.scan(fixture.bridge_plan(table)?, bp)?;
             assert_eq!(got, bridge, "{table} with {filter:?}");
-            let want: Vec<i64> = (0..ROWS)
-                .filter(|&id| live(table, id) && keep(id))
-                .collect();
-            let ids: Vec<i64> = got.iter().filter_map(|row| row[0]).collect();
-            assert_eq!(ids, want, "{table} with {filter:?}");
+            // Both plans share the decoder. Check payloads and validity against the writer SQL.
+            let mut rows = got.into_iter();
+            for id in (0..ROWS).filter(|&id| live(table, id) && keep(id)) {
+                let expected = [
+                    Some(id),
+                    (id % 5 != 0).then_some(id * 3),
+                    (id < 245_760).then_some(id),
+                ];
+                assert_eq!(rows.next(), Some(expected), "{table} with {filter:?}");
+            }
+            assert_eq!(rows.next(), None, "{table} with {filter:?}");
         }
     }
     Ok(())

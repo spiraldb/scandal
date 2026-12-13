@@ -18,7 +18,8 @@ use std::task::{Context, Waker};
 use std::time::Instant;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::fixture::{Fixture, run_duckdb};
+use super::fixture::{Fixture, blueprint, run_duckdb};
+use crate::deser::MetaReader;
 use crate::{DuckDbDatabase, DuckDbOpenOptions};
 
 fn image() -> VortexResult<Bytes> {
@@ -55,6 +56,45 @@ fn open(f: &Fixture, options: DuckDbOpenOptions) -> VortexResult<DuckDbDatabase>
     f.block_on(DuckDbDatabase::open_with_options(
         f.object, options, &mut io,
     ))
+}
+
+#[test]
+fn lazy_open_follows_the_catalog_across_physical_blocks() -> VortexResult<()> {
+    let dir = tempfile::tempdir().map_err(|e| vortex_err!("{e}"))?;
+    let file = dir.path().join("catalog.duckdb");
+    // Names alone exceed a block, independently of row group and column metadata.
+    let names: Vec<_> = (0..20)
+        .map(|i| format!("t{i:02}_{}", "x".repeat(900)))
+        .collect();
+    let mut sql = format!("ATTACH '{}' AS db16 (BLOCK_SIZE 16384);", file.display());
+    for (i, name) in names.iter().enumerate() {
+        sql.push_str(&format!(
+            "CREATE TABLE db16.{name} AS SELECT {i}::BIGINT AS id, \
+             {i}::BIGINT * 3 AS v, NULL::BIGINT AS tail;"
+        ));
+    }
+    sql.push_str("CHECKPOINT db16; DETACH db16;");
+    run_duckdb(std::path::Path::new(":memory:"), &sql)?;
+    let bytes = std::fs::read(file).map_err(|e| vortex_err!("{e}"))?;
+    let f = source(bytes.into(), true, None);
+    let db = open(&f, DuckDbOpenOptions::lazy_row_groups())?;
+
+    // Prove the catalog stream itself continued, before any table scan can add blocks.
+    let root = MetaBlockPointer::new(db.catalog().header.active_db.meta_block, 0);
+    let mut reader = MetaReader::new(db.metadata_store(), root);
+    let next = reader
+        .skip_bytes(16_384)
+        .and_then(|()| reader.current_pointer())
+        .map_err(|e| vortex_err!("catalog continuation: {e:?}"))?;
+    assert_ne!(root.block_id(), next.block_id());
+    assert!(db.metadata_store().len() >= 2);
+    assert_eq!(db.catalog().tables.len(), names.len());
+    for (i, name) in (0_i64..).zip(&names) {
+        let plan = db.table_plan(name)?;
+        let bp = blueprint(plan.dtype(), None)?;
+        assert_eq!(f.scan(plan, bp)?, [[Some(i), Some(i * 3), None]], "{name}");
+    }
+    Ok(())
 }
 
 #[test]
