@@ -220,6 +220,12 @@ fn coalesced_drain_conserves_members_and_delivers_exact_bytes() {
         planned_gap && issued_gap,
         "gap coalescing must run in both paths"
     );
+    // A nine-byte gap with twelve useful bytes fits the density and
+    // length bounds. Only the eight-byte distance rule excludes it.
+    let cfg = CoalesceConfig::new(8, 24).with_unconditional_gap(0);
+    for pair in [[r(8, 6), r(23, 6)], [r(23, 6), r(8, 6)]] {
+        assert!(!drain(&pair, cfg, true));
+    }
     for gap in 1..=9 {
         for length in 1..=6 {
             let mut reads = [r(8, 1), r(9 + gap, 1), r(11 + gap, length), r(30, 2)];
