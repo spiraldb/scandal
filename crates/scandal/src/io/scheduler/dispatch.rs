@@ -28,7 +28,8 @@ impl IoScheduler {
     /// Pulls up to `max` coalesced [`PhysicalRead`]s whose seed belongs to `session_id`.
     ///
     /// Preserves intra-morsel coalescing on the same object while never stealing another
-    /// worker's queued seeds.
+    /// worker's queued seeds. Moving a published batch preserves the issuing
+    /// session identity. A driver handling handoffs also drains globally.
     pub fn take_reads_for_session(
         &self,
         session_id: SessionId,
@@ -58,24 +59,34 @@ impl IoScheduler {
 
         let start_len = out.len();
 
-        let mut retry_parked = false;
+        let mut rejected = Settlement::default();
+        let mut retry_capacity_after_drain = false;
         let mut restored = false;
         let mut waiting_for_memory = false;
         let memory = self.budget().map(crate::budget::SegmentBudget::waiter);
-        let mut candidates = self.ready.candidates();
+        let mut candidates = self.ready.candidates().into_iter();
         while out.len() - start_len < max && self.in_flight_reads() < self.limits.concurrency {
-            let Some((shard, sub_idx)) = candidates.next() else {
+            let Some((object, sub_idx)) = candidates.next() else {
                 break;
+            };
+            let Some(shard) = self.shard(object) else {
+                continue;
             };
             let stripe = &shard.sub_shards[sub_idx];
             let mut demand = stripe.demand.lock();
             let mut refund = None;
             // Another driver can spend the last credit before admission.
             let mut retry_capacity = true;
-            while out.len() - start_len < max
-                && shard.slots.available(&shard)
-                && self.in_flight_reads() < self.limits.concurrency
-            {
+            // Count attempts, not just issued reads. A rejection can run
+            // a synchronous callback that publishes replacement work.
+            let mut after = None;
+            for turn in 0..demand.seeds.len() {
+                if out.len() - start_len >= max
+                    || !shard.slots.available(&shard)
+                    || self.in_flight_reads() >= self.limits.concurrency
+                {
+                    break;
+                }
                 let remaining = (self.limits.in_flight_bytes != 0 && self.in_flight_reads() != 0)
                     .then(|| {
                         self.limits
@@ -86,12 +97,16 @@ impl IoScheduler {
                     &mut demand,
                     session_filter,
                     remaining,
+                    after,
                     shard.spec.coalesce,
                     self,
                 ) else {
                     retry_capacity = !demand.seeds.is_empty() && remaining.is_some();
                     break;
                 };
+                if turn == 0 {
+                    self.ready.attempted((object, sub_idx));
+                }
                 // Idle progress credit exists only to unblock a consumer.
                 // No future completion can make this hint fit the window.
                 let limit = self.limits.in_flight_bytes;
@@ -122,24 +137,27 @@ impl IoScheduler {
                     Admission::Wait => {
                         retry_capacity = false;
                         waiting_for_memory = true;
+                        // Other placements or smaller requests may still fit.
+                        // Restore immediately for a competing driver, but
+                        // advance this turn past the blocked operation.
+                        after = Some(offer.seed.ticket());
                         offer.seed.restore(&mut demand);
-                        break;
+                        continue;
                     }
                     Admission::DeclineHint | Admission::Denied(_) => {
                         let key = offer.seed.key;
-                        let mut settlement = Settlement::default();
                         if let Admission::Denied(error) = admission {
                             if let Some(entry) = demand.entries.remove(&key) {
                                 demand.remove_wanted(key);
-                                settlement.reject(entry.fetches, Arc::new(error));
+                                rejected.reject(entry.fetches, Arc::new(error));
                             }
                         } else {
-                            Self::decline_hint(&mut demand, key, &mut settlement);
+                            Self::decline_hint(&mut demand, key, &mut rejected);
                         }
                         // An error can withdraw the very next candidate.
                         self.reconcile(&shard, sub_idx, &demand);
                         drop(demand);
-                        settlement.finish(Some(self));
+                        rejected.drain();
                         demand = stripe.demand.lock();
                         continue;
                     }
@@ -149,7 +167,7 @@ impl IoScheduler {
                         out.push(offer.commit(&mut demand, &shard, sub_idx, reservation))
                     }
                     Err(charge) => {
-                        offer.seed.restore(&mut demand);
+                        restored |= offer.seed.restore(&mut demand);
                         refund = Some(charge);
                         break;
                     }
@@ -159,13 +177,16 @@ impl IoScheduler {
             drop(demand);
             drop(refund);
             if retry_capacity && pending {
-                retry_parked = true;
+                retry_capacity_after_drain = true;
             }
         }
+        // All losing interests close during the turn. Wake their owners
+        // together so synchronous retries cannot monopolize this drain.
+        rejected.notify(Some(self));
         // A concurrent grant may have returned while a provisional
         // ticket was out of the directory. Preserve the budget epoch.
         if restored
-            || (retry_parked && self.in_flight_reads() == 0)
+            || (retry_capacity_after_drain && self.in_flight_reads() == 0)
             || (waiting_for_memory && memory.is_some_and(|w| w.has_advanced()))
         {
             self.notify_driver();

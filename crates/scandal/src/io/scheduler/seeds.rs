@@ -3,6 +3,7 @@
 //! Its wanted entry keeps the identity needed to reject a superseded offer.
 
 use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Unbounded};
 
 use super::demand::DemandKey;
 use crate::io::Priority;
@@ -19,6 +20,10 @@ pub(super) struct Seeds {
 impl Seeds {
     pub(super) const LOOKAHEAD_WINDOW: usize = 16;
     pub(super) const MAX_HEAD_BYPASSES: usize = 8;
+
+    pub(super) fn len(&self) -> usize {
+        self.index.len()
+    }
 
     pub(super) fn is_empty(&self) -> bool {
         self.index.is_empty()
@@ -70,17 +75,25 @@ impl Seeds {
 
     pub(super) fn first_matching(
         &self,
+        after: Option<Ticket>,
         eligible: impl Fn(DemandKey) -> bool,
     ) -> Option<(Ticket, DemandKey)> {
         self.index
-            .iter()
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
             .find_map(|(&ticket, &key)| eligible(key).then_some((ticket, key)))
     }
 
     /// Bypass a credit-blocked head at most eight times, considering
     /// only the next sixteen live candidates in scheduling order.
-    pub(super) fn fitting(&mut self, max_bytes: Option<usize>) -> Option<(Ticket, DemandKey)> {
-        let (&ticket, &key) = self.index.first_key_value()?;
+    pub(super) fn fitting(
+        &mut self,
+        after: Option<Ticket>,
+        max_bytes: Option<usize>,
+    ) -> Option<(Ticket, DemandKey)> {
+        let mut available = self
+            .index
+            .range((after.map_or(Unbounded, Excluded), Unbounded));
+        let (&ticket, &key) = available.next()?;
         let Some(limit) =
             max_bytes.filter(|&limit| ticket.0 != Priority::Pioneer && key.0.len() > limit)
         else {
@@ -93,10 +106,7 @@ impl Seeds {
         if count >= Self::MAX_HEAD_BYPASSES {
             return None;
         }
-        let (&next, &candidate) = self
-            .index
-            .iter()
-            .skip(1)
+        let (&next, &candidate) = available
             .take(Self::LOOKAHEAD_WINDOW)
             .find(|(_, candidate)| candidate.0.len() <= limit)?;
         self.bypassed = Some((ticket, count + 1));

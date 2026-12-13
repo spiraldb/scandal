@@ -740,7 +740,7 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
     }
     let waiter = sched.driver_waiter();
     // Inspecting a candidate never hides it from an independent driver.
-    let (shard, index) = sched.ready.candidates().next().unwrap();
+    let (object, index) = sched.ready.candidates()[0];
     assert!(sched.has_formable_io());
     assert_eq!(budget.in_use_bytes(), 64);
     sched.complete(
@@ -750,7 +750,7 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
             None,
         )),
     );
-    sched.revisit(&shard, index);
+    sched.revisit(&sched.shard(object).unwrap(), index);
     assert!(waiter.has_advanced());
     assert_eq!(sched.take_reads(1, &mut reads), 1);
     sched.complete(

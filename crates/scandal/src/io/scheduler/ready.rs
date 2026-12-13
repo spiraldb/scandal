@@ -3,7 +3,8 @@
 //! Lock order is demand then directory. Iteration releases the directory
 //! before entering demand or calling out to the host.
 
-use std::collections::BTreeMap;
+use smallvec::SmallVec;
+use std::collections::BTreeSet;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,32 +21,36 @@ enum Class {
 
 type Key = (ObjectId, usize);
 
-/// Object IDs cannot be reused. A stable key supports exact retirement,
-/// class changes and bounded round-robin traversal without a reverse index.
+/// The directory holds no object references. Its next position survives
+/// even when a shared object slot temporarily parks every stripe.
 #[derive(Default)]
 struct Ring {
-    members: BTreeMap<Key, Arc<ObjectShard>>,
+    members: BTreeSet<Key>,
     next: Option<Key>,
 }
 
 impl Ring {
-    fn successor(&self, key: Key) -> Option<Key> {
-        self.members
-            .range((Excluded(key), Unbounded))
-            .next()
-            .or_else(|| self.members.first_key_value())
-            .map(|(&key, _)| key)
+    fn insert(&mut self, key: Key) {
+        self.members.insert(key);
+        self.next.get_or_insert(key);
     }
 
-    fn remove(&mut self, key: Key) {
-        if self.members.remove(&key).is_some() && self.next == Some(key) {
-            self.next = self.successor(key);
+    fn snapshot(&self, out: &mut SmallVec<[Key; 8]>) {
+        if let Some(start) = self.next {
+            out.extend(self.members.range(start..).copied());
+            out.extend(self.members.range(..start).copied());
         }
     }
 
-    fn insert(&mut self, key: Key, shard: &Arc<ObjectShard>) {
-        self.members.entry(key).or_insert_with(|| Arc::clone(shard));
-        self.next.get_or_insert(key);
+    fn attempted(&mut self, key: Key) {
+        if self.members.contains(&key) {
+            self.next = self
+                .members
+                .range((Excluded(key), Unbounded))
+                .next()
+                .or_else(|| self.members.first())
+                .copied();
+        }
     }
 }
 
@@ -66,16 +71,16 @@ impl Ready {
         let [pioneer, ordinary] = &mut *classes;
         match class {
             Some(Class::Pioneer) => {
-                ordinary.remove(key);
-                pioneer.insert(key, shard);
+                ordinary.members.remove(&key);
+                pioneer.insert(key);
             }
             Some(Class::Ordinary) => {
-                pioneer.remove(key);
-                ordinary.insert(key, shard);
+                pioneer.members.remove(&key);
+                ordinary.insert(key);
             }
             None => {
-                ordinary.remove(key);
-                pioneer.remove(key);
+                ordinary.members.remove(&key);
+                pioneer.members.remove(&key);
             }
         }
         self.len.store(
@@ -84,44 +89,24 @@ impl Ready {
         );
     }
 
-    /// Freeze only the starting point and turn budget. Visit each original
-    /// position at most once per class, even if work arrives mid-drain.
-    pub(super) fn candidates(&self) -> impl Iterator<Item = (Arc<ObjectShard>, usize)> + '_ {
-        let bounds = self
-            .classes
-            .lock()
-            .each_ref()
-            .map(|ring| (ring.next, ring.members.len()));
-        bounds
-            .into_iter()
-            .enumerate()
-            .flat_map(move |(index, (start, count))| {
-                let mut previous = None;
-                let mut wrapped = false;
-                std::iter::from_fn(move || {
-                    let start = start?;
-                    let mut classes = self.classes.lock();
-                    let ring = &mut classes[index];
-                    let next = match previous {
-                        None => ring.members.range(start..).next(),
-                        Some(last) => ring.members.range((Excluded(last), Unbounded)).next(),
-                    };
-                    let (&key, shard) = next.or_else(|| {
-                        if wrapped {
-                            return None;
-                        }
-                        wrapped = true;
-                        ring.members.first_key_value()
-                    })?;
-                    if wrapped && key >= start {
-                        return None;
-                    }
-                    previous = Some(key);
-                    ring.next = ring.successor(key);
-                    Some((Arc::clone(shard), key.1))
-                })
-                .take(count)
-            })
+    /// A drain sees each currently ready stripe once. Capture both classes
+    /// under one guard. Later promotion, demotion or re-entry cannot hide a
+    /// sibling session or extend the turn. Revalidate actual work under demand.
+    pub(super) fn candidates(&self) -> SmallVec<[Key; 8]> {
+        let classes = self.classes.lock();
+        let mut keys = SmallVec::with_capacity(self.len());
+        for ring in classes.iter() {
+            ring.snapshot(&mut keys);
+        }
+        keys
+    }
+
+    /// Skipping an unrelated session must not consume its place.
+    pub(super) fn attempted(&self, key: Key) {
+        let mut classes = self.classes.lock();
+        for ring in classes.iter_mut() {
+            ring.attempted(key);
+        }
     }
 }
 

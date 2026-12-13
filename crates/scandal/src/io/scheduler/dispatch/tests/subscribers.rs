@@ -102,11 +102,17 @@ fn racing_pioneers_cannot_both_reserve_their_optional_neighbors() {
     let winner = Arc::new(Mutex::new(Vec::new()));
     let output = Arc::clone(&winner);
     let driver = Arc::clone(&sched);
+    let (tx, rx) = std::sync::mpsc::channel();
     *host.on_grant.lock() = Some(Box::new(move || {
         assert_eq!(driver.take_reads(1, &mut output.lock()), 1);
+        tx.send(driver.driver_waiter()).unwrap();
     }));
     let mut reads = Vec::new();
     assert_eq!(sched.take_reads(1, &mut reads), 0);
+    assert!(
+        rx.try_recv().unwrap().has_advanced(),
+        "rollback restored a runnable seed"
+    );
     let first = winner.lock().pop().expect("nested dispatch");
     assert_eq!(first.read, ByteRead::range(0, 8));
     assert_eq!(sched.in_flight_bytes(), 8);

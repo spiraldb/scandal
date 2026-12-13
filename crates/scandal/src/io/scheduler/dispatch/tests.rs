@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering;
 
 mod isolation;
 mod pressure;
+mod rounds;
 mod subscribers;
 
 #[test]

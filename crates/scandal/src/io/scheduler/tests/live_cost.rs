@@ -305,8 +305,13 @@ fn a_callback_publishing_into_a_global_drain_does_not_leave_false_readiness() {
         tx.send(batch).expect("handoff");
     }));
     let mut reads = Vec::new();
-    assert_eq!(io.take_reads(2, &mut reads), 2);
+    let driver = io.driver_waiter();
+    assert_eq!(io.take_reads(2, &mut reads), 1);
     let second = rx.try_recv().expect("reentrant batch");
+    assert!(driver.has_advanced());
+    assert!(io.has_formable_io());
+    assert_eq!(io.take_reads(2, &mut reads), 1);
+    assert_eq!(reads.len(), 2);
     assert!(!io.has_formable_io());
     for read in reads {
         io.complete(

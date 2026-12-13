@@ -13,6 +13,7 @@ use crate::io::types::{
 
 use super::super::demand::{Demand, DemandKey, EntryState, InFlightGroup};
 use super::super::reservation::{ReadCharge, ReadReservation};
+use super::super::seeds::Ticket;
 use super::super::{IoScheduler, ObjectShard};
 
 #[derive(Clone, Copy)]
@@ -23,6 +24,10 @@ pub(super) struct Seed {
 }
 
 impl Seed {
+    pub fn ticket(self) -> Ticket {
+        (self.priority, self.sequence)
+    }
+
     fn is_current(self, demand: &Demand) -> bool {
         demand.entries.get(&self.key).is_some_and(|entry| matches!(
             entry.state, EntryState::Wanted { seed_key: Some(token) } if token == (self.priority, self.sequence)
@@ -62,14 +67,15 @@ impl ReadOffer {
         demand: &mut Demand,
         session: Option<SessionId>,
         remaining: Option<usize>,
+        after: Option<Ticket>,
         coalesce: Option<CoalesceConfig>,
         scheduler: &IoScheduler,
     ) -> Option<Self> {
         let ((priority, sequence), key) = match session {
             Some(id) => demand
                 .seeds
-                .first_matching(|key| demand.entries[&key].seeds_for(id)),
-            None => demand.seeds.fitting(remaining),
+                .first_matching(after, |key| demand.entries[&key].seeds_for(id)),
+            None => demand.seeds.fitting(after, remaining),
         }?;
         let (read, placement) = key;
         let limit = if priority == Priority::Pioneer {
