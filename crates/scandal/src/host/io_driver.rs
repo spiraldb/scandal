@@ -6,6 +6,8 @@ use core::ffi::{c_int, c_void};
 use std::fmt;
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -330,7 +332,7 @@ impl LocalFileDriver {
     }
 
     fn pread_one(&self, pr: &PhysicalRead) -> SharedVortexResult<ReadResult> {
-        let (file_ptr, raw_fd, file_len) = {
+        let (file_ptr, file_len) = {
             let guard = self.files.read();
             let Some((file, file_len)) = guard.get(&pr.object) else {
                 return Err(Arc::new(vortex_err!(
@@ -338,16 +340,7 @@ impl LocalFileDriver {
                     pr.object
                 )));
             };
-            #[cfg(unix)]
-            {
-                use std::os::fd::AsRawFd;
-                // Keep `Arc<File>` alive across the `pread` syscall without holding the RwLock!
-                (Arc::clone(file), file.as_raw_fd(), *file_len)
-            }
-            #[cfg(not(unix))]
-            {
-                (Arc::clone(file), 0_i32, *file_len)
-            }
+            (Arc::clone(file), *file_len)
         };
         let (offset, length, align, obj_len) = match pr.read {
             ByteRead::Range {
@@ -365,11 +358,23 @@ impl LocalFileDriver {
                 )
             }
         };
-        let buf = read_exact_positional_aligned(&file_ptr, raw_fd, length, align, offset)?;
+        let buf = Self::read_at(&file_ptr, offset, length, align)?;
         self.total_gets.fetch_add(1, Ordering::AcqRel);
         self.total_bytes
             .fetch_add(u64::try_from(length).unwrap_or(0), Ordering::AcqRel);
         Ok(ReadResult::new(BufferHandle::new_host(buf), obj_len))
+    }
+
+    /// Read into one aligned allocation without moving the file cursor.
+    /// The borrow covers the entire synchronous transfer, even if its
+    /// caller is an asynchronous adapter with a cancellable future.
+    pub fn read_at(
+        file: &File,
+        offset: u64,
+        length: usize,
+        align: Alignment,
+    ) -> SharedVortexResult<ByteBuffer> {
+        read_exact_positional_aligned(file, length, align, offset)
     }
 }
 
@@ -379,8 +384,7 @@ impl LocalFileDriver {
 /// have been initialized by the kernel.
 #[cfg(unix)]
 fn read_exact_positional_aligned(
-    _keep_alive: &Arc<File>,
-    raw_fd: c_int,
+    file: &File,
     length: usize,
     align: Alignment,
     offset: u64,
@@ -412,12 +416,12 @@ fn read_exact_positional_aligned(
                     "LocalFileDriver pread offset overflow at {offset} + {done}"
                 ))
             })?;
-        // SAFETY: `done < length <= spare.len()`, `raw_fd` is kept open by `_keep_alive: &Arc<File>`,
+        // SAFETY: `done < length <= spare.len()`, the file is borrowed through the syscall,
         // and `base_ptr.add(done)` points to `length - done` valid writable uninitialized bytes
         // exclusively owned by `buf`.
         let rc = unsafe {
             pread(
-                raw_fd,
+                file.as_raw_fd(),
                 base_ptr.add(done).cast::<c_void>(),
                 length - done,
                 cur_off,
@@ -458,8 +462,7 @@ fn read_exact_positional_aligned(
 
 #[cfg(not(unix))]
 fn read_exact_positional_aligned(
-    file: &Arc<File>,
-    _raw_fd: i32,
+    file: &File,
     length: usize,
     align: Alignment,
     mut offset: u64,

@@ -7,17 +7,17 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use object_store::path::Path as ObjectPath;
-use object_store::{
-    GetOptions, GetRange, GetResultPayload, ObjectMeta, ObjectStore, collect_bytes,
-};
+use object_store::{GetOptions, GetRange, GetResult, GetResultPayload, ObjectMeta, ObjectStore};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::host::HostIoDriver;
+#[cfg(not(target_arch = "wasm32"))]
+use scandal::host::LocalFileDriver;
 use scandal::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, ReadResult};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::time::Instant;
 use vortex_array::buffer::BufferHandle;
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{ByteBuffer, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
 
 /// Backend conditions for reads of a particular object snapshot. An opaque
@@ -64,6 +64,10 @@ struct StorePath {
 }
 
 /// `object_store::ObjectStore`-backed [`HostIoDriver`] for S3, GCS, Azure, HTTP, and local FS.
+///
+/// A returned local file is read synchronously in the receiving poll.
+/// This can block the polling thread during the positional read. No
+/// detached payload task survives cancellation of the returned future.
 pub struct ObjectStoreDriver {
     store: Arc<dyn ObjectStore>,
     require_registration: bool,
@@ -164,10 +168,9 @@ impl ObjectStoreDriver {
             revision: None,
         });
         self.total_gets.fetch_add(1, Ordering::AcqRel);
-        let align = pr.read.alignment();
         let range = match pr.read {
             ByteRead::Range { offset, len, .. } => {
-                GetRange::Bounded(offset..(offset + u64::from(len)))
+                GetRange::Bounded(offset..offset.saturating_add(u64::from(len)))
             }
             ByteRead::Suffix { len } => GetRange::Suffix(u64::from(len)),
         };
@@ -178,7 +181,7 @@ impl ObjectStoreDriver {
             ..GetOptions::default()
         };
         let dispatch = Instant::now();
-        let mut result = self
+        let result = self
             .store
             .get_opts(&path, opts)
             .await
@@ -188,48 +191,98 @@ impl ObjectStoreDriver {
         if revision.as_ref().is_some_and(|r| !r.matches(&result.meta)) {
             return Err(Arc::new(vortex_err!("object revision changed for {path}")));
         }
+        self.receive(&pr, scheduler, dispatch, result).await
+    }
+
+    async fn receive(
+        &self,
+        pr: &PhysicalRead,
+        scheduler: Option<&IoScheduler>,
+        dispatch: Instant,
+        result: GetResult,
+    ) -> SharedVortexResult<ReadResult> {
         let obj_len = result.meta.size;
-        let bytes = if let (Some(scheduler), GetResultPayload::Stream(stream)) =
-            (scheduler, &mut result.payload)
+        let align = pr.read.alignment();
+        let expected = pr
+            .read
+            .response_range(Some(obj_len))
+            .ok_or_else(|| Arc::new(vortex_err!("missing object extent")))?;
+        let range = result.range;
+        if range.start != expected.start
+            || range.end < range.start
+            || range.end > expected.end
+            || (matches!(pr.read, ByteRead::Suffix { .. }) && range != expected)
         {
-            // Response headers can arrive well before the first payload. Measure only nonempty
-            // chunks, excluding the first chunk from the bytes timed between first and last.
-            let expected = match pr.read {
-                ByteRead::Range { offset, len, .. } => offset..offset + u64::from(len),
-                ByteRead::Suffix { len } => obj_len.saturating_sub(u64::from(len))..obj_len,
-            };
-            let mut first = None;
-            let mut last_ns = 0;
-            let stream = stream.inspect_ok(|chunk| {
-                if !chunk.is_empty() {
-                    last_ns = u64::try_from(dispatch.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    first.get_or_insert((last_ns, chunk.len()));
-                }
-            });
-            let bytes = collect_bytes(stream, Some(result.range.end - result.range.start))
-                .await
-                .map_err(|e| Arc::new(vortex_err!("{e}")))?;
-            if let Some((first_ns, first_len)) = first
-                && result.range == expected
-                && u64::try_from(bytes.len()).ok() == Some(expected.end - expected.start)
-            {
-                // Single-chunk responses supply RTT alone. EOF polling and alignment copies
-                // must never be treated as payload transfer time.
-                let remaining = u64::try_from(bytes.len() - first_len).unwrap_or(0);
-                scheduler.observe_transfer_sample_ns(pr.object, 0, first_ns, last_ns, remaining);
+            return Err(Arc::new(vortex_err!(
+                "unexpected object store range {range:?} for {expected:?}"
+            )));
+        }
+        let len =
+            usize::try_from(range.end - range.start).map_err(|e| Arc::new(vortex_err!("{e}")))?;
+        let bytes = match result.payload {
+            #[cfg(not(target_arch = "wasm32"))]
+            GetResultPayload::File(file, _) => {
+                // GetResult::bytes detaches a blocking operation from its
+                // future. Keep the file and the transfer in the same poll
+                // as the caller's acknowledgement and expansion window.
+                LocalFileDriver::read_at(&file, range.start, len, align)?
             }
-            bytes
-        } else {
-            // Preserve the object_store file fast path (one blocking read).
-            result
-                .bytes()
-                .await
-                .map_err(|e| Arc::new(vortex_err!("{e}")))?
+            GetResultPayload::Stream(mut stream) => {
+                let mut first = None;
+                let mut last_ns = 0;
+                let mut full = None;
+                let mut parts = None;
+                let mut remaining = len;
+                while let Some(chunk) = stream
+                    .try_next()
+                    .await
+                    .map_err(|e| Arc::new(vortex_err!("{e}")))?
+                {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    remaining = remaining.checked_sub(chunk.len()).ok_or_else(|| {
+                        Arc::new(vortex_err!("object payload exceeds response range"))
+                    })?;
+                    if scheduler.is_some() {
+                        last_ns = u64::try_from(dispatch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        first.get_or_insert((last_ns, chunk.len()));
+                    }
+                    if chunk.len() == len {
+                        full = Some(ByteBuffer::from(chunk).aligned(align));
+                    } else {
+                        parts
+                            .get_or_insert_with(|| ByteBufferMut::with_capacity_aligned(len, align))
+                            .extend_from_slice(&chunk);
+                    }
+                }
+                if remaining != 0 {
+                    return Err(Arc::new(vortex_err!(
+                        "object payload shorter than response range"
+                    )));
+                }
+                if let (Some(scheduler), Some((first_ns, first_len))) = (scheduler, first)
+                    && range == expected
+                {
+                    scheduler.observe_transfer_sample_ns(
+                        pr.object,
+                        0,
+                        first_ns,
+                        last_ns,
+                        (len - first_len) as u64,
+                    );
+                }
+                full.unwrap_or_else(|| {
+                    parts
+                        .unwrap_or_else(|| ByteBufferMut::empty_aligned(align))
+                        .freeze()
+                })
+            }
         };
         self.total_bytes
             .fetch_add(u64::try_from(bytes.len()).unwrap_or(0), Ordering::AcqRel);
         Ok(ReadResult {
-            bytes: BufferHandle::new_host(ByteBuffer::from(bytes).aligned(align)),
+            bytes: BufferHandle::new_host(bytes),
             object_len: Some(obj_len),
         })
     }
@@ -264,3 +317,7 @@ impl HostIoDriver for ObjectStoreDriver {
         let _ = self.unregister(id);
     }
 }
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests;

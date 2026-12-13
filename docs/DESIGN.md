@@ -382,6 +382,8 @@ A fetch carries one live-consumer charge through retries. Existing-only subscrib
 
 Host drivers use `issue_reads` for scoped work and `issue_owned_reads` when moving an operation to an independent task. Each issued batch owns its unstarted tail. Each started operation carries a single `ReadAck` bound to the issuing scheduler. Dropping either cancels the corresponding reads. A transport must stop accessing the resource before it releases the acknowledgement, including during unwinding. A detached transport must carry the acknowledgement through termination. Dropping its join handle alone cannot provide that guarantee. Raw `take_reads` callers must uphold the same protocol manually.
 
+The Tokio object-store adapter reads an already-open local file synchronously in the receiving poll, sharing the positional reader with the local driver. This can block its polling thread during the syscall. It avoids a detached file read surviving cancellation of the task holding the grant. A backend owns its private work before returning the file or stream, including open and metadata calls.
+
 Each poll of a format operation must complete, signal a retry, or register a wakeup. A child session or a flight leader can provide the wakeup. Historical fetch counts and unrelated scheduler activity cannot. Scandal checks this contract at the node boundary. A retained waker alone cannot guarantee a well-behaved plug-in will eventually wake it.
 
 ### 4.2 Relaxed Segment-Only `SegmentBudget` & `IoLimits`
