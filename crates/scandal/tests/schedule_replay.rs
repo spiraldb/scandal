@@ -10,17 +10,17 @@ use std::collections::VecDeque;
 use std::env;
 use std::sync::Arc;
 
-use scandal::ScanRequest;
 use scandal::compile::EvidenceEvaluator;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectIdentity,
     ObjectSpec, Priority, ReadResult, ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
     RowSet, col, lit, lt,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::buffer::BufferHandle;

@@ -5,12 +5,12 @@
 //! 1. **3-way sorted Vortex LSM compaction** across 10 zones (`5,120` rows) mixing 6 disjoint cold
 //!    zones (`PassthroughZone` with **0 key I/O and 0 payload I/O**) and a 3-run connected
 //!    overlapping hot-key cluster (`[5_000..6_024)`).
-//! 2. **All 3 `MergePolicy` modes**:
+//! 2. **All 3 `DuplicateKeyPolicy` modes**:
 //!    - `KeepAll` (exact `(key, stream_idx)` stable interleaving)
 //!    - `LastWriteWins` (skips Stage-2 payload segment GETs & decode on superseded runs, asserting
 //!      `skipped_payload_runs >= 1` and strictly fewer GETs/bytes than `KeepAll` and full `Scan`)
-//!    - `Combine` under both `CombineMode::SumNumeric` (`SummingMergeTree` counter folding) and
-//!      `CombineMode::LatestNonNull` (nullable partial-row MoR upserts).
+//!    - `Combine` under both `PayloadCombineMode::SumNumeric` (`SummingMergeTree` counter folding) and
+//!      `PayloadCombineMode::LatestNonNull` (nullable partial-row MoR upserts).
 //! 3. **Soundness guards**: `has_nulls == true` blocks unsafe `PassthroughZone` emission, and
 //!    `SortDirection::Descending` + `String` sort keys merge accurately through `IoScheduler`.
 
@@ -65,17 +65,20 @@ use vortex_session::VortexSession;
 use crate::{
     VortexCompositeMergeExt, VortexMergeExt, VortexPassthroughWriter, VortexPlanBuilder, VortexRun,
 };
-use scandal::ScanRequest;
 use scandal::host::MemoryObjectDriver;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::kernel::{
-    CompositeKeySpec, MergePolicy, NullsOrder, RowKey, SortDirection, SortKeyColumn, SortOrder,
+    CompositeKeySpec, DuplicateKeyPolicy, NullsOrder, RowKey, SortDirection, SortKeyColumn,
+    SortOrder,
 };
-use scandal::merge::{CombineMode, Merge, MergeKey, MergeProgress, MergeState, MergeStats};
+use scandal::operator::merge::{
+    Merge, MergeKey, MergeProgress, MergeState, MergeStats, PayloadCombineMode,
+};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan};
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 const ZONE_ROWS: usize = 512;
 
@@ -329,11 +332,11 @@ fn decode_lsm_rows(arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<L
     Ok(out)
 }
 
-/// Scans a single `PassthroughZone` `(plan, row_range)` strictly in the test oracle harness
+/// Scans a single `PassthroughZone` `(plan, source_row_range)` strictly in the test oracle harness
 /// AFTER `Merge` completes so `Merge`'s own `PumpMetrics` remain 100% unpolluted!
 fn materialize_passthrough_for_oracle(
     plan: Arc<Plan>,
-    row_range: Range<u64>,
+    source_row_range: Range<u64>,
     scheduler: &Arc<IoScheduler>,
     objects: &FxHashMap<String, ByteBuffer>,
     ctx: &mut ExecutionCtx,
@@ -353,8 +356,8 @@ fn materialize_passthrough_for_oracle(
             WorkerProgress::Done => break,
         }
     }
-    let start = usize::try_from(row_range.start).unwrap_or(0);
-    let end = usize::try_from(row_range.end).unwrap_or(all_rows.len());
+    let start = usize::try_from(source_row_range.start).unwrap_or(0);
+    let end = usize::try_from(source_row_range.end).unwrap_or(all_rows.len());
     Ok(all_rows[start..end].to_vec())
 }
 
@@ -362,7 +365,7 @@ enum EmittedSegment {
     Passthrough {
         source_idx: usize,
         plan: Arc<Plan>,
-        row_range: Range<u64>,
+        source_row_range: Range<u64>,
     },
     MergedBatch(Vec<LsmRow>),
 }
@@ -376,16 +379,16 @@ fn drive_merge_to_completion<K: MergeKey>(
     let mut segments = Vec::new();
     let mut merge_io = PumpMetrics::default();
     for _ in 0..4_096 {
-        match merge.step_io()? {
+        match merge.step()? {
             MergeProgress::PassthroughZone {
                 source_idx,
                 plan,
-                row_range,
+                source_row_range,
             } => {
                 segments.push(EmittedSegment::Passthrough {
                     source_idx,
                     plan,
-                    row_range,
+                    source_row_range,
                 });
             }
             MergeProgress::Batch(arr) => {
@@ -591,29 +594,29 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
 
     let mut keep_all_io = PumpMetrics::default();
 
-    for (label, policy, combine_mode, expected_rows) in [
+    for (label, duplicate_key_policy, payload_combine_mode, expected_rows) in [
         (
             "KeepAll",
-            MergePolicy::KeepAll,
-            CombineMode::SumNumeric,
+            DuplicateKeyPolicy::KeepAll,
+            PayloadCombineMode::SumNumeric,
             &oracle_keep_all,
         ),
         (
             "LastWriteWins",
-            MergePolicy::LastWriteWins,
-            CombineMode::SumNumeric,
+            DuplicateKeyPolicy::LastWriteWins,
+            PayloadCombineMode::SumNumeric,
             &oracle_lww,
         ),
         (
             "Combine(SumNumeric)",
-            MergePolicy::Combine,
-            CombineMode::SumNumeric,
+            DuplicateKeyPolicy::Combine,
+            PayloadCombineMode::SumNumeric,
             &oracle_combine_sum,
         ),
         (
             "Combine(LatestNonNull)",
-            MergePolicy::Combine,
-            CombineMode::LatestNonNull,
+            DuplicateKeyPolicy::Combine,
+            PayloadCombineMode::LatestNonNull,
             &oracle_combine_latest,
         ),
     ] {
@@ -624,10 +627,10 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
             FieldId(0),
             ColMask::all(),
             SortOrder::ascending_sql(),
-            policy,
+            duplicate_key_policy,
             Arc::clone(&scheduler),
         )?
-        .with_combine_mode(combine_mode);
+        .with_payload_combine_mode(payload_combine_mode);
 
         let (segments, io_m, stats) =
             drive_merge_to_completion(&mut merge, &scheduler, &obj_map, &mut ctx)?;
@@ -692,10 +695,10 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
             "{label}: unexpected PassthroughZone / MergedBatch emission sequence"
         );
 
-        if policy == MergePolicy::KeepAll {
+        if duplicate_key_policy == DuplicateKeyPolicy::KeepAll {
             keep_all_io = io_m;
         }
-        if policy == MergePolicy::LastWriteWins {
+        if duplicate_key_policy == DuplicateKeyPolicy::LastWriteWins {
             // Run 0 Zone 2 (`[5000..5512)`) AND Run 1 Zone 1 (`[5256..5768)`) are 100% overwritten
             // by Run 2 (`[5000..6024)`), so BOTH older runs skip 100% of Stage-2 payload I/O!
             vortex_ensure!(
@@ -713,7 +716,7 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
                 "LastWriteWins + PassthroughZone must cut GETs & bytes >2x vs full scan: lww={io_m:?} vs full={full_scan_io:?}"
             );
         }
-        if policy == MergePolicy::Combine {
+        if duplicate_key_policy == DuplicateKeyPolicy::Combine {
             vortex_ensure!(
                 stats.combined_groups == 768,
                 "{label}: expected 768 multi-run combined key groups (512 + 256), got {}",
@@ -727,10 +730,16 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
         for seg in segments {
             match seg {
                 EmittedSegment::Passthrough {
-                    plan, row_range, ..
+                    plan,
+                    source_row_range,
+                    ..
                 } => {
                     actual_all.extend(materialize_passthrough_for_oracle(
-                        plan, row_range, &scheduler, &obj_map, &mut ctx,
+                        plan,
+                        source_row_range,
+                        &scheduler,
+                        &obj_map,
+                        &mut ctx,
                     )?);
                 }
                 EmittedSegment::MergedBatch(rows) => actual_all.extend(rows),
@@ -806,12 +815,12 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
         FieldId(0),
         ColMask::all(),
         SortOrder::ascending_sql(), // NullsOrder::Last!
-        MergePolicy::KeepAll,
+        DuplicateKeyPolicy::KeepAll,
         Arc::clone(&sched_n),
     )?;
     let mut out_keys: Vec<Option<i64>> = Vec::new();
     loop {
-        match merge_n.step_io()? {
+        match merge_n.step()? {
             MergeProgress::PassthroughZone { .. } => {
                 return Err(vortex_err!(
                     "Zone with has_nulls=true must NEVER emit PassthroughZone!"
@@ -896,18 +905,20 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
         FieldId(0),
         ColMask::all(),
         desc_order,
-        MergePolicy::LastWriteWins,
+        DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&sched_d),
     )?;
 
     let mut passthrough_cnt = 0usize;
     let mut merged_rows = 0usize;
     loop {
-        match merge_d.step_io()? {
-            MergeProgress::PassthroughZone { row_range, .. } => {
+        match merge_d.step()? {
+            MergeProgress::PassthroughZone {
+                source_row_range, ..
+            } => {
                 passthrough_cnt += 1;
                 vortex_ensure!(
-                    row_range.end - row_range.start == 64,
+                    source_row_range.end - source_row_range.start == 64,
                     "Expected 64-row zone"
                 );
             }
@@ -977,7 +988,7 @@ fn partial_superseded_window_skips_dead_chunk_payload_io_and_filters_live_chunk(
         FieldId(0),
         ColMask::all(),
         SortOrder::ascending_sql(),
-        MergePolicy::KeepAll,
+        DuplicateKeyPolicy::KeepAll,
         Arc::clone(&sched_ka),
     )?;
     let (_, io_ka, _) = drive_merge_to_completion(&mut merge_ka, &sched_ka, &map_ka, &mut ctx)?;
@@ -988,7 +999,7 @@ fn partial_superseded_window_skips_dead_chunk_payload_io_and_filters_live_chunk(
         FieldId(0),
         ColMask::all(),
         SortOrder::ascending_sql(),
-        MergePolicy::LastWriteWins,
+        DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&sched_lww),
     )?;
     let (segs_lww, io_lww, stats_lww) =
@@ -1351,7 +1362,9 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
         ),
     ];
 
-    let build_oracle = |policy: MergePolicy, combine_mode: CombineMode| -> Vec<CompositeLsmRow> {
+    let build_oracle = |duplicate_key_policy: DuplicateKeyPolicy,
+                        payload_combine_mode: PayloadCombineMode|
+     -> Vec<CompositeLsmRow> {
         let all_runs = [&r0, &r1, &r2];
         let mut tagged: Vec<(usize, CompositeLsmRow)> = Vec::new();
         for (s_idx, run) in all_runs.iter().enumerate() {
@@ -1361,9 +1374,9 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
         }
         tagged.sort_by(|(sa, ra), (sb, rb)| cmp_composite_oracle(ra, rb).then_with(|| sa.cmp(sb)));
 
-        match policy {
-            MergePolicy::KeepAll => tagged.into_iter().map(|(_, r)| r).collect(),
-            MergePolicy::LastWriteWins => {
+        match duplicate_key_policy {
+            DuplicateKeyPolicy::KeepAll => tagged.into_iter().map(|(_, r)| r).collect(),
+            DuplicateKeyPolicy::LastWriteWins => {
                 let mut out: Vec<CompositeLsmRow> = Vec::new();
                 for (_, row) in tagged {
                     if let Some(last) = out.last_mut()
@@ -1376,20 +1389,20 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
                 }
                 out
             }
-            MergePolicy::Combine => {
+            DuplicateKeyPolicy::Combine => {
                 let mut out: Vec<CompositeLsmRow> = Vec::new();
                 for (_, row) in tagged {
                     if let Some(last) = out.last_mut()
                         && cmp_composite_oracle(last, &row) == std::cmp::Ordering::Equal
                     {
-                        match combine_mode {
-                            CombineMode::SumNumeric => {
+                        match payload_combine_mode {
+                            PayloadCombineMode::SumNumeric => {
                                 last.amount_cents += row.amount_cents;
                                 if row.payload.is_some() {
                                     last.payload = row.payload;
                                 }
                             }
-                            CombineMode::LatestNonNull => {
+                            PayloadCombineMode::LatestNonNull => {
                                 last.amount_cents = row.amount_cents;
                                 if row.payload.is_some() {
                                     last.payload = row.payload;
@@ -1405,11 +1418,17 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
         }
     };
 
-    for (policy, combine_mode) in [
-        (MergePolicy::KeepAll, CombineMode::SumNumeric),
-        (MergePolicy::LastWriteWins, CombineMode::SumNumeric),
-        (MergePolicy::Combine, CombineMode::SumNumeric),
-        (MergePolicy::Combine, CombineMode::LatestNonNull),
+    for (duplicate_key_policy, payload_combine_mode) in [
+        (DuplicateKeyPolicy::KeepAll, PayloadCombineMode::SumNumeric),
+        (
+            DuplicateKeyPolicy::LastWriteWins,
+            PayloadCombineMode::SumNumeric,
+        ),
+        (DuplicateKeyPolicy::Combine, PayloadCombineMode::SumNumeric),
+        (
+            DuplicateKeyPolicy::Combine,
+            PayloadCombineMode::LatestNonNull,
+        ),
     ] {
         let (sched, obj_map, runs, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
         let dtype = runs[0].footer().dtype().clone();
@@ -1418,10 +1437,10 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
             runs.clone(),
             key_spec.clone(),
             ColMask::all(),
-            policy,
+            duplicate_key_policy,
             Arc::clone(&sched),
         )?
-        .with_combine_mode(combine_mode);
+        .with_payload_combine_mode(payload_combine_mode);
 
         let mem_driver = MemoryObjectDriver::new();
         for (i, (_, buf)) in files.iter().enumerate() {
@@ -1461,7 +1480,7 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
         // inverted `ts DESC` secondary order!) MUST be merged!
         vortex_ensure!(
             res.write_stats.passthrough_zones == 2 && res.write_stats.passthrough_bytes_copied > 0,
-            "[{policy:?}/{combine_mode:?}] expected exactly 2 composite PassthroughZones, got {:?}",
+            "[{duplicate_key_policy:?}/{payload_combine_mode:?}] expected exactly 2 composite PassthroughZones, got {:?}",
             res.write_stats
         );
 
@@ -1481,10 +1500,10 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
         })?;
         let _ = &mut ctx;
 
-        let expected = build_oracle(policy, combine_mode);
+        let expected = build_oracle(duplicate_key_policy, payload_combine_mode);
         vortex_ensure!(
             compacted_rows == expected,
-            "[{policy:?}/{combine_mode:?}] composite compaction output diverged from oracle (got {} rows, expected {} rows)",
+            "[{duplicate_key_policy:?}/{payload_combine_mode:?}] composite compaction output diverged from oracle (got {} rows, expected {} rows)",
             compacted_rows.len(),
             expected.len()
         );
@@ -1557,7 +1576,10 @@ fn composite_low_cardinality_dict_layout_passthrough_writer_roundtrip() -> Vorte
         ),
     ];
 
-    for policy in [MergePolicy::KeepAll, MergePolicy::LastWriteWins] {
+    for duplicate_key_policy in [
+        DuplicateKeyPolicy::KeepAll,
+        DuplicateKeyPolicy::LastWriteWins,
+    ] {
         let (sched, _map, runs, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
         let dtype = runs[0].footer().dtype().clone();
 
@@ -1565,7 +1587,7 @@ fn composite_low_cardinality_dict_layout_passthrough_writer_roundtrip() -> Vorte
             runs.clone(),
             key_spec.clone(),
             ColMask::all(),
-            policy,
+            duplicate_key_policy,
             Arc::clone(&sched),
         )?;
         let mem_driver = MemoryObjectDriver::new();
@@ -1613,14 +1635,16 @@ fn composite_low_cardinality_dict_layout_passthrough_writer_roundtrip() -> Vorte
             }
         })?;
 
-        let expected_count = match policy {
-            MergePolicy::KeepAll => zone_rows * 4,
+        let expected_count = match duplicate_key_policy {
+            DuplicateKeyPolicy::KeepAll => zone_rows * 4,
             // 2 * 1024 cold rows + (1024 + 64) unique hot rows!
-            MergePolicy::LastWriteWins | MergePolicy::Combine => zone_rows * 2 + zone_rows + 64,
+            DuplicateKeyPolicy::LastWriteWins | DuplicateKeyPolicy::Combine => {
+                zone_rows * 2 + zone_rows + 64
+            }
         };
         vortex_ensure!(
             compacted_count == expected_count,
-            "[{policy:?}] expected {expected_count} rows, got {compacted_count}"
+            "[{duplicate_key_policy:?}] expected {expected_count} rows, got {compacted_count}"
         );
     }
 

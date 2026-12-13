@@ -3,7 +3,7 @@
 //! Collapses consecutive duplicate sorted probe keys into `(key, probe_start, probe_count)` runs
 //! while **holding back the trailing run across batch boundaries** until either a strictly greater
 //! key arrives in a subsequent batch or `finish()` is called. Prevents cross-batch duplicate keys
-//! from corrupting `FilterOnly` / `WithProbeOrdinal` `SemiJoin` semantics or blowing up `Frontier`.
+//! from corrupting `FilterOnly` / `WithProbeOrdinal` `SortedProbe` semantics or blowing up `Frontier`.
 
 use std::cmp::Ordering;
 
@@ -34,7 +34,7 @@ enum EncoderState<K> {
     Finished { total_ordinals: u64 },
 }
 
-/// Streaming RLE key-run encoder for `SemiJoin::push_keys` / `finish_keys`.
+/// Streaming RLE key-run encoder for `SortedProbe::push_input` / `finish_input`.
 #[derive(Clone, Debug)]
 pub struct KeyRunEncoder<K> {
     state: EncoderState<K>,

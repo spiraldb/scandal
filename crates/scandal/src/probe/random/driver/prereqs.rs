@@ -1,5 +1,5 @@
 //! Wave prerequisite resolution (`DeleteSource::preloaded` / `fetch_deleted` and `ZoneSource`
-//! `(min, max)` zone-bound extraction) for [`Probe`].
+//! `(min, max)` zone-bound extraction) for [`RandomProbe`].
 
 use std::sync::Arc;
 
@@ -15,11 +15,11 @@ use crate::plan::{
     AggRequest, FieldId, FieldMaskOps, IoCx, NodeTask, Plan, PreloadedDeletes, RowSet, ZoneBounds,
     ZoneSelection, ZoneSource,
 };
-use crate::probe::random::batch::ProbeWave;
+use crate::probe::random::batch::RandomProbeWave;
 
 use super::decode::unwrap_top_struct;
 use super::key_match::{shift_row_set_left, shift_row_set_right, surviving_arg_from};
-use super::{Probe, WaveExecState};
+use super::{RandomProbe, RandomProbePhase};
 
 #[derive(Debug)]
 struct PerColumnStructZoneSource {
@@ -49,13 +49,13 @@ impl ZoneSource for PerColumnStructZoneSource {
     }
 }
 
-impl Probe {
+impl RandomProbe {
     pub(super) fn prepare_wave_prereqs(
         &mut self,
-        wave: ProbeWave,
-    ) -> VortexResult<Option<WaveExecState>> {
+        wave: RandomProbeWave,
+    ) -> VortexResult<Option<RandomProbePhase>> {
         match &wave {
-            ProbeWave::RowIds(addrs) => {
+            RandomProbeWave::RowIds(addrs) => {
                 let mut touched: Vec<(usize, usize)> = Vec::with_capacity(addrs.len());
                 for &addr in addrs {
                     if let Some((fi, ci, _)) = self.resolve_row_address(addr) {
@@ -72,10 +72,10 @@ impl Probe {
                 Ok(Some(self.start_row_id_wave(wave)?))
             }
 
-            ProbeWave::Keys(_) => {
+            RandomProbeWave::Keys(_) => {
                 let Some(ks) = &self.key_schema else {
                     vortex_bail!(
-                        "Probe::with_key_schema(...) must be configured before pushing ProbeWave::Keys"
+                        "RandomProbe::with_key_schema(...) must be configured before pushing RandomProbeWave::Keys"
                     );
                 };
                 let key_cols = ks.key_cols.clone();
@@ -150,7 +150,7 @@ impl Probe {
                                             Arc::new(self.io_scope.child()),
                                             |z, (rq, mk), io_cx| z.eval_aggregate(rq, mk, io_cx),
                                         );
-                                        return Ok(Some(WaveExecState::ResolvingZoneBounds {
+                                        return Ok(Some(RandomProbePhase::ResolvingZoneBounds {
                                             pending_wave: wave,
                                             file_idx: fi,
                                             chunk_idx: ci,
@@ -177,10 +177,10 @@ impl Probe {
 
     pub(super) fn maybe_start_delete_fetch(
         &mut self,
-        wave: &ProbeWave,
+        wave: &RandomProbeWave,
         fi: usize,
         ci: usize,
-    ) -> Option<WaveExecState> {
+    ) -> Option<RandomProbePhase> {
         let chunk = &self.files[fi].chunks[ci];
         if chunk.deletes.is_empty() || chunk.resolved_deleted.is_some() {
             return None;
@@ -194,15 +194,15 @@ impl Probe {
     }
 
     /// Resolves any synchronous [`DeleteSource::preloaded`] (`Excluded` or `Included`) in 0 I/O,
-    /// pausing in `WaveExecState::ResolvingDeletes` only when [`PreloadedDeletes::Lazy`].
+    /// pausing in `RandomProbePhase::ResolvingDeletes` only when [`PreloadedDeletes::Lazy`].
     pub(super) fn advance_delete_chain(
         &mut self,
-        wave: &ProbeWave,
+        wave: &RandomProbeWave,
         fi: usize,
         ci: usize,
         mut del_idx: usize,
         mut surviving: RowSet,
-    ) -> Option<WaveExecState> {
+    ) -> Option<RandomProbePhase> {
         let chunk = &mut self.files[fi].chunks[ci];
         let chunk_rows = chunk
             .local_range
@@ -237,7 +237,7 @@ impl Probe {
                 Arc::new(self.io_scope.child()),
                 |del_src, surv, io_cx| del_src.fetch_deleted(surv, io_cx),
             );
-            return Some(WaveExecState::ResolvingDeletes {
+            return Some(RandomProbePhase::ResolvingDeletes {
                 pending_wave: wave.clone(),
                 file_idx: fi,
                 chunk_idx: ci,

@@ -1,16 +1,13 @@
-//! Random / streaming point-lookup `Probe` (`RandomProbe`), `ProbeWave`, `ProbeBatch`, and `ProbeRouter`.
+//! Random / streaming point-lookup `RandomProbe`, `RandomProbeWave`, `RandomProbeBatch`.
 
 pub mod batch;
 pub mod driver;
 
 pub use batch::{
-    CompositeKey, PointProbeProgress, PointProbeState, PointProbeStats, ProbeBatch, ProbeWave,
-    RowAddress,
+    CompositeKey, RandomProbeBatch, RandomProbeProgress, RandomProbeState, RandomProbeStats,
+    RandomProbeWave, RowAddress,
 };
-pub use driver::{KeySchema, Probe};
-
-/// Canonical alias for random / point-lookup [`Probe`] alongside [`crate::probe::sorted::SortedProbe`].
-pub type RandomProbe = Probe;
+pub use driver::{KeySchema, RandomProbe};
 
 #[cfg(test)]
 mod tests {
@@ -41,7 +38,7 @@ mod tests {
         ReadBuffers, RowSet, ZoneBounds, ZoneSource,
     };
 
-    use super::{KeySchema, PointProbeProgress, Probe, ProbeWave, RandomProbe, RowAddress};
+    use super::{KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave, RowAddress};
 
     #[derive(Debug)]
     struct MemLeaf {
@@ -85,21 +82,21 @@ mod tests {
             dtype,
             values: vec![100, 200, 300, 400, 500],
         })));
-        let mut probe: RandomProbe = Probe::new(plan);
+        let mut probe: RandomProbe = RandomProbe::new(plan);
 
         // Request [row 4, missing row 99, row 1, duplicate row 4, row 0]
         probe
-            .push_wave(ProbeWave::from_row_ids(vec![
+            .push_input(RandomProbeWave::from_row_ids(vec![
                 RowAddress::new(0, 4),
                 RowAddress::new(0, 99),
                 RowAddress::new(0, 1),
                 RowAddress::new(0, 4),
                 RowAddress::new(0, 0),
             ]))
-            .expect("push_wave");
-        probe.finish();
+            .expect("push_input");
+        probe.finish_input();
 
-        let PointProbeProgress::Batch(res) = probe.step().expect("step") else {
+        let RandomProbeProgress::Batch(res) = probe.step().expect("step") else {
             panic!("expected Batch");
         };
         assert_eq!(res.wave_len, 5);
@@ -115,7 +112,7 @@ mod tests {
         assert_eq!(prim.as_slice::<i64>(), &[500, 200, 500, 100]);
         assert!(matches!(
             probe.step().expect("done"),
-            PointProbeProgress::Done
+            RandomProbeProgress::Done
         ));
     }
 
@@ -202,16 +199,16 @@ mod tests {
             }))),
             deletes: Arc::new(RemoteDelete(target)),
         });
-        let mut probe = Probe::open(plan, ColMask::all(), Arc::clone(&scheduler));
+        let mut probe = RandomProbe::open(plan, ColMask::all(), Arc::clone(&scheduler));
         probe
-            .push_wave(ProbeWave::from_row_ids(vec![
+            .push_input(RandomProbeWave::from_row_ids(vec![
                 RowAddress::global(0),
                 RowAddress::global(1),
             ]))
             .expect("push wave");
-        probe.finish();
+        probe.finish_input();
 
-        let PointProbeProgress::Blocked(waiter) = probe.step().expect("start delete read") else {
+        let RandomProbeProgress::Blocked(waiter) = probe.step().expect("start delete read") else {
             panic!("expected pending delete read");
         };
         let mut reads = Vec::new();
@@ -225,7 +222,7 @@ mod tests {
         assert!(host.0.load(Ordering::Acquire));
         assert!(waiter.has_advanced());
 
-        let PointProbeProgress::Batch(batch) = probe.step().expect("resume probe") else {
+        let RandomProbeProgress::Batch(batch) = probe.step().expect("resume probe") else {
             panic!("expected batch");
         };
         assert_eq!(batch.request_indices, vec![1]);
@@ -293,21 +290,21 @@ mod tests {
             data: Plan::from_partitions(schema, chunks),
             zones: Arc::new(ProbeZones(ZoneBounds::Ragged(Arc::from([0..2, 3..4])))),
         });
-        let mut probe = Probe::new(plan).with_key_schema(KeySchema::single(FieldId(0)));
+        let mut probe = RandomProbe::new(plan).with_key_schema(KeySchema::single(FieldId(0)));
         // Discover the second chunk first. A key wave must fill the gap
         // without displacing that chunk's local evidence.
         probe
-            .push_wave(ProbeWave::from_row_ids(vec![RowAddress::global(3)]))
+            .push_input(RandomProbeWave::from_row_ids(vec![RowAddress::global(3)]))
             .expect("push point");
         assert!(matches!(
             probe.step().expect("point"),
-            PointProbeProgress::Batch(_)
+            RandomProbeProgress::Batch(_)
         ));
         probe
-            .push_wave(ProbeWave::from_scalar_keys([30_i64, 10_i64]))
+            .push_input(RandomProbeWave::from_scalar_keys([30_i64, 10_i64]))
             .expect("push");
-        probe.finish();
-        let PointProbeProgress::Batch(batch) = probe.step().expect("step") else {
+        probe.finish_input();
+        let RandomProbeProgress::Batch(batch) = probe.step().expect("step") else {
             panic!("expected Batch");
         };
         assert_eq!(batch.request_indices, vec![0, 1]);
@@ -337,9 +334,9 @@ mod tests {
             }),
         });
 
-        let mut probe: RandomProbe = Probe::new(deleted_plan);
+        let mut probe: RandomProbe = RandomProbe::new(deleted_plan);
         probe
-            .push_wave(ProbeWave::from_row_ids(vec![
+            .push_input(RandomProbeWave::from_row_ids(vec![
                 RowAddress::new(0, 0), // live -> 10
                 RowAddress::new(0, 1), // deleted via initial_mask -> excluded!
                 RowAddress::new(0, 2), // live -> 30
@@ -347,10 +344,10 @@ mod tests {
                 RowAddress::new(0, 6), // deleted via initial_mask (chunk 1) -> excluded!
                 RowAddress::new(0, 7), // live (chunk 1) -> 80
             ]))
-            .expect("push_wave");
-        probe.finish();
+            .expect("push_input");
+        probe.finish_input();
 
-        let PointProbeProgress::Batch(res) = probe.step().expect("step") else {
+        let RandomProbeProgress::Batch(res) = probe.step().expect("step") else {
             panic!("expected Batch");
         };
         assert_eq!(init_calls.load(Ordering::SeqCst), 0);
@@ -366,7 +363,7 @@ mod tests {
         let vals = res.batch.execute::<PrimitiveArray>(&mut ctx).expect("prim");
         assert_eq!(vals.as_slice::<i64>(), &[10, 30, 60, 80]);
 
-        // 2. Mixed stack (`initial_mask` + lazy `fetch_deleted`) AND key-based `ProbeWave`:
+        // 2. Mixed stack (`initial_mask` + lazy `fetch_deleted`) AND key-based `RandomProbeWave`:
         let struct_leaf = Arc::new(Plan::Leaf(Arc::new(MemLeaf {
             dtype: prim_dtype.clone(),
             values: vec![100, 200, 300, 400],
@@ -399,15 +396,16 @@ mod tests {
             }),
         });
 
-        let mut key_probe = Probe::new(outer_del).with_key_schema(KeySchema::single(FieldId(0)));
+        let mut key_probe =
+            RandomProbe::new(outer_del).with_key_schema(KeySchema::single(FieldId(0)));
         key_probe
-            .push_wave(ProbeWave::from_scalar_keys([
+            .push_input(RandomProbeWave::from_scalar_keys([
                 100_i64, 200_i64, 300_i64, 400_i64,
             ]))
             .expect("push key wave");
-        key_probe.finish();
+        key_probe.finish_input();
 
-        let PointProbeProgress::Batch(kres) = key_probe.step().expect("key step") else {
+        let RandomProbeProgress::Batch(kres) = key_probe.step().expect("key step") else {
             panic!("expected key Batch");
         };
         assert_eq!(mixed_init_calls.load(Ordering::SeqCst), 0);

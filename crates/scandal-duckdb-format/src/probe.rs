@@ -1,4 +1,4 @@
-//! `Probe::Sorted` (`MatchMode::{Include, Exclude}`) and `Probe::Random` (`S3FifoCache` + `Pinned`
+//! `SortedProbe` (`MatchMode::{Include, Exclude}`) and `RandomProbe` (`S3FifoCache` + `Pinned`
 //! metadata blocks) integration for pure-Rust `.duckdb` v1.5.2 files.
 
 use std::cmp::Ordering as CmpOrdering;
@@ -14,10 +14,10 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use scandal::io::{IoScheduler, ObjectId};
 use scandal::kernel::{ProbeKey, SortOrder, ZoneGallop, ZoneKeySpan};
+use scandal::operator::probe::ProbeCache;
+use scandal::operator::probe::RandomProbe;
+use scandal::operator::probe::{SortedProbe, SortedProbeOrderMode};
 use scandal::plan::{ColMask, FieldId, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
-use scandal::probe::ProbeCache;
-use scandal::probe::random::RandomProbe;
-use scandal::probe::sorted::{SortedProbe, SortedProbeOrderMode};
 
 use crate::DuckDbSession;
 use crate::catalog::{DuckDbSegmentDesc, DuckDbStatsVecExt, DuckDbTableMeta};
@@ -191,7 +191,7 @@ impl DuckDbDatabase {
 
     /// Requires resident metadata for the fields actually read. Use
     /// `DuckDbOpenOptions::new()` to discover all column blocks up front.
-    /// Opens a [`RandomProbe`] (`ProbeWave::RowIds` & `ProbeWave::Keys`) over `table_name` with a
+    /// Opens a [`RandomProbe`] (`RandomProbeWave::RowIds` & `RandomProbeWave::Keys`) over `table_name` with a
     /// dedicated `S3FifoCache` (`32 MiB` data + `8 MiB` pinned reserve).
     pub fn open_random_probe(
         &self,

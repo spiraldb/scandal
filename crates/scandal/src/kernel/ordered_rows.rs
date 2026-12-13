@@ -7,7 +7,8 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{
-    CompositeKeySpec, LoserTree, MergeOutput, MergePolicy, NullsOrder, ProbeKey, SortOrder,
+    CompositeKeySpec, DuplicateKeyPolicy, KeyMergeResult, LoserTree, NullsOrder, ProbeKey,
+    SortOrder,
 };
 
 /// Positions in a concatenation of batches, ordered by their original keys.
@@ -78,9 +79,9 @@ fn merge_by(
         total += count;
     }
     let cmp = |a: &Position, b: &Position| compare(*a, *b);
-    let mut tree = LoserTree::new(heads, MergePolicy::KeepAll, cmp);
+    let mut tree = LoserTree::new(heads, DuplicateKeyPolicy::KeepAll, cmp);
     let mut indices = Vec::with_capacity(total);
-    while let MergeOutput::Single {
+    while let KeyMergeResult::Single {
         key: (source, row), ..
     } = tree.next_step(|s| streams[s].1.next(), cmp)
     {

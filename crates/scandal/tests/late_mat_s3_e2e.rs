@@ -32,7 +32,6 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
-use scandal::ScanRequest;
 use scandal::compile::{EvidenceEvaluator, ScanProgram};
 use scandal::host::HostScanTelemetry;
 use scandal::io::{
@@ -40,12 +39,13 @@ use scandal::io::{
     ObjectSpec, Priority, ReadResult, ReadTarget,
 };
 use scandal::kernel::{LateMatCostGate, LateMaterializationMode, ObjectLatencyProfile};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal::plan::ListMapping;
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
     RowSet, and, col, gt_eq, lit, lt,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SimIoMetrics {

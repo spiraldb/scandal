@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use scandal::ScanRequest;
 use scandal::Waiter;
 use scandal::budget::SegmentBudget;
 use scandal::io::{
@@ -14,8 +13,9 @@ use scandal::io::{
     PhysicalRead, ReadResult, ReadTarget,
 };
 use scandal::kernel::ObjectLatencyProfile;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use scandal::plan::{Chunking, Plan};
-use scandal::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::{ArrayRef, ExecutionCtx};

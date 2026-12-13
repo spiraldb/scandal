@@ -382,31 +382,33 @@ fn test_probe_random_row_ids() {
     );
 
     scandal_table_free(tbl);
-    let row_ids = [5u64, 42, 99];
-    let mut ffi_arr = FFI_ArrowArray::empty();
-    let mut ffi_schema = FFI_ArrowSchema::empty();
-    assert_eq!(
-        scandal_probe_row_ids(
-            probe,
-            row_ids.as_ptr(),
-            row_ids.len(),
-            &raw mut ffi_arr,
-            &raw mut ffi_schema,
-            &raw mut err,
-        ),
-        ScandalStatus::Ok
-    );
+    // Both waves use the same handle after the table has been freed.
+    for row_ids in [[5u64, 42, 99], [99, 0, 99]] {
+        let mut ffi_arr = FFI_ArrowArray::empty();
+        let mut ffi_schema = FFI_ArrowSchema::empty();
+        assert_eq!(
+            scandal_probe_row_ids(
+                probe,
+                row_ids.as_ptr(),
+                row_ids.len(),
+                &raw mut ffi_arr,
+                &raw mut ffi_schema,
+                &raw mut err,
+            ),
+            ScandalStatus::Ok
+        );
 
-    let data = unsafe { from_ffi(ffi_arr, &ffi_schema) }.unwrap();
-    let struct_arr = StructArray::from(data);
-    let probed = RecordBatch::from(&struct_arr);
-    assert_eq!(probed.num_rows(), 3);
-    let ids = probed
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    assert_eq!(ids.values(), &[5, 42, 99]);
+        let data = unsafe { from_ffi(ffi_arr, &ffi_schema) }.unwrap();
+        let struct_arr = StructArray::from(data);
+        let probed = RecordBatch::from(&struct_arr);
+        assert_eq!(probed.num_rows(), 3);
+        let ids = probed
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &row_ids.map(|id| i64::try_from(id).unwrap()));
+    }
 
     scandal_probe_free(probe);
     scandal_runtime_free(rt);

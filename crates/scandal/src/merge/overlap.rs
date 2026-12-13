@@ -6,11 +6,11 @@ use std::ops::Range;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
-use super::cluster::RunState;
+use super::cluster::MergeRunCursor;
 use super::key::MergeKey;
 use super::page::{KeyPage, PagePrefix};
 use crate::kernel::prefix::safe_prefix;
-use crate::kernel::{MergePolicy, SortOrder};
+use crate::kernel::{DuplicateKeyPolicy, SortOrder};
 use crate::plan::ordered::OrderedWindow;
 
 const PARTITIONS_PER_PAGE: usize = 64;
@@ -38,7 +38,7 @@ impl<K: MergeKey> Overlap<K> {
 
     pub fn refill(
         &mut self,
-        runs: &[RunState<K>],
+        runs: &[MergeRunCursor<K>],
         page_rows: usize,
     ) -> VortexResult<Vec<Option<OrderedWindow>>> {
         // The recipe reserves the high bit for combined groups.
@@ -89,7 +89,7 @@ impl<K: MergeKey> Overlap<K> {
 
     pub fn take_prefix(
         &mut self,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         order: SortOrder,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<Option<PagePrefix<K>>>> {
@@ -110,12 +110,15 @@ impl<K: MergeKey> Overlap<K> {
             }
             has_tail.push(!tail.is_empty());
         }
-        let cuts = safe_prefix(&counts, &has_tail, policy, |(a, i), (b, j)| {
-            match (&self.pages[a], &self.pages[b]) {
+        let cuts = safe_prefix(
+            &counts,
+            &has_tail,
+            duplicate_key_policy,
+            |(a, i), (b, j)| match (&self.pages[a], &self.pages[b]) {
                 (Some(left), Some(right)) => left.compare(i, right, j, order),
                 _ => unreachable!("prefix comparisons reference live rows"),
-            }
-        });
+            },
+        );
         let mut prefixes = Vec::with_capacity(cuts.len());
         for (page, count) in self.pages.iter_mut().zip(cuts) {
             if count == 0 {

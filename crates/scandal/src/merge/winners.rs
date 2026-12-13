@@ -6,20 +6,20 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use super::combine::{MergeBatchAssembler, MergeRecipePlan};
+use super::combine::{MergeBatchAssembler, MergeRecipe};
 use super::key::{ExtractedKeys, MergeKey, NullableKey};
 use super::page::PagePrefix;
 use super::plan_io::MergePlanIo;
 use super::projection::MergeProjection;
 use super::slice_merger::{SliceMergeOutcome, SliceMerger};
-use super::state::{CombineMode, MergeStats};
-use crate::kernel::{LoserTree, MergeOutput, MergePolicy, SortOrder};
+use super::state::{MergeStats, PayloadCombineMode};
+use crate::kernel::{DuplicateKeyPolicy, KeyMergeResult, LoserTree, SortOrder};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{IoRequest, Plan, ReadBuffers, RowSet};
 
 #[derive(Debug)]
-pub(super) struct Winners {
-    recipe: MergeRecipePlan,
+pub(super) struct MergeSelection {
+    recipe: MergeRecipe,
     // Recipe stream IDs are stable even when a source contributed no rows.
     sources: Vec<Option<WinningRows>>,
 }
@@ -34,15 +34,15 @@ struct WinningRows {
     validity: Option<BoolArray>,
 }
 
-impl Winners {
+impl MergeSelection {
     pub fn select<K: MergeKey>(
         prefixes: Vec<Option<PagePrefix<K>>>,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         order: SortOrder,
         stats: &mut MergeStats,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
-        let outcome = Self::merge(&prefixes, policy, order);
+        let outcome = Self::merge(&prefixes, duplicate_key_policy, order);
         stats.superseded_rows += outcome.superseded_rows;
         stats.combined_groups += outcome.combined_groups;
         let mut sources = Vec::with_capacity(prefixes.len());
@@ -61,14 +61,14 @@ impl Winners {
             });
         }
         Ok(Self {
-            recipe: outcome.plan,
+            recipe: outcome.recipe,
             sources,
         })
     }
 
     fn merge<K: MergeKey>(
         prefixes: &[Option<PagePrefix<K>>],
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         order: SortOrder,
     ) -> SliceMergeOutcome {
         let keys = || prefixes.iter().map(|p| p.as_ref().map(|p| &p.keys));
@@ -81,10 +81,10 @@ impl Winners {
                     _ => &[][..],
                 })
                 .collect();
-            return SliceMerger::merge_slices(&slices, policy, order);
+            return SliceMerger::merge_slices(&slices, duplicate_key_policy, order);
         }
         // Only Combine inspects parent validity while resolving ties.
-        let validity: Vec<_> = if policy == MergePolicy::Combine {
+        let validity: Vec<_> = if duplicate_key_policy == DuplicateKeyPolicy::Combine {
             prefixes
                 .iter()
                 .map(|p| p.as_ref().and_then(|p| p.validity.clone()))
@@ -99,14 +99,14 @@ impl Winners {
                     _ => None,
                 })
                 .collect();
-            return SliceMerger::merge_row_tables(&tables, policy, &validity);
+            return SliceMerger::merge_row_tables(&tables, duplicate_key_policy, &validity);
         }
-        Self::merge_nullable(prefixes, policy, order, &validity)
+        Self::merge_nullable(prefixes, duplicate_key_policy, order, &validity)
     }
 
     fn merge_nullable<K: MergeKey>(
         prefixes: &[Option<PagePrefix<K>>],
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         order: SortOrder,
         validity: &[Option<BoolArray>],
     ) -> SliceMergeOutcome {
@@ -117,14 +117,14 @@ impl Winners {
             let len = prefix.as_ref().map_or(0, |p| p.rows.len());
             let len = usize::try_from(len).unwrap_or(0);
             total += len;
-            winning_local_indices.push(if policy == MergePolicy::KeepAll {
+            winning_local_indices.push(if duplicate_key_policy == DuplicateKeyPolicy::KeepAll {
                 Vec::new()
             } else {
                 Vec::with_capacity(len)
             });
         }
         let mut outcome = SliceMergeOutcome {
-            plan: MergeRecipePlan::with_capacity(total / 4 + 16),
+            recipe: MergeRecipe::with_capacity(total / 4 + 16),
             winning_counts: vec![0; k],
             winning_local_indices,
             superseded_rows: 0,
@@ -143,7 +143,7 @@ impl Winners {
         };
         let initial = (0..k).map(|s| head(s, 0)).collect();
         let compare = |a: &NullableKey<K>, b: &NullableKey<K>| a.cmp_with_order(b, order);
-        let mut tree = LoserTree::new(initial, policy, compare);
+        let mut tree = LoserTree::new(initial, duplicate_key_policy, compare);
         let mut consumed = vec![0; k];
         let mut entries = Vec::with_capacity(k);
         loop {
@@ -155,11 +155,11 @@ impl Winners {
                 compare,
             );
             match step {
-                MergeOutput::Single { stream_idx, .. } => {
+                KeyMergeResult::Single { stream_idx, .. } => {
                     outcome.winning_counts[stream_idx] += 1;
-                    outcome.plan.push_span(stream_idx, 1);
+                    outcome.recipe.push_span(stream_idx, 1);
                 }
-                MergeOutput::LastWrite {
+                KeyMergeResult::LastWrite {
                     stream_idx,
                     superseded_count,
                     ..
@@ -168,11 +168,11 @@ impl Winners {
                     outcome.winning_counts[stream_idx] += 1;
                     outcome.winning_local_indices[stream_idx]
                         .push((consumed[stream_idx] - 1) as u64);
-                    outcome.plan.push_span(stream_idx, 1);
+                    outcome.recipe.push_span(stream_idx, 1);
                 }
-                MergeOutput::Combined { streams, .. } => {
+                KeyMergeResult::Combined { streams, .. } => {
                     outcome.combined_groups += u64::from(streams.len() > 1);
-                    outcome.plan.push_group(
+                    outcome.recipe.push_group(
                         streams.into_iter().map(|s| (s, consumed[s] - 1)),
                         validity,
                         &mut outcome.winning_counts,
@@ -180,7 +180,7 @@ impl Winners {
                         &mut entries,
                     );
                 }
-                MergeOutput::Done => return outcome,
+                KeyMergeResult::Done => return outcome,
             }
         }
     }
@@ -204,7 +204,7 @@ impl Winners {
     pub fn assemble(
         self,
         projection: &MergeProjection,
-        mode: CombineMode,
+        mode: PayloadCombineMode,
         buffers: &ReadBuffers,
         slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,

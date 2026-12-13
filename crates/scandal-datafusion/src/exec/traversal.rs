@@ -7,8 +7,8 @@ use arrow_schema::{Schema, SortOptions};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_expr::LexOrdering;
 use scandal::format::{LayoutRequirements, OrderedScanHint, ZoneOrderHint};
+use scandal::operator::scan::OrderMode;
 use scandal::plan::FieldId;
-use scandal::scan::OrderMode;
 
 use super::{ScandalExec, build_plan_properties, build_plan_properties_with_ordering};
 use crate::expr::rebind_columns;

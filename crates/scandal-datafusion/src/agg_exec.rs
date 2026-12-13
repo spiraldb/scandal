@@ -28,13 +28,13 @@ use datafusion::physical_plan::metrics::{
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use scandal::ScanRequest;
 use scandal::compile::EvidenceEvaluator;
+use scandal::operator::scan::Scan;
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId,
     IntegerSum, NumericalAggregateOpts, SumWidth, TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
-use scandal::scan::Scan;
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::expr::BoundExpression;
@@ -446,7 +446,7 @@ impl RunState for SharedAggScanState {
 }
 
 /// DataFusion 56 [`ExecutionPlan`] executing ungrouped aggregates directly over [`ScandalExec`]
-/// via [`scandal::scan::ScanAggState`] (`AggregateFnRef` + `AccumulatorRef`).
+/// via [`scandal::operator::scan::ScanAggState`] (`AggregateFnRef` + `AccumulatorRef`).
 pub struct ScandalAggExec {
     source: Arc<ScandalExec>,
     mode: AggregateMode,

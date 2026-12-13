@@ -14,15 +14,15 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
     LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection,
     ZoneSource, lit,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 #[derive(Debug)]
 struct Column {

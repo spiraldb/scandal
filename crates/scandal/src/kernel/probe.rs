@@ -156,7 +156,7 @@ pub enum NullsOrder {
     Last,
 }
 
-/// Explicit sort & equality contract for `SemiJoin`, `CompressedProbe`, and `LoserTree` (`R10`).
+/// Explicit sort & equality contract for `SortedProbe`, `CompressedProbe`, and `LoserTree` (`R10`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SortOrder {
     pub direction: SortDirection,
@@ -292,7 +292,7 @@ impl KeyEncode for String {
     }
 }
 
-/// Ordered key contract for sorted `Probe` and `Merge`, supporting integers, IEEE/ALP floats (`±0.0`), and strings.
+/// Ordered key contract for `SortedProbe` and `Merge`, supporting integers, IEEE/ALP floats (`±0.0`), and strings.
 pub trait ProbeKey: Clone + fmt::Debug + KeyEncode {
     /// Encode one ordered batch for the key column the leaf will see.
     /// Values outside its representable domain cannot match. Return the

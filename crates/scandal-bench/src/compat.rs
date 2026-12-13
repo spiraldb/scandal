@@ -8,7 +8,7 @@ use arrow_array::{RecordBatch, StructArray};
 use arrow_schema::{Field, Schema, SchemaRef};
 use futures::Stream;
 use scandal::host::{HostIoDriver, HostScanTelemetry, SyncArrayScanner};
-use scandal::scan::Scan;
+use scandal::operator::scan::Scan;
 use scandal_tokio::{IoPumpMetrics, ScanArrayStream, SharedIoPump};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;

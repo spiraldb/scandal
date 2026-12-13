@@ -261,7 +261,7 @@ mod tests {
             )
             .with_selection(rows, false)
             .unwrap();
-            let tail = run.split(run.cursor.try_split().unwrap());
+            let tail = run.with_cursor(run.cursor.try_bisect().unwrap());
             assert_eq!(run.cursor.remaining(), width as usize);
             assert_eq!(tail.cursor.remaining(), width as usize);
             let boundary = width as usize;

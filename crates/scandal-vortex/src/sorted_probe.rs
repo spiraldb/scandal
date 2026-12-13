@@ -20,8 +20,8 @@ use crate::stats::{VortexFileZoneSource, decode_flat_stats_handle};
 use scandal::format::ZoneAnswers;
 use scandal::io::{ByteRead, IoScheduler, ObjectId, Priority, ReadBatch, ReadTarget};
 use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
+use scandal::operator::probe::{KeySpanRequest, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
 use scandal::plan::{ColMask, FieldId, IoCx, MetadataRequest};
-use scandal::probe::sorted::{KeySpanRequest, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
 
 /// Resolved Vortex `ZonedLayout` statistics segment descriptor (`slot(1)`) without an active `ReadBatch`,
 /// scoped to `[base_row .. base_row + row_count)`.
@@ -39,15 +39,15 @@ pub struct VortexZoneMetaSpec {
 
 /// Pending sans-IO fetch of a Vortex column's `ZonedLayout` auxiliary stats segment (`slot(1)`).
 #[derive(Debug)]
-pub struct VortexZoneMetaFetch {
+pub struct PendingVortexZoneRead {
     pub batch: ReadBatch,
     pub spec: VortexZoneMetaSpec,
 }
 
 /// Sans-IO helper extracting `Vec<(Range<u64>, ZoneKeySpan<K>)>` for `key_col` from a Vortex `Footer`.
-pub struct VortexSemiJoinZones;
+pub struct VortexKeySpans;
 
-impl VortexSemiJoinZones {
+impl VortexKeySpans {
     /// Resolves all `ZonedLayout` stats segment descriptors covering `key_col` (`0..row_count`),
     /// supporting both a single top-level `ZonedLayout` and a `ChunkedLayout` of per-group
     /// `ZonedLayout` children (`Ok(None)` if `key_col` is not fully covered by `ZonedLayout`s).
@@ -151,21 +151,21 @@ impl VortexSemiJoinZones {
         object_id: ObjectId,
         session: &VortexSession,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<Option<VortexZoneMetaFetch>> {
+    ) -> VortexResult<Option<PendingVortexZoneRead>> {
         let Some(spec) = Self::resolve_spec(footer, key_col, object_id, session)? else {
             return Ok(None);
         };
         let batch = io.submit_detached(spec.target, Priority::Pioneer);
-        Ok(Some(VortexZoneMetaFetch { batch, spec }))
+        Ok(Some(PendingVortexZoneRead { batch, spec }))
     }
 
     /// Decodes a completed single-segment fetch.
     pub fn decode_spans<K: ProbeKey>(
-        meta: &VortexZoneMetaFetch,
+        pending: &PendingVortexZoneRead,
         handle: BufferHandle,
         order: SortOrder,
     ) -> VortexResult<Option<ZoneKeySpans<K>>> {
-        Self::decode_spec(&meta.spec, handle, order)
+        Self::decode_spec(&pending.spec, handle, order)
     }
 
     /// Uses the same typed questions and bounds as an opened file's zone table.
@@ -343,7 +343,7 @@ fn collect_zoned_specs_recursive(
     Ok(false)
 }
 
-/// Extension trait opening a [`SortedProbe<K>`] (`SemiJoin<K>`) over a sorted Vortex file (`Footer` + lowered `Plan`).
+/// Extension trait opening a [`SortedProbe<K>`] over a sorted Vortex file (`Footer` + lowered `Plan`).
 pub trait VortexSortedProbeExt<K: ProbeKey>: Sized {
     /// Opens a `SortedProbe` over a sorted Vortex file, queuing its `ZonedLayout` auxiliary stats
     /// segment onto `scheduler` (`Priority::Pioneer`) before probing begins.
@@ -367,10 +367,10 @@ impl<K: ProbeKey + 'static> VortexSortedProbeExt<K> for SortedProbe<K> {
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self> {
         let plan = run.plan_on(&scheduler)?;
-        let fetch = run.key_span_fetch(key_col)?;
+        let read_plan = run.key_span_read_plan(key_col)?;
         let probe = SortedProbe::open(plan, key_col, proj_cols, order, order_mode, scheduler);
-        Ok(match fetch {
-            Some(fetch) => probe.with_pending_zone_fetches(fetch),
+        Ok(match read_plan {
+            Some(read_plan) => probe.with_key_span_read_plan(read_plan),
             None => probe,
         })
     }
@@ -400,10 +400,10 @@ impl VortexCompositeSortedProbeExt for SortedProbe<RowKey> {
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self> {
         let plan = run.plan_on(&scheduler)?;
-        let fetch = run.prefix_fetch(&key_spec)?;
+        let read_plan = run.prefix_read_plan(&key_spec)?;
         let probe = SortedProbe::open_composite(plan, key_spec, proj_cols, order_mode, scheduler);
-        Ok(match fetch {
-            Some(fetch) => probe.with_pending_zone_fetches(fetch),
+        Ok(match read_plan {
+            Some(read_plan) => probe.with_key_span_read_plan(read_plan),
             None => probe,
         })
     }

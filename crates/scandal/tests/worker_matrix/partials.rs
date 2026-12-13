@@ -8,15 +8,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::format::ExpansionRequest;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{
+    OrderMode, Scan, ScanAggState, ScanOptions, WorkerProgress, WorkerStep,
+};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, IoCx, LazyLayout, LazyNode, NumericalAggregateOpts, Plan,
     RowIdLeaf,
 };
 use scandal::plan::{AggregateEmptyOptions, CompareOperator, dynamic};
-use scandal::scan::{OrderMode, Scan, ScanAggState, ScanOptions, WorkerProgress, WorkerStep};
 use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};

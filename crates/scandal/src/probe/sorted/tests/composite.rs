@@ -54,8 +54,8 @@ fn check_matches(
         if !spans.is_empty() {
             probe = probe.with_zone_spans(spans.clone());
         }
-        probe.push_keys(std::slice::from_ref(&target))?;
-        probe.finish_keys();
+        probe.push_input(std::slice::from_ref(&target))?;
+        probe.finish_input();
         let batches = drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())?;
         assert_eq!(
             batches.iter().map(|b| b.len()).sum::<usize>(),
@@ -184,7 +184,7 @@ fn inconsistent_or_absent_fields_fail_before_pruning() {
             SortedProbeOrderMode::Unordered,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         );
-        probe.finish_keys();
+        probe.finish_input();
         assert!(probe.step().is_err());
     }
 }
@@ -214,8 +214,8 @@ fn duplicate_physical_names_cannot_alias_distinct_key_fields() -> VortexResult<(
         SortedProbeOrderMode::Unordered,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
     );
-    scalar.push_keys(&[2])?;
-    scalar.finish_keys();
+    scalar.push_input(&[2])?;
+    scalar.finish_input();
     assert!(scalar.step().is_err());
     let mut probe = SortedProbe::open_composite(
         plan,
@@ -224,7 +224,7 @@ fn duplicate_physical_names_cannot_alias_distinct_key_fields() -> VortexResult<(
         SortedProbeOrderMode::KeyOrdered,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
     );
-    probe.finish_keys();
+    probe.finish_input();
     assert!(probe.step().is_err());
     Ok(())
 }
@@ -257,7 +257,7 @@ fn projected_packed_struct_drops_hidden_constant_children() -> VortexResult<()> 
         Arc::clone(&scheduler),
     )
     .with_match_mode(MatchMode::Exclude);
-    probe.finish_keys();
+    probe.finish_input();
     let batches = drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())?;
     let expected = outer(DType::Struct(
         StructFields::new(FieldNames::from(["a"]), vec![DTYPE.clone()]),

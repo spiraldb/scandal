@@ -1,13 +1,13 @@
 //! Random point probes with and without the S3-FIFO cache and
-//! `Probe::Sorted` (`MatchMode::Include` vs `MatchMode::Exclude`) Scale Benchmarks (`6,000,000` rows):
+//! `SortedProbe` (`MatchMode::Include` vs `MatchMode::Exclude`) Scale Benchmarks (`6,000,000` rows):
 //!
-//! 1. **Suite 1 — `Probe::Random` Streaming Zipf(1.1) + Cold Scan-Pollution Waves (`NVMe` & `s3_50ms`)**:
+//! 1. **Suite 1 — `RandomProbe` Streaming Zipf(1.1) + Cold Scan-Pollution Waves (`NVMe` & `s3_50ms`)**:
 //!    - 10 streaming waves × `1,000` unsorted `_row_id`s over `6,000,000`-row `lineitem_sf1_orderkey`
 //!      (Vortex & Parquet, `733` blocks/pages of `8,192` rows, Waves 4 & 8 inject cold 1-hit scan bursts).
-//!    - Compares **`Probe::Random + S3FifoCache` (with `CacheTier::Pinned` Dict/Index tier)** vs
-//!      **`Uncached Probe::Random`** (`S3FifoCache(0, 0)`) vs **Full `Scan` (one pass extrapolated)**, asserting exact
+//!    - Compares **`RandomProbe + S3FifoCache` (with `CacheTier::Pinned` Dict/Index tier)** vs
+//!      **`Uncached RandomProbe`** (`S3FifoCache(0, 0)`) vs **Full `Scan` (one pass extrapolated)**, asserting exact
 //!      row-by-row value parity and reporting p50/p99 warm wave latency, cache hit rate, GETs, and bytes!
-//! 2. **Suite 3 — `Probe::Sorted` `MatchMode::Include` vs `MatchMode::Exclude` (`NVMe` & `s3_50ms`)**:
+//! 2. **Suite 3 — `SortedProbe` `MatchMode::Include` vs `MatchMode::Exclude` (`NVMe` & `s3_50ms`)**:
 //!    - `6,000,000`-row sorted `lineitem_sf1_orderkey` (Vortex & Parquet) at `0.01%`, `1.00%`, and `10.0%`
 //!      key selectivity (up to 8 range-sharded workers), asserting exact anti-join complement parity
 //!      (`include_rows + exclude_rows == 6_000_000` & `include_sum + exclude_sum == TOTAL_SHIPDATE_SUM`)
@@ -39,19 +39,19 @@ use scandal::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadBatchStep,
 };
 use scandal::kernel::{SortDirection, SortOrder, ZoneKeySpan};
-use scandal::operator::scan::ScanRequest;
-use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, RowSequence};
-use scandal::probe::ProbeCache;
-use scandal::probe::{
-    MatchMode, PointProbeProgress, Probe, ProbeBatch, ProbeWave, RowAddress, SortedProbe,
-    SortedProbeOrderMode, SortedProbeProgress,
+use scandal::operator::probe::ProbeCache;
+use scandal::operator::probe::{
+    MatchMode, RandomProbe, RandomProbeBatch, RandomProbeProgress, RandomProbeWave, RowAddress,
+    SortedProbe, SortedProbeOrderMode, SortedProbeProgress,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, RowSequence};
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::open::{full_request, open_full, open_planned};
 use scandal_parquet::{ParquetFile, ParquetFormat, ParquetSession, ParquetStatsExtractor};
 use scandal_tokio::ObjectStoreDriver;
-use scandal_vortex::{VortexFileNode, VortexFormat, VortexSemiJoinZones};
+use scandal_vortex::{VortexFileNode, VortexFormat, VortexKeySpans};
 use vortex::VortexSessionDefault;
 use vortex_array::VortexSessionExecute;
 use vortex_array::stream::ArrayStreamAdapter;
@@ -319,15 +319,15 @@ where
 use vortex_error::{VortexResult, vortex_err};
 
 async fn drive_single_probe_wave(
-    probe: &mut Probe,
+    probe: &mut RandomProbe,
     driver: &dyn HostIoDriver,
-) -> VortexResult<ProbeBatch> {
+) -> VortexResult<RandomProbeBatch> {
     let sched = Arc::clone(probe.scheduler());
     loop {
         match probe.step()? {
-            PointProbeProgress::Batch(b) => return Ok(b),
-            PointProbeProgress::Yield => {}
-            PointProbeProgress::Blocked(_) => {
+            RandomProbeProgress::Batch(b) => return Ok(b),
+            RandomProbeProgress::Yield => {}
+            RandomProbeProgress::Blocked(_) => {
                 let n = driver.drive_async(&sched, 128).await;
                 if n == 0 {
                     tokio::task::yield_now().await;
@@ -335,7 +335,7 @@ async fn drive_single_probe_wave(
             }
             other => {
                 return Err(vortex_error::vortex_err!(
-                    "unexpected Probe state while driving wave: {other:?}"
+                    "unexpected RandomProbe state while driving wave: {other:?}"
                 ));
             }
         }
@@ -352,7 +352,7 @@ fn percentile_ms(sorted: &[f64], pct: f64) -> f64 {
 }
 
 // ============================================================================
-// Suite 1: `Probe::Random` Streaming Zipf(1.1) + Cold Scan-Pollution Waves
+// Suite 1: `RandomProbe` Streaming Zipf(1.1) + Cold Scan-Pollution Waves
 // ============================================================================
 
 /// Synthesizes 10 streaming waves of `1,000` unsorted `_row_id`s:
@@ -482,13 +482,13 @@ async fn open_parquet_probe_plan(
 }
 
 fn verify_probe_batch_parity(
-    pb: &ProbeBatch,
+    pb: &RandomProbeBatch,
     wave_addrs: &[RowAddress],
     session: &VortexSession,
 ) -> BenchResult {
     if pb.request_indices.len() != wave_addrs.len() {
         return Err(format!(
-            "ProbeBatch len mismatch: got {}, expected {}",
+            "RandomProbeBatch len mismatch: got {}, expected {}",
             pb.request_indices.len(),
             wave_addrs.len()
         )
@@ -529,7 +529,7 @@ fn verify_probe_batch_parity(
         }
         if got_k != expected_orderkey(row) || got_sd != expected_shipdate(row) {
             return Err(format!(
-                "Probe parity mismatch at req {req_idx} (row {row}): got ({got_k}, {got_sd}), expected ({}, {})",
+                "RandomProbe parity mismatch at req {req_idx} (row {row}): got ({got_k}, {got_sd}), expected ({}, {})",
                 expected_orderkey(row),
                 expected_shipdate(row)
             )
@@ -607,7 +607,7 @@ async fn bench_random_probe_mode(
         } else {
             ProbeCache::new(&scheduler, 0, 0)
         };
-        let mut probe = Probe::open_files_with_cache(
+        let mut probe = RandomProbe::open_files_with_cache(
             vec![plan],
             proj_mask.clone(),
             None,
@@ -624,7 +624,7 @@ async fn bench_random_probe_mode(
         for (w_idx, addrs) in waves.iter().enumerate() {
             let cs_before = cache.stats();
             let t_wave = Instant::now();
-            probe.push_wave(ProbeWave::from_row_ids(addrs.clone()))?;
+            probe.push_input(RandomProbeWave::from_row_ids(addrs.clone()))?;
             let pb = drive_single_probe_wave(&mut probe, driver.as_ref()).await?;
             let w_ms = t_wave.elapsed().as_secs_f64() * 1000.0;
             let cs_after = cache.stats();
@@ -639,7 +639,7 @@ async fn bench_random_probe_mode(
                 warm_non_burst_misses += cs_after.misses.saturating_sub(cs_before.misses);
             }
         }
-        probe.finish();
+        probe.finish_input();
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
         warm_wave_ms.sort_by(|a, b| a.total_cmp(b));
@@ -968,7 +968,7 @@ async fn run_suite1_random_probe(
 }
 
 // ============================================================================
-// Suite 3: `Probe::Sorted` `MatchMode::Include` vs `MatchMode::Exclude` (`6M` Rows)
+// Suite 3: `SortedProbe` `MatchMode::Include` vs `MatchMode::Exclude` (`6M` Rows)
 // ============================================================================
 
 struct SortedQuerySpec {
@@ -1191,7 +1191,7 @@ async fn bench_sorted_probe_mode(
             .await?;
 
             let mut z_sess = scope.session();
-            let spans = if let Some(meta_fetch) = VortexSemiJoinZones::start_load(
+            let spans = if let Some(pending_zone_read) = VortexKeySpans::start_load(
                 &footer,
                 FieldId(0),
                 obj_id,
@@ -1199,7 +1199,7 @@ async fn bench_sorted_probe_mode(
                 &mut IoCx::new(&scope, &mut z_sess),
             )? {
                 let handle = loop {
-                    match meta_fetch.batch.poll() {
+                    match pending_zone_read.batch.poll() {
                         ReadBatchStep::Ready(res) => {
                             let mut hs = res.map_err(|e| format!("{e}"))?;
                             break hs.pop().ok_or("missing Vortex zone meta handle")?;
@@ -1209,7 +1209,7 @@ async fn bench_sorted_probe_mode(
                         }
                     }
                 };
-                VortexSemiJoinZones::decode_spans::<i64>(&meta_fetch, handle, order)?
+                VortexKeySpans::decode_spans::<i64>(&pending_zone_read, handle, order)?
                     .unwrap_or_default()
             } else {
                 Vec::new()
@@ -1224,7 +1224,7 @@ async fn bench_sorted_probe_mode(
                     let mut io_cx = IoCx::new(&scope, &mut io_sess);
                     let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
                     let spans =
-                        ParquetStatsExtractor::extract_semi_join_spans_for_row_groups::<i64>(
+                        ParquetStatsExtractor::extract_sorted_probe_spans_for_row_groups::<i64>(
                             file.metadata(),
                             file.schema_map(),
                             FieldId(0),
@@ -1274,9 +1274,9 @@ async fn bench_sorted_probe_mode(
             .with_match_mode(match_mode)
             .with_zone_spans(sub_spans);
             if !sub_keys.is_empty() {
-                sp.push_keys(sub_keys)?;
+                sp.push_input(sub_keys)?;
             }
-            sp.finish_keys();
+            sp.finish_input();
             probes.push(sp);
         }
 
@@ -1307,7 +1307,10 @@ async fn bench_sorted_probe_mode(
                                 }
                             }
                         }
-                        SortedProbeProgress::Yield | SortedProbeProgress::NeedKeys { .. } => {}
+                        SortedProbeProgress::Yield => {}
+                        SortedProbeProgress::NeedInput => {
+                            return Err(vortex_err!("requested more keys after finish_input"));
+                        }
                         SortedProbeProgress::Blocked(waiter) => {
                             if sync_drv {
                                 let n = drv_w.drive_sync(&sched_w, 32);

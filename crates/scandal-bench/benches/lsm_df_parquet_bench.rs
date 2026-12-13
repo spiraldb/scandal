@@ -69,9 +69,10 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{
-    CompositeKeySpec, MergePolicy, NullsOrder, RowKey, SortDirection, SortKeyColumn, SortOrder,
+    CompositeKeySpec, DuplicateKeyPolicy, NullsOrder, RowKey, SortDirection, SortKeyColumn,
+    SortOrder,
 };
-use scandal::merge::{CombineMode, Merge};
+use scandal::operator::merge::{Merge, PayloadCombineMode};
 use scandal::plan::{ColMask, FieldId, IoCx};
 use scandal_vortex::{VortexCompositeMergeExt, VortexMergeExt, VortexPassthroughWriter, VortexRun};
 use vortex::VortexSessionDefault;
@@ -284,11 +285,14 @@ async fn run_workload_suite(
 
     let df_ctx = SessionContext::new();
 
-    for policy in [MergePolicy::KeepAll, MergePolicy::LastWriteWins] {
-        let policy_label = match policy {
-            MergePolicy::KeepAll => "KeepAll",
-            MergePolicy::LastWriteWins => "LWW",
-            MergePolicy::Combine => "Combine",
+    for duplicate_key_policy in [
+        DuplicateKeyPolicy::KeepAll,
+        DuplicateKeyPolicy::LastWriteWins,
+    ] {
+        let policy_label = match duplicate_key_policy {
+            DuplicateKeyPolicy::KeepAll => "KeepAll",
+            DuplicateKeyPolicy::LastWriteWins => "LWW",
+            DuplicateKeyPolicy::Combine => "Combine",
         };
 
         for wl in workloads {
@@ -301,9 +305,17 @@ async fn run_workload_suite(
                 wl.disjoint_pct
             ));
 
-            let df_row = bench_datafusion_parquet(&df_ctx, wl, policy, &df_out_path, iters).await?;
-            let vx_row =
-                bench_scandal_vortex_passthrough(session, wl, policy, &vx_out_path, iters).await?;
+            let df_row =
+                bench_datafusion_parquet(&df_ctx, wl, duplicate_key_policy, &df_out_path, iters)
+                    .await?;
+            let vx_row = bench_scandal_vortex_passthrough(
+                session,
+                wl,
+                duplicate_key_policy,
+                &vx_out_path,
+                iters,
+            )
+            .await?;
 
             verify_cross_engine_parity(
                 session,
@@ -990,7 +1002,7 @@ fn dedup_composite_batch(
 async fn bench_datafusion_parquet(
     ctx: &SessionContext,
     wl: &PreparedDualWorkload,
-    policy: MergePolicy,
+    duplicate_key_policy: DuplicateKeyPolicy,
     out_path: &Path,
     iters: usize,
 ) -> BenchResult<CompactionSample> {
@@ -1022,9 +1034,9 @@ async fn bench_datafusion_parquet(
     // Order file groups chronologically `[0, 1, 2, 3]` for `KeepAll`, or newest-first `[3, 2, 1, 0]`
     // for `LastWriteWins` so `SortPreservingMergeExec(enable_round_robin_repartition = false)`
     // places newest-run ties first before `SortedLwwDedupExec`.
-    let run_order: [usize; NUM_RUNS] = match policy {
-        MergePolicy::LastWriteWins => [3, 2, 1, 0],
-        MergePolicy::KeepAll | MergePolicy::Combine => [0, 1, 2, 3],
+    let run_order: [usize; NUM_RUNS] = match duplicate_key_policy {
+        DuplicateKeyPolicy::LastWriteWins => [3, 2, 1, 0],
+        DuplicateKeyPolicy::KeepAll | DuplicateKeyPolicy::Combine => [0, 1, 2, 3],
     };
 
     let mut samples = Vec::with_capacity(iters);
@@ -1065,9 +1077,11 @@ async fn bench_datafusion_parquet(
                 .with_round_robin_repartition(false),
         );
 
-        let merged_input: Arc<dyn ExecutionPlan> = match policy {
-            MergePolicy::LastWriteWins => Arc::new(SortedLwwDedupExec::new(spm_exec, wl.kind)),
-            MergePolicy::KeepAll | MergePolicy::Combine => spm_exec,
+        let merged_input: Arc<dyn ExecutionPlan> = match duplicate_key_policy {
+            DuplicateKeyPolicy::LastWriteWins => {
+                Arc::new(SortedLwwDedupExec::new(spm_exec, wl.kind))
+            }
+            DuplicateKeyPolicy::KeepAll | DuplicateKeyPolicy::Combine => spm_exec,
         };
 
         let out_url = ListingTableUrl::parse(out_path.to_string_lossy().as_ref())?;
@@ -1121,7 +1135,7 @@ async fn bench_datafusion_parquet(
 async fn bench_scandal_vortex_passthrough(
     session: &VortexSession,
     wl: &PreparedDualWorkload,
-    policy: MergePolicy,
+    duplicate_key_policy: DuplicateKeyPolicy,
     out_path: &Path,
     iters: usize,
 ) -> BenchResult<CompactionSample> {
@@ -1212,10 +1226,10 @@ async fn bench_scandal_vortex_passthrough(
                     FieldId(0),
                     ColMask::all(),
                     SortOrder::ascending_sql(),
-                    policy,
+                    duplicate_key_policy,
                     Arc::clone(&scheduler),
                 )?
-                .with_combine_mode(CombineMode::SumNumeric);
+                .with_payload_combine_mode(PayloadCombineMode::SumNumeric);
                 writer
                     .compact(&mut merge, &driver, out_file)
                     .await?
@@ -1226,10 +1240,10 @@ async fn bench_scandal_vortex_passthrough(
                     merge_runs,
                     composite_spec.clone(),
                     ColMask::all(),
-                    policy,
+                    duplicate_key_policy,
                     Arc::clone(&scheduler),
                 )?
-                .with_combine_mode(CombineMode::SumNumeric);
+                .with_payload_combine_mode(PayloadCombineMode::SumNumeric);
                 writer
                     .compact(&mut merge, &driver, out_file)
                     .await?

@@ -19,18 +19,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use scandal::ScanRequest;
 use scandal::budget::{DetachPolicy, SegmentBudget};
 use scandal::compile::{
     DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
 };
 use scandal::io::IoRequest;
 use scandal::morsel::{CanonicalSlots, DictShortCircuit, ListReadState, ListRegime};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, checked_add, col,
     eq, gt, lit,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability, PType};

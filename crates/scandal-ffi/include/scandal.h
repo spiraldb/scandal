@@ -164,7 +164,7 @@ ScandalStatus scandal_scan_open_split(
     struct ArrowArrayStream *out_stream,
     ScandalError *out_err);
 
-/** Opens a Probe::Random handle on `table` with optional column projection. */
+/** Opens a RandomProbe handle on `table` with optional column projection. */
 ScandalStatus scandal_probe_open(
     ScandalRuntime *runtime,
     const ScandalTable *table,

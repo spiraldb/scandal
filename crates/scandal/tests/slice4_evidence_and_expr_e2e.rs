@@ -32,20 +32,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use scandal::ScanRequest;
 use scandal::compile::{EvidenceEvaluator, ScanProgram};
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::kernel::CoalesceConfig;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     Arity, BoundExpression, ChildName, ColMask, EvalCx, EvidenceCost, ExecutionArgs, FieldId,
     FieldMask, FieldMaskOps, FieldTable, IndexEvidence, IoCx, LeafNode, NumericOperator, Plan,
     ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
     SecondaryIndex, ZoneBounds, and, col, gt, lit, numeric, pack,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::AnyColumnar;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;

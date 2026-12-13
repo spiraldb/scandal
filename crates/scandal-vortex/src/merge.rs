@@ -5,11 +5,11 @@ use std::sync::Arc;
 use vortex_error::VortexResult;
 
 use scandal::io::IoScheduler;
-use scandal::kernel::{CompositeKeySpec, MergePolicy, RowKey, SortOrder};
-use scandal::merge::{Merge, MergeKey};
+use scandal::kernel::{CompositeKeySpec, DuplicateKeyPolicy, RowKey, SortOrder};
+use scandal::operator::merge::{Merge, MergeKey};
 use scandal::plan::{ColMask, FieldId, Plan};
 
-use scandal::probe::sorted::{KeySpanFetch, ZoneKeySpans};
+use scandal::operator::probe::{KeySpanReadPlan, ZoneKeySpans};
 
 use crate::VortexRun;
 
@@ -22,7 +22,7 @@ pub trait VortexMergeExt<K: MergeKey>: Sized {
         key_col: FieldId,
         proj_cols: ColMask,
         order: SortOrder,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self>;
 }
@@ -33,13 +33,21 @@ impl<K: MergeKey> VortexMergeExt<K> for Merge<K> {
         key_col: FieldId,
         proj_cols: ColMask,
         order: SortOrder,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self> {
-        let (plans, fetches) =
-            prepare_runs(vortex_runs, &scheduler, |run| run.key_span_fetch(key_col))?;
-        let merge = Merge::open_runs(plans, key_col, proj_cols, order, policy, scheduler);
-        Ok(merge.with_pending_zone_fetches(fetches))
+        let (plans, read_plans) = prepare_runs(vortex_runs, &scheduler, |run| {
+            run.key_span_read_plan(key_col)
+        })?;
+        let merge = Merge::open_runs(
+            plans,
+            key_col,
+            proj_cols,
+            order,
+            duplicate_key_policy,
+            scheduler,
+        );
+        Ok(merge.with_key_span_read_plans(read_plans))
     }
 }
 
@@ -53,7 +61,7 @@ pub trait VortexCompositeMergeExt: Sized {
         vortex_runs: Vec<VortexRun>,
         key_spec: CompositeKeySpec,
         proj_cols: ColMask,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self>;
 }
@@ -63,31 +71,33 @@ impl VortexCompositeMergeExt for Merge<RowKey> {
         vortex_runs: Vec<VortexRun>,
         key_spec: CompositeKeySpec,
         proj_cols: ColMask,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self> {
-        let (plans, fetches) =
-            prepare_runs(vortex_runs, &scheduler, |run| run.prefix_fetch(&key_spec))?;
-        let merge = Merge::open_composite_runs(plans, key_spec, proj_cols, policy, scheduler);
-        Ok(merge.with_pending_zone_fetches(fetches))
+        let (plans, read_plans) = prepare_runs(vortex_runs, &scheduler, |run| {
+            run.prefix_read_plan(&key_spec)
+        })?;
+        let merge =
+            Merge::open_composite_runs(plans, key_spec, proj_cols, duplicate_key_policy, scheduler);
+        Ok(merge.with_key_span_read_plans(read_plans))
     }
 }
 
 type PlainRun<K> = (Arc<Plan>, Option<ZoneKeySpans<K>>);
-type PreparedRuns<K> = (Vec<PlainRun<K>>, Vec<(usize, KeySpanFetch<K>)>);
+type PreparedRuns<K> = (Vec<PlainRun<K>>, Vec<(usize, KeySpanReadPlan<K>)>);
 
 fn prepare_runs<K>(
     runs: Vec<VortexRun>,
     scheduler: &Arc<IoScheduler>,
-    fetch: impl Fn(&VortexRun) -> VortexResult<Option<KeySpanFetch<K>>>,
+    read_plan: impl Fn(&VortexRun) -> VortexResult<Option<KeySpanReadPlan<K>>>,
 ) -> VortexResult<PreparedRuns<K>> {
     let mut plans = Vec::with_capacity(runs.len());
-    let mut fetches = Vec::new();
+    let mut read_plans = Vec::new();
     for (index, run) in runs.into_iter().enumerate() {
         plans.push((run.plan_on(scheduler)?, None));
-        if let Some(metadata) = fetch(&run)? {
-            fetches.push((index, metadata));
+        if let Some(metadata) = read_plan(&run)? {
+            read_plans.push((index, metadata));
         }
     }
-    Ok((plans, fetches))
+    Ok((plans, read_plans))
 }

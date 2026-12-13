@@ -12,7 +12,7 @@
 //! 4. `SortedProbeJoinRule` (`#[cfg(feature = "probe")]`): Rewrites
 //!    `HashJoinExec(LeftSemi | LeftAnti | RightSemi | RightAnti)` against a declared-sorted
 //!    [`ScandalExec`] (`ScandalTableConfig::with_sort_order`) onto `ScandalSortedProbeExec`
-//!    (`scandal::probe::sorted::SortedProbe`).
+//!    (`scandal::operator::probe::SortedProbe`).
 //! 5. [`AggregatePushdownRule`]: Rewrites ungrouped `COUNT(*)`, `COUNT(expr)`, `MIN(expr)`,
 //!    `MAX(expr)`, `SUM(expr)`, and `AVG(expr)` (`AggregateExec` over [`ScandalExec`]) onto
 //!    [`ScandalAggExec`](crate::ScandalAggExec), and single-key `DISTINCT` / `GROUP BY` onto
@@ -45,9 +45,9 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use scandal::plan::FieldId;
 #[cfg(feature = "probe")]
-use scandal::probe::sorted::MatchMode;
+use scandal::operator::probe::MatchMode;
+use scandal::plan::FieldId;
 
 pub use crate::agg_pushdown::AggregatePushdownRule;
 use crate::exec::ScandalExec;

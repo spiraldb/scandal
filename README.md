@@ -79,8 +79,8 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | [Reverse scan & zonemap sort elimination](docs/CAPABILITIES.md#reverse-scan--zonemap-sort-elimination) | 🟢 | 🟡 (`ZonemapSortEliminationRule` / `ReverseScanRule`, experimental) | 🔴 | 🟢 |
 | [Exact scan statistics & cardinality (`JoinSelection`)](docs/CAPABILITIES.md#exact-scan-statistics--cardinality-reporting) | 🟢 | 🟢 | 🟢 (cardinality) | 🟢 |
 | [Balanced remote splits (`Splitter`, `0` footer GETs)](docs/CAPABILITIES.md#schema-evolution-default-columns--distributed-splits) | 🟢 | 🟡 (`ScandalPartition`) | 🟡 (morsel work-stealing) | 🟢 |
-| [**`Probe::Random`** (point lookups + `S3-FIFO` + `ProbeRouter`)](docs/CAPABILITIES.md#proberandom-point-lookups-vector-hydration--proberouter) | 🟢 | 🟡 (`TopKLateMaterializeProbeRule`, experimental) | 🔴 | 🟢 (`scandal-ffi`) |
-| [**`Probe::Sorted`** (compressed-domain semi/anti-join)](docs/CAPABILITIES.md#probesorted-compressed-domain-semi-join--anti-join) | 🟢 | 🟡 (`SortedProbeJoinRule`, `probe` feature) | 🔴 | 🟢 |
+| [**`RandomProbe`** (point lookups + `S3-FIFO`)](docs/CAPABILITIES.md#randomprobe-point-lookups-and-vector-hydration) | 🟢 | 🟡 (`TopKLateMaterializeProbeRule`, experimental) | 🔴 | 🟢 (`scandal-ffi`) |
+| [**`SortedProbe`** (compressed-domain semi/anti-join)](docs/CAPABILITIES.md#sortedprobe-compressed-domain-semi-join--anti-join) | 🟢 | 🟡 (`SortedProbeJoinRule`, `probe` feature) | 🔴 | 🟢 |
 | [**`Merge`** (zero-recompression LSM compaction)](docs/CAPABILITIES.md#merge-zero-recompression-k-way-lsm-compaction) | 🟢 | ⚪ | ⚪ | 🟢 |
 
 ### Storage & Table Format Matrix
@@ -100,8 +100,8 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | [Best-first `PriorityOrder` extreme-stat scheduling](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟢 | 🟢 (delegates) | 🟢 | 🟡 |
 | [Row-level positional deletes & Roaring deletion vectors (`Plan::Deleted`)](docs/CAPABILITIES.md#positional-deletes--roaring-deletion-vectors) | 🟢 | 🟢 | 🟢 (pos deletes + Puffin DV) | 🟢 (delete vectors) | ⚪ |
 | [Schema evolution & default column synthesis (`RemapFieldTable`)](docs/CAPABILITIES.md#schema-evolution-default-columns--distributed-splits) | 🔴 (core type, tests only) | 🔴 | 🔴 | 🔴 | 🔴 |
-| [**`Probe::Random`** (row-granular seek & sparse `IncludeByIndex`)](docs/CAPABILITIES.md#proberandom-point-lookups-vector-hydration--proberouter) | 🟢 | 🟢 | 🟡 | 🟢 | 🔴 |
-| [**`Probe::Sorted`** (compressed-domain galloping semi/anti-join)](docs/CAPABILITIES.md#probesorted-compressed-domain-semi-join--anti-join) | 🟢 | 🟢 | 🟡 | 🟢 | 🔴 |
+| [**`RandomProbe`** (row-granular seek & sparse `IncludeByIndex`)](docs/CAPABILITIES.md#randomprobe-point-lookups-and-vector-hydration) | 🟢 | 🟢 | 🟡 | 🟢 | 🔴 |
+| [**`SortedProbe`** (compressed-domain galloping semi/anti-join)](docs/CAPABILITIES.md#sortedprobe-compressed-domain-semi-join--anti-join) | 🟢 | 🟢 | 🟡 | 🟢 | 🔴 |
 | [**`Merge`** (zero-recompression `PassthroughZone`)](docs/CAPABILITIES.md#merge-zero-recompression-k-way-lsm-compaction) | 🟢 | 🟡 | ⚪ | 🟢 (incl. mixed VX+DDB) | 🔴 |
 | [Reverse-order encoding canonicalization](docs/CAPABILITIES.md#reverse-scan--zonemap-sort-elimination) | 🔴 | 🔴 | ⚪ | 🔴 | 🔴 |
 | [GPU-direct segment placement (`MemoryPlacement::Device`)](docs/CAPABILITIES.md#gpu-direct-placement--split-hostvram-budget) | 🟢 | 🟡 (raw page buffers) | ⚪ | 🔴 | 🔴 |
@@ -120,14 +120,14 @@ The `N + M` architecture is designed to grow on both sides of the core without m
 | **Trino** | C ABI / FFI connector: zero-eager-I/O split scheduling, bounded memory accounting into Trino's memory pools, dynamic filter pushdown, and shared S3-FIFO block caching across workers. |
 | **ClickHouse** | C++ `IInputFormat` / object-storage bridge: vectorized export (`ArrayRef` encoding preservation), `Plan::Dict` custom host-function pushdown, and range-coalesced remote reads. |
 | **Velox & PostgreSQL** | Native C++ / C FFI connectors bringing shared columnar scans, deletion vectors, and late materialization to Velox-based engines and Postgres analytical extensions / FDWs. |
-| **Polars & Python (Arrow C Data)** | Zero-copy Arrow streaming with S3-FIFO caching and `Probe::Random` point lookups for single-node dataframes, feature stores, and multimodal ML dataloaders. |
+| **Polars & Python (Arrow C Data)** | Zero-copy Arrow streaming with S3-FIFO caching and `RandomProbe` point lookups for single-node dataframes, feature stores, and multimodal ML dataloaders. |
 
 ### Target Storage & Table Formats
 
 | Format / Table Layer | Planned Scope |
 | :--- | :--- |
 | **Delta Lake & Apache Hudi** | Table-layer lowerers (alongside `scandal-iceberg`) mapping transaction logs, deletion vectors (`Plan::Deleted`), and field-ID schema evolution onto `scandal-parquet` and `scandal-vortex`. |
-| **Lance & Nimble** | Columnar & AI-native layout lowerers targeting `Probe::Random` vector hydration, wide-schema `O(K)` pruning, and deep nested / multimodal encodings. |
+| **Lance & Nimble** | Columnar & AI-native layout lowerers targeting `RandomProbe` vector hydration, wide-schema `O(K)` pruning, and deep nested / multimodal encodings. |
 | **CSV, JSON & Avro** | Byte-range split readers sharing the same `IoScheduler`, `SegmentBudget`, and `ScanRuntime` so mixed-format query engines account for every byte in one pool. |
 | **GPU-Direct Layouts (`MemoryPlacement::Device`)** | End-to-end host-to-VRAM placement and split budgets wired from `scandal-vortex` and `scandal-parquet` into GPU-accelerated host engines. |
 
@@ -135,10 +135,12 @@ The `N + M` architecture is designed to grow on both sides of the core without m
 
 ## Architecture: Three First-Class Access Patterns
 
+The [executable host loops](crates/scandal/tests/operators.rs) use `scandal::operator::scan`, `scandal::operator::probe` and `scandal::operator::merge`. Each driver returns its own progress enum. Both probes accept `push_input` and `finish_input`. After finishing input, keep stepping until `Done` to drain pending output.
+
 Everything in [`crates/scandal`](crates/scandal) compiles into a single concrete `enum Plan` (no manual vtables, no syscalls, no hidden runtime spawns inside the core) and executes through three access patterns:
 
 1. **`Scan`** — Unordered or ordered analytical scans with work-stealing morsels, adaptive EWMA conjunct ordering, late materialization, `Plan::Dict` value-before-code filtering, `Emit::Unnest`, and live dynamic runtime join-filter pruning.
-2. **`Probe`** — `Probe::Random` for high-throughput point lookups backed by a scan-resistant S3-FIFO block cache and bounded-load consistent-hash `ProbeRouter`; `Probe::Sorted` for merge-style semi-join (`Include`) and anti-join (`Exclude`) lookups over sorted keys.
+2. **Probes** — `RandomProbe` for high-throughput point lookups backed by a scan-resistant S3-FIFO block cache; `SortedProbe` for merge-style semi-join (`Include`) and anti-join (`Exclude`) lookups over sorted keys.
 3. **`Merge`** — K-way sorted LSM compaction via a loser tree that detects non-overlapping key zones and forwards compressed segments directly as zero-decode, zero-recompression `PassthroughZone`s.
 
 ---
@@ -147,16 +149,16 @@ Everything in [`crates/scandal`](crates/scandal) compiles into a single concrete
 
 | Layer | Crate | Description |
 | :--- | :--- | :--- |
-| **Core** | [`crates/scandal`](crates/scandal) | Sans-IO scan core (`Plan`, `Scan`, `Probe`, `Merge`, `IoScheduler`, `SegmentBudget`, `FairSpillPool`, `S3FifoCache`, `ScanRuntime`, pure `kernel/` algorithms) |
-| **Formats** | [`crates/scandal-vortex`](crates/scandal-vortex) | Vortex file & layout lowerer (zone maps, `Plan::Dict`, Evidence ROI gate, `Probe`, `Merge`) |
-| **Formats** | [`crates/scandal-parquet`](crates/scandal-parquet) | Parquet lowerer (PageIndex, Bloom filters, Dremel nested/Variant, `Plan::Dict`, `Probe`) |
+| **Core** | [`crates/scandal`](crates/scandal) | Sans-IO scan core (`Plan`, `Scan`, `RandomProbe`, `SortedProbe`, `Merge`, `IoScheduler`, `SegmentBudget`, `FairSpillPool`, `S3FifoCache`, `ScanRuntime`, pure `kernel/` algorithms) |
+| **Formats** | [`crates/scandal-vortex`](crates/scandal-vortex) | Vortex file & layout lowerer (zone maps, `Plan::Dict`, Evidence ROI gate, `RandomProbe`, `SortedProbe`, `Merge`) |
+| **Formats** | [`crates/scandal-parquet`](crates/scandal-parquet) | Parquet lowerer (PageIndex, Bloom filters, Dremel nested/Variant, `Plan::Dict`, `RandomProbe`, `SortedProbe`) |
 | **Formats** | [`crates/scandal-iceberg`](crates/scandal-iceberg) | Iceberg table layer (manifest pruning, positional deletes, Puffin Roaring deletion vectors) |
-| **Formats** | [`crates/scandal-duckdb-format`](crates/scandal-duckdb-format) | Pure-Rust `.duckdb` storage reader (`Scan`, `Probe`, `Merge`, deletes, 1-RTT cloud open) |
+| **Formats** | [`crates/scandal-duckdb-format`](crates/scandal-duckdb-format) | Pure-Rust `.duckdb` storage reader (`Scan`, `RandomProbe`, `SortedProbe`, `Merge`, deletes, 1-RTT cloud open) |
 | **Formats** | [`crates/scandal-orc`](crates/scandal-orc) | Experimental ORC stripe lowerer (stripe statistics; no Bloom filters yet) |
 | **Hosts** | [`crates/scandal-datafusion`](crates/scandal-datafusion) | DataFusion 56 `TableProvider`, `scandal_parquet` / `scandal_vortex` / `scandal_duckdb` (`duckdb` feature) SQL table functions (a file, directory or local glob scanned as one table), `ScandalExec`, `ScanRuntime`, and opt-in physical optimizer rules. `register_scandal_rules` installs `ScandalOptimizerRules` (`ScandalUnnest`, `TopKZoneOrder`, `NestedFieldProjection`, `AggregatePushdown` incl. single-key `GROUP BY`/`DISTINCT` via `ScandalGroupByExec`; `SortedProbeJoin` with the `probe` feature). Experimental `register_scandal_new_rules` (`ZonemapSortElimination`/`ReverseScan`, `TopKLateMaterializeProbe`, `RuntimeBloomFilterPushdown`) is exercised by tests only. A plain `ScandalTableProvider` installs no rules |
-| **Hosts** | [`crates/scandal-ffi`](crates/scandal-ffi) | Thin C ABI (`cdylib`/`staticlib`, [`include/scandal.h`](crates/scandal-ffi/include/scandal.h)) exporting `Scan`, `Probe::Random`, `Splitter`, and custom C I/O callbacks over the Arrow C Data Interface (`FFI_ArrowArrayStream`) |
+| **Hosts** | [`crates/scandal-ffi`](crates/scandal-ffi) | Thin C ABI (`cdylib`/`staticlib`, [`include/scandal.h`](crates/scandal-ffi/include/scandal.h)) exporting `Scan`, `RandomProbe`, `Splitter`, and custom C I/O callbacks over the Arrow C Data Interface (`FFI_ArrowArrayStream`) |
 | **Hosts** | [`crates/scandal-duckdb`](crates/scandal-duckdb) | DuckDB v2.0 extension: the C++ bridge (`ArrayExporter`, `DuckDbAllocator`, `DuckDbVfs`, filter/aggregate/unnest pushdown) behind `read_vortex`, plus one Scandal table scan over a `Plan::RowSequence` of lazily opened files, parameterized by a `TableFormat`, behind `scandal_vortex` / `scandal_parquet` / `scandal_duckdb` *(standalone crate: it builds and links DuckDB)* |
-| **Benchmarks** | [`crates/scandal-bench`](crates/scandal-bench) | Full TPC-H, ClickBench, Cloud S3, multi-query runtime, `Probe`, `Merge`, and memory-budget benchmark suite |
+| **Benchmarks** | [`crates/scandal-bench`](crates/scandal-bench) | Full TPC-H, ClickBench, Cloud S3, multi-query runtime, `RandomProbe`, `SortedProbe`, `Merge`, and memory-budget benchmark suite |
 
 ---
 
@@ -197,8 +199,8 @@ cargo bench -p scandal-bench --bench parquet_vs_native
 
 ## Documentation
 
-- [**`docs/CAPABILITIES.md`**](docs/CAPABILITIES.md) — Complete technical reference for every execution, I/O coalescing, S3-FIFO caching, 3VL pruning, nested pushdown, optimizer rule, `Probe`, and `Merge` capability in Scandal.
-- [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) — Full per-query TPC-H, ClickBench, DuckDB, standalone Parquet, multi-query runtime, `Probe`, and `Merge` benchmark tables and reproduction commands.
+- [**`docs/CAPABILITIES.md`**](docs/CAPABILITIES.md) — Complete technical reference for every execution, I/O coalescing, S3-FIFO caching, 3VL pruning, nested pushdown, optimizer rule, `RandomProbe`, `SortedProbe`, and `Merge` capability in Scandal.
+- [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) — Full per-query TPC-H, ClickBench, DuckDB, standalone Parquet, multi-query runtime, `RandomProbe`, `SortedProbe`, and `Merge` benchmark tables and reproduction commands.
 - [**`docs/DESIGN.md`**](docs/DESIGN.md) — Architecture specification of the sans-IO `Plan` IR, scheduling, I/O coalescing, and memory budgeting.
 - [**`docs/BLOG_SCAN_ENGINE_MXN.md`**](docs/BLOG_SCAN_ENGINE_MXN.md) — Deep dive on collapsing the `N × M` scan problem into `N + M`.
 - [**`docs/explainer/`**](docs/explainer/index.html) — *The Scandal Explainer*, a multi-page visual tutorial with a TPC-H Q6 walkthrough. GitHub Pages serves it from `docs/`; open `docs/explainer/index.html` locally.

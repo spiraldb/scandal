@@ -10,15 +10,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use scandal::ScanRequest;
 use scandal::compile::EvidenceEvaluator;
 use scandal::format::ExpandedFile;
 use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;

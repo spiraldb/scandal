@@ -24,7 +24,7 @@ use ::vortex::error::vortex_bail;
 use ::vortex::error::vortex_err;
 use ::vortex::scan::selection::Selection;
 use scandal::io::IoScheduler;
-use scandal::scan::OrderMode;
+use scandal::operator::scan::OrderMode;
 
 pub(crate) use self::files::TableFiles;
 pub(crate) use self::files::file_spec;

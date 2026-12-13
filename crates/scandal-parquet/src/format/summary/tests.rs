@@ -9,14 +9,14 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::ScanRequest;
 use scandal::format::{Directory, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, LazyNode,
     MetadataRequest, NumericalAggregateOpts, Plan, RowSequence, ValueBound,
 };
-use scandal::scan::{OrderMode, WorkerProgress};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;

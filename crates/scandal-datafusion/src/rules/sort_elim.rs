@@ -24,8 +24,8 @@ use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use scandal::format::ZoneGrain;
 use scandal::kernel::SortDirection;
+use scandal::operator::scan::OrderMode;
 use scandal::plan::FieldId;
-use scandal::scan::OrderMode;
 
 use super::sorted_input::SortedInput;
 use super::zone_order::TableZones;

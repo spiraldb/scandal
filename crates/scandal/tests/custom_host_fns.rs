@@ -53,7 +53,6 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use scandal::ScanRequest;
 use scandal::compile::{
     DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
     ScanProgram, ZoneStats,
@@ -62,6 +61,8 @@ use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalRead, Priority, ReadResult, ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
     AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColMask, EvalCx,
@@ -69,7 +70,6 @@ use scandal::plan::{
     ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
     ShareId, ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, lit, not, pack,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 fn make_exec_ctx() -> ExecutionCtx {
     EvidenceEvaluator::pruning_execution_ctx()
@@ -1333,8 +1333,10 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         "DuckDbTotalOrderMax must return NaN (> 500.0) discovered in fallback Zone 1, got {final_val}"
     );
 
-    let mut st_neg_zero = scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
-    let mut st_pos_zero = scandal::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
+    let mut st_neg_zero =
+        scandal::operator::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
+    let mut st_pos_zero =
+        scandal::operator::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
     st_neg_zero.fold_partial(0, &Scalar::primitive(-0.0_f64, Nullability::Nullable))?;
     st_pos_zero.fold_partial(0, &Scalar::primitive(0.0_f64, Nullability::Nullable))?;
     st_neg_zero.merge_from(&mut st_pos_zero)?;

@@ -1,7 +1,7 @@
 //! Binding a DataFusion physical input to its shared execution.
 
 use datafusion::common::Result as DFResult;
-use scandal::scan::ScanBuilder;
+use scandal::operator::scan::ScanBuilder;
 
 use crate::provider::{ScandalTable, TableIo};
 #[cfg(test)]

@@ -6,7 +6,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use super::{FrontierSlot, PlanSegment, Splitter, SplitterStats};
 use crate::kernel::RowSet;
 use crate::plan::{DeleteSource, IoCx, Plan, RowIdLeaf};
-use crate::split::SplitProgress;
+use crate::split::SplitterProgress;
 
 #[derive(Debug)]
 struct Positions(RowSet);
@@ -34,17 +34,17 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
         restriction: None,
         estimated_rows: 10,
     };
-    let mut slots = Vec::new();
+    let mut candidates = Vec::new();
     Splitter::finish_zoned_segment(
         seg,
         plan,
         Some(vec![3..6, 7..10]),
-        &mut slots,
+        &mut candidates,
         &mut SplitterStats::default(),
     )?;
-    assert_eq!(slots.len(), 2);
-    for (slot, expected) in slots.into_iter().zip([23..26, 27..30]) {
-        let FrontierSlot::Unresolved(seg) = slot else {
+    assert_eq!(candidates.len(), 2);
+    for (candidate, expected) in candidates.into_iter().zip([23..26, 27..30]) {
+        let FrontierSlot::Unresolved(seg) = candidate else {
             vortex_bail!("expected a surviving zone")
         };
         assert_eq!(seg.global_range, expected);
@@ -58,7 +58,7 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
                 .pending_deletes
                 .ok_or_else(|| vortex_error::vortex_err!("lost outer delete"))?,
         });
-        let SplitProgress::Done(splits) = Splitter::new(root, 1).step()? else {
+        let SplitterProgress::Done(splits) = Splitter::new(root, 1).step()? else {
             vortex_bail!("unexpected I/O")
         };
         assert_eq!(
@@ -85,7 +85,7 @@ fn query_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> Vo
             restriction: restriction.clone(),
         });
         let mut splitter = Splitter::new(root, 2).with_respect_seek_granularity(false);
-        let SplitProgress::Done(parts) = splitter.step()? else {
+        let SplitterProgress::Done(parts) = splitter.step()? else {
             vortex_bail!("unexpected pending delete")
         };
         assert_eq!(splitter.stats().deleted_rows, 2);

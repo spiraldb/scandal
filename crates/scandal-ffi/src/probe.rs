@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! `Probe::Random` C ABI (`scandal_probe_open`, `scandal_probe_row_ids`, `scandal_probe_free`).
+//! `RandomProbe` C ABI (`scandal_probe_open`, `scandal_probe_row_ids`, `scandal_probe_free`).
 
 use std::ffi::c_char;
 use std::sync::Arc;
@@ -10,9 +10,10 @@ use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema, to_ffi};
 use arrow_array::{Array, RecordBatch, StructArray};
 use arrow_schema::SchemaRef;
 use arrow_select::concat::concat_batches;
+use scandal::ColMask;
 use scandal::host::HostIoDriver;
 use scandal::io::IoScheduler;
-use scandal::{ColMask, PointProbeProgress, Probe, ProbeWave};
+use scandal::operator::probe::{RandomProbe, RandomProbeProgress, RandomProbeWave};
 use scandal_tokio::runtime::ObjectLease;
 use vortex::VortexSessionDefault;
 use vortex_array::VortexSessionExecute;
@@ -26,7 +27,7 @@ use crate::table::ScandalTable;
 
 /// Opaque random-probe handle for point lookups by global row ID.
 pub struct ScandalProbe {
-    probe: Probe,
+    probe: RandomProbe,
     scheduler: Arc<IoScheduler>,
     io_driver: Arc<dyn HostIoDriver>,
     session: VortexSession,
@@ -36,7 +37,7 @@ pub struct ScandalProbe {
     _route: ObjectLease,
 }
 
-/// Opens a `Probe::Random` handle on `table` with optional column projection.
+/// Opens a `RandomProbe` handle on `table` with optional column projection.
 ///
 /// Pass `projected_cols = NULL` or `num_cols = 0` to project all columns.
 #[unsafe(no_mangle)]
@@ -79,7 +80,7 @@ pub extern "C" fn scandal_probe_open(
 
         let scheduler = Arc::clone(rt.inner.scheduler());
         let session = VortexSession::default();
-        let probe = Probe::open(
+        let probe = RandomProbe::open(
             tbl.probe_plan(proj.clone(), &session)?,
             proj,
             Arc::clone(&scheduler),
@@ -147,8 +148,8 @@ pub extern "C" fn scandal_probe_row_ids(
 
         let mut batches: Vec<RecordBatch> = Vec::new();
         if !ids.is_empty() {
-            let wave = ProbeWave::from_global_row_ids(ids.iter().copied());
-            p.probe.push_wave(wave).map_err(|e| {
+            let wave = RandomProbeWave::from_global_row_ids(ids.iter().copied());
+            p.probe.push_input(wave).map_err(|e| {
                 (
                     ScandalStatus::Internal,
                     format!("failed to push probe wave: {e}"),
@@ -161,7 +162,7 @@ pub extern "C" fn scandal_probe_row_ids(
                     .step()
                     .map_err(|e| (ScandalStatus::Internal, format!("probe step failed: {e}")))?
                 {
-                    PointProbeProgress::Batch(pb) => {
+                    RandomProbeProgress::Batch(pb) => {
                         let mut ctx = p.session.create_execution_ctx();
                         let arrow_arr = pb.batch.execute_arrow(None, &mut ctx).map_err(|e| {
                             (
@@ -180,7 +181,7 @@ pub extern "C" fn scandal_probe_row_ids(
                             })?;
                         batches.push(RecordBatch::from(struct_arr));
                     }
-                    PointProbeProgress::Blocked(waiter) => {
+                    RandomProbeProgress::Blocked(waiter) => {
                         let completed = p.io_driver.drive_sync(&p.scheduler, 64);
                         // A deferred decoder may have woken itself during the poll.
                         if completed == 0 && !waiter.has_advanced() {
@@ -190,8 +191,14 @@ pub extern "C" fn scandal_probe_row_ids(
                             ));
                         }
                     }
-                    PointProbeProgress::Yield => {}
-                    PointProbeProgress::NeedWave | PointProbeProgress::Done => break,
+                    RandomProbeProgress::Yield => {}
+                    RandomProbeProgress::NeedInput => break,
+                    RandomProbeProgress::Done => {
+                        return Err((
+                            ScandalStatus::Internal,
+                            "reusable probe ended unexpectedly".to_owned(),
+                        ));
+                    }
                 }
             }
         }

@@ -12,7 +12,7 @@ use crate::plan::{
     ZoneSource,
 };
 use crate::probe::ProbeCache;
-use crate::probe::{KeySchema, PointProbeProgress, Probe, ProbeWave};
+use crate::probe::{KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave};
 
 use super::{MemLeaf, SingleColTable};
 
@@ -94,7 +94,7 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
     for _ in 0..2 {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let routes = Arc::new(Routes::default());
-        let mut probe = Probe::open_files_in_scope(
+        let mut probe = RandomProbe::open_files_in_scope(
             vec![Arc::clone(&plan)],
             ColMask::all(),
             Some(KeySchema::single(FieldId(0))),
@@ -102,8 +102,8 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
             ProbeCache::new(&scheduler, 1024, 1024),
         );
         for _ in 0..2 {
-            probe.push_wave(ProbeWave::from_scalar_keys([10_i64, 20_i64]))?;
-            let PointProbeProgress::Batch(batch) = probe.step()? else {
+            probe.push_input(RandomProbeWave::from_scalar_keys([10_i64, 20_i64]))?;
+            let RandomProbeProgress::Batch(batch) = probe.step()? else {
                 panic!("expected a filtered key batch");
             };
             assert_eq!(batch.request_indices, [1]);
@@ -159,15 +159,15 @@ fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
         zones: Arc::new(ShortBounds),
     });
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let mut probe = Probe::open_files_in_scope(
+    let mut probe = RandomProbe::open_files_in_scope(
         vec![plan],
         ColMask::all(),
         Some(KeySchema::single(FieldId(0))),
         scheduler.scope(),
         ProbeCache::new(&scheduler, 1024, 1024),
     );
-    probe.push_wave(ProbeWave::from_scalar_keys([10_i64]))?;
-    let PointProbeProgress::Batch(batch) = probe.step()? else {
+    probe.push_input(RandomProbeWave::from_scalar_keys([10_i64]))?;
+    let RandomProbeProgress::Batch(batch) = probe.step()? else {
         panic!("a missing bound must leave the key for evaluation");
     };
     assert_eq!(batch.request_indices, [0]);

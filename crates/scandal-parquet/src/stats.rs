@@ -42,12 +42,12 @@ use scandal::format::{FileZone, FileZones};
 use scandal::io::{IoLimits, IoScheduler};
 #[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
+#[cfg(feature = "probe")]
+use scandal::operator::probe::KeySpanRequest;
 use scandal::plan::{
     AggRequest, ColMask, DynamicExprUpdates, EvidenceCost, FieldId, FieldMaskOps, IndexEvidence,
     IoCx, MetadataRequest, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource,
 };
-#[cfg(feature = "probe")]
-use scandal::probe::sorted::KeySpanRequest;
 
 use super::bloom::ParquetBloomStore;
 use super::metadata::ParquetSchemaMap;
@@ -577,23 +577,23 @@ impl ParquetStatsExtractor {
         Ok(surviving)
     }
 
-    /// Extracts sorted `(plan_row_range, ZoneKeySpan<K>)` intervals for `SemiJoin` across all
+    /// Extracts sorted `(plan_row_range, ZoneKeySpan<K>)` intervals for `SortedProbe` across all
     /// RowGroups in `metadata`, preferring page-level `ColumnIndex` + `OffsetIndex` bounds and
     /// falling back to RowGroup `Statistics` when `PageIndex` is absent.
     ///
     /// Preserves all `R6` invariants (`ColumnOrder` soundness, `!is_min_max_deprecated()`,
     /// `NaN` rejection, float `±0.0` widening, `NullOnly` detection, and `Direction::Descending`
     /// bound ordering). Returns an empty `Vec` if any non-empty RowGroup lacks sound bounds so
-    /// `SemiJoin` conservatively probes without skipping.
+    /// `SortedProbe` conservatively probes without skipping.
     #[cfg(feature = "probe")]
-    pub fn extract_semi_join_spans<K: ProbeKey>(
+    pub fn extract_sorted_probe_spans<K: ProbeKey>(
         metadata: &ParquetMetaData,
         schema_map: &ParquetSchemaMap,
         key_col: FieldId,
         order: SortOrder,
         session: &VortexSession,
     ) -> VortexResult<Vec<(Range<u64>, ZoneKeySpan<K>)>> {
-        Self::extract_semi_join_spans_for_row_groups(
+        Self::extract_sorted_probe_spans_for_row_groups(
             metadata, schema_map, key_col, None, order, session,
         )
     }
@@ -601,7 +601,7 @@ impl ParquetStatsExtractor {
     /// Extracts sorted `(plan_row_range, ZoneKeySpan<K>)` intervals across `surviving_row_groups`
     /// (or `0..num_row_groups()` when `None`), mapping row offsets into dense `0..plan_rows` space.
     #[cfg(feature = "probe")]
-    pub fn extract_semi_join_spans_for_row_groups<K: ProbeKey>(
+    pub fn extract_sorted_probe_spans_for_row_groups<K: ProbeKey>(
         metadata: &ParquetMetaData,
         schema_map: &ParquetSchemaMap,
         key_col: FieldId,

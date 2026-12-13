@@ -92,7 +92,7 @@ impl Cursor {
 
     /// Steals the upper half unless locked to a row group or fewer than two
     /// items remain. The split and shrink are a single state transition.
-    pub fn try_split(&self) -> Option<Self> {
+    pub fn try_bisect(&self) -> Option<Self> {
         if self.granularity == SeekGranularity::RowGroup {
             return None;
         }
@@ -176,9 +176,9 @@ mod tests {
     fn row_group_granularity_disables_split() {
         let cursor = Cursor::new(0, 100, SeekGranularity::RowGroup);
         assert_eq!(align_of::<Cursor>(), 64);
-        assert!(cursor.try_split().is_none());
+        assert!(cursor.try_bisect().is_none());
         assert_eq!(cursor.claim_next(), Some(0));
-        assert!(cursor.try_split().is_none());
+        assert!(cursor.try_bisect().is_none());
     }
 
     #[test]
@@ -204,7 +204,7 @@ mod tests {
             handles.push(thread::spawn(move || {
                 let mut claimed = Vec::new();
                 loop {
-                    if let Some(stolen) = r.try_split() {
+                    if let Some(stolen) = r.try_bisect() {
                         while let Some(idx) = stolen.claim_next() {
                             claimed.push(idx);
                         }
@@ -281,7 +281,7 @@ mod loom_tests {
 
             let t2 = thread::spawn(move || {
                 let mut out = Vec::new();
-                if let Some(stolen) = r2.try_split() {
+                if let Some(stolen) = r2.try_bisect() {
                     while let Some(i) = stolen.claim_next() {
                         out.push(i);
                     }

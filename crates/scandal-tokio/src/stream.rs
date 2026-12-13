@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use futures::Stream;
 use scandal::host::HostScanTelemetry;
-use scandal::scan::{
+use scandal::operator::scan::{
     OrderMode, Scan, ScanAdmission, ScanParticipant, ScanWorker, WorkerExecutor, WorkerProgress,
 };
 use scandal::sync::WaitRegistration;

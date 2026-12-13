@@ -25,14 +25,14 @@ use rustc_hash::FxHashMap;
 use crate::SharedIoPump;
 use crate::object_store_driver::ObjectRevision;
 use crate::shared_pump::PumpActivity;
-use scandal::ScanRequest;
 use scandal::budget::{S3FifoStats, SegmentBudget};
 use scandal::cache::{CacheWriterGuard, ScanKvCache};
 use scandal::host::HostIoDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanBuilder};
 use scandal::plan::Plan;
-use scandal::scan::{OrderMode, Scan, ScanBuilder};
 
 pub use self::blocks::RuntimeBlockCache;
 pub use self::builder::ScanRuntimeBuilder;

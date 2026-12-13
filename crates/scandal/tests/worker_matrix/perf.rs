@@ -14,15 +14,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use scandal::ScanRequest;
 use scandal::compile::EvidenceEvaluator;
 use scandal::format::LayoutDemand;
 use scandal::morsel::{CanonicalSlots, ColumnCache};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use scandal::plan::{
     ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan,
     ReadBuffers, RowIdLeaf, RowSet, gt_eq, lit, root,
 };
-use scandal::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use tokio::runtime::{Builder, Runtime};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray};

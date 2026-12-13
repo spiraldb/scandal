@@ -1,16 +1,16 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use scandal::ScanRequest;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, Priority, ReadResult,
     ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal::plan::{
     ConstantLeaf, IoCx, LazyNode, Plan, PreloadedDeletes, RowSequence, RowSet, bound,
 };
 use scandal::plan::{EvalCx, LeafNode, ReadBuffers};
-use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal::split::WindowedPlan;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;

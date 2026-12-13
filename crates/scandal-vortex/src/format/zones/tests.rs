@@ -39,7 +39,7 @@ use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 
 use super::VortexFileNode;
 #[cfg(feature = "probe")]
-use crate::VortexSemiJoinZones;
+use crate::VortexKeySpans;
 use crate::tests::{ObjectStoreIoPump, make_vortex_session};
 
 /// Rows per zone of the zone map.
@@ -536,16 +536,15 @@ fn sorted_bounds_keep_unknown_nulls_in_a_mixed_zone() -> VortexResult<()> {
             Max.bind(NumericalAggregateOpts::default()),
         ])),
     )?;
-    let spec =
-        VortexSemiJoinZones::resolve_spec(&file.footer, FieldId(0), ObjectId(0), &file.session)?
-            .ok_or_else(|| vortex_err!("expected a zoned key"))?;
+    let spec = VortexKeySpans::resolve_spec(&file.footer, FieldId(0), ObjectId(0), &file.session)?
+        .ok_or_else(|| vortex_err!("expected a zoned key"))?;
     let segment = spec.stats_layout.segment_ids()[0];
     let handle = file
         .zone_segments
         .get(&*segment)
         .ok_or_else(|| vortex_err!("missing stats segment"))?;
     let spans =
-        VortexSemiJoinZones::decode_spec::<i64>(&spec, handle.clone(), SortOrder::ascending_sql())?
+        VortexKeySpans::decode_spec::<i64>(&spec, handle.clone(), SortOrder::ascending_sql())?
             .ok_or_else(|| vortex_err!("expected numeric bounds"))?;
     assert!(matches!(
         spans.last(),

@@ -7,12 +7,12 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::format::{LayoutRequirements, OrderedScanHint};
 use scandal::kernel::ObjectLatencyProfile;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan};
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, bound};
-use scandal::scan::{OrderMode, Scan};
 use vortex_error::{VortexResult, vortex_err};
 
 use super::{Trace, cold_file};

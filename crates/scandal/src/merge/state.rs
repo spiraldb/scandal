@@ -1,4 +1,4 @@
-//! Explicit state machine, telemetry, `CombineMode`, and 5-arm `MergeProgress` for Driver 3 (`Merge`).
+//! Explicit state machine, telemetry, `PayloadCombineMode`, and 5-arm `MergeProgress` for Driver 3 (`Merge`).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -23,9 +23,9 @@ pub enum MergeState {
     Done,
 }
 
-/// Associative payload-folding behavior when [`crate::kernel::MergePolicy::Combine`] collapses equal keys across runs.
+/// Associative payload-folding behavior when [`crate::kernel::DuplicateKeyPolicy::Combine`] collapses equal keys across runs.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum CombineMode {
+pub enum PayloadCombineMode {
     /// Sums numeric payload columns (`Int*`, `UInt*`, `Float*`) across matching runs (`0 -> K-1`)
     /// and selects the newest non-null value on non-numeric (`Utf8`/`Binary`/`Bool`) payload columns
     /// (matching ClickHouse `SummingMergeTree` / LSM counter semantics).
@@ -53,7 +53,7 @@ pub struct MergeStats {
     pub rows_emitted: u64,
     /// Older duplicate rows discarded by `LastWriteWins` BEFORE payload I/O & decode!
     pub superseded_rows: u64,
-    /// Multi-run key groups folded under `MergePolicy::Combine`.
+    /// Multi-run key groups folded under `DuplicateKeyPolicy::Combine`.
     pub combined_groups: u64,
     /// `IoRequest`s issued for auxiliary zone-statistics segments.
     pub zone_meta_io_requests: usize,
@@ -65,7 +65,7 @@ pub struct MergeStats {
     pub skipped_payload_runs: usize,
 }
 
-/// 5-arm progress result returned by [`super::Merge::step_io`].
+/// 5-arm progress result returned by [`super::Merge::step`].
 #[derive(Debug)]
 pub enum MergeProgress {
     /// A disjoint zone that can be copied without a key or payload read.
@@ -74,7 +74,7 @@ pub enum MergeProgress {
     PassthroughZone {
         source_idx: usize,
         plan: Arc<Plan>,
-        row_range: Range<u64>,
+        source_row_range: Range<u64>,
     },
     /// Materialized merged `ArrayRef` batch from an overlapping key window.
     Batch(ArrayRef),

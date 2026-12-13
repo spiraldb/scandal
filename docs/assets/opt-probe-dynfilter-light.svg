@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="606" viewBox="0 0 1280 606" role="img" aria-labelledby="t d">
 <title id="t">ScanDAL optimizer rules: sorted semi/anti-join probes and dynamic join-filter pushdown</title>
-<desc id="d">A: SortedProbeRule replaces a semi/anti HashJoin that scans the whole probe side with Probe::Sorted(Include / Exclude), galloping sorted build keys over zone min/max to skip 99.2% of non-matching blocks (9.9x less NVMe I/O, 65x fewer S3 bytes). B: when a HashJoin build side completes it broadcasts a live DynamicExpression (min/max, InSet, Bloom) into the active Scan, so mid-flight workers prune remaining zones before I/O (4,194 Vortex zones and 664 Parquet row groups on TPC-H SF=1 over S3).</desc>
+<desc id="d">A: SortedProbeRule replaces a semi/anti HashJoin that scans the whole probe side with SortedProbe(Include / Exclude), galloping sorted build keys over zone min/max to skip 99.2% of non-matching blocks (9.9x less NVMe I/O, 65x fewer S3 bytes). B: when a HashJoin build side completes it broadcasts a live DynamicExpression (min/max, InSet, Bloom) into the active Scan, so mid-flight workers prune remaining zones before I/O (4,194 Vortex zones and 664 Parquet row groups on TPC-H SF=1 over S3).</desc>
 <defs>
 <linearGradient id="core" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1d0fed"/><stop offset="1" stop-color="#5a4ff3"/></linearGradient>
 <filter id="sh" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000" flood-opacity="0.07"/></filter>
@@ -18,7 +18,7 @@
 <rect x="52" y="132" width="22" height="22" rx="6" fill="#f4f3ff" stroke="#c9c5fb" stroke-width="0.8"/>
 <text x="63" y="147" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#1d0fed" text-anchor="middle">A</text>
 <text x="86" y="148" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="14.5" font-weight="700" fill="#171716" text-anchor="start">SortedProbeRule</text>
-<text x="86" y="168" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#6b6b68" text-anchor="start">Semi / anti joins become Probe::Sorted(Include / Exclude)</text>
+<text x="86" y="168" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#6b6b68" text-anchor="start">Semi / anti joins become SortedProbe(Include / Exclude)</text>
 <rect x="52" y="184" width="556" height="140" rx="10" fill="#fcfcf9" stroke="#e3e3de"/>
 <rect x="66" y="198" width="62" height="22" rx="11" fill="#fff1ea"/>
 <text x="97" y="213" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#d9480f" text-anchor="middle" letter-spacing="0.8">BEFORE</text>
@@ -96,7 +96,7 @@
 <line x1="172" y1="440" x2="186" y2="440" stroke="#1d0fed" stroke-width="1.6" stroke-linecap="round"/>
 <path d="M182.3 442.6 L186 440 L182.3 437.4" fill="none" stroke="#1d0fed" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
 <rect x="188" y="408" width="120" height="64" rx="8" fill="#ffffff" stroke="#1d0fed" stroke-width="1.2"/>
-<text x="248" y="430" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#1d0fed" text-anchor="middle">Probe::Sorted</text>
+<text x="248" y="430" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#1d0fed" text-anchor="middle">SortedProbe</text>
 <rect x="195" y="442" width="51.9" height="18" rx="5" fill="#f1f0ff" stroke="#dcd9fd" stroke-width="0.8"/>
 <text x="220.9" y="454.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#2a1fd0" text-anchor="middle">Include</text>
 <rect x="251" y="442" width="51.9" height="18" rx="5" fill="#f1f0ff" stroke="#dcd9fd" stroke-width="0.8"/>

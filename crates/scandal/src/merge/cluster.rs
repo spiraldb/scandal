@@ -4,20 +4,20 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::kernel::key_span::Endpoint;
-use crate::kernel::{LoserTree, MergePolicy, SortOrder, ZoneKeySpan};
+use crate::kernel::{DuplicateKeyPolicy, LoserTree, SortOrder, ZoneKeySpan};
 use crate::plan::{Plan, PreloadedDeletes, RowSequence};
 
 use super::key::MergeKey;
 
 /// Per-run zone cursor state in $K$-way `Merge`.
 #[derive(Debug)]
-pub(crate) struct RunState<K> {
+pub(crate) struct MergeRunCursor<K> {
     pub(crate) plan: Arc<Plan>,
     pub(crate) zones: Vec<(Range<u64>, Option<ZoneKeySpan<K>>)>,
     pub(crate) zone_cursor: usize,
 }
 
-impl<K: MergeKey> RunState<K> {
+impl<K: MergeKey> MergeRunCursor<K> {
     fn lower(&self, order: SortOrder) -> Option<Endpoint<K>> {
         let (_, span) = self.zones.get(self.zone_cursor)?;
         Some(
@@ -27,14 +27,14 @@ impl<K: MergeKey> RunState<K> {
     }
 }
 
-/// Zone-level passthrough check and transitive overlapping-cluster builder across `RunState<K>`s.
+/// Zone-level passthrough check and transitive overlapping-cluster builder across `MergeRunCursor<K>`s.
 pub(crate) struct ZoneClusterPlanner;
 
 impl ZoneClusterPlanner {
     /// Checks whether the winning front zone across `runs` is strictly disjoint from all other
     /// live runs (`has_nulls == false`) via [`LoserTree::runner_up_key`].
     pub(crate) fn try_pop_passthrough<K: MergeKey>(
-        runs: &mut [RunState<K>],
+        runs: &mut [MergeRunCursor<K>],
         cached: &mut Option<LoserTree<Endpoint<K>>>,
         order: SortOrder,
     ) -> Option<(usize, Arc<Plan>, Range<u64>)> {
@@ -46,7 +46,7 @@ impl ZoneClusterPlanner {
             Some(tree) => tree,
             None => {
                 let heads = runs.iter().map(|run| run.lower(order)).collect();
-                LoserTree::new(heads, MergePolicy::KeepAll, cmp)
+                LoserTree::new(heads, DuplicateKeyPolicy::KeepAll, cmp)
             }
         };
         let (win_s, _) = tree.peek_winner()?;
@@ -119,14 +119,14 @@ impl ZoneClusterPlanner {
 
     /// Pops the minimal transitive connected cluster of overlapping zones across `runs`.
     pub(crate) fn pop_connected_overlap_cluster<K: MergeKey>(
-        runs: &mut [RunState<K>],
+        runs: &mut [MergeRunCursor<K>],
         order: SortOrder,
     ) -> Vec<Option<Range<u64>>> {
         // Keep a tournament of lower endpoints. A newly exposed head can
         // extend the cluster, even if its run wasn't adjacent to the seed.
         let cmp = |a: &Endpoint<K>, b: &Endpoint<K>| a.compare(b, |a, b| a.cmp_lower(b, order));
         let heads = runs.iter().map(|run| run.lower(order)).collect();
-        let mut tree = LoserTree::new(heads, MergePolicy::KeepAll, cmp);
+        let mut tree = LoserTree::new(heads, DuplicateKeyPolicy::KeepAll, cmp);
         let mut ranges: Vec<Option<Range<u64>>> = vec![None; runs.len()];
         let mut upper: Option<Endpoint<K>> = None;
         while let Some((source, lower)) = tree.peek_winner() {

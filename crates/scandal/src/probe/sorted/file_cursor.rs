@@ -9,11 +9,12 @@ use crate::kernel::key_span::Endpoint;
 use crate::kernel::{KeyRun, ProbeKey, SortOrder, ZoneGallop, ZoneKeySpan};
 use crate::plan::{Plan, RowSet, RowSpan};
 
-/// Persistent cursor tracking the current zone index and global `seek_hint` across `SortedProbe` steps.
+/// Physical position within a sorted run.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileCursor {
     pub zone_idx: usize,
-    pub seek_hint: u64,
+    /// Advisory row position in file coordinates, before filtering or deletion.
+    pub seek_row_hint: u64,
 }
 
 impl FileCursor {
@@ -22,16 +23,16 @@ impl FileCursor {
     pub const fn new() -> Self {
         Self {
             zone_idx: 0,
-            seek_hint: 0,
+            seek_row_hint: 0,
         }
     }
 }
 
 /// One addressable sorted chunk/zone within a `Plan`, paired with optional `[min..=max]` bounds
-/// and any preloaded `Plan::Deleted` mask restricted to local `0..(row_range.end - row_range.start)`.
+/// and any preloaded `Plan::Deleted` mask restricted to local `0..(file_row_range.end - file_row_range.start)`.
 #[derive(Clone, Debug)]
 pub struct SortedChunkPlan<K> {
-    pub row_range: Range<u64>,
+    pub file_row_range: Range<u64>,
     pub plan: Arc<Plan>,
     pub span: Option<ZoneKeySpan<K>>,
     pub preloaded_deleted: RowSet,
@@ -52,7 +53,7 @@ pub struct SortedFileState<K> {
 }
 
 impl<K: ProbeKey> SortedFileState<K> {
-    /// Decomposes `plan` into sorted chunk plans, attaching optional `(row_range, ZoneKeySpan<K>)`s.
+    /// Decomposes `plan` into sorted chunk plans, attaching optional `(file_row_range, ZoneKeySpan<K>)`s.
     pub(crate) fn from_plan(
         plan: &Arc<Plan>,
         zone_spans: Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>,
@@ -94,26 +95,26 @@ impl<K: ProbeKey> SortedFileState<K> {
         for chunk in &mut self.chunks {
             chunk.span = None;
             while let Some((range, _)) = remaining.first()
-                && range.end <= chunk.row_range.start
+                && range.end <= chunk.file_row_range.start
             {
                 remaining = &remaining[1..];
             }
             let Some((first, bound)) = remaining.first() else {
                 continue;
             };
-            if first.start > chunk.row_range.start {
+            if first.start > chunk.file_row_range.start {
                 continue;
             }
             let mut covered = first.end;
             let mut span = bound.clone();
             for (range, next) in &remaining[1..] {
-                if covered >= chunk.row_range.end || range.start != covered {
+                if covered >= chunk.file_row_range.end || range.start != covered {
                     break;
                 }
                 span.extend(next, order);
                 covered = range.end;
             }
-            if covered < chunk.row_range.end {
+            if covered < chunk.file_row_range.end {
                 continue;
             }
             if let Some(null) = &self.null_prefix
@@ -189,9 +190,9 @@ impl<K: ProbeKey> SortedFileState<K> {
     /// locate that cut in the presence of sparse rows or several chunks.
     pub(super) fn record_matches(&mut self, chunk_idx: usize, rows: &RowSet) {
         if let Some(matched) = rows.bounds() {
-            let chunk = &self.chunks[chunk_idx].row_range;
+            let chunk = &self.chunks[chunk_idx].file_row_range;
             let end = chunk.start + matched.end;
-            self.cursor.seek_hint = self.cursor.seek_hint.max(end);
+            self.cursor.seek_row_hint = self.cursor.seek_row_hint.max(end);
             // KeyRunEncoder holds back a split run. All later waves
             // therefore start strictly after this key, even at a batch cut.
             let next = chunk_idx + usize::from(end == chunk.end);
@@ -217,8 +218,8 @@ impl<K: ProbeKey> SortedFileState<K> {
         let zone_start = self
             .chunks
             .get(self.cursor.zone_idx)
-            .map_or(self.total_rows, |c| c.row_range.start);
-        self.cursor.seek_hint = self.cursor.seek_hint.max(zone_start);
+            .map_or(self.total_rows, |c| c.file_row_range.start);
+        self.cursor.seek_row_hint = self.cursor.seek_row_hint.max(zone_start);
         per_chunk
     }
 }
@@ -274,7 +275,7 @@ fn flatten_sorted_chunks<K>(
                 RowSet::from_range(0..file_span.row_count()).difference(&rows)
             });
             out.push(SortedChunkPlan {
-                row_range: file_span.rows(),
+                file_row_range: file_span.rows(),
                 plan: Arc::clone(plan),
                 span: None,
                 preloaded_deleted,

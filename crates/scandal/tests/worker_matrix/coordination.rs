@@ -9,15 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use scandal::ScanRequest;
 use scandal::Waiter;
 use scandal::budget::{HostMemoryAccountant, SegmentBudget};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
     ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use scandal::plan::{Chunking, Plan};
-use scandal::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;

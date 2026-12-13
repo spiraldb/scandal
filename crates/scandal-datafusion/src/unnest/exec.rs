@@ -28,7 +28,7 @@ use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_physical_expr_common::physical_expr::is_volatile;
-use scandal::ScanRequest;
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{Emit, FieldId, FieldPath, UnnestNullHandling, UnnestSpec};
 use vortex_array::dtype::DType;
 use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};

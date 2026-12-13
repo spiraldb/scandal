@@ -251,14 +251,14 @@ impl PartitionRun {
             window.tail.end,
             self.cursor.granularity(),
         );
-        Some(self.split(tail).rank_window(
+        Some(self.with_cursor(tail).rank_window(
             priority,
             window.zone_ranking.clone(),
             WindowStage::Successor,
         ))
     }
 
-    pub(super) fn split(&self, cursor: Cursor) -> Self {
+    pub(super) fn with_cursor(&self, cursor: Cursor) -> Self {
         Self {
             window: None,
             cursor,

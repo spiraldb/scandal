@@ -1,6 +1,6 @@
 //! Wave 4 Phase-2/3 Multi-Driver & Iceberg v3 Puffin DV Benchmark Suite (`drivers_bench`):
 //!
-//! 1. **Driver 2 `SemiJoin` vs Full `Scan`** (`lineitem_sf1_sorted`, `6,000,000` rows sorted by `l_orderkey`)
+//! 1. **Driver 2 `SortedProbe` vs Full `Scan`** (`lineitem_sf1_sorted`, `6,000,000` rows sorted by `l_orderkey`)
 //!    across BOTH **Vortex** and **Parquet** at `0.01%` (`600`), `0.1%` (`6,000`), `1%` (`60,000`),
 //!    and `10%` (`600,000`) probe keys on `nvme` (`1T` / `8T`) and `s3_50ms` (`8T`).
 //! 2. **Driver 3 `Merge` (LSM Compaction)** over **8 sorted Vortex SST runs** (`1,048,576` rows,
@@ -45,17 +45,18 @@ use roaring::RoaringTreemap;
 use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanHint};
 use scandal::host::HostIoDriver;
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
-use scandal::merge::{CombineMode, Merge, MergeProgress};
+use scandal::operator::merge::{Merge, MergeProgress, PayloadCombineMode};
+use scandal::operator::probe::SortedProbeOrderMode;
+use scandal::operator::probe::{SortedProbe, SortedProbeProgress};
 use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{col, gt_eq, lit};
-use scandal::semi_join::SemiJoinOrderMode;
-use scandal::split::SplitProgress;
+use scandal::split::SplitterProgress;
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, DeleteSource, FieldId, IoCx, IoIntent, IoLimits, IoRequest,
-    IoScheduler, LoserTree, MergeOutput, MergePolicy, ObjectId, ObjectIdentity, ObjectSpec,
-    OrderMode, Plan, Priority, ProbeProgress, ReadResult, RowSet, Scan, SemiJoin, SortOrder,
-    WorkerProgress, ZoneKeySpan,
+    ByteRead, CoalesceConfig, ColMask, DeleteSource, DuplicateKeyPolicy, FieldId, IoCx, IoIntent,
+    IoLimits, IoRequest, IoScheduler, KeyMergeResult, LoserTree, ObjectId, ObjectIdentity,
+    ObjectSpec, Plan, Priority, ReadResult, RowSet, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::open::full_request;
 use scandal_bench::{DatasetGen, DatasetKind, ThrottledMetrics, ThrottledObjectStore};
@@ -63,7 +64,7 @@ use scandal_iceberg::{PosDeleteSource, PuffinDv};
 use scandal_parquet::{ParquetFile, ParquetSession, ParquetStatsExtractor};
 use scandal_tokio::ObjectStoreDriver;
 use scandal_vortex::{
-    VortexFileNode, VortexLazyTableFile, VortexMergeExt, VortexRun, VortexSemiJoinZones,
+    VortexFileNode, VortexKeySpans, VortexLazyTableFile, VortexMergeExt, VortexRun,
 };
 use vortex::VortexSessionDefault;
 use vortex_array::VortexSessionExecute;
@@ -143,7 +144,7 @@ fn main() -> BenchResult {
     let run_ice = only.as_deref().is_none_or(|s| s == "iceberg");
 
     if run_sj {
-        run_semi_join_suite(&rt, &cache_dir, &vx_session, &pq_session, &local, iters)?;
+        run_sorted_probe_suite(&rt, &cache_dir, &vx_session, &pq_session, &local, iters)?;
     }
     if run_merge {
         run_merge_lsm_suite(&rt, &cache_dir, &vx_session, &local, iters)?;
@@ -156,7 +157,7 @@ fn main() -> BenchResult {
 }
 
 // ============================================================================
-// Track A.1: Driver 2 `SemiJoin` vs Full `Scan` (`6M` Rows Sorted by `l_orderkey`)
+// Track A.1: Driver 2 `SortedProbe` vs Full `Scan` (`6M` Rows Sorted by `l_orderkey`)
 // ============================================================================
 
 struct ProbeQuery {
@@ -318,7 +319,7 @@ fn ensure_sorted_lineitem_sf1(
     Ok((pq_path, vx_path))
 }
 
-fn run_semi_join_suite(
+fn run_sorted_probe_suite(
     rt: &tokio::runtime::Runtime,
     cache_dir: &Path,
     vx_session: &VortexSession,
@@ -327,7 +328,7 @@ fn run_semi_join_suite(
     iters: usize,
 ) -> BenchResult {
     println!(
-        "\n=== Wave 4 Suite 1: Driver 2 `SemiJoin` vs Full `Scan` (`lineitem_sf1`, 6,000,000 Sorted Rows) ==="
+        "\n=== Wave 4 Suite 1: Driver 2 `SortedProbe` vs Full `Scan` (`lineitem_sf1`, 6,000,000 Sorted Rows) ==="
     );
     let (pq_path, vx_path) = ensure_sorted_lineitem_sf1(cache_dir, vx_session)?;
     let abs_pq = std::fs::canonicalize(&pq_path)?;
@@ -353,7 +354,7 @@ fn run_semi_join_suite(
     );
     println!("{}", "-".repeat(98));
 
-    // 1. Vortex Full Scan baselines (`nvme 1T`, `nvme 8T`, `s3_50ms 8T`) + SemiJoin sweep
+    // 1. Vortex Full Scan baselines (`nvme 1T`, `nvme 8T`, `s3_50ms 8T`) + SortedProbe sweep
     for &(mode_lbl, workers, is_cloud) in &[
         ("nvme_1T", 1usize, false),
         ("nvme_8T", 8usize, false),
@@ -405,7 +406,7 @@ fn run_semi_join_suite(
                 Some(t) => Arc::clone(t) as Arc<dyn ObjectStore>,
                 None => Arc::clone(local),
             };
-            let (ms, skipped, total_z, tm) = rt.block_on(bench_semi_join_vortex(
+            let (ms, skipped, total_z, tm) = rt.block_on(bench_sorted_probe_vortex(
                 vx_session,
                 store,
                 th.as_ref(),
@@ -437,7 +438,7 @@ fn run_semi_join_suite(
 
     println!("{}", "-".repeat(98));
 
-    // 2. Parquet Full Scan baselines (`nvme 1T`, `nvme 8T`, `s3_50ms 8T`) + SemiJoin sweep
+    // 2. Parquet Full Scan baselines (`nvme 1T`, `nvme 8T`, `s3_50ms 8T`) + SortedProbe sweep
     for &(mode_lbl, workers, is_cloud) in &[
         ("nvme_1T", 1usize, false),
         ("nvme_8T", 8usize, false),
@@ -489,7 +490,7 @@ fn run_semi_join_suite(
                 Some(t) => Arc::clone(t) as Arc<dyn ObjectStore>,
                 None => Arc::clone(local),
             };
-            let (ms, skipped, total_p, tm) = rt.block_on(bench_semi_join_parquet(
+            let (ms, skipped, total_p, tm) = rt.block_on(bench_sorted_probe_parquet(
                 pq_session,
                 store,
                 th.as_ref(),
@@ -523,7 +524,7 @@ fn run_semi_join_suite(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn bench_semi_join_vortex(
+async fn bench_sorted_probe_vortex(
     session: &VortexSession,
     store: Arc<dyn ObjectStore>,
     throttled: Option<&Arc<ThrottledObjectStore>>,
@@ -595,7 +596,7 @@ async fn bench_semi_join_vortex(
             .await?;
 
             let mut z_sess = scope.session();
-            let spans_opt = if let Some(meta_fetch) = VortexSemiJoinZones::start_load(
+            let spans_opt = if let Some(pending_zone_read) = VortexKeySpans::start_load(
                 &footer,
                 FieldId(0),
                 obj_id,
@@ -603,7 +604,7 @@ async fn bench_semi_join_vortex(
                 &mut IoCx::new(&scope, &mut z_sess),
             )? {
                 let handle = loop {
-                    match meta_fetch.batch.poll() {
+                    match pending_zone_read.batch.poll() {
                         ReadBatchStep::Ready(res) => {
                             let mut hs = res.map_err(|e| format!("{e}"))?;
                             break hs.pop().ok_or("missing zone meta handle")?;
@@ -623,7 +624,7 @@ async fn bench_semi_join_vortex(
                         }
                     }
                 };
-                VortexSemiJoinZones::decode_spans::<i64>(&meta_fetch, handle, order)?
+                VortexKeySpans::decode_spans::<i64>(&pending_zone_read, handle, order)?
             } else {
                 None
             };
@@ -632,26 +633,26 @@ async fn bench_semi_join_vortex(
 
         let arrow_field = build_arrow_target_field_fast(session, &dtype, cols)?;
         let shards = split_key_shards(&query.keys, num_workers);
-        let mut sjs: Vec<SemiJoin<i64>> = Vec::with_capacity(shards.len());
+        let mut sorted_probes: Vec<SortedProbe<i64>> = Vec::with_capacity(shards.len());
         for shard_keys in shards {
-            let mut sj = SemiJoin::open(
+            let mut sorted_probe = SortedProbe::open(
                 Arc::clone(&plan),
                 FieldId(0),
                 proj_mask.clone(),
                 order,
-                SemiJoinOrderMode::Unordered,
+                SortedProbeOrderMode::Unordered,
                 Arc::clone(&scheduler),
             );
             if let Some(ref sp) = zone_spans {
-                sj = sj.with_zone_spans(sp.clone());
+                sorted_probe = sorted_probe.with_zone_spans(sp.clone());
             }
-            sj.push_keys(shard_keys)?;
-            sj.finish_keys();
-            sjs.push(sj);
+            sorted_probe.push_input(shard_keys)?;
+            sorted_probe.finish_input();
+            sorted_probes.push(sorted_probe);
         }
 
-        let (matched_rows, key_sum, probed_zones, total_zones) = drive_parallel_semi_joins(
-            sjs,
+        let (matched_rows, key_sum, probed_zones, total_zones) = drive_parallel_sorted_probes(
+            sorted_probes,
             &scheduler,
             &store,
             path,
@@ -665,7 +666,7 @@ async fn bench_semi_join_vortex(
 
         if matched_rows != query.expected_rows || key_sum != query.expected_key_sum {
             return Err(format!(
-                "Vortex SemiJoin parity failure on {}: rows={matched_rows} (exp {}), sum={key_sum} (exp {})",
+                "Vortex SortedProbe parity failure on {}: rows={matched_rows} (exp {}), sum={key_sum} (exp {})",
                 query.label, query.expected_rows, query.expected_key_sum
             )
             .into());
@@ -684,7 +685,7 @@ async fn bench_semi_join_vortex(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn bench_semi_join_parquet(
+async fn bench_sorted_probe_parquet(
     session: &VortexSession,
     store: Arc<dyn ObjectStore>,
     throttled: Option<&Arc<ThrottledObjectStore>>,
@@ -741,7 +742,7 @@ async fn bench_semi_join_parquet(
             let meta_fut = async {
                 let mut io_cx = IoCx::new(&scope, &mut sess);
                 let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
-                let spans = ParquetStatsExtractor::extract_semi_join_spans_for_row_groups::<i64>(
+                let spans = ParquetStatsExtractor::extract_sorted_probe_spans_for_row_groups::<i64>(
                     file.metadata(),
                     file.schema_map(),
                     FieldId(0),
@@ -778,24 +779,24 @@ async fn bench_semi_join_parquet(
         };
 
         let shards = split_key_shards(&query.keys, num_workers);
-        let mut sjs: Vec<SemiJoin<i64>> = Vec::with_capacity(shards.len());
+        let mut sorted_probes: Vec<SortedProbe<i64>> = Vec::with_capacity(shards.len());
         for shard_keys in shards {
-            let mut sj = SemiJoin::open(
+            let mut sorted_probe = SortedProbe::open(
                 Arc::clone(&plan),
                 FieldId(0),
                 proj_mask.clone(),
                 order,
-                SemiJoinOrderMode::Unordered,
+                SortedProbeOrderMode::Unordered,
                 Arc::clone(&scheduler),
             )
             .with_zone_spans(spans.clone());
-            sj.push_keys(shard_keys)?;
-            sj.finish_keys();
-            sjs.push(sj);
+            sorted_probe.push_input(shard_keys)?;
+            sorted_probe.finish_input();
+            sorted_probes.push(sorted_probe);
         }
 
-        let (matched_rows, key_sum, probed_pages, total_pages) = drive_parallel_semi_joins(
-            sjs,
+        let (matched_rows, key_sum, probed_pages, total_pages) = drive_parallel_sorted_probes(
+            sorted_probes,
             &scheduler,
             &store,
             path,
@@ -809,7 +810,7 @@ async fn bench_semi_join_parquet(
 
         if matched_rows != query.expected_rows || key_sum != query.expected_key_sum {
             return Err(format!(
-                "Parquet SemiJoin parity failure on {}: rows={matched_rows} (exp {}), sum={key_sum} (exp {})",
+                "Parquet SortedProbe parity failure on {}: rows={matched_rows} (exp {}), sum={key_sum} (exp {})",
                 query.label, query.expected_rows, query.expected_key_sum
             )
             .into());
@@ -837,8 +838,8 @@ fn split_key_shards(keys: &[i64], num_workers: usize) -> Vec<&[i64]> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn drive_parallel_semi_joins(
-    mut sjs: Vec<SemiJoin<i64>>,
+async fn drive_parallel_sorted_probes(
+    mut sorted_probes: Vec<SortedProbe<i64>>,
     scheduler: &Arc<IoScheduler>,
     store: &Arc<dyn ObjectStore>,
     location: &ObjPath,
@@ -847,12 +848,14 @@ async fn drive_parallel_semi_joins(
     vortex_arrow_field: Option<Arc<Field>>,
     is_cloud: bool,
 ) -> BenchResult<(usize, u128, usize, usize)> {
-    let total_zones = sjs.first().map_or(0, |sj| sj.stats().total_zones);
+    let total_zones = sorted_probes
+        .first()
+        .map_or(0, |sorted_probe| sorted_probe.stats().total_zones);
 
-    if !is_cloud && sjs.len() == 1 {
-        let mut sj = sjs.remove(0);
-        let (rows, sum, probed) = run_semi_join_worker_blocking(
-            &mut sj,
+    if !is_cloud && sorted_probes.len() == 1 {
+        let mut sorted_probe = sorted_probes.remove(0);
+        let (rows, sum, probed) = run_sorted_probe_worker_blocking(
+            &mut sorted_probe,
             scheduler,
             session,
             vortex_arrow_field.as_deref(),
@@ -862,16 +865,16 @@ async fn drive_parallel_semi_joins(
         return Ok((rows, sum, probed, total_zones));
     }
 
-    let mut handles = Vec::with_capacity(sjs.len());
-    for mut sj in sjs {
+    let mut handles = Vec::with_capacity(sorted_probes.len());
+    for mut sorted_probe in sorted_probes {
         let sched_w = Arc::clone(scheduler);
         let sess_w = session.clone();
         let field_w = vortex_arrow_field.clone();
         #[cfg(unix)]
         let fd_w = local_fd.clone();
         handles.push(tokio::task::spawn_blocking(move || {
-            run_semi_join_worker_blocking(
-                &mut sj,
+            run_sorted_probe_worker_blocking(
+                &mut sorted_probe,
                 &sched_w,
                 &sess_w,
                 field_w.as_deref(),
@@ -930,8 +933,8 @@ async fn drive_parallel_semi_joins(
     Ok((total_rows, total_sum, total_probed, total_zones))
 }
 
-fn run_semi_join_worker_blocking(
-    sj: &mut SemiJoin<i64>,
+fn run_sorted_probe_worker_blocking(
+    sorted_probe: &mut SortedProbe<i64>,
     scheduler: &Arc<IoScheduler>,
     session: &VortexSession,
     vortex_arrow_field: Option<&Field>,
@@ -946,8 +949,8 @@ fn run_semi_join_worker_blocking(
     let mut inline_reads = Vec::with_capacity(8);
 
     loop {
-        match sj.step()? {
-            ProbeProgress::Batch(arr) => {
+        match sorted_probe.step()? {
+            SortedProbeProgress::Batch(arr) => {
                 let arrow = match vortex_arrow_field {
                     Some(f) => arr.execute_arrow(Some(f), &mut exec_ctx)?,
                     None => arr.execute_arrow_with_options(None, &export_opts, &mut exec_ctx)?,
@@ -960,8 +963,13 @@ fn run_semi_join_worker_blocking(
                     }
                 }
             }
-            ProbeProgress::Yield | ProbeProgress::NeedKeys { .. } => {}
-            ProbeProgress::Blocked(waiter) => {
+            SortedProbeProgress::Yield => {}
+            SortedProbeProgress::NeedInput => {
+                return Err(vortex::error::vortex_err!(
+                    "requested more keys after finish_input"
+                ));
+            }
+            SortedProbeProgress::Blocked(waiter) => {
                 #[cfg(unix)]
                 if let Some((file, flen)) = local_fd {
                     inline_reads.clear();
@@ -979,10 +987,10 @@ fn run_semi_join_worker_blocking(
                     std::thread::park();
                 }
             }
-            ProbeProgress::Done => break,
+            SortedProbeProgress::Done => break,
         }
     }
-    Ok((rows, key_sum, sj.stats().zones_probed))
+    Ok((rows, key_sum, sorted_probe.stats().zones_probed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1369,9 +1377,17 @@ fn run_merge_lsm_suite(
 
     // 1. Naive decode-all 8-way k-merge baseline (`KeepAll` & `LastWriteWins`) on NVMe and S3 50ms:
     for &(store_lbl, is_cloud) in &[("nvme", false), ("s3_50ms", true)] {
-        for &(label, policy, exp_rows) in &[
-            ("naive_kmerge_keepall", MergePolicy::KeepAll, 1_048_576usize),
-            ("naive_kmerge_lww", MergePolicy::LastWriteWins, 761_856usize),
+        for &(label, duplicate_key_policy, exp_rows) in &[
+            (
+                "naive_kmerge_keepall",
+                DuplicateKeyPolicy::KeepAll,
+                1_048_576usize,
+            ),
+            (
+                "naive_kmerge_lww",
+                DuplicateKeyPolicy::LastWriteWins,
+                761_856usize,
+            ),
         ] {
             let th = is_cloud.then(|| {
                 Arc::new(ThrottledObjectStore::new(
@@ -1390,7 +1406,7 @@ fn run_merge_lsm_suite(
                 th.as_ref(),
                 &obj_paths,
                 total_sst_bytes,
-                policy,
+                duplicate_key_policy,
                 iters,
             ))?;
             if out_rows != exp_rows {
@@ -1406,12 +1422,24 @@ fn run_merge_lsm_suite(
 
     println!("{}", "-".repeat(98));
 
-    // 2. `scandal::Merge` (`KeepAll`, `LastWriteWins`, `Combine(SumNumeric)`) on NVMe and S3 50ms:
+    // 2. `scandal::operator::merge::Merge` (`KeepAll`, `LastWriteWins`, `Combine(SumNumeric)`) on NVMe and S3 50ms:
     for &(store_lbl, is_cloud) in &[("nvme", false), ("s3_50ms", true)] {
-        for &(label, policy, exp_rows) in &[
-            ("scandal_keepall", MergePolicy::KeepAll, 1_048_576usize),
-            ("scandal_lww", MergePolicy::LastWriteWins, 761_856usize),
-            ("scandal_combine_sum", MergePolicy::Combine, 761_856usize),
+        for &(label, duplicate_key_policy, exp_rows) in &[
+            (
+                "scandal_keepall",
+                DuplicateKeyPolicy::KeepAll,
+                1_048_576usize,
+            ),
+            (
+                "scandal_lww",
+                DuplicateKeyPolicy::LastWriteWins,
+                761_856usize,
+            ),
+            (
+                "scandal_combine_sum",
+                DuplicateKeyPolicy::Combine,
+                761_856usize,
+            ),
         ] {
             let th = is_cloud.then(|| {
                 Arc::new(ThrottledObjectStore::new(
@@ -1431,7 +1459,7 @@ fn run_merge_lsm_suite(
                 &abs_paths,
                 &obj_paths,
                 &sizes,
-                policy,
+                duplicate_key_policy,
                 is_cloud,
                 iters,
             ))?;
@@ -1459,7 +1487,7 @@ async fn bench_naive_vortex_kmerge(
     throttled: Option<&Arc<ThrottledObjectStore>>,
     obj_paths: &[ObjPath],
     total_sst_bytes: u64,
-    policy: MergePolicy,
+    duplicate_key_policy: DuplicateKeyPolicy,
     iters: usize,
 ) -> BenchResult<(f64, usize, u64, Option<ThrottledMetrics>)> {
     let mut samples = Vec::with_capacity(iters);
@@ -1506,7 +1534,7 @@ async fn bench_naive_vortex_kmerge(
                 decoded_runs[idx] = Some((keys, batch));
             }
         } else {
-            // On NVMe, run on 1 compaction worker (`1T`, matching single-compactor `scandal::Merge`).
+            // On NVMe, run on 1 compaction worker (`1T`, matching single-compactor `scandal::operator::merge::Merge`).
             for (idx, p) in obj_paths.iter().enumerate() {
                 let vf: VortexFile = session
                     .open_options()
@@ -1539,7 +1567,7 @@ async fn bench_naive_vortex_kmerge(
         let num_cols = run_batches[0].num_columns();
         let mut cursors = vec![0usize; key_vecs.len()];
         let heads: Vec<Option<i64>> = key_vecs.iter().map(|v| v.first().copied()).collect();
-        let mut tree = LoserTree::new(heads, policy, Ord::cmp);
+        let mut tree = LoserTree::new(heads, duplicate_key_policy, Ord::cmp);
         let mut indices: Vec<(usize, usize)> = Vec::with_capacity(ZONE_LEN);
         let mut out_rows = 0usize;
 
@@ -1565,16 +1593,16 @@ async fn bench_naive_vortex_kmerge(
                 Ord::cmp,
             );
             match step {
-                MergeOutput::Single { stream_idx, .. }
-                | MergeOutput::LastWrite { stream_idx, .. } => {
+                KeyMergeResult::Single { stream_idx, .. }
+                | KeyMergeResult::LastWrite { stream_idx, .. } => {
                     indices.push((stream_idx, cursors[stream_idx] - 1));
                 }
-                MergeOutput::Combined { streams, .. } => {
+                KeyMergeResult::Combined { streams, .. } => {
                     if let Some(&s0) = streams.first() {
                         indices.push((s0, cursors[s0] - 1));
                     }
                 }
-                MergeOutput::Done => break,
+                KeyMergeResult::Done => break,
             }
             if indices.len() >= ZONE_LEN {
                 out_rows += flush_chunk(&indices)?;
@@ -1603,7 +1631,7 @@ async fn bench_scandal_merge(
     abs_paths: &[PathBuf],
     obj_paths: &[ObjPath],
     sizes: &[u64],
-    policy: MergePolicy,
+    duplicate_key_policy: DuplicateKeyPolicy,
     is_cloud: bool,
     iters: usize,
 ) -> BenchResult<(f64, usize, usize, u64, Option<ThrottledMetrics>)> {
@@ -1717,10 +1745,10 @@ async fn bench_scandal_merge(
             FieldId(0),
             proj_cols.clone(),
             order,
-            policy,
+            duplicate_key_policy,
             Arc::clone(&scheduler),
         )?
-        .with_combine_mode(CombineMode::SumNumeric);
+        .with_payload_combine_mode(PayloadCombineMode::SumNumeric);
 
         let mut exec_ctx = session.create_execution_ctx();
         if let Some(rows) = parse_arg_val("--merge-window-rows") {
@@ -1730,10 +1758,12 @@ async fn bench_scandal_merge(
         let mut passthrough_rows = 0usize;
         let mut batch_rows = 0usize;
         loop {
-            match merge.step_io()? {
-                MergeProgress::PassthroughZone { row_range, .. } => {
+            match merge.step()? {
+                MergeProgress::PassthroughZone {
+                    source_row_range, ..
+                } => {
                     passthrough_rows +=
-                        usize::try_from(row_range.end - row_range.start).unwrap_or(0);
+                        usize::try_from(source_row_range.end - source_row_range.start).unwrap_or(0);
                 }
                 MergeProgress::Batch(arr) => {
                     let arrow = arr.execute_arrow(Some(arrow_field.as_ref()), &mut exec_ctx)?;
@@ -1763,7 +1793,7 @@ async fn bench_scandal_merge(
         let tm = throttled.map(|t| t.metrics());
         if iter > 0 {
             eprintln!(
-                "merge sample {iter} {policy:?} simulated={is_cloud} first_batch_ms={first_batch_ms:?} key_pages={} peak_buffered_rows={} windows={}",
+                "merge sample {iter} {duplicate_key_policy:?} simulated={is_cloud} first_batch_ms={first_batch_ms:?} key_pages={} peak_buffered_rows={} windows={}",
                 st.key_pages, st.peak_buffered_rows, st.merged_windows
             );
             samples.push((
@@ -2300,8 +2330,8 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         let empty_fds: Vec<(ObjectId, Arc<File>, u64)> = Vec::new();
         let splits = loop {
             match splitter.step()? {
-                SplitProgress::Done(s) => break s,
-                SplitProgress::Blocked(_) => {
+                SplitterProgress::Done(s) => break s,
+                SplitterProgress::Blocked(_) => {
                     pump_multi_object_scheduler(
                         &scheduler,
                         &store,

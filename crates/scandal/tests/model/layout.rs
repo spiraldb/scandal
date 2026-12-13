@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal::ScanRequest;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{ScanProgram, ZoneStats};
 use scandal::io::{
@@ -15,12 +14,13 @@ use scandal::io::{
     ObjectSpec, Priority, ReadTarget,
 };
 use scandal::kernel::LateMaterializationMode;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanOptions};
 use scandal::plan::{
     BoundExpression, ColMask, DeleteSource, EvalCx, Expression, FieldId, FieldMask, FieldMaskOps,
     FieldTable, LeafNode, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSource, and, col,
     gt_eq, is_null, lit, lt, or,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions};
 use scandal::split::ResolvedDeleteSource;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};

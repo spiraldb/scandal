@@ -15,7 +15,9 @@ use crate::io::{
 use crate::kernel::SortOrder;
 use crate::plan::{ColMask, EvalCx, FieldId, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
 use crate::probe::ProbeCache;
-use crate::probe::random::{KeySchema, PointProbeProgress, Probe, ProbeWave, RowAddress};
+use crate::probe::random::{
+    KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave, RowAddress,
+};
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::{ResolvedDeleteSource, WindowedPlan};
 
@@ -106,15 +108,15 @@ fn paged_struct(io: &IoScheduler) -> Arc<Plan> {
     })
 }
 
-fn assert_middle_read(mut probe: Probe, io: &IoScheduler, index: u32) -> VortexResult<()> {
-    probe.finish();
-    assert!(matches!(probe.step()?, PointProbeProgress::Blocked(_)));
+fn assert_middle_read(mut probe: RandomProbe, io: &IoScheduler, index: u32) -> VortexResult<()> {
+    probe.finish_input();
+    assert!(matches!(probe.step()?, RandomProbeProgress::Blocked(_)));
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(2, &mut reads), 1);
     assert_eq!(reads[0].read, ByteRead::range(1, 1));
     let buffer = BufferHandle::new_host(ByteBuffer::full(1, 1));
     io.complete(reads[0].id, Ok(ReadResult::new(buffer, None)));
-    let PointProbeProgress::Batch(batch) = probe.step()? else {
+    let RandomProbeProgress::Batch(batch) = probe.step()? else {
         panic!("expected the middle row after one read");
     };
     assert_eq!(batch.request_indices, [index]);
@@ -135,18 +137,18 @@ fn deleted_keys_leave_too_few_pages_for_whole_leaf_search() -> VortexResult<()> 
         data: paged_struct(&io),
         deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![0, 2]))),
     });
-    let mut probe = Probe::open(plan, ColMask::all(), Arc::clone(&io)).with_key_schema(
+    let mut probe = RandomProbe::open(plan, ColMask::all(), Arc::clone(&io)).with_key_schema(
         KeySchema::sorted_primary(FieldId(0), SortOrder::ascending_sql()),
     );
-    probe.push_wave(ProbeWave::from_scalar_keys([10_i64, 20, 30]))?;
+    probe.push_input(RandomProbeWave::from_scalar_keys([10_i64, 20, 30]))?;
     assert_middle_read(probe, &io, 1)
 }
 
 #[test]
 fn matching_edge_reads_do_not_predict_middle_row_reads() -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let mut probe = Probe::open(paged_struct(&io), ColMask::all(), Arc::clone(&io));
-    probe.push_wave(ProbeWave::from_row_ids(vec![RowAddress::global(1)]))?;
+    let mut probe = RandomProbe::open(paged_struct(&io), ColMask::all(), Arc::clone(&io));
+    probe.push_input(RandomProbeWave::from_row_ids(vec![RowAddress::global(1)]))?;
     assert_middle_read(probe, &io, 0)
 }
 
@@ -154,10 +156,10 @@ fn matching_edge_reads_do_not_predict_middle_row_reads() -> VortexResult<()> {
 fn a_complete_window_can_still_lack_pages_for_the_inner_search() -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let plan = WindowedPlan::slice(&paged_struct(&io), 1..2)?;
-    let mut probe = Probe::open(plan, ColMask::all(), io.clone()).with_key_schema(
+    let mut probe = RandomProbe::open(plan, ColMask::all(), io.clone()).with_key_schema(
         KeySchema::sorted_primary(FieldId(0), SortOrder::ascending_sql()),
     );
-    probe.push_wave(ProbeWave::from_scalar_keys([10_i64, 20, 30]))?;
+    probe.push_input(RandomProbeWave::from_scalar_keys([10_i64, 20, 30]))?;
     assert_middle_read(probe, &io, 1)
 }
 
@@ -165,7 +167,7 @@ fn a_complete_window_can_still_lack_pages_for_the_inner_search() -> VortexResult
 fn only_the_probe_cache_can_keep_bytes_across_waves() -> VortexResult<()> {
     for capacity in [0, 4096] {
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let mut probe = Probe::open_files_with_cache(
+        let mut probe = RandomProbe::open_files_with_cache(
             vec![paged_struct(&io)],
             ColMask::all(),
             None,
@@ -173,10 +175,10 @@ fn only_the_probe_cache_can_keep_bytes_across_waves() -> VortexResult<()> {
             ProbeCache::new(&io, capacity, 0),
         );
         for wave in 0..2 {
-            probe.push_wave(ProbeWave::from_row_ids(vec![RowAddress::global(1)]))?;
+            probe.push_input(RandomProbeWave::from_row_ids(vec![RowAddress::global(1)]))?;
             if wave == 0 || capacity == 0 {
                 assert!(
-                    matches!(probe.step()?, PointProbeProgress::Blocked(_)),
+                    matches!(probe.step()?, RandomProbeProgress::Blocked(_)),
                     "unexpected reuse in wave {wave} with capacity {capacity}"
                 );
                 let mut reads = Vec::new();
@@ -184,7 +186,7 @@ fn only_the_probe_cache_can_keep_bytes_across_waves() -> VortexResult<()> {
                 let buffer = BufferHandle::new_host(ByteBuffer::full(1, 1));
                 io.complete(reads[0].id, Ok(ReadResult::new(buffer, None)));
             }
-            assert!(matches!(probe.step()?, PointProbeProgress::Batch(_)));
+            assert!(matches!(probe.step()?, RandomProbeProgress::Batch(_)));
         }
     }
     Ok(())

@@ -3,10 +3,10 @@
 //! Galloping past zones only needs valid bounds, so the questions are [`ValueBound`]s rather
 //! than exact `Min`/`Max`: truncated string statistics and widened float zeros still answer.
 
-mod fetch;
+mod read_plan;
 
-pub use fetch::KeySpanFetch;
-pub(crate) use fetch::KeySpanWave;
+pub use read_plan::KeySpanReadPlan;
+pub(crate) use read_plan::PendingKeySpanReads;
 
 use std::ops::Range;
 

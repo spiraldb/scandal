@@ -87,7 +87,7 @@ impl ScandalArrowStream {
 
     /// Samples scan admission and shared scheduler demand for diagnostics.
     #[must_use]
-    pub fn admission(&self) -> scandal::scan::ScanAdmission {
+    pub fn admission(&self) -> scandal::operator::scan::ScanAdmission {
         self.inner.admission()
     }
 

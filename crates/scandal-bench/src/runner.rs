@@ -10,7 +10,7 @@ use futures::future::{Either, select};
 use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
-use scandal::{Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, WorkerProgress};
 use vortex::buffer::ByteBuffer;
 use vortex::error::{VortexResult, vortex_err};
 use vortex_array::buffer::BufferHandle;

@@ -320,7 +320,7 @@ mod tests {
         run.subtree_context.resources.file_permit =
             frontier.try_acquire_file_permit(true, false).unwrap();
         let run = run.bind_subtree(None);
-        let stolen = run.split(run.cursor.try_split().unwrap());
+        let stolen = run.with_cursor(run.cursor.try_bisect().unwrap());
         let claim = |r: &PartitionRun| {
             let ordinal = r.cursor.claim_next().unwrap();
             r.child_context(r.physical_index(ordinal), r.row_placement())

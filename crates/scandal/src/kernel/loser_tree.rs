@@ -1,6 +1,6 @@
 //! Key-only $K$-way tournament `LoserTree` for Driver 3 (`Merge`: LSM compaction / MoR).
 //!
-//! Resolves `MergePolicy::{KeepAll, LastWriteWins, Combine}` in $O(\log K)$ comparisons per item
+//! Resolves `DuplicateKeyPolicy::{KeepAll, LastWriteWins, Combine}` in $O(\log K)$ comparisons per item
 //! and detects zero-decode disjoint passthrough opportunities (`PassthroughZone`) when the current
 //! winning stream has no key overlap with the runner-up stream!
 
@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 /// with higher `stream_idx` representing newer writes in `LastWriteWins`).
 /// `LastWriteWins` and `Combine` require keys to be unique within each input run.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum MergePolicy {
+pub enum DuplicateKeyPolicy {
     /// Emit every row from every stream in `(key, stream_idx)` stable order.
     KeepAll,
     /// For equal keys across streams, emit ONLY the newest stream's entry (highest `stream_idx`)
@@ -23,9 +23,9 @@ pub enum MergePolicy {
     Combine,
 }
 
-/// Output step produced by `LoserTree` under its configured `MergePolicy`.
+/// Output step produced by `LoserTree` under its configured `DuplicateKeyPolicy`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MergeOutput<K> {
+pub enum KeyMergeResult<K> {
     /// Single winning `(stream_idx, key)` (`KeepAll` or uncontested key).
     Single { stream_idx: usize, key: K },
     /// Newest `(stream_idx, key)` won while `superseded_count` older duplicates were skipped.
@@ -57,7 +57,7 @@ pub struct LoserTree<K> {
     /// `u32::MAX` denotes an exhausted sentinel stream (loses to every live stream).
     tree: Vec<u32>,
     keys: Vec<Option<K>>,
-    policy: MergePolicy,
+    duplicate_key_policy: DuplicateKeyPolicy,
 }
 
 impl<K: Clone> LoserTree<K> {
@@ -65,7 +65,11 @@ impl<K: Clone> LoserTree<K> {
 
     /// Builds a `LoserTree` from initial stream head keys (`None` = already empty stream).
     #[must_use]
-    pub fn new<F>(initial_keys: Vec<Option<K>>, policy: MergePolicy, mut cmp: F) -> Self
+    pub fn new<F>(
+        initial_keys: Vec<Option<K>>,
+        duplicate_key_policy: DuplicateKeyPolicy,
+        mut cmp: F,
+    ) -> Self
     where
         F: FnMut(&K, &K) -> Ordering,
     {
@@ -76,7 +80,7 @@ impl<K: Clone> LoserTree<K> {
             capacity,
             tree: vec![Self::SENTINEL; capacity],
             keys: initial_keys,
-            policy,
+            duplicate_key_policy,
         };
         lt.rebuild(&mut cmp);
         lt
@@ -89,11 +93,11 @@ impl<K: Clone> LoserTree<K> {
         self.num_streams
     }
 
-    /// Returns the active `MergePolicy`.
+    /// Returns the active `DuplicateKeyPolicy`.
     #[must_use]
     #[inline]
-    pub const fn policy(&self) -> MergePolicy {
-        self.policy
+    pub const fn duplicate_key_policy(&self) -> DuplicateKeyPolicy {
+        self.duplicate_key_policy
     }
 
     /// Returns `true` when all $K$ streams are exhausted.
@@ -136,8 +140,14 @@ impl<K: Clone> LoserTree<K> {
                     best = match best {
                         None => Some((l_idx, l_key)),
                         Some((b_idx, b_key)) => {
-                            if Self::stream_wins(l_idx, l_key, b_idx, b_key, self.policy, &mut cmp)
-                            {
+                            if Self::stream_wins(
+                                l_idx,
+                                l_key,
+                                b_idx,
+                                b_key,
+                                self.duplicate_key_policy,
+                                &mut cmp,
+                            ) {
                                 Some((l_idx, l_key))
                             } else {
                                 Some((b_idx, b_key))
@@ -169,29 +179,29 @@ impl<K: Clone> LoserTree<K> {
         }
     }
 
-    /// Steps the tournament according to `self.policy`, pulling replacement keys via
+    /// Steps the tournament according to `self.duplicate_key_policy`, pulling replacement keys via
     /// `next_key(stream_idx)` ONLY for streams whose head key was consumed.
-    pub fn next_step<N, F>(&mut self, mut next_key: N, mut cmp: F) -> MergeOutput<K>
+    pub fn next_step<N, F>(&mut self, mut next_key: N, mut cmp: F) -> KeyMergeResult<K>
     where
         N: FnMut(usize) -> Option<K>,
         F: FnMut(&K, &K) -> Ordering,
     {
         if self.is_exhausted() {
-            return MergeOutput::Done;
+            return KeyMergeResult::Done;
         }
         let win = self.tree[0] as usize;
         let Some(win_key) = self.keys[win].take() else {
-            return MergeOutput::Done;
+            return KeyMergeResult::Done;
         };
         self.keys[win] = next_key(win);
         self.replay_from(win, &mut cmp);
 
-        match self.policy {
-            MergePolicy::KeepAll => MergeOutput::Single {
+        match self.duplicate_key_policy {
+            DuplicateKeyPolicy::KeepAll => KeyMergeResult::Single {
                 stream_idx: win,
                 key: win_key,
             },
-            MergePolicy::LastWriteWins => {
+            DuplicateKeyPolicy::LastWriteWins => {
                 // Under `LastWriteWins`, `stream_wins` breaks ties in favor of HIGHER `stream_idx`
                 // (newest run wins first!), so any remaining streams currently equal to `win_key`
                 // are older versions (or same-stream duplicates) that must be skipped!
@@ -210,13 +220,13 @@ impl<K: Clone> LoserTree<K> {
                     self.replay_from(next_s, &mut cmp);
                     superseded_count += 1;
                 }
-                MergeOutput::LastWrite {
+                KeyMergeResult::LastWrite {
                     stream_idx: win,
                     key: win_key,
                     superseded_count,
                 }
             }
-            MergePolicy::Combine => {
+            DuplicateKeyPolicy::Combine => {
                 // Under `Combine`, `stream_wins` breaks ties by LOWER `stream_idx` (oldest first),
                 // so draining equal keys yields ascending `stream_idx`s cleanly!
                 let mut streams: SmallVec<[usize; 4]> = SmallVec::new();
@@ -233,7 +243,7 @@ impl<K: Clone> LoserTree<K> {
                     self.replay_from(next_s, &mut cmp);
                     streams.push(next_s);
                 }
-                MergeOutput::Combined {
+                KeyMergeResult::Combined {
                     key: win_key,
                     streams,
                 }
@@ -311,7 +321,14 @@ impl<K: Clone> LoserTree<K> {
                     (None, _) => (b, a),
                     (_, None) => (a, b),
                     (Some(ka), Some(kb)) => {
-                        if Self::stream_wins(a_usize, ka, b_usize, kb, self.policy, cmp) {
+                        if Self::stream_wins(
+                            a_usize,
+                            ka,
+                            b_usize,
+                            kb,
+                            self.duplicate_key_policy,
+                            cmp,
+                        ) {
                             (a, b)
                         } else {
                             (b, a)
@@ -328,7 +345,7 @@ impl<K: Clone> LoserTree<K> {
         a_key: &K,
         b_idx: usize,
         b_key: &K,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         cmp: &mut F,
     ) -> bool
     where
@@ -337,11 +354,11 @@ impl<K: Clone> LoserTree<K> {
         match cmp(a_key, b_key) {
             Ordering::Less => true,
             Ordering::Greater => false,
-            Ordering::Equal => match policy {
+            Ordering::Equal => match duplicate_key_policy {
                 // Newest stream (higher `stream_idx`) wins ties first under `LastWriteWins`!
-                MergePolicy::LastWriteWins => a_idx > b_idx,
+                DuplicateKeyPolicy::LastWriteWins => a_idx > b_idx,
                 // Oldest stream (lower `stream_idx`) wins ties first under `KeepAll` & `Combine`!
-                MergePolicy::KeepAll | MergePolicy::Combine => a_idx < b_idx,
+                DuplicateKeyPolicy::KeepAll | DuplicateKeyPolicy::Combine => a_idx < b_idx,
             },
         }
     }
@@ -351,7 +368,10 @@ impl<K: Clone> LoserTree<K> {
 mod tests {
     use super::*;
 
-    fn run_streams(streams: &[Vec<i64>], policy: MergePolicy) -> Vec<MergeOutput<i64>> {
+    fn run_streams(
+        streams: &[Vec<i64>],
+        duplicate_key_policy: DuplicateKeyPolicy,
+    ) -> Vec<KeyMergeResult<i64>> {
         let mut cursors: Vec<usize> = vec![0; streams.len()];
         let init: Vec<Option<i64>> = streams
             .iter()
@@ -363,7 +383,7 @@ mod tests {
             })
             .collect();
 
-        let mut tree = LoserTree::new(init, policy, i64::cmp);
+        let mut tree = LoserTree::new(init, duplicate_key_policy, i64::cmp);
         let mut out = Vec::new();
         loop {
             let step = tree.next_step(
@@ -378,7 +398,7 @@ mod tests {
                 },
                 i64::cmp,
             );
-            if step == MergeOutput::Done {
+            if step == KeyMergeResult::Done {
                 break;
             }
             out.push(step);
@@ -392,11 +412,11 @@ mod tests {
         let runs = vec![vec![1, 5, 10, 20], vec![2, 5, 15], vec![5, 20, 30, 40, 50]];
 
         // 1. KeepAll: 11 total items, ties ordered 0 -> 1 -> 2
-        let keep = run_streams(&runs, MergePolicy::KeepAll);
+        let keep = run_streams(&runs, DuplicateKeyPolicy::KeepAll);
         let keep_pairs: Vec<(usize, i64)> = keep
             .into_iter()
             .filter_map(|m| match m {
-                MergeOutput::Single { stream_idx, key } => Some((stream_idx, key)),
+                KeyMergeResult::Single { stream_idx, key } => Some((stream_idx, key)),
                 _ => None,
             })
             .collect();
@@ -419,51 +439,51 @@ mod tests {
         );
 
         // 2. LastWriteWins: key 5 won by stream 2 (superseding 2), key 20 won by stream 2 (superseding 1)
-        let lww = run_streams(&runs, MergePolicy::LastWriteWins);
+        let lww = run_streams(&runs, DuplicateKeyPolicy::LastWriteWins);
         assert_eq!(
             lww,
             vec![
-                MergeOutput::LastWrite {
+                KeyMergeResult::LastWrite {
                     stream_idx: 0,
                     key: 1,
                     superseded_count: 0
                 },
-                MergeOutput::LastWrite {
+                KeyMergeResult::LastWrite {
                     stream_idx: 1,
                     key: 2,
                     superseded_count: 0
                 },
-                MergeOutput::LastWrite {
+                KeyMergeResult::LastWrite {
                     stream_idx: 2,
                     key: 5,
                     superseded_count: 2
                 },
-                MergeOutput::LastWrite {
+                KeyMergeResult::LastWrite {
                     stream_idx: 0,
                     key: 10,
                     superseded_count: 0
                 },
-                MergeOutput::LastWrite {
+                KeyMergeResult::LastWrite {
                     stream_idx: 1,
                     key: 15,
                     superseded_count: 0
                 },
-                MergeOutput::LastWrite {
+                KeyMergeResult::LastWrite {
                     stream_idx: 2,
                     key: 20,
                     superseded_count: 1
                 },
-                MergeOutput::LastWrite {
+                KeyMergeResult::LastWrite {
                     stream_idx: 2,
                     key: 30,
                     superseded_count: 0
                 },
-                MergeOutput::LastWrite {
+                KeyMergeResult::LastWrite {
                     stream_idx: 2,
                     key: 40,
                     superseded_count: 0
                 },
-                MergeOutput::LastWrite {
+                KeyMergeResult::LastWrite {
                     stream_idx: 2,
                     key: 50,
                     superseded_count: 0
@@ -472,17 +492,17 @@ mod tests {
         );
 
         // 3. Combine: key 5 combines [0, 1, 2], key 20 combines [0, 2]
-        let comb = run_streams(&runs, MergePolicy::Combine);
+        let comb = run_streams(&runs, DuplicateKeyPolicy::Combine);
         assert_eq!(
             comb[2],
-            MergeOutput::Combined {
+            KeyMergeResult::Combined {
                 key: 5,
                 streams: SmallVec::from_slice(&[0, 1, 2]),
             }
         );
         assert_eq!(
             comb[5],
-            MergeOutput::Combined {
+            KeyMergeResult::Combined {
                 key: 20,
                 streams: SmallVec::from_slice(&[0, 2]),
             }
@@ -492,7 +512,7 @@ mod tests {
         // Stream 0 has [1..=8], stream 1 starts at 10, stream 2 starts at 25.
         let pt_tree = LoserTree::new(
             vec![Some(1i64), Some(10), Some(25)],
-            MergePolicy::LastWriteWins,
+            DuplicateKeyPolicy::LastWriteWins,
             i64::cmp,
         );
         assert_eq!(pt_tree.runner_up_key(i64::cmp), Some((1, &10)));

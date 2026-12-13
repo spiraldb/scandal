@@ -1,4 +1,4 @@
-//! Winning-row interleave and `CombineMode` folding across $K$ sorted runs (`Merge`).
+//! Winning-row interleave and `PayloadCombineMode` folding across $K$ sorted runs (`Merge`).
 
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ use vortex_buffer::{Alignment, BitBuffer, BitBufferMut, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
-use super::state::CombineMode;
+use super::state::PayloadCombineMode;
 
 const COMBINED_TAG: u64 = 1u64 << 63;
 
@@ -40,21 +40,21 @@ fn rebase_binary_view(view: BinaryView, buf_offset: u32) -> BinaryView {
     }
 }
 
-/// Cache-resident merge recipe plan (`20x` smaller `u32` span stream for pure-span windows;
+/// Cache-resident merge recipe (`20x` smaller `u32` span stream for pure-span windows;
 /// general `u64` op stream when `Combine` folds multi-stream groups).
 ///
 /// - **Pure-span fast path (`ops.is_empty()`)**: `span_ops: Vec<u32>` packs `(stream_idx: u8) << 24 | (len: u24)`
 ///   = **4 bytes per span** (`1.25 MB` in L2 cache!). `start_pos` is tracked per stream via an `O(K)` running cursor!
 /// - **General op (`ops: Vec<u64>`)**: supports arbitrary stream counts and `Combined` multi-run folding.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct MergeRecipePlan {
+pub(crate) struct MergeRecipe {
     span_ops: Vec<u32>,
     ops: Vec<u64>,
     combined_entries: Vec<(u32, u32)>,
     out_len: usize,
 }
 
-impl MergeRecipePlan {
+impl MergeRecipe {
     #[inline]
     pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
@@ -197,7 +197,7 @@ pub(crate) struct MergeBatchAssembler;
 
 impl MergeBatchAssembler {
     /// Assembles a merged `StructArray` (or single-column `ArrayRef`) directly from per-stream
-    /// leaf column chunk lists (`stream_col_chunks[stream_idx][col_idx]`) according to `plan`.
+    /// leaf column chunk lists (`stream_col_chunks[stream_idx][col_idx]`) according to `recipe`.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn assemble_from_chunks(
         field_names: Option<&FieldNames>,
@@ -206,20 +206,20 @@ impl MergeBatchAssembler {
         stream_col_chunks: &[Vec<Vec<ArrayRef>>],
         stream_struct_valid: &[Option<BoolArray>],
         struct_nullable: bool,
-        plan: &MergeRecipePlan,
-        combine_mode: CombineMode,
+        recipe: &MergeRecipe,
+        payload_combine_mode: PayloadCombineMode,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let out_len = plan.out_len();
+        let out_len = recipe.out_len();
         let num_cols = col_dtypes.len();
         let mut built_cols = Vec::with_capacity(num_cols);
 
         for (col_i, dtype) in col_dtypes.iter().enumerate() {
             let is_key_col = key_positions_in_proj.contains(&col_i);
             let mode = if is_key_col {
-                CombineMode::LatestNonNull
+                PayloadCombineMode::LatestNonNull
             } else {
-                combine_mode
+                payload_combine_mode
             };
             let per_stream_chunks: Vec<&[ArrayRef]> = stream_col_chunks
                 .iter()
@@ -228,7 +228,7 @@ impl MergeBatchAssembler {
             built_cols.push(assemble_column(
                 dtype,
                 &per_stream_chunks,
-                plan,
+                recipe,
                 out_len,
                 mode,
                 ctx,
@@ -243,7 +243,7 @@ impl MergeBatchAssembler {
         };
 
         let validity =
-            assemble_struct_validity(stream_struct_valid, struct_nullable, plan, out_len);
+            assemble_struct_validity(stream_struct_valid, struct_nullable, recipe, out_len);
         Ok(StructArray::try_new(names.clone(), built_cols, out_len, validity)?.into_array())
     }
 }
@@ -252,7 +252,7 @@ impl MergeBatchAssembler {
 fn assemble_struct_validity(
     stream_struct_valid: &[Option<BoolArray>],
     struct_nullable: bool,
-    plan: &MergeRecipePlan,
+    recipe: &MergeRecipe,
     out_len: usize,
 ) -> Validity {
     if !struct_nullable {
@@ -269,8 +269,8 @@ fn assemble_struct_validity(
     let mut bits = BitBufferMut::with_capacity(out_len);
     let mut any_null = false;
 
-    if plan.is_pure_spans() {
-        for &sop in &plan.span_ops {
+    if recipe.is_pure_spans() {
+        for &sop in &recipe.span_ops {
             let s = (sop >> 24) as usize;
             let len = (sop & 0x00FF_FFFF) as usize;
             let start = cursors[s];
@@ -289,7 +289,7 @@ fn assemble_struct_validity(
             }
         }
     } else {
-        for &op in &plan.ops {
+        for &op in &recipe.ops {
             if (op & COMBINED_TAG) == 0 {
                 let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
                 let len = (op & 0xFFFF_FFFF) as usize;
@@ -308,7 +308,7 @@ fn assemble_struct_validity(
                     None => bits.append_n(true, len),
                 }
             } else {
-                let entries = plan.combined_slice(op);
+                let entries = recipe.combined_slice(op);
                 let mut valid = false;
                 for &(s_u32, p_u32) in entries {
                     let s = s_u32 as usize;
@@ -339,9 +339,9 @@ fn assemble_struct_validity(
 fn assemble_column(
     dtype: &DType,
     per_stream_chunks: &[&[ArrayRef]],
-    plan: &MergeRecipePlan,
+    recipe: &MergeRecipe,
     out_len: usize,
-    mode: CombineMode,
+    mode: PayloadCombineMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     match dtype {
@@ -350,7 +350,7 @@ fn assemble_column(
             match ptype {
                 PType::I8 => assemble_prim::<i8>(
                     per_stream_chunks,
-                    plan,
+                    recipe,
                     out_len,
                     nullable,
                     mode,
@@ -359,7 +359,7 @@ fn assemble_column(
                 ),
                 PType::I16 => assemble_prim::<i16>(
                     per_stream_chunks,
-                    plan,
+                    recipe,
                     out_len,
                     nullable,
                     mode,
@@ -368,7 +368,7 @@ fn assemble_column(
                 ),
                 PType::I32 => assemble_prim::<i32>(
                     per_stream_chunks,
-                    plan,
+                    recipe,
                     out_len,
                     nullable,
                     mode,
@@ -377,7 +377,7 @@ fn assemble_column(
                 ),
                 PType::I64 => assemble_prim::<i64>(
                     per_stream_chunks,
-                    plan,
+                    recipe,
                     out_len,
                     nullable,
                     mode,
@@ -386,7 +386,7 @@ fn assemble_column(
                 ),
                 PType::U8 => assemble_prim::<u8>(
                     per_stream_chunks,
-                    plan,
+                    recipe,
                     out_len,
                     nullable,
                     mode,
@@ -395,7 +395,7 @@ fn assemble_column(
                 ),
                 PType::U16 => assemble_prim::<u16>(
                     per_stream_chunks,
-                    plan,
+                    recipe,
                     out_len,
                     nullable,
                     mode,
@@ -404,7 +404,7 @@ fn assemble_column(
                 ),
                 PType::U32 => assemble_prim::<u32>(
                     per_stream_chunks,
-                    plan,
+                    recipe,
                     out_len,
                     nullable,
                     mode,
@@ -413,7 +413,7 @@ fn assemble_column(
                 ),
                 PType::U64 => assemble_prim::<u64>(
                     per_stream_chunks,
-                    plan,
+                    recipe,
                     out_len,
                     nullable,
                     mode,
@@ -422,7 +422,7 @@ fn assemble_column(
                 ),
                 PType::F32 => assemble_prim::<f32>(
                     per_stream_chunks,
-                    plan,
+                    recipe,
                     out_len,
                     nullable,
                     mode,
@@ -431,7 +431,7 @@ fn assemble_column(
                 ),
                 PType::F64 => assemble_prim::<f64>(
                     per_stream_chunks,
-                    plan,
+                    recipe,
                     out_len,
                     nullable,
                     mode,
@@ -443,20 +443,20 @@ fn assemble_column(
         }
         DType::Bool(nullability) => assemble_bool(
             per_stream_chunks,
-            plan,
+            recipe,
             out_len,
             matches!(nullability, Nullability::Nullable),
             ctx,
         ),
         DType::Utf8(_) | DType::Binary(_) => {
-            assemble_varbin(dtype, per_stream_chunks, plan, out_len, ctx)
+            assemble_varbin(dtype, per_stream_chunks, recipe, out_len, ctx)
         }
         DType::Null => Ok(NullArray::new(out_len).into_array()),
         DType::Decimal(dec_dtype, nullability) => assemble_decimal(
             *dec_dtype,
             matches!(nullability, Nullability::Nullable),
             per_stream_chunks,
-            plan,
+            recipe,
             out_len,
             mode,
             ctx,
@@ -465,15 +465,15 @@ fn assemble_column(
             sf,
             matches!(nullability, Nullability::Nullable),
             per_stream_chunks,
-            plan,
+            recipe,
             out_len,
             mode,
             ctx,
         ),
         DType::FixedSizeList(..) => {
-            assemble_fixed_size_list(dtype, per_stream_chunks, plan, out_len, mode, ctx)
+            assemble_fixed_size_list(dtype, per_stream_chunks, recipe, out_len, mode, ctx)
         }
-        other => assemble_generic_via_builder(other, per_stream_chunks, plan, out_len, ctx),
+        other => assemble_generic_via_builder(other, per_stream_chunks, recipe, out_len, ctx),
     }
 }
 
@@ -546,10 +546,10 @@ where
 #[allow(clippy::cast_possible_truncation)]
 fn assemble_prim<T>(
     per_stream_chunks: &[&[ArrayRef]],
-    plan: &MergeRecipePlan,
+    recipe: &MergeRecipe,
     out_len: usize,
     nullable: bool,
-    mode: CombineMode,
+    mode: PayloadCombineMode,
     ctx: &mut ExecutionCtx,
     add_fn: fn(T, T) -> T,
 ) -> VortexResult<ArrayRef>
@@ -580,8 +580,8 @@ where
     if all_valid {
         let mut out = BufferMut::<T>::with_capacity(out_len);
         let mut cursors = vec![0usize; num_streams];
-        if plan.is_pure_spans() {
-            for &sop in &plan.span_ops {
+        if recipe.is_pure_spans() {
+            for &sop in &recipe.span_ops {
                 let s = (sop >> 24) as usize;
                 let len = (sop & 0x00FF_FFFF) as usize;
                 let start = cursors[s];
@@ -589,7 +589,7 @@ where
                 out.extend_from_slice(&slices[s][start..start + len]);
             }
         } else {
-            for &op in &plan.ops {
+            for &op in &recipe.ops {
                 if (op & COMBINED_TAG) == 0 {
                     let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
                     let len = (op & 0xFFFF_FFFF) as usize;
@@ -597,9 +597,9 @@ where
                     cursors[s] = start + len;
                     out.extend_from_slice(&slices[s][start..start + len]);
                 } else {
-                    let entries = plan.combined_slice(op);
+                    let entries = recipe.combined_slice(op);
                     match mode {
-                        CombineMode::SumNumeric => {
+                        PayloadCombineMode::SumNumeric => {
                             let (s0, p0) = entries[0];
                             cursors[s0 as usize] = (p0 as usize) + 1;
                             let mut acc = slices[s0 as usize][p0 as usize];
@@ -611,7 +611,7 @@ where
                             }
                             out.push(acc);
                         }
-                        CombineMode::LatestNonNull => {
+                        PayloadCombineMode::LatestNonNull => {
                             for &(s_u32, p_u32) in entries {
                                 cursors[s_u32 as usize] = (p_u32 as usize) + 1;
                             }
@@ -647,8 +647,8 @@ where
         }
     };
 
-    if plan.is_pure_spans() {
-        for &sop in &plan.span_ops {
+    if recipe.is_pure_spans() {
+        for &sop in &recipe.span_ops {
             let s = (sop >> 24) as usize;
             let len = (sop & 0x00FF_FFFF) as usize;
             let start = cursors[s];
@@ -685,7 +685,7 @@ where
             write_pos += len;
         }
     } else {
-        for &op in &plan.ops {
+        for &op in &recipe.ops {
             if (op & COMBINED_TAG) == 0 {
                 let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
                 let len = (op & 0xFFFF_FFFF) as usize;
@@ -723,12 +723,12 @@ where
                 }
                 write_pos += len;
             } else {
-                let entries = plan.combined_slice(op);
+                let entries = recipe.combined_slice(op);
                 for &(s_u32, p_u32) in entries {
                     cursors[s_u32 as usize] = (p_u32 as usize) + 1;
                 }
                 let val_opt = match mode {
-                    CombineMode::SumNumeric => {
+                    PayloadCombineMode::SumNumeric => {
                         let mut acc: Option<T> = None;
                         for &(s_u32, p_u32) in entries {
                             if let Some(v) = read_slot(s_u32 as usize, p_u32 as usize) {
@@ -740,7 +740,7 @@ where
                         }
                         acc
                     }
-                    CombineMode::LatestNonNull => {
+                    PayloadCombineMode::LatestNonNull => {
                         let mut chosen: Option<T> = None;
                         for &(s_u32, p_u32) in entries.iter().rev() {
                             if let Some(v) = read_slot(s_u32 as usize, p_u32 as usize) {
@@ -818,7 +818,7 @@ fn flatten_bool_chunks(
 #[allow(clippy::cast_possible_truncation)]
 fn assemble_bool(
     per_stream_chunks: &[&[ArrayRef]],
-    plan: &MergeRecipePlan,
+    recipe: &MergeRecipe,
     out_len: usize,
     nullable: bool,
     ctx: &mut ExecutionCtx,
@@ -847,8 +847,8 @@ fn assemble_bool(
         }
     };
 
-    if plan.is_pure_spans() {
-        for &sop in &plan.span_ops {
+    if recipe.is_pure_spans() {
+        for &sop in &recipe.span_ops {
             let s = (sop >> 24) as usize;
             let len = (sop & 0x00FF_FFFF) as usize;
             let start = cursors[s];
@@ -872,7 +872,7 @@ fn assemble_bool(
             }
         }
     } else {
-        for &op in &plan.ops {
+        for &op in &recipe.ops {
             if (op & COMBINED_TAG) == 0 {
                 let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
                 let len = (op & 0xFFFF_FFFF) as usize;
@@ -896,7 +896,7 @@ fn assemble_bool(
                     }
                 }
             } else {
-                let entries = plan.combined_slice(op);
+                let entries = recipe.combined_slice(op);
                 for &(s_u32, p_u32) in entries {
                     cursors[s_u32 as usize] = (p_u32 as usize) + 1;
                 }
@@ -968,7 +968,7 @@ impl StreamViews {
 fn assemble_varbin(
     dtype: &DType,
     per_stream_chunks: &[&[ArrayRef]],
-    plan: &MergeRecipePlan,
+    recipe: &MergeRecipe,
     out_len: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
@@ -1071,8 +1071,8 @@ fn assemble_varbin(
         let mut out_views =
             BufferMut::<BinaryView>::with_capacity_aligned(out_len, Alignment::of::<BinaryView>());
         let mut cursors = vec![0usize; num_streams];
-        if plan.is_pure_spans() {
-            for &sop in &plan.span_ops {
+        if recipe.is_pure_spans() {
+            for &sop in &recipe.span_ops {
                 let s = (sop >> 24) as usize;
                 let len = (sop & 0x00FF_FFFF) as usize;
                 let start = cursors[s];
@@ -1088,7 +1088,7 @@ fn assemble_varbin(
                 }
             }
         } else {
-            for &op in &plan.ops {
+            for &op in &recipe.ops {
                 if (op & COMBINED_TAG) == 0 {
                     let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
                     let len = (op & 0xFFFF_FFFF) as usize;
@@ -1104,7 +1104,7 @@ fn assemble_varbin(
                         }
                     }
                 } else {
-                    let entries = plan.combined_slice(op);
+                    let entries = recipe.combined_slice(op);
                     for &(s_u32, p_u32) in entries {
                         cursors[s_u32 as usize] = (p_u32 as usize) + 1;
                     }
@@ -1137,8 +1137,8 @@ fn assemble_varbin(
     let mut valid_bits = BitBufferMut::with_capacity(if nullable { out_len } else { 0 });
     let mut any_null = false;
 
-    if plan.is_pure_spans() {
-        for &sop in &plan.span_ops {
+    if recipe.is_pure_spans() {
+        for &sop in &recipe.span_ops {
             let s = (sop >> 24) as usize;
             let len = (sop & 0x00FF_FFFF) as usize;
             let start = cursors[s];
@@ -1181,7 +1181,7 @@ fn assemble_varbin(
             write_pos += len;
         }
     } else {
-        for &op in &plan.ops {
+        for &op in &recipe.ops {
             if (op & COMBINED_TAG) == 0 {
                 let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
                 let len = (op & 0xFFFF_FFFF) as usize;
@@ -1224,7 +1224,7 @@ fn assemble_varbin(
                 }
                 write_pos += len;
             } else {
-                let entries = plan.combined_slice(op);
+                let entries = recipe.combined_slice(op);
                 for &(s_u32, p_u32) in entries {
                     cursors[s_u32 as usize] = (p_u32 as usize) + 1;
                 }
@@ -1273,9 +1273,9 @@ fn assemble_decimal(
     dec_dtype: DecimalDType,
     nullable: bool,
     per_stream_chunks: &[&[ArrayRef]],
-    plan: &MergeRecipePlan,
+    recipe: &MergeRecipe,
     out_len: usize,
-    mode: CombineMode,
+    mode: PayloadCombineMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let values_type = dec_dtype.canonical_values_type();
@@ -1284,7 +1284,7 @@ fn assemble_decimal(
             dec_dtype,
             nullable,
             per_stream_chunks,
-            plan,
+            recipe,
             out_len,
             mode,
             ctx,
@@ -1401,9 +1401,9 @@ fn assemble_decimal_typed<D>(
     dec_dtype: DecimalDType,
     nullable: bool,
     per_stream_chunks: &[&[ArrayRef]],
-    plan: &MergeRecipePlan,
+    recipe: &MergeRecipe,
     out_len: usize,
-    mode: CombineMode,
+    mode: PayloadCombineMode,
     ctx: &mut ExecutionCtx,
     add_fn: fn(D, D) -> D,
 ) -> VortexResult<ArrayRef>
@@ -1435,8 +1435,8 @@ where
     if all_valid {
         let mut out = BufferMut::<D>::with_capacity(out_len);
         let mut cursors = vec![0usize; num_streams];
-        if plan.is_pure_spans() {
-            for &sop in &plan.span_ops {
+        if recipe.is_pure_spans() {
+            for &sop in &recipe.span_ops {
                 let s = (sop >> 24) as usize;
                 let len = (sop & 0x00FF_FFFF) as usize;
                 let start = cursors[s];
@@ -1444,7 +1444,7 @@ where
                 out.extend_from_slice(&slices[s][start..start + len]);
             }
         } else {
-            for &op in &plan.ops {
+            for &op in &recipe.ops {
                 if (op & COMBINED_TAG) == 0 {
                     let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
                     let len = (op & 0xFFFF_FFFF) as usize;
@@ -1452,9 +1452,9 @@ where
                     cursors[s] = start + len;
                     out.extend_from_slice(&slices[s][start..start + len]);
                 } else {
-                    let entries = plan.combined_slice(op);
+                    let entries = recipe.combined_slice(op);
                     match mode {
-                        CombineMode::SumNumeric => {
+                        PayloadCombineMode::SumNumeric => {
                             let (s0, p0) = entries[0];
                             cursors[s0 as usize] = (p0 as usize) + 1;
                             let mut acc = slices[s0 as usize][p0 as usize];
@@ -1466,7 +1466,7 @@ where
                             }
                             out.push(acc);
                         }
-                        CombineMode::LatestNonNull => {
+                        PayloadCombineMode::LatestNonNull => {
                             for &(s_u32, p_u32) in entries {
                                 cursors[s_u32 as usize] = (p_u32 as usize) + 1;
                             }
@@ -1506,8 +1506,8 @@ where
         }
     };
 
-    if plan.is_pure_spans() {
-        for &sop in &plan.span_ops {
+    if recipe.is_pure_spans() {
+        for &sop in &recipe.span_ops {
             let s = (sop >> 24) as usize;
             let len = (sop & 0x00FF_FFFF) as usize;
             let start = cursors[s];
@@ -1544,7 +1544,7 @@ where
             write_pos += len;
         }
     } else {
-        for &op in &plan.ops {
+        for &op in &recipe.ops {
             if (op & COMBINED_TAG) == 0 {
                 let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
                 let len = (op & 0xFFFF_FFFF) as usize;
@@ -1582,12 +1582,12 @@ where
                 }
                 write_pos += len;
             } else {
-                let entries = plan.combined_slice(op);
+                let entries = recipe.combined_slice(op);
                 for &(s_u32, p_u32) in entries {
                     cursors[s_u32 as usize] = (p_u32 as usize) + 1;
                 }
                 let val_opt = match mode {
-                    CombineMode::SumNumeric => {
+                    PayloadCombineMode::SumNumeric => {
                         let mut acc: Option<D> = None;
                         for &(s_u32, p_u32) in entries {
                             if let Some(v) = read_slot(s_u32 as usize, p_u32 as usize) {
@@ -1599,7 +1599,7 @@ where
                         }
                         acc
                     }
-                    CombineMode::LatestNonNull => {
+                    PayloadCombineMode::LatestNonNull => {
                         let mut chosen: Option<D> = None;
                         for &(s_u32, p_u32) in entries.iter().rev() {
                             if let Some(v) = read_slot(s_u32 as usize, p_u32 as usize) {
@@ -1664,12 +1664,12 @@ fn assemble_nested_struct(
     sf: &vortex_array::dtype::StructFields,
     nullable: bool,
     per_stream_chunks: &[&[ArrayRef]],
-    plan: &MergeRecipePlan,
+    recipe: &MergeRecipe,
     out_len: usize,
-    mode: CombineMode,
+    mode: PayloadCombineMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    if !plan.is_pure_spans() {
+    if !recipe.is_pure_spans() {
         let dt = DType::Struct(
             sf.clone(),
             if nullable {
@@ -1678,7 +1678,7 @@ fn assemble_nested_struct(
                 Nullability::NonNullable
             },
         );
-        return assemble_generic_via_builder(&dt, per_stream_chunks, plan, out_len, ctx);
+        return assemble_generic_via_builder(&dt, per_stream_chunks, recipe, out_len, ctx);
     }
     let num_streams = per_stream_chunks.len();
     let nfields = sf.nfields();
@@ -1729,19 +1729,19 @@ fn assemble_nested_struct(
             })
             .collect();
         let refs: Vec<&[ArrayRef]> = per_stream_field.iter().map(Vec::as_slice).collect();
-        built_fields.push(assemble_column(&f_dt, &refs, plan, out_len, mode, ctx)?);
+        built_fields.push(assemble_column(&f_dt, &refs, recipe, out_len, mode, ctx)?);
     }
 
-    let validity = assemble_struct_validity(&stream_valid, nullable, plan, out_len);
+    let validity = assemble_struct_validity(&stream_valid, nullable, recipe, out_len);
     Ok(StructArray::try_new(sf.names().clone(), built_fields, out_len, validity)?.into_array())
 }
 
 fn assemble_fixed_size_list(
     dtype: &DType,
     per_stream_chunks: &[&[ArrayRef]],
-    plan: &MergeRecipePlan,
+    recipe: &MergeRecipe,
     out_len: usize,
-    mode: CombineMode,
+    mode: PayloadCombineMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let DType::FixedSizeList(elem_dt, list_size, nullability) = dtype else {
@@ -1749,8 +1749,8 @@ fn assemble_fixed_size_list(
     };
     let list_size = *list_size;
     let nullable = matches!(nullability, Nullability::Nullable);
-    if !plan.is_pure_spans() {
-        return assemble_generic_via_builder(dtype, per_stream_chunks, plan, out_len, ctx);
+    if !recipe.is_pure_spans() {
+        return assemble_generic_via_builder(dtype, per_stream_chunks, recipe, out_len, ctx);
     }
     let num_streams = per_stream_chunks.len();
     let mut stream_elems: Vec<Vec<ArrayRef>> = Vec::with_capacity(num_streams);
@@ -1779,26 +1779,26 @@ fn assemble_fixed_size_list(
         }
     }
 
-    let validity = assemble_struct_validity(&stream_valid, nullable, plan, out_len);
+    let validity = assemble_struct_validity(&stream_valid, nullable, recipe, out_len);
     if list_size == 0 {
         let empty_elems = Canonical::try_empty(elem_dt)?.into_array();
         return Ok(FixedSizeListArray::try_new(empty_elems, 0, validity, out_len)?.into_array());
     }
 
-    let mut elem_plan = MergeRecipePlan::with_capacity(plan.span_ops.len());
-    for &sop in &plan.span_ops {
+    let mut elem_recipe = MergeRecipe::with_capacity(recipe.span_ops.len());
+    for &sop in &recipe.span_ops {
         let s = (sop >> 24) as usize;
         let len = sop & 0x00FF_FFFF;
         let scaled = len
             .checked_mul(list_size)
             .ok_or_else(|| vortex_err!("FixedSizeList element span overflow"))?;
-        elem_plan.push_span(s, scaled);
+        elem_recipe.push_span(s, scaled);
     }
     let refs: Vec<&[ArrayRef]> = stream_elems.iter().map(Vec::as_slice).collect();
     let out_elems = assemble_column(
         elem_dt,
         &refs,
-        &elem_plan,
+        &elem_recipe,
         out_len * (list_size as usize),
         mode,
         ctx,
@@ -1810,7 +1810,7 @@ fn assemble_fixed_size_list(
 fn assemble_generic_via_builder(
     dtype: &DType,
     per_stream_chunks: &[&[ArrayRef]],
-    plan: &MergeRecipePlan,
+    recipe: &MergeRecipe,
     out_len: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
@@ -1822,8 +1822,8 @@ fn assemble_generic_via_builder(
     let mut builder = builder_with_capacity_in(dtype, out_len, BufferAllocatorRef::static_ref());
     let mut cursors = vec![0usize; num_streams];
 
-    if plan.is_pure_spans() {
-        for &sop in &plan.span_ops {
+    if recipe.is_pure_spans() {
+        for &sop in &recipe.span_ops {
             let s = (sop >> 24) as usize;
             let len = (sop & 0x00FF_FFFF) as usize;
             let start = cursors[s];
@@ -1838,7 +1838,7 @@ fn assemble_generic_via_builder(
             }
         }
     } else {
-        for &op in &plan.ops {
+        for &op in &recipe.ops {
             if (op & COMBINED_TAG) == 0 {
                 let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
                 let len = (op & 0xFFFF_FFFF) as usize;
@@ -1853,7 +1853,7 @@ fn assemble_generic_via_builder(
                     builder.append_nulls(len);
                 }
             } else {
-                let entries = plan.combined_slice(op);
+                let entries = recipe.combined_slice(op);
                 for &(s_u32, p_u32) in entries {
                     cursors[s_u32 as usize] = (p_u32 as usize) + 1;
                 }

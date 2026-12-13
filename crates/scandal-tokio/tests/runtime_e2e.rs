@@ -26,9 +26,9 @@
 
 mod runtime_suite {
     mod kv_lifetime;
-    use scandal::ScanRequest;
+    use scandal::operator::scan::ScanRequest;
+    use scandal::operator::scan::{WorkerExecutor, WorkerProgress, WorkerStep};
     use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
-    use scandal::scan::{WorkerExecutor, WorkerProgress, WorkerStep};
     use std::num::NonZeroUsize;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -50,11 +50,11 @@ mod runtime_suite {
         ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadBatchBuilder, ReadBatchStep,
         ReadResult, ReadTarget,
     };
+    use scandal::operator::scan::{OrderMode, Scan};
     use scandal::plan::{
         ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
         ReadBuffers, RowIdLeaf, RowSet, col, lit, lt, root,
     };
-    use scandal::scan::{OrderMode, Scan};
     use scandal::{HostMemoryAccountant, SegmentBudget};
     use scandal_tokio::ScanRuntime;
     use scandal_tokio::runtime::RuntimeBlockKey;
@@ -426,7 +426,7 @@ mod runtime_suite {
     ) -> VortexResult<Vec<i64>> {
         let scan = Arc::new(runtime.open_scan(
             plan,
-            scandal::ScanRequest::from(program),
+            scandal::operator::scan::ScanRequest::from(program),
             OrderMode::Unordered,
         )?);
         let mut futs = Vec::with_capacity(partitions);
@@ -584,7 +584,7 @@ mod runtime_suite {
                     runtime
                         .scan_builder(
                             plan,
-                            scandal::ScanRequest::from(program),
+                            scandal::operator::scan::ScanRequest::from(program),
                             OrderMode::RowOrdered,
                         )?
                         .with_row_limit(10)
@@ -605,7 +605,7 @@ mod runtime_suite {
                     SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
                 let scan = Arc::new(runtime.open_scan(
                     plan,
-                    scandal::ScanRequest::from(program),
+                    scandal::operator::scan::ScanRequest::from(program),
                     OrderMode::Unordered,
                 )?);
                 let vals = drive_worker_values(&runtime, Arc::clone(&scan), Some(1)).await?;
@@ -900,7 +900,7 @@ mod runtime_suite {
         let (plan, program) = SingleI64Table::build_morsel_plan(obj, 16, 2048);
         let scan = rt.open_scan(
             plan,
-            scandal::ScanRequest::from(program),
+            scandal::operator::scan::ScanRequest::from(program),
             OrderMode::Unordered,
         )?;
         let mut first = scan.worker();
@@ -980,7 +980,7 @@ mod runtime_suite {
             let (plan, program) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
             let scan = rt.open_scan(
                 plan,
-                scandal::ScanRequest::from(program),
+                scandal::operator::scan::ScanRequest::from(program),
                 OrderMode::Unordered,
             )?;
             let mut owner = scan.worker();
@@ -1069,7 +1069,11 @@ mod runtime_suite {
                         encode_i64_payload(0, 4096),
                     );
                     let (plan, program) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
-                    let scan = rt.open_scan(plan, scandal::ScanRequest::from(program), order)?;
+                    let scan = rt.open_scan(
+                        plan,
+                        scandal::operator::scan::ScanRequest::from(program),
+                        order,
+                    )?;
                     let mut owner = scan.worker();
                     assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
                     let io = rt.scheduler();
@@ -1635,7 +1639,7 @@ mod runtime_suite {
             let dtype = plan.dtype().clone();
             let scan = Arc::new(rt.open_scan(
                 plan,
-                scandal::ScanRequest::from(program),
+                scandal::operator::scan::ScanRequest::from(program),
                 OrderMode::Unordered,
             )?);
             let mut stream = scandal_tokio::ScanArrayStream::new(scan, rt.pump().clone(), dtype)
@@ -1813,7 +1817,7 @@ mod runtime_suite {
             let scan = rt
                 .scan_builder(
                     Arc::new(Plan::Leaf(Arc::new(leaf))),
-                    scandal::ScanRequest::from(Arc::new(program)),
+                    scandal::operator::scan::ScanRequest::from(Arc::new(program)),
                     OrderMode::Unordered,
                 )?
                 .start_partials(NonZeroUsize::new(2048).unwrap())?;
@@ -1903,7 +1907,10 @@ mod runtime_suite {
             let plan = Plan::from_partitions(dtype.clone(), parts);
             let scan = rt.open_scan(
                 plan,
-                scandal::ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype)),
+                scandal::operator::scan::ScanRequest::new(
+                    None,
+                    scandal::plan::Emit::project_all(&dtype),
+                ),
                 order,
             )?;
             let mut head = scan.worker();

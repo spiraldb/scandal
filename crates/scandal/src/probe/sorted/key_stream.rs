@@ -8,19 +8,12 @@ use crate::kernel::{KeyRun, KeyRunEncoder, SortOrder};
 
 pub use crate::kernel::{KeyEncode, ProbeKey};
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum KeyStreamPhase {
-    Active,
-    Exhausted,
-}
-
 /// Sorted key stream for [`super::SortedProbe`] with cross-batch RLE deduplication (`KeyRunEncoder`).
 #[derive(Debug)]
 pub struct KeyStream<K> {
     encoder: KeyRunEncoder<K>,
     pending: VecDeque<KeyRun<K>>,
     order: SortOrder,
-    phase: KeyStreamPhase,
     duplicates_collapsed: u64,
 }
 
@@ -38,7 +31,6 @@ impl<K: ProbeKey> KeyStream<K> {
             encoder: KeyRunEncoder::new(),
             pending: VecDeque::new(),
             order,
-            phase: KeyStreamPhase::Active,
             duplicates_collapsed: 0,
         }
     }
@@ -66,13 +58,11 @@ impl<K: ProbeKey> KeyStream<K> {
                 .saturating_add(last.probe_count.saturating_sub(1));
             self.pending.push_back(last);
         }
-        self.phase = KeyStreamPhase::Exhausted;
     }
 
     pub(super) fn abort(&mut self) {
         let _ = self.encoder.finish();
         self.pending.clear();
-        self.phase = KeyStreamPhase::Exhausted;
     }
 
     /// Drains all currently ready `KeyRun`s.
@@ -92,10 +82,14 @@ impl<K: ProbeKey> KeyStream<K> {
         !self.pending.is_empty()
     }
 
+    pub(super) fn is_closed(&self) -> bool {
+        self.encoder.is_finished()
+    }
+
     /// Returns `true` if `finish_keys()` has been called and all `KeyRun`s have been drained.
     #[must_use]
     pub fn is_done(&self) -> bool {
-        self.phase == KeyStreamPhase::Exhausted && self.pending.is_empty()
+        self.is_closed() && self.pending.is_empty()
     }
 
     /// Total duplicate probe keys collapsed into runs so far.

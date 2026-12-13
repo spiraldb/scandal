@@ -1049,7 +1049,7 @@ impl ParquetRowGroupFieldTable {
         }
     }
 
-    /// Marks `key_col` as a sorted `SemiJoin` probe key so it lowers directly to
+    /// Marks `key_col` as a sorted `SortedProbe` probe key so it lowers directly to
     /// [`ParquetColumnChunk`] (`LeafNode::probe_sorted`) even when 100% dictionary-encoded.
     #[must_use]
     pub const fn with_sorted_key_col(mut self, key_col: Option<FieldId>) -> Self {

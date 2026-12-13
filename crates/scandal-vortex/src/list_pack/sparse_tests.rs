@@ -8,13 +8,13 @@ use vortex_array::arrays::{ListViewArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::{VortexResult, vortex_bail};
 
-use scandal::ScanRequest;
 use scandal::SegmentBudget;
 use scandal::format::LayoutDemand;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::LateMaterializationMode;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{ListMapping, PartitionIndex, PartitionSource, Plan, RowIdLeaf};
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 static ELEMENT_DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
 

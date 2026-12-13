@@ -6,7 +6,7 @@
 //!    non-overlapping and globally monotonic (`OrderMode::RowOrdered` or `OrderMode::Reverse`).
 //! 2. [`TopKLateMaterializeProbeRule`] (`topk_probe`): rewrite wide-table `SortExec(fetch = Some(k))`
 //!    over [`ScandalExec`](crate::ScandalExec) into a narrow Phase 1 key + row number scan
-//!    followed by Phase 2 [`ScandalProbeHydrateExec`] (`Probe::Random` / `ProbeWave::RowIds`),
+//!    followed by Phase 2 [`ScandalProbeHydrateExec`] (`RandomProbe` / `RandomProbeWave::RowIds`),
 //!    skipping physical I/O and decoding on non-winning wide payload rows.
 //! 3. [`RuntimeBloomFilterPushdown`] marks scans with existing native DataFusion filters
 //!    for membership probes against Parquet bloom filters and [`VortexZoneBloomIndex`].
@@ -41,7 +41,7 @@ pub use topk_probe::{
 /// 2. [`ReverseScanRule`] (no-op if `ZonemapSortEliminationRule` already eliminated the sort; exposed
 ///    for standalone composition)
 /// 3. [`TopKLateMaterializeProbeRule`] (rewrites remaining unsorted wide-table `TopK` scans into
-///    two-phase `Probe::Random` hydration)
+///    two-phase `RandomProbe` hydration)
 /// 4. [`RuntimeBloomFilterPushdown`] marks scans with native filters for membership probes.
 ///
 /// This list omits the fetch guards that must run before DataFusion pushes filters.

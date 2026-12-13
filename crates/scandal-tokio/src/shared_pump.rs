@@ -18,7 +18,7 @@ use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 use crate::stream::{COMPUTE_PER_TURN, PumpExecutor};
 use scandal::budget::SegmentBudget;
 use scandal::io::{IoScheduler, PhysicalRead, PhysicalReadId, ReadResult};
-use scandal::scan::{Scan, ScanAggState, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanAggState, WorkerProgress};
 use scandal::sync::Waiter;
 use vortex_array::ExecutionCtx;
 
@@ -823,15 +823,15 @@ mod tests {
 
     use super::{INLINE_SYNC_KICK_BUDGET, PumpRead};
     use crate::SharedIoPump;
-    use scandal::ScanRequest;
     use scandal::budget::SegmentBudget;
     use scandal::host::{HostIoDriver, MemoryObjectDriver};
     use scandal::io::{
         ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead,
         Priority, ReadBatchBuilder, ReadResult, ReadTarget,
     };
+    use scandal::operator::scan::ScanRequest;
+    use scandal::operator::scan::{OrderMode, Scan};
     use scandal::plan::ConstantLeaf;
-    use scandal::scan::{OrderMode, Scan};
 
     #[derive(Debug, Default)]
     struct GatedDriver {

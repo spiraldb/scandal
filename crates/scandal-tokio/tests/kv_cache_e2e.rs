@@ -29,7 +29,7 @@
 
 #[cfg(test)]
 mod kv_cache_e2e_suite {
-    use scandal::ScanRequest;
+    use scandal::operator::scan::ScanRequest;
     use std::fmt;
     use std::ops::Range;
     use std::sync::Arc;
@@ -65,13 +65,13 @@ mod kv_cache_e2e_suite {
         ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
     };
     use scandal::kernel::LateMaterializationMode;
+    use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
     use scandal::plan::{
         AggRequest, BoundExpression, ColMask, DeleteSource, DynamicExpressionSource, Emit, EvalCx,
         FieldMask, FieldMaskOps, FieldPath, FieldTable, IoCx, LazyLayout, LazyNode, LeafNode,
         NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, and, col,
         dynamic_expression, get_item, lit, lt, root,
     };
-    use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
     use scandal_tokio::ScanRuntime;
     use scandal_tokio::runtime::RuntimeBlockKey;
 
@@ -1640,7 +1640,7 @@ mod kv_cache_e2e_suite {
             let (plan1, program1) = build_unidentified_single_col_plan(obj1, &expected_vals);
             let scan1 = rt1.open_scan(
                 plan1,
-                scandal::ScanRequest::from(program1),
+                scandal::operator::scan::ScanRequest::from(program1),
                 OrderMode::RowOrdered,
             )?;
             let out1 = drive_runtime_scan_i64(&rt1, &scan1).await?;
@@ -1682,7 +1682,7 @@ mod kv_cache_e2e_suite {
         let (plan2, program2) = build_unidentified_single_col_plan(obj2, &expected_vals);
         let scan2 = rt2.open_scan(
             plan2,
-            scandal::ScanRequest::from(program2),
+            scandal::operator::scan::ScanRequest::from(program2),
             OrderMode::RowOrdered,
         )?;
         let out2 = drive_runtime_scan_i64(&rt2, &scan2).await?;
@@ -1726,7 +1726,7 @@ mod kv_cache_e2e_suite {
         let (plan3, program3) = build_unidentified_single_col_plan(obj3, &pure_vals);
         let scan3 = rt3.open_scan(
             plan3,
-            scandal::ScanRequest::from(program3),
+            scandal::operator::scan::ScanRequest::from(program3),
             OrderMode::RowOrdered,
         )?;
         let out3 = drive_runtime_scan_i64(&rt3, &scan3).await?;
@@ -1744,7 +1744,7 @@ mod kv_cache_e2e_suite {
         let (plan4, program4) = build_unidentified_single_col_plan(obj4, &pure_vals);
         let scan4 = rt4.open_scan(
             plan4,
-            scandal::ScanRequest::from(program4),
+            scandal::operator::scan::ScanRequest::from(program4),
             OrderMode::RowOrdered,
         )?;
         let out4 = drive_runtime_scan_i64(&rt4, &scan4).await?;
@@ -1794,7 +1794,7 @@ mod kv_cache_e2e_suite {
         let (plan5, program5) = build_unidentified_single_col_plan(obj5, &os_vals);
         let scan5 = rt5.open_scan(
             plan5,
-            scandal::ScanRequest::from(program5),
+            scandal::operator::scan::ScanRequest::from(program5),
             OrderMode::RowOrdered,
         )?;
         let out5 = drive_runtime_scan_i64(&rt5, &scan5).await?;

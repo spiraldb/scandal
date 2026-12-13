@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::kernel::ObjectLatencyProfile;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions};
 use scandal::plan::{
     ColMask, DeleteSource, FieldId, IoCx, LazyNode, Plan, PreloadedDeletes, RowSet, bound,
 };
-use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions};
 use vortex_error::VortexResult;
 
 use super::{PROBE, Trace, cold_file, write_file};

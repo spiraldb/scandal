@@ -447,7 +447,7 @@ impl Frontier {
         owner
     }
 
-    /// Registers a multi-child `PartitionRun` for `Cursor::claim_next` + `try_split` stealing.
+    /// Registers a multi-child `PartitionRun` for `Cursor::claim_next` + `try_bisect` stealing.
     pub fn push_partition_run(&self, run: Arc<PartitionRun>) {
         let mut state = self.state.lock();
         if state.closed {
@@ -577,8 +577,8 @@ impl Frontier {
                 break;
             };
             let run = Arc::clone(&runs[idx]);
-            if let Some(stolen_cursor) = run.cursor.try_split() {
-                let stolen_run = Arc::new(run.split(stolen_cursor));
+            if let Some(stolen_cursor) = run.cursor.try_bisect() {
+                let stolen_run = Arc::new(run.with_cursor(stolen_cursor));
                 runs.push(Arc::clone(&stolen_run));
                 return Some((stolen_run, true));
             }
@@ -882,7 +882,7 @@ mod tests {
             .unwrap();
         // The retained physical children are 3..13 and 63..68 in a 75-row parent.
         assert_eq!(covered, 107..172);
-        let tail = run.split(run.cursor.try_split().unwrap());
+        let tail = run.with_cursor(run.cursor.try_bisect().unwrap());
         let first = run.cursor.claim_next().unwrap();
         let last = tail.cursor.claim_next().unwrap();
         assert_eq!(run.row_range(first), Some(107..112));

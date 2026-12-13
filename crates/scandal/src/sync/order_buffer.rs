@@ -800,7 +800,7 @@ impl<T: ByteWeighted> SpanGuard<T> {
         }
     }
 
-    /// Splits `[mid..end)` off into a sibling `SpanGuard` (e.g., on `Cursor::try_split` steal),
+    /// Splits `[mid..end)` off into a sibling `SpanGuard` (e.g., on `Cursor::try_bisect` steal),
     /// shrinking `self` to `[start..mid)`. Returns `None` if `mid` is not strictly inside `self.range()`.
     pub fn split_off(&mut self, mid: u64) -> Option<Self> {
         match &mut self.state {

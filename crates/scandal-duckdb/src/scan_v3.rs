@@ -14,10 +14,10 @@ use std::sync::atomic::Ordering;
 
 use scandal::budget::SegmentBudget;
 use scandal::io::IoLimits;
-use scandal::scan::Scan;
-use scandal::scan::ScanAggState;
-use scandal::scan::ScanParticipant;
-use scandal::scan::ScanWorker;
+use scandal::operator::scan::Scan;
+use scandal::operator::scan::ScanAggState;
+use scandal::operator::scan::ScanParticipant;
+use scandal::operator::scan::ScanWorker;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::error::VortexResult;
@@ -306,19 +306,19 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::thread;
 
-    use scandal::ScanRequest;
     use scandal::format::LayoutHints;
     use scandal::io::ByteRead;
     use scandal::io::IoLimits;
     use scandal::io::IoScheduler;
     use scandal::io::ObjectSpec;
     use scandal::io::ReadResult;
+    use scandal::operator::scan::OrderMode;
+    use scandal::operator::scan::Scan;
+    use scandal::operator::scan::ScanRequest;
+    use scandal::operator::scan::WorkerStep;
     use scandal::plan::Emit;
     use scandal::plan::Plan;
     use scandal::plan::RowIdLeaf;
-    use scandal::scan::OrderMode;
-    use scandal::scan::Scan;
-    use scandal::scan::WorkerStep;
     use tempfile::NamedTempFile;
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::PrimitiveArray;

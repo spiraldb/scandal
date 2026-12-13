@@ -1,5 +1,5 @@
 //! `S7` Mixed-Format Single-Query Proof ($M + N$):
-//! Executes ONE `scandal::Scan` over a `Plan::RowSequence` combining:
+//! Executes ONE `scandal::operator::scan::Scan` over a `Plan::RowSequence` combining:
 //!   1. A real Vortex file (`VortexFormat`)
 //!   2. A real Parquet file (`ParquetFormat`)
 //!   3. An Iceberg `Plan::Deleted` child (`PuffinDvSource`)
@@ -26,8 +26,8 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::Plan;
-use scandal::{OrderMode, Scan, WorkerProgress};
 use scandal_bench::open::open_full;
 use scandal_iceberg::PosDeleteSource;
 use scandal_orc::OrcRowIndexZoneSource;

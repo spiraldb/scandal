@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use scandal::ScanRequest;
 use scandal::Waiter;
 use scandal::format::ExpansionRequest;
 use scandal::format::LayoutDemand;
@@ -22,11 +21,12 @@ use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, Priority, ReadResult,
     ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep};
 use scandal::plan::{
     EvalCx, IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan,
     ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource, eq, lit, root,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep};
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 use vortex_array::arrays::PrimitiveArray;

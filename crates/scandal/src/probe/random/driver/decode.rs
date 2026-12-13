@@ -4,10 +4,10 @@ use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_array::{ArrayRef, Canonical, IntoArray};
 use vortex_error::VortexResult;
 
-use super::Probe;
+use super::RandomProbe;
 use crate::plan::{FieldMaskOps, FieldTable, Plan};
 
-impl Probe {
+impl RandomProbe {
     pub(super) fn build_empty_output(&self) -> VortexResult<ArrayRef> {
         let dtype = match self.files.first() {
             Some(file) => {

@@ -73,17 +73,17 @@ use vortex_session::VortexSession;
 use crate::{
     FlatLowerer, VortexLayoutLowerer, VortexLazyTableFile, VortexLowerCx, VortexLowererRegistry,
 };
-use scandal::ScanRequest;
 use scandal::compile::{ScanProgram, ZoneStats};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, ColMask, EvalCx, FieldId, FieldMaskOps,
     FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSequence, RowSet, SeekGranularity,
     ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
-use scandal::scan::{OrderMode, Scan};
-use scandal::split::SplitProgress;
+use scandal::split::SplitterProgress;
 use scandal_tokio::{ScanArrayStream, SharedIoPump};
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -620,8 +620,8 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
         .with_scheduler(Arc::clone(&scheduler));
     let splits = loop {
         match splitter.step()? {
-            SplitProgress::Done(s) => break s,
-            SplitProgress::Blocked(_) => {
+            SplitterProgress::Done(s) => break s,
+            SplitterProgress::Blocked(_) => {
                 let _ = driver.drive_sync(&scheduler, 64);
             }
         }

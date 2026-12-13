@@ -4,11 +4,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use scandal::ScanRequest;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::kernel::LateMaterializationMode::{AlwaysFuseSingleRtt, AlwaysLate};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerStep};
 use scandal::plan::{EvalCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
-use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerStep};
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::{BoolArray, ListViewArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;

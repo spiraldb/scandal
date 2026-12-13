@@ -15,7 +15,7 @@ use crate::plan::NodeTask;
 use crate::scan::compute::NestedCacheKey;
 use crate::sync::{WaitQueue, WaitRegistration, Waiter};
 
-use super::{Dependencies, Reads, Selection};
+use super::{Dependencies, ProbeSelection, Reads};
 
 #[derive(Debug)]
 struct NestedRead {
@@ -60,21 +60,21 @@ impl Deferred {
     pub(super) fn schedule(
         &mut self,
         index: usize,
-        selection: &mut Selection,
+        selection: &mut ProbeSelection,
         deps: Dependencies,
         scope: &IoScope,
     ) {
-        let stage = selection.stage.get_or_insert_with(Box::default);
-        stage.lists = deps.lists;
-        debug_assert_eq!(stage.pending_metadata, 0);
+        let decode = selection.decode.get_or_insert_with(Box::default);
+        decode.lists = deps.lists;
+        debug_assert_eq!(decode.pending_metadata, 0);
         for (path, rows, masks, node) in deps.nested {
             // A path identifies one row/mask demand within a single immutable
             // binding. Revisiting a sibling must not start that demand twice.
-            if !stage.active.insert(path.clone()) {
+            if !decode.active.insert(path.clone()) {
                 continue;
             }
             if path.in_list_metadata() {
-                stage.pending_metadata += 1;
+                decode.pending_metadata += 1;
             }
             let task = NodeTask::new_in_scope(
                 Arc::clone(node.arc()),
@@ -91,14 +91,14 @@ impl Deferred {
         }
         // A partitioned offset column can deliver a completion per page.
         // Rewalk this selection once per coordinate level, not once per page.
-        if stage.lists && stage.pending_metadata == 0 {
+        if decode.lists && decode.pending_metadata == 0 {
             self.dirty.insert(index);
         }
     }
 
     pub(super) fn poll_nested(
         &mut self,
-        selections: &mut [Selection],
+        selections: &mut [ProbeSelection],
         submitted: &mut usize,
     ) -> VortexResult<()> {
         let waker = Waker::from(Arc::clone(&self.wake));
@@ -110,20 +110,20 @@ impl Deferred {
                 return Ok(());
             };
             let (index, key, array) = completed?;
-            let stage = selections[index]
-                .stage
+            let decode = selections[index]
+                .decode
                 .as_mut()
                 .ok_or_else(|| vortex_err!("nested probe lost its decode cache"))?;
-            let removed = stage.active.remove(&key.0);
+            let removed = decode.active.remove(&key.0);
             debug_assert!(removed, "each completion retires an outstanding path");
             if key.0.in_list_metadata() {
-                debug_assert!(stage.pending_metadata > 0);
-                stage.pending_metadata -= 1;
-                if stage.pending_metadata == 0 && stage.lists {
+                debug_assert!(decode.pending_metadata > 0);
+                decode.pending_metadata -= 1;
+                if decode.pending_metadata == 0 && decode.lists {
                     self.dirty.insert(index);
                 }
             }
-            stage.decode_cache.insert_nested(key, array);
+            decode.decode_cache.insert_nested(key, array);
         }
     }
 

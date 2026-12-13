@@ -18,7 +18,7 @@ use futures::future::Shared;
 use parking_lot::Mutex;
 
 pub(crate) trait RunState: Send + Sync + 'static {
-    fn scan(&self) -> &scandal::scan::Scan;
+    fn scan(&self) -> &scandal::operator::scan::Scan;
     fn finish(&self);
 }
 

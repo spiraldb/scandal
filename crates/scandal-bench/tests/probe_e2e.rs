@@ -1,14 +1,14 @@
-//! End-to-end Driver 4 (`Probe`) integration tests over real Vortex and Parquet files:
-//! 1. **Unsorted streaming `_row_id` waves (`ProbeWave::RowIds`)** across multi-file Vortex + Parquet
+//! End-to-end Driver 4 (`RandomProbe`) integration tests over real Vortex and Parquet files:
+//! 1. **Unsorted streaming `_row_id` waves (`RandomProbeWave::RowIds`)** across multi-file Vortex + Parquet
 //!    plans (including `Plan::Deleted` row filtering): verifies exact caller `request_idx` scatter
 //!    ordering, duplicate `_row_id` handling, missing/deleted/out-of-bounds `found: Mask == false`,
 //!    zero sequential `IoIntent::Prefetch` read-ahead, and tight `CoalesceConfig::point_probe()` GET savings!
-//! 2. **Unsorted streaming Composite-Key waves (`ProbeWave::Keys`)** over real Vortex (`ZonedLayout`
+//! 2. **Unsorted streaming Composite-Key waves (`RandomProbeWave::Keys`)** over real Vortex (`ZonedLayout`
 //!    + `LeafNode::probe_sorted`) and Parquet (`PageIndex` `ParquetZoneSource` + dictionary payload):
 //!    verifies zone pruning (`zones_pruned > 0`), 2-stage late materialization, exact caller-order
 //!    scatter, and **Zipfian (`skew = 1.1`) multi-wave `S3FifoCache` warming (`>= 80%` hit rate in
 //!    waves 2..=6 and dramatically fewer physical GETs!)** while surviving cold one-hit-wonder bursts!
-//! 3. **Cluster-affinity `ProbeRouter`** end-to-end routing across 4 `Probe` reader nodes with
+//! 3. **Cluster-affinity `ProbeRouter`** end-to-end routing across 4 `RandomProbe` reader nodes with
 //!    bounded-load hot-key spillover (`max_load_factor = 1.25`) and exact coordinator response reassembly!
 
 #![allow(
@@ -58,11 +58,12 @@ use scandal::io::{
     ReadResult,
 };
 use scandal::kernel::SortOrder;
-use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, Plan, RowSet};
-use scandal::probe::ProbeCache;
-use scandal::probe::{
-    CompositeKey, KeySchema, PointProbeProgress, Probe, ProbeBatch, ProbeWave, RowAddress,
+use scandal::operator::probe::ProbeCache;
+use scandal::operator::probe::{
+    CompositeKey, KeySchema, RandomProbe, RandomProbeBatch, RandomProbeProgress, RandomProbeWave,
+    RowAddress,
 };
+use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, Plan, RowSet};
 use scandal_bench::open::{full_request, open_planned};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_vortex::VortexFormat;
@@ -126,23 +127,23 @@ fn pump_multi_objects(scheduler: &IoScheduler, objects: &FxHashMap<ObjectId, Byt
 }
 
 fn drive_probe_wave(
-    probe: &mut Probe,
+    probe: &mut RandomProbe,
     objects: &FxHashMap<ObjectId, Bytes>,
-) -> VortexResult<(ProbeBatch, PumpStats)> {
+) -> VortexResult<(RandomProbeBatch, PumpStats)> {
     let mut io = PumpStats::default();
     for _ in 0..1_024 {
         match probe.step()? {
-            PointProbeProgress::Batch(b) => return Ok((b, io)),
-            PointProbeProgress::Yield => {}
-            PointProbeProgress::Blocked(_) => {
+            RandomProbeProgress::Batch(b) => return Ok((b, io)),
+            RandomProbeProgress::Yield => {}
+            RandomProbeProgress::Blocked(_) => {
                 let step_io = pump_multi_objects(probe.scheduler(), objects);
                 io.gets += step_io.gets;
                 io.bytes += step_io.bytes;
             }
-            other => vortex_bail!("unexpected Probe progress while driving wave: {other:?}"),
+            other => vortex_bail!("unexpected RandomProbe progress while driving wave: {other:?}"),
         }
     }
-    vortex_bail!("Probe wave did not complete within 1024 steps")
+    vortex_bail!("RandomProbe wave did not complete within 1024 steps")
 }
 
 fn make_vortex_session() -> VortexSession {
@@ -412,7 +413,7 @@ fn unsorted_multi_file_row_id_probe_vortex_and_parquet_with_deletes_and_coalesci
     });
 
     let cache = ProbeCache::new(&scheduler, 8 << 20, 2 << 20);
-    let mut probe = Probe::open_files_with_cache(
+    let mut probe = RandomProbe::open_files_with_cache(
         vec![vx_deleted, pq_deleted],
         proj,
         None,
@@ -423,7 +424,7 @@ fn unsorted_multi_file_row_id_probe_vortex_and_parquet_with_deletes_and_coalesci
     // Unsorted `_row_id` wave mixing File 1 (Parquet), File 0 (Vortex), deleted rows (Vortex 500
     // and Parquet RG 1 row 2_500), live Parquet RG 0 row 452 (same local offset as 2_500 - 2_048!),
     // out-of-bounds row 99_999, duplicate request for Parquet row 17, and global `_row_id`!
-    let wave = ProbeWave::from_row_ids(vec![
+    let wave = RandomProbeWave::from_row_ids(vec![
         RowAddress::new(1, 7_777),                   // req 0 -> Parquet row 7777
         RowAddress::new(0, 500),                     // req 1 -> Deleted in Vortex! (missing)
         RowAddress::new(0, 42),                      // req 2 -> Vortex row 42
@@ -434,11 +435,11 @@ fn unsorted_multi_file_row_id_probe_vortex_and_parquet_with_deletes_and_coalesci
         RowAddress::new(1, 2_500),                   // req 7 -> Deleted in Parquet RG 1! (missing)
         RowAddress::new(1, 452), // req 8 -> Live in Parquet RG 0 (same local offset 452!)
     ]);
-    probe.push_wave(wave)?;
-    probe.finish();
+    probe.push_input(wave)?;
+    probe.finish_input();
 
     let (res, io_stats) = drive_probe_wave(&mut probe, &objects)?;
-    assert!(matches!(probe.step()?, PointProbeProgress::Done));
+    assert!(matches!(probe.step()?, RandomProbeProgress::Done));
 
     // Verify exact `found` bitmask (`req 1`, `req 4`, `req 7` are `false`; `req 8` is `true`!)
     assert_eq!(res.wave_len, 9);
@@ -514,7 +515,7 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
         };
 
         let cache = ProbeCache::new(&scheduler, 512 * 1024, 256 * 1024);
-        let mut probe = Probe::open_files_with_cache(
+        let mut probe = RandomProbe::open_files_with_cache(
             vec![plan],
             proj.clone(),
             Some(key_schema.clone()),
@@ -528,7 +529,7 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
             1_030, 1_045, 1_100, 1_210, 1_305, 1_490, 5_640, 5_700, 5_812, 5_900, 6_010, 6_120,
         ];
 
-        let build_hot_wave = |wave_seed: usize| -> (ProbeWave, Vec<Option<usize>>) {
+        let build_hot_wave = |wave_seed: usize| -> (RandomProbeWave, Vec<Option<usize>>) {
             let mut keys = Vec::with_capacity(24);
             let mut expected = Vec::with_capacity(24);
             // Permute order on every wave so requests are strictly unsorted!
@@ -551,12 +552,12 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
                     expected.push(Some(r));
                 }
             }
-            (ProbeWave::from_composite_keys(keys), expected)
+            (RandomProbeWave::from_composite_keys(keys), expected)
         };
 
         // Wave 1 (Cold): populates `S3FifoCache` (Small -> Main on subsequent waves + Pinned DictValues)
         let (w1, exp1) = build_hot_wave(1);
-        probe.push_wave(w1)?;
+        probe.push_input(w1)?;
         let (b1, io_wave1) = drive_probe_wave(&mut probe, &objects)?;
         verify_composite_batch(&b1, &exp1, &vx_sess)?;
         assert!(
@@ -567,7 +568,7 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
 
         // Wave 2: promotes hot zones into `S3FifoCache` Main queue (`0` new GETs!)
         let (w2, exp2) = build_hot_wave(2);
-        probe.push_wave(w2)?;
+        probe.push_input(w2)?;
         let (b2, io_wave2) = drive_probe_wave(&mut probe, &objects)?;
         verify_composite_batch(&b2, &exp2, &vx_sess)?;
         assert_eq!(io_wave2.gets, 0, "Wave 2 should hit 100% resident segments");
@@ -582,7 +583,7 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
                 ])
             })
             .collect();
-        probe.push_wave(ProbeWave::from_composite_keys(cold_keys))?;
+        probe.push_input(RandomProbeWave::from_composite_keys(cold_keys))?;
         let _ = drive_probe_wave(&mut probe, &objects)?;
 
         // Waves 3..=6: Hot working set MUST stay >= 80% cache hit rate with 0 physical GETs!
@@ -591,13 +592,13 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
         let mut warm_gets = 0usize;
         for seed in 3..=6 {
             let (w, exp) = build_hot_wave(seed);
-            probe.push_wave(w)?;
+            probe.push_input(w)?;
             let (b, io_w) = drive_probe_wave(&mut probe, &objects)?;
             verify_composite_batch(&b, &exp, &vx_sess)?;
             warm_gets += io_w.gets;
         }
-        probe.finish();
-        assert!(matches!(probe.step()?, PointProbeProgress::Done));
+        probe.finish_input();
+        assert!(matches!(probe.step()?, RandomProbeProgress::Done));
 
         let delta_hits = cache.stats().hits - pre_hits;
         let delta_misses = cache.stats().misses - pre_misses;
@@ -613,7 +614,7 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
 }
 
 fn verify_composite_batch(
-    res: &ProbeBatch,
+    res: &RandomProbeBatch,
     expected: &[Option<usize>],
     vx_sess: &VortexSession,
 ) -> VortexResult<()> {
@@ -685,14 +686,14 @@ fn non_ascending_composite_key_schema_and_deleted_key_filtering() -> VortexResul
 
     // Non-ascending composite key schema: `[FieldId(1) (sub_id), FieldId(0) (tenant_id)]`!
     let rev_schema = KeySchema::composite(vec![FieldId(1), FieldId(0)], None);
-    let mut probe = Probe::open(
+    let mut probe = RandomProbe::open(
         deleted_plan,
         ColMask::from_indices(vec![FieldId(0), FieldId(3)]),
         Arc::clone(&scheduler),
     )
     .with_key_schema(rev_schema);
 
-    let wave = ProbeWave::from_composite_keys(vec![
+    let wave = RandomProbeWave::from_composite_keys(vec![
         // req 0: row 5_123 -> `(sub_id = (5123 % 7)*100 = 600, tenant_id = 51_230)` -> LIVE!
         CompositeKey::new(vec![(((5_123 % 7) as i64) * 100).into(), 51_230_i64.into()]),
         // req 1: deleted row 3_000 in RG 1 -> MUST be filtered out!
@@ -702,8 +703,8 @@ fn non_ascending_composite_key_schema_and_deleted_key_filtering() -> VortexResul
         // req 3: swapped key components `(51_230, 600)` -> MUST NOT falsely match row 5_123!
         CompositeKey::new(vec![51_230_i64.into(), (((5_123 % 7) as i64) * 100).into()]),
     ]);
-    probe.push_wave(wave)?;
-    probe.finish();
+    probe.push_input(wave)?;
+    probe.finish_input();
 
     let (res, _) = drive_probe_wave(&mut probe, &objects)?;
     assert_eq!(res.wave_len, 4);

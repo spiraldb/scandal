@@ -29,18 +29,18 @@ use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectSpec, Priority, ReadBatchBuilder,
     ReadResult, ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal::plan::{
     BoundExpression, ColMask, EvalCx, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldTable,
     IoCx, LazyLayout, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity,
     and_collect, col, gt, lit, not_eq,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal::split::WindowedPlan;
 
 fn row_indices(rows: &RowSet) -> impl Iterator<Item = u64> + '_ {

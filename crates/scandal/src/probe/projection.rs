@@ -25,15 +25,15 @@ use super::reads::Reads;
 use super::search::Search;
 
 #[derive(Debug)]
-struct Selection {
+struct ProbeSelection {
     plan: Arc<Plan>,
     rows: RowSet,
     masks: Vec<FieldMask>,
-    stage: Option<Box<Stage>>,
+    decode: Option<Box<ProjectionDecode>>,
 }
 
 #[derive(Debug, Default)]
-struct Stage {
+struct ProjectionDecode {
     decode_cache: DecodeCache,
     lists: bool,
     pending_metadata: usize,
@@ -63,7 +63,7 @@ impl<F: FnMut(&dyn LeafNode, &RowSet, &PlanPath)> DecodeInputCollector for Input
     }
 }
 
-impl Selection {
+impl ProbeSelection {
     fn collect(
         &self,
         scratch: &DecodeCache,
@@ -73,7 +73,7 @@ impl Selection {
             leaf,
             dependencies: Dependencies::default(),
         };
-        let decode_cache = self.stage.as_ref().map_or(scratch, |s| &s.decode_cache);
+        let decode_cache = self.decode.as_ref().map_or(scratch, |s| &s.decode_cache);
         decode_cache.collect_inputs(
             None,
             &self.plan,
@@ -88,17 +88,17 @@ impl Selection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Projection(usize);
+pub(super) struct ProjectionId(usize);
 
 #[derive(Debug, Default)]
-pub(super) struct Projections {
-    selections: Vec<Selection>,
+pub(super) struct ProjectionBatch {
+    selections: Vec<ProbeSelection>,
     reads: Reads,
     scratch: DecodeCache,
     staged: Option<Box<Deferred>>,
 }
 
-impl Projections {
+impl ProjectionBatch {
     pub(super) fn reuse(&mut self, keys: ReadBuffers) {
         self.reads.reuse(&keys);
         if let Some(staged) = &mut self.staged {
@@ -114,8 +114,8 @@ impl Projections {
         rows: &RowSet,
         cols: &ColMask,
         scope: &IoScope,
-    ) -> VortexResult<Projection> {
-        let mut selection = Selection {
+    ) -> VortexResult<ProjectionId> {
+        let mut selection = ProbeSelection {
             plan: Arc::clone(plan),
             rows: rows.clone(),
             masks: {
@@ -126,7 +126,7 @@ impl Projections {
                     masks
                 }
             },
-            stage: None,
+            decode: None,
         };
         let index = self.selections.len();
         let deps = selection.collect(&self.scratch, |leaf, rows, path| {
@@ -146,12 +146,16 @@ impl Projections {
             );
         }
         self.selections.push(selection);
-        Ok(Projection(index))
+        Ok(ProjectionId(index))
     }
 
     /// Resolve against the same masks used to collect reads. A primary
     /// column can still have its own leaf when other keys are packed.
-    pub(super) fn search(&self, id: Projection, col: FieldId) -> VortexResult<Option<Search<'_>>> {
+    pub(super) fn search(
+        &self,
+        id: ProjectionId,
+        col: FieldId,
+    ) -> VortexResult<Option<Search<'_>>> {
         let selection = &self.selections[id.0];
         let n = selection.plan.row_count();
         if selection.rows.len() != n || !selection.rows.covers_range(0..n) {
@@ -175,7 +179,7 @@ impl Projections {
 
     pub(super) fn decode(
         &mut self,
-        id: Projection,
+        id: ProjectionId,
         slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
@@ -183,9 +187,9 @@ impl Projections {
         // Each binding is consumed once. Unordered output may keep the
         // rest of the wave alive long after this batch has been released.
         debug_assert!(self.staged.is_none());
-        let mut completed = sel.stage.take();
+        let mut completed = sel.decode.take();
         let decode_cache = match &mut completed {
-            Some(stage) => &mut stage.decode_cache,
+            Some(decode) => &mut decode.decode_cache,
             None => {
                 self.scratch.col_cache.clear();
                 &mut self.scratch
@@ -207,9 +211,9 @@ impl Projections {
 
     /// A whole-leaf binary search may narrow decode only when the new selection
     /// can use the same physical buffers. Point lookups can use a different index.
-    pub(super) fn narrow(&mut self, id: Projection, rows: &RowSet) -> VortexResult<bool> {
+    pub(super) fn narrow(&mut self, id: ProjectionId, rows: &RowSet) -> VortexResult<bool> {
         let sel = &mut self.selections[id.0];
-        if sel.stage.is_some() {
+        if sel.decode.is_some() {
             return Ok(false);
         }
         let mut requests = Vec::<IoRequest>::new();
@@ -255,13 +259,13 @@ impl Projections {
             if list.is_none() && !staged.dirty.is_empty() {
                 for index in mem::take(&mut staged.dirty) {
                     let sel = &mut self.selections[index];
-                    let stage = sel
-                        .stage
+                    let decode = sel
+                        .decode
                         .as_mut()
                         .ok_or_else(|| vortex_err!("list probe lost its decode cache"))?;
-                    debug_assert!(stage.lists);
-                    debug_assert_eq!(stage.pending_metadata, 0);
-                    if !stage.decode_cache.resolve_lists(
+                    debug_assert!(decode.lists);
+                    debug_assert_eq!(decode.pending_metadata, 0);
+                    if !decode.decode_cache.resolve_lists(
                         &sel.plan,
                         &sel.rows,
                         &sel.masks,
@@ -288,7 +292,7 @@ impl Projections {
             debug_assert!(
                 self.selections
                     .iter()
-                    .filter_map(|s| s.stage.as_ref())
+                    .filter_map(|s| s.decode.as_ref())
                     .all(|s| !s.lists && s.active.is_empty())
             );
             self.reads.buffers = mem::take(&mut self.reads.buffers).merged(staged.reads.buffers);

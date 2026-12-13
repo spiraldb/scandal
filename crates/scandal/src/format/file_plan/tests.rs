@@ -116,7 +116,7 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
     assert!(!plan.needs_file_permit());
     assert_eq!(plan.work_units(), 2);
     let mut splitter = Scan::splitter(Arc::clone(&plan), 2).with_child_sources(["first", "second"]);
-    let crate::split::SplitProgress::Done(splits) = splitter.step()? else {
+    let crate::split::SplitterProgress::Done(splits) = splitter.step()? else {
         panic!("resident data blocked on an open")
     };
     assert_eq!(splitter.stats().lazy_expansions, 0);

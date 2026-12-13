@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use arrow_array::UInt64Array;
 use bytes::Bytes;
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions};
 use scandal::plan::{ColMask, FieldId, LazyNode, Plan, bound};
-use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions};
 use vortex_error::{VortexResult, vortex_err};
 
 use super::{PROBE, Timing, Trace, open_file, write_keys};

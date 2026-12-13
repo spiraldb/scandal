@@ -7,16 +7,16 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
-use scandal::ScanRequest;
 use scandal::format::{
     Directory, ExpansionRequest, FileCatalog, FileFormat, FileSchemaPolicy, Layout,
 };
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerStep};
 use scandal::plan::{
     BoundExpression, CompareOperator, IoCx, LazyLayout, LazyNode, Plan, RowIdLeaf, dynamic, eq,
     lit, root,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerStep};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;

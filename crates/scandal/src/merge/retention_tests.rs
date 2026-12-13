@@ -14,7 +14,7 @@ use crate::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, Priority, ReadResult,
     ReadTarget,
 };
-use crate::kernel::{MergePolicy, SortOrder};
+use crate::kernel::{DuplicateKeyPolicy, SortOrder};
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::{ColMask, EvalCx, FieldId, LeafNode, Plan, ReadBuffers, RowSet};
 use crate::scan::worker::WORKER_SESSION;
@@ -60,7 +60,7 @@ impl LeafNode for Segment {
 }
 
 fn expect_keys(merge: &mut Merge<i64>, expected: &[i64]) -> VortexResult<()> {
-    let MergeProgress::Batch(batch) = merge.step_io()? else {
+    let MergeProgress::Batch(batch) = merge.step()? else {
         vortex_bail!("expected {expected:?} without another physical read");
     };
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
@@ -98,7 +98,7 @@ fn refills_reuse_one_segment_then_yield_the_entire_budget_to_the_tail() -> Vorte
             FieldId(0),
             ColMask::all(),
             SortOrder::ascending_sql(),
-            MergePolicy::KeepAll,
+            DuplicateKeyPolicy::KeepAll,
             Arc::clone(&scheduler),
         )
         .with_window_rows(2);
@@ -113,7 +113,7 @@ fn refills_reuse_one_segment_then_yield_the_entire_budget_to_the_tail() -> Vorte
             let bytes = ByteBuffer::from(keys.collect::<Vec<_>>());
             scheduler.complete(id, Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
         };
-        assert!(matches!(merge.step_io()?, MergeProgress::Blocked(_)));
+        assert!(matches!(merge.step()?, MergeProgress::Blocked(_)));
         complete(dispatch(head), 0..16);
         for key in (0..16).step_by(2) {
             expect_keys(&mut merge, &[key, key + 1])?;
@@ -123,19 +123,17 @@ fn refills_reuse_one_segment_then_yield_the_entire_budget_to_the_tail() -> Vorte
         if matches!(exit, Exit::DropPrefix) {
             drop(merge);
         } else {
-            assert!(matches!(merge.step_io()?, MergeProgress::Blocked(_)));
+            assert!(matches!(merge.step()?, MergeProgress::Blocked(_)));
             let id = dispatch(tail);
             assert_eq!(budget.total_bytes(), 128);
             if matches!(exit, Exit::FailTail) {
                 scheduler.complete(id, Err(Arc::new(vortex_err!("tail failure"))));
-                assert!(
-                    matches!(merge.step_io(), Err(e) if e.to_string().contains("tail failure"))
-                );
+                assert!(matches!(merge.step(), Err(e) if e.to_string().contains("tail failure")));
             } else {
                 complete(id, 16..144);
                 expect_keys(&mut merge, &[16, 17, 18])?;
             }
-            assert!(matches!(merge.step_io()?, MergeProgress::Done));
+            assert!(matches!(merge.step()?, MergeProgress::Done));
             assert_eq!(budget.total_bytes(), 0);
             drop(merge);
         }
@@ -161,12 +159,12 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
         FieldId(0),
         ColMask::all(),
         SortOrder::ascending_sql(),
-        MergePolicy::KeepAll,
+        DuplicateKeyPolicy::KeepAll,
         Arc::clone(&scheduler),
     )
     .with_window_rows(1);
     for index in 0_u8..12 {
-        assert!(matches!(merge.step_io()?, MergeProgress::Blocked(_)));
+        assert!(matches!(merge.step()?, MergeProgress::Blocked(_)));
         assert_eq!(scheduler.admission().retained_bytes, 0);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
@@ -178,7 +176,7 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
         expect_keys(&mut merge, &[i64::from(index)])?;
         assert!(scheduler.admission().retained_bytes <= 16);
     }
-    assert!(matches!(merge.step_io()?, MergeProgress::Done));
+    assert!(matches!(merge.step()?, MergeProgress::Done));
     assert_eq!(scheduler.admission().retained_bytes, 0);
     Ok(())
 }

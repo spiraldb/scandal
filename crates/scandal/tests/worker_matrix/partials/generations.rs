@@ -5,12 +5,12 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use scandal::ScanRequest;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, BoundExpression, DynamicExpressionSource,
     NumericalAggregateOpts, case_when, dynamic_expression, eq, get_item, gt_eq, lit, root,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;

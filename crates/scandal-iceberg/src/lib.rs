@@ -25,14 +25,14 @@ mod tests {
     use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
     use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-    use scandal::ScanRequest;
     use scandal::format::{IndexProbeCounters, LayoutHints, LayoutRequirements, PrunedZones};
     use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity};
+    use scandal::operator::scan::ScanRequest;
+    use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
     use scandal::plan::{
         DeleteSource, EvalCx, FieldId, IoCx, LazyLayout, LazyNode, LeafNode, Plan, ReadBuffers,
         RowSet, bound,
     };
-    use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
     use super::{
         ChainedDeleteSource, DataFileEntry, DeleteFileIdentity, IcebergSnapshotNode,

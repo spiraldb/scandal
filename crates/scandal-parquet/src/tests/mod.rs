@@ -1,7 +1,7 @@
 mod layout_reuse;
 mod nested;
 #[cfg(feature = "probe")]
-mod parquet_semi_join_e2e;
+mod parquet_sorted_probe_e2e;
 mod partial_satisfaction_e2e;
 mod prop_parquet_dremel;
 
@@ -33,13 +33,13 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, ColMask, CompareOperator, FieldId, FieldMask, FieldMaskOps, FloatOrder,
     IndexEvidence, IoCx, MetadataRequest, Plan, ReadPreview, RowSequence, RowSet,
     ScalarCompareMode, SecondaryIndex, SeekGranularity, ValueBound, ZoneSelection, ZoneSource,
     bound,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 use crate::metadata::pq_err;
 use crate::pages::decompress::PageRangePlanner;
@@ -48,7 +48,7 @@ use crate::{
     ParquetPlanBuilder, ParquetSchemaMap, ParquetSession, ParquetStatsExtractor, ParquetZoneSource,
     is_all_dictionary_encoded,
 };
-use scandal::ScanRequest;
+use scandal::operator::scan::ScanRequest;
 
 /// Drives an async sans-IO future to completion against an in-memory `Bytes` buffer via `ParquetIoPump`.
 pub(super) fn run_sans_io<T, F: Future<Output = VortexResult<T>>>(

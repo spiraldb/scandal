@@ -3,7 +3,7 @@ use std::task::Poll;
 
 use super::*;
 use crate::io::ReadBatchStep;
-use crate::split::{SplitProgress, Splitter};
+use crate::split::{Splitter, SplitterProgress};
 
 #[test]
 fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResult<()> {
@@ -243,7 +243,7 @@ fn self_waking_split_returns_the_observed_epoch_to_the_driver() -> VortexResult<
         target,
     ))));
     let mut splitter = Splitter::new(plan, 1).with_scheduler(io.clone());
-    let SplitProgress::Blocked(waiter) = splitter.step()? else {
+    let SplitterProgress::Blocked(waiter) = splitter.step()? else {
         panic!("split should need the lazy input")
     };
     assert!(waiter.has_advanced());
@@ -256,6 +256,6 @@ fn self_waking_split_returns_the_observed_epoch_to_the_driver() -> VortexResult<
             None,
         )),
     );
-    assert!(matches!(splitter.step()?,SplitProgress::Done(splits) if splits.len()==1));
+    assert!(matches!(splitter.step()?,SplitterProgress::Done(splits) if splits.len()==1));
     Ok(())
 }

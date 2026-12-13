@@ -56,12 +56,12 @@ use scandal::format::{FileFormat, LayoutHints, LayoutRequirements};
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan};
 use scandal::plan::{
     BoundExpression, ColMask, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource,
     Expression, FieldId, Plan, ScalarFnExprExt, and, col, eq, get_item, gt_eq, lit, lt, lt_eq, or,
     root,
 };
-use scandal::scan::{OrderMode, Scan};
 use scandal_bench::compat::{PartitionStream, RecordBatchStream, SyncPullScanner};
 use scandal_bench::open::{full_request, open_full, open_planned};
 use scandal_parquet::ParquetFormat;

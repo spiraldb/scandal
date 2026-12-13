@@ -15,10 +15,10 @@ use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_error::{VortexResult, vortex_err};
 
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::format::{LayoutHints, LayoutRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
 use scandal::plan::{ColMask, FieldId, IoCx, MetadataRequest, Plan, RowSequence, bound};
 

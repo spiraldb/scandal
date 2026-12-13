@@ -10,10 +10,10 @@ use std::task::{Context, Poll, Waker};
 
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_schema::SchemaRef;
-use scandal::ScanRequest;
 use scandal::format::{FileFormat, LayoutRequirements};
 use scandal::host::HostIoDriver;
 use scandal::io::IoScheduler;
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::ColMask;
 use scandal::{IoCx, Plan};
 use scandal_parquet::{ParquetFormat, ParquetSession};

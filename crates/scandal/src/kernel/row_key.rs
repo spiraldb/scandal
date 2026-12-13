@@ -706,7 +706,9 @@ mod tests {
     use vortex_buffer::BitBuffer;
     use vortex_error::VortexResult;
 
-    use crate::kernel::{LoserTree, MergePolicy, NullsOrder, ProbeKey, SortOrder, ZoneKeySpan};
+    use crate::kernel::{
+        DuplicateKeyPolicy, LoserTree, NullsOrder, ProbeKey, SortOrder, ZoneKeySpan,
+    };
     use crate::plan::FieldId;
 
     use super::{CompositeKeySpec, SortKeyColumn};
@@ -882,7 +884,7 @@ mod tests {
         let order = SortOrder::ascending_sql();
         let disj_tree = LoserTree::new(
             vec![Some(r0_min.clone()), Some(r1_min.clone())],
-            MergePolicy::LastWriteWins,
+            DuplicateKeyPolicy::LastWriteWins,
             |a, b| a.cmp_order(b, order),
         );
         assert_eq!(
@@ -909,7 +911,7 @@ mod tests {
         };
         let tie_tree = LoserTree::new(
             vec![Some(tie_min.clone()), Some(r1_min.clone())],
-            MergePolicy::LastWriteWins,
+            DuplicateKeyPolicy::LastWriteWins,
             |a, b| a.cmp_order(b, order),
         );
         assert_eq!(

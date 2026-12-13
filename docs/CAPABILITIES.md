@@ -4,6 +4,8 @@ Technical guide to every execution, I/O, pruning, pushdown, and format-integrati
 
 ---
 
+The [executable host loops](../crates/scandal/tests/operators.rs) use `scandal::operator::scan`, `scandal::operator::probe` and `scandal::operator::merge`. Each driver returns its own progress enum. Both probes accept `push_input` and `finish_input`. After finishing input, keep stepping until `Done` to drain pending output.
+
 ## Execution, Scheduling & Memory
 
 ### Sans-IO Execution Core & Work-Stealing
@@ -61,7 +63,7 @@ The compiler (`crates/scandal/src/compile/`) normalizes complex boolean predicat
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/opt-probe-dynfilter-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/opt-probe-dynfilter-light.svg">
-  <img alt="ScanDAL join optimizer rules: Panel A shows SortedProbeRule replacing a semi/anti HashJoin full probe with Probe::Sorted(Include/Exclude) galloping over zone min/max (99.2% blocks skipped, 9.9× less NVMe I/O, 65× fewer S3 bytes); Panel B shows DynamicExpression broadcasting live min/max, InSet, and Bloom bounds into the active Scan frontier to prune remaining zones before I/O (4,194 Vortex zones and 664 Parquet row groups pruned on TPC-H SF=1 S3)." src="assets/opt-probe-dynfilter-light.svg" width="100%">
+  <img alt="ScanDAL join optimizer rules: Panel A shows SortedProbeRule replacing a semi/anti HashJoin full probe with SortedProbe(Include/Exclude) galloping over zone min/max (99.2% blocks skipped, 9.9× less NVMe I/O, 65× fewer S3 bytes); Panel B shows DynamicExpression broadcasting live min/max, InSet, and Bloom bounds into the active Scan frontier to prune remaining zones before I/O (4,194 Vortex zones and 664 Parquet row groups pruned on TPC-H SF=1 S3)." src="assets/opt-probe-dynfilter-light.svg" width="100%">
 </picture>
 
 ### Dictionary-Values Filter Pushdown & Cross-Chunk Sharing
@@ -154,16 +156,16 @@ Formats expose exact row counts, column byte sizes, and min/max/null statistics 
 
 ## Specialized Access Patterns
 
-### Probe::Random (Point Lookups, Vector Hydration & ProbeRouter)
+### RandomProbe (Point Lookups and Vector Hydration)
 `crates/scandal/src/probe/random/` executes batched random row-ID and composite-key point lookups directly into compressed blocks/pages (used for vector hydration, Top-K late payload fetch, and key-value serving). Hosts: the C ABI in `crates/scandal-ffi` (`scandal_probe_open`), and in DataFusion the experimental `TopKLateMaterializeProbeRule`, which reads only sort, filter and row-address columns for `ORDER BY … LIMIT k` and then probes the payload for the `k` winners (installed only by `register_scandal_new_rules`, tests only):
 - Backed by the scan-resistant **S3-FIFO** block cache: **`0.50 ms` p50** (`107.1×` faster than uncached, `99.7%` hit rate on Vortex; `19.6×` / `98.6%` on Parquet) even under heavy scan pollution.
-- **`ProbeRouter`**: bounded-load consistent hashing across distributed nodes caps `18%` hot-key skew at **`1.25×`** max load (vs `3.64×` strict JumpHash), achieving `92.7%` warm hit rate and `3.75×` fewer S3 GETs than round-robin.
+- Hosts can use `CompositeKey::routing_hash` to assign keys to their own partitions.
 
-### Probe::Sorted (Compressed-Domain Semi-Join & Anti-Join)
+### SortedProbe (Compressed-Domain Semi-Join & Anti-Join)
 `crates/scandal/src/probe/sorted/` (`SortedProbeJoinRule` in DataFusion, opt-in, `probe` feature) executes merge-style sorted key lookups directly against sorted/zoned files:
 - **`Include` (semi-join)** and **`Exclude` (anti-join)** gallop across zone maps without decoding skipped blocks (`99.2%` of blocks skipped at `0.01%` key selectivity; `19.0×` faster NVMe / `65.0×` fewer S3 bytes on 6M-row Vortex). See Panel A of the diagram under [Fused Native Dynamic Runtime Filters](#fused-native-dynamic-runtime-filters).
 
 ### Merge (Zero-Recompression K-Way LSM Compaction)
-`crates/scandal/src/merge/` runs a k-way loser-tree merge (`MergePolicy::KeepAll`, `LastWriteWins`, or `Combine` with `SumNumeric` / `LatestNonNull` folding) over sorted runs. Keys are primitive numbers, strings, byte strings, or composite multi-column `RowKey`s row-encoded with `vortex-row` (`crates/scandal/src/kernel/row_key.rs`). No query-engine host calls `Merge` yet; it is driven from Rust (tests and `scandal-bench`):
+`crates/scandal/src/merge/` runs a k-way loser-tree merge (`DuplicateKeyPolicy::KeepAll`, `LastWriteWins`, or `Combine` with `SumNumeric` / `LatestNonNull` folding) over sorted runs. Keys are primitive numbers, strings, byte strings, or composite multi-column `RowKey`s row-encoded with `vortex-row` (`crates/scandal/src/kernel/row_key.rs`). No query-engine host calls `Merge` yet; it is driven from Rust (tests and `scandal-bench`):
 - Automatically detects non-overlapping key zones and emits them as **`PassthroughZone`s** — copying compressed segments byte-for-byte into the output file with zero decode and zero re-compression (`3.21×–4.08×` faster, `746.3 MiB/s`).
 - Works even across **heterogeneous formats** (e.g., 4-way `.duckdb` + `.vortex` compaction in a single `Merge` stream).

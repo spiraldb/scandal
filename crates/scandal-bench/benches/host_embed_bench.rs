@@ -46,6 +46,7 @@ use scandal::format::{FileFormat, LayoutHints, LayoutRequirements};
 use scandal::host::HostIoDriver;
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
     DynamicExpressionSource, EvalCx, FieldMaskOps, FieldPath, LazyNode, LeafNode, ReadBuffers,
@@ -54,8 +55,8 @@ use scandal::plan::{
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, ReadResult, RowSet, Scan,
-    SortOrder, WorkerProgress, ZoneKeySpan,
+    ObjectId, ObjectIdentity, ObjectSpec, Plan, Priority, ReadResult, RowSet, SortOrder,
+    ZoneKeySpan,
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::{RecordBatchStream, SyncPullScanner};
@@ -65,7 +66,7 @@ use scandal_iceberg::{PosDeleteSource, PuffinDv};
 use scandal_orc::{OrcBlockCache, OrcBlockKey, OrcRowIndexZoneSource, OrcStripeLayout};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_tokio::ObjectStoreDriver;
-use scandal_vortex::{VortexFileNode, VortexFormat, VortexSemiJoinZones};
+use scandal_vortex::{VortexFileNode, VortexFormat, VortexKeySpans};
 use vortex::VortexSessionDefault;
 use vortex::buffer::Alignment;
 use vortex::scalar::Scalar;
@@ -1220,7 +1221,7 @@ async fn open_vortex_zoned_plan_sans_io(
     let (footer, raw_plan) = drive_host_driver_future(open_fut.as_mut(), scheduler, driver).await?;
 
     let mut z_sess = scope.session();
-    let Some(meta_fetch) = VortexSemiJoinZones::start_load(
+    let Some(pending_zone_read) = VortexKeySpans::start_load(
         &footer,
         FieldId(0),
         obj_id,
@@ -1231,7 +1232,7 @@ async fn open_vortex_zoned_plan_sans_io(
         return Ok(raw_plan);
     };
     let handle = loop {
-        match meta_fetch.batch.poll() {
+        match pending_zone_read.batch.poll() {
             ReadBatchStep::Ready(res) => {
                 let mut hs = res.map_err(|e| format!("{e}"))?;
                 break hs.pop().ok_or("missing vortex zone stats handle")?;
@@ -1241,8 +1242,11 @@ async fn open_vortex_zoned_plan_sans_io(
             }
         }
     };
-    let Some(spans) =
-        VortexSemiJoinZones::decode_spans::<i64>(&meta_fetch, handle, SortOrder::ascending_sql())?
+    let Some(spans) = VortexKeySpans::decode_spans::<i64>(
+        &pending_zone_read,
+        handle,
+        SortOrder::ascending_sql(),
+    )?
     else {
         return Ok(raw_plan);
     };

@@ -1,4 +1,4 @@
-//! End-to-end Phase 2 Driver 2 (`SemiJoin`) tests over real sorted Parquet v1/v2 files.
+//! End-to-end Phase 2 Driver 2 (`SortedProbe`) tests over real sorted Parquet v1/v2 files.
 //!
 //! Validates:
 //! - Real multi-RowGroup, multi-page sorted Parquet files (`Int64` in both `PLAIN` and
@@ -30,16 +30,17 @@ use crate::{
     ParquetFormat, ParquetIoPump, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession,
     ParquetStatsExtractor,
 };
-use scandal::ScanRequest;
 use scandal::compile::{EvidenceEvaluator, ScanProgram};
 use scandal::format::{FileFormat, LayoutHints, LayoutRequirements, OrderedScanHint};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
-use scandal::plan::{ColMask, FieldId, IoCx};
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
-use scandal::semi_join::{
-    ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats, ZoneKeySpans,
+use scandal::operator::probe::{
+    ProbeKey, SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeStats,
+    ZoneKeySpans,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::plan::{ColMask, FieldId, IoCx};
 
 const PAGE_ROWS: usize = 1_024;
 const PAGES_PER_RG: usize = 4;
@@ -183,13 +184,13 @@ fn measure_full_parquet_scan_io(
 /// Opens `file_bytes` through [`ParquetFormat`], plans it as an ordered scan over the key's pages
 /// carrying the key and `proj_cols`, asking for the key's finest zones, and probes it with the
 /// key spans the plan's zone answers give, as a host's sorted probe does.
-fn open_parquet_semi_join_uncoalesced<K: ProbeKey>(
+fn open_parquet_sorted_probe_uncoalesced<K: ProbeKey>(
     file_bytes: &Bytes,
     key_col: FieldId,
     proj_cols: ColMask,
     order: SortOrder,
-    order_mode: SemiJoinOrderMode,
-) -> VortexResult<(Arc<IoScheduler>, SemiJoin<K>, PumpStats)> {
+    order_mode: SortedProbeOrderMode,
+) -> VortexResult<(Arc<IoScheduler>, SortedProbe<K>, PumpStats)> {
     open_with_spans(file_bytes, key_col, proj_cols, order, order_mode, |spans| {
         spans
     })
@@ -200,9 +201,9 @@ fn open_with_spans<K: ProbeKey>(
     key_col: FieldId,
     proj_cols: ColMask,
     order: SortOrder,
-    order_mode: SemiJoinOrderMode,
+    order_mode: SortedProbeOrderMode,
     select: impl FnOnce(Option<ZoneKeySpans<K>>) -> Option<ZoneKeySpans<K>>,
-) -> VortexResult<(Arc<IoScheduler>, SemiJoin<K>, PumpStats)> {
+) -> VortexResult<(Arc<IoScheduler>, SortedProbe<K>, PumpStats)> {
     let format = ParquetFormat::new(ParquetSession::new());
     let (scheduler, obj_id) = make_uncoalesced_scheduler(file_bytes);
 
@@ -239,7 +240,7 @@ fn open_with_spans<K: ProbeKey>(
         file_bytes,
         planned.expand_files(&request, &mut io_cx, 1),
     )?;
-    let sj = SemiJoin::open(
+    let sorted_probe = SortedProbe::open(
         plan,
         key_col,
         proj_cols,
@@ -247,57 +248,58 @@ fn open_with_spans<K: ProbeKey>(
         order_mode,
         Arc::clone(&scheduler),
     );
-    let sj = match select(spans) {
-        Some(spans) if !spans.is_empty() => sj.with_zone_spans(spans),
-        _ => sj,
+    let sorted_probe = match select(spans) {
+        Some(spans) if !spans.is_empty() => sorted_probe.with_zone_spans(spans),
+        _ => sorted_probe,
     };
     let mut io = open_io;
     io.add(plan_io.gets, plan_io.bytes);
-    Ok((scheduler, sj, io))
+    Ok((scheduler, sorted_probe, io))
 }
 
-fn run_semi_join_batches<K: ProbeKey>(
-    sj: &mut SemiJoin<K>,
+fn run_sorted_probe_batches<K: ProbeKey>(
+    sorted_probe: &mut SortedProbe<K>,
     scheduler: &IoScheduler,
     key_batches: &[Vec<K>],
     file_bytes: &Bytes,
 ) -> VortexResult<(Vec<vortex_array::ArrayRef>, PumpStats, Vec<u64>)> {
     let mut batches = Vec::new();
     let mut io = PumpStats::default();
-    let mut seek_hints = Vec::new();
+    let mut seek_row_hints = Vec::new();
     let mut batch_idx = 0usize;
     let mut finished_pushed = false;
 
     loop {
-        match sj.step()? {
-            ProbeProgress::NeedKeys { seek_hint } => {
-                seek_hints.push(seek_hint);
+        match sorted_probe.step()? {
+            SortedProbeProgress::NeedInput => {
+                assert!(!finished_pushed, "requested more keys after finish_input");
+                seek_row_hints.push(sorted_probe.cursor().seek_row_hint);
                 if batch_idx < key_batches.len() {
-                    sj.push_keys(&key_batches[batch_idx])?;
+                    sorted_probe.push_input(&key_batches[batch_idx])?;
                     batch_idx += 1;
-                } else if !finished_pushed {
-                    sj.finish_keys();
+                } else {
+                    sorted_probe.finish_input();
                     finished_pushed = true;
                 }
             }
-            ProbeProgress::Yield => {}
-            ProbeProgress::Blocked(_) => {
+            SortedProbeProgress::Yield => {}
+            SortedProbeProgress::Blocked(_) => {
                 let (g, b) = ParquetIoPump::pump_in_memory(scheduler, file_bytes);
-                assert!(g > 0, "SemiJoin Blocked must have queued physical reads");
+                assert!(g > 0, "SortedProbe Blocked must have queued physical reads");
                 io.add(g, b);
             }
-            ProbeProgress::Batch(arr) => batches.push(arr),
-            ProbeProgress::Done => break,
+            SortedProbeProgress::Batch(arr) => batches.push(arr),
+            SortedProbeProgress::Done => break,
         }
     }
-    Ok((batches, io, seek_hints))
+    Ok((batches, io, seek_row_hints))
 }
 
 #[cfg(test)]
 mod tests {
     use scandal::host::{HostIoDriver, MemoryObjectDriver};
     use scandal::kernel::CompositeKeySpec;
-    use scandal::semi_join::MatchMode;
+    use scandal::operator::probe::MatchMode;
     use vortex_array::dtype::{FieldNames, FieldPath};
 
     use super::*;
@@ -343,24 +345,24 @@ mod tests {
             runs.push((plan, None));
         }
 
-        let mut probe = SemiJoin::open_composite_runs(
+        let mut probe = SortedProbe::open_composite_runs(
             runs,
             CompositeKeySpec::single(FieldId(0), SortOrder::ascending_sql()),
             ColMask::from_paths([
                 FieldPath::from_name("k").push("a"),
                 FieldPath::from_name("v"),
             ]),
-            SemiJoinOrderMode::KeyOrdered,
+            SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
         )
         .with_match_mode(MatchMode::Exclude);
-        probe.finish_keys();
+        probe.finish_input();
 
         let mut ctx = session.create_execution_ctx();
         let mut values = Vec::new();
         loop {
             match probe.step()? {
-                ProbeProgress::Batch(batch) => {
+                SortedProbeProgress::Batch(batch) => {
                     let rows = batch.execute::<StructArray>(&mut ctx)?;
                     assert_eq!(rows.names(), &FieldNames::from(["k", "v"]));
                     let key = rows
@@ -374,12 +376,12 @@ mod tests {
                         .execute::<PrimitiveArray>(&mut ctx)?;
                     values.extend_from_slice(v.as_slice::<i64>());
                 }
-                ProbeProgress::Blocked(_) => {
+                SortedProbeProgress::Blocked(_) => {
                     driver.drive_sync(&scheduler, 64);
                 }
-                ProbeProgress::Yield => {}
-                ProbeProgress::NeedKeys { .. } => vortex_bail!("keys already finished"),
-                ProbeProgress::Done => break,
+                SortedProbeProgress::Yield => {}
+                SortedProbeProgress::NeedInput => vortex_bail!("keys already finished"),
+                SortedProbeProgress::Done => break,
             }
         }
         assert_eq!(values, [10, 20]);
@@ -387,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn parquet_semi_join_sorted_int64_plain_and_dict_selectivities() -> VortexResult<()> {
+    fn parquet_sorted_probe_int64_plain_and_dict_selectivities() -> VortexResult<()> {
         let session = ParquetSession::new();
         let n_rows = 4 * RG_ROWS; // 4 RowGroups * 4 pages * 1,024 rows = 16,384 rows (16 page zones!)
         let keys_col: Vec<i64> = (0..n_rows as i64)
@@ -406,7 +408,7 @@ mod tests {
                 }
             })
             .collect();
-        // Unprojected heavy string column ensuring neither SemiJoin nor Scan touches unprojected data/indexes.
+        // Unprojected heavy string column ensuring neither SortedProbe nor Scan touches unprojected data/indexes.
         let unproj_col: Vec<String> = (0..n_rows)
             .map(|i| format!("unprojected_wide_column_blob_{i:06}_{}", "x".repeat(48)))
             .collect();
@@ -451,7 +453,7 @@ mod tests {
             assert_eq!(full_rows, n_rows);
 
             eprintln!(
-                "\n=== Parquet SemiJoin Int64 ({enc_label}, {n_rows} rows, {num_rgs} RGs / 16 pages) vs Full Scan ({} GETs, {} B) ===",
+                "\n=== Parquet SortedProbe Int64 ({enc_label}, {n_rows} rows, {num_rgs} RGs / 16 pages) vs Full Scan ({} GETs, {} B) ===",
                 full_io.gets, full_io.bytes
             );
 
@@ -491,23 +493,28 @@ mod tests {
                     .map(|c| c.to_vec())
                     .collect();
 
-                let (scheduler, mut sj, open_io) = open_parquet_semi_join_uncoalesced::<i64>(
-                    &file_bytes,
-                    FieldId(0),
-                    proj.clone(),
-                    SortOrder::ascending_sql(),
-                    SemiJoinOrderMode::KeyOrdered,
-                )?;
+                let (scheduler, mut sorted_probe, open_io) =
+                    open_parquet_sorted_probe_uncoalesced::<i64>(
+                        &file_bytes,
+                        FieldId(0),
+                        proj.clone(),
+                        SortOrder::ascending_sql(),
+                        SortedProbeOrderMode::KeyOrdered,
+                    )?;
 
-                let (batches, probe_io, seek_hints) =
-                    run_semi_join_batches(&mut sj, &scheduler, &key_batches, &file_bytes)?;
+                let (batches, probe_io, seek_row_hints) = run_sorted_probe_batches(
+                    &mut sorted_probe,
+                    &scheduler,
+                    &key_batches,
+                    &file_bytes,
+                )?;
                 let total_gets = open_io.gets + probe_io.gets;
                 let total_bytes = open_io.bytes + probe_io.bytes;
-                let st: SemiJoinStats = sj.stats();
+                let st: SortedProbeStats = sorted_probe.stats();
 
                 assert!(
-                    seek_hints.windows(2).all(|w| w[0] <= w[1]),
-                    "seek_hint must advance monotonically: {seek_hints:?}"
+                    seek_row_hints.windows(2).all(|w| w[0] <= w[1]),
+                    "seek_row_hint must advance monotonically: {seek_row_hints:?}"
                 );
 
                 // Count touched vs completely skipped RowGroups from target + pure-miss pages.
@@ -632,11 +639,11 @@ mod tests {
             ..SortOrder::ascending_sql()
         };
         let key = FieldId(0);
-        let spans = ParquetStatsExtractor::extract_semi_join_spans::<f64>(
+        let spans = ParquetStatsExtractor::extract_sorted_probe_spans::<f64>(
             &metadata, &schema, key, order, &session,
         )?;
         assert!(
-            ParquetStatsExtractor::extract_semi_join_spans_for_row_groups::<f64>(
+            ParquetStatsExtractor::extract_sorted_probe_spans_for_row_groups::<f64>(
                 &metadata,
                 &schema,
                 key,
@@ -653,7 +660,7 @@ mod tests {
                 key,
                 ColMask::from_indices(vec![key, FieldId(1)]),
                 order,
-                SemiJoinOrderMode::KeyOrdered,
+                SortedProbeOrderMode::KeyOrdered,
                 |planned| match source {
                     Evidence::None => None,
                     Evidence::Direct => Some(spans.clone()),
@@ -667,7 +674,7 @@ mod tests {
                 },
             )?;
             let (batches, _, _) =
-                run_semi_join_batches(&mut probe, &scheduler, &[vec![f64::NAN]], &bytes)?;
+                run_sorted_probe_batches(&mut probe, &scheduler, &[vec![f64::NAN]], &bytes)?;
             let mut ctx = session.create_execution_ctx();
             let mut ids = Vec::new();
             for batch in batches {
@@ -684,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn parquet_semi_join_sorted_float64_minus_zero_and_nullable() -> VortexResult<()> {
+    fn parquet_sorted_probe_float64_minus_zero_and_nullable() -> VortexResult<()> {
         let session = ParquetSession::new();
         let n_rows = 2 * RG_ROWS; // 2 RowGroups * 4 pages * 1,024 rows = 8,192 rows (8 page zones!)
         let zero_page_start = 2 * PAGE_ROWS; // Page 2 holds interleaved -0.0 and +0.0!
@@ -740,17 +747,22 @@ mod tests {
             let batch1 = vec![-21.00_f64, -0.0_f64];
             let batch2 = vec![0.0_f64, outlier_val, 55.25_f64];
 
-            let (scheduler, mut sj, open_io) = open_parquet_semi_join_uncoalesced::<f64>(
-                &file_bytes,
-                FieldId(0),
-                proj,
-                SortOrder::ascending_sql(),
-                SemiJoinOrderMode::KeyOrdered,
-            )?;
+            let (scheduler, mut sorted_probe, open_io) =
+                open_parquet_sorted_probe_uncoalesced::<f64>(
+                    &file_bytes,
+                    FieldId(0),
+                    proj,
+                    SortOrder::ascending_sql(),
+                    SortedProbeOrderMode::KeyOrdered,
+                )?;
 
-            let (batches, probe_io, _) =
-                run_semi_join_batches(&mut sj, &scheduler, &[batch1, batch2], &file_bytes)?;
-            let st = sj.stats();
+            let (batches, probe_io, _) = run_sorted_probe_batches(
+                &mut sorted_probe,
+                &scheduler,
+                &[batch1, batch2],
+                &file_bytes,
+            )?;
+            let st = sorted_probe.stats();
             let total_gets = open_io.gets + probe_io.gets;
             let total_bytes = open_io.bytes + probe_io.bytes;
 
@@ -797,7 +809,7 @@ mod tests {
             );
 
             eprintln!(
-                "\n=== Parquet SemiJoin Float64 ({enc_label}, ±0.0 + trailing NULLs, {n_rows} rows, 8 pages) ===\n  matched={} rows (all 4 ±0.0 rows + outlier) | pages probed={}/{} (skipped={}) | GETs={}/{} ({:.2}x fewer) | bytes={}/{} ({:.2}x fewer)",
+                "\n=== Parquet SortedProbe Float64 ({enc_label}, ±0.0 + trailing NULLs, {n_rows} rows, 8 pages) ===\n  matched={} rows (all 4 ±0.0 rows + outlier) | pages probed={}/{} (skipped={}) | GETs={}/{} ({:.2}x fewer) | bytes={}/{} ({:.2}x fewer)",
                 matched_row_ids.len(),
                 st.zones_probed,
                 st.total_zones,
@@ -814,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn parquet_semi_join_sorted_utf8_plain_dict_and_descending_long_strings() -> VortexResult<()> {
+    fn parquet_sorted_probe_utf8_plain_dict_and_descending_long_strings() -> VortexResult<()> {
         let session = ParquetSession::new();
         let n_rows = 4 * RG_ROWS; // 16,384 rows across 4 RowGroups * 4 pages = 16 page zones!
         // >85-byte URLs so Parquet's 64-byte ColumnIndex truncation is exercised end-to-end!
@@ -865,7 +877,7 @@ mod tests {
             let (_, full_io) = measure_full_parquet_scan_io(&file_bytes, proj.clone())?;
 
             eprintln!(
-                "\n=== Parquet SemiJoin Utf8 ({enc_label}, >80B URLs, {n_rows} rows, 4 RGs / 16 pages) vs Full Scan ({} GETs, {} B) ===",
+                "\n=== Parquet SortedProbe Utf8 ({enc_label}, >80B URLs, {n_rows} rows, 4 RGs / 16 pages) vs Full Scan ({} GETs, {} B) ===",
                 full_io.gets, full_io.bytes
             );
 
@@ -898,17 +910,22 @@ mod tests {
                 let split = (probe_keys.len() / 2).max(1);
                 let batches_in = vec![probe_keys[..split].to_vec(), probe_keys[split..].to_vec()];
 
-                let (scheduler, mut sj, open_io) = open_parquet_semi_join_uncoalesced::<String>(
-                    &file_bytes,
-                    FieldId(0),
-                    proj.clone(),
-                    SortOrder::ascending_sql(),
-                    SemiJoinOrderMode::KeyOrdered,
-                )?;
+                let (scheduler, mut sorted_probe, open_io) =
+                    open_parquet_sorted_probe_uncoalesced::<String>(
+                        &file_bytes,
+                        FieldId(0),
+                        proj.clone(),
+                        SortOrder::ascending_sql(),
+                        SortedProbeOrderMode::KeyOrdered,
+                    )?;
 
-                let (batches, probe_io, _) =
-                    run_semi_join_batches(&mut sj, &scheduler, &batches_in, &file_bytes)?;
-                let st = sj.stats();
+                let (batches, probe_io, _) = run_sorted_probe_batches(
+                    &mut sorted_probe,
+                    &scheduler,
+                    &batches_in,
+                    &file_bytes,
+                )?;
+                let st = sorted_probe.stats();
                 let total_gets = open_io.gets + probe_io.gets;
                 let total_bytes = open_io.bytes + probe_io.bytes;
 
@@ -1000,19 +1017,19 @@ mod tests {
             null_eq: false,
             nan_eq: false,
         };
-        let desc_probe = vec![
+        let desc_keys = vec![
             desc_strs[PAGE_ROWS + 125].clone().unwrap_or_default(),
             desc_strs[3 * PAGE_ROWS + 500].clone().unwrap_or_default(),
         ];
-        let (desc_sched, mut desc_sj, _) = open_parquet_semi_join_uncoalesced::<String>(
+        let (desc_sched, mut desc_probe, _) = open_parquet_sorted_probe_uncoalesced::<String>(
             &desc_bytes,
             FieldId(0),
             ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
             desc_order,
-            SemiJoinOrderMode::KeyOrdered,
+            SortedProbeOrderMode::KeyOrdered,
         )?;
         let (desc_out, _, _) =
-            run_semi_join_batches(&mut desc_sj, &desc_sched, &[desc_probe], &desc_bytes)?;
+            run_sorted_probe_batches(&mut desc_probe, &desc_sched, &[desc_keys], &desc_bytes)?;
         let mut exec_ctx = session.create_execution_ctx();
         let mut got_desc_ids = Vec::new();
         for b in desc_out {
@@ -1026,14 +1043,14 @@ mod tests {
         assert_eq!(
             got_desc_ids,
             vec![(PAGE_ROWS + 125) as i64, (3 * PAGE_ROWS + 500) as i64],
-            "Descending + NullsOrder::First Parquet SemiJoin must skip NullOnly page and shift leading nulls!"
+            "Descending + NullsOrder::First Parquet SortedProbe must skip NullOnly page and shift leading nulls!"
         );
-        assert!(desc_sj.stats().zones_skipped >= 2);
+        assert!(desc_probe.stats().zones_skipped >= 2);
         Ok(())
     }
 
     #[test]
-    fn parquet_semi_join_multi_run_key_ordered_merge_and_shared_64b_prefix_soundness()
+    fn parquet_sorted_probe_multi_run_key_ordered_merge_and_shared_64b_prefix_soundness()
     -> VortexResult<()> {
         let session = ParquetSession::new();
         // Part 1: Shared >64B prefix across page boundaries (`ColumnIndex` 64-byte truncation soundness):
@@ -1059,15 +1076,15 @@ mod tests {
         .map_err(|e| vortex_error::vortex_err!("{e}"))?;
         let long_bytes = write_parquet_batches(&[long_batch], false)?;
         let probe_long = vec![long_keys[PAGE_ROWS * 2 + 77].clone()];
-        let (long_sched, mut long_sj, _) = open_parquet_semi_join_uncoalesced::<String>(
+        let (long_sched, mut long_probe, _) = open_parquet_sorted_probe_uncoalesced::<String>(
             &long_bytes,
             FieldId(0),
             ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
             SortOrder::ascending_sql(),
-            SemiJoinOrderMode::KeyOrdered,
+            SortedProbeOrderMode::KeyOrdered,
         )?;
         let (long_out, _, _) =
-            run_semi_join_batches(&mut long_sj, &long_sched, &[probe_long], &long_bytes)?;
+            run_sorted_probe_batches(&mut long_probe, &long_sched, &[probe_long], &long_bytes)?;
         let mut exec_ctx = session.create_execution_ctx();
         let mut matched_long = Vec::new();
         for b in long_out {
@@ -1085,12 +1102,12 @@ mod tests {
         );
         // And Stage 2 late materialization MUST fetch payload ONLY for the 1 page that actually matched!
         assert_eq!(
-            long_sj.stats().payload_io_requests,
+            long_probe.stats().payload_io_requests,
             1,
             "Stage 2 must read payload for strictly the 1 matching page even when truncated ColumnIndex probed multiple key pages!"
         );
 
-        // Part 2: Overlapping multi-run sorted Parquet `SemiJoin::open_runs` in `KeyOrdered` mode!
+        // Part 2: Overlapping multi-run sorted Parquet `SortedProbe::open_runs` in `KeyOrdered` mode!
         let run_schema = Arc::new(Schema::new(vec![
             Field::new("k", DataType::Int64, false),
             Field::new("run_tag", DataType::Int64, false),
@@ -1154,14 +1171,14 @@ mod tests {
         let sm1 = ParquetSchemaMap::try_new(&m1, Default::default(), &session)?;
 
         let order = SortOrder::ascending_sql();
-        let spans0 = ParquetStatsExtractor::extract_semi_join_spans::<i64>(
+        let spans0 = ParquetStatsExtractor::extract_sorted_probe_spans::<i64>(
             &m0,
             &sm0,
             FieldId(0),
             order,
             &session,
         )?;
-        let spans1 = ParquetStatsExtractor::extract_semi_join_spans::<i64>(
+        let spans1 = ParquetStatsExtractor::extract_sorted_probe_spans::<i64>(
             &m1,
             &sm1,
             FieldId(0),
@@ -1177,24 +1194,24 @@ mod tests {
             .with_sorted_key_col(FieldId(0))
             .build_with_schema_map(m1, sm1)?;
 
-        let mut multi_sj = SemiJoin::open_runs(
+        let mut multi_probe = SortedProbe::open_runs(
             vec![(plan0, Some(spans0)), (plan1, Some(spans1))],
             FieldId(0),
             ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
             order,
-            SemiJoinOrderMode::KeyOrdered,
+            SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
         );
 
         let probe = vec![12_i64, 15, 6000, 6002];
-        multi_sj.push_keys(&probe)?;
-        multi_sj.finish_keys();
+        multi_probe.push_input(&probe)?;
+        multi_probe.finish_input();
 
         let mut merged_keys = Vec::new();
         let mut merged_tags = Vec::new();
         loop {
-            match multi_sj.step()? {
-                ProbeProgress::Batch(arr) => {
+            match multi_probe.step()? {
+                SortedProbeProgress::Batch(arr) => {
                     let canon = arr.execute::<StructArray>(&mut exec_ctx)?;
                     let ks = canon
                         .unmasked_field(0)
@@ -1207,8 +1224,11 @@ mod tests {
                     merged_keys.extend_from_slice(ks.as_slice::<i64>());
                     merged_tags.extend_from_slice(ts.as_slice::<i64>());
                 }
-                ProbeProgress::Yield | ProbeProgress::NeedKeys { .. } => {}
-                ProbeProgress::Blocked(_) => {
+                SortedProbeProgress::Yield => {}
+                SortedProbeProgress::NeedInput => {
+                    return Err(vortex_err!("requested more keys after finish_input"));
+                }
+                SortedProbeProgress::Blocked(_) => {
                     let mut reads = Vec::new();
                     scheduler.take_reads(usize::MAX, &mut reads);
                     for pr in reads {
@@ -1234,14 +1254,14 @@ mod tests {
                         );
                     }
                 }
-                ProbeProgress::Done => break,
+                SortedProbeProgress::Done => break,
             }
         }
 
         // 12 is in both (100, 200), 15 in run1 (200), 6000 in both (100, 200), 6002 in run0 (100)!
         assert_eq!(merged_keys, vec![12, 12, 15, 6000, 6000, 6002]);
         assert!(merged_keys.windows(2).all(|w| w[0] <= w[1]));
-        assert!(multi_sj.stats().zones_skipped >= 4);
+        assert!(multi_probe.stats().zones_skipped >= 4);
         Ok(())
     }
 }
