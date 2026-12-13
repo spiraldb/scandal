@@ -16,6 +16,33 @@ use super::{IoScheduler, SliceUse};
 
 type Waiters = SmallVec<[FetchWaiter; 2]>;
 
+pub(super) enum Recipient {
+    View,
+    Copy,
+    Decline,
+}
+
+impl FetchWaiter {
+    /// Only a consumable view can influence the shape of the cache.
+    /// The same test applies before pricing and after unlocked admission.
+    pub(super) fn recipient(
+        &self,
+        physical: ByteRead,
+        member: ByteRead,
+        read: &ReadResult,
+    ) -> Recipient {
+        if self.priority.is_some_and(|p| p != Priority::Prefetch) {
+            Recipient::View
+        } else if physical.len() > member.len() && self.extent != Extent::Flexible {
+            Recipient::Decline
+        } else if !Deliveries::aligned(read, physical, member.with_alignment(self.alignment)) {
+            Recipient::Copy
+        } else {
+            Recipient::View
+        }
+    }
+}
+
 pub(super) struct Deliveries {
     paid_host: bool,
     settlement: Settlement,
@@ -108,15 +135,10 @@ impl Deliveries {
             let mut declined = Waiters::new();
             let mut i = 0;
             while i < entry.fetches.len() {
-                let f = &entry.fetches[i];
-                if f.priority.is_some_and(|p| p != Priority::Prefetch) {
-                    i += 1;
-                } else if physical.len() > key.0.len() && f.extent != Extent::Flexible {
-                    declined.push(entry.fetches.swap_remove(i));
-                } else if !Self::aligned(read, physical, key.0.with_alignment(f.alignment)) {
-                    copies.push(entry.fetches.swap_remove(i));
-                } else {
-                    i += 1;
+                match entry.fetches[i].recipient(physical, key.0, read) {
+                    Recipient::View => i += 1,
+                    Recipient::Decline => declined.push(entry.fetches.swap_remove(i)),
+                    Recipient::Copy => copies.push(entry.fetches.swap_remove(i)),
                 }
             }
             self.decline(declined);

@@ -117,7 +117,7 @@ impl IoScheduler {
                 self.revisit(shard, index);
             }
         }
-        if self.may_have_waiting_demand(1) {
+        if self.needs_driver() {
             self.notify_driver();
         }
     }
@@ -198,7 +198,7 @@ impl IoScheduler {
             let invalid = invalid.or_else(|| {
                 (!valid(extent)).then(|| vortex_err!("invalid response extent for {:?}", object_id))
             });
-            let interest = result.as_ref().ok().and_then(|_| {
+            let interest = result.as_ref().ok().and_then(|read| {
                 // A short range can fail a required member. No cache transaction
                 // may refund the grant before settlement of such failures.
                 if invalid.is_some()
@@ -215,7 +215,8 @@ impl IoScheduler {
                 }
                 // The same extent must govern validation, stripe and cache
                 // identity even if a sibling publishes a length concurrently.
-                Interest::snapshot(&group, &demand, len, extent)
+                let paid = group.placement.is_host() && self.requires_in_place(group.placement);
+                Interest::snapshot(&group, &demand, len, extent, paid.then_some(read))
             });
             (group, interest, conflict, invalid)
         };

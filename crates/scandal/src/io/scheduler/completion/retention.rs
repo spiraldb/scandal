@@ -8,13 +8,14 @@ use vortex_buffer::Alignment;
 use super::super::reservation::Acknowledging;
 use crate::budget::{CachedPermit, DetachPolicy};
 use crate::io::scope::ScopeId;
-use crate::io::types::{ByteRead, MemoryPlacement};
+use crate::io::types::{ByteRead, MemoryPlacement, ReadResult};
 use crate::sync::Callbacks;
 
 use super::super::demand::{
-    CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, Hint,
-    InFlightGroup,
+    CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter,
+    Hint, InFlightGroup,
 };
+use super::delivery::Recipient;
 use super::{IoScheduler, SliceUse};
 
 #[derive(Default)]
@@ -25,14 +26,17 @@ pub(super) struct Interest {
 }
 
 impl DemandEntry {
-    fn keeps_member(&self) -> bool {
-        self.wants_retention()
-            || self.retainers.iter().any(|r| {
+    fn hint_alignment(&self, view: impl Fn(&FetchWaiter) -> bool) -> Option<Alignment> {
+        self.retainers
+            .iter()
+            .filter(|r| {
                 !self
                     .fetches
                     .iter()
-                    .any(|fetch| r.consumed_by(fetch.scope_id))
+                    .any(|f| r.consumed_by(f.scope_id) && view(f))
             })
+            .map(|r| r.alignment)
+            .max()
     }
 }
 
@@ -42,6 +46,7 @@ impl Interest {
         demand: &Demand,
         len: usize,
         object_len: Option<u64>,
+        paid: Option<&ReadResult>,
     ) -> Option<Self> {
         let mut interest = Self::default();
         let mut useful = 0usize;
@@ -53,33 +58,35 @@ impl Interest {
             let Some(entry) = demand.entries.get(key) else {
                 continue;
             };
+            let view = |f: &FetchWaiter| {
+                paid.is_none_or(|read| {
+                    matches!(
+                        f.recipient(group.physical_read, key.0, read),
+                        Recipient::View
+                    )
+                })
+            };
             // A lease can withdraw only individual ranges. It must not pin
             // a whole slab for the rest of the scan.
-            scope_owned |= !entry.fetches.is_empty()
+            scope_owned |= entry.fetches.iter().any(view)
                 || !entry.shared_scopes.is_empty()
                 || entry
                     .retainers
                     .iter()
                     .any(|r| !matches!(r.hint, Hint::Ahead(..)));
-            shared |= entry.wants_retention();
-            if entry.keeps_member() {
-                // Discovery replaces suffix keys with absolute ranges. Only
-                // an addressable host slab can outlive this publication.
+            let requested = entry
+                .fetches
+                .iter()
+                .filter(|f| f.retain && view(f))
+                .map(|f| f.alignment)
+                .max();
+            let explicit = !entry.shared_scopes.is_empty() || requested.is_some();
+            shared |= explicit;
+            let hint = entry.hint_alignment(view);
+            if explicit || hint.is_some() {
+                // Only an addressable member can outlive its publication.
                 if matches!(key.0, ByteRead::Range { .. }) {
-                    // A joining listener cannot change the price of a retained view.
-                    let alignment = entry
-                        .retainers
-                        .iter()
-                        .map(|r| r.alignment)
-                        .chain(
-                            entry
-                                .fetches
-                                .iter()
-                                .filter(|f| f.retain)
-                                .map(|f| f.alignment),
-                        )
-                        .max()
-                        .unwrap_or(key.0.alignment());
+                    let alignment = requested.max(hint).unwrap_or(key.0.alignment());
                     interest.slices.push((index, alignment));
                 }
                 retained = retained.saturating_add(key.0.len());
@@ -262,7 +269,7 @@ impl Retention {
         // Only a real gap (or a discovered suffix) gives a one-shot consumer
         // an independent reason to keep the entire transfer.
         if let Some(gap) = &mut self.gap {
-            if entry.keeps_member() {
+            if !entry.shared_scopes.is_empty() || entry.hint_alignment(|_| true).is_some() {
                 gap.retained = gap.retained.saturating_add(read.len());
             }
             gap.candidates.extend(

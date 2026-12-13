@@ -159,53 +159,55 @@ fn clearing_a_paid_index_cannot_deny_a_waiter_between_two_refunds() {
 
 #[test]
 fn optional_alignment_cannot_displace_another_schedulers_cache() {
-    for passive in [false, true] {
-        for late in [false, true] {
-            let ledger = Ledger::new(16);
-            let budget = SegmentBudget::new(32).with_accountant(ledger.clone());
-            let [peer, io] = std::array::from_fn(|_| {
-                Arc::new(IoScheduler::new(
-                    IoLimits::unlimited(),
-                    Some(budget.clone()),
-                ))
-            });
-            let peer_scope = peer.scope();
-            let mut peer_session = peer_scope.session();
-            let _ = peer_session.submit(key(&peer, "peer", 8), IoIntent::Prefetch);
-            peer_scope.flush(&mut peer_session);
-            peer.issue_reads(None, 1)
-                .next()
-                .unwrap()
-                .1
-                .complete(Ok(ledger.read(8)));
-            let scope = io.scope();
-            let mut session = scope.session();
-            let weak = key(&io, "weak", 8);
-            let _ = session.submit(weak, IoIntent::Prefetch);
-            scope.flush(&mut session);
-            let (_, ack) = io.issue_reads(None, 1).next().unwrap();
-            let align = Alignment::new(8);
-            let subscriber = if passive {
-                scope.subscribing_child()
-            } else {
-                scope.speculative_child()
-            };
-            let join = || {
-                let mut b = ReadBatchBuilder::default();
-                b.add_fetch(weak.with_alignment(align));
-                subscriber.submit_batch(&mut subscriber.session(), b, Priority::Demand)
-            };
-            let earlier = late.then(join);
-            let original =
-                ByteBuffer::copy_from_preferred_aligned([1; 9], align, None).slice_unaligned(1..);
-            ack.complete(Ok(ReadResult::new(BufferHandle::new_host(original), None)));
-            let listener = earlier.unwrap_or_else(join);
-            assert!(matches!(listener.poll(), ReadBatchStep::Ready(Err(_))));
-            assert_eq!(peer.admission().retained_bytes, 8);
-            assert_eq!(io.admission().retained_bytes, 8);
-            assert_eq!(io.issue_reads(None, 1).len(), 0);
-            drop((scope, subscriber, peer_scope));
-            assert_eq!(ledger.charged(), 0);
+    for retain in [false, true] {
+        for passive in [false, true] {
+            for late in [false, true] {
+                let ledger = Ledger::new(16);
+                let budget = SegmentBudget::new(32).with_accountant(ledger.clone());
+                let [peer, io] = std::array::from_fn(|_| {
+                    Arc::new(IoScheduler::new(
+                        IoLimits::unlimited(),
+                        Some(budget.clone()),
+                    ))
+                });
+                let peer_scope = peer.scope();
+                let mut peer_session = peer_scope.session();
+                let _ = peer_session.submit(key(&peer, "peer", 8), IoIntent::Prefetch);
+                peer_scope.flush(&mut peer_session);
+                peer.issue_reads(None, 1)
+                    .next()
+                    .unwrap()
+                    .1
+                    .complete(Ok(ledger.read(8)));
+                let scope = io.scope();
+                let mut session = scope.session();
+                let weak = key(&io, "weak", 8);
+                let _ = session.submit(weak, IoIntent::Prefetch);
+                scope.flush(&mut session);
+                let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+                let align = Alignment::new(8);
+                let subscriber = if passive {
+                    scope.subscribing_child()
+                } else {
+                    scope.speculative_child()
+                };
+                let join = || {
+                    let mut b = ReadBatchBuilder::default();
+                    b.add_fetch_retained(weak.with_alignment(align), retain);
+                    subscriber.submit_batch(&mut subscriber.session(), b, Priority::Demand)
+                };
+                let earlier = late.then(join);
+                let original = ByteBuffer::copy_from_preferred_aligned([1; 9], align, None)
+                    .slice_unaligned(1..);
+                ack.complete(Ok(ReadResult::new(BufferHandle::new_host(original), None)));
+                let listener = earlier.unwrap_or_else(join);
+                assert!(matches!(listener.poll(), ReadBatchStep::Ready(Err(_))));
+                assert_eq!(peer.admission().retained_bytes, 8);
+                assert_eq!(io.admission().retained_bytes, 8);
+                assert_eq!(io.issue_reads(None, 1).len(), 0);
+                drop((scope, subscriber, peer_scope));
+                assert_eq!(ledger.charged(), 0);
+            }
         }
     }
 }

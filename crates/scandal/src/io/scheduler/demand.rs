@@ -183,10 +183,6 @@ impl DemandEntry {
             .unwrap_or(Alignment::new(1))
     }
 
-    pub(super) fn wants_retention(&self) -> bool {
-        !self.shared_scopes.is_empty() || self.fetches.iter().any(|f| f.retain)
-    }
-
     pub(super) fn commit_retention(&mut self) {
         for fetch in &self.fetches {
             if fetch.retain && !self.shared_scopes.contains(&fetch.scope_id) {

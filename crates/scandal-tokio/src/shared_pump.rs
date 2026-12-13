@@ -792,9 +792,9 @@ async fn run_pump_loop(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        // Include seeds temporarily off the queue in a concurrent drain.
-        // Drop both registrations when a lease release or another arm wins.
-        let budget_waiter = budget_waiter.filter(|_| sched.has_waiting_demand());
+        // The subscriber stays live across a concurrent drain's provisional
+        // offer. Sampling the queue and forming count separately can miss it.
+        let budget_waiter = budget_waiter.filter(|_| sched.needs_driver());
         tokio::select! {
             biased;
             () = notified => {}

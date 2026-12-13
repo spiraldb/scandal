@@ -692,22 +692,6 @@ impl IoScheduler {
         self.pending_fetches.0.load(Ordering::Acquire) != 0
     }
 
-    /// Whether a seed is queued or another drain could still requeue it.
-    /// A driver parking after a drain needs budget wakeups only in these cases.
-    #[must_use]
-    pub fn has_waiting_demand(&self) -> bool {
-        self.may_have_waiting_demand(0)
-    }
-
-    // A global drain temporarily removes a seed from formable before it
-    // reserves memory and read slots. Notify a concurrent drain too, so
-    // releasing the last grant cannot race a failed reservation and requeue.
-    fn may_have_waiting_demand(&self, own_operations: usize) -> bool {
-        // Read the guard first. Acquiring a drain's final decrement makes
-        // its republished seed visible to the subsequent queue check.
-        self.forming_reads.0.load(Ordering::Acquire) > own_operations || self.has_formable_io()
-    }
-
     /// Epoch-checked [`Waiter`] notified whenever new formable demand arrives for the I/O driver.
     #[must_use]
     pub fn driver_waiter(&self) -> Waiter {
