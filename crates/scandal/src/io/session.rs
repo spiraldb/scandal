@@ -51,7 +51,9 @@ impl Destination {
 
 /// Shared completion inbox populated in batched `deliver()` calls by `IoScheduler::complete`.
 pub(crate) struct SessionInbox {
-    pub(super) arrived: Mutex<Vec<Completion>>,
+    // Only the session can take the inbox. A producer already detached
+    // from the demand table can still race the final withdrawal.
+    arrived: Mutex<Option<Vec<Completion>>>,
     pub(super) queue: WaitQueue,
 }
 
@@ -64,19 +66,37 @@ impl fmt::Debug for SessionInbox {
 impl SessionInbox {
     pub(crate) fn new() -> Self {
         Self {
-            arrived: Mutex::new(Vec::new()),
+            arrived: Mutex::new(Some(Vec::new())),
             queue: WaitQueue::new(),
         }
     }
 
-    /// Commit all results before the settlement releases grants and wakes consumers.
-    pub(crate) fn deliver_batch(&self, completions: &mut Vec<Completion>) {
-        if completions.is_empty() {
-            return;
+    pub(super) fn is_empty(&self) -> bool {
+        self.arrived.lock().as_ref().is_none_or(Vec::is_empty)
+    }
+
+    fn close(&self, settlement: &mut Settlement) {
+        let arrived = self.arrived.lock().take();
+        if let Some(arrived) = arrived {
+            settlement.discard(arrived);
         }
-        {
-            let mut arrived = self.arrived.lock();
-            arrived.append(completions);
+        settlement.wakes.push(self.queue.clone());
+    }
+
+    /// Publication and withdrawal have a single order. Both paths return
+    /// discarded grants through the caller's unlocked settlement.
+    pub(super) fn deliver_batch(
+        &self,
+        mut completions: Vec<Completion>,
+        settlement: &mut Settlement,
+    ) {
+        let mut inbox = self.arrived.lock();
+        if let Some(arrived) = inbox.as_mut() {
+            arrived.append(&mut completions);
+            settlement.wakes.push(self.queue.clone());
+        } else {
+            drop(inbox);
+            settlement.discard(completions);
         }
     }
 }
@@ -119,7 +139,7 @@ impl Drop for IoSession {
             if let Some(io) = &io {
                 io.withdraw_inbox(&self.inbox, self.direct.values().copied(), &mut settlement);
             }
-            settlement.wakes.push(self.inbox.queue.clone());
+            self.inbox.close(&mut settlement);
         }
         // Published slots follow the consumer. Only this session can settle
         // batches that never made it to a flush.
@@ -250,7 +270,9 @@ impl IoSession {
         let before = out.len();
         {
             let mut arrived = self.inbox.arrived.lock();
-            out.append(&mut *arrived);
+            if let Some(arrived) = arrived.as_mut() {
+                out.append(arrived);
+            }
         }
         for completion in &out[before..] {
             self.direct.remove(&completion.request_id);

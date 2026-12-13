@@ -96,6 +96,7 @@ impl Issuer {
             .as_ref()
             .is_some_and(|origin| Arc::ptr_eq(origin, &self.0))
         {
+            drop(result.value);
             return Err(result
                 .ticket
                 .fail(vortex_err!("compute result belongs to a different worker")));
@@ -151,8 +152,10 @@ impl Drop for Ticket {
 /// A concurrent LIMIT can close input while committed output remains.
 #[must_use]
 pub struct ComputeWork {
-    ticket: Ticket,
+    // Releasing the ticket can synchronously wake a memory waiter.
+    // Discard the task's inputs before relinquishing its consumer turn.
     task: ReadyCompute,
+    ticket: Ticket,
 }
 
 impl fmt::Debug for ComputeWork {
@@ -186,8 +189,8 @@ impl ComputeWork {
 /// A completed operation awaiting [`crate::scan::Worker::complete`].
 #[must_use]
 pub struct ComputeResult {
-    ticket: Ticket,
     value: Computed,
+    ticket: Ticket,
 }
 
 impl fmt::Debug for ComputeResult {

@@ -173,7 +173,7 @@ fn denial_from_an_earlier_pull_cannot_reject_a_new_wait() {
     pull.pause();
 }
 
-struct Fault;
+pub(super) struct Fault;
 impl Wake for Fault {
     fn wake(self: Arc<Self>) {
         panic!("injected wake panic")

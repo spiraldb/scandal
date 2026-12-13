@@ -206,18 +206,11 @@ impl Pool {
                 // A delivered buffer can be owned by the very batch
                 // awaiting this read. Only ongoing producers, callbacks or
                 // a racing refund give a waiter a reason to retry.
-                let runnable = balance.consumers != 0 && self.cached() != 0;
-                balance.consumer_wait |= runnable;
-                let outstanding = runnable
-                    || self.active() != 0
-                    || refunds != balance.refunds
-                    || balance.spare > credit;
-                if balance.callbacks > 1 {
-                    balance.waiting = true;
-                }
                 Err(Denied {
                     error,
-                    outstanding: outstanding || balance.callbacks > 1,
+                    outstanding: self.can_release(&mut balance, 1)
+                        || refunds != balance.refunds
+                        || balance.spare > credit,
                 })
             }
         };
@@ -236,6 +229,20 @@ impl Pool {
             let _ = queue.notify_all();
         }
         result
+    }
+
+    /// A grant can change hands while the scheduler inspects unclaimed
+    /// waves. Only reject once the same check still holds after that walk.
+    pub(super) fn can_still_release(&self) -> bool {
+        self.can_release(&mut self.balance.lock(), 0)
+    }
+
+    fn can_release(&self, balance: &mut Balance, own_callbacks: usize) -> bool {
+        let runnable = balance.consumers != 0 && self.cached() != 0;
+        balance.consumer_wait |= runnable;
+        let other_callback = balance.callbacks > own_callbacks;
+        balance.waiting |= other_callback;
+        runnable || self.active() != 0 || other_callback
     }
 
     /// Accounted mutations always hold the spare-credit lock.

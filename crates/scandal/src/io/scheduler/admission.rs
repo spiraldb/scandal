@@ -48,9 +48,13 @@ impl IoScheduler {
         let key = (read, request.placement());
         match demand.entries.get(&key).map(|entry| &entry.state) {
             Some(EntryState::Wanted { seed_key: None }) => None,
-            Some(EntryState::Held { .. }) => Some(Commitment::Resident),
+            Some(EntryState::Held { alignment, .. }) => self
+                .usable_cache_alignment(key, *alignment, 0)
+                .then_some(Commitment::Resident),
             Some(_) => Some(Commitment::Pending),
-            None => CoalescedSlab::lookup(&demand.gap_slabs, key).map(|_| Commitment::Resident),
+            None => {
+                CoalescedSlab::lookup(self, &demand.gap_slabs, key).map(|_| Commitment::Resident)
+            }
         }
     }
 

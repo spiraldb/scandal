@@ -36,8 +36,8 @@ mod runtime_suite {
     use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 
     use bytes::Bytes;
-    use futures::Stream;
     use futures::future::{BoxFuture, try_join3};
+    use futures::{Stream, StreamExt};
     use parking_lot::RwLock;
     use rustc_hash::FxHashMap;
     use scandal::budget::{BudgetAcquire, BudgetIntent, PioneerKey};
@@ -57,6 +57,8 @@ mod runtime_suite {
     use scandal::{HostMemoryAccountant, SegmentBudget};
     use scandal_tokio::ScanRuntime;
     use scandal_tokio::runtime::RuntimeBlockKey;
+    use std::time::Duration;
+    use tokio::sync::Notify;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
     use vortex_array::buffer::BufferHandle;
@@ -1125,6 +1127,165 @@ mod runtime_suite {
             assert_eq!(rows.len(), self.row_count());
             Ok(PrimitiveArray::new(buf, Validity::NonNullable).into_array())
         }
+    }
+
+    #[derive(Debug)]
+    struct Gate {
+        driver: Arc<YieldingAsyncDriver>,
+        resume: Notify,
+    }
+
+    impl HostIoDriver for Gate {
+        fn execute_read<'a>(
+            &'a self,
+            read: PhysicalRead,
+        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+            Box::pin(async move {
+                self.resume.notified().await;
+                self.driver.execute_read(read).await
+            })
+        }
+        fn drive_sync(&self, _: &IoScheduler, _: usize) -> usize {
+            0
+        }
+    }
+
+    struct Signalled(Notify);
+    impl Wake for Signalled {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    #[test]
+    fn a_cancelled_next_never_claims_unrelated_host_progress() -> VortexResult<()> {
+        block_on_rt(async {
+            const CAP: usize = 16384;
+            let accountant = StrictHostAccountant::new(CAP);
+            let rt = ScanRuntime::builder()
+                .with_memory_budget_bytes(2 * CAP)
+                .with_accountant(accountant.clone())
+                .with_io_limits(IoLimits::new(CAP, 1))
+                .build();
+            let gate = Arc::new(Gate {
+                driver: YieldingAsyncDriver::new(1),
+                resume: Notify::new(),
+            });
+            let obj = rt
+                .register_custom_object(ObjectSpec::nvme("gated", Some(CAP as u64)), gate.clone());
+            gate.driver.insert(obj, encode_i64_payload(0, 2048));
+            let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 1, 2048);
+            let dtype = plan.dtype().clone();
+            let scan = Arc::new(rt.open_scan(plan, bp, OrderMode::Unordered)?);
+            let mut stream = scandal_tokio::ScanArrayStream::new(scan, rt.pump().clone(), dtype)
+                .with_yield_next(false);
+            let signal = Arc::new(Signalled(Notify::new()));
+            let waker = Waker::from(signal.clone());
+            {
+                let mut next = stream.next();
+                assert!(
+                    Pin::new(&mut next)
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            gate.resume.notify_one();
+            tokio::time::timeout(Duration::from_secs(3), signal.0.notified())
+                .await
+                .expect("stream was never notified");
+            assert_eq!(accountant.reserved_bytes(), CAP);
+            let peer = rt.register_memory_object(
+                ObjectSpec::nvme("peer", Some(CAP as u64)),
+                encode_i64_payload(0, 2048),
+            );
+            let scope = rt.scheduler().scope();
+            let mut b = ReadBatchBuilder::default();
+            b.add_fetch(ReadTarget::new(peer, ByteRead::range(0, CAP as u32)));
+            let wave = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+            rt.pump().kick();
+            let values = tokio::time::timeout(Duration::from_secs(3), wave.wait())
+                .await
+                .expect("unpolled stream suppressed a direct consumer")?;
+            assert_eq!(values[0].len(), CAP);
+            drop(values);
+            gate.resume.notify_one();
+            let result = tokio::time::timeout(Duration::from_secs(3), stream.next())
+                .await
+                .expect("stream failed to restore input")
+                .unwrap()?;
+            assert_eq!(result.len(), 2048);
+            assert_eq!(gate.driver.physical_reads(), 2);
+            drop((result, stream));
+            assert_eq!(accountant.reserved_bytes(), 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn lost_compute_returns_its_payload_before_the_ticket_wakes_waiters() -> VortexResult<()> {
+        struct Retry(Arc<ScanRuntime>);
+        impl Wake for Retry {
+            fn wake(self: Arc<Self>) {
+                let (read, ack) = self
+                    .0
+                    .scheduler()
+                    .issue_reads(None, 1)
+                    .next()
+                    .expect("discarded input still pinned");
+                ack.complete(self.0.io_router().execute_read_sync(read).unwrap());
+            }
+        }
+        const CAP: usize = 16384;
+        for mode in 0..3 {
+            let accountant = StrictHostAccountant::new(CAP);
+            let rt = ScanRuntime::builder()
+                .with_memory_budget_bytes(2 * CAP)
+                .with_accountant(accountant.clone())
+                .with_io_limits(IoLimits::new(CAP, 1))
+                .build();
+            let obj = rt.register_memory_object(
+                ObjectSpec::nvme("offload", Some(CAP as u64)),
+                encode_i64_payload(0, 2048),
+            );
+            let leaf = AliasLeaf(RawI64MorselLeaf::new(obj, 0, 2048));
+            let bp = Arc::new(Blueprint::project_all(leaf.dtype(), None));
+            let scan = rt.open_scan(
+                Arc::new(Plan::Leaf(Arc::new(leaf))),
+                bp,
+                OrderMode::Unordered,
+            )?;
+            let mut worker = scan.worker();
+            let io = rt.scheduler();
+            assert!(matches!(worker.poll()?, Step::Blocked(_)));
+            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            let Step::Compute(work) = worker.poll()? else {
+                panic!("expected decode")
+            };
+            let peer = rt.register_memory_object(
+                ObjectSpec::nvme("next", Some(CAP as u64)),
+                encode_i64_payload(0, 2048),
+            );
+            let scope = io.scope();
+            let mut b = ReadBatchBuilder::default();
+            b.add_fetch(ReadTarget::new(peer, ByteRead::range(0, CAP as u32)));
+            let wave = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+            assert_eq!(io.issue_reads(None, 1).len(), 0);
+            let _reg = rt
+                .budget()
+                .waiter()
+                .register_scoped(Waker::from(Arc::new(Retry(rt.clone()))))
+                .unwrap();
+            match mode {
+                0 => drop(work),
+                1 => drop(work.execute()?),
+                _ => assert!(scan.worker().complete(work.execute()?).is_err()),
+            }
+            assert_eq!(accountant.reserved_bytes(), CAP);
+            assert!(matches!(wave.poll(), ReadBatchStep::Ready(Ok(_))));
+            assert_eq!(accountant.reserved_bytes(), 0);
+        }
+        Ok(())
     }
 
     struct OneCompute;

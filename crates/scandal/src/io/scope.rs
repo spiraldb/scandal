@@ -257,7 +257,7 @@ impl IoScope {
     pub fn inbox_waiter(&self, session: &mut IoSession) -> Waiter {
         self.flush(session);
         let waiter = session.inbox.queue.waiter();
-        if session.inbox.arrived.lock().is_empty() {
+        if session.inbox.is_empty() {
             waiter
         } else {
             Waiter::ready()

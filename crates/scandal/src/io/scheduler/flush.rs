@@ -1,5 +1,6 @@
 //! Swap-buffer `IoSession` flush, `EntryState::Held` & `gap_slabs` zero-I/O hits, and seed promotion.
 
+use crate::sync::Callbacks;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -33,6 +34,9 @@ impl IoScheduler {
             return;
         }
 
+        // A release can refund host credit before the first new request.
+        // Finish both halves of the swap before propagating a client panic.
+        let _callbacks = Callbacks::enter();
         mem::swap(&mut session.submits, &mut session.flushing);
         mem::swap(&mut session.releases, &mut session.releasing);
 
@@ -108,7 +112,7 @@ impl IoScheduler {
                     continue;
                 };
 
-                let mut added_seed = false;
+                let mut dispatch_changed = false;
                 {
                     let mut demand = live_demand;
                     let had_cache = demand.has_host_cache();
@@ -199,12 +203,9 @@ impl IoScheduler {
                             wanted_ranges.remove(&(placement, offset, len));
                         }
                         if let Some(entry) = entries.get_mut(&d_key) {
-                            // A device may be able to read directly into a
-                            // stronger alignment even when upgrading a cached
-                            // allocation is impossible. An inadequate cache
-                            // grant is a miss. Preserve all live retainers.
+                            // Reopen inadequate hits without losing live retainers.
                             if fetch_priority.is_some_and(|p| p != Priority::Prefetch)
-                                && matches!(&entry.state, EntryState::Held { alignment, .. } if recovery || (!placement.is_host() && *alignment < req_align))
+                                && matches!(&entry.state, EntryState::Held { alignment, .. } if recovery || !self.usable_cache_alignment(d_key,*alignment,0))
                             {
                                 let held = entry.reopen(None);
                                 if let EntryState::Held {
@@ -272,6 +273,10 @@ impl IoScheduler {
                                 }
                                 EntryState::Wanted { seed_key } => {
                                     if let Some(priority) = fetch_priority {
+                                        // A driver can be parked on an idle worker
+                                        // even though this exact ticket is queued.
+                                        dispatch_changed |=
+                                            may_seed && priority != Priority::Prefetch;
                                         entry.fetches.push(subscriber(
                                             priority,
                                             destination.into_sink(&session.inbox),
@@ -285,7 +290,7 @@ impl IoScheduler {
                                         };
                                         if should_upgrade {
                                             seeds.replace(seed_key, d_key, Some(new_prio));
-                                            added_seed = true;
+                                            dispatch_changed = true;
                                         }
                                     }
                                 }
@@ -295,7 +300,7 @@ impl IoScheduler {
                             // since admission, and a new entry would shadow it on a later fetch.
                             if !recovery
                                 && let Some((index, range)) =
-                                    CoalescedSlab::lookup(gap_slabs, d_key)
+                                    CoalescedSlab::lookup(self, gap_slabs, d_key)
                             {
                                 let slab = &mut gap_slabs[index];
                                 // A retaining consumer can outlive the scope that fetched
@@ -319,7 +324,7 @@ impl IoScheduler {
                             }
 
                             let seed_key = seed_priority.map(|prio| {
-                                added_seed = true;
+                                dispatch_changed = true;
                                 seeds.insert(d_key, prio)
                             });
 
@@ -357,7 +362,7 @@ impl IoScheduler {
                         }
                     }
                     self.cache_transition(shard, sub_idx, had_cache, demand.has_host_cache());
-                    if added_seed {
+                    if dispatch_changed {
                         settlement.driver_changed |= self.reconcile(shard, sub_idx, &demand);
                     }
                 }

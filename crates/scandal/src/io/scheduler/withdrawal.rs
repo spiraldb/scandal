@@ -207,6 +207,7 @@ impl IoScheduler {
         let should_remove = if let Some(entry) = demand.entries.get_mut(&key) {
             // Passive coalescing interest cannot keep a flight active.
             let was_active = matches!(entry.state, EntryState::InFlight) && entry.needs_flight();
+            let subscribers = entry.fetches.len();
             remove(entry);
             let unused = !entry.has_consumers();
             match &mut entry.state {
@@ -223,6 +224,9 @@ impl IoScheduler {
                 EntryState::Wanted {
                     seed_key: Some((priority, _)),
                 } => {
+                    // A removed subscriber may have been the only reason
+                    // this ticket was waiting for a worker to resume.
+                    changed = entry.fetches.len() != subscribers;
                     // A declined hint stays passive until a new sponsor arrives.
                     let old = *priority;
                     let live = entry.live_priority();

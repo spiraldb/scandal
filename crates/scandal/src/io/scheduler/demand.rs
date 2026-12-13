@@ -19,6 +19,7 @@ use crate::io::types::{
     ByteRead, CoalesceConfig, Completion, IoIntent, IoRequestId, MemoryPlacement, Priority,
 };
 
+use super::IoScheduler;
 use super::reservation::ReadReservation;
 use super::seeds::{Seeds, Ticket};
 
@@ -282,10 +283,27 @@ pub(super) struct CoalescedSlab {
     pub(super) _permit: Option<CachedPermit>,
 }
 
+impl IoScheduler {
+    /// A metered host can always choose a correctly aligned transfer over
+    /// holding an optional allocation while trying to fund a second copy.
+    /// Devices cannot rely on the core to copy the cached bytes.
+    pub(super) fn usable_cache_alignment(
+        &self,
+        (read, placement): DemandKey,
+        alignment: Alignment,
+        start: usize,
+    ) -> bool {
+        (placement.is_host() && self.budget().is_none_or(|b| b.accountant().is_none()))
+            || (alignment >= read.alignment()
+                && start.is_multiple_of(usize::from(read.alignment())))
+    }
+}
+
 impl CoalescedSlab {
     /// Locate the newest full hit for a normalized key in this object's stripe.
-    /// Alignment is applied when delivering the slice, just as for held entries.
+    /// Check the alignment at the actual interior offset.
     pub(super) fn lookup(
+        scheduler: &IoScheduler,
         slabs: &VecDeque<Self>,
         (read, placement): DemandKey,
     ) -> Option<(usize, Range<usize>)> {
@@ -299,7 +317,9 @@ impl CoalescedSlab {
         let slab = &slabs[index];
         let start = usize::try_from(offset - slab.offset).ok()?;
         let stop = start.checked_add(len as usize)?;
-        (stop <= slab.buffer.len()).then_some((index, start..stop))
+        (stop <= slab.buffer.len()
+            && scheduler.usable_cache_alignment((read, placement), slab.buffer.alignment(), start))
+        .then_some((index, start..stop))
     }
 }
 

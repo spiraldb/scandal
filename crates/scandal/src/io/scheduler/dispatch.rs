@@ -168,12 +168,17 @@ impl IoScheduler {
                         protected = owner;
                         if released {
                             decision = offer.fund(self, budget);
-                            if matches!(decision, Admission::Denied(_)) {
-                                // A refund may have re-entered and delivered
-                                // more payloads. Reassess on a fresh snapshot.
-                                decision = Admission::Wait;
-                                restored = true;
-                            }
+                        }
+                        // A consumer may have claimed the very last slot,
+                        // or a refund callback may have delivered a new one.
+                        // A stale denial must never outlive either transition.
+                        if matches!(decision, Admission::Denied(_))
+                            && (released
+                                || budget.host_can_release()
+                                || memory.as_ref().is_some_and(|w| w.has_advanced()))
+                        {
+                            decision = Admission::Wait;
+                            restored |= released;
                         }
                     }
                     demand = stripe.demand.lock();

@@ -31,6 +31,14 @@ impl Settlement {
         self.deferred.buffer(buffer, None);
     }
 
+    pub(in crate::io) fn discard(&mut self, completions: Vec<Completion>) {
+        for done in completions {
+            if let Ok(buffer) = done.result {
+                self.defer(buffer);
+            }
+        }
+    }
+
     pub(super) fn reject(
         &mut self,
         fetches: impl IntoIterator<Item = FetchWaiter>,
@@ -94,9 +102,8 @@ impl Settlement {
             }
         }
         self.session_index.clear();
-        for (_, inbox, mut completions) in std::mem::take(&mut self.sessions) {
-            inbox.deliver_batch(&mut completions);
-            self.wakes.push(inbox.queue.clone());
+        for (_, inbox, completions) in std::mem::take(&mut self.sessions) {
+            inbox.deliver_batch(completions, self);
         }
         // Disposal-only aliases leave before the publishing producer
         // retires. They cannot justify rejecting an unrelated hard claim.

@@ -4,7 +4,8 @@ use crate::sync::Callbacks;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Wake;
 
 use parking_lot::{Mutex, RwLock};
@@ -202,45 +203,55 @@ impl Drop for ConsumerTurn {
     }
 }
 
-/// A worker parking on several payloads becomes runnable at most once.
-/// The worker owns the wait until resumption, pause or retirement.
+/// The first notification consumes this wait. A wake does not promise
+/// that the host will poll again (e.g. a dropped stream next() future).
 pub(crate) struct InputWait {
     wake: Arc<WaitQueue>,
-    budget: SegmentBudget,
-    progress: std::sync::atomic::AtomicBool,
-    ready: OnceLock<ConsumerTurn>,
+    epoch: u64,
+    refunds: WaitQueue,
+    protected: AtomicBool,
 }
 
 impl InputWait {
     pub(crate) fn waiter(&self) -> Waiter {
-        self.wake.waiter()
-    }
-    pub(crate) fn invalidate(&self) {
-        let _ = self.wake.notify_all();
+        self.wake.waiter_at(self.epoch)
     }
 
-    pub(crate) fn protect_progress(&self) {
-        self.progress
-            .store(true, std::sync::atomic::Ordering::Release);
+    pub(crate) fn pending(&self) -> bool {
+        self.wake.epoch() == self.epoch
     }
+
+    pub(crate) fn invalidate(&self) {
+        let _callbacks = Callbacks::enter();
+        self.wake.notify_all();
+        self.release_progress();
+    }
+
+    // Publish interest first. Even if the worker never resumes, either
+    // we see the advanced epoch or the wake releases this protection.
+    pub(crate) fn protect_progress(&self) -> bool {
+        self.protected.store(true, Ordering::SeqCst);
+        self.pending()
+    }
+
     pub(crate) fn release_progress(&self) {
-        if self
-            .progress
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
-            let _ = self.budget.inner.queue.notify_all();
+        if self.protected.swap(false, Ordering::SeqCst) {
+            let _ = self.refunds.notify_all();
         }
     }
 }
 
 impl Wake for InputWait {
     fn wake(self: Arc<Self>) {
-        self.ready.get_or_init(|| self.budget.start_turn());
-        self.wake.notify_all();
+        self.invalidate();
     }
 }
 
 impl SegmentBudget {
+    pub(crate) fn host_can_release(&self) -> bool {
+        self.inner.host.pool.can_still_release()
+    }
+
     pub(crate) fn unclaimed(&self) -> &Arc<Unclaimed> {
         &self.inner.unclaimed
     }
@@ -258,9 +269,9 @@ impl SegmentBudget {
         self.accountant().map(|_| {
             Arc::new(InputWait {
                 wake: Arc::clone(wake),
-                budget: self.clone(),
-                progress: Default::default(),
-                ready: OnceLock::new(),
+                epoch: wake.epoch(),
+                refunds: self.inner.queue.clone(),
+                protected: AtomicBool::new(false),
             })
         })
     }

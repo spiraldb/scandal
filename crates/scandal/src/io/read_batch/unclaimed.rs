@@ -88,7 +88,7 @@ impl Binding {
     }
 
     pub(super) fn required_by(&self, slots: &[Slot]) -> Option<RequiredBy> {
-        let wait = Arc::downgrade(self.pull.0.lock().as_ref()?);
+        let wait = Arc::downgrade(self.pull.0.lock().as_ref().filter(|wait| wait.pending())?);
         Some(RequiredBy::Pull(wait, self.partial(slots)))
     }
 }
@@ -126,9 +126,13 @@ impl Unclaimed {
                     .is_some_and(|id| session.is_none_or(|s| s == id))
                 && batch.remaining.load(Ordering::Acquire) > 0
                 && owner.partial(slots).is_some()
-                && let Some(wait) = owner.pull.0.lock().as_ref()
+                && owner
+                    .pull
+                    .0
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|wait| wait.protect_progress())
             {
-                wait.protect_progress();
                 protected = Some(BatchSink(weak));
                 continue;
             }
