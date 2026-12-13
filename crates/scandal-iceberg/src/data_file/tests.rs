@@ -542,7 +542,7 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
                 WorkerProgress::Batch(_) => vortex_bail!("unexpected batch in aggregate scan"),
             }
         }
-        let count = worker.take_agg_state()?.finish()?;
+        let count = worker.take_accumulators()?.finish()?;
         assert_eq!(
             count,
             vec![Scalar::from(993_u64)],

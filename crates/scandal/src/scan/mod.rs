@@ -16,7 +16,7 @@ pub use steal::{BenchStealPool, BenchWorkerDeque};
 pub(crate) mod unnest;
 pub mod worker;
 
-pub use agg::{ScanAggSlot, ScanAggState};
+pub use agg::{AccumulatorSet, AccumulatorSlot};
 pub use compute::{
     ComputeResult, InlineExecutor, IssuedCompute, WorkerExecutor, WorkerProgress, WorkerStep,
 };

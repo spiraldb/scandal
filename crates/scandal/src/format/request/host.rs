@@ -217,7 +217,7 @@ impl ScanRequest {
             session: session.clone(),
             request: self,
             demand: None,
-            bound_merges: None,
+            bound_merge_orders: None,
             file_metadata_sink: None,
             index_probes: None,
             pruned: None,

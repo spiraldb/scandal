@@ -609,7 +609,7 @@ impl RunChild<'_> {
                 )
             }
             RunSource::Partitions(_) => {
-                subtree_context.aggregates.descend(span);
+                subtree_context.residual_aggregate_rows.descend(span);
                 (
                     span.local_selection(&selection.live_rows),
                     span.parent_row_range().start,

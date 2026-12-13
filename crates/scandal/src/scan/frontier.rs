@@ -189,7 +189,10 @@ impl PendingSubtree {
         if let Some(selection) = &mut self.selection {
             selection.live_rows = rows;
         } else if rows.len() != self.plan.estimated_physical_rows()
-            || !self.subtree_context.aggregates.shared()
+            || !self
+                .subtree_context
+                .residual_aggregate_rows
+                .uses_common_selection()
             || self
                 .satisfaction_by_slot
                 .iter()
@@ -666,7 +669,7 @@ impl Frontier {
     /// Discard queued references before waking peers. File permit destructors
     /// can wake host executors and must run outside the queue lock.
     pub(crate) fn close(&self) {
-        let (ordered_reduction, discarded) = {
+        let (reduction_owner, discarded) = {
             let mut state = self.state.lock();
             if state.closed {
                 return;
@@ -686,7 +689,7 @@ impl Frontier {
                 ),
             )
         };
-        ordered_reduction.wake_peers();
+        reduction_owner.wake_peers();
         drop(discarded);
         self.notify_waiters();
     }

@@ -1,5 +1,5 @@
 //! Open Vortex v3 pushdown aggregate execution (`AggregateFnRef` + `AccumulatorRef`)
-//! with 0-I/O `ZoneSource::eval_aggregate` / `LazyNode::exact_summary` partial folding,
+//! with 0-I/O `ZoneSource::eval_aggregate` / `LazyNode::exact_summary` partial merging,
 //! automatic per-zone leaf-decode fallback, expression evaluation, and cross-worker merge.
 
 mod checked;
@@ -9,7 +9,7 @@ mod position;
 pub(in crate::scan) use cursor::PartialCursor;
 pub(in crate::scan) use partials::PartialWindow;
 pub(in crate::scan) use position::SelectorScratch;
-use position::Winner;
+use position::WinningSourcePosition;
 
 use std::fmt;
 
@@ -21,7 +21,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::compute::subset_positional_mask;
-use super::planner::fold::AggregateInputs;
+use super::planner::metadata_aggregates::AggregateInputs;
 use crate::plan::{AccumulatorRef, AggRequest, AggregateFnRef};
 
 /// Projection batches are aligned with the input plan, not with the
@@ -53,7 +53,7 @@ pub enum SumOverflowCheck {
 }
 
 /// Per-aggregate accumulator slot for a scan worker.
-pub enum ScanAggSlot {
+pub enum AccumulatorSlot {
     /// 0-I/O row counter for `COUNT(*)` (`req.input.is_none()`).
     CountStar(u64),
     /// Open Vortex `AccumulatorRef` (built-in or custom `AggregateFnVTable`).
@@ -63,16 +63,16 @@ pub enum ScanAggSlot {
         partial_dtype: Option<DType>,
         overflow_check: SumOverflowCheck,
         acc: AccumulatorRef,
-        winner: Winner,
+        winner: WinningSourcePosition,
     },
     /// Deferred initialization error surfaced cleanly on first step/finish (keeps `Scan::worker` infallible).
     Invalid(String),
 }
 
-impl ScanAggSlot {
+impl AccumulatorSlot {
     fn new(req: &AggRequest) -> Self {
         if req.is_row_count() {
-            return ScanAggSlot::CountStar(0);
+            return AccumulatorSlot::CountStar(0);
         }
         let input_dtype = req.input_dtype();
         let partial_dtype = req.partial_dtype();
@@ -84,20 +84,20 @@ impl ScanAggSlot {
             SumOverflowCheck::None
         };
         match Self::accumulator(&req.func, &input_dtype) {
-            Ok(acc) => ScanAggSlot::Accumulator {
+            Ok(acc) => AccumulatorSlot::Accumulator {
                 func: req.func.clone(),
                 input_dtype,
                 partial_dtype,
                 overflow_check,
                 acc,
-                winner: Winner::default(),
+                winner: WinningSourcePosition::default(),
             },
-            Err(e) => ScanAggSlot::Invalid(e.to_string()),
+            Err(e) => AccumulatorSlot::Invalid(e.to_string()),
         }
     }
 }
 
-impl fmt::Debug for ScanAggSlot {
+impl fmt::Debug for AccumulatorSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CountStar(n) => f.debug_tuple("CountStar").field(n).finish(),
@@ -115,15 +115,15 @@ impl fmt::Debug for ScanAggSlot {
 
 /// Worker-local aggregate state across all [`AggRequest`]s in `Emit::Aggregate`.
 #[derive(Debug, Default)]
-pub struct ScanAggState {
-    pub slots: Vec<ScanAggSlot>,
+pub struct AccumulatorSet {
+    pub slots: Vec<AccumulatorSlot>,
 }
 
-impl ScanAggState {
-    /// Initializes empty accumulators for `requests` (deferring any unsupported-dtype errors into `ScanAggSlot::Invalid`).
+impl AccumulatorSet {
+    /// Initializes empty accumulators for `requests` (deferring any unsupported-dtype errors into `AccumulatorSlot::Invalid`).
     #[must_use]
     pub fn new(requests: &[AggRequest]) -> Self {
-        let slots = requests.iter().map(ScanAggSlot::new).collect();
+        let slots = requests.iter().map(AccumulatorSlot::new).collect();
         Self { slots }
     }
 
@@ -137,7 +137,7 @@ impl ScanAggState {
     /// Checks whether any slot failed accumulator construction.
     pub fn check_valid(&self) -> VortexResult<()> {
         for slot in &self.slots {
-            if let ScanAggSlot::Invalid(msg) = slot {
+            if let AccumulatorSlot::Invalid(msg) = slot {
                 vortex_bail!("{msg}");
             }
         }
@@ -151,26 +151,26 @@ impl ScanAggState {
         self.slots.is_empty()
     }
 
-    /// Folds an exact row count directly into all `CountStar` slots (`0` leaf reads/decodes).
-    pub fn fold_row_count(&mut self, rows: u64) -> VortexResult<()> {
+    /// Adds an exact row count directly into all `CountStar` slots (`0` leaf reads/decodes).
+    pub fn add_row_count(&mut self, rows: u64) -> VortexResult<()> {
         for slot in &mut self.slots {
             match slot {
-                ScanAggSlot::CountStar(total) => *total = total.saturating_add(rows),
-                ScanAggSlot::Accumulator { .. } => {}
-                ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
+                AccumulatorSlot::CountStar(total) => *total = total.saturating_add(rows),
+                AccumulatorSlot::Accumulator { .. } => {}
+                AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
             }
         }
         Ok(())
     }
 
-    /// Folds a 0-I/O partial `Scalar` (from `ZoneSource::eval_aggregate` or `LazyNode::exact_summary`)
+    /// Merges a 0-I/O partial `Scalar` (from `ZoneSource::eval_aggregate` or `LazyNode::exact_summary`)
     /// into slot `idx` via `AccumulatorRef::combine_partials`.
-    pub fn fold_partial(&mut self, idx: usize, partial: &Scalar) -> VortexResult<()> {
+    pub fn merge_partial(&mut self, idx: usize, partial: &Scalar) -> VortexResult<()> {
         let Some(slot) = self.slots.get_mut(idx) else {
             vortex_bail!("Aggregate slot index {idx} out of bounds");
         };
         match slot {
-            ScanAggSlot::CountStar(total) => {
+            AccumulatorSlot::CountStar(total) => {
                 let n = partial
                     .as_primitive_opt()
                     .and_then(|p| p.as_::<u64>())
@@ -183,7 +183,7 @@ impl ScanAggState {
                 *total = total.saturating_add(n);
                 Ok(())
             }
-            ScanAggSlot::Accumulator {
+            AccumulatorSlot::Accumulator {
                 partial_dtype,
                 acc,
                 winner,
@@ -201,16 +201,16 @@ impl ScanAggState {
                     acc.combine_partials(partial)?;
                 }
                 if winner.can_be_replaced(func) && !partial.is_null() {
-                    *winner = Winner::default();
+                    *winner = WinningSourcePosition::default();
                 }
                 Ok(())
             }
-            ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
+            AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
         }
     }
 
     /// Evaluates each `req.input` (`BoundExpression`) over `batch` and accumulates into the corresponding slot.
-    pub fn fold_batch(
+    pub fn accumulate_batch(
         &mut self,
         batch: &ArrayRef,
         requests: &[AggRequest],
@@ -220,34 +220,34 @@ impl ScanAggState {
             vortex_bail!("aggregate slot count does not match the request count");
         }
         for (idx, request) in requests.iter().enumerate() {
-            self.fold_array(idx, request, batch, ctx)?;
+            self.accumulate_array(idx, request, batch, ctx)?;
         }
         Ok(())
     }
 
-    pub(super) fn fold_partials(&mut self, inputs: &AggregateInputs) -> VortexResult<()> {
+    pub(super) fn merge_partials(&mut self, inputs: &AggregateInputs) -> VortexResult<()> {
         for (slot, states) in inputs.partials.iter().enumerate() {
             for partial in states {
-                self.fold_partial(slot, partial)?;
+                self.merge_partial(slot, partial)?;
             }
         }
         Ok(())
     }
 
-    pub(super) fn fold_inputs(
+    pub(super) fn accumulate_inputs(
         &mut self,
         output: &AggregateBatch,
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         match output {
-            AggregateBatch::Dense(array) => self.fold_batch(array, requests, ctx),
+            AggregateBatch::Dense(array) => self.accumulate_batch(array, requests, ctx),
             AggregateBatch::Projected {
                 inputs, batches, ..
             } => {
-                self.fold_partials(inputs)?;
+                self.merge_partials(inputs)?;
                 Self::visit_projected(inputs, batches, |slot, batch| {
-                    self.fold_array(slot, &requests[slot], batch, ctx)
+                    self.accumulate_array(slot, &requests[slot], batch, ctx)
                 })
             }
         }
@@ -281,7 +281,7 @@ impl ScanAggState {
         Ok(())
     }
 
-    fn fold_array(
+    fn accumulate_array(
         &mut self,
         idx: usize,
         req: &AggRequest,
@@ -291,10 +291,10 @@ impl ScanAggState {
         let n = batch.len() as u64;
         let slot = &mut self.slots[idx];
         match slot {
-            ScanAggSlot::CountStar(total) => {
+            AccumulatorSlot::CountStar(total) => {
                 *total = total.saturating_add(n);
             }
-            ScanAggSlot::Accumulator {
+            AccumulatorSlot::Accumulator {
                 input_dtype,
                 acc,
                 winner,
@@ -317,12 +317,12 @@ impl ScanAggState {
                     evaluated
                 };
                 let replaces = winner.can_be_replaced(func) && !typed_batch.all_invalid(ctx)?;
-                ScanAggSlot::accumulate(func, acc, typed_batch, ctx)?;
+                AccumulatorSlot::accumulate(func, acc, typed_batch, ctx)?;
                 if replaces {
-                    *winner = Winner::default();
+                    *winner = WinningSourcePosition::default();
                 }
             }
-            ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
+            AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
         }
         Ok(())
     }
@@ -331,6 +331,11 @@ impl ScanAggState {
     /// FIRST/LAST order worker contributions within one scan by physical position.
     /// Append completed scans and unpositioned contributions in caller order.
     pub fn merge_from(&mut self, other: &mut Self) -> VortexResult<()> {
+        // A whole-set transfer must account for every measure before we
+        // drain the first one. Explicit slot mappings use merge_slot_from.
+        if self.slots.len() != other.slots.len() {
+            vortex_bail!("cannot merge aggregate sets with different slot counts");
+        }
         for (dst, src) in self.slots.iter_mut().zip(&mut other.slots) {
             dst.merge_slot(src, None)?;
         }
@@ -367,9 +372,9 @@ impl ScanAggState {
         let mut out = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
             match slot {
-                ScanAggSlot::CountStar(n) => out.push(Some(Scalar::from(*n))),
-                ScanAggSlot::Accumulator { acc, .. } => out.push(Some(acc.partial_scalar()?)),
-                ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
+                AccumulatorSlot::CountStar(n) => out.push(Some(Scalar::from(*n))),
+                AccumulatorSlot::Accumulator { acc, .. } => out.push(Some(acc.partial_scalar()?)),
+                AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
             }
         }
         Ok(out)
@@ -381,12 +386,12 @@ impl ScanAggState {
         let mut out = Vec::with_capacity(self.slots.len());
         for slot in &mut self.slots {
             match slot {
-                ScanAggSlot::CountStar(n) => {
+                AccumulatorSlot::CountStar(n) => {
                     let count = *n;
                     *n = 0;
                     out.push(Scalar::from(count));
                 }
-                ScanAggSlot::Accumulator {
+                AccumulatorSlot::Accumulator {
                     overflow_check,
                     winner,
                     acc,
@@ -412,9 +417,9 @@ impl ScanAggState {
                         SumOverflowCheck::None => {}
                     }
                     out.push(acc.finish()?);
-                    *winner = Winner::default();
+                    *winner = WinningSourcePosition::default();
                 }
-                ScanAggSlot::Invalid(msg) => vortex_bail!("{msg}"),
+                AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
             }
         }
         Ok(out)

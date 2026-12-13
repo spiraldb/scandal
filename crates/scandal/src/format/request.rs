@@ -19,7 +19,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::IndexProbeCounters;
-use crate::compile::program::{MergeLaw, ResidualConjuncts};
+use crate::compile::program::{PartialMergeOrder, ResidualConjuncts};
 use crate::compile::{CompiledConjunct, ScanProgram};
 use crate::format::LayoutDemand;
 use crate::plan::{AggRequest, DeleteSource, FieldId, IoCx, LazyNode};
@@ -43,9 +43,9 @@ pub struct ExpansionRequest {
     require_field_tables: bool,
     session: VortexSession,
     demand: Option<Arc<LayoutDemand>>,
-    /// Execution-local refinement of the compiled merge laws, indexed by
+    /// Execution-local refinement of the compiled partial merge orders, indexed by
     /// output measure. No allocation when the physical input adds no proof.
-    bound_merges: Option<Arc<[MergeLaw]>>,
+    bound_merge_orders: Option<Arc<[PartialMergeOrder]>>,
     open: Option<Arc<OpenPredicates>>,
     pub(crate) file_metadata_sink: Option<Arc<dyn super::FileMetadataSink>>,
     /// Where membership indexes credit probes for this execution.
@@ -215,9 +215,9 @@ impl ExpansionRequest {
 
     /// Whether the scan answers this request of `node` from its metadata alone: an aggregate
     /// over every row, each of whose aggregates the node knows exactly. A node expanding a child
-    /// it just opened leaves such a child lazy, so the scan folds it without reading.
+    /// it just opened leaves such a child lazy, so the scan can use its summary without reading payloads.
     #[must_use]
-    pub fn folds_from(&self, node: &dyn LazyNode) -> bool {
+    pub fn can_answer_from_metadata(&self, node: &dyn LazyNode) -> bool {
         self.summary_requests(
             self.request.program.residuals(&[]),
             self.request.deletes.is_some(),

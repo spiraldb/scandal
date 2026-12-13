@@ -129,7 +129,7 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
                 assert!(turn < 127);
             }
             if order == OrderMode::Unordered {
-                assert_eq!(worker.take_agg_state()?.finish()?, [Scalar::from(2_u64)]);
+                assert_eq!(worker.take_accumulators()?.finish()?, [Scalar::from(2_u64)]);
                 assert_eq!(file.answered.load(Ordering::Relaxed), 2);
                 assert_eq!(file.decoded.load(Ordering::Relaxed), 0);
             } else {

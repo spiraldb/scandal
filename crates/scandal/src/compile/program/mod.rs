@@ -5,7 +5,7 @@ mod dynamic;
 pub mod eq_set;
 mod intervals;
 mod partials;
-pub(crate) use partials::MergeLaw;
+pub(crate) use partials::PartialMergeOrder;
 mod residual;
 pub(crate) use residual::ResidualConjuncts;
 #[cfg(test)]
@@ -42,7 +42,7 @@ use super::dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility};
 use super::evidence::EvidenceEvaluator;
 use super::mask::{ScanMasks, UnnestMaskSplit, apply_bound_rebound};
 use super::stats_expr::{CompiledConjunct, CompiledSubStructExpr};
-use partials::PartialPolicy;
+use partials::AggregatePartialPolicy;
 
 #[derive(Clone)]
 struct SharedDynamicUpdates(Arc<[Option<DynamicExprUpdates>]>);
@@ -94,7 +94,7 @@ pub struct ScanProgram {
     pub(crate) masks: ScanMasks,
     pub(crate) emit: Arc<Emit>,
     /// Aligned with aggregate requests, independent of interned field paths.
-    partials: Box<[PartialPolicy]>,
+    partials: Box<[AggregatePartialPolicy]>,
     /// Precompiled element conjuncts and mask split when `self.emit` is [`Emit::Unnest`].
     pub(crate) unnest: Option<CompiledUnnest>,
     /// Deterministic ordered table of interned [`FieldPath`]s (`SlotId(0..slots.len())`).
@@ -332,7 +332,7 @@ impl ScanProgram {
         };
 
         Self {
-            partials: PartialPolicy::compile(&emit),
+            partials: AggregatePartialPolicy::compile(&emit),
             raw_filter: filter,
             conjuncts,
             conjunct_priors,

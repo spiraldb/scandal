@@ -1,7 +1,7 @@
 //! Facts and resources inherited by descendants of a pending subtree.
 use super::{FilePermit, PartitionRun, RowPlacement, ZoneRecheck};
 use crate::plan::{LazyLayout, Plan, RootIndex, RowSequence};
-use crate::scan::planner::fold::AggregateDemand;
+use crate::scan::planner::metadata_aggregates::ResidualAggregateRows;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -57,7 +57,7 @@ impl SourcePosition {
 pub(crate) struct SubtreeContext {
     pub(crate) row_placement: RowPlacement,
     pub(crate) root_index: Option<Arc<dyn RootIndex>>,
-    pub(crate) aggregates: AggregateDemand,
+    pub(crate) residual_aggregate_rows: ResidualAggregateRows,
     pub(crate) position: SourcePosition,
     /// A physical child may have its own exact extent without covering the scan.
     pub(crate) partitioned: bool,

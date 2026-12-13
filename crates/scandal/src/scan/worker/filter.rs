@@ -1027,7 +1027,7 @@ impl ScanWorker {
             return false;
         }
 
-        // Skip fusion when all projected/aggregated outputs can fold without payload leaf reads
+        // Skip fusion when all projected/aggregated outputs can be answered without payload leaf reads
         // (e.g. `COUNT(*)` with empty `decode_cols`).
         if decode_cols.is_empty() && dict_codes.is_none() && remaining_conjuncts == 0 {
             return false;

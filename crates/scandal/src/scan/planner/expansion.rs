@@ -15,17 +15,17 @@ impl DeleteAction {
     }
 }
 
-/// With no predicates left, zones still participate in aggregate folding.
+/// With no predicates left, zones still participate in aggregate planning.
 /// Lookups run only when an outstanding predicate needs evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::scan) enum ZoneDemand {
+pub(in crate::scan) enum EvidenceUse {
     Prune,
     Descend,
-    FoldOnly,
+    AggregatesOnly,
     Evaluate,
 }
 
-impl ZoneDemand {
+impl EvidenceUse {
     pub(in crate::scan) fn choose(
         rows: u64,
         available: bool,
@@ -37,7 +37,7 @@ impl ZoneDemand {
         } else if !available || rows == 0 {
             Self::Descend
         } else if !residual() {
-            Self::FoldOnly
+            Self::AggregatesOnly
         } else {
             Self::Evaluate
         }
@@ -46,7 +46,7 @@ impl ZoneDemand {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeleteAction, ZoneDemand};
+    use super::{DeleteAction, EvidenceUse};
     use crate::plan::{PreloadedDeletes, RowSet};
 
     #[test]
@@ -73,24 +73,24 @@ mod tests {
     fn zone_demand_checks_scope_before_binding() {
         let no_filter = || unreachable!("there are no zones to evaluate");
         assert_eq!(
-            ZoneDemand::choose(0, true, true, no_filter),
-            ZoneDemand::Prune
+            EvidenceUse::choose(0, true, true, no_filter),
+            EvidenceUse::Prune
         );
         assert_eq!(
-            ZoneDemand::choose(0, true, false, no_filter),
-            ZoneDemand::Descend
+            EvidenceUse::choose(0, true, false, no_filter),
+            EvidenceUse::Descend
         );
         assert_eq!(
-            ZoneDemand::choose(8, false, true, no_filter),
-            ZoneDemand::Descend
+            EvidenceUse::choose(8, false, true, no_filter),
+            EvidenceUse::Descend
         );
         assert_eq!(
-            ZoneDemand::choose(8, true, true, || false),
-            ZoneDemand::FoldOnly
+            EvidenceUse::choose(8, true, true, || false),
+            EvidenceUse::AggregatesOnly
         );
         assert_eq!(
-            ZoneDemand::choose(8, true, false, || true),
-            ZoneDemand::Evaluate
+            EvidenceUse::choose(8, true, false, || true),
+            EvidenceUse::Evaluate
         );
     }
 }

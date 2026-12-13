@@ -1,4 +1,4 @@
-//! Folds without a safe merge law have one movable cursor and accumulator.
+//! Reductions that require source order have one movable cursor and accumulator.
 //! The first worker polled takes the cursor. Only a clean boundary between
 //! host operations can transfer it to a new driver.
 
@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{Frontier, PartitionRun};
-use crate::scan::ScanAggState;
+use crate::scan::AccumulatorSet;
 use crate::scan::compute::WorkerProgress;
 use crate::sync::WaitQueue;
 
@@ -18,7 +18,7 @@ pub(super) enum OrderedReductionOwner {
     // Only peers waiting for ownership subscribe here. A metadata open
     // or a file permit return cannot make a second driver eligible.
     Active(Option<WaitQueue>),
-    Paused(ScanAggState),
+    Paused(AccumulatorSet),
     Finished,
 }
 
@@ -50,7 +50,7 @@ impl WorkerReductionPhase {
     pub(in crate::scan) fn before_poll(
         &mut self,
         frontier: &Frontier,
-        state: &mut ScanAggState,
+        state: &mut AccumulatorSet,
     ) -> Option<WorkerProgress> {
         match self {
             Self::Bypass | Self::Independent { .. } | Self::Driving => return None,
@@ -103,7 +103,7 @@ impl WorkerReductionPhase {
         }
     }
 
-    pub(in crate::scan) fn retire(&mut self, frontier: &Frontier, state: &mut ScanAggState) {
+    pub(in crate::scan) fn retire(&mut self, frontier: &Frontier, state: &mut AccumulatorSet) {
         match self {
             Self::FinalPrefix | Self::Driving => self.release(
                 frontier,

@@ -8,7 +8,7 @@ use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 
 use super::{ComputeBindings, ComputeOutcome, ComputeOutput, ComputeTask, ReadyCompute};
-use crate::scan::agg::{AggregateBatch, PartialCursor, PartialWindow, ScanAggState};
+use crate::scan::agg::{AccumulatorSet, AggregateBatch, PartialCursor, PartialWindow};
 use crate::scan::frontier::FilePermit;
 
 pub(in crate::scan) struct AggregatePartialTask {
@@ -18,7 +18,7 @@ pub(in crate::scan) struct AggregatePartialTask {
     // Advisory scheduler charge. Slices may share their backing allocation
     // throughout the cursor's lifetime, so estimate once before slicing.
     pub(super) input_bytes: usize,
-    state: ScanAggState,
+    state: AccumulatorSet,
     file_permit: Option<Arc<FilePermit>>,
 }
 
@@ -37,7 +37,7 @@ impl ReadyCompute {
                 .fold(0_u64, |sum, a| sum.saturating_add(a.nbytes())),
         };
         let input_bytes = usize::try_from(input_bytes).unwrap_or(usize::MAX);
-        let state = ScanAggState::try_new(bindings.program.aggregates())?;
+        let state = AccumulatorSet::try_new(bindings.program.aggregates())?;
         Ok(Self::resume(
             delivery_row_start,
             Box::new(AggregatePartialTask {
@@ -73,7 +73,7 @@ impl AggregatePartialTask {
         let more = self.cursor.advance(
             &mut self.state,
             self.bindings.program.aggregates(),
-            self.window.max_rows,
+            self.window.max_input_rows,
             ctx,
         )?;
         let batch = self.window.flush(&mut self.state)?;

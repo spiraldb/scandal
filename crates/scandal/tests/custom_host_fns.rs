@@ -1334,11 +1334,11 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
     );
 
     let mut st_neg_zero =
-        scandal::operator::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
+        scandal::operator::scan::AccumulatorSet::try_new(std::slice::from_ref(&req_max))?;
     let mut st_pos_zero =
-        scandal::operator::scan::ScanAggState::try_new(std::slice::from_ref(&req_max))?;
-    st_neg_zero.fold_partial(0, &Scalar::primitive(-0.0_f64, Nullability::Nullable))?;
-    st_pos_zero.fold_partial(0, &Scalar::primitive(0.0_f64, Nullability::Nullable))?;
+        scandal::operator::scan::AccumulatorSet::try_new(std::slice::from_ref(&req_max))?;
+    st_neg_zero.merge_partial(0, &Scalar::primitive(-0.0_f64, Nullability::Nullable))?;
+    st_pos_zero.merge_partial(0, &Scalar::primitive(0.0_f64, Nullability::Nullable))?;
     st_neg_zero.merge_from(&mut st_pos_zero)?;
     let merged_zero = st_neg_zero.finish()?[0]
         .as_primitive_opt()

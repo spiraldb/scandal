@@ -221,7 +221,7 @@ impl UnopenedFile {
         let rows = file
             .has_exact_physical_rows()
             .then(|| file.estimated_physical_rows());
-        let plan = if request.folds_from(file.as_ref()) {
+        let plan = if request.can_answer_from_metadata(file.as_ref()) {
             Arc::new(Plan::Lazy(file))
         } else {
             file.expand(request, io).await?

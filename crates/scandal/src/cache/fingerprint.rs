@@ -21,7 +21,7 @@ use vortex_functions::dynamic_expression::DynamicExpression;
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::lower_bound::{LowerBound as LowerBoundFn, LowerBoundKind};
 
-use crate::compile::{ScanProgram, program::MergeLaw};
+use crate::compile::{ScanProgram, program::PartialMergeOrder};
 use crate::io::ObjectIdentity;
 use crate::kernel::RowSet;
 use crate::plan::{AggRequest, DynamicExprUpdates, Emit, UnnestNullHandling, UnnestSpec};
@@ -200,11 +200,11 @@ impl CanonicalFingerprint {
         // cannot satisfy a stricter execution of the same expressions.
         hash_usize(&mut h, query.aggregates().len());
         for slot in 0..query.aggregates().len() {
-            h.update(&[match query.merge_law(slot) {
-                MergeLaw::Reorderable => 0,
-                MergeLaw::Positioned => 1,
-                MergeLaw::Ordered => 2,
-                MergeLaw::NeedsProof => 3,
+            h.update(&[match query.partial_merge_order(slot) {
+                PartialMergeOrder::Reorderable => 0,
+                PartialMergeOrder::Positioned => 1,
+                PartialMergeOrder::Ordered => 2,
+                PartialMergeOrder::NeedsProof => 3,
             }]);
         }
         if !hash_emit(&mut h, emit) {

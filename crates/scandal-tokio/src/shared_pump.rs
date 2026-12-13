@@ -18,7 +18,7 @@ use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 use crate::stream::{COMPUTE_PER_TURN, PumpExecutor};
 use scandal::budget::SegmentBudget;
 use scandal::io::{IoScheduler, PhysicalRead, PhysicalReadId, ReadResult};
-use scandal::operator::scan::{Scan, ScanAggState, WorkerProgress};
+use scandal::operator::scan::{AccumulatorSet, Scan, WorkerProgress};
 use scandal::sync::Waiter;
 use vortex_array::ExecutionCtx;
 
@@ -291,13 +291,13 @@ impl SharedIoPump {
     }
 
     /// Drives one `ScanWorker` over `scan` (`Emit::Aggregate`) to completion on this shared pump,
-    /// returning its accumulated [`ScanAggState`] with zero Arrow `RecordBatch` materialization.
+    /// returning its accumulated [`AccumulatorSet`] with zero Arrow `RecordBatch` materialization.
     /// Reserve the run when constructing the future so a sibling may be
     /// polled and retired before this future first acquires transport.
     pub fn drive_aggregate(
         self: &Arc<Self>,
         scan: Arc<Scan>,
-    ) -> impl Future<Output = VortexResult<ScanAggState>> + Send + 'static {
+    ) -> impl Future<Output = VortexResult<AccumulatorSet>> + Send + 'static {
         let participant = scan.participate();
         let pump = Arc::clone(self);
         async move {
@@ -310,7 +310,7 @@ impl SharedIoPump {
         }
     }
 
-    async fn drive_partial(self: &Arc<Self>, scan: &Scan) -> VortexResult<ScanAggState> {
+    async fn drive_partial(self: &Arc<Self>, scan: &Scan) -> VortexResult<AccumulatorSet> {
         let mut worker = scan.worker();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
         let mut remaining = COMPUTE_PER_TURN;
@@ -335,7 +335,7 @@ impl SharedIoPump {
                     self.kick();
                     waiter.wait().await;
                 }
-                WorkerProgress::Done => return worker.take_agg_state(),
+                WorkerProgress::Done => return worker.take_accumulators(),
             }
         }
     }

@@ -35,7 +35,7 @@ fn differential_whole_and_residual_across_representations() -> Result<(), &'stat
         ];
         for bounds in &partitions {
             let mut expected = Vec::new();
-            let mut residual = Vec::new();
+            let mut residual_rows = Vec::new();
             let mut partial = false;
             for idx in 0..bounds.len() {
                 let done = idx % 3 != 1;
@@ -46,18 +46,23 @@ fn differential_whole_and_residual_across_representations() -> Result<(), &'stat
                 }
                 partial |= !full && zone.clone().any(selected);
                 if !full || !done {
-                    residual.extend(zone.filter(|&r| selected(r)));
+                    residual_rows.extend(zone.filter(|&r| selected(r)));
                 }
             }
-            let remaining = RowSet::from_indices(residual);
+            let remaining = RowSet::from_indices(residual_rows);
             for rows in &sets {
-                let coverage =
-                    ZoneFold::selected(bounds, count, rows).ok_or("valid partition rejected")?;
-                assert!(coverage.selection().ordinals().eq(expected.iter().copied()));
-                let folded = expected.iter().map(|&i| i % 3 != 1).collect::<Vec<_>>();
+                let coverage = ZoneAggregateCoverage::selected(bounds, count, rows)
+                    .ok_or("valid partition rejected")?;
+                assert!(
+                    coverage
+                        .eligible_zones()
+                        .ordinals()
+                        .eq(expected.iter().copied())
+                );
+                let consumed_zones = expected.iter().map(|&i| i % 3 != 1).collect::<Vec<_>>();
                 assert_eq!(coverage.possible(true), !partial && !rows.is_empty());
-                assert_eq!(coverage.residual(&folded), remaining);
-                assert_eq!(coverage.residual(&[]), *rows);
+                assert_eq!(coverage.residual_rows(&consumed_zones), remaining);
+                assert_eq!(coverage.residual_rows(&[]), *rows);
             }
         }
     }
@@ -80,20 +85,21 @@ fn exact_noncontiguous_selection_crossing_32_bit_boundary() -> Result<(), &'stat
         base: mid - 3,
         mask: Mask::from_iter([false, true, true, true, true, false, false, true]),
     };
-    let coverage = ZoneFold::selected(&bounds, mid + 5, &rows).ok_or("valid partition")?;
+    let coverage =
+        ZoneAggregateCoverage::selected(&bounds, mid + 5, &rows).ok_or("valid partition")?;
     assert!(coverage.possible(true));
-    assert!(coverage.selection().ordinals().eq([1, 3]));
-    assert!(coverage.residual(&[true, true]).is_empty());
-    let folded = [true, false];
+    assert!(coverage.eligible_zones().ordinals().eq([1, 3]));
+    assert!(coverage.residual_rows(&[true, true]).is_empty());
+    let consumed_zones = [true, false];
     assert_eq!(
-        coverage.residual(&folded),
+        coverage.residual_rows(&consumed_zones),
         RowSet::from_range(mid + 4..mid + 5)
     );
     Ok(())
 }
 
 #[test]
-fn rejects_invalid_domains_and_selections_before_folding() {
+fn rejects_invalid_domains_and_selections_before_aggregation() {
     let rows = RowSet::from_range(0..6);
     for bounds in [
         ZoneBounds::Fixed {
@@ -105,7 +111,7 @@ fn rejects_invalid_domains_and_selections_before_folding() {
         ZoneBounds::Ragged([0..3, 3..3, 3..6].into()),
         ZoneBounds::Ragged([0..2, 2..5].into()),
     ] {
-        assert!(ZoneFold::selected(&bounds, 6, &rows).is_none());
+        assert!(ZoneAggregateCoverage::selected(&bounds, 6, &rows).is_none());
     }
     let bounds = ZoneBounds::Ragged([0..3, 3..6].into());
     for invalid in [
@@ -117,12 +123,12 @@ fn rejects_invalid_domains_and_selections_before_folding() {
             mask: Mask::from_iter([false, true]),
         },
     ] {
-        assert!(ZoneFold::selected(&bounds, 6, &invalid).is_none());
+        assert!(ZoneAggregateCoverage::selected(&bounds, 6, &invalid).is_none());
     }
     let high = ZoneBounds::Fixed {
         rows_per_zone: u64::MAX,
         row_count: u64::MAX,
     };
     let overflow = RowSet::Indices([u64::MAX].into());
-    assert!(ZoneFold::selected(&high, u64::MAX, &overflow).is_none());
+    assert!(ZoneAggregateCoverage::selected(&high, u64::MAX, &overflow).is_none());
 }

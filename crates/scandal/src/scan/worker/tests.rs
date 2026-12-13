@@ -4816,7 +4816,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
 }
 
 #[test]
-fn nested_struct_group_by_constant_zone_folding_and_distinct_dict_values() -> VortexResult<()> {
+fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -> VortexResult<()> {
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
 
@@ -4915,7 +4915,7 @@ fn nested_struct_group_by_constant_zone_folding_and_distinct_dict_values() -> Vo
         (root_dt, root_plan, b_decodes, v_decodes)
     };
 
-    // 1a. Non-nullable `a`: constant zones fold with ZERO leaf decodes on both `a.b` and `a.v`!
+    // 1a. Non-nullable `a`: constant zones provide partials without decoding leaves on both `a.b` and `a.v`!
     let (gb_dt, gb_plan, b_dec, v_dec) = build_gb_plan(None);
     let key_expr = get_item("b", col("a")).bind(&gb_dt)?;
     let sum_req = AggRequest::expr(
@@ -4937,12 +4937,12 @@ fn nested_struct_group_by_constant_zone_folding_and_distinct_dict_values() -> Vo
     assert_eq!(
         b_dec.load(Ordering::Relaxed),
         0,
-        "Non-nullable nested GROUP BY constant zones must fold with 0 key leaf decodes!"
+        "Non-nullable nested GROUP BY constant zones must produce partials with zero key leaf decodes!"
     );
     assert_eq!(
         v_dec.load(Ordering::Relaxed),
         0,
-        "Non-nullable nested GROUP BY constant zones must fold with 0 agg leaf decodes!"
+        "Non-nullable nested GROUP BY constant zones must produce partials with zero agg leaf decodes!"
     );
     let gb_st = gb_batches[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(
@@ -4970,7 +4970,7 @@ fn nested_struct_group_by_constant_zone_folding_and_distinct_dict_values() -> Vo
         &[10, 14]
     );
 
-    // 1b. Nullable `a` (`validity = [true, false, true, true]`): constant-zone folding MUST be
+    // 1b. Nullable `a` (`validity = [true, false, true, true]`): constant-zone aggregation MUST be
     // suppressed so the NULL outer-struct row produces its own `NULL` group!
     let (gb_null_dt, gb_null_plan, b_null_dec, _) =
         build_gb_plan(Some(vec![true, false, true, true]));

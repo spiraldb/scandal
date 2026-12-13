@@ -39,15 +39,15 @@ impl ScanWorker {
             // reduction must not overtake an order-sensitive aggregate.
             if let Some((evidence, bounds)) = zones
                 && let Some(reduction) =
-                    self.fold_region(subtree, evidence.as_ref(), bounds, &decision)?
+                    self.try_aggregate_zones(subtree, evidence.as_ref(), bounds, &decision)?
             {
-                if reduction.residual.is_empty() {
+                if reduction.residual_rows.is_empty() {
                     let range = subtree
                         .subtree_context
                         .row_placement
                         .require_delivery_row_range()?;
                     if let Some(batch) = reduction.batch {
-                        self.stage_folded_batch(Some(range), batch)?;
+                        self.stage_metadata_batch(Some(range), batch)?;
                     } else {
                         self.registration.output.mark_pruned(range);
                     }
@@ -56,7 +56,7 @@ impl ScanWorker {
                 if let Some(batch) = reduction.batch {
                     self.push_ready_batch(batch);
                 }
-                subtree.restrict(reduction.residual);
+                subtree.restrict(reduction.residual_rows);
             } else {
                 subtree.restrict(decision.candidate_rows);
             }

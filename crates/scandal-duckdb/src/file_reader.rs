@@ -444,9 +444,9 @@ fn next_split_item(
                                 matches!(request.emit(), scandal::plan::Emit::Aggregate(_))
                             })
                         {
-                            let mut worker_agg = worker.take_agg_state()?;
+                            let mut worker_agg = worker.take_accumulators()?;
                             let mut agg_guard = global.aggregate_state.lock();
-                            if let Some(combined) = agg_guard.v3_agg_state.as_mut() {
+                            if let Some(combined) = agg_guard.v3_accumulators.as_mut() {
                                 combined.merge_from(&mut worker_agg)?;
                             }
                         }

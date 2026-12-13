@@ -6,7 +6,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use super::fold::AggregateDemand;
+use super::metadata_aggregates::ResidualAggregateRows;
 use crate::compile::program::ResidualConjuncts;
 use crate::compile::{ScanMasks, ScanProgram};
 use crate::plan::{ColMask, ConjunctSatisfaction, Emit, FieldMaskOps, Plan, RowSequence, RowSet};
@@ -19,8 +19,8 @@ use crate::scan::unnest::{UnnestListTarget, try_resolve_unnest_list_target};
 pub(in crate::scan) enum Projection {
     Decode,
     RowsOnly,
-    FoldAggregates,
-    FoldGroups,
+    MetadataAggregates,
+    MetadataGroups,
 }
 
 /// A resolved physical list keeps its cursor even if a new generation
@@ -57,16 +57,16 @@ impl FieldDemand {
         Self::payload_for(
             program,
             morsel.plan.dtype(),
-            &morsel.subtree_context.aggregates,
+            &morsel.subtree_context.residual_aggregate_rows,
         )
     }
 
     pub(super) fn payload_for<'a>(
         program: &'a ScanProgram,
         dtype: &DType,
-        demand: &AggregateDemand,
+        demand: &ResidualAggregateRows,
     ) -> Cow<'a, ColMask> {
-        if demand.shared() {
+        if demand.uses_common_selection() {
             return Cow::Borrowed(program.masks.decode_cols(program.is_aggregate()));
         }
         Cow::Owned(ScanMasks::aggregate_columns(
@@ -132,8 +132,8 @@ impl FieldDemand {
         let columns = program.masks.decode_cols(program.is_aggregate()).clone();
         let projection = match program.emit() {
             Emit::Aggregate(_) if columns.is_empty() => Projection::RowsOnly,
-            Emit::Aggregate(_) => Projection::FoldAggregates,
-            Emit::GroupBy { .. } => Projection::FoldGroups,
+            Emit::Aggregate(_) => Projection::MetadataAggregates,
+            Emit::GroupBy { .. } => Projection::MetadataGroups,
             Emit::Project(_) | Emit::Unnest(_) => Projection::Decode,
         };
         Self {
@@ -142,7 +142,7 @@ impl FieldDemand {
         }
     }
 
-    /// Recheck coverage after zone folding, which may already have consumed some rows.
+    /// Recheck coverage after zone aggregation, which may already have consumed some rows.
     /// A DISTINCT on values alone is valid only when every value is referenced by a live code.
     pub(in crate::scan) fn distinct_values(
         program: &ScanProgram,
@@ -280,13 +280,17 @@ mod tests {
                 } else {
                     morsel
                         .subtree_context
-                        .aggregates
+                        .residual_aggregate_rows
                         .consume_whole(slot, requests.len());
                 }
             }
             let expected = ScanProgram::compile_aggregates(Some(predicate.clone()), remaining);
-            let subtree_request =
-                planner.subtree_request(&dtype, &[], false, &morsel.subtree_context.aggregates);
+            let subtree_request = planner.subtree_request(
+                &dtype,
+                &[],
+                false,
+                &morsel.subtree_context.residual_aggregate_rows,
+            );
             assert_eq!(subtree_request.aggregates(), expected.aggregates());
             assert_eq!(
                 subtree_request.field_masks(),
@@ -300,14 +304,14 @@ mod tests {
             }
             let c =
                 subtree_request.narrow_struct_field("c", &DType::Bool(Nullability::NonNullable));
-            // A sibling filter prevents a local fold even when this measure
+            // A sibling filter prevents a metadata answer even when this measure
             // is the only one that remains.
             assert!(c.aggregates().is_empty());
             let proven = planner.subtree_request(
                 &dtype,
                 &[ConjunctSatisfaction::All],
                 false,
-                &morsel.subtree_context.aggregates,
+                &morsel.subtree_context.residual_aggregate_rows,
             );
             let c = proven.narrow_struct_field("c", &DType::Bool(Nullability::NonNullable));
             assert_eq!(c.aggregate_slot(0), (covered & 4 == 0).then_some(2));
@@ -391,7 +395,7 @@ mod tests {
         assert_eq!(rows.projection, Projection::RowsOnly);
         assert!(rows.columns.is_empty());
         let keys = FieldDemand::choose(&groups, groups.residuals(&all));
-        assert_eq!(keys.projection, Projection::FoldGroups);
+        assert_eq!(keys.projection, Projection::MetadataGroups);
         assert_eq!(keys.columns, groups.masks.project_cols);
         assert_ne!(keys.columns, groups.masks.total_cols);
         Ok(())

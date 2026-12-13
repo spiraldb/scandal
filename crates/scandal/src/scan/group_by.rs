@@ -5,7 +5,7 @@
 //!
 //! Emits `[k0, ..., a0, ...]` with one mergeable Vortex state per measure.
 //! A host must merge those states before finalizing. The execution paths are:
-//! 1. **0-I/O satisfied constant zones** ([`build_zone_folded_group_batch`]),
+//! 1. **0-I/O satisfied constant zones** ([`build_zone_group_batch`]),
 //! 2. **`ConstantArray` single-group folding**,
 //! 3. **`DictArray` code-indexed accumulation** when code order is safe,
 //! 4. **Low-cardinality primitive local partial aggregation** (with automatic high-cardinality
@@ -67,7 +67,7 @@ pub fn group_by_field_names(num_keys: usize, num_aggs: usize) -> FieldNames {
 
 /// Builds a compact partial `StructArray` batch directly from satisfied constant-zone statistics
 /// (`rows`: list of `(key_scalar, agg_partial_scalars)` with 0 leaf I/O).
-pub fn build_zone_folded_group_batch(
+pub fn build_zone_group_batch(
     key_dtype: &DType,
     aggs: &[AggRequest],
     rows: &[(Scalar, Vec<Scalar>)],
@@ -254,8 +254,8 @@ fn eval_constant_key_group_by(
     let mut cols = Vec::with_capacity(1 + aggs.len());
     cols.push(ConstantArray::new(const_key.scalar().clone(), 1).into_array());
 
-    let mut state = super::agg::ScanAggState::try_new(aggs)?;
-    state.fold_batch(batch, aggs, ctx)?;
+    let mut state = super::agg::AccumulatorSet::try_new(aggs)?;
+    state.accumulate_batch(batch, aggs, ctx)?;
     for partial in state.export_partials()? {
         let result = partial.ok_or_else(|| vortex_err!("missing grouped aggregate state"))?;
         cols.push(ConstantArray::new(result, 1).into_array());

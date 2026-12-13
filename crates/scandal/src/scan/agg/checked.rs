@@ -10,10 +10,10 @@ use vortex_array::dtype::{DType, PType};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
-use super::ScanAggSlot;
+use super::AccumulatorSlot;
 use crate::plan::{AccumulatorRef, AggregateFnRef};
 
-impl ScanAggSlot {
+impl AccumulatorSlot {
     pub(super) fn accumulator(
         func: &AggregateFnRef,
         dtype: &DType,
@@ -86,15 +86,15 @@ mod tests {
     use super::*;
     use crate::compile::EvidenceEvaluator;
     use crate::plan::AggRequest;
-    use crate::scan::agg::ScanAggState;
+    use crate::scan::agg::AccumulatorSet;
 
     fn reduce(func: AggregateFnRef, first: i64, rest: &ArrayRef) -> VortexResult<Scalar> {
         let prefix = PrimitiveArray::from_iter([first]).into_array();
         let requests = [AggRequest::root(prefix.dtype().clone(), func)];
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
-        let mut state = ScanAggState::try_new(&requests)?;
-        state.fold_batch(&prefix, &requests, &mut ctx)?;
-        state.fold_batch(rest, &requests, &mut ctx)?;
+        let mut state = AccumulatorSet::try_new(&requests)?;
+        state.accumulate_batch(&prefix, &requests, &mut ctx)?;
+        state.accumulate_batch(rest, &requests, &mut ctx)?;
         Ok(state.finish()?.remove(0))
     }
 

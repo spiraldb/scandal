@@ -19,7 +19,7 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, ReadResult,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
+use scandal::operator::scan::{AccumulatorSet, OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, FieldPath, FloatOrder,
     IoCx, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
@@ -312,7 +312,7 @@ async fn run_aggregate_scan_s3(
         let s = Arc::clone(&scan);
         handles.push(tokio::spawn(async move { p.drive_aggregate(s).await }));
     }
-    let mut merged = ScanAggState::new(&reqs);
+    let mut merged = AccumulatorSet::new(&reqs);
     for h in handles {
         let mut part = h.await.map_err(|e| vortex_err!("join error: {e}"))??;
         merged.merge_from(&mut part)?;
@@ -327,7 +327,7 @@ async fn run_batch_scan_s3<Acc, F, M>(
     scheduler: Arc<IoScheduler>,
     pump: Arc<SharedIoPump>,
     workers: usize,
-    fold_batch: F,
+    accumulate_batch: F,
     mut merge_acc: M,
 ) -> VortexResult<(Acc, u64)>
 where
@@ -350,12 +350,12 @@ where
         let _ = seed_worker.step()?;
     }
 
-    let fold_fn = Arc::new(fold_batch);
+    let accumulate_fn = Arc::new(accumulate_batch);
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
         let s = Arc::clone(&scan);
         let p = Arc::clone(&pump);
-        let fold_c = Arc::clone(&fold_fn);
+        let accumulate = Arc::clone(&accumulate_fn);
         handles.push(tokio::spawn(async move {
             let mut acc = Acc::default();
             let mut ctx = DuckDbSession::new().create_execution_ctx();
@@ -363,7 +363,7 @@ where
             loop {
                 match worker.step() {
                     Ok(WorkerProgress::Batch(arr)) => {
-                        if let Err(e) = fold_c(&mut acc, arr, &mut ctx) {
+                        if let Err(e) = accumulate(&mut acc, arr, &mut ctx) {
                             s.cancel();
                             return Err(e);
                         }

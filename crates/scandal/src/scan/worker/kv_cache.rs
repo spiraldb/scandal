@@ -24,7 +24,7 @@ use crate::cache::{
     decode_row_set,
 };
 use crate::plan::{BoundExpression, ConjunctSatisfaction, LazyNode, Plan, ReadBuffers, RowSet};
-use crate::scan::ScanAggState;
+use crate::scan::AccumulatorSet;
 use crate::scan::compute::{MorselExecution, PendingResultCacheMeta};
 use crate::scan::frontier::{SourcePosition, SubtreeContext};
 use crate::split::WindowedPlan;
@@ -571,13 +571,13 @@ impl ScanWorker {
             && partials.iter().all(Option::is_some)
     }
 
-    fn try_fold_cached_aggregate(
+    fn try_merge_cached_partials(
         &mut self,
         position: &SourcePosition,
         bytes: ByteBuffer,
     ) -> VortexResult<bool> {
         let requests = self.planner.request.program().aggregates();
-        let Some(dtypes) = ScanAggState::expected_partial_dtypes(requests) else {
+        let Some(dtypes) = AccumulatorSet::expected_partial_dtypes(requests) else {
             return Ok(false);
         };
         let Ok(partials) =
@@ -585,14 +585,14 @@ impl ScanWorker {
         else {
             return Ok(false);
         };
-        // Validate before folding even the first slot. A miss retries the
+        // Validate before merging even the first partial. A miss retries the
         // full tuple, which would count an already applied prefix twice.
         if !self.is_complete_aggregate_result(&partials) {
             return Ok(false);
         }
         self.reduce_ready(position, None, |state, _| {
             for (idx, partial) in partials.iter().flatten().enumerate() {
-                state.fold_partial(idx, partial)?;
+                state.merge_partial(idx, partial)?;
             }
             Ok(())
         })?;
@@ -607,7 +607,7 @@ impl ScanWorker {
     ) -> VortexResult<bool> {
         if self.planner.request.program().is_aggregate() {
             let start = delivery_row_range.as_ref().map_or(0, |range| range.start);
-            if !self.try_fold_cached_aggregate(&position.at_row(start), bytes)? {
+            if !self.try_merge_cached_partials(&position.at_row(start), bytes)? {
                 return Ok(false);
             }
             self.registration
@@ -622,7 +622,7 @@ impl ScanWorker {
         let Ok(arr) = decode_array(bytes, &expected_dt, self.registration.request.session()) else {
             return Ok(false);
         };
-        self.stage_folded_batch(delivery_row_range, arr)?;
+        self.stage_metadata_batch(delivery_row_range, arr)?;
         Ok(true)
     }
 
@@ -690,7 +690,7 @@ impl ScanWorker {
         match meta.key.namespace {
             CacheNamespace::AggregatePartial => {
                 let reqs = self.planner.request.program().aggregates();
-                let Ok(empty_state) = ScanAggState::try_new(reqs) else {
+                let Ok(empty_state) = AccumulatorSet::try_new(reqs) else {
                     return;
                 };
                 let Ok(partials) = empty_state.export_partials() else {

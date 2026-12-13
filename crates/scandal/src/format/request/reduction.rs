@@ -1,4 +1,4 @@
-//! Merge laws apply to one execution over one physical domain. A compiled
+//! Merge orders apply to one execution over one physical domain. A compiled
 //! expression can run again against a larger or less well known snapshot.
 
 #[cfg(test)]
@@ -13,7 +13,7 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 
 use super::ExpansionRequest;
-use crate::compile::program::MergeLaw;
+use crate::compile::program::PartialMergeOrder;
 use crate::plan::{AggRequest, LazyNode, Plan, SumBounds};
 
 impl ExpansionRequest {
@@ -21,7 +21,7 @@ impl ExpansionRequest {
     /// Filtering and deletes can only shrink the set of contributing rows.
     /// Never ask a directory to enumerate children for an arithmetic proof.
     pub(crate) fn bind_reduction(&mut self, root: &Plan) {
-        self.bound_merges = None;
+        self.bound_merge_orders = None;
         let program = &self.request.program;
         if !program.is_aggregate() {
             return;
@@ -31,8 +31,8 @@ impl ExpansionRequest {
         };
         let requests = program.aggregates();
         for (slot, request) in requests.iter().enumerate() {
-            if program.merge_law(slot) != MergeLaw::NeedsProof
-                || !program.can_fold_slot(slot)
+            if program.partial_merge_order(slot) != PartialMergeOrder::NeedsProof
+                || !program.has_stable_aggregate_input(slot)
                 || !request
                     .input
                     .as_ref()
@@ -41,22 +41,25 @@ impl ExpansionRequest {
                 continue;
             }
             if request.permits_permutation_in(rows, |input| integer_bounds(root, input)) {
-                let laws = self.bound_merges.get_or_insert_with(|| {
-                    (0..requests.len()).map(|i| program.merge_law(i)).collect()
+                let orders = self.bound_merge_orders.get_or_insert_with(|| {
+                    (0..requests.len())
+                        .map(|i| program.partial_merge_order(i))
+                        .collect()
                 });
-                Arc::make_mut(laws)[slot] = MergeLaw::Reorderable;
+                Arc::make_mut(orders)[slot] = PartialMergeOrder::Reorderable;
             }
         }
     }
 
-    pub(crate) fn merge_law(&self, slot: usize) -> MergeLaw {
-        self.bound_merges
-            .as_ref()
-            .map_or_else(|| self.request.program.merge_law(slot), |laws| laws[slot])
+    pub(crate) fn partial_merge_order(&self, slot: usize) -> PartialMergeOrder {
+        self.bound_merge_orders.as_ref().map_or_else(
+            || self.request.program.partial_merge_order(slot),
+            |orders| orders[slot],
+        )
     }
 
     pub(crate) fn can_reorder_slot(&self, slot: usize) -> bool {
-        self.merge_law(slot) == MergeLaw::Reorderable
+        self.partial_merge_order(slot) == PartialMergeOrder::Reorderable
     }
 
     pub(crate) fn can_reorder_all(&self) -> bool {
@@ -68,8 +71,8 @@ impl ExpansionRequest {
         self.request.program.is_aggregate()
             && (0..self.request.program.aggregates().len()).any(|slot| {
                 matches!(
-                    self.merge_law(slot),
-                    MergeLaw::Ordered | MergeLaw::NeedsProof
+                    self.partial_merge_order(slot),
+                    PartialMergeOrder::Ordered | PartialMergeOrder::NeedsProof
                 )
             })
     }
@@ -77,17 +80,17 @@ impl ExpansionRequest {
     pub(crate) fn can_concatenate_all(&self) -> bool {
         self.request.program.is_reduction()
             && (0..self.request.program.aggregates().len())
-                .all(|slot| self.merge_law(slot) != MergeLaw::NeedsProof)
+                .all(|slot| self.partial_merge_order(slot) != PartialMergeOrder::NeedsProof)
     }
 
     /// Opening a child and folding its summary must agree on legality.
     pub(crate) fn summary_partial(&self, slot: usize, node: &dyn LazyNode) -> Option<Scalar> {
-        if !self.request.program.can_fold_slot(slot) {
+        if !self.request.program.has_stable_aggregate_input(slot) {
             return None;
         }
         let request = &self.request.program.aggregates()[slot];
         let value = node.exact_summary(request)?;
-        if self.merge_law(slot) == MergeLaw::NeedsProof
+        if self.partial_merge_order(slot) == PartialMergeOrder::NeedsProof
             && !SumBounds::for_request(request)?.permits_summary(node)
         {
             return None;
