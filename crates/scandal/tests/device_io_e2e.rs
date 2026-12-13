@@ -53,8 +53,8 @@ use scandal::format::ScanSpec;
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, CoalesceConfig, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoScheduler,
-    MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult,
-    ReadTarget,
+    MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
+    ReadBatchBuilder, ReadResult, ReadTarget,
 };
 use scandal::plan::{ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet};
 use scandal::scan::{OrderMode, Progress, Scan};
@@ -709,6 +709,56 @@ mod tests {
         assert!(done[1].result.is_err());
         assert_eq!(copies.load(Ordering::Acquire), 0);
         assert!(!io.has_pending_io());
+    }
+
+    #[test]
+    fn withdrawing_an_alignment_retry_cannot_restart_a_spent_prefetch() {
+        for cached in [false, true] {
+            let device = DeviceId(3);
+            let placement = MemoryPlacement::Device(device);
+            let budget = SegmentBudget::new(256).with_device_limit(device, 256);
+            let io = Arc::new(IoScheduler::new(
+                IoLimits::unlimited(),
+                Some(budget.clone()),
+            ));
+            let obj = io.register(ObjectSpec::nvme("spent", Some(8)));
+            let scope = io.scope();
+            let mut session = scope.session();
+            let key = ReadTarget::new(obj, ByteRead::range(0, 8));
+            let _ = session.submit_placed(key, IoIntent::Prefetch, placement);
+            scope.flush(&mut session);
+            let mut reads = Vec::new();
+            assert_eq!(io.take_reads(1, &mut reads), 1);
+            let finish = || {
+                let bytes =
+                    MockDeviceBuffer::new(device, vec![1; 8], Alignment::new(1), Arc::default());
+                io.complete(
+                    reads[0].id,
+                    Ok(ReadResult::new(BufferHandle::new_device(bytes), None)),
+                );
+            };
+            if cached {
+                finish();
+            }
+            let mut builder = ReadBatchBuilder::default();
+            builder.add_fetch_placed(key.with_alignment(Alignment::new(128)), placement);
+            let owner = scope.submit_batch(&mut session, builder, Priority::Demand);
+            if !cached {
+                finish();
+            }
+            assert_eq!(io.admission().queued_reads, 1);
+            drop(owner);
+            assert_eq!(io.admission().queued_reads, 0);
+            assert_eq!(io.take_reads(1, &mut reads), 0);
+            assert_eq!(budget.device_in_use_bytes(device), 0);
+            assert_eq!(budget.device_cached_bytes(device), 0);
+            // A fresh publication can fund another attempt.
+            let _ = session.submit_placed(key, IoIntent::Prefetch, placement);
+            scope.flush(&mut session);
+            assert_eq!(io.take_reads(1, &mut reads), 1);
+            io.complete(reads[1].id, Err(Arc::new(vortex_err!("finished"))));
+            assert!(!io.has_pending_io());
+        }
     }
 
     #[test]

@@ -241,9 +241,8 @@ impl IoScheduler {
                         &mut entry,
                     )
                 {
-                    entry.state = EntryState::Wanted {
-                        seed_key: Some(demand.seeds.insert(key, priority)),
-                    };
+                    let previous = entry.reopen(Some(demand.seeds.insert(key, priority)));
+                    debug_assert!(matches!(previous, EntryState::InFlight));
                     demand.entries.insert(key, entry);
                     continue;
                 }

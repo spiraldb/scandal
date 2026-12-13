@@ -278,6 +278,53 @@ fn retry_needs_a_sponsor_but_issued_bytes_survive_its_departure() {
     }
 }
 
+#[test]
+fn a_speculative_subscriber_can_share_but_cannot_fund_a_second_attempt() {
+    for withdraw in [false, true] {
+        let io = Arc::new(IoScheduler::default());
+        let obj = io.register(ObjectSpec::nvme("retry", Some(64)));
+        let scope = io.scope();
+        let key = ReadTarget::new(obj, ByteRead::range(32, 32));
+        let mut required = ReadBatchBuilder::default();
+        required.add_fetch(key);
+        required.add_announce(ReadTarget::new(obj, ByteRead::range(0, 32)));
+        let mut owner = Some(scope.submit_batch(&mut scope.session(), required, Priority::Demand));
+        let optional = scope.speculative_child();
+        let mut subscriber = ReadBatchBuilder::default();
+        subscriber.add_fetch(key);
+        let listener = optional.submit_batch(&mut optional.session(), subscriber, Priority::Demand);
+        let passive_scope = scope.subscribing_child();
+        let mut join = ReadBatchBuilder::default();
+        join.add_fetch(key);
+        let passive =
+            passive_scope.submit_batch(&mut passive_scope.session(), join, Priority::Demand);
+        let mut reads = Vec::new();
+        assert_eq!(io.take_reads(1, &mut reads), 1);
+        assert_eq!(reads[0].read.len(), 64);
+        io.complete(
+            reads[0].id,
+            Err(Arc::new(vortex_err!("failed speculative span"))),
+        );
+        assert_eq!(io.admission().queued_reads, 1);
+        if withdraw {
+            drop(owner.take());
+            assert_eq!(io.take_reads(1, &mut reads), 0);
+            assert!(matches!(listener.poll(), ReadBatchStep::Ready(Err(_))));
+            assert!(matches!(passive.poll(), ReadBatchStep::Ready(Err(_))));
+        } else {
+            assert_eq!(io.take_reads(1, &mut reads), 1);
+            assert_eq!(reads[1].read, key.read);
+            assert_eq!(reads[1].priority, Priority::Demand);
+            let bytes = BufferHandle::new_host(ByteBuffer::full(7, 32));
+            io.complete(reads[1].id, Ok(ReadResult::new(bytes, None)));
+            assert!(matches!(listener.poll(), ReadBatchStep::Ready(Ok(_))));
+            assert!(matches!(passive.poll(), ReadBatchStep::Ready(Ok(_))));
+        }
+        assert!(!io.has_live_io());
+        assert!(!io.has_pending_io());
+    }
+}
+
 /// The first failed subscriber must never wake a driver into dispatching
 /// the second subscriber's sibling, including across cancellation scopes.
 #[test]

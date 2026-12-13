@@ -204,10 +204,7 @@ impl IoScheduler {
                                 && fetch_priority.is_some_and(|p| p != Priority::Prefetch)
                                 && matches!(&entry.state, EntryState::Held { alignment, .. } if *alignment < req_align)
                             {
-                                let held = mem::replace(
-                                    &mut entry.state,
-                                    EntryState::Wanted { seed_key: None },
-                                );
+                                let held = entry.reopen(None);
                                 if let EntryState::Held {
                                     buffer, _permit, ..
                                 } = held

@@ -211,15 +211,10 @@ impl IoScheduler {
         let Some(entry) = demand.entries.get_mut(&key) else {
             return;
         };
-        entry.demote_hints();
-        entry.state = EntryState::Wanted { seed_key: None };
+        let previous = entry.reopen(None);
+        debug_assert!(matches!(previous, EntryState::Wanted { .. }));
         if !entry.fetches.is_empty() {
-            debug_assert!(
-                entry
-                    .fetches
-                    .iter()
-                    .all(|fetch| fetch.priority.is_none_or(|p| p == Priority::Prefetch))
-            );
+            debug_assert!(entry.fetches.iter().all(|fetch| fetch.priority.is_none()));
             rejected.reject(
                 entry.fetches.drain(..),
                 Arc::new(vortex_err!("optional I/O declined")),
