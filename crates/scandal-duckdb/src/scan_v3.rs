@@ -641,7 +641,7 @@ mod tests {
                 .plan(request, OrderMode::Unordered)
                 .unwrap()
                 .builder(Arc::clone(io.scheduler()))
-                .with_keep_opened(table.clone())
+                .with_keep_opened(Arc::<TableFiles>::clone(&table))
                 .with_session(SESSION.clone())
                 .start(),
             registered,
