@@ -366,3 +366,92 @@ fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
     }
     Ok(())
 }
+
+/// A format can share offsets or validity between fields on one page.
+/// The next decode must not find that allocation in the execution cache.
+#[derive(Debug)]
+struct PagedElements {
+    item: DType,
+    previous: Mutex<Option<RowSet>>,
+}
+
+impl LeafNode for PagedElements {
+    fn row_count(&self) -> u64 {
+        32
+    }
+    fn dtype(&self) -> &DType {
+        &self.item
+    }
+    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
+    fn decode(
+        &self,
+        rows: &RowSet,
+        _: &ReadBuffers,
+        cx: &mut EvalCx<'_>,
+    ) -> VortexResult<ArrayRef> {
+        if let Some(old) = self.previous.lock().replace(rows.clone()) {
+            assert!(
+                cx.col_cache().get_shared(9, &old).is_none(),
+                "completed page still cached"
+            );
+        }
+        let elements =
+            PrimitiveArray::from_iter(rows.to_runs_vec().into_iter().flatten()).into_array();
+        cx.col_cache_mut()
+            .insert_shared(9, rows.clone(), elements.clone());
+        Ok(elements)
+    }
+}
+
+fn stream_constant_parent(predicate: Option<bool>) -> VortexResult<()> {
+    let item = DType::Primitive(PType::U64, Nullability::NonNullable);
+    let dtype = DType::List(Arc::new(item.clone()), Nullability::NonNullable);
+    let elements = Arc::new(PagedElements {
+        item: item.clone(),
+        previous: Mutex::new(None),
+    });
+    let (offsets, reads, decoded, _) =
+        TrackingLeaf::new(PrimitiveArray::from_iter([0_u32, 32]).into_array());
+    let plan = Arc::new(Plan::List {
+        row_count: 1,
+        dtype: dtype.clone(),
+        mapping: ListMapping::Offsets(offsets),
+        elements: Arc::new(Plan::Leaf(elements.clone())),
+        validity: None,
+    });
+    let spec = UnnestSpec::new(FieldPath::root(), root().bind(&item)?);
+    let filter = predicate.map(|keep| lit(keep).bind(&dtype)).transpose()?;
+    let bp = Blueprint::compile_emit(filter, Emit::unnest(spec));
+    let scan = Scan::builder(plan, ScanSpec::new(Arc::new(bp)), OrderMode::RowOrdered)?
+        .with_chunking(Chunking::Aligned { max_rows: 2 })
+        .start();
+    let (batches, _) = collect_all_batches(&scan)?;
+    if predicate == Some(false) {
+        assert!(batches.is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert_eq!(decoded.load(Ordering::Relaxed), 0);
+        assert!(elements.previous.lock().is_none());
+    } else {
+        assert_eq!(batches.len(), 16);
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        for (n, batch) in batches.into_iter().enumerate() {
+            let start = n as u64 * 2;
+            assert_eq!(
+                batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>(),
+                &[start, start + 1]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn page_inputs_expire_while_output_slices_survive() -> VortexResult<()> {
+    stream_constant_parent(None)
+}
+
+#[test]
+fn page_inputs_follow_only_the_parent_fields_requested() -> VortexResult<()> {
+    stream_constant_parent(Some(false))?;
+    stream_constant_parent(Some(true))
+}

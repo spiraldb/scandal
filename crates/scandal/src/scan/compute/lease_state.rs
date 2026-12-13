@@ -308,10 +308,10 @@ impl LeaseState {
         }
     }
 
-    /// Physical selections and nested values are valid for a single output
-    /// page. A split parent can have many pages within one lease.
+    /// A page owns all its selections, including column and format caches.
+    /// Published arrays keep their own references across page retirement.
     pub(crate) fn finish_unnest_page(&mut self) {
-        self.selection.finish_page();
+        self.selection = SelectionState::default();
     }
 
     pub(crate) fn collect_reads(

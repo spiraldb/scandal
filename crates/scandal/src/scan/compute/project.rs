@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
 use vortex_array::arrays::fixed_size_list::{FixedSizeListArrayExt, FixedSizeListArraySlotsExt};
 use vortex_array::arrays::list::{ListArrayExt, ListArraySlotsExt};
@@ -12,7 +10,7 @@ use vortex_array::arrays::{
     PrimitiveArray, RunEnd, ScalarFn, ScalarFnArray, Struct, StructArray,
 };
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, FieldNames};
+use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::matcher::Matcher;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
@@ -31,12 +29,12 @@ use crate::scan::agg::AggregateBatch;
 use crate::scan::group_by::eval_group_by_chunk;
 use crate::scan::unnest::execute_unnest_on_decoded_batch;
 
-use super::decode::decode_plan_with_cols;
+use super::decode::{decode_plan_with_cols, rows_only};
 use super::{
     DecodedOutput, LeaseRuntime, LeaseState, apply_residual_filters_to_decoded, peel_dict_plan,
 };
 
-fn decode_aggregate_columns(
+fn decode_output_columns(
     state: &mut LeaseState,
     runtime: &LeaseRuntime,
     bufs: &ReadBuffers,
@@ -44,17 +42,13 @@ fn decode_aggregate_columns(
     rows: &RowSet,
     columns: &ColMask,
 ) -> VortexResult<ArrayRef> {
-    if columns.is_empty() {
-        return Ok(StructArray::try_new(
-            FieldNames::empty(),
-            Vec::new(),
-            usize::try_from(rows.len())?,
-            Validity::NonNullable,
-        )?
-        .into_array());
+    // An aggregate owing only cardinality skips even struct validity.
+    if columns.is_empty() && runtime.bindings.blueprint.is_aggregate() {
+        return rows_only(rows);
     }
-    let plan = Arc::clone(&state.lease.plan);
-    if (peel_dict_plan(&plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
+    let plan = &state.lease.plan;
+    if !columns.is_empty()
+        && (peel_dict_plan(plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
         && let Some(cached) = state.selection.col_cache.get_or_materialize(
             runtime.bindings.blueprint.slot_for_field_id(FieldId(0)),
             rows,
@@ -62,7 +56,7 @@ fn decode_aggregate_columns(
     {
         return Ok(cached);
     }
-    decode_plan_with_cols(state, runtime, &plan, rows, bufs, columns, exec_ctx)
+    decode_plan_with_cols(state, runtime, rows, bufs, columns, exec_ctx)
 }
 
 pub(crate) fn execute_decode_lease(
@@ -72,7 +66,6 @@ pub(crate) fn execute_decode_lease(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<DecodedOutput> {
     let residual = runtime.needs_residual_filter(state);
-    let plan = Arc::clone(&state.lease.plan);
     let live_rows_orig = state.lease.live_rows.clone();
 
     if runtime.bindings.blueprint.is_aggregate() {
@@ -89,7 +82,7 @@ pub(crate) fn execute_decode_lease(
                 .projections
                 .iter()
                 .map(|projection| {
-                    decode_aggregate_columns(
+                    decode_output_columns(
                         state,
                         runtime,
                         bufs,
@@ -118,7 +111,6 @@ pub(crate) fn execute_decode_lease(
             decode_plan_with_cols(
                 state,
                 runtime,
-                &plan,
                 &rows,
                 bufs,
                 inputs
@@ -127,7 +119,7 @@ pub(crate) fn execute_decode_lease(
                 exec_ctx,
             )?
         } else {
-            decode_aggregate_columns(state, runtime, bufs, exec_ctx, &rows, &bp.masks.agg_cols)?
+            decode_output_columns(state, runtime, bufs, exec_ctx, &rows, &bp.masks.agg_cols)?
         };
         if residual
             && !apply_residual_filters_to_decoded(state, runtime, &mut batch, &mut rows, exec_ctx)?
@@ -156,48 +148,24 @@ pub(crate) fn execute_decode_lease(
         return Ok(DecodedOutput::AggregateBatch(output, position));
     }
 
-    let slot0 = runtime.bindings.blueprint.slot_for_field_id(FieldId(0));
-    let mut decoded = if !residual
-        && runtime.bindings.blueprint.masks.project_cols.is_empty()
-        && !matches!(plan.as_ref(), Plan::Struct { .. })
-    {
-        let row_len = usize::try_from(live_rows_orig.len()).unwrap_or(0);
-        StructArray::try_new(
-            FieldNames::empty(),
-            Vec::new(),
-            row_len,
-            Validity::NonNullable,
-        )?
-        .into_array()
-    } else if !residual
-        && (peel_dict_plan(&plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
-        && let Some(cached) = state
-            .selection
-            .col_cache
-            .get_or_materialize(slot0, &live_rows_orig)?
-    {
-        cached
-    } else if residual {
-        let needed = runtime.bindings.blueprint.masks.total_cols.clone();
+    let masks = &runtime.bindings.blueprint.masks;
+    let mut decoded = if residual {
         decode_plan_with_cols(
             state,
             runtime,
-            &plan,
             &live_rows_orig,
             bufs,
-            &needed,
+            &masks.total_cols,
             exec_ctx,
         )?
     } else {
-        let proj = runtime.bindings.blueprint.masks.project_cols.clone();
-        decode_plan_with_cols(
+        decode_output_columns(
             state,
             runtime,
-            &plan,
-            &live_rows_orig,
             bufs,
-            &proj,
             exec_ctx,
+            &live_rows_orig,
+            &masks.project_cols,
         )?
     };
 

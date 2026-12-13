@@ -38,21 +38,38 @@ pub(crate) fn decode_column_plan(
     )
 }
 
+/// No fields are owed. Supply just the cardinality for expressions
+/// such as constants that can be evaluated without physical inputs.
+pub(super) fn rows_only(rows: &RowSet) -> VortexResult<ArrayRef> {
+    Ok(StructArray::try_new(
+        FieldNames::empty(),
+        Vec::new(),
+        usize::try_from(rows.len())?,
+        Validity::NonNullable,
+    )?
+    .into_array())
+}
+
 pub(super) fn decode_plan_with_cols(
     state: &mut LeaseState,
     runtime: &LeaseRuntime,
-    plan: &Plan,
     rows: &RowSet,
     bufs: &ReadBuffers,
     project_cols: &ColMask,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    let plan = state.lease.plan.as_ref();
+    // A projected struct can still owe its parent validity. For other
+    // roots an empty selection didn't request any physical inputs.
+    if project_cols.is_empty() && !matches!(plan, Plan::Struct { .. }) {
+        return rows_only(rows);
+    }
     let masks = masks_for_plan(plan, project_cols);
     let root_path = FieldPath::root();
     let plan_path = PlanPath::root();
-    decode_plan_at_plan_path(
-        state,
-        runtime,
+    decode_selection(
+        &mut state.selection,
+        DecodeBindings::scan(runtime),
         plan,
         rows,
         bufs,

@@ -534,11 +534,9 @@ impl ReadyCompute {
                 }
             }
             ComputeKind::FilterParents { columns, target } => {
-                let plan = Arc::clone(&state.lease.plan);
                 let mut rows = state.lease.live_rows.clone();
-                let mut parents = decode_plan_with_cols(
-                    &mut state, &runtime, &plan, &rows, &bufs, &columns, exec_ctx,
-                )?;
+                let mut parents =
+                    decode_plan_with_cols(&mut state, &runtime, &rows, &bufs, &columns, exec_ctx)?;
                 if apply_residual_filters_to_decoded(
                     &mut state,
                     &runtime,

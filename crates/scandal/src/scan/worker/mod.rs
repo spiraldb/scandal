@@ -1852,6 +1852,9 @@ impl Worker {
         mut state: LeaseState,
         bufs: &ReadBuffers,
     ) -> VortexResult<()> {
+        if self.planner.request.blueprint().unnest_spec().is_some() {
+            state.finish_unnest_page();
+        }
         if let Some(resume) = state.unnest_resume {
             state.lease.live_rows =
                 resume.remaining(&state.lease.live_rows, self.shared.output.is_reverse_rows());
