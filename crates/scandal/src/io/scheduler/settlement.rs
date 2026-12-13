@@ -44,7 +44,7 @@ impl Settlement {
         self.queue(fetch.session_id, fetch.request_id, fetch.sink, delivery);
     }
 
-    pub(super) fn queue(
+    pub(in crate::io) fn queue(
         &mut self,
         session_id: SessionId,
         request_id: IoRequestId,
@@ -66,7 +66,7 @@ impl Settlement {
                 let key = batch.ptr_addr();
                 let index = Self::index(&mut self.batch_index, &self.batches, key);
                 if index == self.batches.len() {
-                    self.batches.push((key, batch, Vec::new()));
+                    self.batches.push((key, batch, SmallVec::new()));
                 }
                 self.batches[index].2.push((slot, delivery));
             }
@@ -116,7 +116,7 @@ impl Settlement {
     // overflow sinks and allocate in proportion to actual deliveries.
     fn index<K: Copy + Eq + Hash, S, T>(
         overflow: &mut FxHashMap<K, usize>,
-        groups: &[(K, S, Vec<T>)],
+        groups: &[(K, S, T)],
         key: K,
     ) -> usize {
         if let Some(index) = groups.iter().take(2).position(|group| group.0 == key) {

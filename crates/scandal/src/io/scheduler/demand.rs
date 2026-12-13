@@ -24,7 +24,8 @@ use super::reservation::ReadReservation;
 pub(super) type DemandKey = (ByteRead, MemoryPlacement);
 pub(super) type SessionDeliveries = SmallVec<[(SessionId, Arc<SessionInbox>, Vec<Completion>); 2]>;
 pub(super) type BatchSlotCompletion = (BatchSlotId, SharedVortexResult<BufferHandle>);
-pub(super) type BatchDeliveries = SmallVec<[(usize, BatchSink, Vec<BatchSlotCompletion>); 2]>;
+pub(super) type BatchDeliveries =
+    SmallVec<[(usize, BatchSink, SmallVec<[BatchSlotCompletion; 1]>); 2]>;
 
 /// Buffer owners and budget wakers can reenter the scheduler. Keep both
 /// alive until the demand guard protecting their removal has been dropped.

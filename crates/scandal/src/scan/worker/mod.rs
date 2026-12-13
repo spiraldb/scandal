@@ -63,7 +63,7 @@ use crate::compile::{
     Blueprint, CompiledConjunct, DictPushdownCompiler, EvidenceEvaluator, IneligibleReason,
 };
 use crate::host::HostScanTelemetry;
-use crate::io::{IoIntent, IoRequest, IoSession, Priority, ReadBatch, ReadBatchStep};
+use crate::io::{IoIntent, IoRequest, IoSession, Priority, ReadBatch};
 use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
@@ -1635,37 +1635,28 @@ impl Worker {
     }
 
     fn complete_pending_io(&mut self, mut pending: PendingIo) -> VortexResult<()> {
-        match pending.batch.poll() {
-            ReadBatchStep::Ready(Ok(handles)) => {
-                let mut entries = pending.carried_bufs.into_placed_entries();
-                entries.extend(
-                    pending
-                        .required
-                        .into_iter()
-                        .zip(handles)
-                        .map(|(req, handle)| ((req.target, req.placement()), handle)),
-                );
-                if let Some(ahead) = pending.batch.take_hints() {
-                    let mut arrived = 0u64;
-                    for (key, handle) in ahead.ready() {
-                        arrived = arrived.saturating_add(handle.len() as u64);
-                        entries.push((key, handle));
-                    }
-                    pending.state.record_storage_bytes_read(arrived);
-                    // Keep earlier interests live through publication of this
-                    // batch, even for a stolen continuation on another worker.
-                    pending.state.read_ahead = Some(ahead);
-                }
-                let bufs = ReadBuffers::from_placed_entries(entries);
-                self.resume_phase(pending.state, pending.phase, bufs)
+        let (handles, hints) = pending.batch.into_ready()?;
+        let mut entries = pending.carried_bufs.into_placed_entries();
+        entries.extend(
+            pending
+                .required
+                .into_iter()
+                .zip(handles)
+                .map(|(req, handle)| ((req.target, req.placement()), handle)),
+        );
+        if let Some(ahead) = hints {
+            let mut arrived = 0u64;
+            for (key, handle) in ahead.ready() {
+                arrived = arrived.saturating_add(handle.len() as u64);
+                entries.push((key, handle));
             }
-            ReadBatchStep::Ready(Err(e)) => Err(vortex_error::vortex_err!("{e}")),
-            ReadBatchStep::Blocked(_) => {
-                let est_bytes = pending.carried_bufs.total_bytes();
-                self.push_pending_io(pending, est_bytes);
-                Ok(())
-            }
+            pending.state.record_storage_bytes_read(arrived);
+            // Keep earlier interests live through publication of this
+            // batch, even for a stolen continuation on another worker.
+            pending.state.read_ahead = Some(ahead);
         }
+        let bufs = ReadBuffers::from_placed_entries(entries);
+        self.resume_phase(pending.state, pending.phase, bufs)
     }
 
     /// Polls every pending slot in `self.slots` and completed `PendingIo`s in `self.deque`.

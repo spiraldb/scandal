@@ -161,17 +161,6 @@ impl Worker {
         )
     }
 
-    pub(super) fn poll_nested_filter(
-        &self,
-        task: &mut NodeTask<Option<RowSet>>,
-    ) -> VortexResult<Poll<Option<RowSet>>> {
-        let waker = Waker::from(Arc::clone(&self.wake_queue));
-        match task.poll(&mut Context::from_waker(&waker)) {
-            Poll::Ready(result) => result.map(Poll::Ready),
-            Poll::Pending => Ok(Poll::Pending),
-        }
-    }
-
     #[expect(clippy::too_many_arguments)]
     pub(super) fn apply_nested_filter(
         &mut self,

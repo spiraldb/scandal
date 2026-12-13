@@ -51,7 +51,7 @@ pub(super) struct ReadOffer {
     pub seed: Seed,
     read: ByteRead,
     members: Vec<DemandKey>,
-    speculative_span: bool,
+    needs_speculative_credit: bool,
 }
 
 impl ReadOffer {
@@ -121,7 +121,7 @@ impl ReadOffer {
         // A prefetch joining a required range costs nothing extra. If a
         // distinct speculative neighbor extends it, fund the enlarged span
         // as speculation and fall back to the seed if it does not fit.
-        let speculative_span = priority == Priority::Prefetch
+        let needs_speculative_credit = priority == Priority::Prefetch
             || (members.len() > 1
                 && scheduler.budget().is_some()
                 && members[1..].iter().any(|key| {
@@ -134,7 +134,7 @@ impl ReadOffer {
             seed,
             read,
             members,
-            speculative_span,
+            needs_speculative_credit,
         })
     }
 
@@ -171,7 +171,7 @@ impl ReadOffer {
             })
         };
         if self.members.len() > 1 {
-            let optional = if self.speculative_span {
+            let optional = if self.needs_speculative_credit {
                 Transfer::Prefetch
             } else {
                 Transfer::Coalesced
@@ -224,7 +224,7 @@ impl ReadOffer {
                         // Another driver may have failed a mixed read and
                         // requeued this neighbor in isolation during funding.
                         && (self.members.len() == 1 || demand.can_coalesce(*key))
-                        && (self.speculative_span || entry.has_required_seed())
+                        && (self.needs_speculative_credit || entry.has_required_seed())
                         && entry.alignment() == key.0.alignment()
                         && (key.1.is_host() || self.read.preserves_alignment(key.0))
                         && session.is_none_or(|id| if *key == self.seed.key {

@@ -55,14 +55,13 @@ impl IoScheduler {
         &self,
         inbox: &Arc<SessionInbox>,
         targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
+        settlement: &mut Settlement,
     ) {
-        let mut settlement = Settlement::default();
-        self.withdraw_fetches(targets, &mut settlement, |sink| {
+        self.withdraw_fetches(targets, settlement, |sink| {
             matches!(sink,
                 CompletionSink::Inbox(other) if Arc::ptr_eq(inbox,other)
             )
         });
-        settlement.finish(Some(self));
     }
 
     fn withdraw_fetches(

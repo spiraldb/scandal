@@ -141,15 +141,15 @@ impl IoScheduler {
                         if !may_seed && !req.intent.delivers_completion() {
                             continue;
                         }
+                        let norm_read = req.target.read.resolve_suffix(object_len);
                         if req.intent == IoIntent::Prefetch
                             && self.budget.as_ref().is_some_and(|budget| {
-                                !budget.allows_prefetch_for(req.target.read.len(), placement)
+                                !budget.allows_prefetch_for(norm_read.len(), placement)
                             })
                         {
                             continue;
                         }
 
-                        let norm_read = req.target.read.resolve_suffix(object_len);
                         let seed_priority = if optional && req.intent.delivers_completion() {
                             Some(Priority::Prefetch)
                         } else {

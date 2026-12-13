@@ -9,7 +9,6 @@ use vortex_buffer::Alignment;
 use vortex_error::SharedVortexResult;
 
 use super::super::Settlement;
-use crate::io::session::CompletionSink;
 use crate::io::types::{ByteRead, Priority, ReadResult};
 
 use super::super::demand::{DemandEntry, DemandKey, EntryState, FetchWaiter};
@@ -93,7 +92,6 @@ impl Deliveries {
         result: SharedVortexResult<ReadResult>,
     ) -> Settlement {
         let mut settlement = Settlement::default();
-        let members = self.members.len();
         for (source, waiters) in self.members {
             let member = match (source, &result) {
                 (_, Err(err)) => Err(Arc::clone(err)),
@@ -122,7 +120,6 @@ impl Deliveries {
                     },
                 ),
             };
-            let single = members == 1 && waiters.len() == 1;
             for fetch in waiters {
                 // Passive subscribers never upgrade the physical read.
                 let delivery = match &member {
@@ -131,12 +128,6 @@ impl Deliveries {
                     }
                     _ => member.clone(),
                 };
-                if single && let CompletionSink::Batch { batch, slot } = &fetch.sink {
-                    drop(fetch.live);
-                    batch.settle(&[(*slot, delivery)], &mut settlement);
-                    settlement.drain();
-                    return settlement;
-                }
                 settlement.push(fetch, delivery);
             }
         }

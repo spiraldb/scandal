@@ -1,4 +1,5 @@
 //! A disappeared interest must leave neither cost nor authority behind.
+use bytes::Bytes;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Wake, Waker};
@@ -10,8 +11,8 @@ use vortex_error::vortex_err;
 use super::Host;
 use crate::budget::SegmentBudget;
 use crate::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep,
-    ReadResult, ReadTarget,
+    ByteRead, DeviceId, IoLimits, IoScheduler, MemoryPlacement, ObjectSpec, Priority,
+    ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
 };
 
 #[test]
@@ -59,9 +60,21 @@ fn withdrawn_alignment_cannot_enlarge_a_transfer_even_during_funding() {
                     None,
                 )),
             );
-            assert!(matches!(live.poll(),ReadBatchStep::Ready(Ok(b)) if b.len()==2));
+            assert!(matches!(live.poll(), ReadBatchStep::Ready(Ok(b)) if b.len() == 2));
             assert_eq!(host.charged.load(Ordering::Relaxed), 0);
         }
+    }
+}
+
+struct DrainOnDrop(Arc<Drain>);
+impl AsRef<[u8]> for DrainOnDrop {
+    fn as_ref(&self) -> &[u8] {
+        &[42; 32]
+    }
+}
+impl Drop for DrainOnDrop {
+    fn drop(&mut self) {
+        self.0.clone().wake();
     }
 }
 
@@ -82,30 +95,42 @@ impl Wake for Drain {
 }
 
 #[test]
-fn orphan_notifications_cannot_coalesce_a_dead_hint() {
-    let io = Arc::new(IoScheduler::new(IoLimits::new(128, 2), None));
-    let scope = io.scope();
-    let mut session = scope.session();
-    let first = io.register(ObjectSpec::nvme("first", Some(32)));
-    let second = io.register(ObjectSpec::nvme("second", Some(64)));
-    let mut b = ReadBatchBuilder::default();
-    b.add_fetch(ReadTarget::new(first, ByteRead::range(0, 32)));
-    b.add_announce(ReadTarget::new(second, ByteRead::range(0, 32)));
-    let batch = scope.submit_batch(&mut session, b, Priority::Demand);
-    let mut reads = Vec::new();
-    assert_eq!(io.take_reads(1, &mut reads), 1);
-    let mut b = ReadBatchBuilder::default();
-    b.add_fetch(ReadTarget::new(second, ByteRead::range(32, 32)));
-    let other = scope.submit_batch(&mut session, b, Priority::Demand);
-    let _registration = io
-        .driver_waiter()
-        .register_scoped(Waker::from(Arc::new(Drain(io.clone()))))
-        .expect("park");
-    drop(batch);
-    assert!(matches!(other.poll(), ReadBatchStep::Ready(Ok(_))));
-    assert!(io.retire_if_unused(reads[0].id));
-    io.complete(reads[0].id, Err(Arc::new(vortex_err!("cancelled"))));
-    assert_eq!(io.in_flight_bytes(), 0);
+fn neither_orphan_notifications_nor_backing_release_can_coalesce_dead_hints() {
+    for completed in [true, false] {
+        let io = Arc::new(IoScheduler::new(IoLimits::new(128, 2), None));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let first = io.register(ObjectSpec::nvme("first", Some(32)));
+        let second = io.register(ObjectSpec::nvme("second", Some(64)));
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch(ReadTarget::new(first, ByteRead::range(0, 32)));
+        b.add_announce(ReadTarget::new(second, ByteRead::range(0, 32)));
+        let batch = scope.submit_batch(&mut session, b, Priority::Demand);
+        let mut reads = Vec::new();
+        assert_eq!(io.take_reads(1, &mut reads), 1);
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch(ReadTarget::new(second, ByteRead::range(32, 32)));
+        let other = scope.submit_batch(&mut session, b, Priority::Demand);
+        let drain = Arc::new(Drain(io.clone()));
+        let _registration = if completed {
+            let bytes = ByteBuffer::from(Bytes::from_owner(DrainOnDrop(drain)));
+            io.complete(
+                reads[0].id,
+                Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),
+            );
+            assert!(batch.is_ready());
+            None
+        } else {
+            io.driver_waiter().register_scoped(Waker::from(drain))
+        };
+        drop(batch);
+        assert!(matches!(other.poll(), ReadBatchStep::Ready(Ok(_))));
+        if !completed {
+            assert!(io.retire_if_unused(reads[0].id));
+            io.complete(reads[0].id, Err(Arc::new(vortex_err!("cancelled"))));
+        }
+        assert_eq!(io.in_flight_bytes(), 0);
+    }
 }
 
 #[test]
@@ -133,12 +158,24 @@ fn conflicting_length_is_terminal_even_with_a_speculative_neighbor() {
 
 #[test]
 fn discovery_never_retains_unreachable_or_short_suffix_bytes() {
-    for len in [16, 64] {
-        let io = Arc::new(IoScheduler::default());
+    let device = DeviceId(0);
+    for (placement, extent, len, cache) in [
+        (MemoryPlacement::Host, Some(128), 16, 0),
+        (MemoryPlacement::Host, Some(128), 64, 64),
+        (MemoryPlacement::Host, None, 64, 0),
+        (MemoryPlacement::Host, Some((1 << 24) + 64), 64, 0),
+        (MemoryPlacement::Device(device), Some(128), 64, 0),
+    ] {
+        let budget = SegmentBudget::new(1024).with_device_limit(device, 1024);
+        let io = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
         let scope = io.scope();
         let object = io.register(ObjectSpec::nvme("discovery", None));
         let mut b = ReadBatchBuilder::default();
-        b.add_fetch_retained(ReadTarget::new(object, ByteRead::suffix(64)), true);
+        let target = ReadTarget::new(object, ByteRead::suffix(64));
+        b.add_fetch_placed_opts(target, placement, true);
         let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
         let mut reads = Vec::new();
         assert_eq!(io.take_reads(1, &mut reads), 1);
@@ -146,13 +183,23 @@ fn discovery_never_retains_unreachable_or_short_suffix_bytes() {
             reads[0].id,
             Ok(ReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(1, len)),
-                Some((1 << 24) + 64),
+                extent,
             )),
         );
         assert_eq!(
             matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))),
             len == 64
         );
-        assert_eq!(io.admission().retained_bytes, 0);
+        assert_eq!(io.admission().retained_bytes, cache);
+        assert_eq!(budget.device_cached_bytes(device), 0);
+        if cache > 0 {
+            let mut again = ReadBatchBuilder::default();
+            again.add_fetch(target);
+            let hit = scope.submit_batch(&mut scope.session(), again, Priority::Demand);
+            assert!(matches!(hit.poll(), ReadBatchStep::Ready(Ok(_))));
+            assert_eq!(io.take_reads(1, &mut reads), 0);
+        }
+        drop(scope);
+        assert_eq!(budget.external_cached_bytes(), 0);
     }
 }

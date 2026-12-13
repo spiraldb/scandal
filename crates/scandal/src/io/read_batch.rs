@@ -38,18 +38,6 @@ impl BatchSink {
         self.0.as_ptr().addr()
     }
 
-    pub(super) fn complete_slot(
-        &self,
-        slot: BatchSlotId,
-        result: SharedVortexResult<BufferHandle>,
-    ) {
-        if let Some(batch) = self.0.upgrade() {
-            let mut settlement = Settlement::default();
-            self.settle(&[(slot, result)], &mut settlement);
-            settlement.finish(batch.scheduler.upgrade().as_deref());
-        }
-    }
-
     /// Separate final settlement from wakeup. A resource refund can itself
     /// run a synchronous callback, so close all siblings before either wake.
     pub(super) fn settle(
@@ -183,10 +171,14 @@ impl Drop for ReadBatch {
         );
         let pending = self.0.remaining.swap(0, Ordering::AcqRel) != 0;
         drop(wave);
-        if pending {
+        // A successful result can still own hints. Retire them before
+        // releasing filled slots whose backing owners can run the driver.
+        if pending || retired.hints.is_some() {
             let mut settlement = Settlement::default();
             self.0.retire(retired, &mut settlement);
-            settlement.wakes.push(self.0.queue.clone());
+            if pending {
+                settlement.wakes.push(self.0.queue.clone());
+            }
             settlement.finish(self.0.scheduler.upgrade().as_deref());
         }
     }
@@ -286,8 +278,15 @@ impl ReadBatch {
         self
     }
 
-    pub(crate) fn take_hints(&mut self) -> Option<ReadAhead> {
-        self.0.wave.lock().hints.take()
+    /// A claimed slot has already passed its monotonic readiness check.
+    /// Move both the delivered input and its surviving sibling interests.
+    pub(crate) fn into_ready(self) -> VortexResult<(Vec<BufferHandle>, Option<ReadAhead>)> {
+        if !self.is_ready() {
+            return Err(vortex_err!("claimed an incomplete I/O batch"));
+        }
+        let mut wave = self.0.wave.lock();
+        let buffers = wave.take_buffers().map_err(|e| vortex_err!("{e}"))?;
+        Ok((buffers, wave.hints.take()))
     }
 
     /// Total number of `Fetch` slots remaining before completion.
@@ -329,20 +328,24 @@ impl ReadBatch {
         if let Some(waiter) = self.waiter() {
             return ReadBatchStep::Blocked(waiter);
         }
-        let mut wave = self.0.wave.lock();
-        if let Outcome::Failed(error) = &wave.output {
-            return ReadBatchStep::Ready(Err(Arc::clone(error)));
+        ReadBatchStep::Ready(self.0.wave.lock().take_buffers())
+    }
+}
+
+impl Wave {
+    fn take_buffers(&mut self) -> SharedVortexResult<Vec<BufferHandle>> {
+        if let Outcome::Failed(error) = &self.output {
+            return Err(Arc::clone(error));
         }
-        let Outcome::Slots(slots) = std::mem::replace(&mut wave.output, Outcome::Taken) else {
-            return ReadBatchStep::Ready(Err(Arc::new(vortex_err!("read batch already consumed"))));
+        let Outcome::Slots(slots) = std::mem::replace(&mut self.output, Outcome::Taken) else {
+            return Err(Arc::new(vortex_err!("read batch already consumed")));
         };
-        drop(wave);
-        ReadBatchStep::Ready(Ok(slots
+        Ok(slots
             .into_iter()
             .filter_map(|slot| match slot {
                 Slot::Filled(value) => value,
                 _ => unreachable!("batch published with unfilled slots"),
             })
-            .collect()))
+            .collect())
     }
 }

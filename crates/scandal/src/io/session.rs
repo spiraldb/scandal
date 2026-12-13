@@ -11,7 +11,7 @@ use vortex_error::vortex_err;
 use crate::sync::WaitQueue;
 
 use super::read_batch::{BatchSink, BatchSlotId};
-use super::scheduler::{InterestSink, IoScheduler};
+use super::scheduler::{InterestSink, IoScheduler, Settlement};
 use super::scope::ScopeId;
 use super::types::{Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, ReadTarget};
 
@@ -113,22 +113,33 @@ pub struct IoSession {
 impl Drop for IoSession {
     fn drop(&mut self) {
         self.active_sessions.fetch_sub(1, Ordering::AcqRel);
+        if self.direct.is_empty() && self.submits.is_empty() {
+            return;
+        }
+        let io = self.scheduler.upgrade();
+        let mut settlement = Settlement::default();
         if !self.direct.is_empty() {
-            if let Some(io) = self.scheduler.upgrade() {
-                io.withdraw_inbox(&self.inbox, self.direct.values().copied());
+            if let Some(io) = &io {
+                io.withdraw_inbox(&self.inbox, self.direct.values().copied(), &mut settlement);
             }
-            let _ = self.inbox.queue.notify_all();
+            settlement.wakes.push(self.inbox.queue.clone());
         }
         // Published slots follow the consumer. Only this session can settle
         // batches that never made it to a flush.
         let mut cancelled = None;
-        for (_, sink) in self.submits.drain(..) {
+        for (req, sink) in self.submits.drain(..) {
             if let Destination::Batch(batch, slot) = sink {
                 let error = cancelled
                     .get_or_insert_with(|| Arc::new(vortex_err!("unpublished batch cancelled")));
-                batch.complete_slot(slot, Err(Arc::clone(error)));
+                settlement.queue(
+                    self.id,
+                    req.request_id,
+                    CompletionSink::Batch { batch, slot },
+                    Err(Arc::clone(error)),
+                );
             }
         }
+        settlement.finish(io.as_deref());
     }
 }
 
