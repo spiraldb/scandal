@@ -168,15 +168,11 @@ impl IoScheduler {
                 Some(vortex_err!(
                     "host returned a buffer on the wrong memory placement"
                 ))
-            } else if len != 0
-                && self.requires_in_place(group.placement)
+            } else if self.requires_in_place(group.placement)
                 && group.placement.is_host()
-                && result.as_ref().is_ok_and(|read| {
-                    !group
-                        .physical_read
-                        .alignment()
-                        .is_ptr_aligned(read.bytes.as_host().as_ptr())
-                })
+                && result
+                    .as_ref()
+                    .is_ok_and(|read| !read.aligned_host(group.physical_read))
             {
                 Some(vortex_err!("host violated the issued read alignment"))
             } else if !valid(supplied) {
@@ -216,17 +212,20 @@ impl IoScheduler {
             (group, interest, conflict, invalid)
         };
         let mut ack = group.reservation.acknowledge(self, Some(&shard));
-        // A rejected payload can re-enter the driver from its destructor.
+        // A rejected or imported payload can re-enter from its destructor.
         // Keep it until the failed sinks and siblings have been retired.
-        let mut rejected = None;
+        let mut retired = None;
         let mut result = match (result, invalid) {
             (Ok(read), Some(error)) => {
-                rejected = Some(read);
+                retired = Some(read);
                 Err(Arc::new(error))
             }
             (result, _) => result,
         };
-        let publication = result.as_mut().ok().and_then(|read| ack.publish_host(read));
+        let publication = result
+            .as_mut()
+            .ok()
+            .and_then(|read| ack.publish_host(read, group.physical_read.alignment(), &mut retired));
         let mut retention = match (interest, &result) {
             (Some(interest), Ok(read)) => Some(interest.acquire(
                 self,
@@ -250,7 +249,7 @@ impl IoScheduler {
             if demand.retired {
                 drop(demand);
                 drop(retention);
-                let _ = Callbacks::invoke(|| drop((rejected, result)));
+                let _ = Callbacks::invoke(|| drop((retired, result)));
                 return;
             }
 
@@ -314,7 +313,7 @@ impl IoScheduler {
         drop(retention);
         drop(superseded);
         let settlement = deliveries.settle(self, group.physical_read, len, result);
-        let _ = Callbacks::invoke(|| drop(rejected));
+        let _ = Callbacks::invoke(|| drop(retired));
         drop(ack);
         // A synchronous wake can immediately consume the final alias.
         // Bridge the transition with runnable interest, so no producer
@@ -538,11 +537,7 @@ impl IoScheduler {
         }
         // Independent cache members have acquired a dedicated grant.
         let host = parent.as_host();
-        let buffer = if range.len() < parent_len {
-            ByteBuffer::copy_from_aligned(&host.as_slice()[range], alignment)
-        } else {
-            DetachPolicy::slice_host(host, range, alignment, false)
-        };
+        let buffer = ByteBuffer::copy_from_aligned(&host.as_slice()[range], alignment);
         Ok(BufferHandle::new_host(buffer))
     }
 }

@@ -22,7 +22,7 @@ mod reclaim;
 pub(crate) use reclaim::Reclaimable;
 
 use backing::HostPool;
-pub(crate) use backing::{Publication, guard_host};
+pub(crate) use backing::{Publication, guard_host, import_host};
 
 use pool::{Claim, Pool};
 

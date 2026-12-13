@@ -511,6 +511,14 @@ impl std::fmt::Display for ExtentConflict {
 impl Error for ExtentConflict {}
 
 impl ReadResult {
+    /// Check the actual pointer before accepting an extent or seeding a cache.
+    #[must_use]
+    pub fn aligned_host(&self, read: ByteRead) -> bool {
+        self.bytes
+            .as_host_opt()
+            .is_some_and(|buf| buf.is_empty() || read.alignment().is_ptr_aligned(buf.as_ptr()))
+    }
+
     /// Compare the response with an established object extent before
     /// publishing a view or interpreting a failed expansion as a miss.
     pub fn check_extent(&self, known: Option<u64>) -> SharedVortexResult<()> {

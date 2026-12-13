@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 
 use crate::sync::Callbacks;
 use bytes::Bytes;
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{Alignment, ByteBuffer};
 
 use super::{CachedPermit, HostMemoryAccountant, Pool, SegmentBudgetInner, SegmentPermit};
 
@@ -133,6 +133,29 @@ impl Drop for Publication {
     }
 }
 
+/// A grant covers useful bytes plus the allocator's ordinary alignment
+/// allowance. A view or an opaque foreign owner can hide arbitrary capacity.
+/// Only native unique Vortex storage has an inspectable allocation size.
+/// Return the retired owner separately because its destructor can reenter.
+pub(crate) fn import_host(
+    bytes: ByteBuffer,
+    alignment: Alignment,
+) -> (ByteBuffer, Option<ByteBuffer>) {
+    let allowance = alignment.max(Alignment::DEFAULT_ALIGNMENT).as_usize();
+    let foreign = if bytes.backing_capacity() <= bytes.len().saturating_add(allowance) {
+        match bytes.try_into_mut() {
+            Ok(owned) => return (owned.freeze(), None),
+            Err(view) => view,
+        }
+    } else {
+        bytes
+    };
+    (
+        ByteBuffer::copy_from_aligned(foreign.as_slice(), alignment),
+        Some(foreign),
+    )
+}
+
 impl SegmentPermit {
     pub(crate) fn publish(mut self, bytes: ByteBuffer) -> (ByteBuffer, Publication) {
         debug_assert!(self.placement.is_host());
@@ -148,16 +171,19 @@ impl SegmentPermit {
 }
 
 impl CachedPermit {
-    /// Transfer a cache grant to the exact host allocation it paid for.
-    /// The caller must supply the complete allocation, including any
-    /// retained padding. Slices and aliases share the original grant.
+    /// Attach a grant to an independently owned cache payload. Import
+    /// shared, oversized or foreign views into the reserved allocation.
+    /// The grant counts payload bytes. Vortex alignment padding is separate.
     pub fn attach_host(self, bytes: ByteBuffer) -> vortex_error::VortexResult<ByteBuffer> {
         if !self.placement.is_host() || bytes.len() != self.bytes || bytes.is_empty() {
             return Err(vortex_error::vortex_err!(
                 "cache grant does not match host allocation"
             ));
         }
-        Ok(self.attach(bytes))
+        let alignment = bytes.alignment().min(Alignment::DEFAULT_ALIGNMENT);
+        let (owned, retired) = import_host(bytes, alignment);
+        drop(retired);
+        Ok(self.attach(owned))
     }
 
     pub(crate) fn attach(mut self, bytes: ByteBuffer) -> ByteBuffer {

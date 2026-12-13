@@ -348,11 +348,9 @@ fn late_subscribers_share_one_funded_read_without_evicting_a_neighbor() {
                 false,
             )
         });
-        let raw = ByteBuffer::from(
-            ByteBuffer::copy_from_aligned([3; 65], Alignment::new(16))
-                .into_bytes()
-                .slice(1..65),
-        );
+        // A bounded native view preserves its deliberately weak alignment.
+        let raw = ByteBuffer::copy_from_preferred_aligned([3; 65], Alignment::new(16), None)
+            .slice_unaligned(1..);
         ack.complete(Ok(ReadResult::new(BufferHandle::new_host(raw), None)));
         assert!(matches!(initial.poll(), ReadBatchStep::Blocked(_)));
         assert_eq!(ledger.charged(), limit - 64);
@@ -405,7 +403,8 @@ fn alignment_reissue_needs_a_live_join_and_an_honored_physical_contract() {
             drop(join.take());
         }
         let start = usize::from(!compatible);
-        let raw = ByteBuffer::copy_from_aligned([3; 9], align).slice_unaligned(start..start + 8);
+        let raw = ByteBuffer::copy_from_preferred_aligned([3; 9], align, None)
+            .slice_unaligned(start..start + 8);
         let address = raw.as_ptr();
         ack.complete(Ok(ReadResult::new(BufferHandle::new_host(raw), None)));
         if let Some(join) = join {

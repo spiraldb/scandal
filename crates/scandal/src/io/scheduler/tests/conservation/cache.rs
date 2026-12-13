@@ -196,7 +196,8 @@ fn optional_alignment_cannot_displace_another_schedulers_cache() {
                 subscriber.submit_batch(&mut subscriber.session(), b, Priority::Demand)
             };
             let earlier = late.then(join);
-            let original = ByteBuffer::copy_from_aligned([1; 9], align).slice_unaligned(1..);
+            let original =
+                ByteBuffer::copy_from_preferred_aligned([1; 9], align, None).slice_unaligned(1..);
             ack.complete(Ok(ReadResult::new(BufferHandle::new_host(original), None)));
             let listener = earlier.unwrap_or_else(join);
             assert!(matches!(listener.poll(), ReadBatchStep::Ready(Err(_))));
@@ -247,7 +248,8 @@ fn late_alignment_reopens_all_siblings_before_a_direct_batch_can_pin_the_slab() 
         let align = Alignment::new(16);
         required.add_fetch(last.with_alignment(align));
         let required = owner.submit_batch(&mut owner.session(), required, Priority::Demand);
-        let host = ByteBuffer::copy_from_aligned(vec![3; len + 1], align).slice_unaligned(1..);
+        let host = ByteBuffer::copy_from_preferred_aligned(vec![3; len + 1], align, None)
+            .slice_unaligned(1..);
         ack.complete(Ok(ReadResult::new(BufferHandle::new_host(host), None)));
         assert_eq!(ledger.charged(), 0);
         assert!(!wave.is_ready());
@@ -259,7 +261,7 @@ fn late_alignment_reopens_all_siblings_before_a_direct_batch_can_pin_the_slab() 
                 assert_eq!(read.read.alignment(), align);
                 ByteBuffer::copy_from_aligned([3; 8], align)
             } else {
-                ByteBuffer::copy_from_aligned([3; 9], align).slice_unaligned(1..)
+                ByteBuffer::copy_from_preferred_aligned([3; 9], align, None).slice_unaligned(1..)
             };
             ack.complete(Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
         }

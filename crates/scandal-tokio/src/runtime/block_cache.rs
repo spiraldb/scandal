@@ -324,7 +324,7 @@ impl<'a> ReadThrough<'a> {
         let Some(host) = read.bytes.as_host_opt() else {
             return Err(Arc::new(vortex_err!("block read returned device memory")));
         };
-        if host.len() as u64 != range.end - range.start {
+        if !read.aligned_host(self.request.read) || host.len() as u64 != range.end - range.start {
             // Short or oversized responses belong to the scheduler's
             // failure path. Never seed a future hit from them.
             return Ok(read);

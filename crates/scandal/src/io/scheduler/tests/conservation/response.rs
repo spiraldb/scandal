@@ -31,7 +31,11 @@ fn foreign_cleanup_cannot_interrupt_sibling_retirement_or_wake() {
             }
             let wave = scope.submit_batch(&mut scope.session(), builder, Priority::Demand);
             let waiter = wave.waiter().unwrap();
-            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            // Keep the second transfer active while a copied owner reenters
+            // the driver. No capacity can be returned before settlement.
+            let mut pair = io.issue_reads(None, 2);
+            let (read, ack) = pair.next().unwrap();
+            let (_, other) = pair.next().unwrap();
             let issued = Arc::new(AtomicUsize::new(usize::MAX));
             let owner = Foreign(
                 vec![1; 8 + usize::from(oversized)],
@@ -42,14 +46,12 @@ fn foreign_cleanup_cannot_interrupt_sibling_retirement_or_wake() {
                 BufferHandle::new_host(ByteBuffer::from(Bytes::from_owner(owner))),
                 Some(42),
             );
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                ack.complete(Ok(response));
-                if !oversized {
-                    let (_, ack) = io.issue_reads(None, 1).next().unwrap();
-                    ack.complete(Err(Arc::new(vortex_err!("injected transport failure"))));
-                }
+            let initial = catch_unwind(AssertUnwindSafe(|| ack.complete(Ok(response))));
+            let sibling = catch_unwind(AssertUnwindSafe(|| {
+                other.complete(Err(Arc::new(vortex_err!("injected transport failure"))));
             }));
-            assert!(result.is_err());
+            assert_eq!(initial.is_err(), oversized || metered);
+            assert_eq!(sibling.is_err(), !oversized && !metered);
             assert!(waiter.has_advanced(), "lost failure wake");
             assert_eq!(
                 issued.load(Ordering::SeqCst),

@@ -143,7 +143,11 @@ impl Interest {
                 placement: MemoryPlacement::Host,
                 offset,
                 end,
-                buffer: parent.clone(),
+                buffer: if grant.0.is_some() {
+                    BufferHandle::new_host(parent.as_host().detach())
+                } else {
+                    parent.clone()
+                },
                 owners: Default::default(),
                 _permit: grant.0,
             });

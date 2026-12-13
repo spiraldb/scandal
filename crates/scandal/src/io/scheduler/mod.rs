@@ -742,6 +742,7 @@ impl IoScheduler {
             return false;
         };
         read.placement.is_host()
+            && result.aligned_host(read.read)
             && shard.spec.identity == read.identity
             && read
                 .read

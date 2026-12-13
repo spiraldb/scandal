@@ -84,7 +84,7 @@ fn short_prefix_still_serves_a_covered_late_join_through_aligned_admission() {
     assert_eq!(read.read.len(), 8);
     let align = Alignment::new(16);
     let mut late = cx.submit_fetch([target.with_alignment(align)], Priority::Demand);
-    let bytes = ByteBuffer::copy_from_aligned([4; 5], align).slice_unaligned(1..);
+    let bytes = ByteBuffer::copy_from_preferred_aligned([4; 5], align, None).slice_unaligned(1..);
     ack.complete(Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 4);
@@ -327,7 +327,7 @@ fn a_malformed_transfer_cannot_export_its_backing_to_a_weaker_late_join() {
         IoIntent::Fetch(Priority::Demand),
     );
     scope.flush(&mut late);
-    let host = ByteBuffer::copy_from_aligned([0; 9], align).slice_unaligned(1..);
+    let host = ByteBuffer::copy_from_preferred_aligned([0; 9], align, None).slice_unaligned(1..);
     ack.complete(Ok(ReadResult::new(BufferHandle::new_host(host), None)));
     assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
     let mut out = Vec::new();

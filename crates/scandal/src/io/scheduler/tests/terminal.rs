@@ -256,7 +256,8 @@ fn retry_needs_a_sponsor_but_issued_bytes_survive_its_departure() {
             assert!(!io.retire_if_unused(reads[1].id));
             io.complete(reads[0].id, Err(Arc::new(vortex_err!("duplicate"))));
             check(32, 0, 0);
-            let bytes = ByteBuffer::full(9, 33).slice(1..33);
+            let bytes = ByteBuffer::copy_from_preferred_aligned([9; 33], align, None)
+                .slice_unaligned(1..33);
             io.complete(
                 reads[1].id,
                 Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),

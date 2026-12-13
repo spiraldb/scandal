@@ -148,3 +148,58 @@ fn a_sync_route_stays_local_when_the_pump_changes_driver_mode() -> VortexResult<
         Ok(())
     })
 }
+
+#[test]
+fn a_driver_view_cannot_pin_its_owner_after_route_retirement() -> VortexResult<()> {
+    block_on_rt(async {
+        for expanded in [false, true] {
+            for sync in [false, true] {
+                let accountant = StrictHostAccountant::new(9);
+                let mut builder = ScanRuntime::builder()
+                    .with_accountant(accountant.clone())
+                    .with_memory_budget_bytes(16);
+                if expanded {
+                    builder = builder.with_block_cache_tiered(16, 16, 8);
+                }
+                let rt = builder.build();
+                let driver = Arc::new(MemoryObjectDriver::new());
+                let data = Arc::new(AtomicUsize::new(1));
+                let source = Bytes::from_owner(Owner(data.clone()));
+                let lease = rt.register_custom_object_leased(
+                    ObjectSpec::new(
+                        ObjectIdentity::versioned("owned", "v"),
+                        1,
+                        None,
+                        Some(source.len() as u64),
+                    ),
+                    driver.clone(),
+                );
+                driver.insert(lease.id(), source);
+                let io = rt.scheduler();
+                let scope = io.scope();
+                let mut b = ReadBatchBuilder::default();
+                b.add_fetch(ReadTarget::new(lease.id(), ByteRead::range(2, 1)));
+                let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+                let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+                ack.complete(if sync {
+                    rt.io_router().execute_read_sync(read).unwrap()
+                } else {
+                    rt.io_router().execute_read(read).await
+                });
+                let ReadBatchStep::Ready(Ok(buffers)) = batch.poll() else {
+                    panic!("missing input")
+                };
+                assert_eq!(driver.total_bytes(), if expanded { 8 } else { 1 });
+                drop(lease);
+                assert_eq!(data.load(Ordering::SeqCst), 0);
+                assert_eq!(buffers[0].as_host().as_slice(), b"c");
+                assert_eq!(accountant.reserved_bytes(), if expanded { 9 } else { 1 });
+                assert_eq!(rt.clear_caches(), if expanded { 8 } else { 0 });
+                assert_eq!(accountant.reserved_bytes(), 1);
+                drop(buffers);
+                assert_eq!(accountant.reserved_bytes(), 0);
+            }
+        }
+        Ok(())
+    })
+}

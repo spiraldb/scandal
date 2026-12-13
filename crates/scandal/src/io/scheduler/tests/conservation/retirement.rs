@@ -182,7 +182,8 @@ fn weak_cache_alignment_never_increases_the_host_working_set() {
         if late {
             submit(&mut demand);
         }
-        let original = ByteBuffer::copy_from_aligned([1; 9], align).slice_unaligned(1..);
+        let original =
+            ByteBuffer::copy_from_preferred_aligned([1; 9], align, None).slice_unaligned(1..);
         ack.complete(Ok(ReadResult::new(BufferHandle::new_host(original), None)));
         drop(retained);
         if !hard {

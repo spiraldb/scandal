@@ -1445,7 +1445,8 @@ mod runtime_suite {
                 assert_eq!(accountant.reserved_bytes(), if cache { 17 } else { 9 });
                 let align = Alignment::new(16);
                 let late = fetch(file, ByteRead::range_aligned(0, 8, align));
-                let raw = ByteBuffer::copy_from_aligned([7; 9], align).slice_unaligned(1..);
+                let raw = ByteBuffer::copy_from_preferred_aligned([7; 9], align, None)
+                    .slice_unaligned(1..);
                 weak.complete(Ok(ReadResult::new(BufferHandle::new_host(raw), None)));
                 assert!(!original.is_ready() && !late.is_ready());
                 let (read, retry) = io.issue_reads(None, 1).next().unwrap();
