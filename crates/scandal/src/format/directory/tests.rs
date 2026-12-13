@@ -12,7 +12,7 @@ use super::{Directory, FileMetadataSink};
 use crate::ScanRequest;
 use crate::format::{ExpansionRequest, FileFormat, LayoutHints};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
-use crate::plan::{IoCx, LazyLayout, LazyNode, Plan, RowSet};
+use crate::plan::{LazyLayout, LazyNode, NodeIo, Plan, RowSet};
 use crate::scan::{ScanOrder, WorkerProgress};
 use crate::split::{ResolvedDeleteSource, Splitter, SplitterProgress};
 
@@ -56,7 +56,7 @@ impl LazyNode for StubFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.workers
             .store(request.hints().expected_workers, Ordering::Relaxed);
@@ -79,7 +79,7 @@ impl FileFormat for StubFormat {
     fn open<'a>(
         &'a self,
         _object: &'a ObjectSpec,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         self.opened.fetch_add(1, Ordering::Relaxed);
         let file: Arc<dyn LazyNode> = Arc::new(StubFile {
@@ -109,7 +109,7 @@ fn expand(plan: &Arc<Plan>, kept: &Arc<CountKept>) -> VortexResult<Arc<Plan>> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
     let mut expansion = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     expansion.file_metadata_sink = Some(Arc::clone(kept) as Arc<dyn FileMetadataSink>);

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use scandal::format::{FileFormat, LayoutHints};
 use scandal::io::ObjectSpec;
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{ColMask, IoCx, LazyNode, Plan};
+use scandal::plan::{ColMask, LazyNode, NodeIo, Plan};
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
 
@@ -20,7 +20,7 @@ pub async fn open_planned(
     format: &dyn FileFormat,
     object: &ObjectSpec,
     request: impl FnOnce(&DType) -> VortexResult<ScanRequest>,
-    io: &mut IoCx<'_>,
+    io: &mut NodeIo<'_>,
 ) -> VortexResult<(Arc<dyn LazyNode>, Arc<Plan>)> {
     let node = format.open(object, io).await?;
     let request = request(node.dtype())?
@@ -35,7 +35,7 @@ pub async fn open_full(
     format: &dyn FileFormat,
     object: &ObjectSpec,
     hints: LayoutHints,
-    io: &mut IoCx<'_>,
+    io: &mut NodeIo<'_>,
 ) -> VortexResult<(Arc<dyn LazyNode>, Arc<Plan>)> {
     open_planned(
         format,

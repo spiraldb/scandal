@@ -56,7 +56,7 @@ impl LazyNode for RankedFile {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.data.clone())).boxed()
     }

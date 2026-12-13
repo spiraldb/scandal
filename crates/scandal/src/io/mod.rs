@@ -13,7 +13,7 @@ pub mod types;
 pub use metadata_cache::MetadataCache;
 pub use object::{ObjectId, ObjectIdentity, ObjectSpec};
 pub use read_batch::{BatchSlotId, FormatBatch, ReadBatch, ReadBatchBuilder, ReadBatchStep};
-pub use scheduler::{IoResourceSnapshot, IoScheduler, ReadExpansion};
+pub use scheduler::{ExtraReadBytesPermit, IoResourceSnapshot, IoScheduler};
 pub use scope::{IoScope, ObjectBinding, ScopeId};
 pub use session::{IoSession, SessionId};
 pub use types::{

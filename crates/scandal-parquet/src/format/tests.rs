@@ -20,7 +20,7 @@ use scandal::format::{LayoutHints, LayoutRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
-use scandal::plan::{ColMask, FieldId, IoCx, MetadataRequest, Plan, RowSequence, bound};
+use scandal::plan::{ColMask, FieldId, MetadataRequest, NodeIo, Plan, RowSequence, bound};
 
 use super::ParquetFile;
 use crate::ParquetSession;
@@ -103,7 +103,7 @@ impl File {
     fn open(&self, how: Open) -> VortexResult<(ParquetFile, usize)> {
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         let object = &self
             .scheduler
             .object_spec(self.object)
@@ -149,7 +149,7 @@ impl File {
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         let (file_plan, gets, bytes) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -174,7 +174,7 @@ impl File {
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         let (file_plan, gets, _) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -228,7 +228,7 @@ fn expansion_exposes_page_answers_only_for_their_file_domain() -> VortexResult<(
                 .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
             let scope = fixture.scheduler.scope();
             let mut session = scope.session();
-            let mut io = IoCx::new(&scope, &mut session);
+            let mut io = NodeIo::new(&scope, &mut session);
             let (plan, _, _) = run_sans_io(
                 &fixture.scheduler,
                 &fixture.bytes,

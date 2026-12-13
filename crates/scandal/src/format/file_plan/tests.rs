@@ -15,7 +15,7 @@ use crate::compile::EvidenceEvaluator;
 use crate::format::{ExpansionRequest, LayoutRequirements, ZoneAnswers, ZoneGrain};
 use crate::io::{IoLimits, IoScheduler};
 use crate::plan::{
-    AggRequest, ConstantLeaf, EvidenceView, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest,
+    AggRequest, ConstantLeaf, EvidenceView, FieldId, LazyLayout, LazyNode, MetadataRequest, NodeIo,
     Plan, RowSet, SchemaProjection,
 };
 use crate::scan::{Scan, ScanOrder, WorkerProgress};
@@ -69,7 +69,7 @@ impl LazyNode for Footer {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         unreachable!("metadata lookup and projection must never open a file")
     }

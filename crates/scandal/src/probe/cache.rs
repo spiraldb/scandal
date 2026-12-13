@@ -9,7 +9,7 @@ use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::budget::{CacheTier, PinnedKind, S3FifoCache, S3FifoStats};
 use crate::io::{FetchPriority, IoScheduler, ReadTarget};
-use crate::plan::IoCx;
+use crate::plan::NodeIo;
 
 /// A shared, reclaimable host read index scoped to one object registry.
 /// Clones share both the replacement policy and the scheduler binding.
@@ -82,7 +82,7 @@ impl ProbeCache {
     /// Validate hits too, since a previous probe may have read the same range as data.
     pub async fn read_pinned<T>(
         &self,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
         targets: &[ReadTarget],
         kind: PinnedKind,
         validate: impl Fn(usize, &BufferHandle) -> VortexResult<T>,
@@ -145,7 +145,7 @@ mod tests {
         assert!(cache.index.insert(weak, slice, 8, CacheTier::Pinned(kind)));
         let scope = io.scope();
         let mut session = scope.session();
-        let mut cx = IoCx::new(&scope, &mut session);
+        let mut cx = NodeIo::new(&scope, &mut session);
         for cold in [true, false] {
             let targets = [strict];
             let mut future = Box::pin(

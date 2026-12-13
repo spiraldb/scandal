@@ -28,7 +28,7 @@
     fn dtype(&amp;self) -&gt; &amp;DType;
     fn reads(&amp;self, rows: &amp;RowSet) -&gt; Vec&lt;Range&gt;;
     fn decode(&amp;self, rows: &amp;RowSet,
-              input: &amp;Buffers, cx: &amp;mut EvalCx)
+              input: &amp;ReadBuffers, cx: &amp;mut LeafDecodeContext)
               -&gt; Result&lt;ArrayRef&gt;;
 }</code></pre>
     <p>Our first implementation requests [0, 416) for any nonempty selection. The host supplies those bytes and the scratch space. We decode the struct and return the selected positions in increasing physical order. A caller that needs duplicates or a different order retains a <a href="domains.html#selection">gather permutation</a>.</p>

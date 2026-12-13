@@ -95,7 +95,7 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
-    AggRequest, ConstantLeaf, Emit, IoCx, LayoutOutput, Plan, RowSequence, ZoneBounds, ZoneSource,
+    AggRequest, ConstantLeaf, Emit, LayoutOutput, NodeIo, Plan, RowSequence, ZoneBounds, ZoneSource,
 };
 
 const ZONE_LEN: usize = 64;
@@ -206,7 +206,7 @@ impl ZoneSource for SingleZoneEvidence {
         _input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         let res =
@@ -238,10 +238,10 @@ fn eval_zone_proof(proof: &BoundExpression, col_dtype: &DType, zs: ZoneSummary, 
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = sched.scope();
     let mut sess = scope.session();
-    let mut io_cx = IoCx::new(&scope, &mut sess);
+    let mut node_io = NodeIo::new(&scope, &mut sess);
     let mut exec_ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     let bounds = ev.zone_bounds();
-    EvidenceEvaluator::eval_proof_now(proof, &ev, &bounds, &mut io_cx, &mut exec_ctx)
+    EvidenceEvaluator::eval_proof_now(proof, &ev, &bounds, &mut node_io, &mut exec_ctx)
         .and_then(Result::ok)
         .is_some_and(|m| m.value(0))
 }

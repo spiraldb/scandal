@@ -18,8 +18,8 @@ use crate::format::LayoutDemand;
 use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
-    DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
-    PreloadedDeletes, ReadBuffers, RowSequence, RowSpan, SeekGranularity, SortOrder,
+    DeleteSource, FieldMask, FieldMaskOps, FieldTable, KeySlice, LeafDecodeContext, LeafNode,
+    NodeIo, Plan, PreloadedDeletes, ReadBuffers, RowSequence, RowSpan, SeekGranularity, SortOrder,
 };
 use crate::plan::{ListMapping, PartitionRowIndex, PartitionSource};
 
@@ -95,7 +95,7 @@ impl DeleteSource for ResolvedDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         let out = surviving.intersect(&self.deleted);
         Box::pin(async move { Ok(out) })
@@ -124,27 +124,27 @@ impl DeleteSource for ResolvedKeepDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         let out = surviving.difference(&self.keep);
         Box::pin(async move { Ok(out) })
     }
 }
 
-/// [`DeleteSource`] restricted to a contiguous sub-window `[window.start .. window.end)` of `inner`,
+/// [`DeleteSource`] restricted to a contiguous sub-window `[window.start .. window.end)` of `deletes`,
 /// shifting row coordinates between local `0..win_len` and parent `window.start..window.end` on
 /// lazy `fetch_deleted` so lazy `Plan::Deleted` nodes are never stripped by [`WindowedPlan::slice`].
 #[derive(Debug)]
 pub struct WindowedDeleteSource {
-    inner: Arc<dyn DeleteSource>,
+    deletes: Arc<dyn DeleteSource>,
     window: Range<u64>,
 }
 
 impl WindowedDeleteSource {
-    /// Creates a new `WindowedDeleteSource` projecting `window` from `inner`.
+    /// Creates a new `WindowedDeleteSource` projecting `window` from `deletes`.
     #[must_use]
-    pub const fn new(inner: Arc<dyn DeleteSource>, window: Range<u64>) -> Self {
-        Self { inner, window }
+    pub const fn new(deletes: Arc<dyn DeleteSource>, window: Range<u64>) -> Self {
+        Self { deletes, window }
     }
 }
 
@@ -152,7 +152,7 @@ impl DeleteSource for WindowedDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         let span = RowSpan::new(self.window.clone());
         let shifted = span.parent_selection(surviving);
@@ -160,28 +160,28 @@ impl DeleteSource for WindowedDeleteSource {
             return Box::pin(async { Ok(RowSet::empty()) });
         }
         Box::pin(async move {
-            let del_in_parent = self.inner.fetch_deleted(&shifted, io).await?;
+            let del_in_parent = self.deletes.fetch_deleted(&shifted, io).await?;
             Ok(span.local_selection(&del_in_parent))
         })
     }
 }
 
-/// [`LeafNode`] restricted to a contiguous sub-window `[window.start .. window.end)` of `inner`.
+/// [`LeafNode`] restricted to a contiguous sub-window `[window.start .. window.end)` of `leaf`.
 #[derive(Debug)]
 pub struct WindowedLeaf {
-    inner: Arc<dyn LeafNode>,
+    leaf: Arc<dyn LeafNode>,
     window: Range<u64>,
 }
 
 impl WindowedLeaf {
-    /// Creates a new `WindowedLeaf` over `window` within `inner`.
+    /// Creates a new `WindowedLeaf` over `window` within `leaf`.
     #[must_use]
-    pub fn new(inner: Arc<dyn LeafNode>, window: Range<u64>) -> Self {
-        let max_rows = inner.row_count();
+    pub fn new(leaf: Arc<dyn LeafNode>, window: Range<u64>) -> Self {
+        let max_rows = leaf.row_count();
         let start = window.start.min(max_rows);
         let end = window.end.min(max_rows).max(start);
         Self {
-            inner,
+            leaf,
             window: start..end,
         }
     }
@@ -197,17 +197,17 @@ impl LeafNode for WindowedLeaf {
     }
 
     fn dtype(&self) -> &DType {
-        self.inner.dtype()
+        self.leaf.dtype()
     }
 
     fn seekable_granularity(&self) -> SeekGranularity {
-        self.inner.seekable_granularity()
+        self.leaf.seekable_granularity()
     }
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         let shifted = self.shift_rows(rows);
         if !shifted.is_empty() {
-            self.inner.reads(&shifted, out);
+            self.leaf.reads(&shifted, out);
         }
     }
 
@@ -215,10 +215,10 @@ impl LeafNode for WindowedLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut EvalCx<'_>,
+        cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let shifted = self.shift_rows(rows);
-        self.inner.decode(&shifted, bufs, cx)
+        self.leaf.decode(&shifted, bufs, cx)
     }
 
     fn probe_sorted(
@@ -229,35 +229,35 @@ impl LeafNode for WindowedLeaf {
     ) -> Option<VortexResult<RowSet>> {
         // Neither sortedness nor read coverage extends past the advertised
         // window. Clipping the results of a wider search cannot recover misses.
-        if self.row_count() != self.inner.row_count() {
+        if self.row_count() != self.leaf.row_count() {
             return None;
         }
-        self.inner.probe_sorted(keys, order, bufs)
+        self.leaf.probe_sorted(keys, order, bufs)
     }
 }
 
 /// Lazy $O(K)$ [`FieldTable`] wrapper restricting projected field plans to `window`.
 #[derive(Debug)]
 pub struct WindowedFieldTable {
-    inner: Arc<dyn FieldTable>,
+    fields: Arc<dyn FieldTable>,
     window: Range<u64>,
 }
 
 impl WindowedFieldTable {
-    /// Creates a new `WindowedFieldTable` projecting `window` from `inner`.
+    /// Creates a new `WindowedFieldTable` projecting `window` from `fields`.
     #[must_use]
-    pub fn new(inner: Arc<dyn FieldTable>, window: Range<u64>) -> Self {
-        Self { inner, window }
+    pub fn new(fields: Arc<dyn FieldTable>, window: Range<u64>) -> Self {
+        Self { fields, window }
     }
 }
 
 impl FieldTable for WindowedFieldTable {
     fn dtype(&self) -> &DType {
-        self.inner.dtype()
+        self.fields.dtype()
     }
 
     fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let raw_fields = self.inner.fields(masks)?;
+        let raw_fields = self.fields.fields(masks)?;
         let mut out = Vec::with_capacity(raw_fields.len());
         for (idx, field_plan) in raw_fields {
             out.push((idx, WindowedPlan::slice(&field_plan, self.window.clone())?));
@@ -266,13 +266,13 @@ impl FieldTable for WindowedFieldTable {
     }
 
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
-        let opt = self.inner.validity()?;
+        let opt = self.fields.validity()?;
         opt.map(|p| WindowedPlan::slice(&p, self.window.clone()))
             .transpose()
     }
 
     fn field_groups(&self, masks: &[FieldMask]) -> VortexResult<Vec<crate::plan::FieldGroup>> {
-        let groups = self.inner.field_groups(masks)?;
+        let groups = self.fields.field_groups(masks)?;
         Ok(groups
             .into_iter()
             .map(|g| crate::plan::FieldGroup {
@@ -283,11 +283,11 @@ impl FieldTable for WindowedFieldTable {
     }
 
     fn object_ids(&self) -> Option<Vec<crate::io::ObjectId>> {
-        self.inner.object_ids()
+        self.fields.object_ids()
     }
 
     fn seek_granularity(&self) -> Option<crate::plan::SeekGranularity> {
-        self.inner.seek_granularity()
+        self.fields.seek_granularity()
     }
 }
 
@@ -643,8 +643,8 @@ mod tests {
     };
     use crate::kernel::RowSet;
     use crate::plan::{
-        ConstantEvidenceSource, ConstantLeaf, DeleteSource, EvalCx, FieldMask, FieldMaskOps,
-        FieldTable, IoCx, LeafNode, Plan, PreloadedDeletes, ReadBuffers, RowIdLeaf,
+        ConstantEvidenceSource, ConstantLeaf, DeleteSource, FieldMask, FieldMaskOps, FieldTable,
+        LeafDecodeContext, LeafNode, NodeIo, Plan, PreloadedDeletes, ReadBuffers, RowIdLeaf,
         SeekGranularity, ShareId,
     };
     use crate::scan::{Scan, ScanOrder, WorkerProgress};
@@ -684,7 +684,7 @@ mod tests {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut EvalCx<'_>,
+            _cx: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             Ok(ConstantArray::new(
                 Scalar::primitive(0_i64, Nullability::NonNullable),
@@ -810,7 +810,7 @@ mod tests {
         fn fetch_deleted(
             &self,
             _surviving: &RowSet,
-            _io: &mut IoCx<'_>,
+            _io: &mut NodeIo<'_>,
         ) -> BoxFuture<'_, VortexResult<RowSet>> {
             panic!("PreloadedDeletes::Included must not call fetch_deleted");
         }
@@ -823,7 +823,7 @@ mod tests {
         fn fetch_deleted(
             &self,
             surviving: &RowSet,
-            _io: &mut IoCx<'_>,
+            _io: &mut NodeIo<'_>,
         ) -> BoxFuture<'_, VortexResult<RowSet>> {
             let odds: Vec<u64> = surviving
                 .to_runs_vec()

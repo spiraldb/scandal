@@ -229,7 +229,7 @@ impl DeleteSource for UnreachableDeletes {
     fn fetch_deleted<'a>(
         &'a self,
         _: &'a RowSet,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         panic!("submitted a delete mask without physical positions")
     }
@@ -245,7 +245,7 @@ fn delete_preload_rejects_unplaced_positions_before_fetch() {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let Some(Err(error)) = input.preload_deletes(&mut io).now_or_never() else {
         panic!("preload should reject unplaced positions immediately")
     };

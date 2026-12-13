@@ -14,7 +14,7 @@ use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResul
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerStep};
 use scandal::plan::{
-    BoundExpression, CompareOperator, IoCx, LazyLayout, LazyNode, Plan, RowIdLeaf, dynamic, eq,
+    BoundExpression, CompareOperator, LazyLayout, LazyNode, NodeIo, Plan, RowIdLeaf, dynamic, eq,
     lit, root,
 };
 use vortex_array::arrays::PrimitiveArray;
@@ -69,7 +69,7 @@ impl FileFormat for FooterFormat {
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         Box::pin(async move {
             let target = ReadTarget::new(io.bind_object(object)?, footer_read(object));
@@ -117,7 +117,7 @@ impl LazyNode for File {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let demand = request.demand_for(&ID);
         let [filter] = demand.row_predicates() else {

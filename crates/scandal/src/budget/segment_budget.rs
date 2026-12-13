@@ -1,6 +1,6 @@
 //! Relaxed segment-only `SegmentBudget` with Global Pioneer overshoot & 75% Prefetch gate (`R3`, `R4`, `S0`, `S9`).
 
-use crate::sync::Callbacks;
+use crate::sync::CallbackPanicGuard;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -12,7 +12,7 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
-use crate::io::read_batch::unclaimed::Unclaimed;
+use crate::io::read_batch::unclaimed::UnclaimedBatchIndex;
 use crate::io::{DeviceId, MemoryPlacement};
 use crate::sync::{WaitQueue, Waiter};
 
@@ -22,12 +22,12 @@ mod reclaim;
 pub(crate) use reclaim::Reclaimable;
 
 use backing::HostPool;
-pub(crate) use backing::{Publication, guard_host, import_host};
+pub(crate) use backing::{PublicationGuard, guard_host, import_host};
 
 use pool::{Pool, ReservationPolicy};
 
 /// Pluggable host memory accounting callback bridging [`SegmentBudget`] Host RAM reservations
-/// (`in_use_bytes` + `SegmentCache` + external `CachedPermit`s) into an embedding engine's
+/// (`in_use_bytes` + `SegmentCache` + external `ResidentBytesPermit`s) into an embedding engine's
 /// unified memory pool (e.g. DataFusion's `FairSpillPool` / `GreedyMemoryPool`).
 ///
 /// Implementations must be non-blocking (`Send + Sync + 'static`, zero `.await` or syscalls).
@@ -102,7 +102,7 @@ pub enum BudgetIntent {
 #[derive(Debug)]
 pub enum BudgetAcquire {
     /// Permit granted (either within capacity or via Global Pioneer overshoot after cache eviction).
-    Granted(SegmentPermit),
+    Granted(ActiveBytesPermit),
     /// Speculative `Prefetch` declined (> 75% utilization or insufficient free bytes).
     Declined,
     /// Demand stalled on `in_use_bytes`; wake via epoch-checked [`Waiter`] when permits release.
@@ -148,7 +148,7 @@ impl Default for DevicePool {
 }
 
 struct SegmentBudgetInner {
-    unclaimed: Unclaimed,
+    unclaimed: UnclaimedBatchIndex,
     host: Arc<HostPool>,
     caches: Mutex<Vec<std::sync::Weak<dyn Reclaimable>>>,
     device_pools: Arc<RwLock<FxHashMap<DeviceId, DevicePool>>>,
@@ -161,7 +161,7 @@ impl SegmentBudgetInner {
         if bytes == 0 {
             return;
         }
-        let _callbacks = Callbacks::enter();
+        let _callbacks = CallbackPanicGuard::enter();
         match placement {
             MemoryPlacement::Host => self.host.release(bytes, cached),
             MemoryPlacement::Device(dev) => {
@@ -199,9 +199,9 @@ impl fmt::Debug for SegmentBudget {
 
 /// A consumer can release input without waiting for more storage. This
 /// obligation carries no byte charge and ends at the next suspension.
-pub(crate) struct ConsumerTurn(Arc<SegmentBudgetInner>);
+pub(crate) struct InputProgressGuard(Arc<SegmentBudgetInner>);
 
-impl Drop for ConsumerTurn {
+impl Drop for InputProgressGuard {
     fn drop(&mut self) {
         if self.0.host.pool.end_turn() {
             let _ = self.0.queue.notify_all();
@@ -228,7 +228,7 @@ impl InputWait {
     }
 
     pub(crate) fn invalidate(&self) {
-        let _callbacks = Callbacks::enter();
+        let _callbacks = CallbackPanicGuard::enter();
         self.wake.notify_all();
         self.release_progress();
     }
@@ -258,16 +258,16 @@ impl SegmentBudget {
         self.inner.host.pool.can_still_release()
     }
 
-    pub(crate) fn unclaimed(&self) -> &Unclaimed {
+    pub(crate) fn unclaimed(&self) -> &UnclaimedBatchIndex {
         &self.inner.unclaimed
     }
 
-    fn start_turn(&self) -> ConsumerTurn {
+    fn start_turn(&self) -> InputProgressGuard {
         self.inner.host.pool.begin_turn();
-        ConsumerTurn(Arc::clone(&self.inner))
+        InputProgressGuard(Arc::clone(&self.inner))
     }
 
-    pub(crate) fn consumer_turn(&self) -> Option<ConsumerTurn> {
+    pub(crate) fn input_progress_guard(&self) -> Option<InputProgressGuard> {
         self.accountant().map(|_| self.start_turn())
     }
 
@@ -297,7 +297,7 @@ impl SegmentBudget {
         Self {
             reserve_host_io: capacity_bytes < usize::MAX,
             inner: Arc::new(SegmentBudgetInner {
-                unclaimed: Unclaimed::default(),
+                unclaimed: UnclaimedBatchIndex::default(),
                 host: HostPool::new(capacity_bytes, None),
                 caches: Mutex::default(),
                 device_pools: Arc::default(),
@@ -322,7 +322,7 @@ impl SegmentBudget {
         Self {
             reserve_host_io: true,
             inner: Arc::new(SegmentBudgetInner {
-                unclaimed: Unclaimed::default(),
+                unclaimed: UnclaimedBatchIndex::default(),
                 host: HostPool::new(self.capacity_bytes(), Some(accountant)),
                 caches: Mutex::default(),
                 device_pools: Arc::clone(&self.inner.device_pools),
@@ -370,7 +370,7 @@ impl SegmentBudget {
         self.inner.host.pool.capacity()
     }
 
-    /// Bytes currently held by active [`SegmentPermit`]s (`in_use_bytes`).
+    /// Bytes currently held by active [`ActiveBytesPermit`]s (`in_use_bytes`).
     #[inline]
     #[must_use]
     pub fn in_use_bytes(&self) -> usize {
@@ -391,7 +391,7 @@ impl SegmentBudget {
         self.resident_bytes()
     }
 
-    /// Bytes currently retained via external [`CachedPermit`]s (e.g. `IoScheduler` `DemandEntryState::Held`).
+    /// Bytes currently retained via external [`ResidentBytesPermit`]s (e.g. `IoScheduler` `DemandEntryState::Held`).
     #[inline]
     #[must_use]
     pub fn external_cached_bytes(&self) -> usize {
@@ -518,8 +518,8 @@ impl SegmentBudget {
         bytes: usize,
         placement: MemoryPlacement,
         transfer_policy: TransferPolicy,
-    ) -> VortexResult<Option<SegmentPermit>> {
-        let _callbacks = self.accountant().map(|_| Callbacks::enter());
+    ) -> VortexResult<Option<ActiveBytesPermit>> {
+        let _callbacks = self.accountant().map(|_| CallbackPanicGuard::enter());
         let acquired = match transfer_policy {
             TransferPolicy::Speculative => self.try_reserve_speculative(bytes, placement),
             TransferPolicy::OptionalCoalescing => {
@@ -642,14 +642,14 @@ impl SegmentBudget {
         self.inner.host.pool.total()
     }
 
-    /// Registers an active worker/morsel rank in the Pioneer set, returning an RAII [`PioneerGuard`].
+    /// Registers an active worker/morsel rank in the Pioneer set, returning an RAII [`PioneerRegistration`].
     #[must_use]
-    pub fn register_pioneer(&self, key: PioneerKey) -> PioneerGuard {
+    pub fn register_pioneer(&self, key: PioneerKey) -> PioneerRegistration {
         {
             let mut reg = self.inner.pioneers.lock();
             *reg.active.entry(key).or_insert(0) += 1;
         }
-        PioneerGuard {
+        PioneerRegistration {
             inner: Arc::clone(&self.inner),
             key,
             released: false,
@@ -716,7 +716,7 @@ impl SegmentBudget {
         placement: MemoryPlacement,
         intent: BudgetIntent,
     ) -> VortexResult<BudgetAcquire> {
-        let _callbacks = self.accountant().map(|_| Callbacks::enter());
+        let _callbacks = self.accountant().map(|_| CallbackPanicGuard::enter());
         if matches!(intent, BudgetIntent::Speculative) {
             return Ok(if self.try_reserve_speculative(bytes, placement) {
                 BudgetAcquire::Granted(self.permit(bytes, placement))
@@ -738,8 +738,8 @@ impl SegmentBudget {
         }
     }
 
-    fn permit(&self, bytes: usize, placement: MemoryPlacement) -> SegmentPermit {
-        SegmentPermit {
+    fn permit(&self, bytes: usize, placement: MemoryPlacement) -> ActiveBytesPermit {
+        ActiveBytesPermit {
             inner: Arc::clone(&self.inner),
             bytes,
             placement,
@@ -747,7 +747,7 @@ impl SegmentBudget {
     }
 
     /// Acquire a Host permit even above soft capacity, respecting hard host limits.
-    pub fn try_force_acquire(&self, bytes: usize) -> VortexResult<SegmentPermit> {
+    pub fn try_force_acquire(&self, bytes: usize) -> VortexResult<ActiveBytesPermit> {
         self.try_force_acquire_for(bytes, MemoryPlacement::Host)
     }
 
@@ -756,30 +756,30 @@ impl SegmentBudget {
         &self,
         bytes: usize,
         placement: MemoryPlacement,
-    ) -> VortexResult<SegmentPermit> {
-        let _callbacks = self.accountant().map(|_| Callbacks::enter());
+    ) -> VortexResult<ActiveBytesPermit> {
+        let _callbacks = self.accountant().map(|_| CallbackPanicGuard::enter());
         self.try_force_reserve_for(bytes, placement)?;
         Ok(self.permit(bytes, placement))
     }
 
     /// Account external `cached_bytes` retained outside `SegmentCache` (e.g., `IoScheduler` `DemandEntryState::Held`),
-    /// returning `Some(CachedPermit)` if within budget or `None` if full.
-    pub fn try_reserve_cached_external(&self, bytes: usize) -> Option<CachedPermit> {
+    /// returning `Some(ResidentBytesPermit)` if within budget or `None` if full.
+    pub fn try_reserve_cached_external(&self, bytes: usize) -> Option<ResidentBytesPermit> {
         self.try_reserve_cached_external_for(bytes, MemoryPlacement::Host)
     }
 
     /// Account external `cached_bytes` retained on `placement` (`Host` or `Device(DeviceId)`),
-    /// returning `Some(CachedPermit)` if within budget or `None` if full.
+    /// returning `Some(ResidentBytesPermit)` if within budget or `None` if full.
     pub fn try_reserve_cached_external_for(
         &self,
         bytes: usize,
         placement: MemoryPlacement,
-    ) -> Option<CachedPermit> {
-        let _callbacks = self.accountant().map(|_| Callbacks::enter());
+    ) -> Option<ResidentBytesPermit> {
+        let _callbacks = self.accountant().map(|_| CallbackPanicGuard::enter());
         let granted = self
             .reserve(bytes, placement, ReservationPolicy::Resident)
             .ok()?;
-        granted.then(|| CachedPermit {
+        granted.then(|| ResidentBytesPermit {
             inner: Arc::clone(&self.inner),
             bytes,
             placement,
@@ -791,21 +791,21 @@ impl SegmentBudget {
 ///
 /// When the current Global Pioneer finishes or advances its rank, dropping/updating wakes blocked
 /// workers so the next lowest `(delivery_row_start, depth)` worker immediately becomes Pioneer (`S0`).
-pub struct PioneerGuard {
+pub struct PioneerRegistration {
     inner: Arc<SegmentBudgetInner>,
     key: PioneerKey,
     released: bool,
 }
 
-impl fmt::Debug for PioneerGuard {
+impl fmt::Debug for PioneerRegistration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PioneerGuard")
+        f.debug_struct("PioneerRegistration")
             .field("key", &self.key)
             .finish()
     }
 }
 
-impl PioneerGuard {
+impl PioneerRegistration {
     /// Returns the registered `PioneerKey`.
     #[must_use]
     pub const fn key(&self) -> PioneerKey {
@@ -838,7 +838,7 @@ impl PioneerGuard {
     }
 }
 
-impl Drop for PioneerGuard {
+impl Drop for PioneerRegistration {
     fn drop(&mut self) {
         if self.released {
             return;
@@ -863,22 +863,22 @@ impl Drop for PioneerGuard {
 }
 
 /// RAII permit accounting `in_use_bytes` in [`SegmentBudget`] (`Host` RAM or `Device` VRAM).
-pub struct SegmentPermit {
+pub struct ActiveBytesPermit {
     inner: Arc<SegmentBudgetInner>,
     bytes: usize,
     placement: MemoryPlacement,
 }
 
-impl fmt::Debug for SegmentPermit {
+impl fmt::Debug for ActiveBytesPermit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SegmentPermit")
+        f.debug_struct("ActiveBytesPermit")
             .field("bytes", &self.bytes)
             .field("placement", &self.placement)
             .finish()
     }
 }
 
-impl SegmentPermit {
+impl ActiveBytesPermit {
     /// Bytes reserved by this permit.
     #[must_use]
     pub const fn bytes(&self) -> usize {
@@ -894,7 +894,7 @@ impl SegmentPermit {
     /// Move the exact transfer charge into an optional device cache
     /// entry without exposing a refund between the two owners. The
     /// publisher wakes blocked drivers once the entry is visible.
-    pub(crate) fn retain_device(&mut self) -> Option<(CachedPermit, WaitQueue)> {
+    pub(crate) fn retain_device(&mut self) -> Option<(ResidentBytesPermit, WaitQueue)> {
         let MemoryPlacement::Device(id) = self.placement else {
             return None;
         };
@@ -905,7 +905,7 @@ impl SegmentPermit {
             return None;
         }
         pool.publish(self.bytes);
-        let permit = CachedPermit {
+        let permit = ResidentBytesPermit {
             inner: Arc::clone(&self.inner),
             bytes: std::mem::take(&mut self.bytes),
             placement: self.placement,
@@ -913,7 +913,7 @@ impl SegmentPermit {
         Some((permit, self.inner.queue.clone()))
     }
 
-    /// Splits `split_bytes` off into an independent `SegmentPermit` without touching atomics.
+    /// Splits `split_bytes` off into an independent `ActiveBytesPermit` without touching atomics.
     pub fn split(&mut self, split_bytes: usize) -> Self {
         let taken = split_bytes.min(self.bytes);
         self.bytes -= taken;
@@ -933,29 +933,29 @@ impl SegmentPermit {
     }
 }
 
-impl Drop for SegmentPermit {
+impl Drop for ActiveBytesPermit {
     fn drop(&mut self) {
         self.inner.release(self.bytes, self.placement, false);
     }
 }
 
 /// RAII permit accounting externally held `cached_bytes` (e.g., `IoScheduler` `DemandEntryState::Held`).
-pub struct CachedPermit {
+pub struct ResidentBytesPermit {
     inner: Arc<SegmentBudgetInner>,
     bytes: usize,
     placement: MemoryPlacement,
 }
 
-impl fmt::Debug for CachedPermit {
+impl fmt::Debug for ResidentBytesPermit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CachedPermit")
+        f.debug_struct("ResidentBytesPermit")
             .field("bytes", &self.bytes)
             .field("placement", &self.placement)
             .finish()
     }
 }
 
-impl CachedPermit {
+impl ResidentBytesPermit {
     /// Bytes accounted as `cached_bytes`.
     #[must_use]
     pub const fn bytes(&self) -> usize {
@@ -969,7 +969,7 @@ impl CachedPermit {
     }
 }
 
-impl Drop for CachedPermit {
+impl Drop for ResidentBytesPermit {
     fn drop(&mut self) {
         self.inner.release(self.bytes, self.placement, true);
     }

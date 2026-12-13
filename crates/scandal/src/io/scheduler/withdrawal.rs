@@ -224,7 +224,7 @@ impl IoScheduler {
                     seed_key: Some((priority, _)),
                 } => {
                     // A removed subscriber may have been the only reason
-                    // this ticket was waiting for a worker to resume.
+                    // this seed key was waiting for a worker to resume.
                     changed = entry.subscribers.len() != subscribers;
                     // A declined hint stays passive until a new sponsor arrives.
                     let old = *priority;

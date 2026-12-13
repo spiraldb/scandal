@@ -8,9 +8,9 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
 use scandal::plan::{
-    ConstantLeaf, IoCx, LazyNode, Plan, PreloadedDeletes, RowSequence, RowSet, bound,
+    ConstantLeaf, LazyNode, NodeIo, Plan, PreloadedDeletes, RowSequence, RowSet, bound,
 };
-use scandal::plan::{EvalCx, LeafNode, ReadBuffers};
+use scandal::plan::{LeafDecodeContext, LeafNode, ReadBuffers};
 use scandal::split::WindowedPlan;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -28,7 +28,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
     let files = [1_i64, 2].map(|key| DataFileEntry {
         row_count: 4,
@@ -109,7 +109,12 @@ impl LeafNode for PayloadByte {
             IoIntent::Fetch(FetchPriority::Normal),
         ));
     }
-    fn decode(&self, _: &RowSet, bufs: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        _: &RowSet,
+        bufs: &ReadBuffers,
+        _: &mut LeafDecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         let Some(buf) = bufs.get(&self.0) else {
             vortex_bail!("missing snapshot payload")
         };

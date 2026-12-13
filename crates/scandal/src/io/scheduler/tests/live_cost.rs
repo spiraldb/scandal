@@ -391,7 +391,7 @@ fn a_declined_prefetch_cannot_be_reactivated_by_departing_demand() {
         let object = io.register(ObjectSpec::nvme("prefetch", Some(48)));
         let target = ReadTarget::new(object, ByteRead::range(0, 48));
         let _ahead = if owned {
-            Some(crate::io::scheduler::ReadAhead::stage(
+            Some(crate::io::scheduler::ReadAheadLease::stage(
                 &io,
                 &mut session,
                 &[IoRequest::new(target, IoIntent::Hint(ReadHint::Prefetch))],

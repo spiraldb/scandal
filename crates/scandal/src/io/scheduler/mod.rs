@@ -2,7 +2,7 @@
 
 mod admission;
 mod ahead;
-pub(crate) use ahead::{InterestSink, ReadAhead};
+pub(crate) use ahead::{InterestSink, ReadAheadLease};
 mod completion;
 mod demand;
 mod dispatch;
@@ -37,8 +37,8 @@ use crate::sync::{WaitQueue, Waiter};
 
 pub use self::admission::IoResourceSnapshot;
 use self::demand::{DemandEntryState, StripeDemand};
-pub use self::reservation::ReadExpansion;
-use self::reservation::{ReadReservation, ReadSlots};
+pub use self::reservation::ExtraReadBytesPermit;
+use self::reservation::{PhysicalReadReservation, ReadSlots};
 use self::shards::ShardIndex;
 
 pub(super) const NUM_SUB_SHARDS: usize = 16;
@@ -149,9 +149,9 @@ impl Registry {
 #[repr(align(128))]
 struct PaddedUsize(AtomicUsize);
 
-struct Activity<'a>(&'a IoScheduler);
+struct ReadFormationGuard<'a>(&'a IoScheduler);
 
-impl Drop for Activity<'_> {
+impl Drop for ReadFormationGuard<'_> {
     fn drop(&mut self) {
         let io = self.0;
         let previous = io.forming_reads.0.fetch_sub(1, Ordering::AcqRel);
@@ -168,24 +168,24 @@ impl Drop for Activity<'_> {
 impl IoScheduler {
     // Cover transitions where neither queue ownership nor in-flight
     // reservations alone account for the work being driven.
-    fn activity(&self) -> Activity<'_> {
+    fn read_formation_guard(&self) -> ReadFormationGuard<'_> {
         self.forming_reads.0.fetch_add(1, Ordering::AcqRel);
-        Activity(self)
+        ReadFormationGuard(self)
     }
 }
 
 /// One charge moves with each published fetch, including across retries.
 /// Terminal delivery, withdrawal and rejection all release it by ownership.
-struct LiveFetch(Arc<PaddedUsize>);
+struct PendingFetchGuard(Arc<PaddedUsize>);
 
-impl LiveFetch {
+impl PendingFetchGuard {
     fn acquire(count: &Arc<PaddedUsize>) -> Self {
         count.0.fetch_add(1, Ordering::Release);
         Self(Arc::clone(count))
     }
 }
 
-impl Drop for LiveFetch {
+impl Drop for PendingFetchGuard {
     fn drop(&mut self) {
         let previous = self.0.0.fetch_sub(1, Ordering::Release);
         debug_assert_ne!(previous, 0);
@@ -210,7 +210,7 @@ pub struct IoScheduler {
     registry: RwLock<Registry>,
     shards: ShardIndex,
     retained_stripes: Arc<reclaim::RetainedStripeIndex>,
-    retired_reads: Mutex<HashMap<PhysicalReadId, ReadReservation, FxBuildHasher>>,
+    retired_reads: Mutex<HashMap<PhysicalReadId, PhysicalReadReservation, FxBuildHasher>>,
     ready_stripes: ready::ReadyStripes,
     forming_reads: PaddedUsize,
     in_flight_reads: PaddedUsize,

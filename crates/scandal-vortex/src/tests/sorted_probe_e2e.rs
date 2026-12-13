@@ -69,7 +69,7 @@ use scandal::operator::probe::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal::plan::{ColMask, FieldId, NodeIo};
 
 const ZONE_ROWS: usize = 1_024;
 
@@ -190,8 +190,8 @@ fn open_vortex_uncoalesced(
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let mut fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scope, &mut io_sess);
-            builder.open_run(&mut io_cx).await
+            let mut node_io = NodeIo::new(&scope, &mut io_sess);
+            builder.open_run(&mut node_io).await
         });
         loop {
             let polled = poll_fn(|cx| match fut.as_mut().poll(cx) {
@@ -801,9 +801,9 @@ fn sorted_probe_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
             .with_target_morsel_rows(Some(ZONE_ROWS as u64))
             .with_initial_read_size(512);
         let mut fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scope, &mut sess);
+            let mut node_io = NodeIo::new(&scope, &mut sess);
             builder
-                .open_sans_io(Some(bytes_a.len() as u64), &mut io_cx)
+                .open_sans_io(Some(bytes_a.len() as u64), &mut node_io)
                 .await
         });
         loop {
@@ -826,9 +826,9 @@ fn sorted_probe_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
             .with_target_morsel_rows(Some(ZONE_ROWS as u64))
             .with_initial_read_size(512);
         let mut fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scope, &mut sess);
+            let mut node_io = NodeIo::new(&scope, &mut sess);
             builder
-                .open_sans_io(Some(bytes_b.len() as u64), &mut io_cx)
+                .open_sans_io(Some(bytes_b.len() as u64), &mut node_io)
                 .await
         });
         loop {

@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::sync::PoisonError;
 use std::task::{Context, Poll, Waker};
 
-use super::Callbacks;
+use super::CallbackPanicGuard;
 
 struct WakerSlot {
     generation: u64,
@@ -103,7 +103,7 @@ impl WakerSlab {
 ///
 /// Maintains a `SeqCst` `waiters_len` counter so [`WaitQueue::notify_all`] and [`WaitQueue::notify_one`]
 /// advance `epoch` and return immediately **without locking** whenever zero waiters are parked —
-/// eliminating global mutex contention across 16 workers on hot paths like `SegmentPermit::drop`!
+/// eliminating global mutex contention across 16 workers on hot paths like `ActiveBytesPermit::drop`!
 pub struct WaitQueue {
     inner: Arc<WaitQueueInner>,
 }
@@ -179,7 +179,7 @@ impl WaitQueue {
     pub fn waiter(&self) -> Waiter {
         let observed_epoch = self.inner.epoch.load(Ordering::Acquire);
         Waiter {
-            inner: Arc::clone(&self.inner),
+            queue: Arc::clone(&self.inner),
             observed_epoch,
         }
     }
@@ -192,7 +192,7 @@ impl WaitQueue {
 
     fn waiter_with_epoch(self, observed_epoch: u64) -> Waiter {
         Waiter {
-            inner: self.inner,
+            queue: self.inner,
             observed_epoch,
         }
     }
@@ -215,9 +215,9 @@ impl WaitQueue {
             self.inner.waiters_len.store(0, Ordering::Release);
             guard.drain_all()
         };
-        let _callbacks = Callbacks::enter();
+        let _callbacks = CallbackPanicGuard::enter();
         for waker in drained {
-            let _ = Callbacks::invoke(|| waker.wake());
+            let _ = CallbackPanicGuard::invoke(|| waker.wake());
         }
         next_epoch
     }
@@ -240,8 +240,8 @@ impl WaitQueue {
             popped
         };
         if let Some(waker) = one {
-            let _callbacks = Callbacks::enter();
-            let _ = Callbacks::invoke(|| waker.wake());
+            let _callbacks = CallbackPanicGuard::enter();
+            let _ = CallbackPanicGuard::invoke(|| waker.wake());
         }
         next_epoch
     }
@@ -266,7 +266,7 @@ impl WaitQueueInner {
 /// decrements [`WaitQueue::waiter_count`] outside the waker drop, preventing stale waker accumulation.
 #[must_use = "the waker is removed when the registration is dropped"]
 pub struct WaitRegistration {
-    inner: Arc<WaitQueueInner>,
+    queue: Arc<WaitQueueInner>,
     slot_idx: usize,
     generation: u64,
 }
@@ -283,10 +283,10 @@ impl fmt::Debug for WaitRegistration {
 impl Drop for WaitRegistration {
     fn drop(&mut self) {
         let removed = {
-            let mut guard = self.inner.lock_wakers();
+            let mut guard = self.queue.lock_wakers();
             let out = guard.remove(self.slot_idx, self.generation);
             if out.is_some() {
-                self.inner
+                self.queue
                     .waiters_len
                     .store(guard.live_len, Ordering::Release);
             }
@@ -298,7 +298,7 @@ impl Drop for WaitRegistration {
 
 /// Epoch-checked wakeup token returned with `WorkerProgress::Blocked(Waiter)`.
 pub struct Waiter {
-    inner: Arc<WaitQueueInner>,
+    queue: Arc<WaitQueueInner>,
     observed_epoch: u64,
 }
 
@@ -313,7 +313,7 @@ impl fmt::Debug for Waiter {
 impl Clone for Waiter {
     fn clone(&self) -> Self {
         Self {
-            inner: Arc::clone(&self.inner),
+            queue: Arc::clone(&self.queue),
             observed_epoch: self.observed_epoch,
         }
     }
@@ -338,7 +338,7 @@ impl Waiter {
     /// Returns `true` without locking if the underlying epoch has already advanced.
     #[must_use]
     pub fn has_advanced(&self) -> bool {
-        self.inner.epoch.load(Ordering::Acquire) != self.observed_epoch
+        self.queue.epoch.load(Ordering::Acquire) != self.observed_epoch
     }
 
     /// Registers `waker` with an RAII [`WaitRegistration`] that automatically removes the parked
@@ -347,21 +347,21 @@ impl Waiter {
     /// Returns `None` immediately (without parking `waker`) if the underlying epoch has already
     /// advanced since this `Waiter` was created; returns `Some(WaitRegistration)` if parked.
     pub fn register_scoped(&self, waker: Waker) -> Option<WaitRegistration> {
-        if self.inner.epoch.load(Ordering::Acquire) != self.observed_epoch {
+        if self.queue.epoch.load(Ordering::Acquire) != self.observed_epoch {
             return None;
         }
 
-        let mut guard = self.inner.lock_wakers();
+        let mut guard = self.queue.lock_wakers();
         let (slot_idx, generation) = guard.insert_unique(waker);
-        self.inner
+        self.queue
             .waiters_len
             .store(guard.live_len, Ordering::Release);
 
         fence(Ordering::SeqCst);
 
-        if self.inner.epoch.load(Ordering::Acquire) != self.observed_epoch {
+        if self.queue.epoch.load(Ordering::Acquire) != self.observed_epoch {
             let removed = guard.remove(slot_idx, generation);
-            self.inner
+            self.queue
                 .waiters_len
                 .store(guard.live_len, Ordering::Release);
             drop(guard);
@@ -370,7 +370,7 @@ impl Waiter {
         }
 
         Some(WaitRegistration {
-            inner: Arc::clone(&self.inner),
+            queue: Arc::clone(&self.queue),
             slot_idx,
             generation,
         })

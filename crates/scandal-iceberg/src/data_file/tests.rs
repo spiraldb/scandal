@@ -22,7 +22,7 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, MetadataRequest,
+    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, MetadataRequest, NodeIo,
     NumericalAggregateOpts, Plan, ValueBound, bound,
 };
 use scandal_parquet::{ParquetFormat, ParquetSession};
@@ -81,7 +81,7 @@ impl Store {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         drive(&scheduler, &mut self.objects, format.open(object, &mut io))?
     }
 
@@ -90,7 +90,7 @@ impl Store {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         drive(
             &scheduler,
             &mut self.objects,
@@ -112,7 +112,7 @@ impl Store {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         let parts = drive(
             &scheduler,
             &mut self.objects,
@@ -675,7 +675,7 @@ fn table_expands_only_addressed_files() -> VortexResult<()> {
     let scheduler = Arc::clone(&store.scheduler);
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let last = 9995 * n;
     let winners = [
         last,
@@ -866,7 +866,7 @@ fn cancelling_a_puffin_read_releases_its_only_slot_on_acknowledgement() {
     let mut session = scope.session();
     let mut reads = Vec::new();
     {
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         let rows = scandal::plan::RowSet::Range(0..100);
         let mut future = source.fetch_deleted(&rows, &mut io);
         assert!(

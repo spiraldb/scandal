@@ -27,8 +27,8 @@ use crate::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use crate::kernel::{ObjectLatencyProfile, RowSet};
 use crate::plan::{
     AggRequest, CompareOperator, ConstantEvidenceSource, DeleteSource, DynamicExpressionSource,
-    Emit, EvalCx, FieldPath, IoCx, IoRequest, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers,
-    bound, col, dynamic, dynamic_expression, eq, gt, lit, lt, select,
+    Emit, FieldPath, IoRequest, LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts, Plan,
+    ReadBuffers, bound, col, dynamic, dynamic_expression, eq, gt, lit, lt, select,
 };
 
 use super::{
@@ -843,7 +843,7 @@ impl LeafNode for IdentLeaf {
         &self,
         _rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         vortex_bail!("stub")
     }
@@ -862,7 +862,7 @@ impl DeleteSource for StubDeletes {
     fn fetch_deleted(
         &self,
         _surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         Box::pin(async { Ok(RowSet::empty()) })
     }

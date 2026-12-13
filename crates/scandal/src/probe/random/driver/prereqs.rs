@@ -12,8 +12,8 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::plan::{
-    AggRequest, FieldId, FieldMaskOps, IoCx, NodeTask, Plan, PreloadedDeletes, RowSet, ZoneBounds,
-    ZoneSelection, ZoneSource,
+    AggRequest, FieldId, FieldMaskOps, NodeIo, NodeTask, Plan, PreloadedDeletes, RowSet,
+    ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 use super::decode::unwrap_top_struct;
@@ -35,7 +35,7 @@ impl ZoneSource for PerColumnStructZoneSource {
         &'a self,
         req: &'a AggRequest,
         mask: &'a ZoneSelection,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let Some(col_id) = req.top_field_id() else {
             return Box::pin(async move { Ok(vec![None; mask.selected_count()]) });
@@ -153,7 +153,9 @@ impl RandomProbe {
                                             z_src,
                                             (req, mask),
                                             Arc::new(self.io_scope.child()),
-                                            |z, (rq, mk), io_cx| z.eval_aggregate(rq, mk, io_cx),
+                                            |z, (rq, mk), node_io| {
+                                                z.eval_aggregate(rq, mk, node_io)
+                                            },
                                         );
                                         return Ok(RandomProbePhase::ResolvingZoneBounds {
                                             pending_wave: wave,
@@ -242,7 +244,7 @@ impl RandomProbe {
                 next_del,
                 surviving_arg_from(surv_in_src),
                 Arc::new(self.io_scope.child()),
-                |del_src, surv, io_cx| del_src.fetch_deleted(surv, io_cx),
+                |del_src, surv, node_io| del_src.fetch_deleted(surv, node_io),
             );
             return Some(RandomProbePhase::ResolvingDeletes {
                 pending_wave: pending_wave(),

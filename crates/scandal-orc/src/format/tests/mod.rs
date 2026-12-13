@@ -17,8 +17,8 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
+use scandal::plan::NodeIo;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
@@ -168,11 +168,11 @@ impl Fixture {
         }
     }
 
-    /// Runs `f` with a fresh `IoCx` on this fixture's scheduler.
-    fn with_io<R>(&self, f: impl FnOnce(&mut IoCx<'_>) -> R) -> R {
+    /// Runs `f` with a fresh `NodeIo` on this fixture's scheduler.
+    fn with_io<R>(&self, f: impl FnOnce(&mut NodeIo<'_>) -> R) -> R {
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         f(&mut io)
     }
 

@@ -10,7 +10,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::WindowedPlan;
 use crate::format::ExpansionRequest;
-use crate::plan::{FieldMask, IoCx, LazyLayout, LazyNode, NestedNode, Plan, RowSet};
+use crate::plan::{FieldMask, LazyLayout, LazyNode, NestedNode, NodeIo, Plan, RowSet};
 
 #[derive(Debug)]
 pub(super) struct Window<T: ?Sized> {
@@ -32,7 +32,7 @@ impl NestedNode for Window<dyn NestedNode> {
         &'a self,
         rows: &'a RowSet,
         masks: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             let physical = rows
@@ -63,7 +63,7 @@ impl LazyNode for Window<dyn LazyNode> {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             if !self.has_exact_physical_rows() {

@@ -6,25 +6,25 @@ use std::sync::Arc;
 use vortex_error::{VortexResult, vortex_err};
 
 use super::{Scan, SharedScan};
-use crate::budget::segment_budget::ConsumerTurn;
+use crate::budget::segment_budget::InputProgressGuard;
 use crate::scan::steal::WorkerDeque;
-use crate::sync::Callbacks;
+use crate::sync::CallbackPanicGuard;
 
 /// A right to resume this execution, including between partition polls.
 /// Dropping the final right after the last worker retires cancels any backlog.
 /// A bare scan without these rights permits replacement workers indefinitely.
 #[must_use]
-pub struct ScanParticipant(Arc<Scan>);
+pub struct ScanLease(Arc<Scan>);
 
 impl Scan {
     /// Successful completion after all workers have handed back their work.
-    /// Dormant participants may still attach a worker to observe EOF.
+    /// Lease holders may still attach a worker to observe EOF.
     /// Unlike [`Self::shared_work_exhausted`], private work rules out completion.
     /// Returns the execution error on failure or cancellation, so a host
     /// cannot confuse discarded queues with successful completion.
     pub fn is_drained(&self) -> VortexResult<bool> {
-        let members = self.shared_scan.steal_pool.members.read();
-        let drained = members.deques.is_empty()
+        let registry = self.shared_scan.steal_pool.registry.read();
+        let drained = registry.deques.is_empty()
             && self.shared_scan.frontier.is_exhausted()
             && self.shared_scan.queued_delivery() == 0;
         // Cancellation publishes its error before discarding queues.
@@ -37,25 +37,25 @@ impl Scan {
         Ok(drained)
     }
 
-    /// Reserve participation before publishing a lazy partition or a shared run.
-    pub fn participate(self: &Arc<Self>) -> ScanParticipant {
-        let mut members = self.shared_scan.steal_pool.members.write();
-        *members.reservations.get_or_insert(0) += 1;
-        ScanParticipant(Arc::clone(self))
+    /// Acquire a lease before publishing a lazy partition or a shared run.
+    pub fn acquire_lease(self: &Arc<Self>) -> ScanLease {
+        let mut registry = self.shared_scan.steal_pool.registry.write();
+        *registry.lease_count.get_or_insert(0) += 1;
+        ScanLease(Arc::clone(self))
     }
 }
 
-impl ScanParticipant {
-    /// The execution reserved by this participant.
+impl ScanLease {
+    /// The execution reserved by this lease.
     #[must_use]
     pub fn scan(&self) -> &Arc<Scan> {
         &self.0
     }
 }
 
-impl Drop for ScanParticipant {
+impl Drop for ScanLease {
     fn drop(&mut self) {
-        self.0.shared_scan.retire(Departure::Participant);
+        self.0.shared_scan.retire(Departure::Lease);
     }
 }
 
@@ -63,7 +63,7 @@ impl Drop for ScanParticipant {
 // host opts into explicit participation, only its reserved rights count.
 enum Departure<'a> {
     Handle,
-    Participant,
+    Lease,
     Worker(&'a Arc<WorkerDeque>),
 }
 
@@ -81,7 +81,7 @@ pub(in crate::scan) struct WorkerRegistration {
     pub(in crate::scan) deque: Arc<WorkerDeque>,
     // Live from the beginning of Worker::drop through the final registry
     // decision. A synchronous wake cannot see a gap before backlog cleanup.
-    pub(in crate::scan) handoff: Option<ConsumerTurn>,
+    pub(in crate::scan) handoff: Option<InputProgressGuard>,
 }
 
 impl Deref for WorkerRegistration {
@@ -94,7 +94,7 @@ impl Deref for WorkerRegistration {
 
 impl Drop for WorkerRegistration {
     fn drop(&mut self) {
-        let _callbacks = Callbacks::enter();
+        let _callbacks = CallbackPanicGuard::enter();
         self.deque.clear();
         self.shared_scan.retire(Departure::Worker(&self.deque));
     }
@@ -112,37 +112,37 @@ impl SharedScan {
     }
 
     pub(super) fn inputs_drained(&self) -> bool {
-        self.steal_pool.members.read().deques.is_empty() && self.frontier.is_exhausted()
+        self.steal_pool.registry.read().deques.is_empty() && self.frontier.is_exhausted()
     }
 
     fn retire(&self, departure: Departure<'_>) {
-        let _callbacks = Callbacks::enter();
+        let _callbacks = CallbackPanicGuard::enter();
         let (drained, cancel) = {
-            let mut members = self.steal_pool.members.write();
+            let mut registry = self.steal_pool.registry.write();
             match departure {
-                Departure::Worker(deque) => members.remove(deque),
-                Departure::Participant => {
-                    let Some(count) = &mut members.reservations else {
-                        unreachable!("a participant reserves its scan at construction")
+                Departure::Worker(deque) => registry.remove(deque),
+                Departure::Lease => {
+                    let Some(count) = &mut registry.lease_count else {
+                        unreachable!("a lease reserves its scan at construction")
                     };
                     debug_assert_ne!(*count, 0);
                     *count -= 1;
                 }
                 Departure::Handle => {
-                    // Explicit participants keep the handle alive. They
+                    // Explicit leases keep the handle alive. They
                     // have already retired when its final Arc drops.
-                    if let Some(remaining) = members.reservations {
+                    if let Some(remaining) = registry.lease_count {
                         debug_assert_eq!(remaining, 0);
                         return;
                     }
-                    members.reservations = Some(0);
+                    registry.lease_count = Some(0);
                 }
             }
-            if !members.deques.is_empty() {
+            if !registry.deques.is_empty() {
                 return;
             }
             let drained = self.frontier.is_exhausted();
-            let cancel = members.reservations == Some(0)
+            let cancel = registry.lease_count == Some(0)
                 && (!drained || self.queued_delivery() > 0)
                 && self.request_cancel();
             (drained, cancel)

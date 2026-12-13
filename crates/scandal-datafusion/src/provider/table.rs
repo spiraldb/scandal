@@ -43,7 +43,7 @@ impl ScandalTable {
     /// entire storage snapshot before planning to support embedded object IDs.
     /// Embedded numeric IDs must already belong to this scheduler.
     /// Prefer [`Self::from_layout`] for lazy catalogs or [`Self::from_metadata`]
-    /// when every operation binds its descriptors via [`scandal::plan::IoCx::bind_object`].
+    /// when every operation binds its descriptors via [`scandal::plan::NodeIo::bind_object`].
     #[must_use]
     pub fn new(plan: Arc<Plan>) -> Self {
         let may_have_deletes = plan.may_have_deletes(plan.live_row_count());

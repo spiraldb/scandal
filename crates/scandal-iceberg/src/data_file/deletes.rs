@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use scandal::io::{ByteRead, FetchPriority, ObjectSpec, ReadTarget};
-use scandal::plan::{DeleteSource, IoCx, RowSet};
+use scandal::plan::{DeleteSource, NodeIo, RowSet};
 use vortex_buffer::Alignment;
 use vortex_error::{VortexResult, vortex_err};
 
@@ -57,7 +57,7 @@ struct LazyPuffinDv {
 
 impl LazyPuffinDv {
     /// The whole vector, read through `io` unless an earlier scan already did.
-    async fn deleted(&self, io: &mut IoCx<'_>) -> VortexResult<&RowSet> {
+    async fn deleted(&self, io: &mut NodeIo<'_>) -> VortexResult<&RowSet> {
         if let Some(deleted) = self.deleted.get() {
             return Ok(deleted);
         }
@@ -66,7 +66,7 @@ impl LazyPuffinDv {
         Ok(self.deleted.get_or_init(|| blob))
     }
 
-    async fn fetch(&self, io: &mut IoCx<'_>) -> VortexResult<RowSet> {
+    async fn fetch(&self, io: &mut NodeIo<'_>) -> VortexResult<RowSet> {
         let location = &self.location;
         let object = io.bind_object(&location.object)?;
         let target = ReadTarget {
@@ -95,7 +95,7 @@ impl DeleteSource for LazyPuffinDv {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move { Ok(self.deleted(io).await?.intersect(surviving)) })
     }

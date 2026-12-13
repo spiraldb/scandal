@@ -12,7 +12,7 @@ use super::{IoScheduler, PendingNotifications};
 use crate::io::{IoRequest, IoSession, MemoryPlacement, ReadHint, ReadTarget};
 
 #[derive(Debug)]
-pub(crate) struct ReadAhead {
+pub(crate) struct ReadAheadLease {
     publication: Option<Arc<()>>,
     scheduler: Arc<IoScheduler>,
     owner: (crate::io::SessionId, crate::io::IoRequestId),
@@ -20,7 +20,7 @@ pub(crate) struct ReadAhead {
     requests: Box<[IoRequest]>,
 }
 
-impl ReadAhead {
+impl ReadAheadLease {
     #[cfg(test)]
     pub(crate) fn stage(
         scheduler: &Arc<IoScheduler>,
@@ -131,7 +131,7 @@ impl IoScheduler {
     }
 }
 
-impl ReadAhead {
+impl ReadAheadLease {
     pub(in crate::io) fn retire(mut self, notifications: &mut PendingNotifications) {
         self.withdraw(notifications);
     }
@@ -156,7 +156,7 @@ impl ReadAhead {
     }
 }
 
-impl Drop for ReadAhead {
+impl Drop for ReadAheadLease {
     fn drop(&mut self) {
         if self.publication.is_some() {
             let mut notifications = PendingNotifications::default();

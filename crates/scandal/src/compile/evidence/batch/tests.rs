@@ -20,7 +20,7 @@ use vortex_mask::Mask;
 
 use crate::compile::ZoneStats;
 use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{IoCx, ZoneBounds, ZoneSource, ZoneStatRequest};
+use crate::plan::{NodeIo, ZoneBounds, ZoneSource, ZoneStatRequest};
 
 use super::{CompiledProof, EvidenceEvaluator, ProofBatch};
 
@@ -46,7 +46,7 @@ impl ZoneSource for Source {
         &'a self,
         _: &'a BoundExpression,
         _: &'a ZoneBounds,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
         _: &'a mut ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
         (self.short_cache == Some(false)).then(|| ready(Ok(Some(Mask::new_true(4)))).boxed())
@@ -57,7 +57,7 @@ impl ZoneSource for Source {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         dtype: &'a DType,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         self.binds.fetch_add(1, Ordering::Relaxed);
         if agg.is::<AllNonNull>() {
@@ -89,7 +89,7 @@ fn mixed_hits_preserve_slot_order_unknown_zones_and_dynamic_rebinding() -> Vorte
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let source = Source::default();
     let bounds = source.zone_bounds();
@@ -145,7 +145,7 @@ fn wrong_window_cache_hits_cannot_discard_a_zone() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let root = BoundExpression::new_root(DType::Primitive(PType::I32, Nullability::Nullable));
     let proof = CompiledProof::compile(lt(
@@ -190,7 +190,7 @@ impl ZoneSource for MissingFirst {
     fn bind_zone_stats<'a>(
         &'a self,
         requests: &'a [ZoneStatRequest<'a>],
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         assert_eq!(requests.len(), 2);
         ready(Ok(vec![Some(ConstantArray::new(1_i32, 3).into_array())])).boxed()
@@ -202,7 +202,7 @@ fn missing_first_stat_cannot_change_the_identity_of_the_second() -> VortexResult
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let input = BoundExpression::new_root(DType::Primitive(PType::I32, Nullability::Nullable));
     let rules = EvidenceEvaluator::default_session();

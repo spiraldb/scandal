@@ -738,7 +738,7 @@ mod tests {
         SubtreeRanking, SubtreeSelection,
     };
     use crate::plan::{
-        ConstantLeaf, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, RowSet, SeekGranularity,
+        ConstantLeaf, LazyLayout, LazyNode, MetadataRequest, NodeIo, Plan, RowSet, SeekGranularity,
         root,
     };
     use vortex_array::scalar::Scalar;
@@ -777,7 +777,7 @@ mod tests {
         fn expand<'a>(
             &'a self,
             _request: &'a crate::format::ExpansionRequest,
-            _io: &'a mut IoCx<'_>,
+            _io: &'a mut NodeIo<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             Box::pin(async move {
                 Ok(

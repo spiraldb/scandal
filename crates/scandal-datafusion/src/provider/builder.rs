@@ -51,7 +51,7 @@ pub(super) async fn resolve_entry_size(
     Ok(entry.with_metadata(&meta))
 }
 
-/// Drives a sans-IO `IoCx` open future via `pump`, running `pread` inline with zero async yield
+/// Drives a sans-IO `NodeIo` open future via `pump`, running `pread` inline with zero async yield
 /// when `pump` uses a synchronous driver such as `LocalFileDriver`.
 pub(crate) async fn drive_with_pump<F, T>(fut: F, pump: &Arc<SharedIoPump>) -> T
 where

@@ -8,7 +8,7 @@ use scandal::format::LayoutDemand;
 use scandal::format::{Directory, FileFormat};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget};
 use scandal::operator::scan::WorkerStep;
-use scandal::plan::{IoCx, LazyNode, PartitionSource, Plan};
+use scandal::plan::{LazyNode, NodeIo, PartitionSource, Plan};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -36,7 +36,7 @@ impl FileFormat for BrokenFooter {
     fn open<'a>(
         &'a self,
         _: &'a ObjectSpec,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         Box::pin(async move {
             self.0.fetch_add(1, Ordering::Relaxed);

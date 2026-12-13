@@ -33,7 +33,7 @@ use crate::compile::{
 };
 use crate::io::IoRequest;
 use crate::plan::{
-    ColMask, FieldId, FieldMaskOps, IoCx, Plan, ReadBuffers, RowSet, UnnestSpec, ZoneBounds,
+    ColMask, FieldId, FieldMaskOps, NodeIo, Plan, ReadBuffers, RowSet, UnnestSpec, ZoneBounds,
 };
 
 use super::compute::{
@@ -311,7 +311,7 @@ pub(crate) fn prune_elem_zones<'a>(
     elem_plan: &'a Plan,
     elem_rows: RowSet,
     elem_conjuncts: &'a [CompiledConjunct],
-    io: &'a mut IoCx<'_>,
+    io: &'a mut NodeIo<'_>,
     exec_ctx: &'a mut ExecutionCtx,
 ) -> BoxFuture<'a, VortexResult<(RowSet, u64)>> {
     Box::pin(async move {

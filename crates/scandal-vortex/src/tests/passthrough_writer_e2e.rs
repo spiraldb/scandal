@@ -76,7 +76,7 @@ use scandal::kernel::{DuplicateKeyPolicy, SortOrder, ZoneKeySpan};
 use scandal::operator::merge::{Merge, MergeStats, PayloadCombineMode};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx, bound};
+use scandal::plan::{ColMask, FieldId, NodeIo, bound};
 
 const ZONE_ROWS: usize = 512;
 
@@ -403,9 +403,9 @@ async fn read_with_scandal_vortex(
         .with_initial_read_size(1_024)
         .with_target_morsel_rows(Some(ZONE_ROWS as u64));
     let mut open_fut = Box::pin(async {
-        let mut io_cx = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = NodeIo::new(&scope, &mut io_sess);
         builder
-            .open_pruned_sans_io(Some(file_len), program.conjuncts(), &mut io_cx)
+            .open_pruned_sans_io(Some(file_len), program.conjuncts(), &mut node_io)
             .await
     });
     let (_footer, plan) = loop {
@@ -519,8 +519,8 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 .with_initial_read_size(512)
                 .with_target_morsel_rows(None);
             let mut open_fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scope, &mut io_sess);
-                builder.open_run(&mut io_cx).await
+                let mut node_io = NodeIo::new(&scope, &mut io_sess);
+                builder.open_run(&mut node_io).await
             });
             let vmr = loop {
                 let step = poll_fn(|cx| match open_fut.as_mut().poll(cx) {
@@ -816,8 +816,8 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             .with_initial_read_size(512)
             .with_target_morsel_rows(None);
         let mut open_fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scope, &mut io_sess);
-            builder.open_run(&mut io_cx).await
+            let mut node_io = NodeIo::new(&scope, &mut io_sess);
+            builder.open_run(&mut node_io).await
         });
         let vmr = loop {
             let step = poll_fn(|cx| match open_fut.as_mut().poll(cx) {
@@ -918,8 +918,8 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             .with_initial_read_size(512)
             .with_target_morsel_rows(None);
         let mut open_fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scope, &mut io_sess);
-            builder.open_run(&mut io_cx).await
+            let mut node_io = NodeIo::new(&scope, &mut io_sess);
+            builder.open_run(&mut node_io).await
         });
         let vmr = loop {
             let step = poll_fn(|cx| match open_fut.as_mut().poll(cx) {

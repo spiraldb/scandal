@@ -9,7 +9,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::format::LayoutDemand;
 use crate::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
 use crate::plan::{
-    EvalCx, FieldMask, LeafNode, ListMapping, PartitionRowIndex, PartitionSource, Plan,
+    FieldMask, LeafDecodeContext, LeafNode, ListMapping, PartitionRowIndex, PartitionSource, Plan,
     ReadBuffers, RowSet,
 };
 
@@ -52,7 +52,12 @@ impl LeafNode for Pages {
         }
     }
 
-    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        _: &RowSet,
+        _: &ReadBuffers,
+        _: &mut LeafDecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         vortex_bail!("preview attempted to decode")
     }
 }

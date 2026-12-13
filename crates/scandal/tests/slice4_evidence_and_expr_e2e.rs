@@ -41,10 +41,10 @@ use scandal::kernel::CoalesceConfig;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
-    Arity, BoundExpression, ChildName, ColMask, EvalCx, EvidenceCost, ExecutionArgs, FieldId,
-    FieldMask, FieldMaskOps, FieldTable, IndexEvidence, IoCx, LeafNode, NumericOperator, Plan,
-    ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
-    SecondaryIndex, ZoneBounds, and, col, gt, lit, numeric, pack,
+    Arity, BoundExpression, ChildName, ColMask, EvidenceCost, ExecutionArgs, FieldId, FieldMask,
+    FieldMaskOps, FieldTable, IndexEvidence, LeafDecodeContext, LeafNode, NodeIo, NumericOperator,
+    Plan, ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
+    ScalarFnVTable, SecondaryIndex, ZoneBounds, and, col, gt, lit, numeric, pack,
 };
 use vortex_array::AnyColumnar;
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -262,7 +262,7 @@ impl LeafNode for IoBackedLeaf {
         &self,
         rows: &RowSet,
         _buffers: &ReadBuffers,
-        _eval: &mut EvalCx<'_>,
+        _eval: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         let n = u64::try_from(self.array.len()).unwrap_or(0);
@@ -542,7 +542,7 @@ impl SecondaryIndex for MockSecondaryIndex {
         &self,
         _predicate: &BoundExpression,
         _row_span: Range<u64>,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
         self.probe_calls.fetch_add(1, Ordering::Relaxed);
         let resp = self.response.clone();
@@ -831,7 +831,7 @@ impl scandal::plan::DeleteSource for AsyncIoDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         let out = surviving.intersect(&self.deleted);
         let target = ReadTarget::new(self.object, ByteRead::range(0, 64));
@@ -853,7 +853,7 @@ impl scandal::plan::DeleteSource for FailingDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         _surviving: &'a RowSet,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async { vortex_bail!("Simulated Puffin DV corrupt footer error") })
     }
@@ -866,7 +866,7 @@ impl scandal::plan::DeleteSource for ZeroIoPendingDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         _surviving: &'a RowSet,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(futures::future::pending())
     }
@@ -891,7 +891,7 @@ impl scandal::plan::NestedNode for AsyncStructNestedNode {
         &'a self,
         rows: &'a RowSet,
         _masks: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         let rows = rows.clone();
         let arr = self.array.clone();

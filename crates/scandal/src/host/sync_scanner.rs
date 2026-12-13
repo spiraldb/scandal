@@ -61,7 +61,7 @@ impl SyncArrayScanner {
     pub fn new(scan: Arc<Scan>, num_workers: usize, io_driver: Arc<dyn HostIoDriver>) -> Self {
         // Reserve this host's place until its workers have all registered.
         // Other hosts can still have live or unstarted consumers at Drop.
-        let _participant = scan.participate();
+        let _resume_lease = scan.acquire_lease();
         let n = num_workers.max(1);
         let workers = (0..n)
             .map(|_| WorkerSlot::Active(Box::new(scan.worker())))

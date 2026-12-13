@@ -8,7 +8,7 @@
 
 use scandal::compile::ZoneStats;
 use scandal::io::{ByteRead, FetchPriority, IoRequest, ObjectId, ReadTarget};
-use scandal::plan::IoCx;
+use scandal::plan::NodeIo;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
@@ -31,7 +31,7 @@ pub(crate) struct StripeMetadata {
 
 impl StripeMetadata {
     /// Reads the metadata of the file registered as `object`.
-    pub(crate) async fn read(object: ObjectId, io: &mut IoCx<'_>) -> VortexResult<Self> {
+    pub(crate) async fn read(object: ObjectId, io: &mut NodeIo<'_>) -> VortexResult<Self> {
         let postscript = match io.scheduler().object_len(object) {
             Some(len) if len >= u64::from(POSTSCRIPT_LEN) => {
                 ByteRead::range(len - u64::from(POSTSCRIPT_LEN), POSTSCRIPT_LEN)
@@ -127,7 +127,7 @@ impl StripeMetadata {
 
 /// Fetches `targets` as one batch, returning the buffers in order.
 async fn fetch<const N: usize>(
-    io: &mut IoCx<'_>,
+    io: &mut NodeIo<'_>,
     targets: impl IntoIterator<Item = ReadTarget>,
 ) -> VortexResult<[BufferHandle; N]> {
     let buffers = io

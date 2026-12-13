@@ -34,7 +34,7 @@ use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{LazyNode, Plan, col, lit, lt};
-use scandal::{ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec};
+use scandal::{ColMask, FieldId, IoLimits, IoScheduler, NodeIo, ObjectSpec};
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::PartitionStream;
 use scandal_parquet::{ParquetFormat, ParquetSession};
@@ -246,8 +246,8 @@ async fn open_warm(
     let node = {
         let scope = sched.scope();
         let mut io_sess = scope.session();
-        let mut io_cx = IoCx::new(&scope, &mut io_sess);
-        let mut fut = format.open(&spec, &mut io_cx);
+        let mut node_io = NodeIo::new(&scope, &mut io_sess);
+        let mut fut = format.open(&spec, &mut node_io);
         futures::future::poll_fn(|cx| {
             let poll = fut.as_mut().poll(cx);
             if poll.is_pending() {

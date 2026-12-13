@@ -5,7 +5,7 @@ mod tests;
 
 use super::*;
 pub(super) use crate::io::ReadDependencies;
-use crate::io::scheduler::ReadAhead;
+use crate::io::scheduler::ReadAheadLease;
 use crate::scan::planner::fields::FieldDemand;
 
 impl ScanWorker {
@@ -114,7 +114,7 @@ impl ScanWorker {
             batch.track();
         }
         let ahead = (!reads.optional().is_empty()).then(|| {
-            ReadAhead::stage_with_hints(
+            ReadAheadLease::stage_with_hints(
                 &self.registration.scheduler,
                 &mut self.io_session,
                 reads.optional(),

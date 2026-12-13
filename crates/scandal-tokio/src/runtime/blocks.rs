@@ -1,7 +1,7 @@
 //! Block cache values retain their allocation grants across eviction,
 //! routing changes, cache hits and runtime shutdown.
 use super::RuntimeBlockKey;
-use scandal::budget::{CacheTier, CachedPermit, S3FifoCache, S3FifoStats, SegmentBudget};
+use scandal::budget::{CacheTier, ResidentBytesPermit, S3FifoCache, S3FifoStats, SegmentBudget};
 use std::sync::Arc;
 use vortex_buffer::ByteBuffer;
 
@@ -32,7 +32,7 @@ impl RuntimeBlockCache {
         }
     }
 
-    pub(super) fn reserve(&self, bytes: usize) -> Option<CachedPermit> {
+    pub(super) fn reserve(&self, bytes: usize) -> Option<ResidentBytesPermit> {
         self.index.reserve_item(bytes)
     }
 
@@ -40,7 +40,7 @@ impl RuntimeBlockCache {
         &self,
         key: RuntimeBlockKey,
         bytes: ByteBuffer,
-        grant: CachedPermit,
+        grant: ResidentBytesPermit,
         tier: CacheTier,
     ) {
         let weight = bytes.len();

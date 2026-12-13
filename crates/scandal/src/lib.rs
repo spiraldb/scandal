@@ -110,12 +110,12 @@ pub use plan::traits::{
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
     AggregateFnVTableExt, ArrayExprExt, Between, BetweenOptions, BoundExpression, ColMask,
     ConjunctSatisfaction, DeleteSource, DynAccumulator, DynamicExprUpdates, DynamicExpression,
-    DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx, EvidenceCost, Expression,
-    Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable,
-    IndexEvidence, IoCx, KeySlice, Lambda, LazyNode, LeafNode, LowerBound, NestedNode,
-    NumericalAggregateOpts, PartitionRowIndex, PartitionSource, PreloadedDeletes, ReadBuffers,
-    ScalarFnExprExt, SecondaryIndex, SeekGranularity, ShareId, SlotId, StrictComparison,
-    UpperBound, ZoneBounds, ZoneSelection, ZoneSource,
+    DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost, Expression, Field,
+    FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable,
+    IndexEvidence, KeySlice, Lambda, LazyNode, LeafDecodeContext, LeafNode, LowerBound, NestedNode,
+    NodeIo, NumericalAggregateOpts, PartitionRowIndex, PartitionSource, PreloadedDeletes,
+    ReadBuffers, ScalarFnExprExt, SecondaryIndex, SeekGranularity, ShareId, SlotId,
+    StrictComparison, UpperBound, ZoneBounds, ZoneSelection, ZoneSource,
 };
 pub use plan::{
     Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowRestriction, RowSpan,
@@ -134,7 +134,7 @@ pub use scan::{
 };
 pub use session::{ScanSession, ScanSessionExt};
 pub use split::{Split, Splitter, SplitterProgress, SplitterState};
-pub use sync::{FlightTable, OrderBuffer, RowLimit, SpanGuard, Waiter};
+pub use sync::{FlightTable, OrderBuffer, OrderedSpanCompletion, RowLimit, Waiter};
 
 /// Unified Vortex scan engine selection across DataFusion, DuckDB, and benchmark CLIs.
 ///

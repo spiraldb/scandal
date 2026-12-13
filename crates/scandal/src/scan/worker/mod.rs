@@ -36,7 +36,7 @@ mod unnest_project;
 
 use self::kv_cache::{ActiveKvLookup, KvLookupContinuation};
 use super::unnest;
-use crate::sync::Callbacks;
+use crate::sync::CallbackPanicGuard;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -59,26 +59,26 @@ use vortex_error::VortexResult;
 use vortex_expr::bound::lit as bound_lit;
 use vortex_session::VortexSession;
 
-use crate::budget::segment_budget::{ConsumerTurn, InputWait, SegmentBudget};
+use crate::budget::segment_budget::{InputProgressGuard, InputWait, SegmentBudget};
 use crate::cache::ScanKvCache;
 use crate::compile::{
     CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator,
     IneligibleReason, ScanProgram,
 };
 use crate::host::HostScanTelemetry;
-use crate::io::read_batch::unclaimed::Claim;
+use crate::io::read_batch::unclaimed::BatchClaimResult;
 use crate::io::{FetchPriority, IoIntent, IoRequest, IoSession, ReadBatch, ReadHint};
 use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
     AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost, Field,
-    FieldId, FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx, LazyNode, NestedNode,
+    FieldId, FieldMask, FieldMaskOps, FieldPath, IndexEvidence, LazyNode, NestedNode, NodeIo,
     NodeTask, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use crate::scan::AccumulatorSet;
 use crate::scan::agg::PartialWindow;
 use crate::scan::compute::ComputeTask;
-use crate::scan::driver::{DeferredTurn, OrderedBatch};
+use crate::scan::driver::{DeferredInputProgressGuard, OrderedBatch};
 use crate::scan::planner::expansion::DeleteAction;
 use crate::scan::planner::fields::ProjectInput;
 use crate::split::WindowedPlan;
@@ -351,7 +351,7 @@ pub(crate) static WORKER_SESSION: LazyLock<VortexSession> =
 // continuation owns runnable input until the host drives or pauses it.
 enum WorkerSuspension {
     Private {
-        _input: Arc<DeferredTurn>,
+        _input: Arc<DeferredInputProgressGuard>,
     },
     Queued,
     Park {
@@ -812,9 +812,9 @@ impl ScanWorker {
         debug_assert!(matches!(self.obligation, Obligation::None));
         self.obligation = Obligation::Input;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let callbacks = Callbacks::enter();
+            let callbacks = CallbackPanicGuard::enter();
             let result = drive(self);
-            // Offloaded work owns an abandonment ticket. Only a claimed
+            // Offloaded work owns a completion obligation. Only a claimed
             // batch is still ours until the last deferred callback returns.
             if matches!(self.obligation, Obligation::Input) {
                 self.obligation = Obligation::None;
@@ -824,7 +824,7 @@ impl ScanWorker {
         }));
         let obligation = std::mem::replace(&mut self.obligation, Obligation::None);
         outcome.unwrap_or_else(|panic| {
-            let _callbacks = Callbacks::enter();
+            let _callbacks = CallbackPanicGuard::enter();
             match obligation {
                 Obligation::None => {}
                 Obligation::Input => {
@@ -866,17 +866,17 @@ impl ScanWorker {
 
     // Acquire before disarming a resumed wait. One turn spans all inline
     // continuations, including filter-to-decode and pre-output lookahead.
-    fn begin_turn(&self) -> Option<ConsumerTurn> {
+    fn begin_turn(&self) -> Option<InputProgressGuard> {
         self.registration
             .scheduler
             .budget()
-            .and_then(SegmentBudget::consumer_turn)
+            .and_then(SegmentBudget::input_progress_guard)
     }
 
     fn poll_turn(
         &mut self,
         await_input: bool,
-        turn: &mut Option<ConsumerTurn>,
+        turn: &mut Option<InputProgressGuard>,
     ) -> VortexResult<ReadyStep> {
         self.pause();
         let mut pulling = false;
@@ -1039,7 +1039,7 @@ impl ScanWorker {
         }
     }
 
-    fn continue_compute(&mut self, turn: Option<ConsumerTurn>) {
+    fn continue_compute(&mut self, turn: Option<InputProgressGuard>) {
         let Some(turn) = turn else { return };
         debug_assert!(self.suspension.is_none());
         let private = self.slots.iter().any(|slot| !slot.is_pending());
@@ -1856,11 +1856,11 @@ impl ScanWorker {
     ) -> VortexResult<()> {
         let mut entries = pending.carried_bufs.into_placed_entries();
         let hints = match pending.batch.claim(&mut self.io_session)? {
-            Claim::Ready(delivered, hints) => {
+            BatchClaimResult::Ready(delivered, hints) => {
                 entries.extend(delivered);
                 hints
             }
-            Claim::Restaged {
+            BatchClaimResult::Restaged {
                 batch,
                 retained,
                 bytes,
@@ -2187,7 +2187,7 @@ impl ScanWorker {
 
 impl Drop for ScanWorker {
     fn drop(&mut self) {
-        let _callbacks = Callbacks::enter();
+        let _callbacks = CallbackPanicGuard::enter();
         self.registration.handoff = self.begin_turn();
         self.compute_issuer.retire();
         // The last deque removal can synchronously wake a peer. Keep

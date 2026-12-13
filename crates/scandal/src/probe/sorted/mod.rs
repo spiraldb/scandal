@@ -40,7 +40,8 @@ mod tests {
     };
     use crate::kernel::{SortOrder, ZoneKeySpan};
     use crate::plan::{
-        ColMask, EvalCx, FieldId, FieldTable, KeySlice, LeafNode, Plan, ReadBuffers, RowSet,
+        ColMask, FieldId, FieldTable, KeySlice, LeafDecodeContext, LeafNode, Plan, ReadBuffers,
+        RowSet,
     };
 
     use super::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
@@ -97,7 +98,7 @@ mod tests {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut EvalCx<'_>,
+            _cx: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let mut out = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
             for r in rows.to_runs_vec() {

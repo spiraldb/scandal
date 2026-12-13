@@ -20,7 +20,7 @@ pub(super) struct RetainedStripeIndex {
 
 /// The lock and its original weight travel together. Every path,
 /// including early exits, publishes the stripe delta before unlocking.
-pub(super) struct Stripe<'a> {
+pub(super) struct StripeAccountingGuard<'a> {
     owner: &'a RetainedStripeIndex,
     shard: &'a Arc<ObjectShard>,
     index: usize,
@@ -28,18 +28,18 @@ pub(super) struct Stripe<'a> {
     stripe_demand: MutexGuard<'a, StripeDemand>,
 }
 
-impl Deref for Stripe<'_> {
+impl Deref for StripeAccountingGuard<'_> {
     type Target = StripeDemand;
     fn deref(&self) -> &StripeDemand {
         &self.stripe_demand
     }
 }
-impl DerefMut for Stripe<'_> {
+impl DerefMut for StripeAccountingGuard<'_> {
     fn deref_mut(&mut self) -> &mut StripeDemand {
         &mut self.stripe_demand
     }
 }
-impl Drop for Stripe<'_> {
+impl Drop for StripeAccountingGuard<'_> {
     fn drop(&mut self) {
         self.owner.update(
             self.shard,
@@ -58,11 +58,11 @@ impl RetainedStripeIndex {
         stripe_demand: MutexGuard<'a, StripeDemand>,
         retired: &mut DeferredCacheDrops,
         budget: Option<&SegmentBudget>,
-    ) -> Stripe<'a> {
+    ) -> StripeAccountingGuard<'a> {
         if stripe_demand.retained != 0 {
             retired.protect(budget);
         }
-        Stripe {
+        StripeAccountingGuard {
             owner: self,
             shard,
             index,

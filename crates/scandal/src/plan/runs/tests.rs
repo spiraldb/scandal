@@ -10,7 +10,7 @@ use vortex_mask::Mask;
 use crate::format::LayoutDemand;
 use crate::io::IoRequest;
 use crate::plan::{
-    EvalCx, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet,
+    LeafDecodeContext, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet,
 };
 use crate::plan::{RowDomain, RowSequence, SeekGranularity};
 use crate::scan::PartitionRun;
@@ -86,7 +86,12 @@ impl LeafNode for ShapeLeaf {
         &DTYPE
     }
     fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
-    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        _: &RowSet,
+        _: &ReadBuffers,
+        _: &mut LeafDecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         vortex_bail!("ShapeLeaf is never decoded")
     }
 }

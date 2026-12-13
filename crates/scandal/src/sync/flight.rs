@@ -1,4 +1,4 @@
-//! Waiter-refcounted `FlightTable` with explicit `FlightState` handling initiator-abort cleanly.
+//! Waiter-refcounted `FlightTable` with explicit `FlightState` handling abandonment cleanly.
 
 #[cfg(all(loom, feature = "loom"))]
 use loom::sync::Arc;
@@ -17,16 +17,16 @@ use std::sync::PoisonError;
 
 use hashbrown::HashMap;
 use rustc_hash::FxBuildHasher;
-use vortex_error::SharedVortexResult;
+use vortex_error::{SharedVortexResult, vortex_err};
 
 use super::waiter::{WaitQueue, Waiter};
 
 /// Explicit state machine of an in-flight or resolved shared computation (`R1`, `R20`).
 #[derive(Debug)]
 pub enum FlightState<V> {
-    /// Initiator is actively computing the value; `waiters` followers are subscribed.
+    /// Leader is actively computing the value; `waiters` followers are subscribed.
     InFlight { waiters: usize, queue: WaitQueue },
-    /// Initiator dropped its [`FlightLeader`] before completing; followers wake and promote.
+    /// The leader dropped before completion. Followers wake and can seek promotion.
     Abandoned { waiters: usize, queue: WaitQueue },
     /// Computation succeeded; cached inside the table until evicted or removed.
     Ready(V),
@@ -99,11 +99,11 @@ pub enum FlightAcquire<K: Eq + Hash + Clone, V: Clone> {
     Hit(V),
     /// Caller is elected leader and MUST compute + call [`FlightLeader::complete`] (or drop to abort).
     Leader(FlightLeader<K, V>),
-    /// Another worker is currently computing `key`; poll [`FlightTicket::poll`] after `Waiter` wakes.
-    Joined(FlightTicket<K, V>),
+    /// Poll the follower immediately and register a wake only on `Pending`.
+    Joined(FlightFollower<K, V>),
 }
 
-/// Outcome of polling an existing [`FlightTicket`].
+/// Outcome of polling an existing [`FlightFollower`].
 #[derive(Debug)]
 pub enum FlightPoll<K: Eq + Hash + Clone, V: Clone> {
     /// Computation resolved (success or shared error).
@@ -162,7 +162,7 @@ where
         self.len() == 0
     }
 
-    /// Acquires `key`: returns cached `Hit`, elects caller as `Leader`, or joins as a refcounted `FlightTicket`.
+    /// Acquires `key`: returns cached `Hit`, elects caller as `Leader`, or joins as a refcounted `FlightFollower`.
     pub fn acquire(&self, key: K) -> FlightAcquire<K, V> {
         let shard = self.shard_for(&key);
 
@@ -190,7 +190,7 @@ where
                     let _ = queue;
                     drop(state);
                     drop(map_guard);
-                    return FlightAcquire::Joined(FlightTicket {
+                    return FlightAcquire::Joined(FlightFollower {
                         shard: Arc::clone(shard),
                         slot: existing,
                         active: true,
@@ -312,7 +312,7 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightLeader<K, V> {
         &self.slot.key
     }
 
-    /// Returns `true` if neither cached retention nor any follower is waiting on this flight.
+    /// Number of followers still subscribed to this flight.
     #[must_use]
     pub fn waiter_count(&self) -> usize {
         let state = FlightTable::<K, V>::lock_slot(&self.slot.state);
@@ -408,25 +408,33 @@ impl<K: Eq + Hash + Clone, V: Clone> Drop for FlightLeader<K, V> {
 }
 
 /// RAII follower subscription to an in-flight computation in [`FlightTable`].
-pub struct FlightTicket<K: Eq + Hash + Clone, V: Clone> {
+pub struct FlightFollower<K: Eq + Hash + Clone, V: Clone> {
     shard: Arc<FlightShard<K, V>>,
     slot: Arc<FlightSlot<K, V>>,
     active: bool,
 }
 
-impl<K: Eq + Hash + Clone + fmt::Debug, V: Clone> fmt::Debug for FlightTicket<K, V> {
+impl<K: Eq + Hash + Clone + fmt::Debug, V: Clone> fmt::Debug for FlightFollower<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FlightTicket")
+        f.debug_struct("FlightFollower")
             .field("key", &self.slot.key)
             .field("active", &self.active)
             .finish()
     }
 }
 
-impl<K: Eq + Hash + Clone, V: Clone> FlightTicket<K, V> {
+impl<K: Eq + Hash + Clone, V: Clone> FlightFollower<K, V> {
     /// Polls the flight status: returns `Ready`, `Pending(Waiter)`, or `Promoted(FlightLeader)`
-    /// if the previous initiator aborted.
+    /// if the previous leader aborted. Only a pending follower can be polled again.
+    /// Polling a completed or promoted follower returns an error.
     pub fn poll(&mut self) -> FlightPoll<K, V> {
+        // Promotion transfers the right to this position. A later abandonment
+        // must never allow the former follower to consume a peer's position.
+        if !self.active {
+            return FlightPoll::Ready(Err(std::sync::Arc::new(vortex_err!(
+                "flight follower already resolved"
+            ))));
+        }
         let mut state = FlightTable::<K, V>::lock_slot(&self.slot.state);
         match &mut *state {
             FlightState::Ready(val) => {
@@ -461,7 +469,7 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightTicket<K, V> {
     }
 }
 
-impl<K: Eq + Hash + Clone, V: Clone> Drop for FlightTicket<K, V> {
+impl<K: Eq + Hash + Clone, V: Clone> Drop for FlightFollower<K, V> {
     fn drop(&mut self) {
         if !self.active {
             return;
@@ -492,7 +500,37 @@ mod tests {
 
     #[test]
     #[cfg(not(all(loom, feature = "loom")))]
-    fn initiator_abort_promotes_follower_and_never_hangs() {
+    fn a_promoted_follower_cannot_consume_the_next_followers_place() {
+        let table = FlightTable::<u64, u64>::new();
+        let FlightAcquire::Leader(leader) = table.acquire(1) else {
+            unreachable!()
+        };
+        let FlightAcquire::Joined(mut first) = table.acquire(1) else {
+            unreachable!()
+        };
+        let FlightAcquire::Joined(mut second) = table.acquire(1) else {
+            unreachable!()
+        };
+        drop(leader);
+        let FlightPoll::Promoted(replacement) = first.poll() else {
+            unreachable!()
+        };
+        drop(replacement);
+        assert!(matches!(first.poll(), FlightPoll::Ready(Err(_))));
+        let FlightPoll::Promoted(last) = second.poll() else {
+            unreachable!()
+        };
+        let FlightAcquire::Joined(mut observer) = table.acquire(1) else {
+            unreachable!()
+        };
+        assert_eq!(last.waiter_count(), 1);
+        last.complete(Ok(42));
+        assert!(matches!(observer.poll(), FlightPoll::Ready(Ok(42))));
+    }
+
+    #[test]
+    #[cfg(not(all(loom, feature = "loom")))]
+    fn leader_abort_promotes_follower_and_never_hangs() {
         let table: FlightTable<u64, u64> = FlightTable::new();
 
         let leader = match table.acquire(42) {
@@ -501,11 +539,11 @@ mod tests {
         };
 
         let mut follower1 = match table.acquire(42) {
-            FlightAcquire::Joined(ticket) => ticket,
+            FlightAcquire::Joined(follower) => follower,
             other => unreachable!("expected Joined, got {other:?}"),
         };
         let mut follower2 = match table.acquire(42) {
-            FlightAcquire::Joined(ticket) => ticket,
+            FlightAcquire::Joined(follower) => follower,
             other => unreachable!("expected Joined, got {other:?}"),
         };
 
@@ -515,7 +553,7 @@ mod tests {
         };
         assert!(!waiter1.has_advanced());
 
-        // Initiator aborts without completing!
+        // Leader aborts without completing!
         drop(leader);
         assert!(waiter1.has_advanced());
 
@@ -562,8 +600,8 @@ mod tests {
                         drop(leader);
                         None
                     }
-                    FlightAcquire::Joined(mut ticket) => loop {
-                        match ticket.poll() {
+                    FlightAcquire::Joined(mut follower) => loop {
+                        match follower.poll() {
                             FlightPoll::Ready(res) => return res.ok(),
                             FlightPoll::Promoted(leader) => {
                                 leader.complete(Ok(77));
@@ -581,8 +619,8 @@ mod tests {
                     leader.complete(Ok(77));
                     77
                 }
-                FlightAcquire::Joined(mut ticket) => loop {
-                    match ticket.poll() {
+                FlightAcquire::Joined(mut follower) => loop {
+                    match follower.poll() {
                         FlightPoll::Ready(Ok(v)) => return v,
                         FlightPoll::Ready(Err(_)) => return 0,
                         FlightPoll::Promoted(leader) => {

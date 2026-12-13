@@ -66,7 +66,7 @@ fn s0_tight_2mib_budget_16_workers_row_ordered_chaos() {
                     let range = delivery_row_start..(delivery_row_start + ROWS_PER_MORSEL);
                     let guard = ob.guard(range);
 
-                    // Every 5th morsel is 0-I/O pruned (drops SpanGuard directly -> Empty(range)).
+                    // Every 5th morsel is 0-I/O pruned (drops OrderedSpanCompletion directly -> Empty(range)).
                     if m % 5 == 0 {
                         drop(guard);
                         continue;

@@ -63,7 +63,7 @@ use scandal::operator::probe::{
     CompositeKey, KeySchema, RandomProbe, RandomProbeBatch, RandomProbeProgress, RandomProbeWave,
     RowAddress,
 };
-use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, Plan, RowSet};
+use scandal::plan::{ColMask, DeleteSource, FieldId, NodeIo, Plan, RowSet};
 use scandal_bench::open::{full_request, open_planned};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_vortex::VortexFormat;
@@ -276,7 +276,7 @@ fn open_plan(
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let mut fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scope, &mut io_sess);
+            let mut node_io = NodeIo::new(&scope, &mut io_sess);
             open_planned(
                 format,
                 &spec,
@@ -285,7 +285,7 @@ fn open_plan(
                         .with_requirements(requirements)
                         .with_hints(hints))
                 },
-                &mut io_cx,
+                &mut node_io,
             )
             .await
         });
@@ -359,7 +359,7 @@ impl DeleteSource for StaticDeleteRow {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> futures::future::BoxFuture<'_, VortexResult<RowSet>> {
         let d = surviving.intersect(&self.deleted);
         Box::pin(async move { Ok(d) })

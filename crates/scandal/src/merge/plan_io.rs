@@ -14,7 +14,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{
-    ColMask, EvalCx, FieldId, FieldMask, IoRequest, Plan, PreloadedDeletes, ReadBuffers, RowSet,
+    ColMask, FieldId, FieldMask, IoRequest, LeafDecodeContext, Plan, PreloadedDeletes, ReadBuffers,
+    RowSet,
 };
 
 /// `Plan` inspection, `IoRequest` collection, and direct leaf-chunk decoding for `Merge`.
@@ -277,7 +278,7 @@ impl MergePlanIo {
         }
         match plan {
             Plan::Leaf(leaf) => {
-                let mut cx = EvalCx::new(canonical_slots, col_cache);
+                let mut cx = LeafDecodeContext::new(canonical_slots, col_cache);
                 out_chunks.push(leaf.decode(rows, bufs, &mut cx)?);
                 Ok(())
             }

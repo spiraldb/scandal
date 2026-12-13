@@ -48,7 +48,7 @@ use scandal::plan::{
     ScalarCompareMode, and, col, compare_with_mode, eq, gt_eq, lit, lt,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
+    ByteRead, CoalesceConfig, ColMask, FieldId, IoIntent, IoLimits, IoRequest, IoScheduler, NodeIo,
     ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledMetrics, ThrottledObjectStore};
@@ -1451,7 +1451,7 @@ async fn run_single_scandal_parquet(
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
     let plan = {
-        let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
+        let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
         let morsel_target = if is_agg {
             None
         } else if matches!(mode, QueryMode::VectorTagLt { .. }) {
@@ -1465,7 +1465,7 @@ async fn run_single_scandal_parquet(
             Some(65_536)
         };
         let open_fut = async {
-            let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
+            let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
             let program = match &pre_program {
                 Some(program) => Arc::clone(program),
                 None => Arc::new(ScanProgram::compile(file.dtype(), None, proj_mask.clone())?),
@@ -1476,7 +1476,7 @@ async fn run_single_scandal_parquet(
                     ..LayoutHints::default()
                 })
                 .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-            file.expand(&request, &mut io_cx).await
+            file.expand(&request, &mut node_io).await
         };
         drive_open_future(
             open_fut,
@@ -2057,8 +2057,8 @@ async fn run_single_scandal_vortex(
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let mut open_fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scope, &mut io_sess);
-            let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
+            let mut node_io = NodeIo::new(&scope, &mut io_sess);
+            let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
             let program = match &pre_program {
                 Some(program) => Arc::clone(program),
                 None => Arc::new(ScanProgram::compile(node.dtype(), None, proj_mask.clone())?),
@@ -2070,7 +2070,7 @@ async fn run_single_scandal_vortex(
                     ..LayoutHints::default()
                 })
                 .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-            let plan = node.expand(&request, &mut io_cx).await?;
+            let plan = node.expand(&request, &mut node_io).await?;
             Ok::<_, vortex::error::VortexError>((node.footer().clone(), plan))
         });
         let (footer, plan) = loop {

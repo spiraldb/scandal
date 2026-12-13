@@ -5,7 +5,7 @@ use vortex_error::VortexResult;
 
 use crate::cache::CacheKey;
 use crate::compile::ScanProgram;
-use crate::io::{IoRequest, scheduler::ReadAhead};
+use crate::io::{IoRequest, scheduler::ReadAheadLease};
 use crate::plan::{
     ColMask, Field, FieldId, FieldMask, FieldMaskOps, LeafNode, Plan, ReadBuffers, RowSet,
 };
@@ -51,7 +51,7 @@ pub(crate) struct MorselExecution {
     /// `late_mat_morsels` once it reached row-level filter I/O scheduling.
     pub(crate) late_mat_recorded: bool,
     /// Drop outstanding optional interests with their last possible consumer.
-    pub(crate) read_ahead: Option<ReadAhead>,
+    pub(crate) read_ahead: Option<ReadAheadLease>,
     pub(crate) wave1_fused_filters: bool,
     pub(crate) wave1_fused_payload: bool,
     /// Optional Tier-2 result cache write metadata established at `start_morsel` on a cache miss.

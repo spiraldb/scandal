@@ -9,7 +9,7 @@ use vortex_error::{SharedVortexResult, vortex_err};
 use super::super::PendingNotifications;
 use crate::io::read_batch::unclaimed::Extent;
 use crate::io::types::{ByteRead, DispatchPriority, PhysicalReadResult};
-use crate::sync::Callbacks;
+use crate::sync::CallbackPanicGuard;
 
 use super::super::demand::{
     DemandEntry, DemandEntryState, DemandKey, FetchSubscriber, StripeDemand,
@@ -270,9 +270,9 @@ impl ReadFanout {
                 };
                 notifications.push(subscriber, delivery);
             }
-            let _ = Callbacks::invoke(|| drop(member));
+            let _ = CallbackPanicGuard::invoke(|| drop(member));
         }
-        let _ = Callbacks::invoke(|| drop(result));
+        let _ = CallbackPanicGuard::invoke(|| drop(result));
         notifications.drain(Some(scheduler));
         notifications
     }

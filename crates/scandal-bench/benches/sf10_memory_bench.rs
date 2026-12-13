@@ -53,7 +53,7 @@ use scandal::host::LocalFileDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
-use scandal::plan::{ColMask, FieldId, IoCx, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
+use scandal::plan::{ColMask, FieldId, NodeIo, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
 use scandal_bench::compat::PartitionStream;
 use scandal_bench::open::open_planned;
 use scandal_datafusion::{
@@ -1017,13 +1017,13 @@ async fn run_direct_segment_budget_suite(
                         .ok_or("lineitem file is not registered")?;
                     let scope = scheduler.scope();
                     let mut sess_io = scope.session();
-                    let mut io_cx = IoCx::new(&scope, &mut sess_io);
+                    let mut node_io = NodeIo::new(&scope, &mut sess_io);
                     let (_node, p) = drive_with_io_pump(
                         open_planned(
                             format.as_ref(),
                             &spec,
                             |_| Ok(open_request.clone()),
-                            &mut io_cx,
+                            &mut node_io,
                         ),
                         &pump,
                     )

@@ -8,14 +8,14 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{ByteBuffer, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
 
-use scandal::budget::{CacheTier, CachedPermit, PinnedKind};
+use scandal::budget::{CacheTier, PinnedKind, ResidentBytesPermit};
 use scandal::cache::{
     CacheLookupCandidate, CacheNamespace, CacheStoreCandidate, CacheWritePayload,
     CanonicalFingerprint, ScanKvCache,
 };
 use scandal::host::HostIoDriver;
 use scandal::io::{
-    ByteRead, IoScheduler, ObjectIdentity, PhysicalRead, PhysicalReadResult, ReadExpansion,
+    ByteRead, ExtraReadBytesPermit, IoScheduler, ObjectIdentity, PhysicalRead, PhysicalReadResult,
 };
 
 use super::RuntimeBlockCache;
@@ -91,8 +91,8 @@ impl Fill {
 }
 
 struct Expansion<'a> {
-    _window: ReadExpansion<'a>,
-    grant: CachedPermit,
+    _window: ExtraReadBytesPermit<'a>,
+    grant: ResidentBytesPermit,
     block: u64,
 }
 

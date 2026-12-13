@@ -12,8 +12,8 @@ use scandal::format::ExpansionRequest;
 use scandal::format::LayoutDemand;
 use scandal::io::{FetchPriority, IoIntent, IoRequest};
 use scandal::plan::{
-    FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, PartitionRowIndex, PartitionSource, Plan,
-    ReadPreview, RowRestriction, RowSet,
+    FieldId, LazyLayout, LazyNode, MetadataRequest, NodeIo, PartitionRowIndex, PartitionSource,
+    Plan, ReadPreview, RowRestriction, RowSet,
 };
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -366,7 +366,7 @@ impl LazyNode for PendingPages {
     fn expand<'a>(
         &'a self,
         _request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let indexed = self

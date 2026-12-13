@@ -10,7 +10,7 @@ use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
 use scandal::operator::probe::{MatchMode, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{ColMask, IoCx, Plan};
+use scandal::plan::{ColMask, NodeIo, Plan};
 use vortex_array::ExecutionCtx;
 
 use super::{ProbeBuild, slice_and_rebase_spans};
@@ -64,7 +64,7 @@ impl ProbeBuild {
         let scope = host.scope();
         let pump = &host.pump;
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         // One file at a time: each reads only its key's page indexes.
         // File-local probes do not need table offsets. Rebase table
         // summaries only when the snapshot establishes those offsets.

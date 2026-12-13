@@ -22,7 +22,7 @@ use super::IndexProbeCounters;
 use crate::compile::program::{PartialMergeOrder, ResidualConjuncts};
 use crate::compile::{CompiledConjunct, ScanProgram};
 use crate::format::LayoutDemand;
-use crate::plan::{AggRequest, DeleteSource, FieldId, IoCx, LazyNode};
+use crate::plan::{AggRequest, DeleteSource, FieldId, LazyNode, NodeIo};
 
 pub use host::ScanRequest;
 
@@ -275,7 +275,7 @@ impl ExpansionRequest {
         &self,
         deletes: Arc<dyn DeleteSource>,
         row_count: u64,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Self> {
         if self.request.deletes.is_some() {
             vortex_bail!(

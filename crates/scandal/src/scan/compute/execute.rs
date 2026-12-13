@@ -30,7 +30,7 @@ use super::{
 };
 
 impl ReadyCompute {
-    /// Produce the local [`ComputeOutput`]. The issuing ticket turns it into
+    /// Produce the local [`ComputeOutput`]. The issuer wraps it in
     /// a [`super::ComputeResult`] for [`crate::scan::ScanWorker::complete`].
     pub(super) fn execute(self) -> VortexResult<ComputeOutput> {
         let session = match &self.task {

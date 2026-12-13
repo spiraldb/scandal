@@ -21,9 +21,9 @@ use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnRef, AggregateFnVTableExt, EvalCx, FieldId, FieldMask, FieldMaskOps,
-    FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
-    ZoneSelection, ZoneSource,
+    AggRequest, AggregateFnRef, AggregateFnVTableExt, FieldId, FieldMask, FieldMaskOps, FieldTable,
+    LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
+    ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 #[derive(Debug)]
@@ -70,7 +70,12 @@ impl LeafNode for Column {
             .extend(rows.to_runs_vec().into_iter().flatten());
     }
 
-    fn decode(&self, rows: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        rows: &RowSet,
+        _: &ReadBuffers,
+        _: &mut LeafDecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         self.decoded
             .lock()
             .extend(rows.to_runs_vec().into_iter().flatten());
@@ -130,7 +135,7 @@ impl ZoneSource for Facts {
         &'a self,
         requests: &'a [AggRequest],
         zones: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
             let mut columns = Vec::new();
@@ -435,7 +440,7 @@ impl ZoneSource for PairSums {
         &'a self,
         request: &'a AggRequest,
         zones: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             zones

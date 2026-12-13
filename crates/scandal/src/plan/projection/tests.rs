@@ -17,7 +17,7 @@ use super::FieldMaskOps;
 use crate::compile::ScanProgram;
 use crate::io::IoRequest;
 use crate::morsel::ConjunctEwmaTable;
-use crate::plan::{EvalCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
+use crate::plan::{LeafDecodeContext, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
 use crate::scan::Morsel;
 use crate::scan::compute::{
     ComputeBindings, ComputeSnapshot, MorselExecution, decode_plan_with_masks, resolve_ready_lists,
@@ -38,7 +38,12 @@ impl LeafNode for Packed {
 
     fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
 
-    fn decode(&self, rows: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        rows: &RowSet,
+        _: &ReadBuffers,
+        _: &mut LeafDecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         assert_eq!(rows.len(), self.row_count());
         Ok(self.0.clone())
     }

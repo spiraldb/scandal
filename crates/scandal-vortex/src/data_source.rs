@@ -19,7 +19,7 @@ use scandal::budget::SegmentBudget;
 use scandal::host::VortexReadAtDriver;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, ScanParticipant};
+use scandal::operator::scan::{Scan, ScanLease, ScanOrder};
 use scandal::plan::Emit;
 use vortex_array::dtype::{DType, FieldPath};
 use vortex_array::stats::{Precision, StatsSet};
@@ -238,7 +238,7 @@ impl ScandalDataSource {
                 .map(|index| {
                     let p: PartitionRef = Box::new(SharedScanPartition {
                         index,
-                        participant: scan.participate(),
+                        resume_lease: scan.acquire_lease(),
                         io_poller: Arc::clone(&io_poller),
                         dtype: output_dtype.clone(),
                         row_count: if index == 0 {
@@ -349,7 +349,7 @@ impl DataSourceScan for ScandalDataSourceScan {
 
 struct SharedScanPartition {
     index: usize,
-    participant: ScanParticipant,
+    resume_lease: ScanLease,
     io_poller: Arc<SharedIoPump>,
     dtype: DType,
     row_count: Precision<u64>,
@@ -374,8 +374,8 @@ impl Partition for SharedScanPartition {
     }
 
     fn execute(self: Box<Self>) -> VortexResult<SendableArrayStream> {
-        Ok(Box::pin(ScanArrayStream::from_participant(
-            self.participant,
+        Ok(Box::pin(ScanArrayStream::from_lease(
+            self.resume_lease,
             self.io_poller,
             self.dtype,
         )))

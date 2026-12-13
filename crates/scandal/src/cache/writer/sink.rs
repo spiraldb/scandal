@@ -13,17 +13,17 @@ pub(super) struct Pending {
     pub(super) bytes: ByteBuffer,
     pub(super) ttl_secs: Option<u64>,
     pub(super) priority: u8,
-    _permit: WritePermit,
+    _permit: CacheWritePermit,
 }
 
 /// The weak reference lets a queued job own credit without owning the
 /// sink. Only a live sink can admit work against returned credit.
-struct WritePermit {
+struct CacheWritePermit {
     queue: Weak<Mutex<Queue>>,
     weight: usize,
 }
 
-impl WritePermit {
+impl CacheWritePermit {
     fn resize(&mut self, bytes: usize) -> bool {
         let weight = bytes.max(1);
         if weight == self.weight {
@@ -42,7 +42,7 @@ impl WritePermit {
         true
     }
 }
-impl Drop for WritePermit {
+impl Drop for CacheWritePermit {
     fn drop(&mut self) {
         if let Some(queue) = self.queue.upgrade() {
             let mut queue = queue.lock();
@@ -146,7 +146,7 @@ impl CacheWriteSink {
             }
             queue.jobs += 1;
             queue.bytes += weight;
-            WritePermit {
+            CacheWritePermit {
                 queue: Arc::downgrade(&self.queue),
                 weight,
             }

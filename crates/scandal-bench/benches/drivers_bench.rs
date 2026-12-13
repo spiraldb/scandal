@@ -55,7 +55,7 @@ use scandal::plan::{col, gt_eq, lit};
 use scandal::split::SplitterProgress;
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, DeleteSource, DuplicateKeyPolicy, FetchPriority, FieldId,
-    IoCx, IoIntent, IoLimits, IoRequest, IoScheduler, KeyMergeResult, LoserTree, ObjectId,
+    IoIntent, IoLimits, IoRequest, IoScheduler, KeyMergeResult, LoserTree, NodeIo, ObjectId,
     ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::open::full_request;
@@ -582,8 +582,8 @@ async fn bench_sorted_probe_vortex(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scope, &mut sess);
-                open_vortex_plan(&spec, session, Some(8_192), &mut io_cx).await
+                let mut node_io = NodeIo::new(&scope, &mut sess);
+                open_vortex_plan(&spec, session, Some(8_192), &mut node_io).await
             });
             let (footer, plan) = drive_vortex_open_loop(
                 open_fut.as_mut(),
@@ -601,7 +601,7 @@ async fn bench_sorted_probe_vortex(
                 FieldId(0),
                 obj_id,
                 session,
-                &mut IoCx::new(&scope, &mut z_sess),
+                &mut NodeIo::new(&scope, &mut z_sess),
             )? {
                 let handle = loop {
                     match pending_zone_read.batch.poll() {
@@ -740,8 +740,8 @@ async fn bench_sorted_probe_parquet(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let meta_fut = async {
-                let mut io_cx = IoCx::new(&scope, &mut sess);
-                let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
+                let mut node_io = NodeIo::new(&scope, &mut sess);
+                let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
                 let spans = ParquetStatsExtractor::extract_sorted_probe_spans_for_row_groups::<i64>(
                     file.metadata(),
                     file.schema_map(),
@@ -763,7 +763,7 @@ async fn bench_sorted_probe_parquet(
                             ..LayoutRequirements::default()
                         })
                         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-                let plan = file.expand(&expansion, &mut io_cx).await?;
+                let plan = file.expand(&expansion, &mut node_io).await?;
                 Ok::<_, vortex::error::VortexError>((plan, spans))
             };
             drive_generic_io_future(
@@ -1042,8 +1042,8 @@ async fn bench_full_scan_vortex(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scope, &mut sess);
-                open_vortex_plan(&spec, session, None, &mut io_cx).await
+                let mut node_io = NodeIo::new(&scope, &mut sess);
+                open_vortex_plan(&spec, session, None, &mut node_io).await
             });
             let (footer, plan) = drive_vortex_open_loop(
                 fut.as_mut(),
@@ -1140,8 +1140,8 @@ async fn bench_full_scan_parquet(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let fut = async {
-                let mut io_cx = IoCx::new(&scope, &mut sess);
-                let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
+                let mut node_io = NodeIo::new(&scope, &mut sess);
+                let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
                 let expansion =
                     ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
                         .with_hints(LayoutHints {
@@ -1149,7 +1149,7 @@ async fn bench_full_scan_parquet(
                             ..LayoutHints::default()
                         })
                         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-                file.expand(&expansion, &mut io_cx).await
+                file.expand(&expansion, &mut node_io).await
             };
             drive_generic_io_future(
                 fut,
@@ -1694,8 +1694,8 @@ async fn bench_scandal_merge(
                 let vx_s = session.clone();
                 let scope_r = &open_scope;
                 open_futs.push(Box::pin(async move {
-                    let mut io_cx = IoCx::new(scope_r, sess_i);
-                    VortexRun::open(spec, vx_s, Some(ZONE_LEN as u64), &mut io_cx).await
+                    let mut node_io = NodeIo::new(scope_r, sess_i);
+                    VortexRun::open(spec, vx_s, Some(ZONE_LEN as u64), &mut node_io).await
                 }));
             }
 
@@ -1868,7 +1868,7 @@ impl DeleteSource for LazyObjectPuffinDvSource {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> futures::future::BoxFuture<'a, vortex::error::VortexResult<RowSet>> {
         self.fetch_calls.fetch_add(1, Ordering::SeqCst);
         self.bytes_read
@@ -2088,8 +2088,8 @@ async fn bench_puffin_dv_vortex_nvme(
 
             let mut vx_sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scope, &mut vx_sess);
-                open_vortex_plan(&vx_spec, session, None, &mut io_cx).await
+                let mut node_io = NodeIo::new(&scope, &mut vx_sess);
+                open_vortex_plan(&vx_spec, session, None, &mut node_io).await
             });
 
             let mut footer_plan = None;
@@ -2622,7 +2622,7 @@ async fn open_vortex_plan(
     spec: &ObjectSpec,
     session: &VortexSession,
     target_morsel_rows: Option<u64>,
-    io: &mut IoCx<'_>,
+    io: &mut NodeIo<'_>,
 ) -> vortex::error::VortexResult<(vortex_file::Footer, Arc<Plan>)> {
     let node = VortexFileNode::open(spec, session.clone(), io).await?;
     let request = full_request(node.dtype())?

@@ -35,8 +35,8 @@ use scandal::cache::PlanCacheIdentity;
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadBatchBuilder};
 use scandal::kernel::{CompressedProbe, NullsOrder, SortOrder, SortedNullSpan, ZoneGallop};
 use scandal::plan::{
-    ColMask, EvalCx, FieldId, FieldTable, KeySlice, LeafNode, Plan, ReadBuffers, ReadPreview,
-    RowSet, SeekGranularity, ShareId,
+    ColMask, FieldId, FieldTable, KeySlice, LeafDecodeContext, LeafNode, Plan, ReadBuffers,
+    ReadPreview, RowSet, SeekGranularity, ShareId,
 };
 
 use super::metadata::{ParquetRangeSlicer, ParquetSchemaMap, arrow_field_to_vortex_dtype, pq_err};
@@ -290,7 +290,7 @@ impl LeafNode for ParquetColumnChunk {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let needed = self.planned_ranges(rows)?;
         let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
@@ -728,7 +728,7 @@ impl LeafNode for ParquetDictValuesLeaf {
         &self,
         _rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut EvalCx<'_>,
+        cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if let Some(cached) = self.cached_values.get() {
             let _ = cx
@@ -872,7 +872,7 @@ impl LeafNode for ParquetDictCodesLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let needed = self.planned_ranges(rows)?;
         let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;

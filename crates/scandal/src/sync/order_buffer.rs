@@ -1,4 +1,4 @@
-//! Interval `OrderBuffer`, `ByteWeighted`, RAII `SpanGuard`, and contiguous `RowLimit` (`R2`, `R20`, `S0`).
+//! Interval `OrderBuffer`, `ByteWeighted`, RAII `OrderedSpanCompletion`, and contiguous `RowLimit` (`R2`, `R20`, `S0`).
 
 #[cfg(all(loom, feature = "loom"))]
 use loom::sync::Arc;
@@ -129,7 +129,7 @@ impl_scalar_byte_weighted!(
 /// Delivery entry committed for a contiguous logical row span `Range<u64>`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OrderedSpan<T> {
-    /// Span pruned in 0 I/O, skipped after `LIMIT`, or aborted via RAII [`SpanGuard::drop`].
+    /// Span pruned in 0 I/O, skipped after `LIMIT`, or aborted via RAII [`OrderedSpanCompletion::drop`].
     Empty(Range<u64>),
     /// Materialized batch covering `delivery_row_range` with `emitted_rows` surviving post-filter rows.
     Batch {
@@ -215,7 +215,7 @@ impl RowLimit {
     }
 
     /// Advisory upper ordinal cutoff: any span with `delivery_row_range.start >= delivery_cutoff_row_hint()` is
-    /// guaranteed never to be needed by `RowOrdered` output and can immediately drop its `SpanGuard`.
+    /// guaranteed never to be needed by `RowOrdered` output and can immediately drop its `OrderedSpanCompletion`.
     #[must_use]
     pub fn delivery_cutoff_row_hint(&self) -> u64 {
         self.delivery_cutoff_row_hint.load(Ordering::Acquire)
@@ -473,9 +473,12 @@ impl<T: ByteWeighted> OrderBuffer<T> {
         }
     }
 
-    /// Attempts to acquire a [`SpanGuard`] for `delivery_row_range`, gating non-Pioneer spans behind
+    /// Attempts to acquire a [`OrderedSpanCompletion`] for `delivery_row_range`, gating non-Pioneer spans behind
     /// `reorder_ceiling_bytes` while always admitting the Pioneer (`delivery_row_range.start <= next_delivery_row`).
-    pub fn try_guard(&self, delivery_row_range: Range<u64>) -> Result<SpanGuard<T>, Waiter> {
+    pub fn try_guard(
+        &self,
+        delivery_row_range: Range<u64>,
+    ) -> Result<OrderedSpanCompletion<T>, Waiter> {
         self.try_admit(delivery_row_range.start)?;
         Ok(self.guard(delivery_row_range))
     }
@@ -500,15 +503,15 @@ impl<T: ByteWeighted> OrderBuffer<T> {
         self.cancel();
     }
 
-    /// Issues an RAII [`SpanGuard`] owning `delivery_row_range`.
+    /// Issues an RAII [`OrderedSpanCompletion`] owning `delivery_row_range`.
     ///
-    /// If dropped without calling [`SpanGuard::emit_batch`] or [`SpanGuard::split_off`], the guard
-    /// automatically commits `OrderedSpan::Empty(delivery_row_range)` so `RowOrdered` never deadlocks (`R2`, `R20`).
+    /// Dropping the completion commits any remaining interval as empty so
+    /// `RowOrdered` can advance even on early exit (`R2`, `R20`).
     #[must_use]
-    pub fn guard(&self, delivery_row_range: Range<u64>) -> SpanGuard<T> {
-        SpanGuard {
-            inner: Arc::clone(&self.inner),
-            state: SpanGuardState::Active(delivery_row_range),
+    pub fn guard(&self, delivery_row_range: Range<u64>) -> OrderedSpanCompletion<T> {
+        OrderedSpanCompletion {
+            order_buffer: Arc::clone(&self.inner),
+            state: OrderedSpanState::Active(delivery_row_range),
         }
     }
 
@@ -772,53 +775,53 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     }
 }
 
-/// Explicit state enum for [`SpanGuard`] (`AGENTS.md` #3 — zero loose `bool` + `Option` combos).
+/// Explicit state enum for [`OrderedSpanCompletion`] (`AGENTS.md` #3 — zero loose `bool` + `Option` combos).
 #[derive(Debug)]
-enum SpanGuardState {
+enum OrderedSpanState {
     Active(Range<u64>),
     Committed,
 }
 
-/// RAII ownership guard over a logical row interval `Range<u64>` in [`OrderBuffer`].
+/// Obligation to retire a logical row interval in [`OrderBuffer`].
 ///
 /// Supports bisection (`split_off`), sub-morsel emission (`advance_batch`), terminal batch
 /// emission (`emit_batch`), and automatic `Empty(Range<u64>)` tombstone emission on prune,
 /// error unwind, or worker drop (`R2`, `R20`).
-pub struct SpanGuard<T: ByteWeighted> {
-    inner: Arc<OrderBufferInner<T>>,
-    state: SpanGuardState,
+pub struct OrderedSpanCompletion<T: ByteWeighted> {
+    order_buffer: Arc<OrderBufferInner<T>>,
+    state: OrderedSpanState,
 }
 
-impl<T: ByteWeighted> fmt::Debug for SpanGuard<T> {
+impl<T: ByteWeighted> fmt::Debug for OrderedSpanCompletion<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SpanGuard")
+        f.debug_struct("OrderedSpanCompletion")
             .field("state", &self.state)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: ByteWeighted> SpanGuard<T> {
-    /// Returns the remaining uncommitted logical row range owned by this guard.
+impl<T: ByteWeighted> OrderedSpanCompletion<T> {
+    /// Returns the remaining uncommitted logical row range.
     #[must_use]
     pub fn delivery_row_range(&self) -> Range<u64> {
         match &self.state {
-            SpanGuardState::Active(r) => r.clone(),
-            SpanGuardState::Committed => 0..0,
+            OrderedSpanState::Active(r) => r.clone(),
+            OrderedSpanState::Committed => 0..0,
         }
     }
 
-    /// Splits `[mid..end)` off into a sibling `SpanGuard` (e.g., on `Cursor::try_bisect` steal),
+    /// Splits `[mid..end)` off into a sibling `OrderedSpanCompletion` (e.g., on `Cursor::try_bisect` steal),
     /// shrinking `self` to `[start..mid)`. Returns `None` if `mid` is not strictly inside `self.delivery_row_range()`.
     pub fn split_off(&mut self, mid: u64) -> Option<Self> {
         match &mut self.state {
-            SpanGuardState::Active(delivery_row_range)
+            OrderedSpanState::Active(delivery_row_range)
                 if mid > delivery_row_range.start && mid < delivery_row_range.end =>
             {
                 let tail = mid..delivery_row_range.end;
                 delivery_row_range.end = mid;
                 Some(Self {
-                    inner: Arc::clone(&self.inner),
-                    state: SpanGuardState::Active(tail),
+                    order_buffer: Arc::clone(&self.order_buffer),
+                    state: OrderedSpanState::Active(tail),
                 })
             }
             _ => None,
@@ -841,12 +844,12 @@ impl<T: ByteWeighted> SpanGuard<T> {
         byte_weight: usize,
     ) {
         let sub_range = match &mut self.state {
-            SpanGuardState::Active(delivery_row_range)
+            OrderedSpanState::Active(delivery_row_range)
                 if sub_end > delivery_row_range.start && sub_end <= delivery_row_range.end =>
             {
                 let emitted_range = delivery_row_range.start..sub_end;
                 if sub_end == delivery_row_range.end {
-                    self.state = SpanGuardState::Committed;
+                    self.state = OrderedSpanState::Committed;
                 } else {
                     delivery_row_range.start = sub_end;
                 }
@@ -856,7 +859,7 @@ impl<T: ByteWeighted> SpanGuard<T> {
         };
         let actual_weight = payload.byte_weight().max(byte_weight);
         OrderBuffer::commit_span(
-            &self.inner,
+            &self.order_buffer,
             OrderedSpan::Batch {
                 delivery_row_range: sub_range,
                 emitted_rows,
@@ -876,13 +879,13 @@ impl<T: ByteWeighted> SpanGuard<T> {
     /// Emits a batch covering the entire remaining `Range<u64>` owned by this guard (computing byte
     /// weight automatically via `payload.byte_weight().max(byte_weight)`).
     pub fn emit_batch(mut self, emitted_rows: u64, payload: T, byte_weight: usize) {
-        let delivery_row_range = match mem::replace(&mut self.state, SpanGuardState::Committed) {
-            SpanGuardState::Active(r) => r,
-            SpanGuardState::Committed => return,
+        let delivery_row_range = match mem::replace(&mut self.state, OrderedSpanState::Committed) {
+            OrderedSpanState::Active(r) => r,
+            OrderedSpanState::Committed => return,
         };
         let actual_weight = payload.byte_weight().max(byte_weight);
         OrderBuffer::commit_span(
-            &self.inner,
+            &self.order_buffer,
             OrderedSpan::Batch {
                 delivery_row_range,
                 emitted_rows,
@@ -895,20 +898,28 @@ impl<T: ByteWeighted> SpanGuard<T> {
 
     /// Explicitly marks the remaining range as `Empty(Range<u64>)` (equivalent to dropping the guard).
     pub fn emit_empty(mut self) {
-        if let SpanGuardState::Active(delivery_row_range) =
-            mem::replace(&mut self.state, SpanGuardState::Committed)
+        if let OrderedSpanState::Active(delivery_row_range) =
+            mem::replace(&mut self.state, OrderedSpanState::Committed)
         {
-            OrderBuffer::commit_span(&self.inner, OrderedSpan::Empty(delivery_row_range), 0);
+            OrderBuffer::commit_span(
+                &self.order_buffer,
+                OrderedSpan::Empty(delivery_row_range),
+                0,
+            );
         }
     }
 }
 
-impl<T: ByteWeighted> Drop for SpanGuard<T> {
+impl<T: ByteWeighted> Drop for OrderedSpanCompletion<T> {
     fn drop(&mut self) {
-        if let SpanGuardState::Active(delivery_row_range) =
-            mem::replace(&mut self.state, SpanGuardState::Committed)
+        if let OrderedSpanState::Active(delivery_row_range) =
+            mem::replace(&mut self.state, OrderedSpanState::Committed)
         {
-            OrderBuffer::commit_span(&self.inner, OrderedSpan::Empty(delivery_row_range), 0);
+            OrderBuffer::commit_span(
+                &self.order_buffer,
+                OrderedSpan::Empty(delivery_row_range),
+                0,
+            );
         }
     }
 }
@@ -984,7 +995,7 @@ mod tests {
         g2.emit_batch(15, "mid2", 512);
         assert!(matches!(buf.pop_next(), OrderedStep::Blocked(_)));
 
-        // g0 (0..200) is pruned in 0 I/O and simply dropped -> RAII SpanGuard emits Empty(0..200)!
+        // g0 (0..200) is pruned in 0 I/O and simply dropped -> RAII OrderedSpanCompletion emits Empty(0..200)!
         drop(g0);
 
         // Now [0..200) Empty + [200..400) (20 rows) + [400..700) (15 rows >= remaining 5) unlocks!

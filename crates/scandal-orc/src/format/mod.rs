@@ -17,7 +17,7 @@ use futures::future::BoxFuture;
 use scandal::format::ExpandedFile;
 use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::{AggRequest, IoCx, MetadataRequest, ValueBound};
+use scandal::plan::{AggRequest, MetadataRequest, NodeIo, ValueBound};
 use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
@@ -43,7 +43,7 @@ impl FileFormat for OrcFormat {
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
             let file = OrcFile::open(object, io).await?;
@@ -69,7 +69,7 @@ pub struct OrcFile {
 impl OrcFile {
     /// Reads the `PostScript`, `StripeFooter` and `IndexStreams` of the file `object`,
     /// registering it on `io`'s scheduler, in two round trips.
-    pub async fn open(object: &ObjectSpec, io: &mut IoCx<'_>) -> VortexResult<Self> {
+    pub async fn open(object: &ObjectSpec, io: &mut NodeIo<'_>) -> VortexResult<Self> {
         let spec = object.clone();
         let object = io.bind_object(&spec)?;
         let StripeMetadata {
@@ -142,7 +142,7 @@ impl LazyNode for OrcFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
         let planned = self.plan_for(request, io);
         async move { Ok(planned.await?.into_plan(request)) }.boxed()
@@ -154,7 +154,7 @@ impl OrcFile {
     fn plan_for<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<ExpandedFile>> {
         // Stripes are not placed in file rows when planned, so outside deletes cannot be sliced.
         if request.deletes().is_some() {

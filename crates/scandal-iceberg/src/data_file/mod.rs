@@ -18,7 +18,7 @@ use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
 use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::{AggRequest, FieldId, IoCx, MetadataRequest, Plan, RowSet, ValueBound};
+use scandal::plan::{AggRequest, FieldId, MetadataRequest, NodeIo, Plan, RowSet, ValueBound};
 use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -106,7 +106,7 @@ impl IcebergDataFile {
     }
 
     /// The inner file's node, opening it through `io` on first use.
-    async fn inner(&self, io: &mut IoCx<'_>) -> VortexResult<&Arc<dyn LazyNode>> {
+    async fn inner(&self, io: &mut NodeIo<'_>) -> VortexResult<&Arc<dyn LazyNode>> {
         // Cached metadata can outlive the host which opened it.
         io.bind_object(&self.object)?;
         if let Some(inner) = self.inner.get() {
@@ -142,7 +142,7 @@ impl IcebergDataFile {
         &self,
         deletes: &IcebergDeletes,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let inner = Arc::clone(self.inner(io).await?);
         let request = request
@@ -157,7 +157,11 @@ impl IcebergDataFile {
 
     /// Whether the manifest's bounds prove the request's open-time conjuncts false for every
     /// row: then the file costs no reads, neither its footer nor its deletes.
-    pub(crate) fn pruned_by_manifest(&self, request: &ExpansionRequest, io: &mut IoCx<'_>) -> bool {
+    pub(crate) fn pruned_by_manifest(
+        &self,
+        request: &ExpansionRequest,
+        io: &mut NodeIo<'_>,
+    ) -> bool {
         if !request.allows_open_pruning() || !self.bounds.prunes(request.open_conjuncts(), io) {
             return false;
         }
@@ -245,7 +249,7 @@ impl LazyNode for IcebergDataFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move {
             if self.pruned_by_manifest(request, io) {

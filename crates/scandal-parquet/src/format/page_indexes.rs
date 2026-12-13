@@ -9,7 +9,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::format::ExpansionRequest;
 use scandal::io::{ObjectId, ObjectSpec};
-use scandal::plan::{FieldId, IoCx};
+use scandal::plan::{FieldId, NodeIo};
 use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
@@ -52,7 +52,7 @@ impl ParquetFile {
         preloaded: Option<&Arc<ParquetMetaData>>,
         request: &ExpansionRequest,
         session: VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Self> {
         let object = io
             .scheduler()
@@ -97,7 +97,7 @@ impl ParquetFile {
     pub async fn open(
         object: &ObjectSpec,
         session: VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Self> {
         Self::open_with_column_page_indexes(object, &[], session, io).await
     }
@@ -109,7 +109,7 @@ impl ParquetFile {
         object: &ObjectSpec,
         cols: &[FieldId],
         session: VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Self> {
         let spec = object.clone();
         let object = io.bind_object(&spec)?;
@@ -161,7 +161,7 @@ impl ParquetFile {
     pub async fn open_with_page_indexes(
         object: &ObjectSpec,
         session: VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Self> {
         let spec = object.clone();
         let object = io.bind_object(&spec)?;
@@ -214,7 +214,7 @@ impl ParquetFile {
         object: ObjectId,
         request: &ExpansionRequest,
         row_groups: &[usize],
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<PageIndexed> {
         let opened = || PageIndexed {
             metadata: Arc::clone(&self.metadata),
@@ -352,7 +352,7 @@ impl PageRefinement {
         metadata: &Arc<ParquetMetaData>,
         schema: &ParquetSchemaMap,
         row_groups: &[usize],
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<PageIndexed> {
         let metadata = ChunkIndexes {
             row_groups,

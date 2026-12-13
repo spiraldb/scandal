@@ -5,7 +5,7 @@ use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::vortex_err;
 
 use crate::budget::SegmentBudget;
-use crate::io::scheduler::ReadAhead;
+use crate::io::scheduler::ReadAheadLease;
 use crate::io::{
     ByteRead, DeviceId, DispatchPriority, FetchPriority, IoIntent, IoLimits, IoRequest,
     IoScheduler, MemoryPlacement, ObjectSpec, PhysicalReadResult, ReadHint, ReadTarget,
@@ -95,7 +95,7 @@ fn optional_neighbor_failure_isolates_the_required_read_once() {
         let payload = IoRequest::new(target(8), IoIntent::Fetch(FetchPriority::Normal));
         let fetch = IoIntent::Fetch(FetchPriority::Pioneer);
         let first = session.submit(target(0), fetch);
-        let ahead = ReadAhead::stage(&io, &mut session, &[payload]);
+        let ahead = ReadAheadLease::stage(&io, &mut session, &[payload]);
         scope.flush(&mut session);
         let mut reads = Vec::new();
         assert_eq!(take(&mut reads), 1);
@@ -111,7 +111,7 @@ fn optional_neighbor_failure_isolates_the_required_read_once() {
         assert_eq!(session.poll_completions(&mut done), 0);
 
         // Neither a new hint nor an alignment upgrade can enlarge the retry.
-        let next_ahead = ReadAhead::stage(&io, &mut session, &[payload]);
+        let next_ahead = ReadAheadLease::stage(&io, &mut session, &[payload]);
         let second = session.submit(target(0).with_alignment(Alignment::of::<u64>()), fetch);
         scope.flush(&mut session);
         assert_eq!(take(&mut reads), 1);
@@ -188,8 +188,8 @@ fn matching_request_numbers_on_two_sessions_are_distinct_interests() {
         ReadTarget::new(object, ByteRead::range(8, 16)),
         IoIntent::Fetch(FetchPriority::Normal),
     );
-    let first = ReadAhead::stage(&io, &mut left, &[payload]);
-    let second = ReadAhead::stage(&io, &mut right, &[payload]);
+    let first = ReadAheadLease::stage(&io, &mut left, &[payload]);
+    let second = ReadAheadLease::stage(&io, &mut right, &[payload]);
     scope.flush(&mut left);
     scope.flush(&mut right);
     drop(first);
@@ -215,8 +215,8 @@ fn only_active_owners_keep_a_prefetch_alive() {
     };
     let mut reads = Vec::new();
     let _ = session.submit(payload(0).target, IoIntent::Hint(ReadHint::Announce));
-    let first = ReadAhead::stage(&io, &mut session, &[payload(0)]);
-    let second = ReadAhead::stage(&io, &mut session, &[payload(0)]);
+    let first = ReadAheadLease::stage(&io, &mut session, &[payload(0)]);
+    let second = ReadAheadLease::stage(&io, &mut session, &[payload(0)]);
     scope.flush(&mut session);
     assert_eq!(io.take_reads(1, &mut reads), 1);
     drop(first);
@@ -227,7 +227,7 @@ fn only_active_owners_keep_a_prefetch_alive() {
 
     // A gap between two hints must not convert a lease into a scan-wide
     // slab owner. Verify release while the parent scope remains live.
-    let pair = ReadAhead::stage(&io, &mut session, &[payload(16), payload(26)]);
+    let pair = ReadAheadLease::stage(&io, &mut session, &[payload(16), payload(26)]);
     scope.flush(&mut session);
     assert_eq!(io.take_reads(2, &mut reads), 1);
     let transfer = &reads[1];
@@ -292,7 +292,7 @@ fn an_optional_prefix_cannot_weaken_a_device_slice() {
             IoIntent::Hint(ReadHint::Prefetch),
         )
         .with_placement(device);
-        let _ahead = ReadAhead::stage(&io, &mut session, &[prefix]);
+        let _ahead = ReadAheadLease::stage(&io, &mut session, &[prefix]);
         scope.flush(&mut session);
         let mut reads = Vec::new();
         assert_eq!(io.take_reads(1, &mut reads), 1);

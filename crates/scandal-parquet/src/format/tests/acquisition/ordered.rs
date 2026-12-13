@@ -12,7 +12,7 @@ use scandal::format::{LayoutRequirements, OrderedScanRequirement};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
-use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, bound};
+use scandal::plan::{ColMask, FieldId, LazyNode, NodeIo, Plan, bound};
 use vortex_error::{VortexResult, vortex_err};
 
 use super::{Trace, cold_file};
@@ -51,7 +51,7 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
         let (scheduler, object, mut file) = cold_file(&bytes, ObjectLatencyProfile::in_memory())?;
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         if resident {
             let spec = scheduler
                 .object_spec(object)

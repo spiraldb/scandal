@@ -674,7 +674,7 @@ fn large_head_read_is_not_starved_under_continuous_small_reads() {
     let mut phys = Vec::new();
     let n = sched.take_reads(32, &mut phys);
     // 1 initial 4KiB read + at most MAX_HEAD_BYPASSES (8) small reads = 9.
-    assert_eq!(n, 1 + super::seeds::Seeds::MAX_HEAD_BYPASSES);
+    assert_eq!(n, 1 + super::seeds::SeedQueue::MAX_HEAD_BYPASSES);
     assert_eq!(phys[0].read, ByteRead::range(0, 4096));
 
     // Complete all in-flight reads so byte credits drain.

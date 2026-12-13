@@ -10,7 +10,7 @@ use scandal::format::LayoutDemand;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    BoundExpression, EvidenceCost, IndexEvidence, IoCx, LazyLayout, LazyNode, PartitionSource,
+    BoundExpression, EvidenceCost, IndexEvidence, LazyLayout, LazyNode, NodeIo, PartitionSource,
     Plan, RootIndex, RowIdLeaf, RowSet, SecondaryIndex, eq, lit, root,
 };
 use scandal::split::ResolvedDeleteSource;
@@ -114,7 +114,7 @@ impl LazyNode for Directory {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         panic!("resident directory must be traversed directly")
     }
@@ -152,7 +152,7 @@ impl SecondaryIndex for Absent {
         &'a self,
         _: &'a BoundExpression,
         _: Range<u64>,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async { Ok(IndexEvidence::Candidates(RowSet::empty())) })
     }

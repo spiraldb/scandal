@@ -40,7 +40,7 @@ use scandal::operator::probe::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal::plan::{ColMask, FieldId, NodeIo};
 
 const PAGE_ROWS: usize = 1_024;
 const PAGES_PER_RG: usize = 4;
@@ -142,12 +142,12 @@ fn measure_full_parquet_scan_io(
 
     let scope = scheduler.scope();
     let mut open_sess = scope.session();
-    let mut io_cx = IoCx::new(&scope, &mut open_sess);
+    let mut node_io = NodeIo::new(&scope, &mut open_sess);
     let spec = scheduler
         .object_spec(obj_id)
         .ok_or_else(|| vortex_err!("the object is not registered"))?;
     let (file, mut total_io) =
-        drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut io_cx))?;
+        drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut node_io))?;
     let program = Arc::new(ScanProgram::compile(file.dtype(), None, proj)?);
     let request = ScanRequest::from(Arc::clone(&program)).with_hints(LayoutHints {
         target_morsel_rows: Some(PAGE_ROWS as u64),
@@ -155,7 +155,7 @@ fn measure_full_parquet_scan_io(
     });
     let request = request.for_expansion(EvidenceEvaluator::default_session());
     let (planned, plan_io) =
-        drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut io_cx))?;
+        drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut node_io))?;
     total_io.add(plan_io.gets, plan_io.bytes);
 
     let scan = Scan::open_with_scheduler(
@@ -209,11 +209,11 @@ fn open_with_spans<K: ProbeKey>(
 
     let scope = scheduler.scope();
     let mut open_sess = scope.session();
-    let mut io_cx = IoCx::new(&scope, &mut open_sess);
+    let mut node_io = NodeIo::new(&scope, &mut open_sess);
     let spec = scheduler
         .object_spec(obj_id)
         .ok_or_else(|| vortex_err!("the object is not registered"))?;
-    let (file, open_io) = drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut io_cx))?;
+    let (file, open_io) = drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut node_io))?;
     let read_cols = match proj_cols.indices() {
         Some(cols) => ColMask::from_indices(cols.iter().copied().chain([key_col]).collect()),
         None => ColMask::all(),
@@ -231,14 +231,14 @@ fn open_with_spans<K: ProbeKey>(
     });
     let request = request.for_expansion(EvidenceEvaluator::default_session());
     let (planned, plan_io) =
-        drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut io_cx))?;
+        drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut node_io))?;
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     let spans = ZoneKeySpan::<K>::for_plan(&planned, key_col, order, &mut ctx);
     // The plan answers the key's zones; expanding it again reads nothing.
     let (plan, _) = drive_sans_io(
         &scheduler,
         file_bytes,
-        planned.expand_files(&request, &mut io_cx, 1),
+        planned.expand_files(&request, &mut node_io, 1),
     )?;
     let sorted_probe = SortedProbe::open(
         plan,

@@ -7,11 +7,11 @@ use vortex_array::ExecutionCtx;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
 use super::{ComputeOutput, ReadyCompute};
-use crate::budget::segment_budget::ConsumerTurn;
-use crate::scan::driver::{DeferredTurn, SharedScan};
-use crate::sync::Callbacks;
+use crate::budget::segment_budget::InputProgressGuard;
+use crate::scan::driver::{DeferredInputProgressGuard, SharedScan};
+use crate::sync::CallbackPanicGuard;
 
-// The worker and its outstanding tickets are the only strong references.
+// The worker and its outstanding completions are the only strong references.
 // Keep this private. Workers can be retired and their host IDs reused.
 struct ComputeOrigin {
     shared_scan: Weak<SharedScan>,
@@ -19,7 +19,7 @@ struct ComputeOrigin {
 
 impl ComputeOrigin {
     fn abandon(&self) {
-        let _callbacks = Callbacks::enter();
+        let _callbacks = CallbackPanicGuard::enter();
         if let Some(shared_scan) = self.shared_scan.upgrade() {
             shared_scan.fail_input(vortex_err!("worker lost an outstanding computation"));
         }
@@ -47,7 +47,7 @@ impl ComputeIssuer {
 
     pub(in crate::scan) fn issue(&self, ready: ReadyCompute) -> IssuedCompute {
         IssuedCompute {
-            ticket: Ticket {
+            completion: ComputeCompletion {
                 origin: Some(Arc::clone(&self.0)),
                 input: None,
             },
@@ -57,29 +57,29 @@ impl ComputeIssuer {
 
     pub(in crate::scan) fn accept(&self, mut result: ComputeResult) -> VortexResult<ComputeOutput> {
         if !result
-            .ticket
+            .completion
             .origin
             .as_ref()
             .is_some_and(|origin| Arc::ptr_eq(origin, &self.0))
         {
             drop(result.output);
             return Err(result
-                .ticket
+                .completion
                 .fail(vortex_err!("compute result belongs to a different worker")));
         }
-        result.ticket.origin.take();
+        result.completion.origin.take();
         Ok(result.output)
     }
 }
 
-struct Ticket {
+struct ComputeCompletion {
     origin: Option<Arc<ComputeOrigin>>,
-    input: Option<Arc<DeferredTurn>>,
+    input: Option<Arc<DeferredInputProgressGuard>>,
 }
 
-impl Ticket {
+impl ComputeCompletion {
     fn fail(&mut self, error: VortexError) -> VortexError {
-        let _callbacks = Callbacks::enter();
+        let _callbacks = CallbackPanicGuard::enter();
         let cause = match self
             .origin
             .as_ref()
@@ -95,7 +95,7 @@ impl Ticket {
     fn finish(mut self, result: VortexResult<ComputeOutput>) -> VortexResult<ComputeResult> {
         match result {
             Ok(output) => Ok(ComputeResult {
-                ticket: self,
+                completion: self,
                 output,
             }),
             Err(error) => Err(self.fail(error)),
@@ -103,7 +103,7 @@ impl Ticket {
     }
 }
 
-impl Drop for Ticket {
+impl Drop for ComputeCompletion {
     fn drop(&mut self) {
         if let Some(origin) = &self.origin {
             origin.abandon();
@@ -117,10 +117,10 @@ impl Drop for Ticket {
 /// A concurrent LIMIT can close input while committed output remains.
 #[must_use]
 pub struct IssuedCompute {
-    // Releasing the ticket can synchronously wake a memory waiter.
+    // Releasing the completion can synchronously wake a memory waiter.
     // Discard the task's inputs before relinquishing its consumer turn.
     ready: ReadyCompute,
-    ticket: Ticket,
+    completion: ComputeCompletion,
 }
 
 impl fmt::Debug for IssuedCompute {
@@ -135,11 +135,11 @@ impl IssuedCompute {
     pub(in crate::scan) fn handoff(
         &mut self,
         shared_scan: &SharedScan,
-        turn: Option<ConsumerTurn>,
+        turn: Option<InputProgressGuard>,
     ) {
         // Nested projections and aggregates may retain host memory through
         // encoded arrays even when they have no raw buffers.
-        self.ticket.input = turn.and_then(|turn| shared_scan.defer(turn));
+        self.completion.input = turn.and_then(|turn| shared_scan.defer(turn));
     }
 
     /// Whether execution can unlock another I/O wave.
@@ -154,12 +154,12 @@ impl IssuedCompute {
 
     /// Execute using the scan's session.
     pub fn execute(self) -> VortexResult<ComputeResult> {
-        self.ticket.finish(self.ready.execute())
+        self.completion.finish(self.ready.execute())
     }
 
     /// Execute with a reusable context.
     pub fn execute_with(self, ctx: &mut ExecutionCtx) -> VortexResult<ComputeResult> {
-        self.ticket.finish(self.ready.execute_with(ctx))
+        self.completion.finish(self.ready.execute_with(ctx))
     }
 }
 
@@ -167,7 +167,7 @@ impl IssuedCompute {
 #[must_use]
 pub struct ComputeResult {
     output: ComputeOutput,
-    ticket: Ticket,
+    completion: ComputeCompletion,
 }
 
 impl fmt::Debug for ComputeResult {

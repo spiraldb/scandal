@@ -173,7 +173,12 @@ impl LeafNode for RejectDecode {
         &self.0
     }
     fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
-    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        _: &RowSet,
+        _: &ReadBuffers,
+        _: &mut LeafDecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         vortex_error::vortex_bail!("injected prefix decode failure")
     }
 }

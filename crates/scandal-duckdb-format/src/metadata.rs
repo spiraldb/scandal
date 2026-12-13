@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use scandal::io::{ByteRead, FetchPriority, FormatBatch, ObjectId, ReadTarget};
-use scandal::plan::IoCx;
+use scandal::plan::NodeIo;
 use std::sync::Arc;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -12,7 +12,7 @@ use crate::catalog::DuckDbTableMeta;
 use crate::deser::{MetaReadError, MetadataBlockStore};
 use crate::header::{DEFAULT_BLOCK_HEADER_SIZE, DuckDbChecksum, DuckDbFileHeader};
 
-pub(crate) fn metered(io: &IoCx<'_>) -> bool {
+pub(crate) fn metered(io: &NodeIo<'_>) -> bool {
     io.scheduler()
         .budget()
         .is_some_and(|b| b.reserves_host_io())
@@ -80,7 +80,11 @@ impl Block {
         Ok(())
     }
 
-    pub(crate) fn stage<'s>(blocks: Vec<Self>, object: ObjectId, io: &mut IoCx<'s>) -> Pending<'s> {
+    pub(crate) fn stage<'s>(
+        blocks: Vec<Self>,
+        object: ObjectId,
+        io: &mut NodeIo<'s>,
+    ) -> Pending<'s> {
         debug_assert!(!blocks.is_empty());
         let batch = io.submit_fetch(
             blocks.iter().map(|block| block.target(object)),
@@ -115,7 +119,7 @@ impl DuckDbTableMeta {
         object: Option<ObjectId>,
         row_group: usize,
         columns: Vec<usize>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<()>> {
         let store = if metered(io) {
             base.operation()

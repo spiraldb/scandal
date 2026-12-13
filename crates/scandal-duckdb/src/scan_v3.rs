@@ -16,7 +16,7 @@ use scandal::budget::SegmentBudget;
 use scandal::io::IoLimits;
 use scandal::operator::scan::AccumulatorSet;
 use scandal::operator::scan::Scan;
-use scandal::operator::scan::ScanParticipant;
+use scandal::operator::scan::ScanLease;
 use scandal::operator::scan::ScanWorker;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
@@ -29,14 +29,14 @@ use crate::native_io::RegisteredObject;
 use crate::native_io::Waiting;
 use crate::native_io::WorkerWaitState;
 
-/// A joined V3 worker handle that releases its one-shot pending-claimer token on first step or
+/// A joined V3 worker handle that releases its worker start permit on first step or
 /// drop so extra DuckDB threads stop joining as soon as all frontier units are covered.
 pub struct ScandalWorker {
     // Unsubscribe the host task before worker retirement wakes peers.
     wait_state: WorkerWaitState,
     worker: ScanWorker,
     exec_ctx: ExecutionCtx,
-    pending_claim: Option<PendingClaim>,
+    worker_start_permit: Option<WorkerStartPermit>,
 }
 
 impl ScandalWorker {
@@ -48,9 +48,9 @@ impl ScandalWorker {
 
 /// Only the interval between admission and first poll counts against
 /// unclaimed units. The worker registration itself owns the live worker cap.
-struct PendingClaim(Arc<AtomicUsize>);
+struct WorkerStartPermit(Arc<AtomicUsize>);
 
-impl PendingClaim {
+impl WorkerStartPermit {
     fn reserve(pending: &Arc<AtomicUsize>, available: usize) -> Option<Self> {
         pending
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -61,7 +61,7 @@ impl PendingClaim {
     }
 }
 
-impl Drop for PendingClaim {
+impl Drop for WorkerStartPermit {
     fn drop(&mut self) {
         let previous = self.0.fetch_sub(1, Ordering::AcqRel);
         debug_assert_ne!(previous, 0);
@@ -102,14 +102,14 @@ pub(crate) fn default_io_limits(is_remote: bool) -> IoLimits {
 /// One file's V3 scan, shared cooperatively across DuckDB worker threads scanning the file and
 /// reading through the query's [`DuckDbIo`] (`FileSystem` + DuckDB async tasks).
 pub(crate) struct ScandalFileScan {
-    participant: ScanParticipant,
+    resume_lease: ScanLease,
     io: DuckDbIo,
     _registered_object: Option<RegisteredObject>,
     total_rows: u64,
     rows_emitted: AtomicU64,
     initial_unit_hint: usize,
     max_workers: usize,
-    pending_claimers: Arc<AtomicUsize>,
+    workers_awaiting_first_poll: Arc<AtomicUsize>,
     use_live_work_count: AtomicBool,
 }
 
@@ -125,14 +125,14 @@ impl ScandalFileScan {
         let initial_unit_hint = scan.initial_work_units_hint();
         let max_workers = scan.expected_workers();
         Self {
-            participant: Arc::new(scan).participate(),
+            resume_lease: Arc::new(scan).acquire_lease(),
             io,
             _registered_object: registered_object,
             total_rows,
             rows_emitted: AtomicU64::new(0),
             initial_unit_hint,
             max_workers,
-            pending_claimers: Arc::new(AtomicUsize::new(0)),
+            workers_awaiting_first_poll: Arc::new(AtomicUsize::new(0)),
             use_live_work_count: AtomicBool::new(false),
         }
     }
@@ -140,7 +140,7 @@ impl ScandalFileScan {
     /// Admit workers against the estimate during discovery, then against
     /// available work less claims that have not yet reached their first poll.
     pub(crate) fn try_join_worker(&self) -> Option<ScandalWorker> {
-        let scan = self.participant.scan();
+        let scan = self.resume_lease.scan();
         if self.total_rows == 0 || scan.shared_work_exhausted() {
             return None;
         }
@@ -160,18 +160,19 @@ impl ScandalFileScan {
         } else {
             worker_cap
         };
-        let pending = PendingClaim::reserve(&self.pending_claimers, available)?;
+        let worker_start_permit =
+            WorkerStartPermit::reserve(&self.workers_awaiting_first_poll, available)?;
         Some(ScandalWorker {
             worker: scan.try_worker(worker_cap)?,
             exec_ctx: ExecutionCtx::new(scan.session().clone()),
             wait_state: WorkerWaitState::default(),
-            pending_claim: Some(pending),
+            worker_start_permit: Some(worker_start_permit),
         })
     }
 
     /// Approximate progress percentage for DuckDB's progress bar.
     pub(crate) fn progress(&self) -> f64 {
-        if self.total_rows == 0 || self.participant.scan().is_drained().unwrap_or(false) {
+        if self.total_rows == 0 || self.resume_lease.scan().is_drained().unwrap_or(false) {
             return 100.0;
         }
         let emitted = self
@@ -194,7 +195,7 @@ impl ScandalFileScan {
             &mut handle.wait_state,
             waiting,
         );
-        handle.pending_claim = None;
+        handle.worker_start_permit = None;
         match &polled {
             Polled::Ready(Some(Ok(array))) => {
                 self.use_live_work_count.store(true, Ordering::Release);
@@ -213,7 +214,7 @@ impl ScandalFileScan {
 /// One multi-file table scan backed by a single `scandal` [`Scan`] over `Plan::RowSequence` of
 /// lazy per-file nodes, reading metadata and data through DuckDB's [`DuckDbIo`].
 pub(crate) struct ScandalTableScan {
-    participant: ScanParticipant,
+    resume_lease: ScanLease,
     io: DuckDbIo,
     _registered_objects: Vec<RegisteredObject>,
     initial_units: usize,
@@ -226,7 +227,7 @@ impl ScandalTableScan {
     pub(crate) fn new(scan: Scan, registered_objects: Vec<RegisteredObject>, io: DuckDbIo) -> Self {
         let initial_units = scan.initial_work_units_hint().max(1);
         Self {
-            participant: Arc::new(scan).participate(),
+            resume_lease: Arc::new(scan).acquire_lease(),
             io,
             _registered_objects: registered_objects,
             initial_units,
@@ -238,9 +239,9 @@ impl ScandalTableScan {
     /// Creates a new work-stealing [`ScandalWorker`] attached to this table-wide scan.
     pub(crate) fn worker(&self) -> ScandalWorker {
         ScandalWorker {
-            worker: self.participant.scan().worker(),
-            pending_claim: None,
-            exec_ctx: ExecutionCtx::new(self.participant.scan().session().clone()),
+            worker: self.resume_lease.scan().worker(),
+            worker_start_permit: None,
+            exec_ctx: ExecutionCtx::new(self.resume_lease.scan().session().clone()),
             wait_state: WorkerWaitState::default(),
         }
     }
@@ -265,11 +266,11 @@ impl ScandalTableScan {
     }
 
     pub(crate) fn is_drained(&self) -> VortexResult<bool> {
-        self.participant.scan().is_drained()
+        self.resume_lease.scan().is_drained()
     }
 
     pub(crate) fn cancel(&self) {
-        self.participant.scan().cancel();
+        self.resume_lease.scan().cancel();
     }
 
     /// Only a fully drained run can publish 100%. An idle peer can
@@ -827,14 +828,14 @@ mod tests {
             .start(),
         );
         let lazy_v3 = ScandalFileScan {
-            participant: scan.participate(),
+            resume_lease: scan.acquire_lease(),
             io: lazy_io,
             _registered_object: Some(registered),
             total_rows: 700_000,
             rows_emitted: AtomicU64::new(0),
             initial_unit_hint: 1,
             max_workers: 4,
-            pending_claimers: Arc::new(AtomicUsize::new(0)),
+            workers_awaiting_first_poll: Arc::new(AtomicUsize::new(0)),
             use_live_work_count: AtomicBool::new(false),
         };
 

@@ -79,8 +79,8 @@ use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    AggRequest, AggregateFnRef, BoundExpression, ColMask, EvalCx, FieldId, FieldMaskOps,
-    FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSequence, RowSet, SeekGranularity,
+    AggRequest, AggregateFnRef, BoundExpression, ColMask, FieldId, FieldMaskOps, FieldTable,
+    LeafDecodeContext, LeafNode, NodeIo, Plan, ReadBuffers, RowSequence, RowSet, SeekGranularity,
     ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
 use scandal::split::SplitterProgress;
@@ -144,7 +144,7 @@ impl LeafNode for TenantEpochLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut EvalCx<'_>,
+        cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.metrics.leaf_decodes.fetch_add(1, Ordering::Relaxed);
         let Plan::Leaf(l) = self.inner.as_ref() else {
@@ -295,7 +295,7 @@ impl ZoneSource for CustomTenantZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if self.rows == 0
             || !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1)
@@ -319,7 +319,7 @@ impl ZoneSource for CustomTenantZoneSource {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         self.metrics
             .zone_agg_queries

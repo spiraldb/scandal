@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use vortex_error::vortex_err;
 
-use crate::sync::{Callbacks, WaitQueue};
+use crate::sync::{CallbackPanicGuard, WaitQueue};
 
 use super::{Denied, HostMemoryAccountant};
 
@@ -171,7 +171,7 @@ impl Pool {
         drop(balance);
         let exact = bytes - credit;
         let rounded = exact + (self.rounded(next) - next);
-        let growth = Callbacks::invoke(|| match host.try_grow(rounded) {
+        let growth = CallbackPanicGuard::invoke(|| match host.try_grow(rounded) {
             Ok(()) => Ok(rounded),
             Err(_) if rounded > exact => host.try_grow(exact).map(|()| exact),
             Err(error) => Err(error),
@@ -220,7 +220,7 @@ impl Pool {
         let surplus = self.trim(&mut balance.spare);
         if surplus > 0 {
             drop(balance);
-            let _ = Callbacks::invoke(|| host.shrink(surplus));
+            let _ = CallbackPanicGuard::invoke(|| host.shrink(surplus));
             balance = self.balance.lock();
             // A rolled-back grant also frees host capacity. Publish it
             // before waking even if other callbacks are still in flight.
@@ -297,7 +297,7 @@ impl Pool {
             if surplus > 0 {
                 balance.callbacks += 1;
                 drop(balance);
-                let _ = Callbacks::invoke(|| host.shrink(surplus));
+                let _ = CallbackPanicGuard::invoke(|| host.shrink(surplus));
                 // The caller always wakes the queue on release.
                 balance = self.balance.lock();
                 let _ = balance.finish();

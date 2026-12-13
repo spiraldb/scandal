@@ -65,10 +65,10 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColMask, EvalCx,
-    ExecutionArgs, FieldId, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
-    ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
-    ShareId, ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, lit, not, pack,
+    AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColMask,
+    ExecutionArgs, FieldId, FieldMaskOps, FieldTable, LeafDecodeContext, LeafNode, NodeIo, Plan,
+    ReadBuffers, RowSet, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
+    ScalarFnVTable, ShareId, ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, lit, not, pack,
 };
 
 fn make_exec_ctx() -> ExecutionCtx {
@@ -644,7 +644,7 @@ impl LeafNode for IoBackedArrayLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.len_bytes));
         vortex_ensure!(
@@ -704,7 +704,7 @@ impl ZoneSource for TestFloatZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().is_empty()) {
             return Box::pin(async { Ok(None) });
@@ -718,7 +718,7 @@ impl ZoneSource for TestFloatZoneSource {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let zones = &self.zones;
         Box::pin(async move {

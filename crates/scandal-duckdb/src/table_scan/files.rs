@@ -16,8 +16,8 @@ use scandal::format::FileMetadataSink;
 use scandal::format::Layout;
 use scandal::io::ObjectSpec;
 use scandal::plan::AggRequest;
-use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
+use scandal::plan::NodeIo;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
 
@@ -63,7 +63,7 @@ impl TableFiles {
                 let scheduler = Arc::clone(io.scheduler());
                 let scope = scheduler.scope();
                 let mut session = scope.session();
-                let mut cx = IoCx::new(&scope, &mut session);
+                let mut cx = NodeIo::new(&scope, &mut session);
                 let metadata = io.block_on(format.open(&file_spec(&first_path), &mut cx))?;
                 opened.insert(&first_path, version, &metadata);
                 metadata

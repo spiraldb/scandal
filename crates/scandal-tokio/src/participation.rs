@@ -74,7 +74,7 @@ impl HostIoDriver for StalledFirstRead {
 }
 
 #[tokio::test]
-async fn clean_stream_completion_releases_announcements_while_scan_and_participant_survive() {
+async fn clean_stream_completion_releases_announcements_while_scan_and_lease_survive() {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
     let object = scheduler.register(ObjectSpec::nvme("announced", Some(128)));
     let driver = Arc::new(StalledFirstRead::default());
@@ -94,7 +94,7 @@ async fn clean_stream_completion_releases_announcements_while_scan_and_participa
         )
         .expect("valid scan"),
     );
-    let _future = scan.participate();
+    let _future = scan.acquire_lease();
     let mut stream = ScanArrayStream::new(Arc::clone(&scan), Arc::clone(&pump), DType::Null);
     let first = ReadTarget::new(object, ByteRead::range(0, 64));
     scan.announce_reads([IoRequest::new(first, IoIntent::Hint(ReadHint::Announce))]);
@@ -186,7 +186,7 @@ fn last_unstarted_consumer_releases_scan_announcements_without_a_pump() {
     assert_eq!(budget.cached_bytes(), 4096);
 
     drop(announce_scope);
-    let future = scan.participate();
+    let future = scan.acquire_lease();
     let first = ScanArrayStream::new(Arc::clone(&scan), Arc::clone(&pump), DType::Null);
     assert_eq!(pump.active_partitions(), 1);
     pump.kick();

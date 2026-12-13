@@ -14,7 +14,9 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{ExpansionRequest, FileFormat, Layout, PlanPart};
 use crate::io::ObjectSpec;
-use crate::plan::{FileDiscovery, IoCx, LazyLayout, LazyNode, Plan, RowSequence, SchemaProjection};
+use crate::plan::{
+    FileDiscovery, LazyLayout, LazyNode, NodeIo, Plan, RowSequence, SchemaProjection,
+};
 
 /// Keeps the files a directory opens while the scan runs, so the host can hand them to later
 /// directories already open.
@@ -186,7 +188,7 @@ impl UnopenedFile {
     async fn open_metadata(
         &self,
         sink: Option<&dyn FileMetadataSink>,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Arc<dyn LazyNode>> {
         let descriptor;
         let (object, format) = match &self.source {
@@ -211,7 +213,7 @@ impl UnopenedFile {
     async fn open_and_expand(
         &self,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<(Arc<Plan>, Option<u64>)> {
         let file = self
             .open_metadata(request.file_metadata_sink.as_deref(), io)
@@ -234,7 +236,7 @@ impl FileDiscovery for UnopenedFile {
     fn open<'a>(
         &'a self,
         sink: Option<&'a dyn FileMetadataSink>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         self.open_metadata(sink, io).boxed()
     }
@@ -260,7 +262,7 @@ impl LazyNode for UnopenedFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move { Ok(self.open_and_expand(request, io).await?.0) }.boxed()
     }
@@ -268,7 +270,7 @@ impl LazyNode for UnopenedFile {
     fn expand_parts<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
         async move {
             let (plan, Some(rows)) = self.open_and_expand(request, io).await? else {

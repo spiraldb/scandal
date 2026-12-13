@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use vortex_error::VortexResult;
 
 use super::{ExpansionRequest, PrunedZones, ZoneAnswers, ZoneGrain};
-use crate::plan::{FieldId, IoCx, LazyNode, MetadataRequest, Plan, SchemaProjection};
+use crate::plan::{FieldId, LazyNode, MetadataRequest, NodeIo, Plan, SchemaProjection};
 
 #[cfg(test)]
 mod tests;
@@ -38,7 +38,7 @@ impl ExpandedFile {
     pub async fn expand(
         node: &dyn LazyNode,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Self> {
         let pruned = Arc::new(PrunedZones::default());
         let counted = request.clone().with_pruned(Arc::clone(&pruned));

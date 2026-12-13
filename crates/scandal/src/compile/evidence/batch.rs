@@ -29,7 +29,7 @@ use vortex_expr::bound::{eq, lit};
 use vortex_expr::lambda::row_count::{contains_row_count, substitute_row_count};
 use vortex_mask::Mask;
 
-use crate::plan::{IoCx, ZoneBounds, ZoneSource, ZoneStatRequest};
+use crate::plan::{NodeIo, ZoneBounds, ZoneSource, ZoneStatRequest};
 
 use super::{CompiledProof, CompiledStatSlot, EvidenceEvaluator};
 
@@ -64,7 +64,7 @@ impl<'a> ProofBatch<'a> {
     pub(crate) fn eval_now(
         &mut self,
         proof: &CompiledProof,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
         ctx: &mut ExecutionCtx,
     ) -> Option<VortexResult<Mask>> {
         let mut task = Context::from_waker(Waker::noop());
@@ -78,7 +78,7 @@ impl<'a> ProofBatch<'a> {
     pub(crate) async fn eval(
         &mut self,
         proof: &CompiledProof,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Mask> {
         if let Some(mask) = self.cached(&proof.raw_proof, io, ctx).await? {
@@ -92,7 +92,7 @@ impl<'a> ProofBatch<'a> {
     pub(super) async fn cached(
         &self,
         proof: &BoundExpression,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Mask>> {
         let zone_count = self.bounds.len();
@@ -111,7 +111,7 @@ impl<'a> ProofBatch<'a> {
     pub(super) async fn eval_uncached(
         &mut self,
         proof: &CompiledProof,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Mask> {
         let nzones = self.bounds.len();
@@ -187,7 +187,7 @@ impl<'a> ProofBatch<'a> {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         shareable: bool,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         static NULLS: LazyLock<AggregateFnRef> = LazyLock::new(|| NullCount.bind(EmptyOptions));

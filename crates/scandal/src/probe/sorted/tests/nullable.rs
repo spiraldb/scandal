@@ -17,7 +17,7 @@ use crate::io::{
 };
 use crate::kernel::{CompositeKeySpec, SortKeyColumn, SortOrder};
 use crate::plan::{
-    ColMask, EvalCx, FieldId, FieldMask, FieldTable, LeafNode, Plan, ReadBuffers, RowSet,
+    ColMask, FieldId, FieldMask, FieldTable, LeafDecodeContext, LeafNode, Plan, ReadBuffers, RowSet,
 };
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode};
 use crate::scan::worker::WORKER_SESSION;
@@ -47,7 +47,7 @@ impl LeafNode for ParentValidity {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let bytes = bufs
             .get(&self.0)

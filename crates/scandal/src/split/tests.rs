@@ -20,7 +20,7 @@ use crate::format::ExpansionRequest;
 use crate::format::LayoutDemand;
 use crate::kernel::RowSet;
 use crate::plan::{
-    DeleteSource, IoCx, LazyLayout, LazyNode, PartitionRowIndex, PartitionSource, Plan,
+    DeleteSource, LazyLayout, LazyNode, NodeIo, PartitionRowIndex, PartitionSource, Plan,
     PreloadedDeletes, PruneDecision, RowIdLeaf,
 };
 
@@ -100,7 +100,7 @@ impl LazyNode for File {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             match self {
@@ -152,7 +152,7 @@ impl DeleteSource for Deferred {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move { Ok(surviving.intersect(&RowSet::from_range(4..5))) })
     }
@@ -344,7 +344,7 @@ impl NestedNode for Groups {
         &'a self,
         rows: &'a RowSet,
         _: &'a [FieldMask],
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             assert_eq!(rows, &RowSet::from_ranges([1..2, 3..4]));
@@ -358,7 +358,7 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let nested = Arc::new(Plan::Nested(Arc::new(Groups)));
     let window = WindowedPlan::slice(&nested, 1..4)?;
     let Plan::Nested(node) = window.as_ref() else {

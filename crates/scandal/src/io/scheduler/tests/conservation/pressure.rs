@@ -1,7 +1,7 @@
 //! The reference ledger counts actual host allocations. Only issued
 //! reads and their surviving aliases should spend host credit.
 use super::*;
-use crate::io::read_batch::unclaimed::{Claim, ParkedPulls};
+use crate::io::read_batch::unclaimed::{BatchClaimResult, ParkedPulls};
 use crate::io::{IoSession, ReadBatch};
 
 fn worker_wave(session: &mut IoSession, keys: &[ReadTarget]) -> ReadBatch {
@@ -15,7 +15,7 @@ fn worker_wave(session: &mut IoSession, keys: &[ReadTarget]) -> ReadBatch {
 }
 
 fn claim_retry(wave: ReadBatch, session: &mut IoSession) -> ReadBatch {
-    let Claim::Restaged {
+    let BatchClaimResult::Restaged {
         batch,
         retained,
         bytes,
@@ -103,7 +103,7 @@ fn two_active_partial_waves_cannot_deadlock_each_other() {
             assert_ne!(other.object, read.object);
             assert!(keys.iter().any(|k| k.object == other.object));
             ack.complete(Ok(ledger.read(4)));
-            let Claim::Ready(out, _) = wave.claim(session).unwrap() else {
+            let BatchClaimResult::Ready(out, _) = wave.claim(session).unwrap() else {
                 panic!("unbounded replay")
             };
             assert_eq!(out.len(), 2);
@@ -184,9 +184,14 @@ fn independent_waves_do_not_inflate_the_minimum_working_set() {
         ack.complete(Ok(ledger.read(size as usize)));
         pull.invalidate();
         if size == 4 {
-            assert!(matches!(batch.claim(&mut session), Ok(Claim::Ready(..))));
+            assert!(matches!(
+                batch.claim(&mut session),
+                Ok(BatchClaimResult::Ready(..))
+            ));
         } else {
-            let Claim::Restaged { batch, bytes, .. } = batch.claim(&mut session).unwrap() else {
+            let BatchClaimResult::Restaged { batch, bytes, .. } =
+                batch.claim(&mut session).unwrap()
+            else {
                 panic!("partial claim must yield")
             };
             assert_eq!(bytes, 4 + u64::from(size));
@@ -269,7 +274,10 @@ fn overlapping_retries_only_pay_for_the_transfers_they_issue() {
             .expect("Y can be issued from either session");
         assert_eq!(read.object, y.object);
         ack.complete(Ok(ledger.read(4)));
-        assert!(matches!(wa.claim(&mut one), Ok(Claim::Ready(..))));
+        assert!(matches!(
+            wa.claim(&mut one),
+            Ok(BatchClaimResult::Ready(..))
+        ));
         assert_eq!(ledger.charged(), 4);
         let wb = if contested {
             // X was protected despite B being the first Y subscriber.
@@ -290,7 +298,10 @@ fn overlapping_retries_only_pay_for_the_transfers_they_issue() {
             ack.complete(Ok(ledger.read(4)));
             wb
         };
-        assert!(matches!(wb.claim(&mut two), Ok(Claim::Ready(..))));
+        assert!(matches!(
+            wb.claim(&mut two),
+            Ok(BatchClaimResult::Ready(..))
+        ));
         assert_eq!(ledger.charged(), 0);
         assert!(!io.has_pending_io());
     }
@@ -320,7 +331,7 @@ fn recovery_uses_the_resolved_key_and_never_pins_a_late_slab() {
         )));
     }
     assert!(budget.reclaim_unclaimed(None, || false).0);
-    let Claim::Restaged { batch, .. } = wave.claim(&mut session).unwrap() else {
+    let BatchClaimResult::Restaged { batch, .. } = wave.claim(&mut session).unwrap() else {
         panic!("must retry")
     };
     let mut other = ReadBatchBuilder::default();
@@ -343,7 +354,7 @@ fn recovery_uses_the_resolved_key_and_never_pins_a_late_slab() {
             None,
         )));
     }
-    let Claim::Ready(out, _) = batch.claim(&mut session).unwrap() else {
+    let BatchClaimResult::Ready(out, _) = batch.claim(&mut session).unwrap() else {
         panic!("unexpected further retry")
     };
     assert_eq!(out[1].0.0, y);
@@ -414,7 +425,10 @@ fn a_denial_separates_old_and_new_pulls_across_a_shared_group() {
         assert_eq!(Arc::weak_count(&old), 0);
         assert_eq!(Arc::weak_count(&simultaneous), 0);
         complete(&two);
-        assert!(matches!(contender.claim(&mut two), Ok(Claim::Ready(..))));
+        assert!(matches!(
+            contender.claim(&mut two),
+            Ok(BatchClaimResult::Ready(..))
+        ));
         drop((peer, ready));
         assert_eq!(ledger.charged(), 0);
         assert!(!io.has_pending_io());

@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 
 use rustc_hash::FxHashMap;
 use scandal::io::ObjectId;
-use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, Plan, ZoneBounds};
+use scandal::plan::{ColMask, FieldId, FieldMaskOps, NodeIo, Plan, ZoneBounds};
 use vortex_error::VortexResult;
 use vortex_layout::segments::SegmentSource;
 
@@ -49,7 +49,7 @@ impl VortexFileNode {
         &self,
         object: ObjectId,
         params: &VortexScanParams<'_>,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<(Arc<Plan>, u64)> {
         if !params.dynamic_zone_cols.is_empty() {
             return self.plan_dynamic_zones(object, params, io).await;
@@ -123,7 +123,7 @@ impl VortexFileNode {
         &self,
         object: ObjectId,
         params: &VortexScanParams<'_>,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<(Arc<Plan>, u64)> {
         let root = self.footer.layout();
         let pruned = self.prune(object, params, io).await?;
@@ -246,7 +246,7 @@ impl VortexFileNode {
         &self,
         object: ObjectId,
         params: &VortexScanParams<'_>,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Pruned> {
         let full_rows = self.footer.layout().row_count();
         let has_dyn = params.has_open_dynamic_conjuncts;
@@ -298,7 +298,7 @@ impl VortexFileNode {
         object: ObjectId,
         params: &VortexScanParams<'_>,
         size_for_workers: bool,
-        io: &IoCx<'_>,
+        io: &NodeIo<'_>,
     ) -> VortexLowerCx {
         let mut state = VortexSharedState::with_preloaded_segments((*self.zone_segments).clone())
             .with_zone_stats_cache(Arc::clone(&self.zone_stats))

@@ -9,7 +9,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use super::DecodeCache;
 use crate::compile::ScanProgram;
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColMask, EvalCx, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
+use crate::plan::{ColMask, FieldMask, FieldMaskOps, LeafDecodeContext, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::expansion::DeleteAction;
 
 use super::fields::ProjectedFields;
@@ -201,7 +201,8 @@ pub(super) fn decode_selection(
             bindings.project_leaf(array, masks, is_root, exec_ctx)
         }
         Plan::Leaf(leaf) => {
-            let mut cx = EvalCx::new(bindings.canonical_slots, &mut decode_cache.col_cache);
+            let mut cx =
+                LeafDecodeContext::new(bindings.canonical_slots, &mut decode_cache.col_cache);
             let array = leaf.decode(rows, buffers, &mut cx)?;
             bindings.project_leaf(array, masks, is_root, exec_ctx)
         }

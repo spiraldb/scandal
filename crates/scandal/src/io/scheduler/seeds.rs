@@ -1,4 +1,4 @@
-//! Ordered index of dispatchable demand in one stripe. A ticket belongs
+//! Ordered index of dispatchable demand in one stripe. A seed key belongs
 //! either to this index or to a provisional offer while it obtains credit.
 //! Its wanted entry keeps the identity needed to reject a superseded offer.
 
@@ -8,7 +8,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 use super::demand::DemandKey;
 use crate::io::DispatchPriority;
 
-pub(super) type Ticket = (DispatchPriority, u64);
+pub(super) type SeedKey = (DispatchPriority, u64);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Pass {
@@ -17,7 +17,7 @@ pub(super) enum Pass {
 }
 
 impl Pass {
-    fn bounds(self) -> (std::ops::Bound<Ticket>, std::ops::Bound<Ticket>) {
+    fn bounds(self) -> (std::ops::Bound<SeedKey>, std::ops::Bound<SeedKey>) {
         let start = (DispatchPriority::Demand, 0);
         match self {
             Self::Pioneer => (Unbounded, Excluded(start)),
@@ -27,13 +27,13 @@ impl Pass {
 }
 
 #[derive(Default)]
-pub(super) struct Seeds {
-    index: BTreeMap<Ticket, DemandKey>,
+pub(super) struct SeedQueue {
+    index: BTreeMap<SeedKey, DemandKey>,
     next: u64,
-    bypassed: Option<(Ticket, usize)>,
+    bypassed: Option<(SeedKey, usize)>,
 }
 
-impl Seeds {
+impl SeedQueue {
     pub(super) const LOOKAHEAD_WINDOW: usize = 16;
     pub(super) const MAX_HEAD_BYPASSES: usize = 8;
 
@@ -56,30 +56,30 @@ impl Seeds {
         self.index.values().copied()
     }
 
-    pub(super) fn insert(&mut self, key: DemandKey, priority: DispatchPriority) -> Ticket {
-        let ticket = (priority, self.next);
+    pub(super) fn insert(&mut self, key: DemandKey, priority: DispatchPriority) -> SeedKey {
+        let seed_key = (priority, self.next);
         self.next = self.next.wrapping_add(1);
-        self.restore(ticket, key);
-        ticket
+        self.restore(seed_key, key);
+        seed_key
     }
 
-    pub(super) fn restore(&mut self, ticket: Ticket, key: DemandKey) {
-        let old = self.index.insert(ticket, key);
+    pub(super) fn restore(&mut self, seed_key: SeedKey, key: DemandKey) {
+        let old = self.index.insert(seed_key, key);
         debug_assert!(old.is_none());
     }
 
-    /// An outstanding offer may already own this ticket. Changing the
+    /// An outstanding offer may already own this seed key. Changing the
     /// identity in Wanted prevents that offer from ever restoring it.
-    pub(super) fn remove(&mut self, ticket: Ticket) {
-        self.index.remove(&ticket);
-        if self.bypassed.is_some_and(|(head, _)| head == ticket) {
+    pub(super) fn remove(&mut self, seed_key: SeedKey) {
+        self.index.remove(&seed_key);
+        if self.bypassed.is_some_and(|(head, _)| head == seed_key) {
             self.bypassed = None;
         }
     }
 
     pub(super) fn replace(
         &mut self,
-        token: &mut Option<Ticket>,
+        token: &mut Option<SeedKey>,
         key: DemandKey,
         priority: Option<DispatchPriority>,
     ) {
@@ -92,13 +92,13 @@ impl Seeds {
     pub(super) fn first_matching(
         &self,
         pass: Pass,
-        after: Option<Ticket>,
+        after: Option<SeedKey>,
         eligible: impl Fn(DemandKey) -> bool,
-    ) -> Option<(Ticket, DemandKey)> {
+    ) -> Option<(SeedKey, DemandKey)> {
         let (start, end) = pass.bounds();
         self.index
             .range((after.map_or(start, Excluded), end))
-            .find_map(|(&ticket, &key)| eligible(key).then_some((ticket, key)))
+            .find_map(|(&seed_key, &key)| eligible(key).then_some((seed_key, key)))
     }
 
     /// Bypass a credit-blocked head at most eight times, considering
@@ -106,27 +106,27 @@ impl Seeds {
     pub(super) fn fitting(
         &mut self,
         pass: Pass,
-        after: Option<Ticket>,
+        after: Option<SeedKey>,
         max_bytes: Option<usize>,
-    ) -> Option<(Ticket, DemandKey)> {
+    ) -> Option<(SeedKey, DemandKey)> {
         let (start, end) = pass.bounds();
         // A memory wait advances the search, but a byte-blocked head
         // still owns the bypass window for this entire turn.
         let fits =
             |key: DemandKey| pass == Pass::Pioneer || max_bytes.is_none_or(|n| key.0.len() <= n);
         let (&head, &first) = self.index.range((start, end)).next()?;
-        let ticket = if fits(first) {
+        let seed_key = if fits(first) {
             let Some(previous) = after else {
                 return Some((head, first));
             };
-            // A memory wait on either side of the same blocked ticket
+            // A memory wait on either side of the same blocked seed key
             // must not open a fresh window or charge a later blocker.
             let resume = match self.bypassed {
-                Some((ticket, _))
-                    if ticket <= previous
-                        && self.index.get(&ticket).is_some_and(|&key| !fits(key)) =>
+                Some((seed_key, _))
+                    if seed_key <= previous
+                        && self.index.get(&seed_key).is_some_and(|&key| !fits(key)) =>
                 {
-                    Included(ticket)
+                    Included(seed_key)
                 }
                 _ => Excluded(previous),
             };
@@ -138,10 +138,10 @@ impl Seeds {
         } else {
             head
         };
-        let available = self.index.range((Excluded(ticket), end));
+        let available = self.index.range((Excluded(seed_key), end));
         let count = self
             .bypassed
-            .filter(|(head, _)| *head == ticket)
+            .filter(|(head, _)| *head == seed_key)
             .map_or(0, |(_, count)| count);
         if count >= Self::MAX_HEAD_BYPASSES {
             return None;
@@ -149,7 +149,7 @@ impl Seeds {
         let (&next, &candidate) = available
             .take(Self::LOOKAHEAD_WINDOW)
             .find(|(t, candidate)| after.is_none_or(|a| **t > a) && fits(**candidate))?;
-        self.bypassed = Some((ticket, count + 1));
+        self.bypassed = Some((seed_key, count + 1));
         Some((next, candidate))
     }
 }

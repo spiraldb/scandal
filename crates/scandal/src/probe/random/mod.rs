@@ -34,8 +34,8 @@ mod tests {
         ReadTarget,
     };
     use crate::plan::{
-        ColMask, DeleteSource, EvalCx, FieldId, FieldMask, FieldTable, IoCx, LeafNode, Plan,
-        ReadBuffers, RowSet, ZoneBounds, ZoneSource,
+        ColMask, DeleteSource, FieldId, FieldMask, FieldTable, LeafDecodeContext, LeafNode, NodeIo,
+        Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSource,
     };
 
     use crate::probe::ProbeCache;
@@ -63,7 +63,7 @@ mod tests {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut EvalCx<'_>,
+            _cx: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let mut out = Vec::new();
             for r in rows.to_runs_vec() {
@@ -132,7 +132,7 @@ mod tests {
         fn fetch_deleted(
             &self,
             _surviving: &RowSet,
-            _io: &mut IoCx<'_>,
+            _io: &mut NodeIo<'_>,
         ) -> BoxFuture<'_, VortexResult<RowSet>> {
             self.fetch_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
@@ -151,7 +151,7 @@ mod tests {
         fn fetch_deleted(
             &self,
             surviving: &RowSet,
-            _io: &mut IoCx<'_>,
+            _io: &mut NodeIo<'_>,
         ) -> BoxFuture<'_, VortexResult<RowSet>> {
             self.fetch_calls.fetch_add(1, Ordering::SeqCst);
             let out = surviving.intersect(&self.deleted);
@@ -166,7 +166,7 @@ mod tests {
         fn fetch_deleted<'a>(
             &'a self,
             _surviving: &'a RowSet,
-            io: &'a mut IoCx<'_>,
+            io: &'a mut NodeIo<'_>,
         ) -> BoxFuture<'a, VortexResult<RowSet>> {
             Box::pin(async move {
                 io.fetch([self.0]).await?;

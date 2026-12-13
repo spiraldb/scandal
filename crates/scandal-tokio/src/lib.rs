@@ -8,6 +8,6 @@ pub mod shared_pump;
 pub mod stream;
 
 pub use object_store_driver::ObjectStoreDriver;
-pub use runtime::{RuntimeIoGuard, RuntimeIoRouter, ScanRuntime, ScanRuntimeBuilder};
+pub use runtime::{RuntimeIoRouter, RuntimePumpGuard, ScanRuntime, ScanRuntimeBuilder};
 pub use shared_pump::{IoPumpMetrics, SharedIoPump};
 pub use stream::ScanArrayStream;

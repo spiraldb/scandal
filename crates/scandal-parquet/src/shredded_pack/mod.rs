@@ -42,7 +42,7 @@ use vortex_session::VortexSession;
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId};
 use scandal::morsel::ColumnCache;
 use scandal::plan::{
-    EvalCx, FieldId, FieldMask, IoCx, LeafNode, NestedNode, Plan, ReadBuffers, RowSet,
+    FieldId, FieldMask, LeafDecodeContext, LeafNode, NestedNode, NodeIo, Plan, ReadBuffers, RowSet,
     SeekGranularity,
 };
 
@@ -563,7 +563,7 @@ impl NestedNode for ShreddedPack {
         &'a self,
         rows: &'a RowSet,
         masks: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         let rows = rows.clone();
         // Stage reads before returning so the caller can drive I/O before polling this future.
@@ -633,7 +633,7 @@ impl LeafNode for ShreddedPack {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut EvalCx<'_>,
+        cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let root_node = self.root_compiled()?;
         let needed = self.planned_ranges(rows, &root_node.leaves)?;
@@ -644,7 +644,7 @@ impl LeafNode for ShreddedPack {
 
 /// Single sub-field `LeafNode` inside a nested `ShreddedPack` (`List<Struct<f_0 .. f_{M-1}>>`),
 /// used for late-materialization across nested struct leaves while sharing Dremel `offsets`/`validity`
-/// in `EvalCx::col_cache_mut()` (`S4`).
+/// in `LeafDecodeContext::col_cache_mut()` (`S4`).
 #[derive(Debug)]
 pub struct ShreddedSubFieldLeaf {
     pack: ShreddedPack,
@@ -682,7 +682,7 @@ impl LeafNode for ShreddedSubFieldLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut EvalCx<'_>,
+        cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let needed = self.pack.planned_ranges(rows, &self.sub_leaves)?;
         let slices = slice_range_pairs_from_read_buffers(self.pack.object_id, &needed, bufs)?;

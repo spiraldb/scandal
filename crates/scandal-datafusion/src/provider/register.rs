@@ -9,7 +9,7 @@ use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
 use scandal::format::{Directory, FileFormat};
 use scandal::io::ObjectSpec;
-use scandal::plan::{IoCx, LazyNode};
+use scandal::plan::{LazyNode, NodeIo};
 
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
@@ -47,7 +47,7 @@ impl TableIo {
     ) -> DFResult<Arc<dyn LazyNode>> {
         let scope = self.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         io.bind_object(&spec).map_err(vortex_to_df_err)?;
         drive_with_pump(format.open(&spec, &mut io), &self.pump)
             .await

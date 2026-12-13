@@ -43,8 +43,8 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
 use scandal::plan::ListMapping;
 use scandal::plan::{
-    ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
-    RowSet, and, col, gt_eq, lit, lt,
+    ColMask, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafDecodeContext, LeafNode, Plan,
+    ReadBuffers, RowSet, and, col, gt_eq, lit, lt,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,7 +151,7 @@ impl LeafNode for SyntheticSegmentLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if rows.is_empty() {
             return self.arr.slice(0..0);

@@ -18,8 +18,9 @@ use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
-    AggRequest, BoundExpression, EvalCx, EvidenceCost, IndexEvidence, IoCx, LeafNode, Plan,
-    ReadBuffers, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource, lit, lt, root,
+    AggRequest, BoundExpression, EvidenceCost, IndexEvidence, LeafDecodeContext, LeafNode, NodeIo,
+    Plan, ReadBuffers, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource, lit, lt,
+    root,
 };
 
 const ID: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -42,7 +43,12 @@ impl LeafNode for SparseFile {
 
     fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
 
-    fn decode(&self, rows: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        rows: &RowSet,
+        _: &ReadBuffers,
+        _: &mut LeafDecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         assert!(rows.len() <= 2);
         self.decoded.fetch_add(1, Ordering::Relaxed);
         Ok(
@@ -72,7 +78,7 @@ impl ZoneSource for SparseFile {
         &'a self,
         req: &'a AggRequest,
         zones: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             assert!(req.is_row_count());
@@ -157,7 +163,7 @@ impl SecondaryIndex for SparseFile {
         &'a self,
         _: &'a BoundExpression,
         span: Range<u64>,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
             let hits = RowSet::from_indices(vec![0, self.row_count() - 1]);

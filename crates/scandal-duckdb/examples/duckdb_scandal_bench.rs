@@ -21,7 +21,7 @@ use scandal::kernel::CoalesceConfig;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
-    ColMask, CompareOperator, FieldId, FloatOrder, IoCx, ScalarCompareMode, bound,
+    ColMask, CompareOperator, FieldId, FloatOrder, NodeIo, ScalarCompareMode, bound,
 };
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_format::DuckDbDatabase;
@@ -341,10 +341,10 @@ fn run_direct_scandal_vs_duckdb(
     open_drv.insert(obj_id, Arc::clone(&file), file_len);
     let scope = open_sched.scope();
     let mut io_sess = scope.session();
-    let mut io_cx = IoCx::new(&scope, &mut io_sess);
+    let mut node_io = NodeIo::new(&scope, &mut io_sess);
 
     let db = {
-        let mut pinned = Box::pin(DuckDbDatabase::open(obj_id, &mut io_cx));
+        let mut pinned = Box::pin(DuckDbDatabase::open(obj_id, &mut node_io));
         let mut cx = Context::from_waker(Waker::noop());
         loop {
             match pinned.as_mut().poll(&mut cx) {

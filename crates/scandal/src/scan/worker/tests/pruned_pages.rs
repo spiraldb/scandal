@@ -215,11 +215,11 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 match workers[slot].step()? {
                     WorkerProgress::Batch(batch) => {
                         assert!(batch.len() <= 2);
-                        if let Some(ticket) = suffix.take() {
+                        if let Some(issued) = suffix.take() {
                             let charged = scan.resource_snapshot().ordered_bytes;
                             assert!(charged > 0 && !scan.shared_work_exhausted());
                             workers[1] = scan.worker();
-                            drop(ticket);
+                            drop(issued);
                             assert!(!scan.is_cancelled());
                             assert_eq!(scan.resource_snapshot().ordered_bytes, charged);
                         }
@@ -402,7 +402,7 @@ impl LeafNode for PagedElements {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        cx: &mut EvalCx<'_>,
+        cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if let Some(old) = self.previous.lock().replace(rows.clone()) {
             assert!(

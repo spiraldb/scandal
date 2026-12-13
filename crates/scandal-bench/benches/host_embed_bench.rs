@@ -49,14 +49,14 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
-    DynamicExpressionSource, EvalCx, FieldMaskOps, FieldPath, LazyNode, LeafNode, ReadBuffers,
-    ScalarFnExprExt, SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource, and, col, get_item,
-    gt_eq, lit, lt_eq, root,
+    DynamicExpressionSource, FieldMaskOps, FieldPath, LazyNode, LeafDecodeContext, LeafNode,
+    ReadBuffers, ScalarFnExprExt, SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource, and, col,
+    get_item, gt_eq, lit, lt_eq, root,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FetchPriority, FieldId, IoCx, IoIntent, IoLimits, IoRequest,
-    IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
-    SortOrder, ZoneKeySpan,
+    ByteRead, CoalesceConfig, ColMask, FetchPriority, FieldId, IoIntent, IoLimits, IoRequest,
+    IoScheduler, NodeIo, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint,
+    RowSet, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::{RecordBatchStream, SyncPullScanner};
@@ -95,7 +95,7 @@ async fn open_projected(
     cols: &ColMask,
     requirements: LayoutRequirements,
     hints: LayoutHints,
-    io: &mut IoCx<'_>,
+    io: &mut NodeIo<'_>,
 ) -> vortex::error::VortexResult<Arc<Plan>> {
     let spec = io
         .scheduler()
@@ -454,14 +454,14 @@ async fn bench_host_shape_nvme(
             let mut sess = scope.session();
             let format = VortexFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scope, &mut sess);
+                let mut node_io = NodeIo::new(&scope, &mut sess);
                 open_projected(
                     &format,
                     obj_id,
                     &proj_mask,
                     LayoutRequirements::default(),
                     morsels_of(65_536),
-                    &mut io_cx,
+                    &mut node_io,
                 )
                 .await
             });
@@ -471,14 +471,14 @@ async fn bench_host_shape_nvme(
             let mut sess = scope.session();
             let format = ParquetFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scope, &mut sess);
+                let mut node_io = NodeIo::new(&scope, &mut sess);
                 open_projected(
                     &format,
                     obj_id,
                     &proj_mask,
                     LayoutRequirements::default(),
                     morsels_of(65_536),
-                    &mut io_cx,
+                    &mut node_io,
                 )
                 .await
             });
@@ -664,7 +664,7 @@ impl ZoneSource for VortexOrderkeyZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, vortex::error::VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         let col_dt = input.dtype().clone();
@@ -691,7 +691,7 @@ impl ZoneSource for VortexOrderkeyZoneSource {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, vortex::error::VortexResult<Vec<Option<vortex::scalar::Scalar>>>> {
         if live_zones.selected_count() == 0 {
             return Box::pin(async { Ok(Vec::new()) });
@@ -1034,14 +1034,14 @@ async fn bench_dynamic_filter_case(
                 ..LayoutRequirements::default()
             };
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scope, &mut sess);
+                let mut node_io = NodeIo::new(&scope, &mut sess);
                 open_projected(
                     &format,
                     obj_id,
                     &proj_mask,
                     requirements,
                     morsels_of(100_000),
-                    &mut io_cx,
+                    &mut node_io,
                 )
                 .await
             });
@@ -1213,12 +1213,12 @@ async fn open_vortex_zoned_plan_sans_io(
         .object_spec(obj_id)
         .ok_or("vortex file is not registered")?;
     let mut open_fut = Box::pin(async {
-        let mut io_cx = IoCx::new(&scope, &mut sess);
-        let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
+        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
         let request = ScanRequest::project_columns(node.dtype(), None, ColMask::all())?
             .with_hints(morsels_of(if is_cloud { 65_536 } else { 8_192 }))
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-        let plan = node.expand(&request, &mut io_cx).await?;
+        let plan = node.expand(&request, &mut node_io).await?;
         Ok::<_, vortex::error::VortexError>((node.footer().clone(), plan))
     });
     let (footer, raw_plan) = drive_host_driver_future(open_fut.as_mut(), scheduler, driver).await?;
@@ -1229,7 +1229,7 @@ async fn open_vortex_zoned_plan_sans_io(
         FieldId(0),
         obj_id,
         session,
-        &mut IoCx::new(&scope, &mut z_sess),
+        &mut NodeIo::new(&scope, &mut z_sess),
     )?
     else {
         return Ok(raw_plan);
@@ -1442,14 +1442,14 @@ async fn bench_row_limit_case(
             let mut sess = scope.session();
             let format = VortexFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scope, &mut sess);
+                let mut node_io = NodeIo::new(&scope, &mut sess);
                 open_projected(
                     &format,
                     obj_id,
                     &proj_mask,
                     LayoutRequirements::default(),
                     morsels_of(8_192),
-                    &mut io_cx,
+                    &mut node_io,
                 )
                 .await
             });
@@ -1459,14 +1459,14 @@ async fn bench_row_limit_case(
             let mut sess = scope.session();
             let format = ParquetFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scope, &mut sess);
+                let mut node_io = NodeIo::new(&scope, &mut sess);
                 open_projected(
                     &format,
                     obj_id,
                     &proj_mask,
                     LayoutRequirements::default(),
                     morsels_of(if row_limit.is_some() { 8_192 } else { 65_536 }),
-                    &mut io_cx,
+                    &mut node_io,
                 )
                 .await
             });
@@ -1647,7 +1647,7 @@ impl LeafNode for OrcStripeStructLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> vortex::error::VortexResult<ArrayRef> {
         let Some(bounds) = rows.bounds() else {
             return Ok(StructArray::try_new(
@@ -2221,7 +2221,7 @@ async fn bench_four_format_unified_stream(
             let all_cols = ColMask::all();
 
             let mut f_vx = Box::pin(async {
-                let mut cx = IoCx::new(&scope, &mut s1);
+                let mut cx = NodeIo::new(&scope, &mut s1);
                 open_projected(
                     &vx_format,
                     vx_id,
@@ -2233,7 +2233,7 @@ async fn bench_four_format_unified_stream(
                 .await
             });
             let mut f_pq = Box::pin(async {
-                let mut cx = IoCx::new(&scope, &mut s2);
+                let mut cx = NodeIo::new(&scope, &mut s2);
                 open_projected(
                     &pq_format,
                     pq_id,
@@ -2245,7 +2245,7 @@ async fn bench_four_format_unified_stream(
                 .await
             });
             let mut f_ice = Box::pin(async {
-                let mut cx = IoCx::new(&scope, &mut s3);
+                let mut cx = NodeIo::new(&scope, &mut s3);
                 open_projected(
                     &vx_format,
                     ice_id,

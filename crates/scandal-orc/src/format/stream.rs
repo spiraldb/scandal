@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use scandal::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
 use scandal::plan::{
-    EvalCx, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers, RowSet,
+    FieldMask, FieldMaskOps, FieldTable, LeafDecodeContext, LeafNode, Plan, ReadBuffers, RowSet,
     SeekGranularity,
 };
 use vortex_array::arrays::{BoolArray, ExtensionArray, PrimitiveArray, VarBinViewArray};
@@ -124,7 +124,7 @@ impl LeafNode for ColumnStreamLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let key = self.cache_key();
         let stream = match self.block_cache.get(&key) {

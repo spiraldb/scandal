@@ -19,8 +19,8 @@ use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadH
 use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
-    AggRequest, Field, FieldId, FieldMask, FieldMaskOps, IoCx, LazyLayout, LazyNode,
-    MetadataRequest, Plan, RowRestriction, ValueBound, ZoneSelection, ZoneSource,
+    AggRequest, Field, FieldId, FieldMask, FieldMaskOps, LazyLayout, LazyNode, MetadataRequest,
+    NodeIo, Plan, RowRestriction, ValueBound, ZoneSelection, ZoneSource,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -747,7 +747,7 @@ impl LazyNode for VortexLazyTableFile {
     fn expand<'a>(
         &'a self,
         request: &'a scandal::format::ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if request.deletes().is_some() {
             return Box::pin(async {

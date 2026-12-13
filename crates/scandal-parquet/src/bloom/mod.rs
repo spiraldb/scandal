@@ -17,7 +17,7 @@ use vortex_error::VortexResult;
 use scandal::compile::MembershipClause;
 use scandal::format::IndexProbeCounters;
 use scandal::io::{FetchPriority, ObjectId};
-use scandal::plan::{EvidenceCost, FieldId, IoCx};
+use scandal::plan::{EvidenceCost, FieldId, NodeIo};
 
 use crate::metadata::{ParquetRangeSlicer, ParquetSchemaMap, pq_err};
 
@@ -186,7 +186,7 @@ impl ParquetBloomStore {
         group: usize,
         schema: &ParquetSchemaMap,
         predicate: &BoundExpression,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<bool> {
         for probe in self.probes(group, schema, predicate) {
             let Some(sbbf) = self.get_or_load(group, probe.leaf, io).await? else {
@@ -219,7 +219,7 @@ impl ParquetBloomStore {
         &self,
         row_group_idx: usize,
         leaf_idx: usize,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Option<Arc<Sbbf>>> {
         let key = (row_group_idx, leaf_idx);
         if let Some(cached) = self.cache.read().get(&key).cloned() {

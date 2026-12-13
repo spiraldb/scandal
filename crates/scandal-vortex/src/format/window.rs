@@ -7,7 +7,8 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::plan::{
-    AggRequest, FieldId, FieldMaskOps, IoCx, MetadataRequest, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, FieldId, FieldMaskOps, MetadataRequest, NodeIo, ZoneBounds, ZoneSelection,
+    ZoneSource,
 };
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
@@ -136,7 +137,7 @@ impl ZoneSource for VortexWindowZoneStats {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move { Ok(self.aggregate(req, live_zones)) })
     }
@@ -145,7 +146,7 @@ impl ZoneSource for VortexWindowZoneStats {
         &'a self,
         reqs: &'a [AggRequest],
         live_zones: &'a ZoneSelection,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move { Ok(self.aggregates(reqs, live_zones)) })
     }

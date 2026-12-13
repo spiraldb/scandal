@@ -107,13 +107,20 @@ impl ZonePruner {
                     self.bounds.clone(),
                     self.request.session().clone(),
                 );
-                let task = NodeTask::new(ev, arg, scheduler, |src, (pf, bnds, session), io_cx| {
-                    Box::pin(async move {
-                        let mut exec_ctx = ExecutionCtx::new(session.clone());
-                        EvidenceEvaluator::eval_compiled_proof(pf, src, bnds, io_cx, &mut exec_ctx)
+                let task =
+                    NodeTask::new(ev, arg, scheduler, |src, (pf, bnds, session), node_io| {
+                        Box::pin(async move {
+                            let mut exec_ctx = ExecutionCtx::new(session.clone());
+                            EvidenceEvaluator::eval_compiled_proof(
+                                pf,
+                                src,
+                                bnds,
+                                node_io,
+                                &mut exec_ctx,
+                            )
                             .await
-                    })
-                });
+                        })
+                    });
                 self.phase = Some(ZoneProof { c_idx, task });
                 return;
             }

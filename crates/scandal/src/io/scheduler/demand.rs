@@ -15,19 +15,19 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_error::SharedVortexResult;
 
-use crate::budget::segment_budget::ConsumerTurn;
-use crate::budget::{CachedPermit, SegmentBudget};
+use crate::budget::segment_budget::InputProgressGuard;
+use crate::budget::{ResidentBytesPermit, SegmentBudget};
 use crate::io::read_batch::{BatchSink, BatchSlotId};
 use crate::io::scope::ScopeId;
 use crate::io::session::{CompletionSink, SessionId, SessionInbox};
 use crate::io::types::{
     ByteRead, CoalesceConfig, DispatchPriority, IoRequestId, IoResponse, MemoryPlacement, ReadHint,
 };
-use crate::sync::Callbacks;
+use crate::sync::CallbackPanicGuard;
 
 use super::IoScheduler;
-use super::reservation::ReadReservation;
-use super::seeds::{Seeds, Ticket};
+use super::reservation::PhysicalReadReservation;
+use super::seeds::{SeedKey, SeedQueue};
 
 pub(super) type DemandKey = (ByteRead, MemoryPlacement);
 pub(super) type ReadMemberKeys = SmallVec<[DemandKey; 1]>;
@@ -40,14 +40,14 @@ pub(super) type ResponsesByBatch =
 /// alive until the demand guard protecting their removal has been dropped.
 #[derive(Default)]
 pub(super) struct DeferredCacheDrops {
-    values: SmallVec<[(BufferHandle, Option<CachedPermit>); 2]>,
-    refunds: Option<ConsumerTurn>,
+    values: SmallVec<[(BufferHandle, Option<ResidentBytesPermit>); 2]>,
+    refunds: Option<InputProgressGuard>,
 }
 
 impl Drop for DeferredCacheDrops {
     fn drop(&mut self) {
         for item in self.values.drain(..) {
-            let _ = Callbacks::invoke(|| drop(item));
+            let _ = CallbackPanicGuard::invoke(|| drop(item));
         }
     }
 }
@@ -57,7 +57,7 @@ impl DeferredCacheDrops {
     // last destructor, including a synchronously re-entering refund.
     pub(super) fn protect(&mut self, budget: Option<&SegmentBudget>) {
         if self.refunds.is_none() {
-            self.refunds = budget.and_then(SegmentBudget::consumer_turn);
+            self.refunds = budget.and_then(SegmentBudget::input_progress_guard);
         }
     }
 
@@ -67,7 +67,7 @@ impl DeferredCacheDrops {
         }
     }
 
-    pub(super) fn buffer(&mut self, buffer: BufferHandle, permit: Option<CachedPermit>) {
+    pub(super) fn buffer(&mut self, buffer: BufferHandle, permit: Option<ResidentBytesPermit>) {
         self.values.push((buffer, permit));
     }
 
@@ -94,7 +94,7 @@ pub(super) type ImmediateResponse = (
 /// Explicit lifecycle state of a logical [`ByteRead`] entry inside an `ObjectShard` (`AGENTS.md` #3).
 pub(super) enum DemandEntryState {
     /// Queued in `StripeDemand`, optionally seeded in `StripeDemand::seeds` at `(DispatchPriority, seq)`.
-    Wanted { seed_key: Option<Ticket> },
+    Wanted { seed_key: Option<SeedKey> },
     /// Merged into an active `PhysicalRead` currently dispatched to the external I/O driver.
     InFlight,
     /// Previously fetched via coalescing (`Announce`/`Prefetch`); detached slice retained until consumed or scope-dropped (`R4`, `S9`).
@@ -103,7 +103,7 @@ pub(super) enum DemandEntryState {
         alignment: Alignment,
         backing: usize,
         buffer: BufferHandle,
-        _permit: Option<CachedPermit>,
+        _permit: Option<ResidentBytesPermit>,
     },
 }
 
@@ -114,7 +114,7 @@ pub(super) struct FetchSubscriber {
     pub(super) priority: Option<DispatchPriority>,
     /// This consumer cannot shed a wider allocation under hard pressure.
     pub(super) extent: Extent,
-    pub(super) live: super::LiveFetch,
+    pub(super) live: super::PendingFetchGuard,
     /// A device might be unable to satisfy a stronger sibling or hint.
     pub(super) alignment: Alignment,
     pub(super) session_id: SessionId,
@@ -234,7 +234,7 @@ impl DemandEntry {
     /// cache hit or an isolated retry it may still share the next result,
     /// but only a surviving required consumer may fund that retry.
     #[must_use]
-    pub(super) fn reopen(&mut self, seed_key: Option<Ticket>) -> DemandEntryState {
+    pub(super) fn reopen(&mut self, seed_key: Option<SeedKey>) -> DemandEntryState {
         for subscriber in &mut self.subscribers {
             if subscriber.priority == Some(DispatchPriority::Speculative) {
                 subscriber.priority = None;
@@ -308,7 +308,7 @@ impl DemandEntry {
 pub(super) struct InFlightGroup {
     pub(super) physical_read: ByteRead,
     pub(super) placement: MemoryPlacement,
-    pub(super) reservation: ReadReservation,
+    pub(super) reservation: PhysicalReadReservation,
     pub(super) member_keys: ReadMemberKeys,
     /// A hint may disappear before completion, but its bytes are still
     /// part of the physical transfer the driver was asked to perform.
@@ -324,7 +324,7 @@ pub(super) struct CoalescedSlab {
     /// Each cache grant has a scope and a normalized target. Multiple grants
     /// on the same backing still consume just one permit.
     pub(super) owners: FxHashSet<(ScopeId, ByteRead)>,
-    pub(super) _permit: Option<CachedPermit>,
+    pub(super) _permit: Option<ResidentBytesPermit>,
 }
 
 impl IoScheduler {
@@ -398,7 +398,7 @@ pub(super) struct StripeDemand {
     /// so it can neither gather neighbors nor be gathered by another seed.
     pub(super) wanted_ranges: BTreeSet<(MemoryPlacement, u64, u32)>,
     pub(super) position: Option<super::ready::Position>,
-    pub(super) seeds: Seeds,
+    pub(super) seeds: SeedQueue,
     pub(super) in_flight: HashMap<u32, InFlightGroup, FxBuildHasher>,
     /// Budget-accounted, scope-bound cache of recently completed coalesced reads that bridged
     /// inter-member gaps. Eliminates Wave-2 re-reads of gap bytes (e.g. `Dict` codes or sibling
@@ -417,7 +417,7 @@ impl StripeDemand {
             entries: HashMap::with_hasher(FxBuildHasher),
             wanted_ranges: BTreeSet::new(),
             position: None,
-            seeds: Seeds::default(),
+            seeds: SeedQueue::default(),
             in_flight: HashMap::with_hasher(FxBuildHasher),
             gap_slabs: VecDeque::new(),
         }
@@ -680,10 +680,10 @@ impl StripeDemand {
         for &m in member_keys {
             if let Some(m_entry) = self.entries.get_mut(&m) {
                 if let DemandEntryState::Wanted {
-                    seed_key: Some(ticket),
+                    seed_key: Some(seed_key),
                 } = m_entry.state
                 {
-                    self.seeds.remove(ticket);
+                    self.seeds.remove(seed_key);
                 }
                 m_entry.state = DemandEntryState::InFlight;
             }

@@ -56,12 +56,12 @@ impl fmt::Debug for ScanKvCache {
     }
 }
 
-struct TransientFlightCleanup<'a> {
+struct TransientFlightGuard<'a> {
     flights: &'a FlightTable<CacheKey, Option<ByteBuffer>>,
     key: CacheKey,
 }
 
-impl Drop for TransientFlightCleanup<'_> {
+impl Drop for TransientFlightGuard<'_> {
     fn drop(&mut self) {
         let _ = self.flights.remove(&self.key);
     }
@@ -159,12 +159,12 @@ impl ScanKvCache {
                     cached
                 }
                 FlightAcquire::Leader(leader) => self.drive_leader(key, leader).await,
-                FlightAcquire::Joined(mut ticket) => {
+                FlightAcquire::Joined(mut follower) => {
                     self.stats
                         .single_flight_coalesced
                         .fetch_add(1, Ordering::Relaxed);
                     loop {
-                        match ticket.poll() {
+                        match follower.poll() {
                             FlightPoll::Ready(Ok(val)) => break val,
                             FlightPoll::Ready(Err(_)) => break None,
                             FlightPoll::Promoted(leader) => {
@@ -201,7 +201,7 @@ impl ScanKvCache {
         // we immediately remove the slot from `self.flights` so `FlightTable` never retains entries
         // permanently past the in-flight window. Followers holding `Arc<FlightSlot>` still read
         // `FlightState::Ready` from their existing slot handle without losing the result!
-        let _cleanup = TransientFlightCleanup {
+        let _cleanup = TransientFlightGuard {
             flights: &self.flights,
             key,
         };

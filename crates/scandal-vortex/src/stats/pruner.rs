@@ -22,7 +22,7 @@ use vortex_session::VortexSession;
 
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::io::ObjectId;
-use scandal::plan::{FieldId, FieldMaskOps, IoCx, ZoneBounds, ZoneSource};
+use scandal::plan::{FieldId, FieldMaskOps, NodeIo, ZoneBounds, ZoneSource};
 
 use crate::registry::{DecodedZoneStatsCache, PrebuiltZoneStatColumns};
 
@@ -57,7 +57,7 @@ impl ZoneSource for VortexUniformZoneEvidence {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let Some(col_id) = FieldMaskOps::physical_field(input, &self.root_dtype) else {
             return Box::pin(async { Ok(None) });
@@ -111,7 +111,7 @@ impl ZoneSource for VortexElementaryZoneEvidence {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let Some(col_id) = FieldMaskOps::physical_field(input, &self.root_dtype) else {
             return Box::pin(async { Ok(None) });
@@ -143,7 +143,7 @@ impl VortexZonePruner {
         preloaded: &FxHashMap<u32, BufferHandle>,
         object_id: ObjectId,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Vec<Range<u64>>> {
         let (surviving, _) =
             Self::prune_windows_cached(footer, conjuncts, preloaded, None, object_id, session, io)
@@ -164,7 +164,7 @@ impl VortexZonePruner {
         zone_cache: Option<&DecodedZoneStatsCache>,
         object_id: ObjectId,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<(Vec<Range<u64>>, bool)> {
         let (surviving, sat_cols) = Self::prune_windows_with_satisfiable_cols(
             footer, conjuncts, preloaded, zone_cache, object_id, session, io,
@@ -182,7 +182,7 @@ impl VortexZonePruner {
         zone_cache: Option<&DecodedZoneStatsCache>,
         object_id: ObjectId,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<(Vec<Range<u64>>, FxHashSet<FieldId>)> {
         let root_layout = footer.layout();
         let full_rows = root_layout.row_count();
@@ -396,7 +396,7 @@ fn evaluate_evidence_conjuncts(
     bounds: &ZoneBounds,
     nzones: usize,
     num_fields: usize,
-    io: &mut IoCx<'_>,
+    io: &mut NodeIo<'_>,
     exec_ctx: &mut vortex_array::ExecutionCtx,
 ) -> (Vec<bool>, FxHashSet<FieldId>) {
     let mut falsified = vec![false; nzones];
@@ -454,7 +454,7 @@ async fn collect_field_zone_windows(
     zone_cache: Option<&DecodedZoneStatsCache>,
     object_id: ObjectId,
     session: &VortexSession,
-    io: &mut IoCx<'_>,
+    io: &mut NodeIo<'_>,
 ) -> VortexResult<Option<Vec<(Range<u64>, ZoneStats)>>> {
     let row_count = layout.row_count();
     if row_count == 0 {
@@ -548,7 +548,7 @@ async fn decode_zone_stats_layout(
     zone_cache: Option<&DecodedZoneStatsCache>,
     object_id: ObjectId,
     session: &VortexSession,
-    io: &mut IoCx<'_>,
+    io: &mut NodeIo<'_>,
 ) -> VortexResult<Option<Vec<ZoneStats>>> {
     if let Some(flat) = zones_layout.as_opt::<Flat>() {
         let seg_ids = zones_layout.segment_ids();
@@ -635,7 +635,7 @@ async fn try_collect_uniform_prebuilt_cols(
     zone_cache: Option<&DecodedZoneStatsCache>,
     object_id: ObjectId,
     session: &VortexSession,
-    io: &mut IoCx<'_>,
+    io: &mut NodeIo<'_>,
 ) -> VortexResult<UniformPrebuiltResult> {
     let full_rows = root_layout.row_count();
     if full_rows == 0 || !root_layout.dtype().is_struct() {

@@ -56,9 +56,9 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, EvalCx, FieldId, FieldMask,
-    FieldMaskOps, FieldTable, IoCx, LazyLayout, LazyNode, LeafNode, NumericalAggregateOpts, Plan,
-    ReadBuffers, RowSet, ZoneBounds, ZoneSelection, ZoneSource, bound,
+    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, FieldId, FieldMask, FieldMaskOps,
+    FieldTable, LazyLayout, LazyNode, LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts,
+    Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
 
 // ============================================================================
@@ -117,7 +117,7 @@ impl LeafNode for TrackedLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let target = ReadTarget::new(self.object, ByteRead::range(self.offset, 64));
         vortex_ensure!(
@@ -230,7 +230,7 @@ impl ZoneSource for MockZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1) {
             return Box::pin(async { Ok(None) });
@@ -255,7 +255,7 @@ impl ZoneSource for MockZoneSource {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let bounds = &self.bounds;
         let per_zone = &self.per_zone;
@@ -389,7 +389,7 @@ impl LazyNode for SummarizableLazyNode {
     fn expand<'a>(
         &'a self,
         _request: &'a scandal::format::ExpansionRequest,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expand_calls.fetch_add(1, Ordering::Relaxed);
         let plan = Arc::clone(&self.fallback_plan);
@@ -1535,7 +1535,7 @@ impl ZoneSource for OverlappingZones {
         &'a self,
         _: &'a AggRequest,
         selected: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             Ok(selected

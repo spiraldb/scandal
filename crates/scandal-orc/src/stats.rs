@@ -9,7 +9,7 @@ use vortex_array::scalar::{PValue, Scalar};
 use vortex_error::VortexResult;
 
 use scandal::compile::ZoneStats;
-use scandal::plan::{AggRequest, IoCx, ZoneBounds, ZoneSelection, ZoneSource};
+use scandal::plan::{AggRequest, NodeIo, ZoneBounds, ZoneSelection, ZoneSource};
 
 /// ORC `RowIndex` stride (default 10,000 rows).
 pub const ORC_ROW_INDEX_STRIDE: u64 = 10_000;
@@ -98,7 +98,7 @@ impl ZoneSource for OrcRowIndexZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if !input.is_root() || input.dtype().is_struct() {
             return Box::pin(async { Ok(None) });
@@ -115,7 +115,7 @@ impl ZoneSource for OrcRowIndexZoneSource {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let bounds = self.zone_bounds();
         if live_zones.zone_count() != bounds.len()

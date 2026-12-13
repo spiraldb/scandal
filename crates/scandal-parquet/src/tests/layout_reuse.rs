@@ -13,7 +13,9 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
+use scandal::plan::{
+    ColMask, CompareOperator, FieldId, LazyNode, NodeIo, Plan, bound, col, dynamic,
+};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -102,7 +104,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         opener.register(spec.clone());
         let scope = opener.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         let open = ParquetFile::open(&spec, ParquetSession::new(), &mut io);
         run_sans_io(&opener, &bytes, open)?.0
     };

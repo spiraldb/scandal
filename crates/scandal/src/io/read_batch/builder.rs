@@ -1,7 +1,7 @@
 //! Freeze a group of required reads and related passive hints.
 
 use super::{BatchSlotId, ReadBatch};
-use crate::io::scheduler::ReadAhead;
+use crate::io::scheduler::ReadAheadLease;
 use crate::io::{
     FetchPriority, IoIntent, IoRequest, IoSession, MemoryPlacement, ReadHint, ReadTarget,
 };
@@ -62,7 +62,7 @@ impl ReadBatchBuilder {
         if !self.announces.is_empty()
             && let Some(io) = session.scheduler.upgrade()
         {
-            return batch.with_hints(Some(ReadAhead::stage_with_hints(
+            return batch.with_hints(Some(ReadAheadLease::stage_with_hints(
                 &io,
                 session,
                 &self.announces,

@@ -42,10 +42,10 @@ use crate::kernel::CoalesceConfig;
 use crate::plan::ListMapping;
 use crate::plan::{
     AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DeleteSource,
-    DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx,
-    EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable, IndexEvidence,
-    IoCx, LazyLayout, LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers,
-    RowSet, ScalarFnExprExt, ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId,
+    DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost,
+    Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable, IndexEvidence, LazyLayout,
+    LazyNode, LeafDecodeContext, LeafNode, NodeIo, PartitionRowIndex, PartitionSource, Plan,
+    ReadBuffers, RowSet, ScalarFnExprExt, ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId,
     UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic,
     eq, get_item, gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
@@ -87,7 +87,7 @@ impl LeafNode for CountingLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         let idx: Vec<u64> = rows.to_runs_vec().into_iter().flatten().collect();
@@ -130,7 +130,7 @@ impl SecondaryIndex for CountingColIoIndex {
         &self,
         _predicate: &BoundExpression,
         _row_span: Range<u64>,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
         self.eval_calls.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(IndexEvidence::Unknown) })
@@ -433,7 +433,7 @@ impl LazyNode for EphemeralDictLazyNode {
     fn expand<'a>(
         &'a self,
         _request: &'a crate::format::ExpansionRequest,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         // Even morsels: code 0 == "AIR", code 1 == "RAIL".
         // Odd morsels:  code 0 == "RAIL", code 1 == "AIR".
@@ -559,7 +559,7 @@ impl LazyNode for IoBlockingLazy {
     fn expand<'a>(
         &'a self,
         _request: &'a crate::format::ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expand_values(io, [10, 20])
     }
@@ -568,7 +568,7 @@ impl LazyNode for IoBlockingLazy {
 impl IoBlockingLazy {
     fn expand_values<'a>(
         &'a self,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
         [first, second]: [i64; 2],
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let target = ReadTarget::new(self.object, ByteRead::range(0, 16));
@@ -740,7 +740,7 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
             &self,
             _rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut EvalCx<'_>,
+            _cx: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(
@@ -844,7 +844,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
             &'a self,
             _predicate: &'a BoundExpression,
             _row_span: Range<u64>,
-            io: &'a mut IoCx<'_>,
+            io: &'a mut NodeIo<'_>,
         ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             let mut b = ReadBatchBuilder::with_capacity(1);
@@ -996,7 +996,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
             &self,
             _rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut EvalCx<'_>,
+            _cx: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(bufs.get(&target).is_some(), "missing chunk buffer");
@@ -1028,7 +1028,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
         fn expand<'a>(
             &'a self,
             _request: &'a crate::format::ExpansionRequest,
-            io: &'a mut IoCx<'_>,
+            io: &'a mut NodeIo<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.footer_offset, 16));
             let mut b = ReadBatchBuilder::with_capacity(1);
@@ -1221,7 +1221,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut EvalCx<'_>,
+            _cx: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(bufs.get(&target).is_some(), "missing buffer");
@@ -1466,7 +1466,7 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
             &self,
             _rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut EvalCx<'_>,
+            _cx: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(bufs.get(&target).is_some(), "missing coalesced buffer");
@@ -2178,7 +2178,7 @@ impl ZoneSource for FixedI64ZoneSource {
         _input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         let col_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
@@ -2196,7 +2196,7 @@ impl ZoneSource for FixedI64ZoneSource {
         &self,
         _req: &AggRequest,
         selected: &ZoneSelection,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         ready(Ok(vec![None; selected.selected_count()])).boxed()
     }
@@ -2229,7 +2229,7 @@ impl LazyNode for QueryRecordingLazyFile {
     fn expand<'a>(
         &'a self,
         request: &'a crate::format::ExpansionRequest,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let demand = &*request.demand_for(self.dtype());
         self.recorded_filters.lock().push(
@@ -2453,7 +2453,7 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut EvalCx<'_>,
+            _cx: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(bufs.get(&target).is_some(), "missing buffer");
@@ -2905,7 +2905,7 @@ impl LeafNode for TrackingLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         let idx: Vec<u64> = rows.to_runs_vec().into_iter().flatten().collect();
@@ -2965,7 +2965,7 @@ impl ZoneSource for FixedElemZoneSource {
         _input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         ready(ZoneStats::bind_stat_array(
@@ -2982,7 +2982,7 @@ impl ZoneSource for FixedElemZoneSource {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let bounds = self.zone_bounds();
         let mut out = Vec::with_capacity(live_zones.selected_count());
@@ -3924,7 +3924,7 @@ impl LeafNode for RawArrayLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if rows.len() == self.arr.len() as u64 {
             return Ok(self.arr.clone());
@@ -3945,7 +3945,7 @@ impl DeleteSource for StaticDeleteSource {
     fn fetch_deleted(
         &self,
         _surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         ready(Ok(self.0.clone())).boxed()
     }
@@ -4731,7 +4731,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
             &self,
             _predicate: &BoundExpression,
             _row_span: Range<u64>,
-            _io: &mut IoCx<'_>,
+            _io: &mut NodeIo<'_>,
         ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
             ready(Ok(IndexEvidence::Exact(self.exact_rows.clone()))).boxed()
         }
@@ -5512,7 +5512,7 @@ impl crate::plan::NestedNode for FreshNestedNode {
         &self,
         rows: &RowSet,
         _masks: &[FieldMask],
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
         let mut idxs = Vec::with_capacity(rows.len() as usize);
         for r in rows.to_runs_vec() {
@@ -6068,7 +6068,7 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
             &self,
             _rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut EvalCx<'_>,
+            _cx: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             Ok(self.arr.clone())
         }

@@ -2,13 +2,13 @@
 //! single seed off its queue. Its demand entry stays visible to subscribers
 //! until the offer commits, becomes stale, or returns its place in the queue.
 
-use crate::io::read_batch::unclaimed::Pull;
+use crate::io::read_batch::unclaimed::PullSnapshot;
 use vortex_error::VortexError;
 
 use crate::budget::segment_budget::TransferPolicy;
-use crate::budget::{SegmentBudget, SegmentPermit};
+use crate::budget::{ActiveBytesPermit, SegmentBudget};
 use crate::io::IoRequestId;
-use crate::io::read_batch::{BatchSink, BatchSlotId, RequiredBy};
+use crate::io::read_batch::{BatchSink, BatchSlotId, DemandOrigin};
 use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::{
     ByteRead, CoalesceConfig, DispatchPriority, MemoryPlacement, PhysicalRead, PhysicalReadId,
@@ -17,21 +17,21 @@ use crate::io::types::{
 use super::super::demand::{
     DemandEntryState, DemandKey, InFlightGroup, ReadMemberKeys, StripeDemand,
 };
-use super::super::reservation::{ReadCharge, ReadReservation};
-use super::super::seeds::{Pass, Ticket};
+use super::super::reservation::{PhysicalReadReservation, TransferCharge};
+use super::super::seeds::{Pass, SeedKey};
 use super::super::{IoScheduler, ObjectShard};
 
 /// A refusal belongs to the requesting subscriber. Physical errors,
 /// in contrast, belong to everyone who joined the issued transfer.
-pub(super) enum Sponsor {
+pub(super) enum RequiredSubscriber {
     Inbox(SessionId, IoRequestId),
-    Batch(BatchSink, BatchSlotId, RequiredBy),
+    Batch(BatchSink, BatchSlotId, DemandOrigin),
 }
 
-impl Sponsor {
-    pub fn pull(&self) -> Option<(&BatchSink, &Pull)> {
+impl RequiredSubscriber {
+    pub fn pull(&self) -> Option<(&BatchSink, &PullSnapshot)> {
         match self {
-            Self::Batch(batch, _, RequiredBy::Pull(wait, _)) => Some((batch, wait)),
+            Self::Batch(batch, _, DemandOrigin::Pull(wait, _)) => Some((batch, wait)),
             _ => None,
         }
     }
@@ -112,23 +112,21 @@ impl Seed {
         }
     }
 
-    pub fn ticket(self) -> Ticket {
+    pub fn seed_key(self) -> SeedKey {
         (self.priority, self.sequence)
     }
 
     fn is_current(self, stripe_demand: &StripeDemand) -> bool {
         stripe_demand.entries.get(&self.key).is_some_and(|entry| matches!(
-            entry.state, DemandEntryState::Wanted { seed_key: Some(token) } if token == (self.priority, self.sequence)
+            entry.state, DemandEntryState::Wanted { seed_key: Some(token) } if token == self.seed_key()
         ))
     }
 
     /// An upgrade, another dispatch, or cancellation may have consumed this
-    /// ticket while the executor was obtaining memory.
+    /// seed key while the executor was obtaining memory.
     pub fn restore(self, stripe_demand: &mut StripeDemand) -> bool {
         if self.is_current(stripe_demand) {
-            stripe_demand
-                .seeds
-                .restore((self.priority, self.sequence), self.key);
+            stripe_demand.seeds.restore(self.seed_key(), self.key);
             true
         } else {
             false
@@ -137,7 +135,7 @@ impl Seed {
 }
 
 pub(super) enum ReadFunding {
-    Funded(ReadCharge),
+    Funded(TransferCharge),
     Wait,
     DeclineSpeculation,
     Denied(VortexError),
@@ -156,7 +154,7 @@ impl ReadOffer {
         session: Option<SessionId>,
         remaining: Option<usize>,
         pass: Pass,
-        after: Option<Ticket>,
+        after: Option<SeedKey>,
         coalesce: Option<CoalesceConfig>,
         scheduler: &IoScheduler,
     ) -> Option<Self> {
@@ -239,11 +237,11 @@ impl ReadOffer {
         })
     }
 
-    pub fn required_by(
+    pub fn required_subscriber(
         &self,
         stripe_demand: &StripeDemand,
         session: Option<SessionId>,
-    ) -> Option<(usize, Sponsor)> {
+    ) -> Option<(usize, RequiredSubscriber)> {
         stripe_demand
             .entries
             .get(&self.seed.key)?
@@ -255,18 +253,18 @@ impl ReadOffer {
                     && f.priority.is_some_and(|priority| priority.is_required())
             })
             .filter_map(|(index, f)| {
-                let sponsor = match &f.sink {
-                    CompletionSink::Inbox(_, id) => Sponsor::Inbox(f.session_id, *id),
+                let subscriber = match &f.sink {
+                    CompletionSink::Inbox(_, id) => RequiredSubscriber::Inbox(f.session_id, *id),
                     CompletionSink::Batch { batch, slot } => {
-                        Sponsor::Batch(batch.clone(), *slot, batch.required_by()?)
+                        RequiredSubscriber::Batch(batch.clone(), *slot, batch.demand_origin()?)
                     }
                 };
-                Some((index, sponsor))
+                Some((index, subscriber))
             })
             // A shared dependency of the oldest incomplete retry must
             // be priced for that same pull even when it subscribed last.
             .min_by_key(|(_, s)| match s {
-                Sponsor::Batch(_, _, RequiredBy::Pull(_, partial)) => {
+                RequiredSubscriber::Batch(_, _, DemandOrigin::Pull(_, partial)) => {
                     (true, partial.unwrap_or(u64::MAX))
                 }
                 _ => (false, 0),
@@ -287,8 +285,8 @@ impl ReadOffer {
             && self.seed.priority == DispatchPriority::Pioneer
     }
 
-    pub fn unmetered(&self) -> ReadCharge {
-        ReadCharge {
+    pub fn unmetered(&self) -> TransferCharge {
+        TransferCharge {
             bytes: self.read.len(),
             permit: None,
         }
@@ -299,8 +297,8 @@ impl ReadOffer {
     /// Only an indispensable seed can evict cached data or request progress.
     pub fn try_fund(&mut self, budget: &SegmentBudget) -> ReadFunding {
         let placement = self.seed.key.1;
-        let granted = |permit: SegmentPermit| {
-            ReadFunding::Funded(ReadCharge {
+        let granted = |permit: ActiveBytesPermit| {
+            ReadFunding::Funded(TransferCharge {
                 bytes: permit.bytes(),
                 permit: Some(permit),
             })
@@ -358,7 +356,7 @@ impl ReadOffer {
         stripe_demand: &mut StripeDemand,
         shard: &ObjectShard,
         stripe: usize,
-        reservation: ReadReservation,
+        reservation: PhysicalReadReservation,
     ) -> PhysicalRead {
         // Four stripe bits leave 28 sequence bits. Do not reuse a live ID.
         let seq = loop {

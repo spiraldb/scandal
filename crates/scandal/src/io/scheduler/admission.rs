@@ -65,8 +65,8 @@ impl IoScheduler {
     /// outside the dispatch and polling loops.
     #[must_use]
     pub fn resource_snapshot(&self) -> IoResourceSnapshot {
-        // The ordered index contains only dispatchable tickets. A provisional
-        // offer is off the queue until admission returns its original ticket.
+        // The ordered index contains only dispatchable seed keys. A provisional
+        // offer is off the queue until admission returns its original seed key.
         let seeded: Vec<_> = self
             .registry
             .read()

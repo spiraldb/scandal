@@ -45,7 +45,7 @@ impl SecondaryIndex for Postings {
         &'a self,
         expr: &'a BoundExpression,
         rows: Range<u64>,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         assert_eq!(expr, &self.predicate);
         self.probes.fetch_add(1, Ordering::Relaxed);
@@ -250,7 +250,7 @@ impl SecondaryIndex for Tighten {
         &'a self,
         _: &'a BoundExpression,
         rows: Range<u64>,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         let previous = self.0.swap(7, Ordering::SeqCst);
         let hits = RowSet::from_indices(rows.filter(|&r| TAGS[r as usize] < previous).collect());
@@ -297,7 +297,7 @@ impl crate::plan::PreparedIndex for Matches {
     fn eval<'a>(
         &'a self,
         rows: Range<u64>,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         assert_eq!(rows, 0..12);
         ready(Ok(IndexEvidence::Exact(self.0.clone()))).boxed()

@@ -39,7 +39,7 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggregateFnRef, BoundExpression, ColMask, CompareOperator, DeleteSource, FieldId, FloatOrder,
-    IoCx, LazyLayout, LazyNode, Plan, ScalarCompareMode, ZoneBounds, ZoneSource, and, col,
+    LazyLayout, LazyNode, NodeIo, Plan, ScalarCompareMode, ZoneBounds, ZoneSource, and, col,
     compare_with_mode, gt_eq, lit, lt, or,
 };
 use scandal::split::{ExpansionDepth, Split, SplitterProgress, SplitterState};
@@ -368,7 +368,7 @@ fn open_eager_multi_file_plan(
             )
         };
         let mut fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scope, &mut io_sess);
+            let mut node_io = NodeIo::new(&scope, &mut io_sess);
             open_planned(
                 format.as_ref(),
                 &spec,
@@ -377,7 +377,7 @@ fn open_eager_multi_file_plan(
                         .with_requirements(requirements)
                         .with_hints(hints))
                 },
-                &mut io_cx,
+                &mut node_io,
             )
             .await
         });
@@ -689,7 +689,7 @@ impl DeleteSource for CountingDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         self.fetch_calls.fetch_add(1, Ordering::SeqCst);
         let out = surviving.intersect(&self.deleted);
@@ -851,7 +851,7 @@ impl LazyNode for CountingManifestNode {
     fn expand<'a>(
         &'a self,
         _request: &'a scandal::format::ExpansionRequest,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expansions.fetch_add(1, Ordering::SeqCst);
         Box::pin(
@@ -931,7 +931,7 @@ impl ZoneSource for MultiZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<vortex_array::ArrayRef>>> {
         let bounds = self.zone_bounds();
         let col_dt = input.dtype().clone();
@@ -1127,7 +1127,7 @@ impl LazyNode for TwoRttLazyNode {
     fn expand<'a>(
         &'a self,
         request: &'a scandal::format::ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let fetch = |offset| [ReadTarget::new(self.object_id, ByteRead::range(offset, 8))];
@@ -1181,7 +1181,7 @@ impl ZoneSource for FloatZeroZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<vortex_array::ArrayRef>>> {
         let bounds = self.zone_bounds();
         let col_dt = input.dtype().clone();

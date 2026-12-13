@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
-use scandal::plan::{AggRequest, FieldId, IntegerSum, IoCx, SumWidth, ZoneSelection, ZoneSource};
+use scandal::plan::{AggRequest, FieldId, IntegerSum, NodeIo, SumWidth, ZoneSelection, ZoneSource};
 use vortex_array::aggregate_fn::fns::bounded_max::{
     BOUNDED_MAX_BOUND, BOUNDED_MAX_UNKNOWN, BoundedMax, BoundedMaxOptions,
 };
@@ -51,7 +51,7 @@ fn evaluate_table(
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let selected: ZoneSelection = [true, false, true].into_iter().collect();
     let result = source
         .eval_aggregate(request, &selected, &mut io)

@@ -183,12 +183,12 @@ impl CachePolicy for CostBenefitPolicy {
 /// Maintains a compact power-of-two `Box<[AtomicU64]>` 2-probe Bloom filter over [`CacheKey::digest`].
 /// On the first `should_store` for a key (after verifying the inner policy would admit it, so
 /// permanently ineligible keys never pollute the Bloom filter), sets the probe bits and returns
-/// [`StoreDecision::Skip`]. On the second and subsequent sightings, delegates to `inner`.
+/// [`StoreDecision::Skip`]. On the second and subsequent sightings, delegates to `store_policy`.
 ///
 /// Automatically clears the bitmap when bit occupancy exceeds `50%` so false-positive saturation
 /// can never degrade the filter into a 1-hit policy.
 pub struct SecondHitPolicy<P: CachePolicy> {
-    inner: P,
+    store_policy: P,
     words: Box<[AtomicU64]>,
     bit_mask: usize,
     total_bits: usize,
@@ -199,7 +199,7 @@ pub struct SecondHitPolicy<P: CachePolicy> {
 impl<P: CachePolicy> fmt::Debug for SecondHitPolicy<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecondHitPolicy")
-            .field("inner", &self.inner)
+            .field("store_policy", &self.store_policy)
             .field("total_bits", &self.total_bits)
             .field("bits_set", &self.bits_set.load(Ordering::Relaxed))
             .finish()
@@ -207,16 +207,16 @@ impl<P: CachePolicy> fmt::Debug for SecondHitPolicy<P> {
 }
 
 impl<P: CachePolicy> SecondHitPolicy<P> {
-    /// Wraps `inner` with a default `65,536`-bit (`8 KiB`) lock-free Bloom filter.
+    /// Wraps `store_policy` with a default `65,536`-bit (`8 KiB`) lock-free Bloom filter.
     #[must_use]
-    pub fn new(inner: P) -> Self {
-        Self::with_expected_keys(inner, 16_384)
+    pub fn new(store_policy: P) -> Self {
+        Self::with_expected_keys(store_policy, 16_384)
     }
 
-    /// Wraps `inner` with a Bloom filter sized to `~4` bits per expected distinct key
+    /// Wraps `store_policy` with a Bloom filter sized to `~4` bits per expected distinct key
     /// (rounded up to a power of two, at least `256` bits).
     #[must_use]
-    pub fn with_expected_keys(inner: P, expected_keys: usize) -> Self {
+    pub fn with_expected_keys(store_policy: P, expected_keys: usize) -> Self {
         let raw_bits = expected_keys.saturating_mul(4).max(256);
         let total_bits = raw_bits.next_power_of_two();
         let num_words = (total_bits / 64).max(4);
@@ -226,7 +226,7 @@ impl<P: CachePolicy> SecondHitPolicy<P> {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
-            inner,
+            store_policy,
             words,
             bit_mask: actual_bits - 1,
             total_bits: actual_bits,
@@ -235,10 +235,10 @@ impl<P: CachePolicy> SecondHitPolicy<P> {
         }
     }
 
-    /// Borrows the wrapped inner [`CachePolicy`].
+    /// Borrows the wrapped [`CachePolicy`].
     #[must_use]
-    pub const fn inner(&self) -> &P {
-        &self.inner
+    pub const fn store_policy(&self) -> &P {
+        &self.store_policy
     }
 
     /// Returns the approximate number of bits currently set in the Bloom filter.
@@ -323,11 +323,11 @@ impl<P: CachePolicy> SecondHitPolicy<P> {
 
 impl<P: CachePolicy> CachePolicy for SecondHitPolicy<P> {
     fn should_lookup(&self, ctx: &CacheLookupCandidate) -> bool {
-        self.inner.should_lookup(ctx)
+        self.store_policy.should_lookup(ctx)
     }
 
     fn should_store(&self, candidate: &CacheStoreCandidate) -> StoreDecision {
-        let decision = self.inner.should_store(candidate);
+        let decision = self.store_policy.should_store(candidate);
         if !decision.is_store() {
             return StoreDecision::Skip;
         }

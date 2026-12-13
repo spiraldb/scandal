@@ -15,7 +15,7 @@ use scandal::operator::scan::{
     AccumulatorSet, Scan, ScanOptions, ScanOrder, WorkerProgress, WorkerStep,
 };
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, IoCx, LazyLayout, LazyNode, NumericalAggregateOpts, Plan,
+    AggRequest, AggregateFnVTableExt, LazyLayout, LazyNode, NodeIo, NumericalAggregateOpts, Plan,
     RowIdLeaf,
 };
 use scandal::plan::{AggregateEmptyOptions, CompareOperator, dynamic};
@@ -251,7 +251,7 @@ impl LazyNode for WindowedFile {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.opens.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {

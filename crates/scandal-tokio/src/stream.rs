@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 use futures::Stream;
 use scandal::host::HostScanTelemetry;
 use scandal::operator::scan::{
-    Scan, ScanOrder, ScanParticipant, ScanResourceSnapshot, ScanWorker, WorkerExecutor,
-    WorkerProgress,
+    Scan, ScanLease, ScanOrder, ScanResourceSnapshot, ScanWorker, WorkerExecutor, WorkerProgress,
 };
 use scandal::sync::WaitRegistration;
 use vortex_array::arrays::ChunkedArray;
@@ -23,7 +22,7 @@ use vortex_array::stream::ArrayStream;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
-use crate::shared_pump::{IoPumpMetrics, PumpActivity, SharedIoPump};
+use crate::shared_pump::{IoPumpMetrics, PumpActivityGuard, SharedIoPump};
 
 /// Default [`ScanArrayStream::with_yield_interval`]: the longest a poll keeps running batches
 /// before yielding to the executor.
@@ -39,7 +38,7 @@ const DEFAULT_TARGET_BATCH_ROWS: usize = 8_192;
 enum StreamState {
     Active {
         worker: Box<ScanWorker>,
-        _activity: PumpActivity,
+        _activity: PumpActivityGuard,
     },
     Finished,
 }
@@ -77,17 +76,13 @@ impl ScanArrayStream {
     /// Spawns one partition stream (`1` `ScanWorker`) attached to `scan` and `pump`.
     #[must_use]
     pub fn new(scan: Arc<Scan>, pump: Arc<SharedIoPump>, dtype: DType) -> Self {
-        Self::from_participant(scan.participate(), pump, dtype)
+        Self::from_lease(scan.acquire_lease(), pump, dtype)
     }
 
     /// Transfer a pre-enrolled consumer to a worker without an idle interval.
     #[must_use]
-    pub fn from_participant(
-        participant: ScanParticipant,
-        pump: Arc<SharedIoPump>,
-        dtype: DType,
-    ) -> Self {
-        let scan = Arc::clone(participant.scan());
+    pub fn from_lease(resume_lease: ScanLease, pump: Arc<SharedIoPump>, dtype: DType) -> Self {
+        let scan = Arc::clone(resume_lease.scan());
         let worker = Box::new(scan.worker());
         let state = StreamState::Active {
             worker,

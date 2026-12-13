@@ -97,11 +97,11 @@ schema. Both `into_plan` and `into_layout` check opened files immediately.
 Deferred files undergo the same check when their metadata arrives.
 
 **Run membership.** A host that will start workers lazily reserves a
-`ScanParticipant` with `scan.participate()` before publishing a partition.
-The participant can span a gap with no workers. A worker registers its deque
+`ScanLease` with `scan.acquire_lease()` before publishing a partition.
+The lease can span a gap with no workers. A worker registers its deque
 on entry and returns capacity only after handing off unfinished work. Use
 `scan.try_worker(cap)` for bounded admission. When the final worker and
-participant leave, core cancels any backlog. A bare scan supports manual
+lease leave, core cancels any backlog. A bare scan supports manual
 replacement workers until the caller cancels or drops it. An empty frontier
 alone says nothing about work held by a worker or a host computation.
 Merge each scalar partial before retiring its worker. Use `scan.is_drained()?`
@@ -133,7 +133,7 @@ identifies the store, including the bucket and any path prefix. The v2
 fingerprint deliberately misses entries written with the previous scope rules.
 
 **I/O scopes.** Create a scope with `scheduler.scope()`, a session with
-`scope.session()` and a format context with `IoCx::new(&scope, &mut session)`.
+`scope.session()` and a format context with `NodeIo::new(&scope, &mut session)`.
 `io.submit_fetch(targets, priority)` publishes immediately. Await `batch.wait()`
 when the buffers are needed. Use `scope.flush(&mut session)` for lower-level
 requests. Every flush records the affected objects for cancellation, even
@@ -292,7 +292,7 @@ impl<K: MergeKey> Merge<K> {
 
 // List read progression (schematic)
 pub enum ListReadState {
-    NeedOffsets { parent_rows: RowSet, offsets_permit: Option<SegmentPermit> },
+    NeedOffsets { parent_rows: RowSet, offsets_permit: Option<ActiveBytesPermit> },
     NeedElements { parent_rows: RowSet, elem_rows: RowSet },
     Done,
 }
@@ -315,7 +315,7 @@ pub enum ListReadState {
 - **`Plan::Selected { data, restriction }`** intersects physical candidates with the live rows. Both `RowRestriction::Include` and `Exclude` use the exact local coordinates of `data`. Neither discharges residual predicates. Vortex window selections and Parquet page candidates use this wrapper. Stored visibility uses `Plan::Deleted`, even when the source lists live positions. Windows and splits rebase each mask separately. Both preserve safe bounds and invalidate whole-input exact aggregates. Restricted query results bypass the persisted result cache.
 - **`Plan::Indexed { data, evidence }`**: Splits cleanly per usage — pruning sub-plan keeps **only `evidence`**, projection sub-plan keeps **only `data`**, and aggregate sub-plan keeps **both** (`evidence` zero-I/O fast path → `data` fallback).
 - **Full `Plan::Dict` Handling (`codes: 0..N` vs `values: 0..D`)**:
-  1. **Dual domains & caching**: `values` is fetched/cached once per `share_id` via `FlightTable` + `SegmentCache` (Detach-on-Retain!) and registered in **`CanonicalSlots`** (PR `#12625`) on `EvalCx` rather than wrapped in a `Shared` encoding — keeping compressed execute-parent kernels (`LIKE` over FSST/OnPair) vectorized while `DuckDB ReusableDict` still hits across batches.
+  1. **Dual domains & caching**: `values` is fetched/cached once per `share_id` via `FlightTable` + `SegmentCache` (Detach-on-Retain!) and registered in **`CanonicalSlots`** (PR `#12625`) on `LeafDecodeContext` rather than wrapped in a `Shared` encoding — keeping compressed execute-parent kernels (`LIKE` over FSST/OnPair) vectorized while `DuckDB ReusableDict` still hits across batches.
   2. **Pushing expressions onto `values` (matching `vortex-scan/src/plan/builtins/take/mod.rs:182-265`)**: Push single-column sub-expressions `f(x)` onto `values (0..D)` **only when `f` is null-strict and infallible** (because nullable `codes` bypass `values`, and unreferenced garbage in `values` when `all_values_referenced == false` would crash fallible checked division/`CAST`!).
   3. **Runtime sparse-take escape hatch**: When prior conjuncts narrow `live_rows` so `live_rows.len() * 16 < D`, skip decoding all `D` values — gather `values.take(codes[live_rows])` first and evaluate `f` on the tiny slice.
   4. **Zero-`codes`-I/O short-circuits**: Evaluate pushed `C_i` on `values (0..D)` → `D`-bit mask. If `all_false()`, mark the whole range **`DefinitelyFalse`** (0 `codes` I/O!); if `all_true()` and `codes` are non-null, mark **`DefinitelyTrue`** (0 `codes` I/O!).
@@ -386,7 +386,7 @@ From inspecting PR [`#12594` (`ngates/io-scheduler`)](https://github.com/vortex-
   1. `vortex-io`'s declarative demand separation (`IoScheduler::take_reads` + `complete`), `ObjectSpec { identity, open, concurrency, coalesce, len }`, per-object `ObjectShard` locking, packed `PhysicalReadId`, and `IoScope` RAII interest cleanup.
   2. `IoIntent::Hint(ReadHint::Announce)` (coalescing interest that never initiates its own read) + `IoSession` swap-buffer staging (cut V1 allocations from 9 to 2.9/req) + batched `deliver()` wakes.
   3. Query-scoped `IoScheduler` with `open: None` for host-owned file handles & clean query cancellation.
-  4. `CanonicalSlots` (`#12625`) on `EvalCx` keeping compressed `LIKE` kernels fast without `Shared` wrapper indirection (2× speedup & 2× lower peak memory on ClickBench q20–q22).
+  4. `CanonicalSlots` (`#12625`) on `LeafDecodeContext` keeping compressed `LIKE` kernels fast without `Shared` wrapper indirection (2× speedup & 2× lower peak memory on ClickBench q20–q22).
 - **Adopt & Harden (3 Gaps Closed)**:
   1. **Detach-on-Retain on `DemandEntryState::Held`**: In `vortex-io/src/request/scheduler.rs`, `EntryState::Held` retains slices cut from coalesced 8–16 MiB `ByteBuffer`s (`member_bytes`), letting a 4 KiB held/announced slice pin an entire 16 MiB buffer! We detach whenever `slice.len() * 4 < backing.capacity()`.
   2. **Pioneer priority in `StripeDemand::seeds`**: Key seeds by `(DispatchPriority, seq)` in the order `Pioneer`, `Demand`, `Speculative`, and pair with `IoLimits { in_flight_bytes, concurrency }`.
@@ -401,11 +401,11 @@ The scheduler prices the offered range under `TransferPolicy`. An enlargement th
 
 A format describes a read with `IoRequest::new(target, intent)`. Placement and retention are explicit. A direct inbox assigns a correlation ID at submission. The host returns one `PhysicalReadResult` or an error. Each subscribed inbox receives its own `IoResponse`. A batch delivers its original placed keys in slot order, so the worker, probe drivers and Merge need no parallel vector of request IDs or keys.
 
-A format stages a wave with `IoCx::submit_batch`. The context publishes the dependencies before returning a `FormatBatch`. Its borrowed scope authorizes replacements only in the generation that staged the wave. Clearing a scope rotates the generation before withdrawing the old interests. One `ReadBatch` owns the unfilled slots and the wave's hints. Failure closes producer access before withdrawing dependencies. A poller sees the error only after the batch has withdrawn its remaining interests. Passing it to a different worker moves the claim. A producer has a weak sink, so holding the `ReadFanout` cannot extend demand. A `PendingNotifications` value collects the affected consumers, closes failed batches and withdraws their siblings and hints. It drains any newly unfunded subscribers before releasing buffers and notifying waiters. Canceling an execution uses one such value across the root and its children. A parked host or steal queue owns a `WaitRegistration` only until resumption, cancellation or handoff. Async hosts can use `waiter.wait().await`. An already advanced waiter lets the host retry after driving I/O, including a self-waking Split operation. Direct fetches belong to the session inbox, while explicit host announcements belong to the scope. The host publishes batches with `IoScope::submit_batch` and obtains raw inbox wakeups through `IoScope::inbox_waiter`, which flushes before checking readiness. Each stripe indexes dispatchable requests by priority and insertion order. An offer temporarily owns a ticket during admission. It can restore the ticket only while the corresponding request still names it. Withdrawal, priority changes and coalescing remove old tickets immediately, so every position in the lookahead window represents live demand. The scheduler reconciles a stripe's readiness and priority while holding its demand lock. Global and session drains share a bounded round-robin traversal. Selecting a stripe leaves every other session’s work visible. Releasing an object slot triggers a recheck of current demand. Each cache grant identifies its scope and normalized target. A shared host slab carries one charge until its final alias leaves. An object registration fixes the first known length, keeping suffix resolution stable.
+A format stages a wave with `NodeIo::submit_batch`. The context publishes the dependencies before returning a `FormatBatch`. Its borrowed scope authorizes replacements only in the generation that staged the wave. Clearing a scope rotates the generation before withdrawing the old interests. One `ReadBatch` owns the unfilled slots and the wave's hints. Failure closes producer access before withdrawing dependencies. A poller sees the error only after the batch has withdrawn its remaining interests. Passing it to a different worker moves the claim. A producer has a weak sink, so holding the `ReadFanout` cannot extend demand. A `PendingNotifications` value collects the affected consumers, closes failed batches and withdraws their siblings and hints. It drains any newly unfunded subscribers before releasing buffers and notifying waiters. Canceling an execution uses one such value across the root and its children. A parked host or steal queue owns a `WaitRegistration` only until resumption, cancellation or handoff. Async hosts can use `waiter.wait().await`. An already advanced waiter lets the host retry after driving I/O, including a self-waking Split operation. Direct fetches belong to the session inbox, while explicit host announcements belong to the scope. The host publishes batches with `IoScope::submit_batch` and obtains raw inbox wakeups through `IoScope::inbox_waiter`, which flushes before checking readiness. Each stripe indexes dispatchable requests by priority and insertion order. An offer temporarily owns a seed key during admission. It can restore the seed key only while the corresponding request still names it. Withdrawal, priority changes and coalescing remove old seed keys immediately, so every position in the lookahead window represents live demand. The scheduler reconciles a stripe's readiness and priority while holding its demand lock. Global and session drains share a bounded round-robin traversal. Selecting a stripe leaves every other session’s work visible. Releasing an object slot triggers a recheck of current demand. Each cache grant identifies its scope and normalized target. A shared host slab carries one charge until its final alias leaves. An object registration fixes the first known length, keeping suffix resolution stable.
 
 A fetch carries one live-consumer charge through retries. Existing-only subscribers cannot initiate a queued transfer, change its alignment or fund dispatch for their session. They can still consume an issued transfer if the original sponsor leaves. The range index stores membership. Transfer alignment comes from the current sponsors and is checked again after funding. The physical reservation stays with the scheduler through acknowledgment, even when the final consumer leaves. Retirement never implies that hardware has stopped.
 
-Host drivers use `issue_reads` for scoped work and `issue_owned_reads` when moving an operation to an independent task. Each issued batch owns its unstarted tail. Each started operation carries a single `ReadAck` bound to the issuing scheduler. Dropping either cancels the corresponding reads. A transport must stop accessing the resource before it releases the acknowledgement, including during unwinding. A detached transport must carry the acknowledgement through termination. Dropping its join handle alone cannot provide that guarantee. Raw `take_reads` callers must uphold the same protocol manually.
+Host drivers use `issue_reads` for scoped work and `issue_owned_reads` when moving an operation to an independent task. Each issued batch owns its unstarted tail. Each started operation carries a single `ReadCompletion` bound to the issuing scheduler. Dropping either cancels the corresponding reads. A transport must stop accessing the resource before it releases the acknowledgement, including during unwinding. A detached transport must carry the acknowledgement through termination. Dropping its join handle alone cannot provide that guarantee. Raw `take_reads` callers must uphold the same protocol manually.
 
 The Tokio object-store adapter reads an already-open local file synchronously in the receiving poll, sharing the positional reader with the local driver. This can block its polling thread during the syscall. It avoids a detached file read surviving cancellation of the task holding the grant. A backend owns its private work before returning the file or stream, including open and metadata calls.
 
@@ -505,7 +505,7 @@ scandal/
 │   │       ├── io/                 # Owned IoScheduler, IoSession, IoScope, ObjectSpec, ReadBatch
 │   │       ├── budget/             # SegmentBudget (Pioneer, Detach-on-Retain), SegmentCache, S3FifoCache
 │   │       ├── runtime/            # ScanRuntime: shared scheduler, block cache, I/O router
-│   │       ├── sync/               # FlightTable, Waiter, OrderBuffer, SpanGuard
+│   │       ├── sync/               # FlightTable, Waiter, OrderBuffer, OrderedSpanCompletion
 │   │       ├── morsel/             # CanonicalSlots, ColumnCache, ConjunctEwmaTable
 │   │       ├── scan/               # Driver 1: Scan, Frontier, ScanWorker, steal, agg / group_by / unnest emits
 │   │       ├── probe/              # Driver 2: sorted/ (SortedProbe) and random/ (RandomProbe, row addresses)
