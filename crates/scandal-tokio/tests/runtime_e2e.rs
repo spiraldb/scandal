@@ -52,7 +52,7 @@ mod runtime_suite {
     };
     use scandal::plan::{
         ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
-        ReadBuffers, RowSet, col, lit, lt,
+        ReadBuffers, RowIdLeaf, RowSet, col, lit, lt, root,
     };
     use scandal::scan::{OrderMode, Progress, Scan};
     use scandal::{HostMemoryAccountant, SegmentBudget};
@@ -2529,26 +2529,78 @@ mod runtime_suite {
         }
     }
 
+    // Keep storage out of the cooperative-yield assertions. Every Pending
+    // in a resident scan owes an immediate wake from this executor turn.
+    fn resident_morsels(count: usize, width: u64) -> Arc<Plan> {
+        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let children = (0..count)
+            .map(|i| RowIdLeaf::new_i64(1 + i as u64 * width, width).into_plan())
+            .collect();
+        Plan::from_partitions(dtype, children)
+    }
+
+    #[test]
+    fn filtered_reads_resume_only_after_a_delivered_wake() -> VortexResult<()> {
+        for cutoff in [8192_i64, 8191] {
+            block_on_rt(async {
+                let runtime = ScanRuntime::new(4 * 1024 * 1024);
+                let payload = encode_i64_payload(1, 64 * 128);
+                let obj = runtime.register_memory_object(
+                    ObjectSpec::new(
+                        ObjectIdentity::named("mem://filtered_yield.bin"),
+                        8,
+                        None,
+                        Some(payload.len() as u64),
+                    ),
+                    payload,
+                );
+                let (plan, _) = SingleI64Table::build_morsel_plan(obj, 64, 128);
+                let dtype = plan.dtype().clone();
+                let bp = Blueprint::compile(
+                    &dtype,
+                    Some(lt(lit(cutoff), col("val")).bind(&dtype)?),
+                    ColMask::from_indices(vec![FieldId(0)]),
+                )?;
+                let scan = Arc::new(runtime.open_scan(plan, Arc::new(bp), OrderMode::Unordered)?);
+                let mut ctx = scan.session().create_execution_ctx();
+                let mut values = Vec::new();
+                let mut stream =
+                    scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)
+                        .with_yield_next(false);
+                let mut waited = false;
+                for _ in 0..512 {
+                    let signal = Arc::new(Signalled(Notify::new()));
+                    let waker = Waker::from(signal.clone());
+                    match Pin::new(&mut stream).poll_next(&mut Context::from_waker(&waker)) {
+                        Poll::Pending => {
+                            waited = true;
+                            tokio::time::timeout(Duration::from_secs(3), signal.0.notified())
+                                .await
+                                .map_err(|_| vortex_err!("filtered read missed a wake"))?
+                        }
+                        Poll::Ready(None) => {
+                            assert!(waited);
+                            assert!(values.into_iter().eq(cutoff + 1..=8192));
+                            assert!(stream.pump_metrics().physical_gets > 0);
+                            return Ok(());
+                        }
+                        Poll::Ready(Some(batch)) => {
+                            extract_struct_i64(batch?, &mut ctx, &mut values)?;
+                        }
+                    }
+                }
+                Err(vortex_err!("filtered reads did not finish"))
+            })?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn partition_stream_self_wakes_even_when_every_row_is_filtered() -> VortexResult<()> {
         let runtime = ScanRuntime::new(4 * 1024 * 1024);
-        let payload = encode_i64_payload(1, 64 * 128);
-        let obj = runtime.register_memory_object(
-            ObjectSpec::new(
-                ObjectIdentity::named("mem://filtered_yield.bin"),
-                8,
-                None,
-                Some(payload.len() as u64),
-            ),
-            payload,
-        );
-        let (plan, _) = SingleI64Table::build_morsel_plan(obj, 64, 128);
+        let plan = resident_morsels(64, 128);
         let dtype = plan.dtype().clone();
-        let bp = Blueprint::compile(
-            &dtype,
-            Some(lt(col("val"), lit(0_i64)).bind(&dtype)?),
-            ColMask::from_indices(vec![FieldId(0)]),
-        )?;
+        let bp = Blueprint::project_all(&dtype, Some(lt(root(), lit(0_i64)).bind(&dtype)?));
         let scan = Arc::new(runtime.open_scan(plan, Arc::new(bp), OrderMode::Unordered)?);
         let mut stream =
             scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)
@@ -2573,7 +2625,7 @@ mod runtime_suite {
         Err(vortex_err!("filtered scan failed to finish"))
     }
 
-    /// A synchronous driver lets a partition read and compute without ever returning `Pending`.
+    /// A resident partition can compute without ever waiting for I/O.
     /// `PartitionStream` must still yield to the executor (wake itself, return `Pending`) on its
     /// first poll and, with a zero yield interval, after every batch, or a sibling task parked in
     /// the same Tokio thread's unstealable LIFO slot would not start until this partition had
@@ -2584,52 +2636,57 @@ mod runtime_suite {
         const ROWS_PER_MORSEL: u64 = 1_024;
         let runtime = ScanRuntime::new(4 * 1024 * 1024);
         let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
-        let payload = encode_i64_payload(7, total_rows);
-        let obj = runtime.register_memory_object(
-            ObjectSpec::new(
-                ObjectIdentity::named("mem://partition_stream_yield.bin"),
-                8,
-                None,
-                Some(payload.len() as u64),
-            ),
-            payload,
-        );
-        let (plan, bp) = SingleI64Table::build_morsel_plan(obj, MORSELS, ROWS_PER_MORSEL);
-        let scan = Arc::new(runtime.open_scan(plan, bp, OrderMode::Unordered)?);
-        let mut stream = scandal_tokio::ScanArrayStream::new(
-            scan,
-            Arc::clone(runtime.pump()),
-            vortex_array::dtype::DType::Null,
-        )
-        .with_yield_next(true)
-        .with_yield_interval(std::time::Duration::ZERO);
+        for target in [None, Some(1)] {
+            let plan = resident_morsels(MORSELS, ROWS_PER_MORSEL);
+            let dtype = plan.dtype().clone();
+            let bp = Arc::new(Blueprint::project_all(&dtype, None));
+            let scan = Arc::new(runtime.open_scan(plan, bp, OrderMode::Unordered)?);
+            let mut exec = scan.session().create_execution_ctx();
+            let mut stream =
+                scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)
+                    .with_yield_next(true)
+                    .with_yield_interval(std::time::Duration::ZERO);
 
-        let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&wakes));
-        let mut cx = Context::from_waker(&waker);
-        let (mut rows, mut batches) = (0_usize, 0_usize);
-        loop {
-            // Every unit of work is preceded by exactly one self-woken yield.
-            let before = wakes.0.load(Ordering::SeqCst);
-            vortex_ensure!(
-                Pin::new(&mut stream).poll_next(&mut cx).is_pending(),
-                "expected a yield before batch {batches}"
-            );
-            vortex_ensure!(
-                wakes.0.load(Ordering::SeqCst) == before + 1,
-                "a yield must wake its own task exactly once"
-            );
-            match Pin::new(&mut stream).poll_next(&mut cx) {
-                Poll::Ready(Some(batch)) => {
-                    rows += batch?.len();
-                    batches += 1;
-                }
-                Poll::Ready(None) => break,
-                Poll::Pending => vortex_ensure!(false, "synchronous scan blocked after a yield"),
+            if let Some(size) = target {
+                stream = stream.with_target_batch_rows(size);
             }
+            let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+            let mut rows = Vec::new();
+            let mut batches = 0_usize;
+            let mut largest_batch = 0;
+            loop {
+                // Every unit of work is preceded by exactly one self-woken yield.
+                let before = wakes.0.load(Ordering::SeqCst);
+                vortex_ensure!(
+                    Pin::new(&mut stream).poll_next(&mut cx).is_pending(),
+                    "expected a yield before batch {batches}"
+                );
+                vortex_ensure!(
+                    wakes.0.load(Ordering::SeqCst) == before + 1,
+                    "a yield must wake its own task exactly once"
+                );
+                match Pin::new(&mut stream).poll_next(&mut cx) {
+                    Poll::Ready(Some(batch)) => {
+                        let batch = batch?.execute::<PrimitiveArray>(&mut exec)?;
+                        assert!(!batch.is_empty());
+                        largest_batch = largest_batch.max(batch.len());
+                        rows.extend_from_slice(batch.as_slice::<i64>());
+                        assert!(rows.len() <= total_rows);
+                        batches += 1;
+                    }
+                    Poll::Ready(None) => break,
+                    Poll::Pending => {
+                        vortex_ensure!(false, "synchronous scan blocked after a yield")
+                    }
+                }
+            }
+            rows.sort_unstable();
+            assert!(rows.into_iter().eq(1..=total_rows as i64));
+            vortex_ensure!(batches > 1, "expected several batches, got {batches}");
+            assert_eq!(largest_batch > ROWS_PER_MORSEL as usize, target.is_none());
         }
-        vortex_ensure!(rows == total_rows, "expected {total_rows} rows, got {rows}");
-        vortex_ensure!(batches > 1, "expected several batches, got {batches}");
         Ok(())
     }
 }

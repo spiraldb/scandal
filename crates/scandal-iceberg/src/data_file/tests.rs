@@ -120,6 +120,15 @@ impl Store {
 
     /// Scans `plan` with `blueprint`, returning the `id` column in row order.
     fn scan_ids(&mut self, plan: Arc<Plan>, blueprint: Arc<Blueprint>) -> VortexResult<Vec<i64>> {
+        let [ids] = self.scan_columns::<1>(plan, blueprint)?;
+        Ok(ids)
+    }
+
+    fn scan_columns<const N: usize>(
+        &mut self,
+        plan: Arc<Plan>,
+        blueprint: Arc<Blueprint>,
+    ) -> VortexResult<[Vec<i64>; N]> {
         let scan = Scan::open_with_scheduler(
             plan,
             ScanSpec::new(blueprint),
@@ -128,18 +137,20 @@ impl Store {
         )?;
         let mut worker = scan.worker();
         let mut ctx = ExecutionCtx::new(ParquetSession::new());
-        let mut ids = Vec::new();
+        let mut columns = std::array::from_fn(|_| Vec::new());
         loop {
             match worker.step()? {
                 Progress::Batch(batch) => {
                     let batch = batch.execute::<StructArray>(&mut ctx)?;
-                    let col = batch
-                        .unmasked_field(0)
-                        .clone()
-                        .execute::<PrimitiveArray>(&mut ctx)?;
-                    ids.extend_from_slice(col.as_slice::<i64>());
+                    for (index, values) in columns.iter_mut().enumerate() {
+                        let col = batch
+                            .unmasked_field(index)
+                            .clone()
+                            .execute::<PrimitiveArray>(&mut ctx)?;
+                        values.extend_from_slice(col.as_slice::<i64>());
+                    }
                 }
-                Progress::Done => return Ok(ids),
+                Progress::Done => return Ok(columns),
                 Progress::Blocked(_) | Progress::Yield => self.pump(),
             }
         }
@@ -190,15 +201,20 @@ fn drive<T>(
 fn data_file() -> VortexResult<Bytes> {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let ids = Int64Array::from_iter_values(0..ROWS);
-    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids)])
-        .map_err(|e| vortex_err!("{e}"))?;
+    let batch =
+        RecordBatch::try_new(schema, vec![Arc::new(ids)]).map_err(|e| vortex_err!("{e}"))?;
+    write_groups(&batch)
+}
+
+fn write_groups(batch: &RecordBatch) -> VortexResult<Bytes> {
+    let schema = batch.schema();
     let props = WriterProperties::builder()
         .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
         .build();
     let mut buf = Vec::new();
     let mut writer =
         ArrowWriter::try_new(&mut buf, schema, Some(props)).map_err(|e| vortex_err!("{e}"))?;
-    writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+    writer.write(batch).map_err(|e| vortex_err!("{e}"))?;
     writer.close().map_err(|e| vortex_err!("{e}"))?;
     Ok(Bytes::from(buf))
 }
@@ -303,11 +319,44 @@ fn manifest_pruned_file_reads_neither_data_nor_deletes() -> VortexResult<()> {
 
 #[test]
 fn puffin_dv_deletes_match_brute_force_past_pruned_row_groups() -> VortexResult<()> {
-    let format = parquet();
-    let bytes = data_file()?;
-    let dtype = table_dtype(&format, &bytes)?;
-    // Deletes in every row group, including the two the filter prunes.
-    let deleted: Vec<u64> = (0..ROWS as u64).filter(|r| r % 7 == 0).collect();
+    for reordered in [false, true] {
+        check_file_relative_deletes(reordered)?;
+    }
+    Ok(())
+}
+
+fn check_file_relative_deletes(reordered: bool) -> VortexResult<()> {
+    // In the evolved layout the table's filter column is second on disk. Using the table ordinal
+    // for Parquet pruning would reject every group based on negative payloads.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("payload", DataType::Int64, false),
+        Field::new("id", DataType::Int64, false),
+    ]));
+    let payload = |id: i64| -1 - id;
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from_iter_values((0..ROWS).map(payload))),
+            Arc::new(Int64Array::from_iter_values(0..ROWS)),
+        ],
+    )
+    .map_err(|e| vortex_err!("{e}"))?;
+    let batch = if reordered {
+        batch
+    } else {
+        batch.project(&[1, 0]).map_err(|e| vortex_err!("{e}"))?
+    };
+    let bytes = write_groups(&batch)?;
+    let int = Scalar::from(0_i64).dtype().clone();
+    let dtype = DType::Struct(
+        [("id", int.clone()), ("payload", int)]
+            .into_iter()
+            .collect(),
+        Nullability::NonNullable,
+    );
+    // Repeat local ordinals in different groups, with asymmetric neighbors
+    // so a delete source accidentally rebased after pruning changes the rows.
+    let deleted = [1_u64, 249, 250, 251, 499, 500, 502, 749, 750, 751, 998];
     let dv = Bytes::from(PuffinDv::encode(&RoaringTreemap::from_iter(
         deleted.iter().copied(),
     ))?);
@@ -329,24 +378,44 @@ fn puffin_dv_deletes_match_brute_force_past_pruned_row_groups() -> VortexResult<
         data_spec(&bytes),
         manifest().with_deletes(IcebergDeletes::PuffinDv(location)),
         dtype.clone(),
-        format,
+        parquet(),
     );
 
-    for min_id in [0, 600, 999] {
+    let cases = [(500, 2), (251, 3), (999, 1), (0, 4)];
+    for (pass, (min_id, groups)) in cases.into_iter().enumerate() {
         let mut store = Store::new();
-        store.put(data_spec(&bytes), bytes.clone());
+        // Occupy the cold scheduler's data ID on warm opens.
+        let decoy = (pass != 0).then(|| {
+            store.put(
+                ObjectSpec::nvme("decoy", Some(bytes.len() as u64)),
+                bytes.clone(),
+            )
+        });
+        let data = store.put(data_spec(&bytes), bytes.clone());
         let dv_obj = store.put(dv_spec.clone(), Bytes::from(puffin.clone()));
         let req = request(&dtype, min_id);
         let planned = store.plan(&file, &req)?;
-        let got = store.scan_ids(planned.plan, Arc::clone(req.blueprint()))?;
-        let expected: Vec<i64> = (min_id..ROWS).filter(|id| id % 7 != 0).collect();
-        assert_eq!(got, expected, "min_id = {min_id}");
-        // The vector is parsed once per data file, so only the first query reads it.
+        // The name-remapped projection may retain extra groups for
+        // residual evaluation. Require a real pruning witness on the
+        // identical ordered schema and identical answers on both.
+        if !reordered {
+            assert_eq!(planned.plan.row_count(), groups * ROW_GROUP_ROWS as u64);
+        }
+        assert_eq!(store.gets(dv_obj), 0, "planning fetched deletes");
+        let [ids, payloads] = store.scan_columns::<2>(planned.plan, Arc::clone(req.blueprint()))?;
+        let expected: Vec<_> = (min_id..ROWS)
+            .filter(|&id| !deleted.contains(&(id as u64)))
+            .collect();
+        assert_eq!(ids, expected, "min_id = {min_id}");
         assert_eq!(
-            store.gets(dv_obj),
-            usize::from(min_id == 0),
-            "min_id = {min_id}"
+            payloads,
+            expected.into_iter().map(payload).collect::<Vec<_>>()
         );
+        assert_eq!(store.gets(dv_obj), usize::from(pass == 0));
+        assert!(store.gets(data) > 0);
+        if let Some(id) = decoy {
+            assert_eq!(store.gets(id), 0);
+        }
     }
     Ok(())
 }
