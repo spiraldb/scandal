@@ -3960,10 +3960,8 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     }
     assert_eq!(all_v, vec![20, 30, 40, 50, 6, 7, 8, 9, 10]);
 
-    // 4. `RowOrdered` + `with_row_limit(6)` + `with_chunking(Chunking::Aligned { max_rows: 4 })`:
-    //    `OrderBuffer::pop_next` marks `is_done() == true` when popping the 9-row span with
-    //    `row_limit_take == 6`, and `Worker::poll` MUST drain BOTH `[4, 2]` chunks from
-    //    `ready_batches` before returning `Step::Done`!
+    // LIMIT spans two slices. Retiring the first worker must leave the
+    // second slice at the shared head for its successor.
     let lim_chunked_scan = Scan::builder(build_concat(), ScanSpec::new(bp), OrderMode::RowOrdered)?
         .with_row_limit(6)
         .with_chunking(Chunking::Aligned { max_rows: 4 })

@@ -150,6 +150,14 @@ impl<T> OrderedSpan<T> {
     }
 }
 
+/// A page stays in its existing entry until its final slice leaves.
+/// Only the end of the last page retires the physical interval.
+pub(crate) enum Portion<T> {
+    Prefix { payload: T, rows: u64 },
+    EndPage,
+    Whole,
+}
+
 /// Result of popping the next contiguous ordered batch from [`OrderBuffer`].
 #[derive(Debug)]
 pub enum OrderedStep<T> {
@@ -511,8 +519,13 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     /// Advances contiguous `Empty` tombstones at `next_expected_row` and pops the next `Batch`
     /// if available, strictly decrementing `remaining_limit` only at `next_expected_row`.
     pub fn pop_next(&self) -> OrderedStep<T> {
+        self.pop_with(|_, _| Portion::Whole)
+    }
+
+    // Only split the cursor here. Slicing and any array execution happen after unlocking.
+    pub(crate) fn pop_with(&self, select: impl FnMut(&mut T, u64) -> Portion<T>) -> OrderedStep<T> {
         let mut wake = false;
-        let step = self.pop_before(None, &mut wake);
+        let step = self.pop_inner(None, &mut wake, select);
         if wake {
             self.notify_progress();
         }
@@ -523,6 +536,15 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     /// advance beyond the boundary. Return None once the frontier reaches it.
     /// The caller must notify progress after releasing any outer delivery lock.
     pub(crate) fn pop_before(&self, end: Option<u64>, wake: &mut bool) -> Option<OrderedStep<T>> {
+        self.pop_inner(end, wake, |_, _| Portion::Whole)
+    }
+
+    fn pop_inner(
+        &self,
+        end: Option<u64>,
+        wake: &mut bool,
+        mut select: impl FnMut(&mut T, u64) -> Portion<T>,
+    ) -> Option<OrderedStep<T>> {
         let mut dropped_tail: BTreeMap<u64, OrderedSpan<T>> = BTreeMap::new();
         let step = {
             let mut guard = Self::lock_state(&self.inner.state);
@@ -552,13 +574,42 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                 }
 
                 let expected = guard.next_expected_row;
-                let Some(entry) = guard.ready.first_entry().filter(|e| *e.key() <= expected) else {
+                let Some(mut entry) = guard.ready.first_entry().filter(|e| *e.key() <= expected)
+                else {
                     if let Some(boundary) = end {
                         guard.watch(boundary);
                     }
                     break Some(OrderedStep::Blocked(self.inner.queue.waiter()));
                 };
 
+                let mut advance = true;
+                if let OrderedSpan::Batch {
+                    range,
+                    payload,
+                    emitted_rows,
+                    ..
+                } = entry.get_mut()
+                {
+                    match select(payload, *emitted_rows) {
+                        Portion::Prefix { payload, rows } => {
+                            debug_assert!(rows > 0 && rows < *emitted_rows);
+                            *emitted_rows -= rows;
+                            let range = range.clone();
+                            let take = guard.take_rows(rows, &self.inner.limit, &mut dropped_tail);
+                            break Some(OrderedStep::Batch {
+                                range,
+                                emitted_rows: rows,
+                                row_limit_take: take,
+                                payload,
+                            });
+                        }
+                        Portion::EndPage => {
+                            advance = false;
+                            *wake = true;
+                        }
+                        Portion::Whole => {}
+                    }
+                }
                 match entry.remove() {
                     OrderedSpan::Empty(range) => {
                         if range.end > guard.next_expected_row {
@@ -575,7 +626,9 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                         if range.end <= guard.next_expected_row {
                             continue;
                         }
-                        guard.next_expected_row = range.end;
+                        if advance {
+                            guard.next_expected_row = range.end;
+                        }
 
                         if emitted_rows == 0 {
                             continue;
@@ -609,34 +662,26 @@ impl<T: ByteWeighted> OrderBuffer<T> {
 
     /// Check and arm under the same lock. Callers sample progress before
     /// polling all their dependencies and re-arm after every wake.
-    pub(crate) fn await_head(&self, row: u64) -> bool {
-        let mut state = Self::lock_state(&self.inner.state);
-        if state.exhausted || row <= state.next_expected_row {
-            return false;
-        }
-        state.watch(row);
-        true
-    }
-
-    /// Stream a page of the current interval without publishing its end.
-    /// Only the terminal page advances the input position.
-    pub(crate) fn take_head_page(&self, start: u64, rows: u64) -> Option<u64> {
-        let mut tail = BTreeMap::new();
+    pub(crate) fn await_head(&self, row: u64, multiple_pages: bool) -> bool {
         let mut state = Self::lock_state(&self.inner.state);
         if state.exhausted {
-            return Some(0);
+            return false;
         }
-        if state.next_expected_row != start {
-            return None;
+        if multiple_pages && row > state.next_expected_row {
+            state.watch(row);
+            return true;
         }
-        let take = state.take_rows(rows, &self.inner.limit, &mut tail);
-        let exhausted = state.exhausted;
-        drop(state);
-        drop(tail);
-        if exhausted {
-            self.notify_progress();
-        }
-        Some(take)
+        state.ready.contains_key(&row)
+    }
+
+    /// A committed page can satisfy LIMIT before all of its slices leave.
+    pub(crate) fn input_done(&self) -> bool {
+        let state = Self::lock_state(&self.inner.state);
+        state.exhausted
+            || state.remaining_limit.is_some_and(|remaining| {
+                matches!(state.ready.get(&state.next_expected_row),
+                Some(OrderedSpan::Batch { emitted_rows, .. }) if *emitted_rows >= remaining)
+            })
     }
 
     pub(crate) fn notify_progress(&self) {
@@ -902,18 +947,18 @@ mod tests {
     fn paged_waiters_rearm_at_the_next_empty_boundary() {
         let buf: OrderBuffer<&'static str> = OrderBuffer::new(12, None);
         let first = buf.progress_waiter();
-        assert!(buf.await_head(8));
-        assert!(buf.await_head(4));
+        assert!(buf.await_head(8, true));
+        assert!(buf.await_head(4, true));
         buf.guard(0..2).emit_empty();
         assert!(!first.has_advanced());
         buf.guard(2..4).emit_empty();
         assert!(first.has_advanced());
         let next = buf.progress_waiter();
-        assert!(!buf.await_head(4));
-        assert!(buf.await_head(8));
+        assert!(!buf.await_head(4, true));
+        assert!(buf.await_head(8, true));
         buf.guard(4..8).emit_empty();
         assert!(next.has_advanced());
-        assert!(!buf.await_head(8));
+        assert!(!buf.await_head(8, true));
     }
 
     #[test]

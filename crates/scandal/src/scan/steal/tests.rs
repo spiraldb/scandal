@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::task::{Wake, Waker};
+
 use super::{Charge, DequeSummary, MIN_PENDING_BYTES, StealPool, StealableSlot, Totals};
 
 fn rescan(charges: &[Charge]) -> DequeSummary {
@@ -95,4 +98,30 @@ fn idle_probe_recovers_missed_work_without_another_notification() {
     for worker in workers {
         pool.unregister(&worker);
     }
+}
+
+struct RetireOnWake(Arc<StealPool>);
+
+impl Wake for RetireOnWake {
+    fn wake(self: Arc<Self>) {
+        assert!(
+            self.0.deques.try_write().is_some(),
+            "worker retirement would deadlock"
+        );
+        assert_eq!(self.0.total_len(), 0);
+    }
+}
+
+#[test]
+fn final_steal_can_wake_a_retiring_worker() {
+    let pool = StealPool::new();
+    let owner = pool.register();
+    let peer = pool.register();
+    owner.push_back(StealableSlot::BenchDummy { est_bytes: 1 });
+    let waiter = pool.waiter_at(pool.epoch());
+    assert!(!waiter.register(Waker::from(Arc::new(RetireOnWake(pool.clone())))));
+    assert!(pool.try_steal(&peer, &mut 0).is_some());
+    assert!(waiter.has_advanced());
+    pool.unregister(&owner);
+    pool.unregister(&peer);
 }

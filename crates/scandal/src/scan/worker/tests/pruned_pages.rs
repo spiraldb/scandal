@@ -74,10 +74,8 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
     let path = FieldPath::from_name("items");
     let virtual_dt = UnnestSpec::virtual_row_dtype(&dtype, &path, UnnestNullHandling::Drop)?;
     let projection = pack([("item", col("items"))], Nullability::NonNullable).bind(&virtual_dt)?;
-    let bp = Arc::new(Blueprint::compile_emit(
-        None,
-        Emit::unnest(UnnestSpec::new(path, projection)),
-    ));
+    let spec = UnnestSpec::new(path, projection);
+    let bp = Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec.clone())));
     let parent = |first: i64, count: i64| {
         let (elements, _, _, decoded) =
             TrackingLeaf::new(PrimitiveArray::from_iter(first..first + count).into_array());
@@ -102,6 +100,91 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             decoded,
         )
     };
+    let pass =
+        gt_eq(root(), lit(0_i64)).bind(&DType::Primitive(PType::I64, Nullability::NonNullable))?;
+    let filtered = Arc::new(Blueprint::compile_emit(
+        None,
+        Emit::unnest(spec.with_element_filter(pass)),
+    ));
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        for (n, limit) in [(6, None), (6, Some(7)), (17, None), (17, Some(5))] {
+            let (early, _) = parent(0, n);
+            let (late, _) = parent(n, 2);
+            let children = if mode == OrderMode::Reverse {
+                vec![late, early]
+            } else {
+                vec![early, late]
+            };
+            let builder = Scan::builder(
+                Plan::from_partitions(dtype.clone(), children),
+                ScanSpec::new(filtered.clone()),
+                mode,
+            )?
+            .with_chunking(Chunking::Aligned { max_rows: 2 });
+            let scan = if let Some(n) = limit {
+                builder.with_row_limit(n)
+            } else {
+                builder
+            }
+            .start();
+            let mut workers = [scan.worker(), scan.worker()];
+            // Hold an issued suffix across a winning LIMIT. Its owner can
+            // retire immediately, even while the shared page still has rows.
+            let mut suffix = if limit == Some(5) {
+                let Step::Compute(first) = workers[0].poll()? else {
+                    panic!("missing head")
+                };
+                let Step::Compute(second) = workers[1].poll()? else {
+                    panic!("missing suffix")
+                };
+                assert!(first.row_start() < second.row_start());
+                assert!(workers[0].complete(first.execute()?)?.is_none());
+                Some(second)
+            } else {
+                None
+            };
+            let mut actual = Vec::new();
+            let mut ctx = ExecutionCtx::new(scan.session().clone());
+            let mut turn = 0;
+            for _ in 0..256 {
+                let slot = turn % 2;
+                match workers[slot].step()? {
+                    Progress::Batch(batch) => {
+                        assert!(batch.len() <= 2);
+                        if let Some(ticket) = suffix.take() {
+                            let charged = scan.admission().ordered_bytes;
+                            assert!(charged > 0 && !scan.is_exhausted());
+                            workers[1] = scan.worker();
+                            drop(ticket);
+                            assert!(!scan.is_cancelled());
+                            assert_eq!(scan.admission().ordered_bytes, charged);
+                        }
+                        let fields = batch.execute::<StructArray>(&mut ctx)?;
+                        let items = fields
+                            .unmasked_field(0)
+                            .clone()
+                            .execute::<PrimitiveArray>(&mut ctx)?;
+                        actual.extend_from_slice(items.as_slice::<i64>());
+                        turn += 1;
+                    }
+                    Progress::Done if scan.is_exhausted() => break,
+                    Progress::Done | Progress::Blocked(_) => turn += 1,
+                    Progress::Yield => {}
+                }
+            }
+            let mut expected = (0..n + 2).collect::<Vec<_>>();
+            if mode == OrderMode::Reverse {
+                expected[..n as usize].reverse();
+                expected[n as usize..].reverse();
+            }
+            if let Some(n) = limit {
+                expected.truncate(n as usize);
+            }
+            assert_eq!(actual, expected, "{mode:?} {n} {limit:?}");
+            assert_eq!(scan.admission().ordered_bytes, 0);
+            assert!(scan.is_exhausted());
+        }
+    }
     for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
         for limit in [None, Some(17)] {
             let (early, _) = parent(0, 1);

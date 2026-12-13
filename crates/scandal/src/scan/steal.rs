@@ -343,7 +343,6 @@ impl WorkerDeque {
         let slot = guard.remove(idx)?;
         self.len.fetch_sub(1, Ordering::Release);
         drop(guard);
-        self.pool.dec_total(1);
         Some(slot)
     }
 
@@ -523,6 +522,9 @@ impl StealPool {
             }
             if let Some(stolen) = peer.try_steal_ready() {
                 *victim_hint = (idx + 1) % n;
+                // The final removal may synchronously retire a worker.
+                drop(guard);
+                self.dec_total(1);
                 return Some(stolen);
             }
         }

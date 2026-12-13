@@ -80,15 +80,20 @@ impl Work {
         if self.stop.get().is_some() {
             return false;
         }
-        if !self.output.is_done() {
+        if !self
+            .output
+            .order_buffer()
+            .map_or_else(|| self.output.is_done(), |buffer| buffer.input_done())
+        {
             return true;
         }
         if self.stop.set(Mutex::new(Stop::InputClosed)).is_ok() {
-            if self.output.order_buffer().is_some() {
-                self.frontier.close();
-            } else {
-                self.frontier.cancel();
+            if self.output.has_row_limit() && !self.frontier.is_exhausted() {
+                self.telemetry.mark_cancelled_early();
             }
+            // All ordered slices live in the shared buffer. The frontier
+            // holds only unclaimed work and unordered, unclaimed output.
+            self.frontier.cancel();
             self.io_scope.cancel_group();
             self.steal_pool.notify_all();
         }

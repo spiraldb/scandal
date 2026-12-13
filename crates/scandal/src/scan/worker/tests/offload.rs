@@ -308,3 +308,57 @@ fn a_queued_projection_gets_its_issuer_only_after_handoff() -> VortexResult<()> 
     assert!(!scan.is_cancelled());
     Ok(())
 }
+
+struct CancelAtDispatch<'a>(&'a Scan);
+
+impl crate::scan::WorkerExecutor for CancelAtDispatch<'_> {
+    fn before_compute(&mut self) -> VortexResult<()> {
+        self.0.cancel();
+        Ok(())
+    }
+}
+
+#[test]
+fn inline_dispatch_obeys_the_same_cancellation_as_offload() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let scan = Scan::builder(
+        Arc::new(Plan::Leaf(Arc::new(RejectDecode(dtype)))),
+        spec,
+        OrderMode::Unordered,
+    )?
+    .start();
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    let mut worker = scan.worker();
+    assert!(matches!(
+        worker.drive(&mut ctx, &mut CancelAtDispatch(&scan))?,
+        crate::scan::DriveStep::Done
+    ));
+    assert!(matches!(worker.poll()?, Step::Done));
+    Ok(())
+}
+
+#[test]
+fn final_limit_batch_releases_undispatched_grants_without_repoll() -> VortexResult<()> {
+    let groups = (0..64_i64)
+        .map(|v| TrackingLeaf::new(PrimitiveArray::from_iter([v]).into_array()).0)
+        .collect::<Vec<_>>();
+    let dtype = groups[0].dtype().clone();
+    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let root = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
+        inner: Plan::from_partitions(dtype.clone(), groups),
+        dtype,
+        recorded_filters: Arc::default(),
+    })));
+    let scan = Scan::builder(root, spec, OrderMode::Unordered)?
+        .with_row_limit(1)
+        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+        .start();
+    let mut worker = scan.worker();
+    assert!(matches!(worker.step()?, Progress::Batch(_)));
+    assert_eq!(scan.admission().peak_file_count, 1);
+    assert_eq!(scan.admission().active_file_count, 0);
+    assert!(scan.is_exhausted());
+    drop(worker);
+    Ok(())
+}

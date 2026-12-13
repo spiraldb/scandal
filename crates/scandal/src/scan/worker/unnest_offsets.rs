@@ -10,7 +10,7 @@ pub(super) struct PagedLease {
     pub(super) state: LeaseState,
     target: super::unnest::UnnestListTarget,
     page: super::unnest::UnnestOffsetsPlan,
-    tail: Box<super::unnest::UnnestOffsetsPlan>,
+    tail: Option<Box<super::unnest::UnnestOffsetsPlan>>,
     pub(super) bufs: ReadBuffers,
 }
 
@@ -26,7 +26,7 @@ impl Worker {
         if self.revalidate_satisfaction(&mut state.satisfaction) {
             return self.rerun_invalidated_dynamic_filter(state, &bufs);
         }
-        self.start_unnest_page(state, target, page, Some(tail), &bufs)
+        self.start_unnest_page(state, target, page, tail, &bufs)
     }
 
     /// Publishing a parent interval is separate from consuming a physical
@@ -49,23 +49,24 @@ impl Worker {
         // position until the last page, including after dynamic revalidation.
         let ready = if let Some(arr) = page {
             if let Some(buffer) = self.shared.output.order_buffer() {
-                let take = buffer
-                    .take_head_page(state.lease.row_range().start, arr.len() as u64)
-                    .ok_or_else(|| {
-                        vortex_error::vortex_err!("paged output lost its delivery position")
-                    })?;
-                let arr = self.in_delivery_order(arr)?;
-                self.stage_emitted_chunks(arr, Some(take))?;
-                self.ready_batches.pop_front()
+                self.publish_ordered(buffer, state.lease.row_range(), arr, false)?;
+                self.try_pop_ordered_batch()?
             } else {
-                self.stage_emitted_chunks(arr, None)?;
+                self.stage_unordered(arr)?;
                 self.pop_ready_batch()?
             }
         } else {
             None
         };
         if self.shared.needs_input() {
-            self.after_unnest_offsets_resolved(state, target, next_offsets, &ReadBuffers::empty())?;
+            // The previous claim is irrevocable even if input closes during setup.
+            let next = self.after_unnest_offsets_resolved(
+                state,
+                target,
+                next_offsets,
+                &ReadBuffers::empty(),
+            );
+            self.settle_input(next)?;
             if !self.has_ready_unlock() {
                 self.flush_io_if_dirty();
             }
@@ -151,7 +152,9 @@ impl Worker {
         let rem_offsets = (!offsets_plan.is_exhausted()).then(|| Box::new(offsets_plan));
 
         match (self.shared.output.order_buffer(), rem_offsets) {
-            (Some(buffer), Some(tail)) if buffer.await_head(state.lease.row_range().start) => {
+            (Some(buffer), tail)
+                if buffer.await_head(state.lease.row_range().start, tail.is_some()) =>
+            {
                 self.slots
                     .push(PipelineSlot::AwaitHead(Box::new(PagedLease {
                         state,
