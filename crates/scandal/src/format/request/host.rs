@@ -198,12 +198,20 @@ impl ScanRequest {
         self
     }
 
+    /// Both direct execution and a standalone expansion must preserve
+    /// input ordinals when the output expression reads them.
+    pub(crate) fn require_output_positions(&mut self) {
+        self.requirements.row_address |= self.program.emit.depends_on_row_idx();
+    }
+
     /// Snapshot predicates for a standalone format operation, outside a scan.
     /// Reuse the result for every file in the operation. Call again to see
     /// later dynamic updates. Regular scans capture their own generations.
     #[must_use]
     pub fn for_expansion(&self, session: &VortexSession) -> ExpansionRequest {
-        let mut expansion = self.clone().for_execution(session);
+        let mut request = self.clone();
+        request.require_output_positions();
+        let mut expansion = request.for_execution(session);
         expansion.open = OpenPredicates::snapshot(&self.program, session);
         expansion
     }

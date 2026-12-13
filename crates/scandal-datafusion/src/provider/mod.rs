@@ -46,7 +46,7 @@ mod table;
 use builder::*;
 use register::PendingFile;
 
-pub(crate) use builder::{build_schema_statistics, drive_with_pump, vortex_to_df_err};
+pub(crate) use builder::{build_schema_statistics, vortex_to_df_err};
 pub use table::ScandalTable;
 
 /// Builds a full `VortexSession` pre-registered with all Vortex BtrBlocks/FastLanes/Zstd/FSST/ALP

@@ -14,7 +14,7 @@ use scandal::plan::{ColMask, NodeIo, Plan};
 use vortex_array::ExecutionCtx;
 
 use super::{ProbeBuild, slice_and_rebase_spans};
-use crate::provider::{TableIo, drive_with_pump, vortex_to_df_err};
+use crate::provider::{TableIo, vortex_to_df_err};
 
 impl ProbeBuild {
     /// Probes over the table `table`, planned by its formats as an ordered scan over the key's
@@ -70,7 +70,8 @@ impl ProbeBuild {
         // summaries only when the snapshot establishes those offsets.
         let mut ctx = ExecutionCtx::new(self.probe_source.vortex_session().clone());
         let (files, table_spans) = if table.has_exact_physical_rows() {
-            let parts = drive_with_pump(table.expand_parts(&expansion, &mut io, 1), pump)
+            let parts = pump
+                .drive_open(table.expand_parts(&expansion, &mut io, 1))
                 .await
                 .map_err(vortex_to_df_err)?;
             let files = parts
@@ -82,7 +83,8 @@ impl ProbeBuild {
                 ZoneKeySpan::<K>::for_plan(table, key, self.sort_order, &mut ctx),
             )
         } else {
-            let plans = drive_with_pump(table.expand_file_plans(&expansion, &mut io, 1), pump)
+            let plans = pump
+                .drive_open(table.expand_file_plans(&expansion, &mut io, 1))
                 .await
                 .map_err(vortex_to_df_err)?;
             (plans.into_iter().map(|plan| (plan, None)).collect(), None)
@@ -90,7 +92,8 @@ impl ProbeBuild {
         let splits = splits.div_ceil(files.len().max(1)).max(1);
         let mut probes = Vec::new();
         for (file, rows) in files {
-            let plan = drive_with_pump(file.expand_files(&expansion, &mut io, 1), pump)
+            let plan = pump
+                .drive_open(file.expand_files(&expansion, &mut io, 1))
                 .await
                 .map_err(vortex_to_df_err)?;
             // Compaction can rebase the file's coordinates. Prefer final
@@ -116,7 +119,8 @@ impl ProbeBuild {
                         .map(|(spans, rows)| slice_and_rebase_spans(spans, rows))
                 });
             // Resolve any remaining explicit delete wrappers above deferred sequences.
-            let plan = drive_with_pump(plan.preload_deletes(&mut io), pump)
+            let plan = pump
+                .drive_open(plan.preload_deletes(&mut io))
                 .await
                 .map_err(vortex_to_df_err)?;
             probes.extend(self.split_probes(

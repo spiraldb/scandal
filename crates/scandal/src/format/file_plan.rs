@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Weak};
 
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_bail};
 
 use super::{ExpansionRequest, ZoneAnswers, ZoneGrain, ZonePruningCounters};
 use crate::plan::{FieldId, LazyNode, MetadataRequest, NodeIo, Plan, SchemaProjection};
@@ -40,9 +40,23 @@ impl ExpandedFile {
         request: &ExpansionRequest,
         io: &mut NodeIo<'_>,
     ) -> VortexResult<Self> {
+        if request.deletes().is_some() {
+            node.layout().validate_delete_target()?;
+        }
+        let expected = if request.requires_positions() {
+            if !node.has_exact_physical_rows() {
+                vortex_bail!("positional expansion requires exact physical rows");
+            }
+            Some(node.estimated_physical_rows())
+        } else {
+            None
+        };
         let pruned = Arc::new(ZonePruningCounters::default());
         let counted = request.clone().with_pruned(Arc::clone(&pruned));
         let plan = node.expand(&counted, io).await?;
+        if let Some(rows) = expected {
+            plan.check_extent(rows)?;
+        }
         let (static_zones_pruned, dynamic_zones_pruned) =
             (pruned.static_zones(), pruned.dynamic_zones());
         Ok(Self {

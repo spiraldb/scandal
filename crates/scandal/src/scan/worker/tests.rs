@@ -5205,6 +5205,11 @@ fn reverse_row_idx_preserves_physical_positions_across_uneven_files() -> VortexR
         Some(eq(col("x"), lit(1_i64)).bind(&dtype)?),
         Emit::Project(test_row_idx_expr().bind(&dtype)?),
     );
+    assert!(
+        request
+            .for_expansion(EvidenceEvaluator::default_session())
+            .requires_positions()
+    );
     let scan = Scan::builder(files, request, ScanOrder::Reverse)?
         .with_row_idx_offset(1000)
         .start();

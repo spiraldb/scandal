@@ -1,8 +1,6 @@
 //! Registering a table's objects for I/O, and the helpers registration and scans share.
 
-use std::future::{Future, poll_fn};
 use std::sync::Arc;
-use std::task::Poll;
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::stats::Precision;
@@ -19,7 +17,6 @@ use scandal::plan::{
     NumericalAggregateOpts,
 };
 
-use scandal_tokio::SharedIoPump;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
@@ -49,29 +46,6 @@ pub(super) async fn resolve_entry_size(
         )));
     }
     Ok(entry.with_metadata(&meta))
-}
-
-/// Drives a sans-IO `NodeIo` open future via `pump`, running `pread` inline with zero async yield
-/// when `pump` uses a synchronous driver such as `LocalFileDriver`.
-pub(crate) async fn drive_with_pump<F, T>(fut: F, pump: &Arc<SharedIoPump>) -> T
-where
-    F: Future<Output = T>,
-{
-    let mut pinned = std::pin::pin!(fut);
-    poll_fn(|cx| {
-        loop {
-            if let Poll::Ready(out) = pinned.as_mut().poll(cx) {
-                return Poll::Ready(out);
-            }
-            let prev_gets = pump.metrics().physical_gets;
-            pump.kick();
-            if pump.io_driver().is_synchronous() && pump.metrics().physical_gets > prev_gets {
-                continue;
-            }
-            return Poll::Pending;
-        }
-    })
-    .await
 }
 
 /// Maps `VortexError` to `DataFusionError::External`.

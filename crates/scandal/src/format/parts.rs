@@ -15,7 +15,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::ExpansionRequest;
-use crate::plan::{LazyNode, NodeIo, Plan, RowSequence, RowSet, RowSpan};
+use crate::plan::{DeleteSource, LazyNode, NodeIo, Plan, RowSequence, RowSet, RowSpan};
 
 /// The plan of one piece of a node's rows, as [`LazyNode::expand_parts`] planned it.
 #[derive(Clone, Debug)]
@@ -78,14 +78,8 @@ impl RowSequence {
         }
     }
 
-    fn files(
-        &self,
-        request: &ExpansionRequest,
-    ) -> VortexResult<impl Iterator<Item = VortexResult<(Arc<Plan>, Option<RowSpan>)>> + '_> {
-        if request.deletes().is_some() {
-            vortex_bail!("attach file-relative deletes before concatenating files");
-        }
-        Ok((0..self.partition_count()).map(|index| self.discover_with_span(index, None)))
+    fn files(&self) -> impl Iterator<Item = VortexResult<(Arc<Plan>, Option<RowSpan>)>> + '_ {
+        (0..self.partition_count()).map(|index| self.discover_with_span(index, None))
     }
 
     async fn open_files(
@@ -94,7 +88,7 @@ impl RowSequence {
         io: &NodeIo<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<Arc<Plan>>> {
-        stream::iter(self.files(request)?)
+        stream::iter(self.files())
             .map(|file| async move {
                 let (child, _) = file?;
                 let Plan::Lazy(node) = child.execution_data().as_ref() else {
@@ -161,6 +155,21 @@ fn validate_addresses(parts: &[PlanPart], extent: u64, dense: bool) -> VortexRes
 }
 
 impl Plan {
+    /// Only a file expansion can translate request deletes to chunk ordinals.
+    /// Check the original root before unwrapping or skipping empty plans.
+    pub(crate) fn validate_file_deletes(
+        &self,
+        deletes: Option<&Arc<dyn DeleteSource>>,
+    ) -> VortexResult<()> {
+        if deletes.is_some() {
+            let Self::Lazy(node) = self else {
+                vortex_bail!("file-relative deletes require an unexpanded file root");
+            };
+            node.layout().validate_delete_target()?;
+        }
+        Ok(())
+    }
+
     /// This plan expanded for `request` in parts placed in its row domain: a lazy root's parts
     /// ([`LazyNode::expand_parts`]), or each child of a root concatenation expanded into its own
     /// parts at the prefix sum of the children's rows, at most `concurrency` at a time, each on
@@ -171,6 +180,7 @@ impl Plan {
         io: &mut NodeIo<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
+        self.validate_file_deletes(request.deletes())?;
         if request.requires_positions() && !self.has_exact_physical_rows() {
             vortex_bail!("row addresses require exact physical extent before expansion");
         }
@@ -184,7 +194,7 @@ impl Plan {
             }
             Self::Empty { .. } => Ok(Vec::new()),
             Self::RowSequence(sequence) if sequence.expand_by_ordinal() => {
-                expand_children(sequence.files(request)?, request, io, concurrency).await
+                expand_children(sequence.files(), request, io, concurrency).await
             }
             _ if self.has_exact_physical_rows() => Ok(vec![PlanPart::whole(
                 Arc::clone(self),
@@ -205,7 +215,7 @@ impl Plan {
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
         if request.deletes().is_some() {
-            vortex_error::vortex_bail!("addressed expansion requires file-relative deletes");
+            vortex_bail!("attach deletes to each file before addressed expansion");
         }
         if request.requires_positions() {
             let extent = self
@@ -245,6 +255,7 @@ impl Plan {
         io: &mut NodeIo<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<Arc<Self>>> {
+        self.validate_file_deletes(request.deletes())?;
         if request.requires_positions() {
             vortex_bail!("use expand_parts for row addresses");
         }
@@ -269,6 +280,7 @@ impl Plan {
         io: &mut NodeIo<'_>,
         concurrency: usize,
     ) -> VortexResult<Arc<Self>> {
+        self.validate_file_deletes(request.deletes())?;
         if request.requires_positions() {
             return PlanPart::into_plan(
                 self.expand_parts(request, io, concurrency).await?,

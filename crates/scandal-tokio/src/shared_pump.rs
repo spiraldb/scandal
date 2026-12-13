@@ -3,9 +3,11 @@
 //! until idle, including reads joined by a new scan during a partition handoff.
 
 use std::fmt;
+use std::future::poll_fn;
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::task::Poll;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
@@ -224,6 +226,26 @@ impl fmt::Debug for SharedIoPump {
 }
 
 impl SharedIoPump {
+    /// Drive a format open or expansion to completion. Synchronous reads can
+    /// immediately unblock the next step. Asynchronous reads wake the caller.
+    pub async fn drive_open<F: Future>(self: &Arc<Self>, future: F) -> F::Output {
+        let mut pinned = std::pin::pin!(future);
+        poll_fn(|cx| {
+            loop {
+                if let Poll::Ready(out) = pinned.as_mut().poll(cx) {
+                    return Poll::Ready(out);
+                }
+                let prev_gets = self.metrics().physical_gets;
+                self.kick();
+                if self.io_driver().is_synchronous() && self.metrics().physical_gets > prev_gets {
+                    continue;
+                }
+                return Poll::Pending;
+            }
+        })
+        .await
+    }
+
     /// Creates a `SharedIoPump` over `scheduler` and `io_driver`.
     ///
     /// Background tasks start on the first asynchronous kick. They belong to

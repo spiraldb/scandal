@@ -56,7 +56,7 @@ use super::sorted_input::SortedInput;
 use crate::exec::{ScandalExec, reconcile_batch};
 use crate::expr::{extract_dynamic_field_ids, rebind_columns};
 use crate::optimizer::TopKZoneOrderRule;
-use crate::provider::{TableIo, drive_with_pump, vortex_to_df_err};
+use crate::provider::{TableIo, vortex_to_df_err};
 
 pub(crate) const ROW_ADDR_ROW_IDX_COL: &str = "__scandal_row_idx";
 
@@ -803,10 +803,8 @@ async fn plan_for_row_addresses(
     let mut session = scope.session();
     let mut io = NodeIo::new(&scope, &mut session);
     let concurrency = source.config().lazy_footer_concurrency;
-    drive_with_pump(
-        plan.expand_addressed_parts(rows, &request, &mut io, concurrency),
-        &host.pump,
-    )
-    .await
-    .map_err(vortex_to_df_err)
+    host.pump
+        .drive_open(plan.expand_addressed_parts(rows, &request, &mut io, concurrency))
+        .await
+        .map_err(vortex_to_df_err)
 }

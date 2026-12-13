@@ -152,12 +152,7 @@ impl ExpansionRequest {
     /// no row address is projected.
     #[must_use]
     pub fn requires_positions(&self) -> bool {
-        self.request.requirements.row_address
-            || self
-                .request
-                .requirements
-                .ordered
-                .is_some_and(|order| order.verify_within_zones)
+        self.requirements().requires_positions()
     }
 
     /// May the format discard whole zones before building the plan? File-relative
@@ -349,6 +344,15 @@ pub struct LayoutRequirements {
     ///
     /// [`Plan::zone_aggregates`]: crate::plan::Plan::zone_aggregates
     pub finest_zones: Vec<FieldId>,
+}
+
+impl LayoutRequirements {
+    /// Zone verification needs the original physical cuts even when the
+    /// consumer does not request row addresses in the output.
+    #[must_use]
+    pub fn requires_positions(&self) -> bool {
+        self.row_address || self.ordered.is_some_and(|order| order.verify_within_zones)
+    }
 }
 
 /// How the engine would like a plan laid out: morsel sizes, encodings, access pattern.
