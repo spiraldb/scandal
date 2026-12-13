@@ -17,9 +17,8 @@ use futures::future::Shared;
 use parking_lot::Mutex;
 
 pub(crate) trait RunState: Send + Sync + 'static {
-    fn cancel(&self);
+    fn scan(&self) -> &scandal::scan::Scan;
     fn finish(&self);
-    fn is_exhausted(&self) -> bool;
 }
 
 type Failure = Arc<DataFusionError>;
@@ -187,7 +186,7 @@ impl<T: RunState> Execution<T> {
         claims.live += 1;
         drop(claims);
         if let Some(state) = retired.as_ref().and_then(|r| r.state()) {
-            state.cancel();
+            state.scan().cancel();
             state.finish();
         }
         Ok(Some(Partition {
@@ -241,7 +240,7 @@ impl<T: RunState> Partition<T> {
         if self.run.failure.set(Arc::clone(&error)).is_ok()
             && let Some(state) = self.run.state()
         {
-            state.cancel();
+            state.scan().cancel();
         }
         DataFusionError::Shared(self.run.failure.get().cloned().unwrap_or(error))
     }
@@ -278,8 +277,8 @@ impl<T: RunState> Drop for Partition<T> {
         // EOF is local to one worker. A later drop can still hand private
         // slots back to the frontier. Conversely a consumer may take the
         // last batch and drop its stream without ever polling EOF.
-        let abandoned =
-            state.is_some_and(|state| !state.is_exhausted()) && self.run.failure.get().is_none();
+        let abandoned = state.is_some_and(|state| !state.scan().is_exhausted())
+            && self.run.failure.get().is_none();
         if abandoned && claims.delivered && claims.count < claims.claimed.len() {
             // An unseen local LIMIT partition can still resume this work.
             claims.phase = Phase::Paused(Arc::clone(&self.run));
@@ -289,7 +288,7 @@ impl<T: RunState> Drop for Partition<T> {
             Phase::Failed(Arc::clone(error))
         } else if abandoned && !claims.delivered {
             // No output escaped. Let a later participant open again without
-            // pinning a GET and a pump lease on a retained inactive plan.
+            // pinning a GET and its routes on a retained inactive plan.
             Phase::Unopened
         } else if abandoned {
             Phase::Failed(Arc::new(DataFusionError::Execution(
@@ -303,7 +302,7 @@ impl<T: RunState> Drop for Partition<T> {
         drop(claims);
         if let Some(state) = state {
             if abandoned {
-                state.cancel();
+                state.scan().cancel();
             }
             state.finish();
         }

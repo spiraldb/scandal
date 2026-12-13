@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
-use super::{ComputeTask, Computed, ReadyCompute};
+use super::{Computed, ReadyCompute};
 use crate::budget::segment_budget::ConsumerTurn;
 use crate::scan::driver::{DeferredTurn, Work};
 use crate::sync::Callbacks;
@@ -72,15 +72,6 @@ impl Issuer {
     }
 }
 
-impl ReadyCompute {
-    pub(in crate::scan) fn has_host_input(&self) -> bool {
-        match &self.inner {
-            ComputeTask::Lease(lease) => lease.bufs.has_host_input(),
-            ComputeTask::Partial(partial) => partial.input_bytes != 0,
-        }
-    }
-}
-
 struct Ticket {
     origin: Option<Arc<Origin>>,
     input: Option<Arc<DeferredTurn>>,
@@ -136,11 +127,9 @@ impl fmt::Debug for ComputeWork {
 
 impl ComputeWork {
     pub(in crate::scan) fn handoff(&mut self, run: &Work, turn: Option<ConsumerTurn>) {
-        if let Some(turn) = turn
-            && self.task.has_host_input()
-        {
-            self.ticket.input = run.defer(turn);
-        }
+        // Nested projections and aggregates may retain host memory through
+        // encoded arrays even when they have no raw buffers.
+        self.ticket.input = turn.and_then(|turn| run.defer(turn));
     }
 
     /// Whether execution can unlock another I/O wave.

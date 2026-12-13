@@ -84,7 +84,11 @@ impl Work {
         Some(active)
     }
 
-    fn close_input(&self) {
+    // Keep the pool from declaring a hard refusal during reentrant wakes
+    // between withdrawal of demand and the last synchronous refund.
+    fn close_input(&self, discard_output: bool) {
+        let _callbacks = Callbacks::enter();
+        let _cleanup = self.scheduler.budget().and_then(|b| b.consumer_turn());
         debug_assert!(self.stop.get().is_some());
         let active = std::mem::take(&mut *self.deferred.lock()).upgrade();
         if let Some(active) = active {
@@ -94,6 +98,14 @@ impl Work {
         self.io_scope.cancel_group();
         self.bindings.dictionaries.close();
         self.frontier.cancel();
+        if discard_output {
+            if let Some(segments) = self.output.segments() {
+                segments.cancel();
+            }
+            if let Some(ob) = self.output.order_buffer() {
+                ob.cancel();
+            }
+        }
         self.steal_pool.notify_all();
     }
 
@@ -137,8 +149,7 @@ impl Work {
             if self.output.has_row_limit() && !self.frontier.is_exhausted() {
                 self.telemetry.mark_cancelled_early();
             }
-            let _callbacks = Callbacks::enter();
-            self.close_input();
+            self.close_input(false);
         }
         false
     }
@@ -184,15 +195,8 @@ impl Work {
 
     // No lock is held when cleanup calls reentrant wakers or destructors.
     pub(super) fn discard(&self) {
-        let _callbacks = Callbacks::enter();
         self.telemetry.mark_cancelled_early();
-        self.close_input();
-        if let Some(segments) = self.output.segments() {
-            segments.cancel();
-        }
-        if let Some(ob) = self.output.order_buffer() {
-            ob.cancel();
-        }
+        self.close_input(true);
     }
 
     pub(super) fn configured(

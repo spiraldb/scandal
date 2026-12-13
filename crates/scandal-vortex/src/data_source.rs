@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Shared async [`SharedIoPoller`], [`ScanV3ArrayStream`], and [`VortexV3DataSource`]
-//! (`vortex_scan::DataSource`) bridge for single-file and multi-file Scan v3 tables.
-//!
-//! Requires **zero** runtime `Handle`, background tasks, or task spawning: 1..N concurrent
-//! [`ScanV3ArrayStream`] workers sharing one [`Scan`] cooperatively drive all in-flight
-//! `PhysicalRead` futures inside a shared [`SharedIoPoller`] coordinated by a [`WaitQueue`]-backed
-//! waker, and dropping the last stream automatically cancels all in-flight reads.
+//! Vortex DataSource bridge for single-file and multi-file scans.
+//! Each unordered partition reserves participation before publication.
+//! Execution transfers that right to a worker. The shared Tokio pump
+//! drives physical reads independently of dormant partitions.
 
 use std::any::Any;
 use std::fmt;
@@ -81,10 +78,8 @@ impl fmt::Debug for VortexV3FileEntry {
 
 /// Single-file or multi-file [`vortex_scan::DataSource`] executed on `scandal`.
 ///
-/// Unordered scans build ONE shared `scandal::Scan` + [`SharedIoPoller`] over a
-/// `Plan::RowSequence` of [`VortexLazyTableFile`] nodes so every partition cooperatively work-steals
-/// across files with zero runtime `Handle` or background tasks; ordered scans execute one
-/// `OrderMode::RowOrdered` partition per file in table order.
+/// Unordered partitions share a [`Scan`] over lazy file nodes and steal work
+/// across files. Ordered scans execute one partition per file in table order.
 #[derive(Clone)]
 pub struct VortexV3DataSource {
     dtype: DType,

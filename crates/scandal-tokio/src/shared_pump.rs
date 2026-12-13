@@ -292,14 +292,22 @@ impl SharedIoPump {
 
     /// Drives one `Worker` over `scan` (`Emit::Aggregate`) to completion on this shared pump,
     /// returning its accumulated [`ScanAggState`] with zero Arrow `RecordBatch` materialization.
-    pub async fn drive_aggregate(self: &Arc<Self>, scan: Arc<Scan>) -> VortexResult<ScanAggState> {
-        let _activity = self.acquire_activity();
-        let _participant = scan.participate();
-        let result = self.drive_partial(&scan).await;
-        if result.is_err() {
-            scan.cancel();
+    /// Reserve the run when constructing the future so a sibling may be
+    /// polled and retired before this future first acquires transport.
+    pub fn drive_aggregate(
+        self: &Arc<Self>,
+        scan: Arc<Scan>,
+    ) -> impl Future<Output = VortexResult<ScanAggState>> + Send + 'static {
+        let participant = scan.participate();
+        let pump = Arc::clone(self);
+        async move {
+            let _activity = pump.acquire_activity();
+            let result = pump.drive_partial(participant.scan()).await;
+            if result.is_err() {
+                participant.scan().cancel();
+            }
+            result
         }
-        result
     }
 
     async fn drive_partial(self: &Arc<Self>, scan: &Scan) -> VortexResult<ScanAggState> {

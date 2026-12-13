@@ -849,6 +849,11 @@ impl Worker {
         }
         if matches!(step, Some(Step::Done)) {
             self.flush_telemetry();
+        } else if step.is_none() {
+            // Planning fuel and publication boundaries can also yield
+            // after acquiring a payload. All three host entry points share
+            // the same continuation contract here.
+            self.continue_compute(self.begin_turn());
         }
         Ok(step)
     }
@@ -944,10 +949,7 @@ impl Worker {
     fn continue_compute(&mut self, turn: Option<ConsumerTurn>) {
         let Some(turn) = turn else { return };
         debug_assert!(self.suspension.is_none());
-        let private = self.slots.iter().any(|slot| {
-            matches!(slot,
-            PipelineSlot::ReadyCompute { work, .. } if work.has_host_input())
-        });
+        let private = self.slots.iter().any(|slot| !slot.is_pending());
         if !private && self.shared.deque.is_empty() {
             return;
         }
@@ -2113,7 +2115,7 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         let _callbacks = Callbacks::enter();
-        let _handoff = self.begin_turn();
+        self.shared.handoff = self.begin_turn();
         self.issuer.retire();
         // The last deque removal can synchronously wake a peer. Keep
         // discovery live until transferred work is visible on the frontier.

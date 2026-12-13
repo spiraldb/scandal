@@ -122,7 +122,7 @@ impl Totals {
 
 #[derive(Debug)]
 struct DequeState {
-    // Held only across a cooperative yield whose last runnable host input
+    // Held only across a cooperative yield whose last runnable task
     // can be stolen. The last thief takes it before releasing the queue.
     deferred: Option<Arc<DeferredTurn>>,
     slots: VecDeque<StealableSlot>,
@@ -130,11 +130,8 @@ struct DequeState {
 }
 
 impl DequeState {
-    fn has_host_compute(&self) -> bool {
-        self.slots.iter().any(|slot| {
-            matches!(slot,
-            StealableSlot::ReadyCompute { work, .. } if work.has_host_input())
-        })
+    fn has_compute(&self) -> bool {
+        self.totals.emit != 0 || self.totals.unlock != 0
     }
 
     fn remove(&mut self, index: usize) -> Option<StealableSlot> {
@@ -155,7 +152,7 @@ pub(crate) struct WorkerDeque {
 impl WorkerDeque {
     pub(super) fn defer_queued(&self, input: Arc<DeferredTurn>) -> bool {
         let mut state = self.state.lock();
-        if !state.has_host_compute() {
+        if !state.has_compute() {
             return false;
         }
         debug_assert!(state.deferred.is_none());
@@ -362,7 +359,7 @@ impl WorkerDeque {
         let idx = best_idx?;
         let slot = guard.remove(idx)?;
         self.len.fetch_sub(1, Ordering::Release);
-        let released = if guard.deferred.is_some() && !guard.has_host_compute() {
+        let released = if guard.deferred.is_some() && !guard.has_compute() {
             guard.deferred.take()
         } else {
             None
@@ -423,7 +420,7 @@ impl Members {
             .deques
             .iter()
             .position(|d| Arc::ptr_eq(d, deque))
-            .expect("registered worker");
+            .unwrap_or_else(|| unreachable!("worker must be registered until retirement"));
         self.deques.swap_remove(pos);
     }
 }
@@ -450,10 +447,9 @@ impl StealPool {
         })
     }
 
-    /// Builds an unpublished per-worker [`WorkerDeque`] with this pool.
-    #[must_use]
-    pub(super) fn new_deque(self: &Arc<Self>) -> Arc<WorkerDeque> {
-        Arc::new(WorkerDeque {
+    /// Publish the deque and check admission in one registry transaction.
+    pub(super) fn try_register(self: &Arc<Self>, cap: usize) -> Option<(usize, Arc<WorkerDeque>)> {
+        let deque = Arc::new(WorkerDeque {
             state: Mutex::new(DequeState {
                 deferred: None,
                 slots: VecDeque::with_capacity(4),
@@ -461,13 +457,20 @@ impl StealPool {
             }),
             len: AtomicUsize::new(0),
             pool: Arc::clone(self),
-        })
+        });
+        let mut members = self.members.write();
+        let index = members.deques.len();
+        if index >= cap {
+            return None;
+        }
+        members.deques.push(Arc::clone(&deque));
+        Some((index, deque))
     }
 
     fn register(self: &Arc<Self>) -> Arc<WorkerDeque> {
-        let deque = self.new_deque();
-        self.members.write().deques.push(Arc::clone(&deque));
-        deque
+        self.try_register(usize::MAX)
+            .unwrap_or_else(|| unreachable!("unbounded registration"))
+            .1
     }
 
     fn unregister(&self, deque: &Arc<WorkerDeque>) {

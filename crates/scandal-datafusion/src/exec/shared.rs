@@ -96,11 +96,19 @@ impl Metrics {
 
 pub(crate) struct SharedScanState {
     // Keep the run resumable across poll gaps and release interests before routes.
-    pub(super) participant: ScanParticipant,
-    io: TableIo,
+    participant: ScanParticipant,
+    pub(crate) io: TableIo,
 }
 
 impl SharedScanState {
+    pub(crate) fn scan(&self) -> &Arc<Scan> {
+        self.participant.scan()
+    }
+
+    pub(crate) fn arrays(&self, dtype: DType) -> ScanArrayStream {
+        ScanArrayStream::new(Arc::clone(self.scan()), Arc::clone(&self.io.pump), dtype)
+    }
+
     pub(crate) fn new(scan: Arc<Scan>, io: TableIo) -> Self {
         Self {
             participant: scan.participate(),
@@ -119,7 +127,7 @@ impl ActiveScan {
     fn snapshot(&self) -> ScandalExecTelemetry {
         let mut previous = self.previous.lock();
         let next = ScandalExecTelemetry {
-            scan: self.state.participant.scan().telemetry(),
+            scan: self.scan().telemetry(),
             pump: self.state.io.metrics(),
         };
         self.metrics.record(&previous, &next);
@@ -129,12 +137,8 @@ impl ActiveScan {
 }
 
 impl RunState for ActiveScan {
-    fn is_exhausted(&self) -> bool {
-        self.state.participant.scan().is_exhausted()
-    }
-
-    fn cancel(&self) {
-        self.state.participant.scan().cancel();
+    fn scan(&self) -> &Scan {
+        self.state.scan()
     }
 
     fn finish(&self) {
@@ -163,14 +167,7 @@ impl ScanStreams {
     }
 
     pub(super) fn admission(&self) -> Option<ScanAdmission> {
-        Some(
-            self.execution
-                .current()?
-                .state
-                .participant
-                .scan()
-                .admission(),
-        )
+        Some(self.execution.current()?.scan().admission())
     }
 
     pub(crate) fn telemetry(&self) -> ScandalExecTelemetry {
@@ -209,9 +206,8 @@ impl ScanStreams {
         let output = Arc::clone(&schema);
         let open = async move {
             let run = ticket.start().await?;
-            let scan = Arc::clone(run.state.participant.scan());
-            let ctx = ExecutionCtx::new(scan.session().clone());
-            let arrays = ScanArrayStream::new(scan, Arc::clone(&run.state.io.pump), DType::Null);
+            let ctx = ExecutionCtx::new(run.scan().session().clone());
+            let arrays = run.state.arrays(DType::Null);
             let inner = ScandalArrowStream::new(arrays, schema, ctx);
             Ok::<_, DataFusionError>(Converted {
                 active: Some((inner, ticket)),

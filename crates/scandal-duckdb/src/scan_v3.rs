@@ -32,17 +32,19 @@ use crate::native_io::WorkerWaitState;
 /// A joined V3 worker handle that releases its one-shot pending-claimer token on first step or
 /// drop so extra DuckDB threads stop joining as soon as all frontier units are covered.
 pub struct V3WorkerHandle {
+    // Unsubscribe the host task before worker retirement wakes peers.
+    wait_state: WorkerWaitState,
     worker: Worker,
     exec_ctx: ExecutionCtx,
-    wait_state: WorkerWaitState,
     pending_claim: Option<PendingClaim>,
 }
 
 /// A per-thread worker handle for [`V3TableScan`] with reusable waker state.
 pub(crate) struct V3TableWorker {
+    // Unsubscribe the host task before worker retirement wakes peers.
+    wait_state: WorkerWaitState,
     worker: Worker,
     exec_ctx: ExecutionCtx,
-    wait_state: WorkerWaitState,
 }
 
 impl V3TableWorker {
@@ -312,6 +314,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::thread;
 
     use scandal::compile::Blueprint;
@@ -324,8 +327,10 @@ mod tests {
     use scandal::io::ReadResult;
     use scandal::plan::Emit;
     use scandal::plan::Plan;
+    use scandal::plan::RowIdLeaf;
     use scandal::scan::OrderMode;
     use scandal::scan::Scan;
+    use scandal::scan::Step;
     use tempfile::NamedTempFile;
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::PrimitiveArray;
@@ -355,8 +360,10 @@ mod tests {
     use crate::native_io::DuckDbIo;
     use crate::native_io::IoWait;
     use crate::native_io::ObjectReader;
+    use crate::native_io::ParkableTask;
     use crate::native_io::Polled;
     use crate::native_io::RegisteredObject;
+    use crate::native_io::Rescheduler;
     use crate::native_io::Waiting;
     use crate::native_io::read_with;
     use crate::scan_request::FileRows;
@@ -431,6 +438,53 @@ mod tests {
             expected_workers: workers,
             ..ScanTuning::default()
         })
+    }
+
+    struct ParkCounter(Arc<AtomicUsize>);
+
+    impl ParkableTask for ParkCounter {
+        fn rescheduler(&self) -> Rescheduler {
+            let calls = self.0.clone();
+            Box::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    #[test]
+    fn retiring_a_parked_worker_withdraws_the_duckdb_task_before_waking_peers() -> VortexResult<()>
+    {
+        let io = test_duckdb_io(2);
+        let root = RowIdLeaf::new(0, 1).into_plan();
+        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
+        let scan =
+            Scan::open_with_scheduler(root, spec, io.scheduler().clone(), OrderMode::RowOrdered)?;
+        let table = V3TableScan::new(scan, Vec::new(), io);
+        let mut owner = table.worker();
+        let Step::Compute(held) = owner.worker.poll()? else {
+            panic!("expected first lease")
+        };
+        let counter = ParkCounter(Arc::default());
+        let mut peer = table.worker();
+        assert!(matches!(
+            table.next_array(&mut peer, Waiting::Park(&counter)),
+            Polled::Blocked(IoWait::Parked)
+        ));
+        drop(peer);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+        let mut replacement = table.worker();
+        assert!(matches!(
+            table.next_array(&mut replacement, Waiting::Park(&counter)),
+            Polled::Blocked(IoWait::Parked)
+        ));
+        assert_eq!(owner.worker.complete(held.execute()?)?.unwrap().len(), 1);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            table.next_array(&mut replacement, Waiting::Block),
+            Polled::Ready(None)
+        ));
+        Ok(())
     }
 
     #[test]

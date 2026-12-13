@@ -11,7 +11,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::provider::TableIo;
 use arrow_array::{ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::stats::Precision;
@@ -34,7 +33,7 @@ use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId,
     IntegerSum, NumericalAggregateOpts, SumWidth, TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
-use scandal::scan::ScanParticipant;
+use scandal::scan::Scan;
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::expr::BoundExpression;
@@ -44,8 +43,8 @@ use vortex_datafusion::convert::TryToDataFusion;
 use vortex_expr::Expression;
 
 use self::distinct::DistinctCount;
-use crate::exec::ScandalExec;
 use crate::exec::execution::{Execution, RunState};
+use crate::exec::{ScandalExec, SharedScanState};
 use crate::expr::{OpenTimeDynamicPruning, PushedPredicate};
 use crate::provider::vortex_to_df_err;
 
@@ -424,23 +423,18 @@ impl SharedAggCounters {
 }
 
 struct SharedAggScanState {
-    participant: ScanParticipant,
-    io: TableIo,
+    state: SharedScanState,
     counters: Arc<SharedAggCounters>,
 }
 
 impl RunState for SharedAggScanState {
-    fn is_exhausted(&self) -> bool {
-        self.participant.scan().is_exhausted()
-    }
-
-    fn cancel(&self) {
-        self.participant.scan().cancel();
+    fn scan(&self) -> &Scan {
+        self.state.scan()
     }
 
     fn finish(&self) {
-        let metrics = self.io.metrics();
-        let telemetry = self.participant.scan().telemetry();
+        let metrics = self.state.io.metrics();
+        let telemetry = self.scan().telemetry();
         self.counters.record(ScandalAggTelemetry {
             physical_gets: metrics.physical_gets,
             bytes_transferred: metrics.bytes_read,
@@ -601,8 +595,7 @@ impl ScandalAggExec {
             builder.start()
         });
         Ok(SharedAggScanState {
-            participant: scan.participate(),
-            io: opened.io,
+            state: SharedScanState::new(scan, opened.io),
             counters,
         })
     }
@@ -781,9 +774,10 @@ impl ExecutionPlan for ScandalAggExec {
                 // Once collected from the worker, the partial belongs to this ticket until delivery.
                 ticket.require_completion();
                 let mut state = shared
+                    .state
                     .io
                     .pump
-                    .drive_aggregate(Arc::clone(shared.participant.scan()))
+                    .drive_aggregate(Arc::clone(shared.state.scan()))
                     .await
                     .map_err(|err| ticket.fail(vortex_to_df_err(err)))?;
                 ticket.check()?;

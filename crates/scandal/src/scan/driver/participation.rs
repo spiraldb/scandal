@@ -5,6 +5,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use super::{Scan, Work};
+use crate::budget::segment_budget::ConsumerTurn;
 use crate::scan::steal::WorkerDeque;
 use crate::sync::Callbacks;
 
@@ -40,6 +41,9 @@ impl Drop for ScanParticipant {
 /// Keeps the deque registered through the entire handoff, including
 /// destruction of the worker's private continuations.
 pub(in crate::scan) struct Registration {
+    // Live from the beginning of Worker::drop through the final registry
+    // decision. A synchronous wake cannot see a gap before backlog cleanup.
+    pub(in crate::scan) handoff: Option<ConsumerTurn>,
     pub(in crate::scan) index: usize,
     pub(in crate::scan) run: Arc<Work>,
     pub(in crate::scan) deque: Arc<WorkerDeque>,
@@ -63,14 +67,9 @@ impl Drop for Registration {
 
 impl Work {
     pub(in crate::scan) fn register(self: &Arc<Self>, cap: usize) -> Option<Registration> {
-        let deque = self.steal_pool.new_deque();
-        let mut members = self.steal_pool.members.write();
-        if members.deques.len() >= cap {
-            return None;
-        }
-        let index = members.deques.len();
-        members.deques.push(Arc::clone(&deque));
+        let (index, deque) = self.steal_pool.try_register(cap)?;
         Some(Registration {
+            handoff: None,
             index,
             run: Arc::clone(self),
             deque,
@@ -88,7 +87,9 @@ impl Work {
             if let Some(deque) = worker {
                 members.remove(deque);
             } else {
-                let count = members.reservations.as_mut().expect("participant reserved");
+                let Some(count) = &mut members.reservations else {
+                    unreachable!("a participant reserves its run at construction")
+                };
                 debug_assert_ne!(*count, 0);
                 *count -= 1;
             }

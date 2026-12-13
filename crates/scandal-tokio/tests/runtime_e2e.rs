@@ -1149,6 +1149,47 @@ mod runtime_suite {
     }
 
     #[test]
+    fn aggregate_future_reserves_the_run_before_its_first_poll() -> VortexResult<()> {
+        block_on_rt(async {
+            let rt = ScanRuntime::builder().build();
+            let gate = Arc::new(Gate {
+                driver: YieldingAsyncDriver::new(0),
+                resume: Notify::new(),
+            });
+            let obj = rt.register_custom_object(ObjectSpec::nvme("sum", Some(16384)), gate.clone());
+            gate.driver.insert(obj, encode_i64_payload(0, 2048));
+            let leaf = AliasLeaf(RawI64MorselLeaf::new(obj, 0, 2048));
+            let sum = AggRequest::root(
+                leaf.dtype().clone(),
+                SumV2.bind(NumericalAggregateOpts::default()),
+            );
+            let bp = Arc::new(Blueprint::compile_aggregates(None, vec![sum]));
+            let scan = Arc::new(rt.open_scan(
+                Arc::new(Plan::Leaf(Arc::new(leaf))),
+                bp,
+                OrderMode::Unordered,
+            )?);
+            let mut first = Box::pin(rt.pump().drive_aggregate(scan.clone()));
+            let sibling = rt.pump().drive_aggregate(scan.clone());
+            assert_eq!(rt.pump().active_partitions(), 0);
+            assert!(futures::poll!(&mut first).is_pending());
+            drop(first);
+            assert!(!scan.is_cancelled());
+            assert_eq!(rt.pump().active_partitions(), 0);
+            gate.resume.notify_one();
+            let mut state = tokio::time::timeout(Duration::from_secs(3), sibling)
+                .await
+                .expect("lost aggregate handoff")?;
+            assert_eq!(
+                state.finish()?[0].as_primitive().as_::<i64>(),
+                Some((0_i64..2048).sum())
+            );
+            assert_eq!(rt.pump().active_partitions(), 0);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn a_conflicting_discovery_cannot_publish_to_the_block_cache() {
         block_on_rt(async {
             let rt = ScanRuntime::builder()

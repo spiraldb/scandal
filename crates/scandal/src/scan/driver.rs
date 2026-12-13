@@ -340,7 +340,7 @@ impl Scan {
     #[must_use]
     pub fn worker(&self) -> Worker {
         self.try_worker(usize::MAX)
-            .expect("unbounded worker registration")
+            .unwrap_or_else(|| unreachable!("worker registry cannot contain usize::MAX deques"))
     }
 
     /// Join only if fewer than `cap` workers are still attached. A departing

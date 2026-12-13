@@ -89,7 +89,7 @@ async fn static_and_live_filters_share_the_lazy_directory_budget()
         let mut first = source.execute(0, ctx.task_ctx())?;
         assert!(futures::poll!(first.next()).is_pending());
         let run = source.streams.execution.current().ok_or("missing scan")?;
-        let scan = run.state.participant.scan();
+        let scan = run.state.scan();
         assert!(Arc::ptr_eq(scan.plan(), source.table().plan()));
         assert_eq!(source.output_partitions, 2);
         assert_eq!(scan.options().max_scan_lazy_scouts, 1);
@@ -339,7 +339,7 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
         observations.push((
             opened.request.tuning().coarse_morsels,
             parts.len(),
-            state.participant.scan().options().max_scan_lazy_scouts,
+            state.scan().options().max_scan_lazy_scouts,
         ));
         let batches = collect(plan, ctx.task_ctx()).await?;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);

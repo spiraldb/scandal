@@ -196,6 +196,7 @@ impl Worker {
                         purpose,
                         run.next_step(index),
                         Some(run.visit_count),
+                        self.shared.peers(),
                     ) {
                         *stop = reason;
                         continue;
