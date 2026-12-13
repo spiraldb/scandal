@@ -11,9 +11,12 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use futures::future::BoxFuture;
+use scandal::Waiter;
 use scandal::compile::Blueprint;
 use scandal::format::{ScanRequest, ScanSpec};
+use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, Priority, ReadResult,
     ReadTarget,
@@ -123,6 +126,22 @@ enum Rendezvous {
     Solo,
 }
 
+// Trigger the transition only after registration. Return the original Pending
+// so the executor needs a wake to make progress, even for inline completion.
+async fn wait_for_transition(waiter: Waiter, trigger: impl FnOnce()) {
+    let mut wait = pin!(waiter.wait());
+    let mut trigger = Some(trigger);
+    poll_fn(|cx| {
+        let state = wait.as_mut().poll(cx);
+        if let Some(trigger) = trigger.take() {
+            assert!(state.is_pending());
+            trigger();
+        }
+        state
+    })
+    .await;
+}
+
 async fn collect(mut worker: Worker, role: Rendezvous) -> Vec<ArrayRef> {
     let mut batches = Vec::new();
     // Hold the sole flat lease until the other worker has actually registered a
@@ -142,17 +161,7 @@ async fn collect(mut worker: Worker, role: Rendezvous) -> Vec<ArrayRef> {
             let Step::Blocked(waiter) = worker.poll().expect("poll peer") else {
                 panic!("expected peer to block behind the held lease");
             };
-            let mut wait = pin!(waiter.wait());
-            let mut signal = Some(registered);
-            poll_fn(|cx| {
-                let state = wait.as_mut().poll(cx);
-                if let Some(tx) = signal.take() {
-                    assert!(state.is_pending());
-                    tx.send(()).expect("producer alive");
-                }
-                state
-            })
-            .await;
+            wait_for_transition(waiter, || registered.send(()).expect("producer alive")).await;
         }
         Rendezvous::Solo => {}
     }
@@ -492,48 +501,70 @@ fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
 
 #[test]
 fn ordered_handoff_wakes_a_parked_peer_without_a_limit() -> VortexResult<()> {
-    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let object = scheduler.register(ObjectSpec::nvme("mem://handoff", Some(1)));
-        let page = ReadTarget::new(object, ByteRead::range(0, 1));
-        let file = Arc::new(Plan::Lazy(Arc::new(File {
-            pages: [page; 2],
-            opens: Arc::new(AtomicUsize::new(0)),
-        })));
-        let query = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None)));
-        let scan = Scan::open_with_scheduler(file, query, Arc::clone(&scheduler), mode)?;
-        let mut owner = scan.worker();
-        let mut peer = scan.worker();
-        assert!(matches!(owner.poll()?, Step::Blocked(_)));
-        let mut reads = Vec::new();
-        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
-        let Step::Blocked(wait) = peer.poll()? else {
+    for host in [Host::Fixed, Host::Tokio] {
+        for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+            ordered_handoff(host, mode, false)?;
+            ordered_handoff(host, mode, true)?;
+        }
+    }
+    Ok(())
+}
+
+fn ordered_handoff(host: Host, mode: OrderMode, local: bool) -> VortexResult<()> {
+    const DATA: &[u8] = include_bytes!("../Cargo.toml");
+    const OFFSET: usize = 3;
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let object = scheduler.register(ObjectSpec::nvme("handoff", Some(DATA.len() as u64)));
+    let driver: Box<dyn HostIoDriver> = if local {
+        let driver = LocalFileDriver::new();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        driver.register_file(object, path).expect("local fixture");
+        Box::new(driver)
+    } else {
+        let driver = MemoryObjectDriver::new();
+        driver.insert(object, Bytes::from_static(DATA));
+        Box::new(driver)
+    };
+    let page = ReadTarget::new(object, ByteRead::range(OFFSET as u64, 1));
+    let file = Arc::new(Plan::Lazy(Arc::new(File {
+        pages: [page; 2],
+        opens: Arc::new(AtomicUsize::new(0)),
+    })));
+    let query = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None)));
+    let scan = Scan::open_with_scheduler(file, query, Arc::clone(&scheduler), mode)?;
+    let mut owner = scan.worker();
+    let mut peer = scan.worker();
+    assert!(matches!(owner.poll()?, Step::Blocked(_)));
+    let (read, ack) = scheduler.issue_owned_reads(None, 1).next().expect("page");
+    let batches = host.drive_tasks(std::iter::once(async move {
+        let Step::Blocked(wait) = peer.poll().expect("park peer") else {
             panic!("idle ordered peer must park")
         };
-        drop(owner);
-        assert!(
-            wait.has_advanced(),
-            "retiring driver did not wake ordered peer"
-        );
-        assert!(matches!(peer.poll()?, Step::Blocked(_)));
-        scheduler.complete(
-            reads[0].id,
-            Ok(ReadResult::new(
-                BufferHandle::new_host(ByteBuffer::from(vec![42])),
-                None,
-            )),
-        );
-        let batches = Host::Fixed.drive(std::iter::once((peer, Rendezvous::Solo)));
-        let mut ctx = ExecutionCtx::new(scan.session().clone());
-        assert_eq!(batches.len(), 1);
-        assert_eq!(
-            batches[0]
-                .clone()
-                .execute::<PrimitiveArray>(&mut ctx)?
-                .as_slice::<u64>(),
-            &[42]
-        );
-    }
+        wait_for_transition(wait, || drop(owner)).await;
+        let Step::Blocked(wait) = peer.poll().expect("take over") else {
+            panic!("ordered peer must wait for the outstanding page")
+        };
+        wait_for_transition(wait, || {
+            assert_eq!(ack.scheduler().in_flight_reads(), 1);
+            let result = driver.execute_read_sync(read).expect("synchronous driver");
+            assert_eq!(ack.complete(result), 1);
+        })
+        .await;
+        collect(peer, Rendezvous::Solo).await
+    }));
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0]
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<u64>(),
+        &[u64::from(DATA[OFFSET])]
+    );
+    let io = scan.admission().scheduler;
+    assert_eq!((io.queued_reads, io.queued_bytes), (0, 0));
+    assert_eq!((io.submitted_reads, io.submitted_bytes), (0, 0));
+    assert_eq!(scan.admission().active_file_count, 0);
     Ok(())
 }
 
