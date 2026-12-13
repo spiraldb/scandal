@@ -196,20 +196,21 @@ impl Trial {
         }
     }
 
-    fn run(
-        host: Host,
+    fn scan<const N: u64>(
+        io: &Arc<IoScheduler>,
         workers: usize,
         stride: u64,
         max: u64,
         peer_max: Option<u64>,
-    ) -> VortexResult<(usize, usize)> {
-        let io = Arc::new(IoScheduler::new(LIMITS, None));
+        limited: bool,
+        page_bytes: u64,
+    ) -> VortexResult<(Scan, [ObjectId; 2])> {
         let register = |name, limit, profile| {
             let spec = ObjectSpec::new(
                 ObjectIdentity::named(name),
-                LIMITS.concurrency,
+                io.limits().concurrency,
                 (limit != 0).then_some(CoalesceConfig::new(0, limit)),
-                Some(stride * VISITS),
+                Some(stride * N),
             )
             .with_latency_profile(profile);
             let object = io.register(spec);
@@ -220,10 +221,11 @@ impl Trial {
         let peer = peer_max.map_or(primary, |limit| {
             register("mem://peer", limit, ObjectLatencyProfile::nvme())
         });
-        let pages = (0..VISITS)
+        let pages = (0..N)
             .map(|id| {
                 let object = if id % 2 == 0 { primary } else { peer };
-                let range = ByteRead::range(id * stride, u32::try_from(PAGE).expect("page size"));
+                let range =
+                    ByteRead::range(id * stride, u32::try_from(page_bytes).expect("page size"));
                 Arc::new(Plan::Leaf(Arc::new(DataPage(ReadTarget::new(
                     object, range,
                 )))))
@@ -231,11 +233,26 @@ impl Trial {
             .collect();
         let plan = Plan::try_from_partitions(ID.clone(), pages)?;
         let query = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None)));
-        let scan =
-            Scan::builder_with_scheduler(plan, query, Arc::clone(&io), OrderMode::Unordered)?
+        let mut builder =
+            Scan::builder_with_scheduler(plan, query, Arc::clone(io), OrderMode::Unordered)?
                 .with_expected_workers(workers)
-                .with_chunking(Chunking::Aligned { max_rows: 1 })
-                .start();
+                .with_chunking(Chunking::Aligned { max_rows: 1 });
+        if limited {
+            builder = builder.with_row_limit(1);
+        }
+        Ok((builder.start(), [primary, peer]))
+    }
+
+    fn run(
+        host: Host,
+        workers: usize,
+        stride: u64,
+        max: u64,
+        peer_max: Option<u64>,
+    ) -> VortexResult<(usize, usize)> {
+        let io = Arc::new(IoScheduler::new(LIMITS, None));
+        let (scan, objects) =
+            Self::scan::<VISITS>(&io, workers, stride, max, peer_max, false, PAGE)?;
         let name = match host {
             Host::Fixed => "fixed",
             Host::Tokio => "tokio",
@@ -243,7 +260,7 @@ impl Trial {
         let trial = Arc::new(Self {
             io,
             stride,
-            objects: [primary, peer],
+            objects,
             label: match peer_max {
                 Some(limit) => format!("{name},{workers},{stride},{max}+{limit}"),
                 None => format!("{name},{workers},{stride},{max}"),
@@ -291,6 +308,105 @@ impl Trial {
         );
         Ok((t.first_wave, t.waves))
     }
+}
+
+#[test]
+fn completing_tiny_reads_at_each_yield_cannot_delay_compute_until_eof() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::new(IoLimits::new(8 << 20, 512), None));
+    let (scan, _) = Trial::scan::<512>(&io, 1, 1024, 0, None, false, 1)?;
+    let mut worker = scan.worker();
+    let mut issued = 0;
+    for _ in 0..4 {
+        match worker.poll()? {
+            Step::Blocked(_) => {
+                let mut reads = Vec::new();
+                io.take_reads(512, &mut reads);
+                issued += reads.len();
+                assert!(issued <= 128, "admitted {issued} visits without computing");
+                for read in reads {
+                    io.complete(
+                        read.id,
+                        Ok(ReadResult::new(
+                            BufferHandle::new_host(ByteBuffer::zeroed(1)),
+                            None,
+                        )),
+                    );
+                }
+            }
+            Step::Compute(work) => {
+                assert!(issued > 0);
+                worker.complete(work.execute()?)?;
+                return Ok(());
+            }
+            _ => panic!("expected blocked or compute"),
+        }
+    }
+    panic!("worker did not schedule a ready visit")
+}
+
+#[test]
+fn the_byte_share_can_cover_multiple_large_visits() -> VortexResult<()> {
+    for max in [0, 16 << 20] {
+        let io = Arc::new(IoScheduler::new(LIMITS, None));
+        let (scan, _) = Trial::scan::<VISITS>(&io, 1, 32 << 20, max, None, false, 2 << 20)?;
+        let mut worker = scan.worker();
+        assert!(matches!(worker.poll()?, Step::Blocked(_)));
+        let issued = io.issue_reads(None, 8);
+        assert_eq!(issued.len(), 4);
+        assert_eq!(io.in_flight_bytes(), LIMITS.in_flight_bytes);
+        drop((worker, scan, issued));
+        assert!(!io.needs_driver());
+    }
+    Ok(())
+}
+
+#[test]
+fn one_physical_slot_can_merge_multiple_visits() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::new(IoLimits::new(8 << 20, 1), None));
+    let (scan, _) = Trial::scan::<VISITS>(&io, 1, PAGE, 4 * PAGE, None, false, PAGE)?;
+    let mut worker = scan.worker();
+    assert!(matches!(worker.poll()?, Step::Blocked(_)));
+    let (read, ack) = io.issue_reads(None, 1).next().expect("first transfer");
+    assert_eq!(read.read, ByteRead::range(0, 4 * 65536));
+    drop((worker, scan, ack));
+    assert!(!io.needs_driver());
+    Ok(())
+}
+
+#[test]
+fn repolling_a_limited_scan_cannot_stage_a_second_payload() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::new(LIMITS, None));
+    let (scan, _) = Trial::scan::<VISITS>(&io, 1, 32 << 20, 0, None, true, PAGE)?;
+    let mut worker = scan.worker();
+    assert!(matches!(worker.poll()?, Step::Blocked(_)));
+    let (read, ack) = io.issue_reads(None, 1).next().expect("first transfer");
+    assert_eq!(read.read, ByteRead::range(0, 65536));
+    for _ in 0..8 {
+        assert!(matches!(worker.poll()?, Step::Blocked(_)));
+        assert_eq!(worker.dependencies().read_batch_count, 1);
+        assert_eq!(io.issue_reads(None, 8).len(), 0);
+    }
+    drop((worker, scan, ack));
+    assert!(!io.needs_driver());
+    Ok(())
+}
+
+// No range can merge. A second request must reach the host before the
+// first completion, even if the first visit has no coalescing policy.
+// Swap the policies without changing which object has the shorter RTT.
+#[test]
+fn separated_visits_overlap_independently_of_merge_policy() -> VortexResult<()> {
+    for host in [Host::Fixed, Host::Tokio] {
+        let run = |max, peer| Trial::run(host, 1, 32 << 20, max, peer);
+        let single = run(0, None)?;
+        assert!(single.0 >= 2);
+        assert_eq!(single, run(PAGE, None)?);
+        assert_eq!(single, run(16 * PAGE, None)?);
+        let mixed = run(0, Some(16 * PAGE))?;
+        assert!(mixed.0 >= 2);
+        assert_eq!(mixed, run(16 * PAGE, Some(0))?);
+    }
+    Ok(())
 }
 
 #[test]

@@ -16,7 +16,7 @@
 //! - `--only <tpch|clickbench|Q1,Q2,...>`
 //! - `--query Q1,Q6,CB-Q2` selects SQL labels. CB-SUM and CB-AVG isolate the two measures in CB-Q2.
 //! - `--query CB-FP` exercises parallel reduction with a fractional Float64 sum.
-//! - `--store <nvme|s3|all>` (default `all`)
+//! - `--store <nvme|s3|all>` (default `all`). The s3 model uses 30 ms, 100 MiB/s and a 3 MiB burst.
 //! - `--cached-head` removes modeled HEAD latency in the first-batch simulator
 //! - `--first-batch` runs a separate latency benchmark. Each query starts with a fresh engine
 //!   after table registration. Its first run doubles as warmup for `--iters` warm runs. File
@@ -75,10 +75,10 @@ use vortex_datafusion::{VortexFormat, VortexFormatFactory, VortexTableOptions};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
-const S3_TTFB: Duration = Duration::from_millis(50);
+const S3_TTFB: Duration = Duration::from_millis(30);
 const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
-/// 1 physical BDP at `50 ms × 100 MiB/s = 5 MiB`.
-const S3_BDP_BYTES: u64 = 5 * 1024 * 1024;
+/// 1 physical BDP at `30 ms × 100 MiB/s = 3 MiB`.
+const S3_BDP_BYTES: u64 = 3 * 1024 * 1024;
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -167,8 +167,9 @@ impl CliArgs {
                 "--store" if i + 1 < raw.len() => {
                     store_mode = match raw[i + 1].as_str() {
                         "nvme" => StoreFilter::Nvme,
-                        "s3" | "s3_50ms" => StoreFilter::S3,
-                        _ => StoreFilter::All,
+                        "s3" | "s3_30ms" => StoreFilter::S3,
+                        "all" => StoreFilter::All,
+                        other => return Err(format!("unknown storage model {other}").into()),
                     };
                     i += 2;
                 }
@@ -239,14 +240,14 @@ impl CliArgs {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum StorageBackend {
     Nvme,
-    S350ms,
+    S3,
 }
 
 impl StorageBackend {
     const fn label(self) -> &'static str {
         match self {
             Self::Nvme => "NVMe",
-            Self::S350ms => "s3_50ms",
+            Self::S3 => "s3_30ms",
         }
     }
 }
@@ -675,8 +676,8 @@ fn main() -> BenchResult {
     }
     let backends: Vec<StorageBackend> = match args.store_mode {
         StoreFilter::Nvme => vec![StorageBackend::Nvme],
-        StoreFilter::S3 => vec![StorageBackend::S350ms],
-        StoreFilter::All => vec![StorageBackend::Nvme, StorageBackend::S350ms],
+        StoreFilter::S3 => vec![StorageBackend::S3],
+        StoreFilter::All => vec![StorageBackend::Nvme, StorageBackend::S3],
     };
 
     let tpch_query_specs = build_tpch_query_specs(args.sf);
@@ -1000,7 +1001,7 @@ async fn build_engine_context(
 
     let ctx = SessionContext::new_with_state(state_builder.build());
 
-    let throttled_s3 = if backend == StorageBackend::S350ms {
+    let throttled_s3 = if backend == StorageBackend::S3 {
         let prefix_fs: Arc<dyn ObjectStore> =
             Arc::new(LocalFileSystem::new_with_prefix(abs_cache_dir)?);
         let bench_s3 = Arc::new(BenchS3Store::new_unthrottled_for_setup(prefix_fs));
@@ -1104,8 +1105,8 @@ async fn register_scandal_table(
                 .collect::<Result<_, _>>()?;
             ScandalTableProvider::try_from_local_paths(format, abs_files, cfg).await?
         }
-        StorageBackend::S350ms => {
-            let s3 = throttled_s3.ok_or("missing BenchS3Store for S350ms backend")?;
+        StorageBackend::S3 => {
+            let s3 = throttled_s3.ok_or("missing BenchS3Store for S3 backend")?;
             let entries: Vec<ScandalObjectEntry> = shards
                 .into_iter()
                 .map(|(p, len)| {
@@ -1151,7 +1152,7 @@ fn table_url_string(
             }
             Ok(s)
         }
-        StorageBackend::S350ms => {
+        StorageBackend::S3 => {
             let obj_path = rel_object_path(&abs_file, abs_cache_dir)?;
             if is_dir {
                 Ok(format!("s3://bench/{}/", obj_path.as_ref()))

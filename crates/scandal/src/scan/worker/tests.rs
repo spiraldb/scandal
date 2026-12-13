@@ -2524,8 +2524,8 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
 
     let budget = crate::budget::SegmentBudget::new(64 * 1024);
     let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget)));
-    // Bound per-wave coalescing to 16 KiB (2 chunks * 8 KiB) across 6 chunks so Wave 0 claims
-    // Chunks 0..=1 and `stage_pre_batch_lookahead` stages Wave 1 (Chunks 2..=3) on Batch 0!
+    // The cold filter starts with two 8 KiB visits. The 16 KiB merge
+    // ceiling affects only the extent sent to the host.
     let obj = sched.register(ObjectSpec::new(
         ObjectIdentity::named("mem://dyn_lookahead.vortex"),
         4096,
@@ -2583,12 +2583,18 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
         OrderMode::Unordered,
     )?;
     let mut worker = scan.worker();
+    let mut first_wave = true;
     loop {
         match worker.step()? {
             Progress::Batch(_) => break,
             Progress::Yield | Progress::Blocked(_) => {
                 let mut prs = Vec::new();
                 sched.take_reads(64, &mut prs);
+                if first_wave && !prs.is_empty() {
+                    assert_eq!(prs.len(), 1);
+                    assert_eq!(prs[0].read, ByteRead::range(0, 16 * 1024));
+                    first_wave = false;
+                }
                 for pr in prs {
                     let len = pr.read.len();
                     sched.complete(
@@ -2605,7 +2611,8 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
     }
 
     // Immediately upon returning Batch 0 (before the caller polls again), pre-batch lookahead
-    // must have staged/flushed Wave 1 (`16384..32768`) into `IoScheduler`!
+    // must already have submitted the first read for the next chunk.
+    assert!(!first_wave);
     let mut staged_lookahead = Vec::new();
     sched.take_reads(64, &mut staged_lookahead);
     assert!(

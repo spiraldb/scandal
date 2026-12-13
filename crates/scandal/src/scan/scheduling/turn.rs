@@ -14,6 +14,10 @@ use crate::scan::steal::DequeSummary;
 
 pub(in crate::scan) const MIN_PENDING_BYTES: usize = 4096;
 
+// Bound the number of small payloads independently of bytes. Visits can
+// merge, so only the physical scheduler spends object or transport slots.
+const MAX_PIPELINED_VISITS: usize = 128;
+
 /// Which obligation was advanced by the most recent successful claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkSource {
@@ -169,55 +173,11 @@ impl Purpose {
 pub(in crate::scan) struct RunScheduler {
     pub last_source: Option<WorkSource>,
     pub stopped: Option<AdmissionStop>,
-    pub coalesce_bytes: Option<usize>,
     pub rtt_ns: u64,
-    pub last_bytes: usize,
-    target: Option<usize>,
-    background: bool,
+    pub saw_payload: bool,
 }
 
 impl RunScheduler {
-    pub fn background(&self) -> bool {
-        self.background
-    }
-
-    pub fn completed(&mut self, pipeline: Pipeline, resources: Resources, limited: bool) {
-        if pipeline.work.pending_count != 0 {
-            return;
-        }
-        self.background = false;
-        if pipeline.work.ready_count >= 2
-            && let Some(target) = self.target
-        {
-            let floor = if limited {
-                0
-            } else {
-                self.coalesce_bytes.unwrap_or(0)
-            };
-            self.target = Some(
-                (target / 4 * 3).max(
-                    floor
-                        .max(self.last_bytes)
-                        .max(MIN_PENDING_BYTES)
-                        .min(resources.share),
-                ),
-            );
-        }
-    }
-
-    pub fn stalled(&mut self, resources: Resources) {
-        if self.stopped == Some(AdmissionStop::Window)
-            && let Some(target) = self.target
-        {
-            let growth = if target == 0 {
-                self.last_bytes.max(MIN_PENDING_BYTES)
-            } else {
-                target.saturating_mul(2)
-            };
-            self.target = Some(growth.min(resources.share));
-        }
-    }
-
     pub fn begin(&mut self, pipeline: Pipeline) -> Turn {
         self.stopped = None;
         Turn {
@@ -245,8 +205,6 @@ impl RunScheduler {
         turn.claims += 1;
         if after.work.pending_count <= before.work.pending_count {
             turn.no_io += 1;
-        } else if before.work.has_ready_emit && !turn.pending_at_entry {
-            self.background = true;
         }
     }
 
@@ -254,7 +212,7 @@ impl RunScheduler {
     /// Discovery has a separate, bounded allowance even when a row limit
     /// makes the initial payload target zero.
     pub fn choose(
-        &mut self,
+        &self,
         turn: &Turn,
         pipeline: Pipeline,
         demand: RegionDemand,
@@ -302,7 +260,7 @@ impl RunScheduler {
         {
             return Err(AdmissionStop::Memory);
         }
-        let payload = self.payload_window(work, demand.limited, share, cold_filter);
+        let payload = self.payload_window(pipeline, demand.limited, cold_filter);
         if let Err(stop) = payload
             && (demand.prefix || !allow_file || work.ready_count != 0)
         {
@@ -317,34 +275,27 @@ impl RunScheduler {
     }
 
     fn payload_window(
-        &mut self,
-        work: DequeSummary,
+        &self,
+        pipeline: Pipeline,
         limited: bool,
-        share: usize,
         cold_filter: impl FnOnce() -> bool,
     ) -> Result<Purpose, AdmissionStop> {
-        let window = self.coalesce_bytes.unwrap_or_default().min(share);
-        if window == 0 {
+        // The shared byte check already covers all retained work. Only
+        // constrain the number of payloads here. An unobserved filter
+        // gets the current visit and one successor before feedback.
+        // Pending lease evidence, cache and nested work may turn into
+        // payload without another claim. Scouts have their own allowance.
+        debug_assert!(pipeline.opening <= pipeline.work.pending_count);
+        let pending = pipeline.work.pending_count - pipeline.opening;
+        let visits = pending.saturating_add(pipeline.work.ready_count);
+        if limited
+            || !self.saw_payload
+            || visits >= MAX_PIPELINED_VISITS
+            || (visits >= 2 && cold_filter())
+        {
             return Err(AdmissionStop::Window);
         }
-        // A footer has no payload coalescing profile. Initialize only on
-        // the first payload decision, even after several cold opens.
-        let target = match self.target {
-            Some(target) => target.min(share),
-            None if cold_filter() => self
-                .last_bytes
-                .max(MIN_PENDING_BYTES)
-                .saturating_mul(2)
-                .min(window),
-            None => *self.target.insert(if limited { 0 } else { window }),
-        };
-        if work.pending_bytes < target {
-            Ok(Overlap)
-        } else if target < share {
-            Err(AdmissionStop::Window)
-        } else {
-            Err(AdmissionStop::Memory)
-        }
+        Ok(Overlap)
     }
 }
 

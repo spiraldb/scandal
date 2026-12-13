@@ -89,13 +89,9 @@ impl Worker {
         let required_bytes = ReadDependencies::bytes(reads.required());
         state.record_storage_bytes_read(required_bytes);
         if let Some(first) = reads.required().first()
-            && let Some(spec) = self.shared.scheduler.registration(first.target.object)
+            && let Some(profile) = self.shared.scheduler.latency_profile(first.target.object)
         {
-            self.scheduling.coalesce_bytes = Some(
-                spec.coalesce
-                    .map_or(0, |cfg| usize::try_from(cfg.max_size).unwrap_or(usize::MAX)),
-            );
-            self.scheduling.rtt_ns = spec.latency_profile().rtt_ns;
+            self.scheduling.rtt_ns = profile.rtt_ns;
         }
 
         let priority = if self.is_pioneer(state.lease.row_range().start) {
