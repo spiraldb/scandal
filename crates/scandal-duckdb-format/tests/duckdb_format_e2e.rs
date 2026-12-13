@@ -1398,7 +1398,7 @@ fn assert_wide_projection(
                 fields.contains(&"id").then_some(id),
                 fields
                     .contains(&"c23")
-                    .then(|| format!("col_23_payload_prefix_{}", (id + 23) % 500)),
+                    .then(|| format!("col_23_payload_prefix_{id}")),
             )
         })
         .collect();
@@ -1421,9 +1421,15 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut select_exprs = String::from("i AS id");
     for c in 1..24 {
         col_defs.push_str(&format!(", c{c} VARCHAR"));
-        select_exprs.push_str(&format!(
-            ", 'col_{c}_payload_prefix_' || CAST((i + {c}) % 500 AS VARCHAR) AS c{c}"
-        ));
+        // The payload-only projection must distinguish shifted windows
+        // of 500 rows. Other columns retain the repeated-value layout.
+        if c == 23 {
+            select_exprs.push_str(", 'col_23_payload_prefix_' || CAST(i AS VARCHAR) AS c23");
+        } else {
+            select_exprs.push_str(&format!(
+                ", 'col_{c}_payload_prefix_' || CAST((i + {c}) % 500 AS VARCHAR) AS c{c}"
+            ));
+        }
     }
     let attach_sql = format!(
         "SET threads = 1; \
