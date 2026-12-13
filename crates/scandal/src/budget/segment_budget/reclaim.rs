@@ -1,6 +1,6 @@
 //! A pool may serve many independent drivers. A cache owns optional
 //! references, and the backing grant alone proves what can be refunded.
-use super::{Claim, Denied, SegmentBudget};
+use super::{Denied, ReservationPolicy, SegmentBudget};
 use crate::io::MemoryPlacement;
 use crate::sync::Callbacks;
 use std::sync::{Arc, Weak};
@@ -28,9 +28,9 @@ impl SegmentBudget {
         &self,
         bytes: usize,
         placement: MemoryPlacement,
-        claim: Claim,
+        policy: ReservationPolicy,
     ) -> Result<bool, Denied> {
-        let acquire = || self.reserve(bytes, placement, claim);
+        let acquire = || self.reserve(bytes, placement, policy);
         let mut result = acquire();
         if matches!(result, Ok(true)) || !placement.is_host() {
             return result;

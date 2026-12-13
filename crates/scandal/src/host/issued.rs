@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use vortex_error::{SharedVortexResult, vortex_err};
 
-use crate::io::{IoScheduler, PhysicalRead, PhysicalReadId, ReadResult, SessionId};
+use crate::io::{IoScheduler, PhysicalRead, PhysicalReadId, PhysicalReadResult, SessionId};
 
 /// A drained batch owns the unconsumed tail, even when a driver panics
 /// before starting all reads. Each item transfers its acknowledgement to
@@ -74,7 +74,7 @@ impl<S: Deref<Target = IoScheduler>> ReadAck<S> {
     /// Deliver exactly one result to the original scheduler and physical ID.
     /// Returns the payload length observed during settlement, or zero when
     /// no payload was measured. A device buffer is measured only by the scheduler.
-    pub fn complete(mut self, result: SharedVortexResult<ReadResult>) -> usize {
+    pub fn complete(mut self, result: SharedVortexResult<PhysicalReadResult>) -> usize {
         // A wake may reenter the scheduler or unwind.
         if let Some(id) = self.id.take() {
             self.scheduler.complete_measured(id, result)

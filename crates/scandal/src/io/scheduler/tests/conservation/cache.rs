@@ -12,7 +12,7 @@ fn retained(
     let scope = io.scope();
     let mut requests = ReadBatchBuilder::default();
     requests.add_fetch_retained(ReadTarget::new(object, ByteRead::range(0, 64)), true);
-    let batch = scope.submit_batch(&mut scope.session(), requests, Priority::Demand);
+    let batch = scope.submit_batch(&mut scope.session(), requests, FetchPriority::Normal);
     io.issue_reads(None, 1)
         .next()
         .unwrap()
@@ -39,7 +39,7 @@ fn shared_pool_reclaims_across_schedulers_and_skips_an_exported_alias() {
         assert_eq!(ledger.charged(), 128);
         if direct {
             let BudgetAcquire::Granted(grant) = pool
-                .try_acquire_for_checked(64, MemoryPlacement::Host, BudgetIntent::BackgroundDemand)
+                .try_acquire_for_checked(64, MemoryPlacement::Host, BudgetIntent::UnrankedDemand)
                 .unwrap()
             else {
                 panic!("reclaimable peer")
@@ -53,7 +53,7 @@ fn shared_pool_reclaims_across_schedulers_and_skips_an_exported_alias() {
             );
             let scope = driver.scope();
             let mut session = scope.session();
-            let _ = session.submit(target, IoIntent::Fetch(Priority::Demand));
+            let _ = session.submit(target, IoIntent::Fetch(FetchPriority::Normal));
             scope.flush(&mut session);
             let (_, ack) = driver
                 .issue_reads(None, 1)
@@ -133,7 +133,7 @@ fn clearing_a_paid_index_cannot_deny_a_waiter_between_two_refunds() {
         let scope = io.scope();
         let mut b = ReadBatchBuilder::default();
         b.add_fetch(key(&io, "independent", 128));
-        let next = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+        let next = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
         let first = budget.waiter();
         let _reg = first
             .register_scoped(Waker::from(Arc::new(Retry(
@@ -172,7 +172,8 @@ fn optional_alignment_cannot_displace_another_schedulers_cache() {
                 });
                 let peer_scope = peer.scope();
                 let mut peer_session = peer_scope.session();
-                let _ = peer_session.submit(key(&peer, "peer", 8), IoIntent::Prefetch);
+                let _ =
+                    peer_session.submit(key(&peer, "peer", 8), IoIntent::Hint(ReadHint::Prefetch));
                 peer_scope.flush(&mut peer_session);
                 peer.issue_reads(None, 1)
                     .next()
@@ -182,7 +183,7 @@ fn optional_alignment_cannot_displace_another_schedulers_cache() {
                 let scope = io.scope();
                 let mut session = scope.session();
                 let weak = key(&io, "weak", 8);
-                let _ = session.submit(weak, IoIntent::Prefetch);
+                let _ = session.submit(weak, IoIntent::Hint(ReadHint::Prefetch));
                 scope.flush(&mut session);
                 let (_, ack) = io.issue_reads(None, 1).next().unwrap();
                 let align = Alignment::new(8);
@@ -194,12 +195,15 @@ fn optional_alignment_cannot_displace_another_schedulers_cache() {
                 let join = || {
                     let mut b = ReadBatchBuilder::default();
                     b.add_fetch_retained(weak.with_alignment(align), retain);
-                    subscriber.submit_batch(&mut subscriber.session(), b, Priority::Demand)
+                    subscriber.submit_batch(&mut subscriber.session(), b, FetchPriority::Normal)
                 };
                 let earlier = late.then(join);
                 let original = ByteBuffer::copy_from_preferred_aligned([1; 9], align, None)
                     .slice_unaligned(1..);
-                ack.complete(Ok(ReadResult::new(BufferHandle::new_host(original), None)));
+                ack.complete(Ok(PhysicalReadResult::new(
+                    BufferHandle::new_host(original),
+                    None,
+                )));
                 let listener = earlier.unwrap_or_else(join);
                 assert!(matches!(listener.poll(), ReadBatchStep::Ready(Err(_))));
                 assert_eq!(peer.resource_snapshot().retained_bytes, 8);
@@ -231,7 +235,7 @@ fn a_declined_late_subscriber_cannot_retain_the_required_transfer() {
             let weak = key(&io, "required", 8);
             let mut reads = ReadBatchBuilder::default();
             reads.add_fetch(weak);
-            let required = owner.submit_batch(&mut owner.session(), reads, Priority::Demand);
+            let required = owner.submit_batch(&mut owner.session(), reads, FetchPriority::Normal);
             let (_, ack) = io.issue_reads(None, 1).next().unwrap();
 
             let subscriber = if passive {
@@ -243,10 +247,13 @@ fn a_declined_late_subscriber_cannot_retain_the_required_transfer() {
             let mut reads = ReadBatchBuilder::default();
             reads.add_fetch_retained(weak.with_alignment(align), true);
             let optional =
-                subscriber.submit_batch(&mut subscriber.session(), reads, Priority::Demand);
+                subscriber.submit_batch(&mut subscriber.session(), reads, FetchPriority::Normal);
             let original =
                 ByteBuffer::copy_from_preferred_aligned([1; 9], align, None).slice_unaligned(1..);
-            ack.complete(Ok(ReadResult::new(BufferHandle::new_host(original), None)));
+            ack.complete(Ok(PhysicalReadResult::new(
+                BufferHandle::new_host(original),
+                None,
+            )));
             assert!(matches!(optional.poll(), ReadBatchStep::Ready(Err(_))));
             assert!(matches!(required.poll(), ReadBatchStep::Ready(Ok(_))));
             assert_eq!(io.resource_snapshot().retained_bytes, 0);
@@ -268,23 +275,26 @@ fn rejected_retention_does_not_enlarge_an_independent_gap_hint() {
         let last = ReadTarget::new(object, ByteRead::range(15, 1));
         let hints = io.scope();
         let mut h = hints.session();
-        let _ = h.submit(last, IoIntent::Announce);
+        let _ = h.submit(last, IoIntent::Hint(ReadHint::Announce));
         hints.flush(&mut h);
         let owner = io.scope();
         let mut reads = ReadBatchBuilder::default();
         reads.add_fetch(first);
         reads.add_fetch(last);
-        let batch = owner.submit_batch(&mut owner.session(), reads, Priority::Demand);
+        let batch = owner.submit_batch(&mut owner.session(), reads, FetchPriority::Normal);
         let (pr, ack) = io.issue_reads(None, 1).next().unwrap();
         assert_eq!(pr.read.len(), 16);
         let child = owner.speculative_child();
         let mut reads = ReadBatchBuilder::default();
         let align = Alignment::new(8);
         reads.add_fetch_retained(first.with_alignment(align), retain);
-        let join = child.submit_batch(&mut child.session(), reads, Priority::Demand);
+        let join = child.submit_batch(&mut child.session(), reads, FetchPriority::Normal);
         let weak =
             ByteBuffer::copy_from_preferred_aligned([1; 17], align, None).slice_unaligned(1..);
-        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(weak), None)));
+        ack.complete(Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(weak),
+            None,
+        )));
         assert!(matches!(join.poll(), ReadBatchStep::Ready(Err(_))));
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
         assert_eq!(io.resource_snapshot().retained_bytes, 0);
@@ -308,7 +318,7 @@ fn late_alignment_reopens_all_siblings_before_a_direct_batch_can_pin_the_slab() 
         if !same_member {
             reads.add_fetch(last);
         }
-        let wave = owner.submit_batch(&mut owner.session(), reads, Priority::Demand);
+        let wave = owner.submit_batch(&mut owner.session(), reads, FetchPriority::Normal);
         let (read, ack) = io.issue_reads(None, 1).next().unwrap();
         assert_eq!(read.read.len(), len);
         let (first, last) = if reverse {
@@ -319,20 +329,26 @@ fn late_alignment_reopens_all_siblings_before_a_direct_batch_can_pin_the_slab() 
         let hint = owner.speculative_child();
         let mut optional = ReadBatchBuilder::default();
         optional.add_fetch(first.with_alignment(Alignment::new(8)));
-        let listener = hint.submit_batch(&mut hint.session(), optional, Priority::Demand);
+        let listener = hint.submit_batch(&mut hint.session(), optional, FetchPriority::Normal);
         let retain = io.scope();
         if same_member {
             let mut session = retain.session();
-            let _ = session.submit(first.with_alignment(Alignment::new(8)), IoIntent::Prefetch);
+            let _ = session.submit(
+                first.with_alignment(Alignment::new(8)),
+                IoIntent::Hint(ReadHint::Prefetch),
+            );
             retain.flush(&mut session);
         }
         let mut required = ReadBatchBuilder::default();
         let align = Alignment::new(16);
         required.add_fetch(last.with_alignment(align));
-        let required = owner.submit_batch(&mut owner.session(), required, Priority::Demand);
+        let required = owner.submit_batch(&mut owner.session(), required, FetchPriority::Normal);
         let host = ByteBuffer::copy_from_preferred_aligned(vec![3; len + 1], align, None)
             .slice_unaligned(1..);
-        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(host), None)));
+        ack.complete(Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(host),
+            None,
+        )));
         assert_eq!(ledger.charged(), 0);
         assert!(!wave.is_ready());
         let reads = io.issue_reads(None, 2);
@@ -345,7 +361,10 @@ fn late_alignment_reopens_all_siblings_before_a_direct_batch_can_pin_the_slab() 
             } else {
                 ByteBuffer::copy_from_preferred_aligned([3; 9], align, None).slice_unaligned(1..)
             };
-            ack.complete(Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
+            ack.complete(Ok(PhysicalReadResult::new(
+                BufferHandle::new_host(bytes),
+                None,
+            )));
         }
         let ReadBatchStep::Ready(Ok(out)) = required.poll() else {
             panic!("required read lost to optional listener")
@@ -371,7 +390,7 @@ fn a_weaker_covering_slab_does_not_hide_or_retire_a_live_owners_view() {
     let fetch = |scope: &crate::io::IoScope, read| {
         let mut batch = ReadBatchBuilder::default();
         batch.add_fetch_retained(ReadTarget::new(obj, read), true);
-        scope.submit_batch(&mut scope.session(), batch, Priority::Demand)
+        scope.submit_batch(&mut scope.session(), batch, FetchPriority::Normal)
     };
     let align = Alignment::new(8);
     let original = ByteRead::range_aligned(8, 8, align);
@@ -384,7 +403,10 @@ fn a_weaker_covering_slab_does_not_hide_or_retire_a_live_owners_view() {
         let batch = fetch(&producer, read);
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
         let bytes = ByteBuffer::copy_from_aligned(vec![3; read.len()], read.alignment());
-        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
+        ack.complete(Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(bytes),
+            None,
+        )));
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
         if read == original {
             assert!(matches!(

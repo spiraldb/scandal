@@ -33,8 +33,8 @@ use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoLimits, IoScheduler, IoScope, IoSession, ObjectId, ObjectIdentity,
-    ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadTarget,
+    ByteRead, CoalesceConfig, FetchPriority, IoLimits, IoScheduler, IoScope, IoSession, ObjectId,
+    ObjectIdentity, ObjectSpec, ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use scandal::kernel::RowSet;
 use scandal::morsel::ConjunctEwmaTable;
@@ -470,7 +470,7 @@ async fn fetch_targets(
     for &t in targets {
         builder.add_fetch(t);
     }
-    let batch = scope.submit_batch(session, builder, Priority::Demand);
+    let batch = scope.submit_batch(session, builder, FetchPriority::Normal);
 
     if driver.is_synchronous() {
         loop {

@@ -1,4 +1,4 @@
-//! Move only live waiters under the lock. Device operations and all callbacks
+//! Move only live subscribers under the lock. Device operations and all callbacks
 //! belong to the unlocked fan-out phase.
 
 use std::sync::Arc;
@@ -6,72 +6,74 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 use vortex_error::{SharedVortexResult, vortex_err};
 
-use super::super::Settlement;
+use super::super::PendingNotifications;
 use crate::io::read_batch::unclaimed::Extent;
-use crate::io::types::{ByteRead, Priority, ReadResult};
+use crate::io::types::{ByteRead, DispatchPriority, PhysicalReadResult};
 use crate::sync::Callbacks;
 
-use super::super::demand::{Demand, DemandEntry, DemandKey, EntryState, FetchWaiter};
+use super::super::demand::{
+    DemandEntry, DemandEntryState, DemandKey, FetchSubscriber, StripeDemand,
+};
 use super::{IoScheduler, SliceUse};
 
-type Waiters = SmallVec<[FetchWaiter; 2]>;
+type Subscribers = SmallVec<[FetchSubscriber; 2]>;
 
-pub(super) enum Recipient {
+pub(super) enum SliceDisposition {
     View,
     Copy,
     Decline,
 }
 
-impl FetchWaiter {
+impl FetchSubscriber {
     /// Only a consumable view can influence the shape of the cache.
     /// The same test applies before pricing and after unlocked admission.
-    pub(super) fn recipient(
+    pub(super) fn disposition(
         &self,
         physical: ByteRead,
         member: ByteRead,
-        read: &ReadResult,
-    ) -> Recipient {
-        if self.priority.is_some_and(|p| p != Priority::Prefetch) {
-            Recipient::View
+        read: &PhysicalReadResult,
+    ) -> SliceDisposition {
+        if self.priority.is_some_and(|p| p.is_required()) {
+            SliceDisposition::View
         } else if physical.len() > member.len() && self.extent != Extent::Flexible {
-            Recipient::Decline
-        } else if !Deliveries::aligned(read, physical, member.with_alignment(self.alignment)) {
-            Recipient::Copy
+            SliceDisposition::Decline
+        } else if !ReadFanout::aligned(read, physical, member.with_alignment(self.alignment)) {
+            SliceDisposition::Copy
         } else {
-            Recipient::View
+            SliceDisposition::View
         }
     }
 }
 
-pub(super) struct Deliveries {
+pub(super) struct ReadFanout {
     paid_host: bool,
-    settlement: Settlement,
-    members: SmallVec<[(ByteRead, SliceUse, Waiters); 2]>,
+    notifications: PendingNotifications,
+    slices: SmallVec<[(ByteRead, SliceUse, Subscribers); 2]>,
 }
 
-impl Deliveries {
+impl ReadFanout {
     pub(super) fn new(paid_host: bool) -> Self {
         Self {
             paid_host,
-            settlement: Settlement::default(),
-            members: SmallVec::new(),
+            notifications: PendingNotifications::default(),
+            slices: SmallVec::new(),
         }
     }
 
     /// Only a new requirement can justify another transfer. A driver
     /// violating the issued alignment receives a terminal delivery error.
     pub(super) fn needs_reissue(
-        demand: &Demand,
+        stripe_demand: &StripeDemand,
         physical: ByteRead,
-        members: &[DemandKey],
-        read: &ReadResult,
+        member_keys: &[DemandKey],
+        read: &PhysicalReadResult,
     ) -> bool {
         let host = read.bytes.as_host();
         debug_assert!(host.is_empty() || physical.alignment().is_ptr_aligned(host.as_ptr()));
-        !demand.accepts_backing(physical, members, host.len())
-            || members.iter().any(|key| {
+        !stripe_demand.accepts_backing(physical, member_keys, host.len())
+            || member_keys.iter().any(|key| {
                 physical.covers(key.0, host.len())
-                    && demand
+                    && stripe_demand
                         .entries
                         .get(key)
                         .and_then(DemandEntry::required_alignment)
@@ -83,7 +85,7 @@ impl Deliveries {
 
     /// Test the actual address for a covered member. A weaker label may
     /// already satisfy a late join. Suffixes have no alignment requirement.
-    fn aligned(read: &ReadResult, physical: ByteRead, member: ByteRead) -> bool {
+    fn aligned(read: &PhysicalReadResult, physical: ByteRead, member: ByteRead) -> bool {
         let (
             ByteRead::Range { offset: start, .. },
             ByteRead::Range {
@@ -112,15 +114,15 @@ impl Deliveries {
         physical: ByteRead,
         key: DemandKey,
         entry: &mut DemandEntry,
-        returned: Option<(usize, &ReadResult)>,
+        returned: Option<(usize, &PhysicalReadResult)>,
         retry: bool,
         mixed: bool,
-    ) -> Option<Priority> {
+    ) -> Option<DispatchPriority> {
         let covered = returned.is_some_and(|(n, _)| physical.covers(key.0, n));
         if retry && covered {
-            let required = entry.live_priority().filter(|p| *p != Priority::Prefetch);
+            let required = entry.live_priority().filter(DispatchPriority::is_required);
             if required.is_none() {
-                self.decline(std::mem::take(&mut entry.fetches));
+                self.decline(std::mem::take(&mut entry.subscribers));
             }
             return required;
         }
@@ -131,32 +133,34 @@ impl Deliveries {
             // A subscriber may request a private copy, but that grants no
             // cache rights on the original. Only the unlocked delivery path
             // may attempt the copy, using spare credit if the pool permits.
-            let mut copies = Waiters::new();
-            let mut declined = Waiters::new();
+            let mut copies = Subscribers::new();
+            let mut declined = Subscribers::new();
             let mut i = 0;
-            while i < entry.fetches.len() {
-                match entry.fetches[i].recipient(physical, key.0, read) {
-                    Recipient::View => i += 1,
-                    Recipient::Decline => declined.push(entry.fetches.swap_remove(i)),
-                    Recipient::Copy => copies.push(entry.fetches.swap_remove(i)),
+            while i < entry.subscribers.len() {
+                match entry.subscribers[i].disposition(physical, key.0, read) {
+                    SliceDisposition::View => i += 1,
+                    SliceDisposition::Decline => declined.push(entry.subscribers.swap_remove(i)),
+                    SliceDisposition::Copy => copies.push(entry.subscribers.swap_remove(i)),
                 }
             }
             self.decline(declined);
             if !copies.is_empty() {
-                self.members.push((key.0, SliceUse::Transient, copies));
+                self.slices.push((key.0, SliceUse::Transient, copies));
             }
         }
-        if mixed || (covered && entry.has_retry()) {
+        // An upgraded device subscriber can require stricter alignment
+        // even when it joined a range that cost no additional bytes.
+        if mixed || (covered && ((key.1.is_device() && physical != key.0) || entry.has_retry())) {
             self.isolate_required(physical, covered, key, entry)
         } else {
             None
         }
     }
 
-    fn decline(&mut self, waiters: Waiters) {
-        if !waiters.is_empty() {
-            self.settlement.reject(
-                waiters,
+    fn decline(&mut self, subscribers: Subscribers) {
+        if !subscribers.is_empty() {
+            self.notifications.reject(
+                subscribers,
                 Arc::new(vortex_err!("speculative read superseded")),
             );
         }
@@ -164,57 +168,59 @@ impl Deliveries {
 
     /// A speculative neighbor can extend a physical read past the available
     /// bytes, or shift its base relative to a late device subscriber. Only
-    /// retry the required waiters that cannot consume the original result.
+    /// retry the required subscribers that cannot consume the original result.
     fn isolate_required(
         &mut self,
         physical: ByteRead,
         covered: bool,
         key: DemandKey,
         entry: &mut DemandEntry,
-    ) -> Option<Priority> {
+    ) -> Option<DispatchPriority> {
         // Joining the exact requested transfer makes its error terminal.
         // A device subscriber requiring a stronger alignment never joined
         // a usable transfer, even if the byte ranges happen to be identical.
         if covered || key.0 == physical {
-            let compatible = |fetch: &FetchWaiter| {
+            let compatible = |subscriber: &FetchSubscriber| {
                 if key.1.is_host() {
-                    physical.len() <= key.0.len() || fetch.extent != Extent::Retry
+                    physical.len() <= key.0.len() || subscriber.extent != Extent::Retry
                 } else {
-                    physical.preserves_alignment(key.0.with_alignment(fetch.alignment))
+                    physical.preserves_alignment(key.0.with_alignment(subscriber.alignment))
                 }
             };
-            if !entry.fetches.iter().any(|fetch| {
-                fetch.priority.is_some_and(|p| p != Priority::Prefetch) && !compatible(fetch)
+            if !entry.subscribers.iter().any(|subscriber| {
+                subscriber.priority.is_some_and(|p| p.is_required()) && !compatible(subscriber)
             }) {
                 return None;
             }
-            let (ready, retry): (Waiters, Waiters) = std::mem::take(&mut entry.fetches)
+            let (ready, retry): (Subscribers, Subscribers) = std::mem::take(&mut entry.subscribers)
                 .into_iter()
                 .partition(compatible);
-            entry.fetches = retry;
+            entry.subscribers = retry;
             if !ready.is_empty() {
-                entry
-                    .retainers
-                    .retain(|r| !ready.iter().any(|fetch| r.consumed_by(fetch.scope_id)));
+                entry.retainers.retain(|r| {
+                    !ready
+                        .iter()
+                        .any(|subscriber| r.consumed_by(subscriber.scope_id))
+                });
                 self.push(key.0, entry, ready);
             }
         }
-        entry.live_priority().filter(|p| *p != Priority::Prefetch)
+        entry.live_priority().filter(DispatchPriority::is_required)
     }
 
-    pub(super) fn push(&mut self, read: ByteRead, entry: &DemandEntry, fetches: Waiters) {
+    pub(super) fn push(&mut self, read: ByteRead, entry: &DemandEntry, subscribers: Subscribers) {
         // A paid transfer is the source whose alignment and backing
         // were validated. A detached cache copy can have a weaker alignment.
         let usage = if self.paid_host {
             SliceUse::Transient
-        } else if let EntryState::Held { buffer, .. } = &entry.state {
+        } else if let DemandEntryState::Held { buffer, .. } = &entry.state {
             SliceUse::Detached(buffer.clone())
         } else if entry.has_consumers() {
             SliceUse::Retained
         } else {
             SliceUse::Transient
         };
-        self.members.push((read, usage, fetches));
+        self.slices.push((read, usage, subscribers));
     }
 
     pub(super) fn settle(
@@ -222,10 +228,10 @@ impl Deliveries {
         scheduler: &IoScheduler,
         physical: ByteRead,
         len: usize,
-        result: SharedVortexResult<ReadResult>,
-    ) -> Settlement {
-        let mut settlement = self.settlement;
-        for (read, usage, waiters) in self.members {
+        result: SharedVortexResult<PhysicalReadResult>,
+    ) -> PendingNotifications {
+        let mut notifications = self.notifications;
+        for (read, usage, subscribers) in self.slices {
             let member = match &result {
                 Err(err) => Err(Arc::clone(err)),
                 Ok(ok) => {
@@ -236,9 +242,9 @@ impl Deliveries {
             // optional join may only spend spare credit.
             let upgrade = if let Ok(buffer) = &member
                 && !buffer.is_on_device()
-                && let Some(sponsor) = waiters
+                && let Some(sponsor) = subscribers
                     .iter()
-                    .filter(|f| f.priority.is_some_and(|p| p != Priority::Prefetch))
+                    .filter(|f| f.priority.is_some_and(|p| p.is_required()))
                     .max_by_key(|f| f.alignment)
                 && !buffer.is_aligned_to(sponsor.alignment)
             {
@@ -249,25 +255,25 @@ impl Deliveries {
             } else {
                 None
             };
-            for fetch in waiters {
+            for subscriber in subscribers {
                 let delivery = match &member {
                     Err(err) => Err(Arc::clone(err)),
-                    Ok(buf) if !buf.is_on_device() && buf.is_aligned_to(fetch.alignment) => {
+                    Ok(buf) if !buf.is_on_device() && buf.is_aligned_to(subscriber.alignment) => {
                         Ok(buf.clone())
                     }
                     Ok(buf) => match &upgrade {
-                        Some((alignment, upgraded)) if *alignment >= fetch.alignment => {
+                        Some((alignment, upgraded)) if *alignment >= subscriber.alignment => {
                             upgraded.clone()
                         }
-                        _ => scheduler.aligned_handle(buf, fetch.alignment),
+                        _ => scheduler.aligned_handle(buf, subscriber.alignment),
                     },
                 };
-                settlement.push(fetch, delivery);
+                notifications.push(subscriber, delivery);
             }
             let _ = Callbacks::invoke(|| drop(member));
         }
         let _ = Callbacks::invoke(|| drop(result));
-        settlement.drain(Some(scheduler));
-        settlement
+        notifications.drain(Some(scheduler));
+        notifications
     }
 }

@@ -98,9 +98,9 @@ impl ScanWorker {
         }
 
         let priority = if self.is_pioneer(execution.morsel.delivery_row_range().start) {
-            Priority::Pioneer
+            FetchPriority::Pioneer
         } else {
-            Priority::Demand
+            FetchPriority::Normal
         };
         let batch = ReadBatch::stage(
             &mut self.io_session,

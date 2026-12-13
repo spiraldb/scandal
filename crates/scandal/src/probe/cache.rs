@@ -8,7 +8,7 @@ use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::budget::{CacheTier, PinnedKind, S3FifoCache, S3FifoStats};
-use crate::io::{IoScheduler, Priority, ReadTarget};
+use crate::io::{FetchPriority, IoScheduler, ReadTarget};
 use crate::plan::IoCx;
 
 /// A shared, reclaimable host read index scoped to one object registry.
@@ -100,7 +100,9 @@ impl ProbeCache {
         let mut reads = if missing.is_empty() {
             Vec::new()
         } else {
-            io.submit_fetch(missing, Priority::Pioneer).wait().await?
+            io.submit_fetch(missing, FetchPriority::Pioneer)
+                .wait()
+                .await?
         }
         .into_iter();
         let mut insert = Vec::with_capacity(reads.len());
@@ -125,7 +127,7 @@ impl ProbeCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{ByteRead, ObjectSpec, ReadResult};
+    use crate::io::{ByteRead, ObjectSpec, PhysicalReadResult};
     use std::task::{Context, Poll, Waker};
     use vortex_buffer::{Alignment, ByteBuffer};
 
@@ -153,7 +155,7 @@ mod tests {
             if cold {
                 assert!(future.as_mut().poll(&mut task).is_pending());
                 let (_, ack) = io.issue_reads(None, 1).next().unwrap();
-                ack.complete(Ok(ReadResult::new(
+                ack.complete(Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::zeroed(8)),
                     None,
                 )));

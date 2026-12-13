@@ -111,7 +111,7 @@ impl Siblings {
                     let read = pending.swap_remove(index);
                     let buf = BufferHandle::new_host(ByteBuffer::zeroed(read.read.len()));
                     self.scheduler
-                        .complete(read.id, Ok(ReadResult::new(buf, None)));
+                        .complete(read.id, Ok(PhysicalReadResult::new(buf, None)));
                     completed.push(read.object);
                 }
                 WorkerProgress::Done => {
@@ -189,7 +189,7 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
                     let read = pending.swap_remove(index);
                     let buf = BufferHandle::new_host(ByteBuffer::zeroed(read.read.len()));
                     io.scheduler
-                        .complete(read.id, Ok(ReadResult::new(buf, None)));
+                        .complete(read.id, Ok(PhysicalReadResult::new(buf, None)));
                     completed += 1;
                 }
                 WorkerProgress::Batch(_) => panic!("unexpected aggregate batch"),

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoScheduler, ObjectSpec, PhysicalReadId, Priority, ReadResult,
-    ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoScheduler, ObjectSpec, PhysicalReadId,
+    PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, WorkerStep};
@@ -62,7 +62,7 @@ impl Race {
         if shared_page {
             // Another consumer starts the same page after pricing. Neither
             // a byte nor a slot remains available for a second prefetch.
-            let _ = peer.submit(page, IoIntent::Fetch(Priority::Demand));
+            let _ = peer.submit(page, IoIntent::Fetch(FetchPriority::Normal));
             scope.flush(&mut peer);
             assert_eq!(io.take_reads(2, &mut reads), 2);
             assert_eq!(io.prefetch_headroom_bytes(), 0);
@@ -101,7 +101,8 @@ impl Race {
             PAGE_BYTES as usize
         };
         let bytes = BufferHandle::new_host(ByteBuffer::from(vec![value; len]));
-        self.io.complete(id, Ok(ReadResult::new(bytes, None)));
+        self.io
+            .complete(id, Ok(PhysicalReadResult::new(bytes, None)));
     }
 
     fn finish(
@@ -185,7 +186,7 @@ fn page_resolves_residual_after_handoff_without_waiting_for_probe() -> VortexRes
                 let scope = io.scope();
                 let mut peer = scope.session();
                 let subscription = shared.then(|| {
-                    let id = peer.submit(race.index, IoIntent::Fetch(Priority::Demand));
+                    let id = peer.submit(race.index, IoIntent::Fetch(FetchPriority::Normal));
                     scope.flush(&mut peer);
                     id
                 });

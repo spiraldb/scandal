@@ -9,7 +9,8 @@ use futures::{FutureExt, stream};
 use object_store::memory::InMemory;
 use object_store::{GetResultPayload, ObjectStoreExt};
 use scandal::io::{
-    ByteRead, MemoryPlacement, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadId, Priority,
+    ByteRead, DispatchPriority, MemoryPlacement, ObjectId, ObjectIdentity, PhysicalRead,
+    PhysicalReadId,
 };
 use tokio::time::Instant;
 use vortex_buffer::Alignment;
@@ -38,7 +39,7 @@ async fn an_open_file_completes_in_the_acknowledging_poll() -> Result<(), Box<dy
             object,
             identity: ObjectIdentity::named("extent"),
             read,
-            priority: Priority::Demand,
+            priority: DispatchPriority::Demand,
             placement: MemoryPlacement::Host,
         };
         let mut get = driver.store.get(&path).await?;

@@ -7,7 +7,7 @@ use std::task::{Wake, Waker};
 
 use scandal::Waiter;
 use scandal::host::ReadAck;
-use scandal::io::{ByteRead, ReadResult};
+use scandal::io::{ByteRead, PhysicalReadResult};
 use scandal::operator::scan::{
     ComputeResult, IssuedCompute, ScanParticipant, ScanWorker, WorkerProgress, WorkerStep,
 };
@@ -325,7 +325,10 @@ impl<'a> Host<'a> {
             Action::Complete(id) => {
                 let Read { offset, bytes, ack } = self.reads.remove(&id).expect("enabled read");
                 let data = self.engine.storage.slice(offset..offset + bytes);
-                ack.complete(Ok(ReadResult::new(BufferHandle::new_host(data), None)));
+                ack.complete(Ok(PhysicalReadResult::new(
+                    BufferHandle::new_host(data),
+                    None,
+                )));
                 Ok(if self.cancelled {
                     Observed::Late
                 } else {

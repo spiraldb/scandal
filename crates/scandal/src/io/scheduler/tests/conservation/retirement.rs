@@ -22,7 +22,7 @@ fn equal_priority_direct_join_reactivates_a_dormant_ticket() {
     let target = key(&io, "park", 8);
     let wave = ReadBatch::stage(
         &mut session,
-        Priority::Demand,
+        FetchPriority::Normal,
         std::iter::once((target, MemoryPlacement::Host, false)),
     );
     wave.track();
@@ -40,7 +40,7 @@ fn equal_priority_direct_join_reactivates_a_dormant_ticket() {
     assert_eq!(io.issue_reads(None, 1).len(), 0);
     assert!(!driver.has_advanced());
     let mut direct = scope.session();
-    let _ = direct.submit(target, IoIntent::Fetch(Priority::Demand));
+    let _ = direct.submit(target, IoIntent::Fetch(FetchPriority::Normal));
     scope.flush(&mut direct);
     assert!(driver.has_advanced());
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
@@ -68,14 +68,14 @@ fn a_panicking_release_wake_cannot_interrupt_session_publication() {
     let new = key(&io, "publishing", 8);
     let mut b = ReadBatchBuilder::default();
     b.add_fetch_retained(old, true);
-    let first = scope.submit_batch(&mut session, b, Priority::Demand);
+    let first = scope.submit_batch(&mut session, b, FetchPriority::Normal);
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
     ack.complete(Ok(ledger.read(8)));
     drop(first);
     assert_eq!(ledger.charged(), 8);
     let mut b = ReadBatchBuilder::default();
     b.add_fetch(waiting);
-    let withdrawing = scope.submit_batch(&mut session, b, Priority::Demand);
+    let withdrawing = scope.submit_batch(&mut session, b, FetchPriority::Normal);
     let wake = withdrawing.waiter().unwrap();
     let _registration = budget
         .waiter()
@@ -83,7 +83,7 @@ fn a_panicking_release_wake_cannot_interrupt_session_publication() {
         .unwrap();
     session.release(waiting);
     session.release(old);
-    let id = session.submit(new, IoIntent::Fetch(Priority::Demand));
+    let id = session.submit(new, IoIntent::Fetch(FetchPriority::Normal));
     assert!(catch_unwind(AssertUnwindSafe(|| scope.flush(&mut session))).is_err());
     assert!(wake.has_advanced());
     assert!(matches!(withdrawing.poll(), ReadBatchStep::Ready(Err(_))));
@@ -114,7 +114,7 @@ fn retiring_a_whole_inbox_cannot_reject_a_waiting_read_between_refunds() {
     let scope = io.scope();
     let mut session = scope.session();
     for name in ["first", "second"] {
-        let _ = session.submit(key(&io, name, 64), IoIntent::Fetch(Priority::Demand));
+        let _ = session.submit(key(&io, name, 64), IoIntent::Fetch(FetchPriority::Normal));
     }
     scope.flush(&mut session);
     for (_, ack) in io.issue_reads(None, 2) {
@@ -123,7 +123,7 @@ fn retiring_a_whole_inbox_cannot_reject_a_waiting_read_between_refunds() {
     assert_eq!(ledger.charged(), 128);
     let mut b = ReadBatchBuilder::default();
     b.add_fetch(key(&io, "independent", 128));
-    let next = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let next = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
     let first_refund = budget.waiter();
     let _reg = first_refund
         .register_scoped(Waker::from(Arc::new(Retry(io.clone()))))
@@ -164,9 +164,9 @@ fn weak_cache_alignment_never_increases_the_host_working_set() {
         let retained = if slab {
             let mut b = ReadBatchBuilder::default();
             b.add_fetch_retained(weak, true);
-            Some(scope.submit_batch(&mut session, b, Priority::Demand))
+            Some(scope.submit_batch(&mut session, b, FetchPriority::Normal))
         } else {
-            let _ = session.submit(weak, IoIntent::Prefetch);
+            let _ = session.submit(weak, IoIntent::Hint(ReadHint::Prefetch));
             scope.flush(&mut session);
             None
         };
@@ -176,7 +176,7 @@ fn weak_cache_alignment_never_increases_the_host_working_set() {
         let client = io.scope();
         let mut demand = client.session();
         let submit = |demand: &mut crate::io::IoSession| {
-            let _ = demand.submit(strong, IoIntent::Fetch(Priority::Demand));
+            let _ = demand.submit(strong, IoIntent::Fetch(FetchPriority::Normal));
             client.flush(demand);
         };
         if late {
@@ -184,16 +184,19 @@ fn weak_cache_alignment_never_increases_the_host_working_set() {
         }
         let original =
             ByteBuffer::copy_from_preferred_aligned([1; 9], align, None).slice_unaligned(1..);
-        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(original), None)));
+        ack.complete(Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(original),
+            None,
+        )));
         drop(retained);
         if !hard {
-            let _ = session.submit(key(&io, "peer", 4), IoIntent::Prefetch);
+            let _ = session.submit(key(&io, "peer", 4), IoIntent::Hint(ReadHint::Prefetch));
             scope.flush(&mut session);
             io.issue_reads(None, 1)
                 .next()
                 .unwrap()
                 .1
-                .complete(Ok(ReadResult::new(
+                .complete(Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::full(2, 4)),
                     None,
                 )));
@@ -207,7 +210,7 @@ fn weak_cache_alignment_never_increases_the_host_working_set() {
             .next()
             .expect("fresh aligned read fits");
         assert_eq!(read.read.alignment(), align);
-        ack.complete(Ok(ReadResult::new(
+        ack.complete(Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::copy_from_aligned([1; 8], align)),
             None,
         )));
@@ -232,7 +235,7 @@ fn a_worker_claim_during_eviction_invalidates_the_previous_refusal() {
     let mut session = scope.session();
     let input = ReadBatch::stage(
         &mut session,
-        Priority::Demand,
+        FetchPriority::Normal,
         std::iter::once((key(&io, "producer", 8), MemoryPlacement::Host, false)),
     );
     input.track();
@@ -255,7 +258,7 @@ fn a_worker_claim_during_eviction_invalidates_the_previous_refusal() {
     budget.register_cache(&cache);
     let mut builder = ReadBatchBuilder::default();
     builder.add_fetch(key(&io, "waiting", 8));
-    let other = scope.submit_batch(&mut scope.session(), builder, Priority::Demand);
+    let other = scope.submit_batch(&mut scope.session(), builder, FetchPriority::Normal);
     assert_eq!(io.issue_reads(None, 1).len(), 0);
     let held = work.lock().take().unwrap();
     assert!(
@@ -282,7 +285,7 @@ fn alternating_completions_allow_claim_without_pinning_an_abandoned_pull() {
         let mut stage = |name| {
             let wave = ReadBatch::stage(
                 &mut session,
-                Priority::Demand,
+                FetchPriority::Normal,
                 std::iter::once((key(&io, name, 8), MemoryPlacement::Host, false)),
             );
             wave.track();
@@ -372,11 +375,11 @@ fn reentrant_single_allocation_drop_finishes_before_a_hard_refusal() {
     let submit = |name| {
         let mut b = ReadBatchBuilder::default();
         b.add_fetch(key(&io, name, 8));
-        scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+        scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal)
     };
     let wave = submit("owner");
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
-    ack.complete(Ok(ReadResult::new(
+    ack.complete(Ok(PhysicalReadResult::new(
         BufferHandle::new_host(ByteBuffer::from(Bytes::from_owner(Reenter(io.clone())))),
         None,
     )));

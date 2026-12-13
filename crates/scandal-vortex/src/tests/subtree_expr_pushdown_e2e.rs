@@ -90,7 +90,7 @@ use crate::{
 use scandal::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
 use scandal::format::LayoutDemand;
 use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
+    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
@@ -441,7 +441,7 @@ fn pump_reads_recording_ranges(
     let count = reads.len();
     let total_len = file_bytes.len() as u64;
     for rd in reads {
-        let res: Result<ReadResult, Arc<VortexError>> = match rd.read {
+        let res: Result<PhysicalReadResult, Arc<VortexError>> = match rd.read {
             ByteRead::Range {
                 offset,
                 len,
@@ -451,7 +451,7 @@ fn pump_reads_recording_ranges(
                 let s = usize::try_from(offset).unwrap_or(usize::MAX);
                 let e = s.saturating_add(usize::try_from(len).unwrap_or(0));
                 if e <= file_bytes.len() {
-                    Ok(ReadResult::new(
+                    Ok(PhysicalReadResult::new(
                         BufferHandle::new_host(file_bytes.slice(s..e).aligned(alignment)),
                         Some(total_len),
                     ))
@@ -463,7 +463,7 @@ fn pump_reads_recording_ranges(
                 let take = usize::try_from(len).unwrap_or(0).min(file_bytes.len());
                 let s = file_bytes.len() - take;
                 recorded_ranges.push((s as u64)..total_len);
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(
                         file_bytes
                             .slice(s..file_bytes.len())

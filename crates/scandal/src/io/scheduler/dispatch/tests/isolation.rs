@@ -4,11 +4,77 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::vortex_err;
 
+use crate::budget::SegmentBudget;
 use crate::io::scheduler::ReadAhead;
 use crate::io::{
-    ByteRead, DeviceId, IoIntent, IoLimits, IoRequest, IoScheduler, MemoryPlacement, ObjectSpec,
-    Priority, ReadResult, ReadTarget,
+    ByteRead, DeviceId, DispatchPriority, FetchPriority, IoIntent, IoLimits, IoRequest,
+    IoScheduler, MemoryPlacement, ObjectSpec, PhysicalReadResult, ReadHint, ReadTarget,
 };
+
+#[test]
+fn contained_subscriber_shares_required_credit_and_transport_failure() {
+    for cancel in [false, true] {
+        let budget = SegmentBudget::new(100).with_host_io_reservation(true);
+        let io = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
+        let object = io.register(ObjectSpec::nvme("contained", Some(100)));
+        let scope = io.scope();
+        let speculative = scope.speculative_child();
+        let mut reader = scope.session();
+        let mut listener = speculative.session();
+        let fetch = IoIntent::Fetch(FetchPriority::Normal);
+        let _ = reader.submit(ReadTarget::new(object, ByteRead::range(0, 80)), fetch);
+        let _ = listener.submit(ReadTarget::new(object, ByteRead::range(8, 8)), fetch);
+        scope.flush(&mut reader);
+        speculative.flush(&mut listener);
+        let mut reads = Vec::new();
+        assert_eq!(io.take_reads(2, &mut reads), 1);
+        assert_eq!(reads[0].read, ByteRead::range(0, 80));
+        assert_eq!(budget.in_use_bytes(), 80);
+        let mut optional = Some(listener);
+        if cancel {
+            drop(optional.take());
+        }
+        let failure = Arc::new(vortex_err!("required transport failed"));
+        io.complete(reads[0].id, Err(Arc::clone(&failure)));
+        for session in std::iter::once(&mut reader).chain(optional.iter_mut()) {
+            let mut done = Vec::new();
+            assert_eq!(session.poll_completions(&mut done), 1);
+            assert!(matches!(&done[0].result, Err(err) if Arc::ptr_eq(err, &failure)));
+        }
+        assert_eq!(io.take_reads(2, &mut reads), 0);
+        assert_eq!(budget.in_use_bytes(), 0);
+    }
+}
+
+#[test]
+fn aligning_a_contained_hint_cannot_make_a_wider_read_indispensable() {
+    let io = Arc::new(IoScheduler::default());
+    let object = io.register(ObjectSpec::nvme("aligned", Some(32)));
+    let scope = io.scope();
+    let mut session = scope.session();
+    let seed = ByteRead::range_aligned(7, 8, Alignment::new(8));
+    let _ = session.submit(
+        ReadTarget::new(object, seed),
+        IoIntent::Fetch(FetchPriority::Normal),
+    );
+    let _ = session.submit(
+        ReadTarget::new(object, ByteRead::range(8, 2)),
+        IoIntent::Hint(ReadHint::Announce),
+    );
+    scope.flush(&mut session);
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(2, &mut reads), 1);
+    assert_eq!(reads[0].read, ByteRead::range(0, 15));
+    io.complete(reads[0].id, Err(Arc::new(vortex_err!("bad prefix"))));
+    assert_eq!(io.take_reads(1, &mut reads), 1);
+    assert_eq!(reads[1].read, seed);
+    assert_eq!(reads[1].read.alignment(), seed.alignment());
+    io.complete(reads[1].id, Err(Arc::new(vortex_err!("seed failed"))));
+    assert_eq!(session.poll_completions(&mut Vec::new()), 1);
+}
 
 #[test]
 fn optional_neighbor_failure_isolates_the_required_read_once() {
@@ -26,8 +92,8 @@ fn optional_neighbor_failure_isolates_the_required_read_once() {
             }
         };
         let target = |offset| ReadTarget::new(object, ByteRead::range(offset, 8));
-        let payload = IoRequest::new(target(8), IoIntent::Fetch(Priority::Demand));
-        let fetch = IoIntent::Fetch(Priority::Pioneer);
+        let payload = IoRequest::new(target(8), IoIntent::Fetch(FetchPriority::Normal));
+        let fetch = IoIntent::Fetch(FetchPriority::Pioneer);
         let first = session.submit(target(0), fetch);
         let ahead = ReadAhead::stage(&io, &mut session, &[payload]);
         scope.flush(&mut session);
@@ -51,10 +117,10 @@ fn optional_neighbor_failure_isolates_the_required_read_once() {
         assert_eq!(take(&mut reads), 1);
         assert_eq!(reads[1].read, target(0).read);
         assert_eq!(reads[1].read.alignment(), Alignment::of::<u64>());
-        assert_eq!(reads[1].priority, Priority::Pioneer);
+        assert_eq!(reads[1].priority, DispatchPriority::Pioneer);
         if scoped {
             let bytes = BufferHandle::new_host(ByteBuffer::full(1, 8));
-            io.complete(reads[1].id, Ok(ReadResult::new(bytes, None)));
+            io.complete(reads[1].id, Ok(PhysicalReadResult::new(bytes, None)));
         } else {
             io.complete(reads[1].id, Err(Arc::new(vortex_err!("required failed"))));
         }
@@ -79,11 +145,11 @@ fn only_surviving_required_members_retry_and_each_runs_alone() {
     let mut reader = keep.session();
     let mut other = cancel.session();
     let target = |offset| ReadTarget::new(object, ByteRead::range(offset, 8));
-    let fetch = IoIntent::Fetch(Priority::Demand);
+    let fetch = IoIntent::Fetch(FetchPriority::Normal);
     let _ = reader.submit(target(0), fetch);
     let _ = reader.submit(target(8), fetch);
     let _ = other.submit(target(16), fetch);
-    let _ = reader.submit(target(24), IoIntent::Announce);
+    let _ = reader.submit(target(24), IoIntent::Hint(ReadHint::Announce));
     keep.flush(&mut reader);
     cancel.flush(&mut other);
     let mut reads = Vec::new();
@@ -112,6 +178,29 @@ fn only_surviving_required_members_retry_and_each_runs_alone() {
 }
 
 #[test]
+fn matching_request_numbers_on_two_sessions_are_distinct_interests() {
+    let io = Arc::new(IoScheduler::default());
+    let object = io.register(ObjectSpec::nvme("distinct-sessions", Some(64)));
+    let scope = io.scope();
+    let mut left = scope.session();
+    let mut right = scope.session();
+    let payload = IoRequest::new(
+        ReadTarget::new(object, ByteRead::range(8, 16)),
+        IoIntent::Fetch(FetchPriority::Normal),
+    );
+    let first = ReadAhead::stage(&io, &mut left, &[payload]);
+    let second = ReadAhead::stage(&io, &mut right, &[payload]);
+    scope.flush(&mut left);
+    scope.flush(&mut right);
+    drop(first);
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(1, &mut reads), 1);
+    drop(second);
+    assert!(io.retire_if_unused(reads[0].id));
+    io.complete(reads[0].id, Err(Arc::new(vortex_err!("withdrawn"))));
+}
+
+#[test]
 fn only_active_owners_keep_a_prefetch_alive() {
     let io = Arc::new(IoScheduler::default());
     let object = io.register(ObjectSpec::nvme("ahead", Some(64)));
@@ -120,12 +209,12 @@ fn only_active_owners_keep_a_prefetch_alive() {
     let payload = |offset| {
         IoRequest::new(
             ReadTarget::new(object, ByteRead::range(offset, 8)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         )
         .with_scope_retain(true)
     };
     let mut reads = Vec::new();
-    let _ = session.submit(payload(0).target, IoIntent::Announce);
+    let _ = session.submit(payload(0).target, IoIntent::Hint(ReadHint::Announce));
     let first = ReadAhead::stage(&io, &mut session, &[payload(0)]);
     let second = ReadAhead::stage(&io, &mut session, &[payload(0)]);
     scope.flush(&mut session);
@@ -145,7 +234,7 @@ fn only_active_owners_keep_a_prefetch_alive() {
     assert_eq!(transfer.read.len(), 18);
     io.complete(
         transfer.id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(0, 18)),
             None,
         )),
@@ -162,15 +251,15 @@ fn short_mixed_response_retries_only_uncovered_demand() {
     let scope = io.scope();
     let mut session = scope.session();
     let target = |offset| ReadTarget::new(object, ByteRead::range(offset, 8));
-    let first = session.submit(target(0), IoIntent::Fetch(Priority::Demand));
-    let _ = session.submit(target(8), IoIntent::Announce);
-    let last = session.submit(target(16), IoIntent::Fetch(Priority::Demand));
+    let first = session.submit(target(0), IoIntent::Fetch(FetchPriority::Normal));
+    let _ = session.submit(target(8), IoIntent::Hint(ReadHint::Announce));
+    let last = session.submit(target(16), IoIntent::Fetch(FetchPriority::Normal));
     scope.flush(&mut session);
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(3, &mut reads), 1);
     assert_eq!(reads[0].read.len(), 24);
     let short = BufferHandle::new_host(ByteBuffer::full(1, 12));
-    io.complete(reads[0].id, Ok(ReadResult::new(short, None)));
+    io.complete(reads[0].id, Ok(PhysicalReadResult::new(short, None)));
     let mut done = Vec::new();
     assert_eq!(session.poll_completions(&mut done), 1);
     assert_eq!(done[0].request_id, first);
@@ -178,7 +267,7 @@ fn short_mixed_response_retries_only_uncovered_demand() {
     assert_eq!(io.take_reads(3, &mut reads), 1);
     assert_eq!(reads[1].read, target(16).read);
     let bytes = BufferHandle::new_host(ByteBuffer::full(2, 8));
-    io.complete(reads[1].id, Ok(ReadResult::new(bytes, None)));
+    io.complete(reads[1].id, Ok(PhysicalReadResult::new(bytes, None)));
     assert_eq!(session.poll_completions(&mut done), 1);
     assert_eq!(done[1].request_id, last);
     assert!(done[1].result.is_ok());
@@ -195,12 +284,12 @@ fn an_optional_prefix_cannot_weaken_a_device_slice() {
         let key = ByteRead::range_aligned(8, 8, Alignment::new(alignment));
         let _ = session.submit_placed(
             ReadTarget::new(object, key),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
             device,
         );
         let prefix = IoRequest::new(
             ReadTarget::new(object, ByteRead::range(0, 8)),
-            IoIntent::Prefetch,
+            IoIntent::Hint(ReadHint::Prefetch),
         )
         .with_placement(device);
         let _ahead = ReadAhead::stage(&io, &mut session, &[prefix]);

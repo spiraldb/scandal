@@ -7,7 +7,7 @@
 //! index offset, `u32` index length, `u32` footer length). The footer follows the index directly.
 
 use scandal::compile::ZoneStats;
-use scandal::io::{ByteRead, IoRequest, ObjectId, Priority, ReadTarget};
+use scandal::io::{ByteRead, FetchPriority, IoRequest, ObjectId, ReadTarget};
 use scandal::plan::IoCx;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -131,7 +131,7 @@ async fn fetch<const N: usize>(
     targets: impl IntoIterator<Item = ReadTarget>,
 ) -> VortexResult<[BufferHandle; N]> {
     let buffers = io
-        .fetch_with_options(targets, Priority::Pioneer, false)
+        .fetch_with_options(targets, FetchPriority::Pioneer, false)
         .await?;
     let handles: Vec<BufferHandle> = buffers
         .into_entries()

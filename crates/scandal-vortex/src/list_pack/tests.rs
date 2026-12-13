@@ -397,7 +397,7 @@ fn listview_s3_batches_metadata_and_speculatively_prefetches_elements_in_one_wav
                             .cloned()
                             .ok_or_else(|| vortex_err!("missing segment at {offset}"))?;
                         wave.push(offset / SEGMENT_STRIDE);
-                        sched.complete(pr.id, Ok(scandal::io::ReadResult::new(data, None)));
+                        sched.complete(pr.id, Ok(scandal::io::PhysicalReadResult::new(data, None)));
                     }
                     wave.sort_unstable();
                     waves.push(wave);

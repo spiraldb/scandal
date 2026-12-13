@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use futures::future::BoxFuture;
 use scandal::format::LayoutDemand;
 use scandal::format::{Directory, FileFormat};
-use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
+use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget};
 use scandal::operator::scan::WorkerStep;
 use scandal::plan::{IoCx, LazyNode, PartitionSource, Plan};
 use vortex_array::ExecutionCtx;
@@ -101,7 +101,7 @@ fn dynamic_limit_only_reports_discovery_errors_on_demand() -> VortexResult<()> {
                 assert_eq!(io.take_reads(2, &mut reads), 1);
                 assert_eq!(reads[0].object, object);
                 let bytes = BufferHandle::new_host(ByteBuffer::from(vec![value]));
-                io.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+                io.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
                 waiter.wait().await;
                 if value == 3 {
                     let batches = collect(worker, Rendezvous::Solo).await;
@@ -179,7 +179,7 @@ fn failed_speculation_waits_for_the_demanded_footer() -> VortexResult<()> {
                 };
                 assert_eq!(broken.0.load(Ordering::Relaxed), 1);
                 let bytes = BufferHandle::new_host(ByteBuffer::from(vec![2_u8]));
-                io.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+                io.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
                 waiter.wait().await;
                 let batches = collect(worker, Rendezvous::Solo).await;
                 assert_eq!(broken.0.load(Ordering::Relaxed), 1);

@@ -114,7 +114,7 @@ impl MorselExecution {
         out: &mut Vec<IoRequest>,
     ) {
         if !rows.is_empty() && !masks.is_empty() {
-            leaf.reads(rows, out);
+            leaf.collect_fetches(rows, out);
         }
     }
 

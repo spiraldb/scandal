@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalRead, PhysicalReadId,
-    ReadResult, ReadTarget,
+    PhysicalReadResult, ReadTarget,
 };
 use scandal::kernel::LateMaterializationMode::{self, AlwaysFuseSingleRtt, AlwaysLate};
 use scandal::operator::scan::ScanRequest;
@@ -91,8 +91,8 @@ fn take(reads: &mut Vec<PhysicalRead>, target: ReadTarget) -> PhysicalReadId {
     reads.swap_remove(idx).id
 }
 
-fn page(value: u8) -> ReadResult {
-    ReadResult::new(BufferHandle::new_host(ByteBuffer::from(vec![value])), None)
+fn page(value: u8) -> PhysicalReadResult {
+    PhysicalReadResult::new(BufferHandle::new_host(ByteBuffer::from(vec![value])), None)
 }
 
 fn trial(

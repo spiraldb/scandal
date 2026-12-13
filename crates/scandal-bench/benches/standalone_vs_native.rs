@@ -32,7 +32,9 @@ use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
-use scandal::{ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, ReadResult};
+use scandal::{
+    ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult,
+};
 use scandal_bench::open::{open_full, open_planned};
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
 use scandal_tokio::ObjectStoreDriver;
@@ -663,7 +665,7 @@ async fn measure_scandal_vortex_median(
         let spec = if is_cloud {
             ObjectSpec::object_storage(path.as_ref(), None)
         } else {
-            // Segment-aligned direct NVMe spec (`coalesce: None` -> 100% zero-copy `EntryState::Held`,
+            // Segment-aligned direct NVMe spec (`coalesce: None` -> 100% zero-copy `DemandEntryState::Held`,
             // zero `DetachPolicy` memcpy across multi-MB files!).
             ObjectSpec::new(
                 scandal::ObjectIdentity::named(path.as_ref()),
@@ -814,7 +816,7 @@ fn execute_local_pread(
     file: &File,
     file_len: u64,
     read: ByteRead,
-) -> Result<ReadResult, Arc<vortex::error::VortexError>> {
+) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     match read {
         ByteRead::Range {
             offset,
@@ -908,7 +910,7 @@ async fn run_scandal_nvme_to_arrow(
 ) -> BenchResult<RunMetrics> {
     let t0 = Instant::now();
     // Dispatch async NVMe `pread` prefetcher tasks onto the warm Tokio blocking pool FIRST so
-    // `IoIntent::Prefetch` reads populate `EntryState::Held` zero-copy while schema/scan setup runs!
+    // `IoIntent::Hint(ReadHint::Prefetch)` reads populate `DemandEntryState::Held` zero-copy while schema/scan setup runs!
     let stop_prefetch = Arc::new(AtomicBool::new(false));
     let num_io_pumps = if file_len >= (4 << 20) {
         4
@@ -1138,7 +1140,7 @@ async fn execute_store_read(
     store: &Arc<dyn ObjectStore>,
     loc: &ObjPath,
     read: ByteRead,
-) -> Result<ReadResult, Arc<vortex::error::VortexError>> {
+) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     match read {
         ByteRead::Range {
             offset,
@@ -1151,7 +1153,7 @@ async fn execute_store_read(
                 .await
                 .map_err(|e| Arc::new(vortex::error::vortex_err!("{e}")))?;
             let bb = vortex::buffer::ByteBuffer::from(bytes).aligned(alignment);
-            Ok(ReadResult::new(BufferHandle::new_host(bb), None))
+            Ok(PhysicalReadResult::new(BufferHandle::new_host(bb), None))
         }
         ByteRead::Suffix { len } => {
             let resp = store
@@ -1170,7 +1172,7 @@ async fn execute_store_read(
                 .await
                 .map_err(|e| Arc::new(vortex::error::vortex_err!("{e}")))?;
             let bb = vortex::buffer::ByteBuffer::from(bytes).aligned(read.alignment());
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(bb),
                 Some(total_size),
             ))
@@ -1184,11 +1186,14 @@ fn read_local_pread(
     offset: u64,
     length: usize,
     alignment: vortex::buffer::Alignment,
-) -> Result<ReadResult, Arc<vortex::error::VortexError>> {
+) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     let mut buf = vortex::buffer::ByteBufferMut::zeroed_aligned(length, alignment);
     file.read_exact_at(buf.as_mut_slice(), offset)
         .map_err(|e| Arc::new(vortex::error::vortex_err!("pread error: {e}")))?;
-    Ok(ReadResult::new(BufferHandle::new_host(buf.freeze()), None))
+    Ok(PhysicalReadResult::new(
+        BufferHandle::new_host(buf.freeze()),
+        None,
+    ))
 }
 
 fn print_row(

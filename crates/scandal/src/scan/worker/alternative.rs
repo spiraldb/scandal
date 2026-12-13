@@ -200,7 +200,7 @@ impl FilterReadRace {
             }
             Some(batch)
         } else {
-            let _ = session.submit(read.target, IoIntent::Prefetch);
+            let _ = session.submit(read.target, IoIntent::Hint(ReadHint::Prefetch));
             *self.phase.lock() = FilterReadPhase::Spent;
             None
         };

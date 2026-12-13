@@ -8,7 +8,7 @@ use vortex_error::vortex_err;
 use super::Host;
 use crate::budget::SegmentBudget;
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, Priority,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec,
     ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 
@@ -29,8 +29,8 @@ fn a_scoped_drain_can_dispatch_an_independent_seed_during_global_admission() {
     let target = |offset| ReadTarget::new(object, ByteRead::range(offset, 32));
     let mut b = ReadBatchBuilder::default();
     b.add_fetch(target(0));
-    let first = scope.submit_batch(&mut session, b, Priority::Demand);
-    let id = peer.submit(target(32), IoIntent::Fetch(Priority::Demand));
+    let first = scope.submit_batch(&mut session, b, FetchPriority::Normal);
+    let id = peer.submit(target(32), IoIntent::Fetch(FetchPriority::Normal));
     scope.flush(&mut peer);
     let other = io.clone();
     let peer_id = peer.id();
@@ -58,7 +58,7 @@ fn a_scoped_drain_can_dispatch_an_independent_seed_during_global_admission() {
 
 #[test]
 fn a_replenished_stripe_cannot_starve_a_scoped_pioneer() {
-    for priority in [Priority::Pioneer, Priority::Demand] {
+    for priority in [FetchPriority::Pioneer, FetchPriority::Normal] {
         let io = Arc::new(IoScheduler::default());
         let object = io.register(ObjectSpec::new(
             ObjectIdentity::named("rotating"),

@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::cache::PlanCacheIdentity;
 use scandal::format::LayoutDemand;
-use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadTarget};
+use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadHint, ReadTarget};
 use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
@@ -174,7 +174,7 @@ impl VortexLowerCx {
         )
     }
 
-    /// Collects [`IoIntent::Announce`] requests for all non-empty data segments of the columns
+    /// Collects `IoIntent::Hint(ReadHint::Announce)` requests for all non-empty data segments of the columns
     /// decoded by this query plan directly from `footer`'s layout tree and `segment_map` in
     /// $O(\text{\#projected\_segments})$ without materializing per-morsel [`Plan`] children.
     pub fn collect_projected_segment_announces(
@@ -241,7 +241,10 @@ fn collect_layout_segment_announces(
                 object_id,
                 ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
             );
-            out.push(IoRequest::new(target, IoIntent::Announce).with_scope_retain(retain));
+            out.push(
+                IoRequest::new(target, IoIntent::Hint(ReadHint::Announce))
+                    .with_scope_retain(retain),
+            );
         }
         return Ok(());
     }
@@ -790,7 +793,7 @@ mod tests {
     use futures::TryStreamExt;
     use scandal::io::{
         ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
-        ReadResult,
+        PhysicalReadResult,
     };
     use scandal::kernel::RowSet;
     use scandal::operator::scan::{Scan, ScanOrder, SubtreeRanking, WorkerProgress};
@@ -1187,7 +1190,7 @@ mod tests {
                         };
                         scheduler.complete(
                             pr.id,
-                            Ok(ReadResult::new(
+                            Ok(PhysicalReadResult::new(
                                 BufferHandle::new_host(slice),
                                 Some(src.len() as u64),
                             )),

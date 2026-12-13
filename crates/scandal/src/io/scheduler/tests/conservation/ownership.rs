@@ -171,7 +171,7 @@ impl Run {
         let scope = self.io[key.scheduler].scope();
         let mut builder = ReadBatchBuilder::default();
         builder.add_fetch_retained(self.targets[key.scheduler][key.object], retain);
-        let batch = scope.submit_batch(&mut scope.session(), builder, Priority::Demand);
+        let batch = scope.submit_batch(&mut scope.session(), builder, FetchPriority::Normal);
         assert!(self.scopes.insert(id, scope).is_none());
         self.batches.insert(id, batch);
         self.model.slots.insert(
@@ -305,7 +305,7 @@ impl Run {
             );
             for (object, &target) in self.targets[scheduler].iter().enumerate() {
                 let key = Key { scheduler, object };
-                let request = IoRequest::new(target, IoIntent::Fetch(Priority::Demand));
+                let request = IoRequest::new(target, IoIntent::Fetch(FetchPriority::Normal));
                 assert_eq!(
                     io.read_residency_hint(request),
                     self.model.cache.values().any(|&cached| cached == key),

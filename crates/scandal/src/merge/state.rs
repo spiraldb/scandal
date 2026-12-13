@@ -11,7 +11,7 @@ use crate::sync::Waiter;
 /// Explicit state machine for Driver 3 (`Merge`: LSM compaction / Merge-on-Read).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MergeState {
-    /// Asynchronously fetching per-run `ZonedLayout` statistics segments (`Priority::Pioneer`).
+    /// Asynchronously fetching per-run `ZonedLayout` statistics segments (`FetchPriority::Pioneer`).
     LoadingZones,
     /// Ready to plan the next disjoint `PassthroughZone` or minimal connected overlapping window.
     Active,

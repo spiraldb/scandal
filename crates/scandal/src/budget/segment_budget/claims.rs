@@ -37,8 +37,8 @@ fn competing_claims_share_capacity_and_only_one_transfer_can_overshoot() {
             let _cached = budget
                 .try_reserve_cached_external_for(25, placement)
                 .expect("cache");
-            assert!(!budget.try_reserve_prefetch(51, placement));
-            assert!(budget.try_reserve_prefetch(50, placement));
+            assert!(!budget.try_reserve_speculative(51, placement));
+            assert!(budget.try_reserve_speculative(50, placement));
             assert!(matches!(
                 budget.try_reserve_for_dispatch(110, placement, true),
                 Ok(false)
@@ -93,7 +93,7 @@ fn grow_and_shrink_can_synchronously_release_cached_grants() {
     let second = budget.try_reserve_cached_external(20).expect("second");
     *host.grow_victim.lock() = Some(first);
     *host.shrink_victim.lock() = Some(second);
-    assert!(budget.try_reserve_prefetch(45, HOST));
+    assert!(budget.try_reserve_speculative(45, HOST));
     assert_eq!(budget.cached_bytes(), 0);
     assert_eq!(budget.total_bytes(), 45);
     assert_eq!(host.used.load(Ordering::Acquire), 45);
@@ -148,7 +148,7 @@ fn concurrent_growth_is_transient_and_lost_prefetch_race_returns_the_grant() {
     let host = Arc::new(PausedGrant::new());
     let budget = SegmentBudget::new(100).with_accountant(Arc::clone(&host) as _);
     thread::scope(|s| {
-        let speculative = s.spawn(|| budget.try_reserve_prefetch(60, HOST));
+        let speculative = s.spawn(|| budget.try_reserve_speculative(60, HOST));
         host.gate.wait();
         let waiter = budget.waiter();
         let blocked = budget.try_reserve_for_dispatch(50, HOST, false);
@@ -242,7 +242,7 @@ fn callback_rollback_wakes_before_the_last_growth_finishes() {
     let host = Arc::new(PausedGrant::new());
     let budget = SegmentBudget::new(100).with_accountant(Arc::clone(&host) as _);
     thread::scope(|s| {
-        let speculative = s.spawn(|| budget.try_reserve_prefetch(60, HOST));
+        let speculative = s.spawn(|| budget.try_reserve_speculative(60, HOST));
         host.gate.wait();
         let waiter = budget.waiter();
         let rejected = s.spawn(|| budget.try_reserve_for_dispatch(90, HOST, false));

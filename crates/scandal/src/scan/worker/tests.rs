@@ -35,8 +35,8 @@ use crate::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
 use crate::format::ExpansionRequest;
 use crate::format::LayoutDemand;
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
-    PhysicalRead, Priority, ReadBatchBuilder, ReadResult, ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
+    ObjectSpec, PhysicalRead, PhysicalReadResult, ReadBatchBuilder, ReadTarget,
 };
 use crate::kernel::CoalesceConfig;
 use crate::plan::ListMapping;
@@ -78,7 +78,7 @@ impl LeafNode for CountingLeaf {
         {
             out.push(IoRequest::new(
                 ReadTarget::new(obj, ByteRead::range(0, self.byte_len)),
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             ));
         }
     }
@@ -160,7 +160,7 @@ fn drain_scan_i64(scan: &Scan, sched: &IoScheduler) -> VortexResult<Vec<i64>> {
                         ByteRead::Range { len, .. } | ByteRead::Suffix { len } => len as usize,
                     };
                     let buf = BufferHandle::new_host(ByteBuffer::zeroed(len));
-                    sched.complete(pr.id, Ok(ReadResult::new(buf, None)));
+                    sched.complete(pr.id, Ok(PhysicalReadResult::new(buf, None)));
                 }
             }
             WorkerProgress::Done => break,
@@ -575,7 +575,7 @@ impl IoBlockingLazy {
         let dtype = self.dtype.clone();
         let mut b = ReadBatchBuilder::with_capacity(1);
         let _slot = b.add_fetch(target);
-        let batch = io.submit_batch(b, Priority::Demand);
+        let batch = io.submit_batch(b, FetchPriority::Normal);
         Box::pin(async move {
             let _bufs = batch.wait().await?;
             let group = |values: Vec<i64>| {
@@ -660,7 +660,7 @@ fn idle_worker_waits_for_metadata_open_or_cancellation() -> VortexResult<()> {
     assert_eq!(prs.len(), 1);
     sched.complete(
         prs[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(16)),
             None,
         )),
@@ -731,7 +731,7 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
             if !rows.is_empty() {
                 out.push(IoRequest::new(
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
-                    IoIntent::Fetch(Priority::Demand),
+                    IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
         }
@@ -760,7 +760,7 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
     );
     // 8 contiguous 4 KiB chunks (`32 KiB` total) under a `1 MiB` SegmentBudget + NVMe coalescing:
     // Lookahead prefetch MUST merge all 8 chunks into 1 single 32 KiB `PhysicalRead`, so chunks
-    // 1..7 hit `EntryState::Held` with ZERO additional physical reads!
+    // 1..7 hit `DemandEntryState::Held` with ZERO additional physical reads!
     let budget = crate::budget::SegmentBudget::new(1024 * 1024);
     let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));
     let object = sched.register(ObjectSpec::nvme(
@@ -802,7 +802,7 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
                 for pr in prs {
                     let len = pr.read.len();
                     let buf = BufferHandle::new_host(ByteBuffer::zeroed(len));
-                    sched.complete(pr.id, Ok(ReadResult::new(buf, None)));
+                    sched.complete(pr.id, Ok(PhysicalReadResult::new(buf, None)));
                 }
             }
             WorkerProgress::Done => break,
@@ -849,7 +849,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             let mut b = ReadBatchBuilder::with_capacity(1);
             let _ = b.add_fetch(target);
-            let batch = io.submit_batch(b, Priority::Demand);
+            let batch = io.submit_batch(b, FetchPriority::Normal);
             let res_rows = self.result.clone();
             Box::pin(async move {
                 let _ = batch.wait().await?;
@@ -937,7 +937,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
                 physical_reads += prs.len();
                 for pr in prs {
                     let buf = BufferHandle::new_host(ByteBuffer::zeroed(pr.read.len()));
-                    sched.complete(pr.id, Ok(ReadResult::new(buf, None)));
+                    sched.complete(pr.id, Ok(PhysicalReadResult::new(buf, None)));
                 }
             }
             WorkerProgress::Done => break,
@@ -987,7 +987,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
             if !rows.is_empty() {
                 out.push(IoRequest::new(
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
-                    IoIntent::Fetch(Priority::Demand),
+                    IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
         }
@@ -1033,7 +1033,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
             let target = ReadTarget::new(self.object, ByteRead::range(self.footer_offset, 16));
             let mut b = ReadBatchBuilder::with_capacity(1);
             let _ = b.add_fetch(target);
-            let batch = io.submit_batch(b, Priority::Demand);
+            let batch = io.submit_batch(b, FetchPriority::Normal);
             let obj = self.object;
             let dtype = self.dtype.clone();
             let chunks = self.chunks.clone();
@@ -1106,7 +1106,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
     assert_eq!(prs[0].object, obj0);
     sched.complete(
         prs[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(prs[0].read.len())),
             None,
         )),
@@ -1127,7 +1127,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
     for pr in prs.drain(..) {
         sched.complete(
             pr.id,
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::zeroed(pr.read.len())),
                 None,
             )),
@@ -1167,7 +1167,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
                 for pr in prs.drain(..) {
                     sched.complete(
                         pr.id,
-                        Ok(ReadResult::new(
+                        Ok(PhysicalReadResult::new(
                             BufferHandle::new_host(ByteBuffer::zeroed(pr.read.len())),
                             None,
                         )),
@@ -1212,7 +1212,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
             if !rows.is_empty() {
                 out.push(IoRequest::new(
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
-                    IoIntent::Fetch(Priority::Demand),
+                    IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
         }
@@ -1296,7 +1296,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     };
     sched.complete(
         pr0.id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(pr0.read.len())),
             None,
         )),
@@ -1317,14 +1317,14 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     assert_eq!(prs.len(), 1);
     sched.complete(
         prs[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(prs[0].read.len())),
             None,
         )),
     );
     sched.complete(
         pr1.id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(pr1.read.len())),
             None,
         )),
@@ -1370,7 +1370,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     // Finish Chunk 1.
     sched.complete(
         prs[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(prs[0].read.len())),
             None,
         )),
@@ -1401,7 +1401,7 @@ fn read_batch_waiter_is_nondestructive_when_already_ready() {
     for offset in [0, 4] {
         builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset, 4)));
     }
-    let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
+    let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(2, &mut reads), 2);
     for read in reads.into_iter().rev() {
@@ -1413,7 +1413,7 @@ fn read_batch_waiter_is_nondestructive_when_already_ready() {
         };
         io.complete(
             read.id,
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(value, 4)),
                 None,
             )),
@@ -1457,7 +1457,7 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
             if !rows.is_empty() {
                 out.push(IoRequest::new(
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
-                    IoIntent::Fetch(Priority::Demand),
+                    IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
         }
@@ -1540,7 +1540,7 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
     let len = prs[0].read.len();
     sched.complete(
         prs[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(len)),
             None,
         )),
@@ -2444,7 +2444,7 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
-                    IoIntent::Fetch(Priority::Demand),
+                    IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
         }
@@ -2546,7 +2546,7 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
                     let len = pr.read.len();
                     sched.complete(
                         pr.id,
-                        Ok(ReadResult::new(
+                        Ok(PhysicalReadResult::new(
                             BufferHandle::new_host(ByteBuffer::zeroed(len)),
                             None,
                         )),
@@ -6061,7 +6061,7 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
         fn reads(&self, _rows: &RowSet, out: &mut Vec<IoRequest>) {
             out.push(IoRequest::new(
                 self.target,
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             ));
         }
         fn decode(
@@ -6196,7 +6196,7 @@ fn sole_poller_can_use_last_file_permit_while_other_footers_stall() -> VortexRes
     let ready = reads.iter().find(|r| r.object == objects[3]).unwrap();
     scheduler.complete(
         ready.id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(16)),
             None,
         )),
@@ -6218,7 +6218,7 @@ fn sole_poller_can_use_last_file_permit_while_other_footers_stall() -> VortexRes
     for stalled in reads.iter().filter(|r| r.object != objects[3]) {
         scheduler.complete(
             stalled.id,
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::zeroed(16)),
                 None,
             )),
@@ -6280,7 +6280,7 @@ fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
     let finish = |id| {
         scheduler.complete(
             id,
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::zeroed(16)),
                 None,
             )),
@@ -6389,7 +6389,7 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
     assert!(matches!(first.step()?, WorkerProgress::Done));
     scheduler.complete(
         reads[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(16)),
             None,
         )),
@@ -6430,7 +6430,7 @@ fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexRe
     let finish = |id| {
         scheduler.complete(
             id,
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::zeroed(16)),
                 None,
             )),

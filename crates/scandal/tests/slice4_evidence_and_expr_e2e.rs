@@ -34,8 +34,8 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use scandal::compile::{EvidenceEvaluator, ScanProgram};
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
-    PhysicalRead, Priority, ReadResult, ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
+    ObjectSpec, PhysicalRead, PhysicalReadResult, ReadTarget,
 };
 use scandal::kernel::CoalesceConfig;
 use scandal::operator::scan::ScanRequest;
@@ -254,7 +254,7 @@ impl LeafNode for IoBackedLeaf {
             u32::try_from(self.byte_range.end - self.byte_range.start).unwrap_or(u32::MAX);
         out.push(IoRequest::new(
             ReadTarget::new(self.object, ByteRead::range(self.byte_range.start, len_u32)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         ));
     }
 
@@ -314,7 +314,7 @@ fn pump_dummy_reads(scheduler: &IoScheduler, out_ranges: &mut Vec<Range<u64>>) {
             ByteRead::Suffix { len, .. } => usize::try_from(len).unwrap_or(64),
         };
         let buf = BufferHandle::new_host(ByteBuffer::from(Bytes::from(vec![0_u8; len])));
-        scheduler.complete(pr.id, Ok(ReadResult::new(buf, None)));
+        scheduler.complete(pr.id, Ok(PhysicalReadResult::new(buf, None)));
     }
 }
 
@@ -837,7 +837,7 @@ impl scandal::plan::DeleteSource for AsyncIoDeleteSource {
         let target = ReadTarget::new(self.object, ByteRead::range(0, 64));
         let mut builder = scandal::io::ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = io.submit_batch(builder, Priority::Demand);
+        let batch = io.submit_batch(builder, FetchPriority::Normal);
 
         Box::pin(async move {
             let _read = batch.wait().await?;
@@ -898,7 +898,7 @@ impl scandal::plan::NestedNode for AsyncStructNestedNode {
         let target = ReadTarget::new(self.object, ByteRead::range(0, 64));
         let mut builder = scandal::io::ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = io.submit_batch(builder, Priority::Demand);
+        let batch = io.submit_batch(builder, FetchPriority::Normal);
 
         Box::pin(async move {
             let _read = batch.wait().await?;

@@ -7,7 +7,8 @@ use vortex_buffer::ByteBuffer;
 use crate::budget::SegmentBudget;
 use crate::io::object::{ObjectIdentity, ObjectSpec};
 use crate::io::types::{
-    ByteRead, CoalesceConfig, IoIntent, IoLimits, Priority, ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, DispatchPriority, FetchPriority, IoIntent, IoLimits,
+    PhysicalReadResult, ReadHint, ReadTarget,
 };
 
 use super::IoScheduler;
@@ -36,7 +37,7 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
         let target = ReadTarget::new(object, ByteRead::range(0, 64));
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
+        let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
 
         let replacement = Arc::new(sched.scope());
         let other = Arc::clone(&replacement);
@@ -49,14 +50,14 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
             assert!(callback.needs_driver());
             let shard = callback.shard(object).unwrap_or_else(|| unreachable!());
             for stripe in &shard.sub_shards {
-                assert!(stripe.demand.try_lock().is_some());
+                assert!(stripe.stripe_demand.try_lock().is_some());
             }
             if retire {
                 assert!(callback.unregister(object));
             } else {
                 scope.clear();
                 let mut next = other.session();
-                let _ = next.submit(target, IoIntent::Fetch(Priority::Demand));
+                let _ = next.submit(target, IoIntent::Fetch(FetchPriority::Normal));
                 other.flush(&mut next);
                 tx.send(next).unwrap_or_else(|_| unreachable!());
             }
@@ -72,7 +73,7 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
             assert_eq!(host.charged.load(Ordering::Relaxed), 64);
             sched.complete(
                 reads[0].id,
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::full(0, 64)),
                     None,
                 )),
@@ -98,7 +99,7 @@ fn small_completion_returns_full_capacity_to_another_driver() {
     let scope = sched.scope();
     let mut session = scope.session();
     let mut reads = Vec::new();
-    let intent = IoIntent::Fetch(Priority::Demand);
+    let intent = IoIntent::Fetch(FetchPriority::Normal);
     let _ = session.submit(ReadTarget::new(object, ByteRead::range(0, 64)), intent);
     scope.flush(&mut session);
     assert_eq!(sched.take_reads(1, &mut reads), 1);
@@ -107,7 +108,7 @@ fn small_completion_returns_full_capacity_to_another_driver() {
     // The completing thread stays alive while a different driver dispatches.
     sched.complete(
         id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(0, 64)),
             None,
         )),
@@ -150,7 +151,7 @@ fn concurrent_sub_shards_share_slots_and_refund_losing_reservations() {
             let read = ByteRead::range((i as u64) << 22, 4096);
             let _ = session.submit(
                 ReadTarget::new(object, read),
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             );
         }
         scope.flush(&mut session);
@@ -179,14 +180,14 @@ fn concurrent_sub_shards_share_slots_and_refund_losing_reservations() {
                 assert_eq!(sched.take_reads(N, &mut reads), 1);
             }
             let bytes = BufferHandle::new_host(ByteBuffer::full(0, 4096));
-            sched.complete(reads[i].id, Ok(ReadResult::new(bytes, None)));
+            sched.complete(reads[i].id, Ok(PhysicalReadResult::new(bytes, None)));
         }
         assert_eq!(sched.in_flight_reads(), 0);
         assert_eq!(sched.in_flight_bytes(), 0);
         assert_eq!(sched.resource_snapshot().queued_reads, 0);
-        let mut completions = Vec::new();
-        assert_eq!(session.poll_completions(&mut completions), N);
-        drop(completions);
+        let mut responses = Vec::new();
+        assert_eq!(session.poll_completions(&mut responses), N);
+        drop(responses);
         assert_eq!(budget.in_use_bytes(), 0);
     }
 }
@@ -204,23 +205,23 @@ fn coalescing_charges_gaps_and_only_pioneers_bypass_a_full_window() {
     let mut session = scope.session();
     let mut reads = Vec::new();
     let target = |offset| ReadTarget::new(object, ByteRead::range(offset, 4));
-    let _ = session.submit(target(128), IoIntent::Fetch(Priority::Demand));
+    let _ = session.submit(target(128), IoIntent::Fetch(FetchPriority::Normal));
     scope.flush(&mut session);
     assert_eq!(sched.take_reads(1, &mut reads), 1);
 
     // The ranges fit separately. A coalesced span would exceed the remaining eight bytes.
     for offset in [0, 8] {
-        let _ = session.submit(target(offset), IoIntent::Fetch(Priority::Demand));
+        let _ = session.submit(target(offset), IoIntent::Fetch(FetchPriority::Normal));
     }
     scope.flush(&mut session);
     assert_eq!(sched.take_reads_for_session(session.id(), 8, &mut reads), 2);
     assert_eq!(reads[1].read.len(), 4);
     assert_eq!(reads[2].read.len(), 4);
 
-    let _ = session.submit(target(256), IoIntent::Fetch(Priority::Pioneer));
+    let _ = session.submit(target(256), IoIntent::Fetch(FetchPriority::Pioneer));
     scope.flush(&mut session);
     assert_eq!(sched.take_reads(1, &mut reads), 1);
-    assert_eq!(reads[3].priority, Priority::Pioneer);
+    assert_eq!(reads[3].priority, DispatchPriority::Pioneer);
     assert_eq!(sched.in_flight_bytes(), 16);
 }
 
@@ -237,7 +238,7 @@ fn replacement_waits_for_retired_object_credit_across_generations() {
     let mut session = scope.session();
     let mut reads = Vec::new();
     let first = sched.register(spec(2));
-    let intent = IoIntent::Fetch(Priority::Demand);
+    let intent = IoIntent::Fetch(FetchPriority::Normal);
     for offset in [0, 1 << 23] {
         let _ = session.submit(ReadTarget::new(first, ByteRead::range(offset, 64)), intent);
     }
@@ -282,7 +283,7 @@ fn completion_before_retirement_drain_wakes_replacement() {
     let scope = sched.scope();
     let mut session = scope.session();
     let mut reads = Vec::new();
-    let intent = IoIntent::Fetch(Priority::Demand);
+    let intent = IoIntent::Fetch(FetchPriority::Normal);
     let target = |id| ReadTarget::new(id, ByteRead::range(0, 64));
     let _ = session.submit(target(first), intent);
     scope.flush(&mut session);
@@ -325,7 +326,10 @@ impl Drop for RetirementBarrier<'_> {
 
 #[test]
 fn idle_window_does_not_subsidize_coalescing_gaps() {
-    for intent in [IoIntent::Fetch(Priority::Demand), IoIntent::Prefetch] {
+    for intent in [
+        IoIntent::Fetch(FetchPriority::Normal),
+        IoIntent::Hint(ReadHint::Prefetch),
+    ] {
         for size in [4, 12] {
             let scheduler = Arc::new(IoScheduler::new(IoLimits::new(8, 4), None));
             let object = scheduler.register(ObjectSpec::new(
@@ -344,25 +348,25 @@ fn idle_window_does_not_subsidize_coalescing_gaps() {
             }
             scope.flush(&mut session);
             let mut out = Vec::new();
-            if intent == IoIntent::Prefetch && size > 8 {
+            if intent == IoIntent::Hint(ReadHint::Prefetch) && size > 8 {
                 assert_eq!(scheduler.take_reads(1, &mut out), 0);
                 assert!(!scheduler.has_pending_io());
                 let _ = session.submit(
                     ReadTarget::new(object, ByteRead::range(0, size)),
-                    IoIntent::Fetch(Priority::Demand),
+                    IoIntent::Fetch(FetchPriority::Normal),
                 );
                 scope.flush(&mut session);
             }
             assert_eq!(scheduler.take_reads(1, &mut out), 1);
             assert_eq!(out[0].read, ByteRead::range(0, size));
-            let sibling_seeded = intent != IoIntent::Prefetch || size <= 8;
+            let sibling_seeded = intent != IoIntent::Hint(ReadHint::Prefetch) || size <= 8;
             assert_eq!(
                 scheduler.resource_snapshot().queued_reads,
                 usize::from(sibling_seeded)
             );
             scheduler.complete(
                 out[0].id,
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::full(0, size as usize)),
                     None,
                 )),
@@ -389,11 +393,11 @@ fn announcement_cannot_inherit_the_last_fetch_credit() {
         let scope = sched.scope();
         let mut session = scope.session();
         let target = ReadTarget::new(object, ByteRead::range(0, 64));
-        let _ = session.submit(target, IoIntent::Announce);
+        let _ = session.submit(target, IoIntent::Hint(ReadHint::Announce));
         scope.flush(&mut session);
         let fetch = sched.scope();
         let mut reader = fetch.session();
-        let _ = reader.submit(target, IoIntent::Fetch(Priority::Pioneer));
+        let _ = reader.submit(target, IoIntent::Fetch(FetchPriority::Pioneer));
         fetch.flush(&mut reader);
         if during_grant {
             *host.on_grant.lock() = Some(Box::new(move || fetch.clear()));
@@ -408,7 +412,7 @@ fn announcement_cannot_inherit_the_last_fetch_credit() {
             &mut session,
             ReadTarget::new(object, ByteRead::range(64, 64)),
             crate::io::MemoryPlacement::Host,
-            Priority::Demand,
+            FetchPriority::Normal,
         );
         scope.flush(&mut session);
         assert_eq!(sched.take_reads(1, &mut reads), 1);
@@ -435,7 +439,7 @@ fn session_drain_retires_coalesced_tickets() {
     for offset in [0, 64] {
         let _ = session.submit(
             ReadTarget::new(object, ByteRead::range(offset, 64)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
     }
     scope.flush(&mut session);

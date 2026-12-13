@@ -61,8 +61,8 @@ mod kv_cache_e2e_suite {
     use scandal::compile::{EvidenceEvaluator, ScanProgram};
     use scandal::host::HostIoDriver;
     use scandal::io::{
-        ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
-        ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+        ByteRead, CoalesceConfig, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler,
+        ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadResult, ReadTarget,
     };
     use scandal::kernel::LateMaterializationMode;
     use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
@@ -212,7 +212,7 @@ mod kv_cache_e2e_suite {
                     self.object,
                     ByteRead::range_aligned(self.byte_range.start, len, Alignment::new(8)),
                 ),
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             ));
         }
 
@@ -426,7 +426,7 @@ mod kv_cache_e2e_suite {
                 };
                 self.scheduler.complete(
                     pr.id,
-                    Ok(ReadResult::new(
+                    Ok(PhysicalReadResult::new(
                         BufferHandle::new_host(slice),
                         Some(self.blob.len() as u64),
                     )),
@@ -1505,7 +1505,7 @@ mod kv_cache_e2e_suite {
         fn execute_read<'a>(
             &'a self,
             pr: PhysicalRead,
-        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+        ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
             Box::pin(async move {
                 self.get_calls.fetch_add(1, Ordering::AcqRel);
                 tokio::task::yield_now().await;
@@ -1524,7 +1524,7 @@ mod kv_cache_e2e_suite {
                     }
                 };
                 let aligned = ByteBuffer::from(slice).aligned(pr.read.alignment());
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(aligned),
                     Some(total),
                 ))

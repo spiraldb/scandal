@@ -22,7 +22,9 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use scandal::compile::ScanProgram;
 use scandal::format::LayoutDemand;
-use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
+use scandal::io::{
+    ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget,
+};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
     EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorker, WorkerStep,
@@ -200,7 +202,7 @@ async fn drive(
                         vec![value; PAGE_BYTES as usize]
                     };
                     let buffer = BufferHandle::new_host(ByteBuffer::from(bytes));
-                    io.complete(read.id, Ok(ReadResult::new(buffer, None)));
+                    io.complete(read.id, Ok(PhysicalReadResult::new(buffer, None)));
                 }
                 waiter.wait().await;
             }

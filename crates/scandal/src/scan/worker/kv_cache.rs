@@ -481,7 +481,7 @@ impl ScanWorker {
                     PendingNodeTask::Lazy {
                         subtree,
                         discovery_guard,
-                        step: super::LazyStep::Expand(Some(meta)),
+                        step: super::OpenStep::Expand(Some(meta)),
                         task,
                     },
                     0,

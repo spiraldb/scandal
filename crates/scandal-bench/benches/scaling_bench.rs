@@ -42,8 +42,8 @@ use scandal::budget::{BudgetIntent, CacheTier, PinnedKind, S3FifoCache, SegmentB
 use scandal::format::FileFormat;
 use scandal::host::HostIoDriver;
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
-    ReadResult, ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec,
+    PhysicalRead, PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::Scan;
 use scandal::operator::scan::ScanOrder;
@@ -768,14 +768,14 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                                 alignment: Alignment::new(1),
                             },
                         ),
-                        IoIntent::Fetch(Priority::Demand),
+                        IoIntent::Fetch(FetchPriority::Normal),
                     );
                     let _ = scope.flush(&mut sess);
                     sched.take_reads(1, &mut reads);
                     for r in reads.drain(..) {
                         sched.complete(
                             r.id,
-                            Ok(ReadResult {
+                            Ok(PhysicalReadResult {
                                 bytes: BufferHandle::new_host(ByteBuffer::copy_from([0u8; 4096])),
                                 object_len: None,
                             }),
@@ -794,7 +794,7 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
             bench_threads(t, |_tid, stop| {
                 let mut ops = 0_u64;
                 while !stop.load(Ordering::Relaxed) {
-                    drop(budget.try_acquire(64 * 1024, BudgetIntent::BackgroundDemand));
+                    drop(budget.try_acquire(64 * 1024, BudgetIntent::UnrankedDemand));
                     ops += 1;
                 }
                 ops
@@ -924,13 +924,13 @@ impl HostIoDriver for MemBurnDriver {
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         Box::pin(async move {
             let len = pr.read.len().min(self.payload.len());
             let slice = self.payload.slice(0..len);
             // Realistic TLS AES-GCM decryption + HTTP framing CPU cost (~1-3 GB/s/core).
             black_box(blake3::hash(&slice));
-            Ok(ReadResult {
+            Ok(PhysicalReadResult {
                 bytes: BufferHandle::new_host(ByteBuffer::from(slice.to_vec())),
                 object_len: None,
             })
@@ -983,7 +983,7 @@ fn run_cloud_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                                     alignment: Alignment::new(1),
                                 },
                             ),
-                            IoIntent::Fetch(Priority::Demand),
+                            IoIntent::Fetch(FetchPriority::Normal),
                         );
                         let _ = sc.flush(&mut sess);
                         p.kick();

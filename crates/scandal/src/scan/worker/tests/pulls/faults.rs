@@ -10,7 +10,7 @@ impl Wake for Reserve {
     fn wake(self: Arc<Self>) {
         let _ = self
             .0
-            .try_acquire_checked(self.1, BudgetIntent::BackgroundDemand)
+            .try_acquire_checked(self.1, BudgetIntent::UnrankedDemand)
             .expect("temporary shortfall during teardown");
         self.2.fetch_add(1, Ordering::SeqCst);
     }
@@ -36,7 +36,7 @@ fn bare_handle_and_workers_can_retire_in_either_order() -> VortexResult<()> {
             assert!(matches!(worker.step()?, WorkerProgress::Blocked(_)));
         }
         for (_, ack) in io.issue_reads(None, 2) {
-            ack.complete(Ok(ReadResult::new(
+            ack.complete(Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::zeroed(4)),
                 None,
             )));
@@ -54,7 +54,7 @@ fn bare_handle_and_workers_can_retire_in_either_order() -> VortexResult<()> {
         assert_eq!(ceiling.0.load(Ordering::SeqCst), 8);
         let check = Arc::new(Reserve(pool.clone(), 8, AtomicUsize::new(0)));
         let subscribe = || {
-            let _ = pool.try_acquire_checked(8, BudgetIntent::BackgroundDemand);
+            let _ = pool.try_acquire_checked(8, BudgetIntent::UnrankedDemand);
             pool.waiter()
                 .register_scoped(Waker::from(check.clone()))
                 .unwrap()

@@ -102,7 +102,7 @@ fn view_projection_requests_nested_sizes_then_the_selected_element_union() -> Vo
                 assert_eq!(Some(reads[0].object), expected_io.next());
                 io.complete(
                     reads[0].id,
-                    Ok(ReadResult::new(
+                    Ok(PhysicalReadResult::new(
                         BufferHandle::new_host(ByteBuffer::zeroed(1)),
                         None,
                     )),

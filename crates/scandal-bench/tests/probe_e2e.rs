@@ -2,7 +2,7 @@
 //! 1. **Unsorted streaming `_row_id` waves (`RandomProbeWave::RowIds`)** across multi-file Vortex + Parquet
 //!    plans (including `Plan::Deleted` row filtering): verifies exact caller `request_idx` scatter
 //!    ordering, duplicate `_row_id` handling, missing/deleted/out-of-bounds `found: Mask == false`,
-//!    zero sequential `IoIntent::Prefetch` read-ahead, and tight `CoalesceConfig::point_probe()` GET savings!
+//!    zero sequential `IoIntent::Hint(ReadHint::Prefetch)` read-ahead, and tight `CoalesceConfig::point_probe()` GET savings!
 //! 2. **Unsorted streaming Composite-Key waves (`RandomProbeWave::Keys`)** over real Vortex (`ZonedLayout`
 //!    + `LeafNode::probe_sorted`) and Parquet (`PageIndex` `ParquetZoneSource` + dictionary payload):
 //!    verifies zone pruning (`zones_pruned > 0`), 2-stage late materialization, exact caller-order
@@ -55,7 +55,7 @@ use vortex_session::VortexSession;
 use scandal::format::{FileFormat, LayoutHints, LayoutRequirements};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
-    ReadResult,
+    PhysicalReadResult,
 };
 use scandal::kernel::SortOrder;
 use scandal::operator::probe::ProbeCache;
@@ -84,7 +84,7 @@ fn pump_multi_objects(scheduler: &IoScheduler, objects: &FxHashMap<ObjectId, Byt
     let mut st = PumpStats::default();
     for pr in reads {
         st.gets += 1;
-        let res: Result<ReadResult, Arc<VortexError>> = match objects.get(&pr.object) {
+        let res: Result<PhysicalReadResult, Arc<VortexError>> = match objects.get(&pr.object) {
             Some(raw) => {
                 let total_len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
                 match pr.read {
@@ -98,7 +98,7 @@ fn pump_multi_objects(scheduler: &IoScheduler, objects: &FxHashMap<ObjectId, Byt
                         let e = s.saturating_add(usize::try_from(len).unwrap_or(0));
                         if e <= raw.len() {
                             let buf = ByteBuffer::copy_from_aligned(&raw[s..e], alignment);
-                            Ok(ReadResult::new(
+                            Ok(PhysicalReadResult::new(
                                 BufferHandle::new_host(buf),
                                 Some(total_len),
                             ))
@@ -112,7 +112,7 @@ fn pump_multi_objects(scheduler: &IoScheduler, objects: &FxHashMap<ObjectId, Byt
                         let s = raw.len() - take;
                         let buf =
                             ByteBuffer::copy_from_aligned(&raw[s..raw.len()], pr.read.alignment());
-                        Ok(ReadResult::new(
+                        Ok(PhysicalReadResult::new(
                             BufferHandle::new_host(buf),
                             Some(total_len),
                         ))

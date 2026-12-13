@@ -31,8 +31,8 @@ use vortex_session::VortexSession;
 
 use scandal::compile::ScanProgram;
 use scandal::io::{
-    ByteRead, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectSpec, Priority, ReadBatchBuilder,
-    ReadResult, ReadTarget,
+    ByteRead, FetchPriority, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectSpec,
+    PhysicalReadResult, ReadBatchBuilder, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
@@ -85,7 +85,7 @@ fn drive_scan_sync(
                     let buf = ByteBuffer::copy_from(slice);
                     scheduler.complete(
                         pr.id,
-                        Ok(ReadResult::new(BufferHandle::new_host(buf), None)),
+                        Ok(PhysicalReadResult::new(BufferHandle::new_host(buf), None)),
                     );
                 }
             }
@@ -310,7 +310,7 @@ impl NestedNode for AsyncIoNestedNode {
         );
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = io.submit_batch(builder, Priority::Demand);
+        let batch = io.submit_batch(builder, FetchPriority::Normal);
         let fill = self.fill_value;
         Box::pin(async move {
             batch.wait().await?;
@@ -650,7 +650,7 @@ impl LazyNode for AsyncLazyFile {
         );
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = io.submit_batch(builder, Priority::Demand);
+        let batch = io.submit_batch(builder, FetchPriority::Normal);
         let n = usize::try_from(self.row_count).unwrap();
         let val = self.value;
         let dt = self.dtype.clone();

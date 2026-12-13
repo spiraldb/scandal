@@ -30,7 +30,7 @@ mod tests {
     use vortex_error::{VortexResult, vortex_bail};
 
     use crate::io::{
-        ByteRead, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
+        ByteRead, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
         ReadTarget,
     };
     use crate::plan::{
@@ -243,7 +243,7 @@ mod tests {
             .register_scoped(Waker::from(Arc::clone(&host)))
             .expect("park");
         let buffer = BufferHandle::new_host(ByteBuffer::full(1, 1));
-        scheduler.complete(reads[0].id, Ok(ReadResult::new(buffer, None)));
+        scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(buffer, None)));
         assert!(host.0.load(Ordering::Acquire));
         assert!(waiter.has_advanced());
 

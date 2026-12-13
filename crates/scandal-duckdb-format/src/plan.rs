@@ -11,7 +11,7 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, Priority, ReadTarget};
+use scandal::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
 use scandal::plan::{
     DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
     ReadBuffers, RowSet, SeekGranularity, SortOrder,
@@ -231,7 +231,10 @@ impl LeafNode for DuckDbColumnLeaf {
         let blocks = self.collect_required_blocks(rows);
         for block_id in blocks {
             if let Ok((_, target)) = self.block_target(block_id) {
-                out.push(IoRequest::new(target, IoIntent::Fetch(Priority::Demand)));
+                out.push(IoRequest::new(
+                    target,
+                    IoIntent::Fetch(FetchPriority::Normal),
+                ));
             }
         }
     }

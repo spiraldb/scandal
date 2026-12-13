@@ -23,7 +23,7 @@ fn reclaimed_metadata_preserves_session_slot_order_and_scope_generation() {
         let a = key(&io, "a", 3);
         let b = key(&io, "b", 5);
         let mut metadata =
-            IoCx::new(&scope, &mut session).submit_fetch([b, a, b], Priority::Pioneer);
+            IoCx::new(&scope, &mut session).submit_fetch([b, a, b], FetchPriority::Pioneer);
         let ReadBatchStep::Blocked(initial) = metadata.poll() else {
             panic!("initial input")
         };
@@ -42,7 +42,7 @@ fn reclaimed_metadata_preserves_session_slot_order_and_scope_generation() {
         let driver_id = driver.id();
         let mut direct = ReadBatchBuilder::default();
         direct.add_fetch(key(&io, "direct", 8));
-        let need = scope.submit_batch(&mut driver, direct, Priority::Demand);
+        let need = scope.submit_batch(&mut driver, direct, FetchPriority::Normal);
         let (_, ack) = io.issue_reads(Some(driver_id), 1).next().unwrap();
         ack.complete(Ok(ledger.read(8)));
         assert!(matches!(need.poll(), ReadBatchStep::Ready(Ok(_))));
@@ -50,7 +50,7 @@ fn reclaimed_metadata_preserves_session_slot_order_and_scope_generation() {
         if clear {
             scope.clear();
         }
-        let mut peer = IoCx::new(&scope, &mut driver).submit_fetch([a], Priority::Demand);
+        let mut peer = IoCx::new(&scope, &mut driver).submit_fetch([a], FetchPriority::Normal);
         let ReadBatchStep::Blocked(retry) = metadata.poll() else {
             panic!("replacement must publish before returning")
         };
@@ -91,8 +91,8 @@ fn abandoned_format_replay_withdraws_unissued_and_preserves_inflight_credit() {
         let scope = io.scope();
         let mut session = scope.session();
         let mut cx = IoCx::new(&scope, &mut session);
-        let mut one = cx.submit_fetch([key(&io, "footer", 8)], Priority::Pioneer);
-        let mut two = cx.submit_fetch([key(&io, "evidence", 8)], Priority::Demand);
+        let mut one = cx.submit_fetch([key(&io, "footer", 8)], FetchPriority::Pioneer);
+        let mut two = cx.submit_fetch([key(&io, "evidence", 8)], FetchPriority::Normal);
         for _ in 0..2 {
             let (_, ack) = io.issue_reads(None, 1).next().unwrap();
             ack.complete(Ok(ledger.read(8)));
@@ -123,8 +123,8 @@ fn all_contenders_parked_before_a_denial_yield_to_the_same_complete_retry() {
     let scope = io.scope();
     let mut session = scope.session();
     let mut cx = IoCx::new(&scope, &mut session);
-    let mut a = cx.submit_fetch([key(&io, "a", 8)], Priority::Demand);
-    let mut b = cx.submit_fetch([key(&io, "b", 8)], Priority::Demand);
+    let mut a = cx.submit_fetch([key(&io, "a", 8)], FetchPriority::Normal);
+    let mut b = cx.submit_fetch([key(&io, "b", 8)], FetchPriority::Normal);
     let complete = || {
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
         ack.complete(Ok(ledger.read(8)));
@@ -133,7 +133,7 @@ fn all_contenders_parked_before_a_denial_yield_to_the_same_complete_retry() {
     complete();
     assert!(matches!(a.poll(), ReadBatchStep::Blocked(_)));
     complete();
-    let mut c = cx.submit_fetch([key(&io, "c", 8)], Priority::Demand);
+    let mut c = cx.submit_fetch([key(&io, "c", 8)], FetchPriority::Normal);
     let ReadBatchStep::Blocked(wb) = b.poll() else {
         panic!("expected B retry")
     };
@@ -176,16 +176,16 @@ fn a_reentrant_driver_observes_refunds_before_the_first_withdrawal() {
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
         ack.complete(Ok(ledger.read(bytes)));
     };
-    let mut a = cx.submit_fetch([key(&io, "retry", 8)], Priority::Demand);
+    let mut a = cx.submit_fetch([key(&io, "retry", 8)], FetchPriority::Normal);
     complete(8);
-    let displaced = cx.submit_fetch([key(&io, "displace", 16)], Priority::Demand);
+    let displaced = cx.submit_fetch([key(&io, "displace", 16)], FetchPriority::Normal);
     complete(16);
     drop(displaced);
     assert!(matches!(a.poll(), ReadBatchStep::Blocked(_)));
     complete(8);
-    let ordinary = cx.submit_fetch([key(&io, "ordinary", 8)], Priority::Demand);
+    let ordinary = cx.submit_fetch([key(&io, "ordinary", 8)], FetchPriority::Normal);
     complete(8);
-    let mut contender = cx.submit_fetch([key(&io, "contender", 8)], Priority::Demand);
+    let mut contender = cx.submit_fetch([key(&io, "contender", 8)], FetchPriority::Normal);
     let ReadBatchStep::Blocked(wait) = contender.poll() else {
         panic!("expected wait")
     };
@@ -215,8 +215,8 @@ fn retiring_a_format_wait_between_delivery_and_notification_never_loses_the_wake
         let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget.clone())));
         let scope = io.scope();
         let mut session = scope.session();
-        let mut batch =
-            IoCx::new(&scope, &mut session).submit_fetch([key(&io, "footer", 8)], Priority::Demand);
+        let mut batch = IoCx::new(&scope, &mut session)
+            .submit_fetch([key(&io, "footer", 8)], FetchPriority::Normal);
         let ReadBatchStep::Blocked(old) = batch.poll() else {
             panic!("missing wait")
         };
@@ -262,7 +262,8 @@ fn round_robin_pulls_claim_every_retry_before_other_consumers_can_displace_it() 
         };
         let mut waves = (0..consumers)
             .map(|i| {
-                let batch = cx.submit_fetch([key(&io, &format!("wave-{i}"), 8)], Priority::Demand);
+                let batch =
+                    cx.submit_fetch([key(&io, &format!("wave-{i}"), 8)], FetchPriority::Normal);
                 assert!(drain());
                 batch
             })
@@ -313,7 +314,7 @@ fn skewed_polls_cannot_reissue_the_same_logical_reads_forever() {
             }
         };
         let mut waves = ["a", "b"].map(|name| {
-            let wave = cx.submit_fetch([key(&io, name, 8)], Priority::Demand);
+            let wave = cx.submit_fetch([key(&io, name, 8)], FetchPriority::Normal);
             assert!(drain());
             Some(wave)
         });
@@ -370,7 +371,7 @@ fn reclaim_stops_when_the_actual_transfer_is_funded() {
     let mut session = scope.session();
     let mut cx = IoCx::new(&scope, &mut session);
     let mut inputs = (0..8)
-        .map(|i| cx.submit_fetch([key(&io, &format!("input{i}"), 1)], Priority::Demand))
+        .map(|i| cx.submit_fetch([key(&io, &format!("input{i}"), 1)], FetchPriority::Normal))
         .collect::<Vec<_>>();
     let full = io.issue_reads(None, 8);
     assert_eq!(full.len(), 8);
@@ -383,7 +384,7 @@ fn reclaim_stops_when_the_actual_transfer_is_funded() {
     for i in 0..16 {
         let mut pulse = ReadBatchBuilder::default();
         pulse.add_fetch(key(&peer, "pressure", 1));
-        let need = direct.submit_batch(&mut direct.session(), pulse, Priority::Demand);
+        let need = direct.submit_batch(&mut direct.session(), pulse, FetchPriority::Normal);
         let (_, ack) = peer.issue_reads(None, 1).next().unwrap();
         ack.complete(Ok(ledger.read(1)));
         assert!(matches!(need.poll(), ReadBatchStep::Ready(Ok(_))));

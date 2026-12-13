@@ -50,19 +50,29 @@ impl MemoryPlacement {
     }
 }
 
-/// Scheduling priority class for `Demand::seeds` in `IoScheduler` (`DESIGN.md` §4.1, `R19`).
-///
-/// Ordered strictly (`Pioneer < Demand < Prefetch`) so `BTreeMap<(Priority, u64), ByteRead>`
-/// always pops `Pioneer` seeds first, then normal `Demand`, and never lets speculative `Prefetch`
-/// starve `Pioneer` or `Demand`.
+/// Requested by a subscriber before the scope applies its fetch policy.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Priority {
-    /// Global Pioneer (`lowest (delivery_row_start, depth)`) — highest scheduling priority.
+pub enum FetchPriority {
+    /// Request priority for work on the frontier of the scan.
     Pioneer = 0,
-    /// Standard active demand read.
+    /// Ordinary demand, including lookahead that requires a response.
+    Normal = 1,
+}
+
+/// Effective priority of a physical read's seed after applying scope policy.
+/// The seed queue sorts in this order, then by insertion sequence.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DispatchPriority {
+    Pioneer = 0,
     Demand = 1,
-    /// Speculative prefetch — lowest priority, dropped under `SegmentBudget` > 75%.
-    Prefetch = 2,
+    /// A prefetch hint or a fetch published in a speculative scope.
+    Speculative = 2,
+}
+
+impl DispatchPriority {
+    pub(super) const fn is_required(&self) -> bool {
+        matches!(self, Self::Pioneer | Self::Demand)
+    }
 }
 
 pub use crate::kernel::CoalesceConfig;
@@ -118,7 +128,7 @@ impl Default for IoLimits {
 /// Logical byte range or suffix on an object (`PR #12594`).
 ///
 /// `PartialEq` and `Hash` intentionally ignore `alignment` so identical `(offset, len)` ranges
-/// deduplicate into a single `Demand` entry while upgrading required alignment to the maximum.
+/// deduplicate into a single `StripeDemand` entry while upgrading required alignment to the maximum.
 #[derive(Copy, Clone, Debug)]
 pub enum ByteRead {
     /// Positional read `[offset .. offset + len)` requiring `alignment`.
@@ -313,32 +323,25 @@ impl Hash for ByteRead {
     }
 }
 
-/// Declarative intent of an I/O interest (`DESIGN.md` §4.1, `PR #12594`).
+/// A retention request without a response slot.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum IoIntent {
-    /// Active demand read (`Pioneer` or `Demand` priority) — seeds a physical read immediately.
-    Fetch(Priority),
-    /// Speculative read — seeds a physical read at `Priority::Prefetch` when within budget.
+pub enum ReadHint {
+    /// May start a speculative read within the lower byte ceiling.
     Prefetch,
-    /// Coalescing-only hint for sibling projected columns — **never** seeds its own physical read,
-    /// but opportunistically piggybacks onto nearby `Fetch`/`Prefetch` reads into `EntryState::Held`!
+    /// May piggyback on another read but cannot initiate one.
     Announce,
 }
 
-impl IoIntent {
-    /// Maps this intent to a seed `Priority` if it is allowed to initiate a physical read.
-    #[inline]
-    #[must_use]
-    pub const fn seed_priority(self) -> Option<Priority> {
-        match self {
-            Self::Fetch(Priority::Pioneer) => Some(Priority::Pioneer),
-            Self::Fetch(_) => Some(Priority::Demand),
-            Self::Prefetch => Some(Priority::Prefetch),
-            Self::Announce => None,
-        }
-    }
+/// Only a fetch subscribes to a response. Its scope can lower its dispatch
+/// priority or require it to join an existing read.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum IoIntent {
+    Fetch(FetchPriority),
+    Hint(ReadHint),
+}
 
-    /// Returns `true` if the submitter expects an explicit [`Completion`] delivered back to its `IoSession`.
+impl IoIntent {
+    /// Returns `true` if the submitter expects an explicit [`IoResponse`] delivered back to its `IoSession`.
     #[inline]
     #[must_use]
     pub const fn delivers_completion(self) -> bool {
@@ -418,7 +421,7 @@ impl IoRequest {
         self
     }
 
-    /// Marks this request's target slice for multi-consumer retention in `EntryState::Held`
+    /// Marks this request's target slice for multi-consumer retention in `DemandEntryState::Held`
     /// across sibling workers sharing the same [`super::IoScope`] (until evicted under
     /// [`crate::budget::SegmentBudget`] pressure or dropped with the scope).
     #[inline]
@@ -428,7 +431,7 @@ impl IoRequest {
         self
     }
 
-    /// Returns `true` if this request opts into multi-consumer scope retention in `EntryState::Held`.
+    /// Returns `true` if this request opts into multi-consumer scope retention in `DemandEntryState::Held`.
     #[inline]
     #[must_use]
     pub const fn scope_retain(self) -> bool {
@@ -478,7 +481,7 @@ pub struct PhysicalRead {
     pub object: ObjectId,
     pub identity: ObjectIdentity,
     pub read: ByteRead,
-    pub priority: Priority,
+    pub priority: DispatchPriority,
     pub placement: MemoryPlacement,
 }
 
@@ -493,7 +496,7 @@ impl PhysicalRead {
 
 /// Physical read payload returned to `IoScheduler::complete`.
 #[derive(Clone, Debug)]
-pub struct ReadResult {
+pub struct PhysicalReadResult {
     pub bytes: BufferHandle,
     pub object_len: Option<u64>,
 }
@@ -510,7 +513,7 @@ impl std::fmt::Display for ExtentConflict {
 }
 impl Error for ExtentConflict {}
 
-impl ReadResult {
+impl PhysicalReadResult {
     /// Check the actual pointer before accepting an extent or seeding a cache.
     #[must_use]
     pub fn aligned_host(&self, read: ByteRead) -> bool {
@@ -546,9 +549,9 @@ impl ReadResult {
     }
 }
 
-/// Completion delivered into an `IoSession` when a `Fetch` request resolves.
+/// IoResponse delivered into an `IoSession` when a `Fetch` request resolves.
 #[derive(Clone, Debug)]
-pub struct Completion {
+pub struct IoResponse {
     pub request_id: IoRequestId,
     pub result: SharedVortexResult<BufferHandle>,
 }

@@ -10,7 +10,7 @@ use futures::future::BoxFuture;
 use scandal::format::{
     Directory, ExpansionRequest, FileCatalog, FileFormat, FileSchemaPolicy, Layout,
 };
-use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
+use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerStep};
 use scandal::plan::{
@@ -163,7 +163,7 @@ async fn hold_first_footer(
             .expect("file");
         assert_eq!(read.read, target.read);
         let buffer = BufferHandle::new_host(ByteBuffer::from(vec![base; target.read.len()]));
-        io.complete(read.id, Ok(ReadResult::new(buffer, None)));
+        io.complete(read.id, Ok(PhysicalReadResult::new(buffer, None)));
     };
     // File 1 contains [2, 3]. Dropping the predicate would incorrectly emit 2.
     finish(1, 2);
@@ -337,7 +337,7 @@ fn metadata_overlaps_large_payload_without_lowering_ahead_of_feedback() -> Vorte
             assert_eq!(meta.read, ByteRead::range(0, 1));
             let finish = |id, bytes: Vec<u8>| {
                 let buffer = BufferHandle::new_host(ByteBuffer::from(bytes));
-                io.complete(id, Ok(ReadResult::new(buffer, None)));
+                io.complete(id, Ok(PhysicalReadResult::new(buffer, None)));
             };
             finish(meta.id, vec![2]);
             waiter.wait().await;

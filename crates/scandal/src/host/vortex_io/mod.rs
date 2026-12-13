@@ -30,7 +30,7 @@ use vortex_io::{ReadAtRequest, ReadAtStream, VortexReadAt};
 use crate::host::{HostIoBatchStream, HostIoDriver};
 use crate::io::{
     ByteRead, CoalesceConfig, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
-    PhysicalReadId, ReadResult,
+    PhysicalReadId, PhysicalReadResult,
 };
 use crate::kernel::ObjectLatencyProfile;
 
@@ -165,7 +165,7 @@ impl HostIoDriver for VortexReadAtDriver {
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         let entry = self.readers.read().get(&pr.object).cloned();
         Box::pin(async move {
             let Some((reader, cached_len)) = entry else {
@@ -185,7 +185,7 @@ impl HostIoDriver for VortexReadAtDriver {
                     let nbytes = u64::try_from(handle.len()).unwrap_or(0);
                     self.total_gets.fetch_add(1, Ordering::AcqRel);
                     self.total_bytes.fetch_add(nbytes, Ordering::AcqRel);
-                    Ok(ReadResult::new(handle, cached_len))
+                    Ok(PhysicalReadResult::new(handle, cached_len))
                 }
                 ByteRead::Suffix { len } => {
                     let total_size = match cached_len {
@@ -208,7 +208,7 @@ impl HostIoDriver for VortexReadAtDriver {
                     let nbytes = u64::try_from(handle.len()).unwrap_or(0);
                     self.total_gets.fetch_add(1, Ordering::AcqRel);
                     self.total_bytes.fetch_add(nbytes, Ordering::AcqRel);
-                    Ok(ReadResult::new(handle, Some(total_size)))
+                    Ok(PhysicalReadResult::new(handle, Some(total_size)))
                 }
             }
         })
@@ -251,7 +251,8 @@ impl HostIoDriver for VortexReadAtDriver {
 
         let mut streams: Vec<HostIoBatchStream> = Vec::with_capacity(resolved.len());
         let mut fallback_prs: Vec<PhysicalRead> = Vec::new();
-        let mut immediate_errs: Vec<(PhysicalReadId, SharedVortexResult<ReadResult>)> = Vec::new();
+        let mut immediate_errs: Vec<(PhysicalReadId, SharedVortexResult<PhysicalReadResult>)> =
+            Vec::new();
 
         for (obj_id, entry_opt, grp) in resolved {
             let Some((reader, cached_len)) = entry_opt else {
@@ -353,13 +354,13 @@ type RangeIdLookup = FxHashMap<(u64, usize, usize), SmallVec<[(PhysicalReadId, O
 struct ReadRangesBatchStream {
     raw: ReadAtStream,
     id_lookup: RangeIdLookup,
-    leftover: Vec<(PhysicalReadId, SharedVortexResult<ReadResult>)>,
+    leftover: Vec<(PhysicalReadId, SharedVortexResult<PhysicalReadResult>)>,
     raw_done: bool,
     driver: Arc<VortexReadAtDriver>,
 }
 
 impl Stream for ReadRangesBatchStream {
-    type Item = (PhysicalReadId, SharedVortexResult<ReadResult>);
+    type Item = (PhysicalReadId, SharedVortexResult<PhysicalReadResult>);
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
@@ -377,7 +378,7 @@ impl Stream for ReadRangesBatchStream {
                             let nbytes = u64::try_from(handle.len()).unwrap_or(0);
                             this.driver.total_gets.fetch_add(1, Ordering::AcqRel);
                             this.driver.total_bytes.fetch_add(nbytes, Ordering::AcqRel);
-                            Ok(ReadResult::new(handle, obj_len))
+                            Ok(PhysicalReadResult::new(handle, obj_len))
                         }
                         Err(err) => Err(Arc::new(err)),
                     };
@@ -491,7 +492,7 @@ impl HostIoDriver for SegmentSourceDriver {
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         let entry = self.segments.read().get(&pr.object).cloned();
         Box::pin(async move {
             let Some((source, seg_id)) = entry else {
@@ -538,7 +539,7 @@ impl HostIoDriver for SegmentSourceDriver {
             let nbytes = u64::try_from(aligned.len()).unwrap_or(0);
             self.total_requests.fetch_add(1, Ordering::AcqRel);
             self.total_bytes.fetch_add(nbytes, Ordering::AcqRel);
-            Ok(ReadResult::new(aligned, Some(total_seg_len)))
+            Ok(PhysicalReadResult::new(aligned, Some(total_seg_len)))
         })
     }
 

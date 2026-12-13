@@ -26,7 +26,7 @@ fn unwinding_a_refund_cannot_strand_a_physical_slot() {
         ));
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
     }
-    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
     let mut issued = io.issue_reads(None, 2);
     let (_, first) = issued.next().unwrap();
     let (other, second) = issued.next().unwrap();
@@ -48,7 +48,7 @@ fn unwinding_a_refund_cannot_strand_a_physical_slot() {
     assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
     let mut b = ReadBatchBuilder::default();
     b.add_fetch(ReadTarget::new(other.object, ByteRead::range(0, 64)));
-    let _retry = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let _retry = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
     assert_eq!(io.issue_reads(None, 1).len(), 1);
     assert_eq!(ledger.charged(), 0);
 }
@@ -70,10 +70,10 @@ fn a_device_transfer_cannot_deliver_unfunded_host_memory() {
         ReadTarget::new(obj, ByteRead::range(0, 64)),
         MemoryPlacement::Device(dev),
     );
-    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(budget.device_in_use_bytes(dev), 64);
-    ack.complete(Ok(ReadResult::new(
+    ack.complete(Ok(PhysicalReadResult::new(
         BufferHandle::new_host(ByteBuffer::full(3, 64)),
         None,
     )));
@@ -97,7 +97,7 @@ fn reclaiming_partial_input_keeps_the_original_failure_and_wait_epoch() {
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
     }
     let mut session = scope.session();
-    let batch = b.submit_into(&mut session, Priority::Demand);
+    let batch = b.submit_into(&mut session, FetchPriority::Normal);
     batch.track();
     scope.flush(&mut session);
     let mut reads = io.issue_reads(None, 2);
@@ -153,11 +153,11 @@ fn denial_from_an_earlier_pull_cannot_reject_a_new_wait() {
     let mut direct = scope.session();
     let _ = direct.submit(
         ReadTarget::new(obj, ByteRead::range(0, 64)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     scope.flush(&mut direct);
     let mut session = scope.session();
-    let batch = b.submit_into(&mut session, Priority::Demand);
+    let batch = b.submit_into(&mut session, FetchPriority::Normal);
     batch.track();
     scope.flush(&mut session);
     let earlier = budget.input_wait(&Arc::new(WaitQueue::new()));
@@ -201,7 +201,7 @@ fn failed_transport_commits_inbox_and_reopens_the_object_before_unwind() {
     for start in [0, 64] {
         let _ = session.submit(
             ReadTarget::new(obj, ByteRead::range(start, 64)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
     }
     scope.flush(&mut session);
@@ -272,7 +272,7 @@ fn reentrant_wake_during_growth_cannot_leave_a_grant_unowned() {
         let scope = io.scope();
         let mut b = ReadBatchBuilder::default();
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
-        let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+        let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
         let mut out = Vec::new();
         let panic = catch_unwind(AssertUnwindSafe(|| {
             if raw {
@@ -315,13 +315,16 @@ fn coalescing_preserves_paid_alignment_and_empty_members_pin_nothing() {
             ));
             b.add_announce(ReadTarget::new(obj, ByteRead::range(0, 8)));
         }
-        let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+        let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
         for (read, ack) in io.issue_reads(None, 2) {
             if !empty {
                 assert_eq!(read.read, ByteRead::range(8, 56));
             }
             let bytes = ByteBuffer::copy_from_aligned(vec![3; read.read.len()], Alignment::new(16));
-            ack.complete(Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
+            ack.complete(Ok(PhysicalReadResult::new(
+                BufferHandle::new_host(bytes),
+                None,
+            )));
         }
         let ReadBatchStep::Ready(Ok(mut out)) = batch.poll() else {
             panic!("delivery did not finish")
@@ -343,7 +346,7 @@ fn eviction_unwind_cannot_lose_the_seed_or_its_subscriber() {
     let submit = |len| {
         let mut b = ReadBatchBuilder::default();
         b.add_fetch(ReadTarget::new(object, ByteRead::range(0, len)));
-        scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+        scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal)
     };
     let refused = submit(8);
     assert!(catch_unwind(AssertUnwindSafe(|| io.issue_reads(None, 1))).is_err());
@@ -376,7 +379,7 @@ fn refund_unwind_advances_the_epoch_even_after_export() {
             .acquire_transfer(
                 8,
                 MemoryPlacement::Host,
-                crate::budget::segment_budget::Transfer::Required,
+                crate::budget::segment_budget::TransferPolicy::Required,
             )
             .unwrap()
             .unwrap();

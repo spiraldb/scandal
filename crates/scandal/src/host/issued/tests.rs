@@ -9,12 +9,13 @@ use std::thread;
 
 use crate::budget::SegmentBudget;
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, Priority, ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec,
+    ReadTarget,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
 
-use super::ReadResult;
+use super::PhysicalReadResult;
 
 #[test]
 fn unwind_settles_the_current_read_and_unconsumed_tail() {
@@ -35,7 +36,7 @@ fn unwind_settles_the_current_read_and_unconsumed_tail() {
         for i in 0..4 {
             let _ = session.submit(
                 ReadTarget::new(obj, ByteRead::range(i * 32, 32)),
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             );
         }
         scope.flush(&mut session);
@@ -45,7 +46,7 @@ fn unwind_settles_the_current_read_and_unconsumed_tail() {
             for (i, (_, ack)) in reads.enumerate() {
                 assert_ne!(i, panic_at, "injected driver panic");
                 let bytes = BufferHandle::new_host(ByteBuffer::full(1, 32));
-                ack.complete(Ok(ReadResult::new(bytes, None)));
+                ack.complete(Ok(PhysicalReadResult::new(bytes, None)));
             }
         }));
         assert!(panic.is_err());
@@ -75,7 +76,7 @@ fn detached_worker_keeps_the_original_slot_through_replacement() {
     let spec = || ObjectSpec::new(ObjectIdentity::named("reopen"), 1, None, Some(32));
     let original = io.register(spec());
     let request = |id| ReadTarget::new(id, ByteRead::range(0, 32));
-    let _ = session.submit(request(original), IoIntent::Fetch(Priority::Demand));
+    let _ = session.submit(request(original), IoIntent::Fetch(FetchPriority::Normal));
     scope.flush(&mut session);
     let (read, ack) = io.issue_owned_reads(None, 1).next().unwrap();
     let barrier = Arc::new(Barrier::new(2));
@@ -86,7 +87,7 @@ fn detached_worker_keeps_the_original_slot_through_replacement() {
     });
     assert!(io.unregister(original));
     let reopened = io.register(spec());
-    let _ = session.submit(request(reopened), IoIntent::Fetch(Priority::Demand));
+    let _ = session.submit(request(reopened), IoIntent::Fetch(FetchPriority::Normal));
     scope.flush(&mut session);
     let mut completion = Vec::new();
     assert_eq!(session.poll_completions(&mut completion), 1);
@@ -99,7 +100,7 @@ fn detached_worker_keeps_the_original_slot_through_replacement() {
     let (next, owner) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(next.object, reopened);
     let result = || {
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(1, 32)),
             None,
         ))
@@ -130,7 +131,7 @@ fn cancellation_stops_the_driver_before_the_acknowledgement() {
     let id = scheduler.register(ObjectSpec::nvme("ordered-cancel", Some(32)));
     let _ = session.submit(
         ReadTarget::new(id, ByteRead::range(0, 32)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     scope.flush(&mut session);
     let mut driving = Box::pin(scheduler.drive_reads(1, |_| async {
@@ -176,7 +177,7 @@ fn cancellation_keeps_retiring_the_tail_when_a_wake_panics() {
     for i in 0..4 {
         let _ = session.submit(
             ReadTarget::new(obj, ByteRead::range(i * 32, 32)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
     }
     scope.flush(&mut session);

@@ -1,7 +1,7 @@
 use super::IoScheduler;
-use super::demand::{BatchDeliveries, DeferredCacheDrops, FetchWaiter, SessionDeliveries};
+use super::demand::{DeferredCacheDrops, FetchSubscriber, ResponsesByBatch, ResponsesBySession};
 use crate::io::session::{CompletionSink, SessionId};
-use crate::io::types::Completion;
+use crate::io::types::IoResponse;
 use crate::sync::Callbacks;
 use crate::sync::WaitQueue;
 use rustc_hash::FxHashMap;
@@ -10,23 +10,23 @@ use std::hash::Hash;
 use std::sync::Arc;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{SharedVortexResult, VortexError, vortex_err};
-/// One settlement owns all wakeups and deferred releases caused by an event.
+/// Pending notifications collect all wakeups and deferred releases caused by an event.
 /// It holds no locks. Drain before returning physical credit, then notify.
 #[must_use]
 #[derive(Default)]
-pub(in crate::io) struct Settlement {
+pub(in crate::io) struct PendingNotifications {
     pub(in crate::io) wakes: SmallVec<[WaitQueue; 2]>,
-    pub(super) cancelled: Vec<FetchWaiter>,
+    pub(super) cancelled: Vec<FetchSubscriber>,
     pub(super) deferred: DeferredCacheDrops,
     pub(super) orphaned: bool,
     pub(super) driver_changed: bool,
-    sessions: SessionDeliveries,
-    batches: BatchDeliveries,
+    responses_by_session: ResponsesBySession,
+    responses_by_batch: ResponsesByBatch,
     session_index: FxHashMap<SessionId, usize>,
     batch_index: FxHashMap<usize, usize>,
 }
 
-impl Settlement {
+impl PendingNotifications {
     pub(in crate::io) fn protect(&mut self, budget: &crate::budget::SegmentBudget) {
         self.deferred.protect(Some(budget));
     }
@@ -35,8 +35,8 @@ impl Settlement {
         self.deferred.buffer(buffer, None);
     }
 
-    pub(in crate::io) fn discard(&mut self, completions: Vec<Completion>) {
-        for done in completions {
+    pub(in crate::io) fn discard(&mut self, responses: Vec<IoResponse>) {
+        for done in responses {
             if let Ok(buffer) = done.result {
                 self.defer(buffer);
             }
@@ -45,16 +45,20 @@ impl Settlement {
 
     pub(super) fn reject(
         &mut self,
-        fetches: impl IntoIterator<Item = FetchWaiter>,
+        subscribers: impl IntoIterator<Item = FetchSubscriber>,
         error: Arc<VortexError>,
     ) {
-        for fetch in fetches {
-            self.push(fetch, Err(Arc::clone(&error)));
+        for subscriber in subscribers {
+            self.push(subscriber, Err(Arc::clone(&error)));
         }
     }
-    pub(super) fn push(&mut self, fetch: FetchWaiter, delivery: SharedVortexResult<BufferHandle>) {
-        drop(fetch.live);
-        self.queue(fetch.session_id, fetch.sink, delivery);
+    pub(super) fn push(
+        &mut self,
+        subscriber: FetchSubscriber,
+        delivery: SharedVortexResult<BufferHandle>,
+    ) {
+        drop(subscriber.live);
+        self.queue(subscriber.session_id, subscriber.sink, delivery);
     }
 
     pub(in crate::io) fn queue(
@@ -65,22 +69,27 @@ impl Settlement {
     ) {
         match sink {
             CompletionSink::Inbox(inbox, request_id) => {
-                let index = Self::index(&mut self.session_index, &self.sessions, session_id);
-                if index == self.sessions.len() {
-                    self.sessions.push((session_id, inbox, Vec::new()));
+                let index = Self::index(
+                    &mut self.session_index,
+                    &self.responses_by_session,
+                    session_id,
+                );
+                if index == self.responses_by_session.len() {
+                    self.responses_by_session
+                        .push((session_id, inbox, Vec::new()));
                 }
-                self.sessions[index].2.push(Completion {
+                self.responses_by_session[index].2.push(IoResponse {
                     request_id,
                     result: delivery,
                 });
             }
             CompletionSink::Batch { batch, slot } => {
                 let key = batch.ptr_addr();
-                let index = Self::index(&mut self.batch_index, &self.batches, key);
-                if index == self.batches.len() {
-                    self.batches.push((key, batch, SmallVec::new()));
+                let index = Self::index(&mut self.batch_index, &self.responses_by_batch, key);
+                if index == self.responses_by_batch.len() {
+                    self.responses_by_batch.push((key, batch, SmallVec::new()));
                 }
-                self.batches[index].2.push((slot, delivery));
+                self.responses_by_batch[index].2.push((slot, delivery));
             }
         }
     }
@@ -88,13 +97,13 @@ impl Settlement {
     /// A withdrawn sponsor can invalidate another operation. Follow those
     /// edges iteratively. Each batch can retire its owned slots only once.
     pub(super) fn drain(&mut self, scheduler: Option<&IoScheduler>) {
-        while !self.cancelled.is_empty() || !self.batches.is_empty() {
+        while !self.cancelled.is_empty() || !self.responses_by_batch.is_empty() {
             if !self.cancelled.is_empty() {
                 let cancelled = std::mem::take(&mut self.cancelled);
                 self.reject(cancelled, Arc::new(vortex_err!("I/O fetch cancelled")));
             }
             self.batch_index.clear();
-            for (_, batch, slots) in std::mem::take(&mut self.batches) {
+            for (_, batch, slots) in std::mem::take(&mut self.responses_by_batch) {
                 batch.settle(&slots, self);
                 // A declined delivery or wake-only slot may own the final
                 // copy grant. Reentrant refunds must see every sibling closed.
@@ -106,8 +115,8 @@ impl Settlement {
             }
         }
         self.session_index.clear();
-        for (_, inbox, completions) in std::mem::take(&mut self.sessions) {
-            inbox.deliver_batch(completions, self);
+        for (_, inbox, responses) in std::mem::take(&mut self.responses_by_session) {
+            inbox.deliver_batch(responses, self);
         }
         // Disposal-only aliases leave before the publishing producer
         // retires. They cannot justify rejecting an unrelated hard claim.
@@ -121,7 +130,7 @@ impl Settlement {
     }
 
     pub(super) fn notify(self, scheduler: Option<&IoScheduler>) {
-        debug_assert!(self.batches.is_empty() && self.cancelled.is_empty());
+        debug_assert!(self.responses_by_batch.is_empty() && self.cancelled.is_empty());
 
         for queue in self.wakes {
             let _ = queue.notify_all();
@@ -136,7 +145,7 @@ impl Settlement {
     }
 
     // Two inline sinks cover the common case. For wider fan-out, index only
-    // overflow sinks and allocate in proportion to actual deliveries.
+    // overflow sinks and allocate in proportion to actual fanout.
     fn index<K: Copy + Eq + Hash, S, T>(
         overflow: &mut FxHashMap<K, usize>,
         groups: &[(K, S, T)],

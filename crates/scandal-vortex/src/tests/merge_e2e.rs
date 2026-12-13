@@ -67,7 +67,7 @@ use crate::{
 };
 use scandal::host::MemoryObjectDriver;
 use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
+    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
 use scandal::kernel::{
     CompositeKeySpec, DuplicateKeyPolicy, NullsOrder, RowKey, SortDirection, SortKeyColumn,
@@ -150,7 +150,7 @@ fn pump_multi_object_scheduler(
         };
         m.gets += 1;
         let total_len = u64::try_from(file_bytes.len()).unwrap_or(u64::MAX);
-        let res: Result<ReadResult, Arc<VortexError>> = match pr.read {
+        let res: Result<PhysicalReadResult, Arc<VortexError>> = match pr.read {
             ByteRead::Range {
                 offset,
                 len,
@@ -161,7 +161,7 @@ fn pump_multi_object_scheduler(
                 let e = s.saturating_add(usize::try_from(len).unwrap_or(0));
                 if e <= file_bytes.len() {
                     let sliced = file_bytes.slice(s..e).aligned(alignment);
-                    Ok(ReadResult::new(
+                    Ok(PhysicalReadResult::new(
                         BufferHandle::new_host(sliced),
                         Some(total_len),
                     ))
@@ -176,7 +176,7 @@ fn pump_multi_object_scheduler(
                 let sliced = file_bytes
                     .slice(s..file_bytes.len())
                     .aligned(pr.read.alignment());
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(sliced),
                     Some(total_len),
                 ))

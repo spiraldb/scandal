@@ -23,7 +23,7 @@ use parquet::arrow::ArrowWriter;
 use scandal::compile::ZoneStats;
 use scandal::format::LayoutHints;
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
+    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
@@ -121,7 +121,7 @@ fn drive_scheduler(scheduler: &IoScheduler, objects: &[(scandal::io::ObjectId, B
         };
         scheduler.complete(
             pr.id,
-            Ok(ReadResult {
+            Ok(PhysicalReadResult {
                 bytes: BufferHandle::new_host(ByteBuffer::from(slice)),
                 object_len: Some(total),
             }),
@@ -276,7 +276,7 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
                         alignment: vortex_buffer::Alignment::new(4),
                     },
                 },
-                scandal::io::IoIntent::Fetch(scandal::io::Priority::Demand),
+                scandal::io::IoIntent::Fetch(scandal::io::FetchPriority::Normal),
             ));
         }
         fn decode(

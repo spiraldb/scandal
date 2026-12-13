@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::demand::CoalescedSlab;
-use super::{EntryState, IoScheduler};
+use super::{DemandEntryState, IoScheduler};
 use crate::io::IoRequest;
 
 /// Scheduler-wide gauges across all queries sharing the scheduler.
@@ -44,18 +44,18 @@ impl IoScheduler {
         let shard = self.shard(request.target.object)?;
         let read = request.target.read.resolve_suffix(shard.object_len());
         let index = shard.sub_shard_for_read(read);
-        let demand = shard.sub_shards[index].demand.lock();
+        let stripe_demand = shard.sub_shards[index].stripe_demand.lock();
         let key = (read, request.placement());
         let exact = self.hard_host(request.placement());
-        match demand.entries.get(&key).map(|entry| &entry.state) {
-            Some(EntryState::Wanted { seed_key: None }) => None,
-            Some(EntryState::Held {
+        match stripe_demand.entries.get(&key).map(|entry| &entry.state) {
+            Some(DemandEntryState::Wanted { seed_key: None }) => None,
+            Some(DemandEntryState::Held {
                 alignment, backing, ..
             }) => self
                 .cache_fits(key, *alignment, 0, *backing, exact)
                 .then_some(Commitment::Resident),
             Some(_) => Some(Commitment::Pending),
-            None => CoalescedSlab::lookup(self, &demand.gap_slabs, key, exact)
+            None => CoalescedSlab::lookup(self, &stripe_demand.gap_slabs, key, exact)
                 .map(|_| Commitment::Resident),
         }
     }
@@ -84,8 +84,8 @@ impl IoScheduler {
                 if mask & (1 << index) == 0 {
                     continue;
                 }
-                let demand = sub.demand.lock();
-                for (read, _) in demand.seeds.queued() {
+                let stripe_demand = sub.stripe_demand.lock();
+                for (read, _) in stripe_demand.seeds.queued() {
                     queued_reads += 1;
                     queued_bytes = queued_bytes.saturating_add(read.len());
                 }
@@ -96,7 +96,7 @@ impl IoScheduler {
             queued_bytes,
             submitted_reads: self.in_flight_reads(),
             submitted_bytes: self.in_flight_bytes(),
-            retained_bytes: self.retained.bytes(),
+            retained_bytes: self.retained_stripes.bytes(),
         }
     }
 }

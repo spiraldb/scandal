@@ -11,7 +11,7 @@ use vortex_session::VortexSession;
 use crate::ScanRequest;
 use crate::cache::ScanKvCache;
 use crate::host::HostScanTelemetry;
-use crate::io::{IoIntent, IoRequest, IoResourceSnapshot, IoScheduler};
+use crate::io::{IoRequest, IoResourceSnapshot, IoScheduler};
 use crate::kernel::LateMatCostGate;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::Emit;
@@ -363,18 +363,13 @@ impl Scan {
     }
 
     /// Announces prospective [`IoRequest`] targets on this scan's shared [`crate::io::IoScope`] via
-    /// [`IoIntent::Announce`] (`seed_priority == None`), enabling column-major coalescing across
+    /// `IoIntent::Hint(ReadHint::Announce)` (no dispatch priority), enabling column-major coalescing across
     /// chunks on the first worker's `Fetch` without initiating speculative physical reads.
     pub fn announce_reads(&self, reqs: impl IntoIterator<Item = IoRequest>) {
         let mut session = self.shared_scan.io_scope.session();
         let mut any = false;
         for req in reqs {
-            let _ = session.submit_placed(req.target, IoIntent::Announce, req.placement());
-            if req.scope_retain()
-                && let Some((staged, _)) = session.submits.last_mut()
-            {
-                *staged = staged.with_scope_retain(true);
-            }
+            session.announce(req);
             any = true;
         }
         if any {

@@ -54,9 +54,9 @@ use scandal::plan::LazyNode;
 use scandal::plan::{col, gt_eq, lit};
 use scandal::split::SplitterProgress;
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, DeleteSource, DuplicateKeyPolicy, FieldId, IoCx, IoIntent,
-    IoLimits, IoRequest, IoScheduler, KeyMergeResult, LoserTree, ObjectId, ObjectIdentity,
-    ObjectSpec, Plan, Priority, ReadResult, RowSet, SortOrder, ZoneKeySpan,
+    ByteRead, CoalesceConfig, ColMask, DeleteSource, DuplicateKeyPolicy, FetchPriority, FieldId,
+    IoCx, IoIntent, IoLimits, IoRequest, IoScheduler, KeyMergeResult, LoserTree, ObjectId,
+    ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::open::full_request;
 use scandal_bench::{DatasetGen, DatasetKind, ThrottledMetrics, ThrottledObjectStore};
@@ -1169,11 +1169,11 @@ async fn bench_full_scan_parquet(
         collect_announce_reads(&plan, &proj_mask, &mut reqs)?;
         if is_cloud {
             for r in reqs {
-                let _ = retain_sess.submit(r.target, IoIntent::Announce);
+                let _ = retain_sess.submit(r.target, IoIntent::Hint(ReadHint::Announce));
             }
         } else {
             for r in reqs {
-                let _ = retain_sess.submit(r.target, IoIntent::Prefetch);
+                let _ = retain_sess.submit(r.target, IoIntent::Hint(ReadHint::Prefetch));
             }
         }
         retain_scope.flush(&mut retain_sess);
@@ -1875,7 +1875,7 @@ impl DeleteSource for LazyObjectPuffinDvSource {
             .fetch_add(u64::from(self.dv_len), Ordering::SeqCst);
         let surv_clone = surviving.clone();
         let target = ReadTarget::new(self.dv_object_id, ByteRead::range(0, self.dv_len));
-        let batch = io.submit_fetch([target], Priority::Pioneer);
+        let batch = io.submit_fetch([target], FetchPriority::Pioneer);
         Box::pin(async move {
             let handles = batch.wait().await?;
             let host = handles
@@ -2084,7 +2084,7 @@ async fn bench_puffin_dv_vortex_nvme(
                 dv_id,
                 ByteRead::range(0, u32::try_from(dv_size).unwrap_or(u32::MAX)),
             ));
-            let dv_batch = scope.submit_batch(&mut dv_sess, dv_b, Priority::Pioneer);
+            let dv_batch = scope.submit_batch(&mut dv_sess, dv_b, FetchPriority::Pioneer);
 
             let mut vx_sess = scope.session();
             let mut open_fut = Box::pin(async {
@@ -2832,7 +2832,7 @@ fn exec_local_pread(
     file: &File,
     file_len: u64,
     read: ByteRead,
-) -> Result<ReadResult, Arc<vortex::error::VortexError>> {
+) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     let (offset, length, align, obj_len) = match read {
         ByteRead::Range {
             offset,
@@ -2852,7 +2852,7 @@ fn exec_local_pread(
     let mut buf = vortex::buffer::ByteBufferMut::zeroed_aligned(length, align);
     file.read_exact_at(buf.as_mut_slice(), offset)
         .map_err(|e| Arc::new(vortex::error::vortex_err!("pread error: {e}")))?;
-    Ok(ReadResult::new(
+    Ok(PhysicalReadResult::new(
         BufferHandle::new_host(buf.freeze()),
         obj_len,
     ))
@@ -2885,7 +2885,7 @@ async fn exec_object_store_read(
     store: &Arc<dyn ObjectStore>,
     loc: &ObjPath,
     read: ByteRead,
-) -> Result<ReadResult, Arc<vortex::error::VortexError>> {
+) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     match read {
         ByteRead::Range {
             offset,
@@ -2898,7 +2898,7 @@ async fn exec_object_store_read(
                 .await
                 .map_err(|e| Arc::new(vortex::error::vortex_err!("{e}")))?;
             let bb = vortex::buffer::ByteBuffer::from(bytes).aligned(alignment);
-            Ok(ReadResult::new(BufferHandle::new_host(bb), None))
+            Ok(PhysicalReadResult::new(BufferHandle::new_host(bb), None))
         }
         ByteRead::Suffix { len } => {
             let meta = store
@@ -2911,7 +2911,10 @@ async fn exec_object_store_read(
                 .await
                 .map_err(|e| Arc::new(vortex::error::vortex_err!("{e}")))?;
             let bb = vortex::buffer::ByteBuffer::from(bytes).aligned(read.alignment());
-            Ok(ReadResult::new(BufferHandle::new_host(bb), Some(meta.size)))
+            Ok(PhysicalReadResult::new(
+                BufferHandle::new_host(bb),
+                Some(meta.size),
+            ))
         }
     }
 }

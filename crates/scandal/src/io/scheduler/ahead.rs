@@ -6,11 +6,10 @@ use std::sync::{Arc, Weak};
 
 use vortex_array::buffer::BufferHandle;
 
-use super::demand::{CoalescedSlab, EntryState, Hint};
-use super::{IoScheduler, Settlement};
+use super::demand::{CoalescedSlab, DemandEntryState, RetentionInterest};
+use super::{IoScheduler, PendingNotifications};
 
-use crate::io::session::Destination;
-use crate::io::{IoIntent, IoRequest, IoSession, MemoryPlacement, ReadTarget};
+use crate::io::{IoRequest, IoSession, MemoryPlacement, ReadHint, ReadTarget};
 
 #[derive(Debug)]
 pub(crate) struct ReadAhead {
@@ -50,19 +49,19 @@ impl ReadAhead {
         };
         session.submits.reserve(requests.len());
         for (i, req) in requests.iter().enumerate() {
-            let intent = if i < prefetch {
-                IoIntent::Prefetch
+            let hint = if i < prefetch {
+                ReadHint::Prefetch
             } else {
-                IoIntent::Announce
+                ReadHint::Announce
             };
-            let request = IoRequest::new(req.target, intent).with_placement(req.placement());
-            session.submits.push((
-                request,
-                Destination::Ahead(InterestSink {
+            session.stage_ahead(
+                *req,
+                hint,
+                InterestSink {
                     owner: interest.owner,
                     live: Arc::downgrade(&publication),
-                }),
-            ));
+                },
+            );
         }
         interest
     }
@@ -95,8 +94,11 @@ impl InterestSink {
         self.live.strong_count() != 0
     }
 
-    pub(super) fn hint(&self, intent: IoIntent) -> Hint {
-        Hint::Ahead(self.owner.0, self.owner.1, intent)
+    pub(super) fn interest(&self, hint: ReadHint) -> RetentionInterest {
+        RetentionInterest::ReadAhead {
+            owner: self.owner,
+            hint,
+        }
     }
 }
 
@@ -106,10 +108,10 @@ impl IoScheduler {
         let read = req.target.read.resolve_suffix(shard.object_len());
         let key = (read, req.placement());
         let stripe = shard.sub_shard_for_read(read);
-        let demand = shard.sub_shards[stripe].demand.lock();
+        let stripe_demand = shard.sub_shards[stripe].stripe_demand.lock();
         let exact = self.hard_host(req.placement());
-        if let Some(entry) = demand.entries.get(&key)
-            && let EntryState::Held {
+        if let Some(entry) = stripe_demand.entries.get(&key)
+            && let DemandEntryState::Held {
                 buffer,
                 alignment,
                 backing,
@@ -118,32 +120,37 @@ impl IoScheduler {
             && self.cache_fits(key, *alignment, 0, *backing, exact)
         {
             let buffer = buffer.clone();
-            drop(demand);
+            drop(stripe_demand);
             return self.aligned_handle(&buffer, req.alignment()).ok();
         }
-        let (index, range) = CoalescedSlab::lookup(self, &demand.gap_slabs, key, exact)?;
-        let buffer = demand.gap_slabs[index].buffer.clone();
-        drop(demand);
+        let (index, range) = CoalescedSlab::lookup(self, &stripe_demand.gap_slabs, key, exact)?;
+        let buffer = stripe_demand.gap_slabs[index].buffer.clone();
+        drop(stripe_demand);
         self.delivery_slice(&buffer, range, req.alignment(), true)
             .ok()
     }
 }
 
 impl ReadAhead {
-    pub(in crate::io) fn retire(mut self, settlement: &mut Settlement) {
-        self.withdraw(settlement);
+    pub(in crate::io) fn retire(mut self, notifications: &mut PendingNotifications) {
+        self.withdraw(notifications);
     }
 
-    fn withdraw(&mut self, settlement: &mut Settlement) {
+    fn withdraw(&mut self, notifications: &mut PendingNotifications) {
         // Close publication before acquiring any demand lock.
         drop(self.publication.take());
 
         // Withdraw just these keys, never a sibling's interest in the same
         // scope. Clearing a whole object would scan all other queued reads.
-        self.scheduler.withdraw_interest(settlement,
-            self.requests.iter().map(|req| (req.target, req.placement())),
+        self.scheduler.withdraw_interest(
+            notifications,
+            self.requests
+                .iter()
+                .map(|req| (req.target, req.placement())),
             |entry| {
-                entry.retainers.retain(|r| !matches!(r.hint, Hint::Ahead(session, id, _) if (session,id) == self.owner));
+                entry
+                    .retainers
+                    .retain(|r| r.interest.owner() != Some(self.owner));
             },
         );
     }
@@ -152,9 +159,9 @@ impl ReadAhead {
 impl Drop for ReadAhead {
     fn drop(&mut self) {
         if self.publication.is_some() {
-            let mut settlement = Settlement::default();
-            self.withdraw(&mut settlement);
-            settlement.finish(Some(&self.scheduler));
+            let mut notifications = PendingNotifications::default();
+            self.withdraw(&mut notifications);
+            notifications.finish(Some(&self.scheduler));
         }
     }
 }

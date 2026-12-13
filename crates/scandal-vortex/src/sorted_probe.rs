@@ -18,7 +18,7 @@ use crate::VortexRun;
 use crate::format::VortexZoneTable;
 use crate::stats::{VortexFileZoneSource, decode_flat_stats_handle};
 use scandal::format::ZoneAnswers;
-use scandal::io::{ByteRead, IoScheduler, ObjectId, Priority, ReadBatch, ReadTarget};
+use scandal::io::{ByteRead, FetchPriority, IoScheduler, ObjectId, ReadBatch, ReadTarget};
 use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
 use scandal::operator::probe::{KeySpanRequest, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
 use scandal::plan::{ColMask, FieldId, IoCx, MetadataRequest};
@@ -143,7 +143,7 @@ impl VortexKeySpans {
         }
     }
 
-    /// Initiates a 0-syscall `Priority::Pioneer` fetch of `key_col`'s `ZonedLayout` stats segment
+    /// Initiates a 0-syscall `FetchPriority::Pioneer` fetch of `key_col`'s `ZonedLayout` stats segment
     /// (or returns `Ok(None)` if the column is not wrapped in `ZonedLayout`).
     pub fn start_load(
         footer: &Footer,
@@ -155,7 +155,7 @@ impl VortexKeySpans {
         let Some(spec) = Self::resolve_spec(footer, key_col, object_id, session)? else {
             return Ok(None);
         };
-        let batch = io.submit_detached(spec.target, Priority::Pioneer);
+        let batch = io.submit_detached(spec.target, FetchPriority::Pioneer);
         Ok(Some(PendingVortexZoneRead { batch, spec }))
     }
 
@@ -346,7 +346,7 @@ fn collect_zoned_specs_recursive(
 /// Extension trait opening a [`SortedProbe<K>`] over a sorted Vortex file (`Footer` + lowered `Plan`).
 pub trait VortexSortedProbeExt<K: ProbeKey>: Sized {
     /// Opens a `SortedProbe` over a sorted Vortex file, queuing its `ZonedLayout` auxiliary stats
-    /// segment onto `scheduler` (`Priority::Pioneer`) before probing begins.
+    /// segment onto `scheduler` (`FetchPriority::Pioneer`) before probing begins.
     fn open_vortex(
         run: VortexRun,
         key_col: FieldId,
@@ -380,7 +380,7 @@ impl<K: ProbeKey + 'static> VortexSortedProbeExt<K> for SortedProbe<K> {
 /// multi-column (or complex-type) [`CompositeKeySpec`] powered by `vortex-row`!
 pub trait VortexCompositeSortedProbeExt: Sized {
     /// Opens a `SortedProbe<RowKey>` over a sorted Vortex file ordered by `key_spec`, queuing
-    /// leading-column `ZonedLayout` statistics onto `scheduler` (`Priority::Pioneer`) for $O(\log Z)$
+    /// leading-column `ZonedLayout` statistics onto `scheduler` (`FetchPriority::Pioneer`) for $O(\log Z)$
     /// `ZoneGallop` zone skipping.
     fn open_vortex_composite(
         run: VortexRun,

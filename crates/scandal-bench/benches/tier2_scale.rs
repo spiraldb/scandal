@@ -49,7 +49,7 @@ use scandal::plan::{
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectIdentity, ObjectSpec, Plan, ReadResult, RowSet,
+    ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledMetrics, ThrottledObjectStore};
 use scandal_parquet::{ParquetFile, ParquetSession};
@@ -1553,7 +1553,7 @@ async fn run_single_scandal_parquet(
         collect_announce_reads(&plan, ann_cols, &mut reqs)?;
         if !reqs.is_empty() {
             for r in reqs {
-                let _ = retain_sess.submit(r.target, IoIntent::Announce);
+                let _ = retain_sess.submit(r.target, IoIntent::Hint(ReadHint::Announce));
             }
             retain_scope.flush(&mut retain_sess);
         }
@@ -1569,7 +1569,7 @@ async fn run_single_scandal_parquet(
         let mut reqs = Vec::new();
         collect_announce_reads(&plan, pf_cols, &mut reqs)?;
         for r in reqs {
-            let _ = retain_sess.submit(r.target, IoIntent::Prefetch);
+            let _ = retain_sess.submit(r.target, IoIntent::Hint(ReadHint::Prefetch));
         }
         retain_scope.flush(&mut retain_sess);
     }
@@ -2631,7 +2631,7 @@ fn exec_local_pread(
     file: &File,
     file_len: u64,
     read: ByteRead,
-) -> Result<ReadResult, Arc<vortex::error::VortexError>> {
+) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     let (offset, length, align, obj_len) = match read {
         ByteRead::Range {
             offset,
@@ -2651,14 +2651,14 @@ fn exec_local_pread(
     let vec = scandal_bench::runner::pread_exact_uninit(file, length, offset)
         .map_err(|e| Arc::new(vortex::error::vortex_err!("pread error: {e}")))?;
     let bb = vortex::buffer::ByteBuffer::from(vec).aligned(align);
-    Ok(ReadResult::new(BufferHandle::new_host(bb), obj_len))
+    Ok(PhysicalReadResult::new(BufferHandle::new_host(bb), obj_len))
 }
 
 async fn exec_object_store_read(
     store: &Arc<dyn ObjectStore>,
     loc: &ObjPath,
     read: ByteRead,
-) -> Result<ReadResult, Arc<vortex::error::VortexError>> {
+) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     match read {
         ByteRead::Range {
             offset,
@@ -2671,7 +2671,7 @@ async fn exec_object_store_read(
                 .await
                 .map_err(|e| Arc::new(vortex::error::vortex_err!("{e}")))?;
             let bb = vortex::buffer::ByteBuffer::from(bytes).aligned(alignment);
-            Ok(ReadResult::new(BufferHandle::new_host(bb), None))
+            Ok(PhysicalReadResult::new(BufferHandle::new_host(bb), None))
         }
         ByteRead::Suffix { len } => {
             let meta = store
@@ -2684,7 +2684,10 @@ async fn exec_object_store_read(
                 .await
                 .map_err(|e| Arc::new(vortex::error::vortex_err!("{e}")))?;
             let bb = vortex::buffer::ByteBuffer::from(bytes).aligned(read.alignment());
-            Ok(ReadResult::new(BufferHandle::new_host(bb), Some(meta.size)))
+            Ok(PhysicalReadResult::new(
+                BufferHandle::new_host(bb),
+                Some(meta.size),
+            ))
         }
     }
 }

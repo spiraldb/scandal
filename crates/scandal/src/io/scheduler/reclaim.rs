@@ -1,7 +1,7 @@
 //! A scheduler indexes only stripes with resident host data. Its budget
 //! can ask any such index to shed references without owning a scheduler.
 use super::ObjectShard;
-use super::demand::{DeferredCacheDrops, Demand};
+use super::demand::{DeferredCacheDrops, StripeDemand};
 use crate::budget::SegmentBudget;
 use crate::budget::segment_budget::Reclaimable;
 use crate::io::ObjectId;
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 #[derive(Default)]
-pub(super) struct Retained {
+pub(super) struct RetainedStripeIndex {
     stripes: Mutex<BTreeMap<(ObjectId, usize), Weak<ObjectShard>>>,
     weight: AtomicUsize,
 }
@@ -21,49 +21,53 @@ pub(super) struct Retained {
 /// The lock and its original weight travel together. Every path,
 /// including early exits, publishes the stripe delta before unlocking.
 pub(super) struct Stripe<'a> {
-    owner: &'a Retained,
+    owner: &'a RetainedStripeIndex,
     shard: &'a Arc<ObjectShard>,
     index: usize,
     before: usize,
-    demand: MutexGuard<'a, Demand>,
+    stripe_demand: MutexGuard<'a, StripeDemand>,
 }
 
 impl Deref for Stripe<'_> {
-    type Target = Demand;
-    fn deref(&self) -> &Demand {
-        &self.demand
+    type Target = StripeDemand;
+    fn deref(&self) -> &StripeDemand {
+        &self.stripe_demand
     }
 }
 impl DerefMut for Stripe<'_> {
-    fn deref_mut(&mut self) -> &mut Demand {
-        &mut self.demand
+    fn deref_mut(&mut self) -> &mut StripeDemand {
+        &mut self.stripe_demand
     }
 }
 impl Drop for Stripe<'_> {
     fn drop(&mut self) {
-        self.owner
-            .update(self.shard, self.index, self.before, self.demand.retained);
+        self.owner.update(
+            self.shard,
+            self.index,
+            self.before,
+            self.stripe_demand.retained,
+        );
     }
 }
 
-impl Retained {
+impl RetainedStripeIndex {
     pub(super) fn edit<'a>(
         &'a self,
         shard: &'a Arc<ObjectShard>,
         index: usize,
-        demand: MutexGuard<'a, Demand>,
+        stripe_demand: MutexGuard<'a, StripeDemand>,
         retired: &mut DeferredCacheDrops,
         budget: Option<&SegmentBudget>,
     ) -> Stripe<'a> {
-        if demand.retained != 0 {
+        if stripe_demand.retained != 0 {
             retired.protect(budget);
         }
         Stripe {
             owner: self,
             shard,
             index,
-            before: demand.retained,
-            demand,
+            before: stripe_demand.retained,
+            stripe_demand,
         }
     }
 
@@ -98,7 +102,7 @@ impl Retained {
     }
 }
 
-impl Reclaimable for Retained {
+impl Reclaimable for RetainedStripeIndex {
     fn weight(&self) -> usize {
         self.bytes()
     }
@@ -127,17 +131,17 @@ impl Reclaimable for Retained {
             };
             let index = key.1;
             let mut retired = DeferredCacheDrops::default();
-            let mut demand = self.edit(
+            let mut stripe_demand = self.edit(
                 &shard,
                 index,
-                shard.sub_shards[index].demand.lock(),
+                shard.sub_shards[index].stripe_demand.lock(),
                 &mut retired,
                 Some(budget),
             );
-            let before = demand.retained;
-            demand.evict_held_host_bytes(bytes - removed, &mut retired);
-            removed += before - demand.retained;
-            drop(demand);
+            let before = stripe_demand.retained;
+            stripe_demand.evict_held_host_bytes(bytes - removed, &mut retired);
+            removed += before - stripe_demand.retained;
+            drop(stripe_demand);
             drop(retired);
             if removed >= bytes {
                 break;

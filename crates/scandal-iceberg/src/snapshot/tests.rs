@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, Priority, ReadResult,
-    ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec,
+    PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
@@ -104,7 +104,10 @@ impl LeafNode for PayloadByte {
         &self.1
     }
     fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
-        out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
+        out.push(IoRequest::new(
+            self.0,
+            IoIntent::Fetch(FetchPriority::Normal),
+        ));
     }
     fn decode(&self, _: &RowSet, bufs: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
         let Some(buf) = bufs.get(&self.0) else {
@@ -177,7 +180,7 @@ fn snapshot_grant_covers_payload_until_retirement_or_cancel() -> VortexResult<()
             }
             scheduler.complete(
                 read.id,
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::from(Bytes::from_static(&[7]))),
                     None,
                 )),

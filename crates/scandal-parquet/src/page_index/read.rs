@@ -16,7 +16,7 @@ use parquet::file::metadata::page_index::{PageIndex, PageIndexBuilder, PageIndex
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::index_reader::{decode_column_index, decode_offset_index};
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
-use scandal::io::{ObjectId, Priority};
+use scandal::io::{FetchPriority, ObjectId};
 use scandal::plan::IoCx;
 use vortex_error::{VortexResult, vortex_err};
 
@@ -69,7 +69,7 @@ impl ChunkIndexes<'_> {
         let mut fetched = if missing.is_empty() {
             Vec::new()
         } else {
-            ParquetRangeSlicer::fetch_ranges(object, &missing, Priority::Pioneer, io).await?
+            ParquetRangeSlicer::fetch_ranges(object, &missing, FetchPriority::Pioneer, io).await?
         }
         .into_iter();
 

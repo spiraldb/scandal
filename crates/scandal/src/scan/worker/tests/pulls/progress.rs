@@ -37,7 +37,7 @@ fn load_plan(
     let mut worker = scan.worker();
     assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
-    ack.complete(Ok(ReadResult::new(
+    ack.complete(Ok(PhysicalReadResult::new(
         BufferHandle::new_host(ByteBuffer::zeroed(4)),
         None,
     )));
@@ -64,7 +64,7 @@ fn terminal_runs_revoke_only_their_own_progress_before_outstanding_buffers_retur
     let (left, _left_worker, task) = load(&io, "left")?;
     let (right, mut owner, next) = load(&io, "right")?;
     let result = next.execute()?;
-    let acquire = || pool.try_acquire_checked(4, BudgetIntent::BackgroundDemand);
+    let acquire = || pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand);
     assert!(matches!(acquire()?, BudgetAcquire::Blocked(_)));
     left.cancel();
     let BudgetAcquire::Blocked(wait) = acquire()? else {
@@ -101,7 +101,7 @@ fn stealing_the_only_continuation_transfers_progress_with_its_input() -> VortexR
         let mut peer = scan.worker();
         assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
-        ack.complete(Ok(ReadResult::new(
+        ack.complete(Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(4)),
             None,
         )));
@@ -115,7 +115,7 @@ fn stealing_the_only_continuation_transfers_progress_with_its_input() -> VortexR
             .deque
             .push_back(StealableTask::ReadyCompute { work, est_bytes: 4 });
         owner.continue_compute(turn);
-        let acquire = || pool.try_acquire_checked(4, BudgetIntent::BackgroundDemand);
+        let acquire = || pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand);
         let BudgetAcquire::Blocked(wait) = acquire()? else {
             panic!("live continuation")
         };
@@ -164,7 +164,7 @@ fn race() -> VortexResult<Race> {
     assert!(matches!(first.poll()?, WorkerStep::Blocked(_)));
     assert!(matches!(peer.poll()?, WorkerStep::Blocked(_)));
     for (_, ack) in io.issue_reads(None, 2) {
-        ack.complete(Ok(ReadResult::new(
+        ack.complete(Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(4)),
             None,
         )));
@@ -234,7 +234,7 @@ fn a_peer_limit_retires_speculation_before_late_acknowledgment() -> VortexResult
     let WorkerStep::Compute(winner) = peer.poll()? else {
         panic!("missing peer offload")
     };
-    let acquire = || pool.try_acquire_checked(4, BudgetIntent::BackgroundDemand);
+    let acquire = || pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand);
     let BudgetAcquire::Blocked(wait) = acquire()? else {
         panic!("expected live input")
     };
@@ -294,7 +294,7 @@ fn nested_offload_protects_the_array_without_a_raw_buffer() -> VortexResult<()> 
         DType::Primitive(PType::U8, Nullability::NonNullable),
     )))));
     let (scan, _owner, task) = load_plan(&io, plan)?;
-    let acquire = || pool.try_acquire_checked(4, BudgetIntent::BackgroundDemand);
+    let acquire = || pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand);
     assert!(matches!(acquire()?, BudgetAcquire::Blocked(_)));
     let result = task.execute()?;
     let BudgetAcquire::Blocked(wait) = acquire()? else {
@@ -317,7 +317,7 @@ impl Wake for ReserveOnWake {
         // another query just before capacity becomes available.
         let _ = self
             .0
-            .try_acquire_checked(4, BudgetIntent::BackgroundDemand)
+            .try_acquire_checked(4, BudgetIntent::UnrankedDemand)
             .expect("early hard refusal");
         self.1.fetch_add(1, Ordering::SeqCst);
     }
@@ -338,7 +338,7 @@ fn final_worker_retires_progress_only_after_returned_payload_is_refunded() -> Vo
         let mut owner = scan.worker();
         assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
-        ack.complete(Ok(ReadResult::new(
+        ack.complete(Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(4)),
             None,
         )));
@@ -348,7 +348,7 @@ fn final_worker_retires_progress_only_after_returned_payload_is_refunded() -> Vo
         owner.continue_compute(turn);
         let observer = Arc::new(ReserveOnWake(pool.clone(), AtomicUsize::new(0)));
         let BudgetAcquire::Blocked(wait) =
-            pool.try_acquire_checked(4, BudgetIntent::BackgroundDemand)?
+            pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand)?
         else {
             panic!("live input")
         };
@@ -414,20 +414,19 @@ fn a_full_quantum_of_handoffs_keeps_the_claimed_input_runnable() -> VortexResult
         producers.push(peer);
     }
     drop(producers);
-    ack.complete(Ok(ReadResult::new(
+    ack.complete(Ok(PhysicalReadResult::new(
         BufferHandle::new_host(ByteBuffer::zeroed(4)),
         None,
     )));
     assert!(matches!(owner.step()?, WorkerProgress::Yield));
-    let BudgetAcquire::Blocked(wait) =
-        pool.try_acquire_checked(4, BudgetIntent::BackgroundDemand)?
+    let BudgetAcquire::Blocked(wait) = pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand)?
     else {
         panic!("missing continuation")
     };
     owner.pause();
     assert!(wait.has_advanced());
     assert!(
-        pool.try_acquire_checked(4, BudgetIntent::BackgroundDemand)
+        pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand)
             .is_err()
     );
     scan.cancel();
@@ -452,7 +451,7 @@ fn a_dormant_partition_owns_the_remaining_ordered_cuts() -> VortexResult<()> {
         let mut first = scan.worker();
         assert!(matches!(first.step()?, WorkerProgress::Blocked(_)));
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
-        ack.complete(Ok(ReadResult::new(
+        ack.complete(Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::from(vec![10u8, 11, 12, 13])),
             None,
         )));

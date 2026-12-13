@@ -10,7 +10,7 @@ use scandal::Waiter;
 use scandal::budget::SegmentBudget;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
-    PhysicalRead, ReadResult, ReadTarget,
+    PhysicalRead, PhysicalReadResult, ReadTarget,
 };
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
@@ -192,7 +192,8 @@ impl Trial {
                 page[0] = id;
             }
             let buffer = BufferHandle::new_host(ByteBuffer::from(bytes));
-            self.io.complete(read.id, Ok(ReadResult::new(buffer, None)));
+            self.io
+                .complete(read.id, Ok(PhysicalReadResult::new(buffer, None)));
         }
     }
 
@@ -337,7 +338,7 @@ fn completing_tiny_reads_at_each_yield_cannot_delay_compute_until_eof() -> Vorte
                 for read in reads {
                     io.complete(
                         read.id,
-                        Ok(ReadResult::new(
+                        Ok(PhysicalReadResult::new(
                             BufferHandle::new_host(ByteBuffer::zeroed(1)),
                             None,
                         )),

@@ -2,7 +2,7 @@
 
 use vortex_buffer::Alignment;
 
-use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, Priority, ReadTarget};
+use scandal::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
 
 /// ORC stripe metadata layout for 1-RTT coalesced `StripeFooter + IndexStreams` reads.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -27,7 +27,7 @@ impl OrcStripeLayout {
                     alignment: Alignment::new(1),
                 },
             ),
-            IoIntent::Fetch(Priority::Pioneer),
+            IoIntent::Fetch(FetchPriority::Pioneer),
         ));
         out.push(IoRequest::new(
             ReadTarget::new(
@@ -38,7 +38,7 @@ impl OrcStripeLayout {
                     alignment: Alignment::new(1),
                 },
             ),
-            IoIntent::Fetch(Priority::Pioneer),
+            IoIntent::Fetch(FetchPriority::Pioneer),
         ));
     }
 }

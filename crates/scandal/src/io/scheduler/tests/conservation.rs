@@ -16,8 +16,9 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::budget::{HostMemoryAccountant, SegmentBudget};
 use crate::io::{
-    ByteRead, DeviceId, IoIntent, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity,
-    ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
+    ByteRead, DeviceId, FetchPriority, IoIntent, IoLimits, IoScheduler, MemoryPlacement,
+    ObjectIdentity, ObjectSpec, PhysicalReadResult, ReadBatchBuilder, ReadBatchStep, ReadHint,
+    ReadTarget,
 };
 use crate::sync::WaitQueue;
 
@@ -39,17 +40,17 @@ impl Ledger {
     fn charged(&self) -> usize {
         self.used.load(Ordering::SeqCst)
     }
-    fn read(self: &Arc<Self>, n: usize) -> ReadResult {
+    fn read(self: &Arc<Self>, n: usize) -> PhysicalReadResult {
         self.tagged(n, 5)
     }
-    fn tagged(self: &Arc<Self>, n: usize, tag: u8) -> ReadResult {
+    fn tagged(self: &Arc<Self>, n: usize, tag: u8) -> PhysicalReadResult {
         let live = self.allocations.fetch_add(n, Ordering::SeqCst) + n;
         assert!(self.charged() >= live);
         let buffer = ByteBuffer::from(Bytes::from_owner(Allocation {
             bytes: vec![tag; n],
             ledger: self.clone(),
         }));
-        ReadResult::new(BufferHandle::new_host(buffer), None)
+        PhysicalReadResult::new(BufferHandle::new_host(buffer), None)
     }
 }
 
@@ -108,7 +109,7 @@ fn a_batch_cannot_wait_for_the_bytes_in_its_own_filled_slot() {
         for offset in [0, 64] {
             b.add_fetch(ReadTarget::new(obj, ByteRead::range(offset, 64)));
         }
-        let batch = scope.submit_batch(&mut session, b, Priority::Demand);
+        let batch = scope.submit_batch(&mut session, b, FetchPriority::Normal);
         let (_, first) = io.issue_reads(None, 2).next().unwrap();
         assert_eq!(budget.total_bytes(), 64);
         first.complete(Ok(ledger.read(64)));
@@ -133,7 +134,7 @@ fn a_batch_cannot_wait_for_the_bytes_in_its_own_filled_slot() {
         assert_eq!(ledger.charged(), 0);
         let _ = session.submit(
             ReadTarget::new(obj, ByteRead::range(0, 64)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         scope.flush(&mut session);
         assert_eq!(io.issue_reads(None, 1).len(), 1);
@@ -158,11 +159,14 @@ fn exported_typed_slice_keeps_one_grant_after_all_execution_owners_retire() {
             ReadTarget::new(obj, ByteRead::range_aligned(0, 64, alignment)),
             true,
         );
-        let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+        let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
         let original = ByteBuffer::copy_from_aligned([7; 64], alignment);
         let address = original.as_ptr();
-        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(original), None)));
+        ack.complete(Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(original),
+            None,
+        )));
         assert_eq!(io.resource_snapshot().retained_bytes, 64);
         assert_eq!(ledger.charged(), 64);
         let ReadBatchStep::Ready(Ok(out)) = batch.poll() else {
@@ -195,7 +199,7 @@ fn retired_and_rejected_backings_die_before_the_grant_is_refunded() {
         let scope = io.scope();
         let mut b = ReadBatchBuilder::default();
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
-        let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+        let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
         if retire {
             assert!(io.unregister(obj));
@@ -219,7 +223,7 @@ fn hard_pressure_distinguishes_a_live_producer_from_a_pinned_result() {
         let obj = io.register(ObjectSpec::nvme(name, Some(64)));
         let mut b = ReadBatchBuilder::default();
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
-        scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+        scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal)
     };
     let active = request("active");
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
@@ -249,7 +253,7 @@ fn reclaim_continues_past_an_exported_alias_in_the_same_stripe() {
     let fetch = |offset, retain| {
         let mut b = ReadBatchBuilder::default();
         b.add_fetch_retained(ReadTarget::new(obj, ByteRead::range(offset, 64)), retain);
-        scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+        scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal)
     };
     let a = fetch(0, true);
     io.issue_reads(None, 1)
@@ -267,7 +271,7 @@ fn reclaim_continues_past_an_exported_alias_in_the_same_stripe() {
     assert_eq!(io.resource_snapshot().retained_bytes, 128);
     let _ = session.submit(
         ReadTarget::new(obj, ByteRead::range(128, 64)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     scope.flush(&mut session);
     let (_, ack) = io
@@ -300,13 +304,13 @@ fn failed_fanout_discards_dead_aliases_before_waking_another_driver() {
     for offset in [0, 32] {
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(offset, 32)));
     }
-    let failed = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let failed = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 64);
     let other = io.register(ObjectSpec::nvme("next", Some(64)));
     let mut b = ReadBatchBuilder::default();
     b.add_fetch(ReadTarget::new(other, ByteRead::range(0, 64)));
-    let next = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let next = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
     let driver = Arc::new(Driver(io.clone(), AtomicUsize::new(0)));
     let _registration = budget
         .waiter()
@@ -330,7 +334,7 @@ fn late_subscribers_share_one_funded_read_without_evicting_a_neighbor() {
             let object = io.register(ObjectSpec::nvme(name, Some(64)));
             let mut b = ReadBatchBuilder::default();
             b.add_fetch_retained(ReadTarget::new(object, read), retain);
-            scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+            scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal)
         };
         if limit == 128 {
             let cached = request("old", ByteRead::range(0, 64), true);
@@ -354,14 +358,20 @@ fn late_subscribers_share_one_funded_read_without_evicting_a_neighbor() {
         // A bounded native view preserves its deliberately weak alignment.
         let raw = ByteBuffer::copy_from_preferred_aligned([3; 65], Alignment::new(16), None)
             .slice_unaligned(1..);
-        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(raw), None)));
+        ack.complete(Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(raw),
+            None,
+        )));
         assert!(matches!(initial.poll(), ReadBatchStep::Blocked(_)));
         assert_eq!(ledger.charged(), limit - 64);
         let (read, ack) = io.issue_reads(None, 1).next().unwrap();
         assert_eq!(read.read.alignment(), Alignment::new(16));
         let aligned = ByteBuffer::copy_from_aligned([3; 64], read.read.alignment());
         let original = aligned.as_ptr();
-        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(aligned), None)));
+        ack.complete(Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(aligned),
+            None,
+        )));
         assert_eq!(io.resource_snapshot().retained_bytes, limit - 64);
         assert_eq!(ledger.charged(), limit);
         for batch in std::iter::once(initial).chain(late) {
@@ -397,7 +407,7 @@ fn alignment_reissue_needs_a_live_join_and_an_honored_physical_contract() {
                 object,
                 ByteRead::range_aligned(0, 8, if strong { align } else { Alignment::new(1) }),
             ));
-            scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+            scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal)
         };
         let original = request(!late);
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
@@ -409,7 +419,10 @@ fn alignment_reissue_needs_a_live_join_and_an_honored_physical_contract() {
         let raw = ByteBuffer::copy_from_preferred_aligned([3; 9], align, None)
             .slice_unaligned(start..start + 8);
         let address = raw.as_ptr();
-        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(raw), None)));
+        ack.complete(Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(raw),
+            None,
+        )));
         if let Some(join) = join {
             let ReadBatchStep::Ready(Ok(out)) = join.poll() else {
                 panic!("lost compatible join")

@@ -7,7 +7,7 @@ use crate::io::{IoSession, ReadBatch};
 fn worker_wave(session: &mut IoSession, keys: &[ReadTarget]) -> ReadBatch {
     let batch = ReadBatch::stage(
         session,
-        Priority::Demand,
+        FetchPriority::Normal,
         keys.iter().map(|key| (*key, MemoryPlacement::Host, false)),
     );
     batch.track();
@@ -140,7 +140,7 @@ fn a_direct_batch_never_spends_its_second_slots_credit_on_an_announcement() {
         direct.add_fetch(first);
         direct.add_fetch(other);
         direct.add_announce(neighbor);
-        let batch = scope.submit_batch(&mut session, direct, Priority::Demand);
+        let batch = scope.submit_batch(&mut session, direct, FetchPriority::Normal);
         if let Some((wave, ack)) = earlier {
             ack.complete(Ok(ledger.read(8)));
             drop(wave);
@@ -243,9 +243,9 @@ fn overlapping_retries_only_pay_for_the_transfers_they_issue() {
         let wa = restage(&mut one, &[x, y]);
         let wb = restage(&mut two, &[y, z]);
         let mut first = scope.session();
-        let _ = first.submit(x, IoIntent::Fetch(Priority::Demand));
+        let _ = first.submit(x, IoIntent::Fetch(FetchPriority::Normal));
         if contested {
-            let _ = first.submit(z, IoIntent::Fetch(Priority::Demand));
+            let _ = first.submit(z, IoIntent::Fetch(FetchPriority::Normal));
         }
         scope.flush(&mut first);
         scope.flush(&mut two);
@@ -314,7 +314,7 @@ fn recovery_uses_the_resolved_key_and_never_pins_a_late_slab() {
     for _ in 0..2 {
         let (read, ack) = io.issue_reads(None, 1).next().unwrap();
         assert_eq!(read.read.len(), 4);
-        ack.complete(Ok(ReadResult::new(
+        ack.complete(Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::copy_from_aligned([1; 4], read.read.alignment())),
             None,
         )));
@@ -326,7 +326,7 @@ fn recovery_uses_the_resolved_key_and_never_pins_a_late_slab() {
     let mut other = ReadBatchBuilder::default();
     other.add_fetch(x);
     other.add_fetch(ReadTarget::new(slab, ByteRead::range(4, 4)));
-    let other = scope.submit_batch(&mut scope.session(), other, Priority::Demand);
+    let other = scope.submit_batch(&mut scope.session(), other, FetchPriority::Normal);
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 8);
     scope.flush(&mut session);
@@ -338,7 +338,7 @@ fn recovery_uses_the_resolved_key_and_never_pins_a_late_slab() {
     for _ in 0..2 {
         let (read, ack) = io.issue_reads(None, 1).next().unwrap();
         assert_eq!(read.read.len(), 4);
-        ack.complete(Ok(ReadResult::new(
+        ack.complete(Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::copy_from_aligned([1; 4], read.read.alignment())),
             None,
         )));

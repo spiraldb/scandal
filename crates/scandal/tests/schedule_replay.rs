@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use scandal::compile::EvidenceEvaluator;
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectIdentity,
-    ObjectSpec, Priority, ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler,
+    ObjectIdentity, ObjectSpec, PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
@@ -61,7 +61,10 @@ impl LeafNode for Page {
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         if !rows.is_empty() {
-            out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
+            out.push(IoRequest::new(
+                self.0,
+                IoIntent::Fetch(FetchPriority::Normal),
+            ));
         }
     }
 
@@ -246,7 +249,7 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
             let bytes = storage.slice(start..start + read.read.len());
             scheduler.complete(
                 read.id,
-                Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),
+                Ok(PhysicalReadResult::new(BufferHandle::new_host(bytes), None)),
             );
             completed += 1;
             if scan.is_cancelled() {

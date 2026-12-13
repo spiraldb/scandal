@@ -20,8 +20,9 @@ use vortex_error::SharedVortexResult;
 
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoIntent, IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity,
-    ObjectSpec, PhysicalRead, PhysicalReadId, Priority, ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, DispatchPriority, FetchPriority, IoIntent, IoScheduler,
+    MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadId,
+    PhysicalReadResult, ReadTarget,
 };
 use scandal::kernel::ObjectLatencyProfile;
 
@@ -40,14 +41,17 @@ impl HostIoDriver for ReplacingDriver {
         true
     }
 
-    fn execute_read_sync(&self, pr: PhysicalRead) -> Option<SharedVortexResult<ReadResult>> {
+    fn execute_read_sync(
+        &self,
+        pr: PhysicalRead,
+    ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         self.memory.execute_read_sync(pr)
     }
 
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         self.memory.execute_read(pr)
     }
 
@@ -123,7 +127,7 @@ fn assert_live_read(runtime: &ScanRuntime, id: ObjectId) {
     let mut session = scope.session();
     let _ = session.submit(
         ReadTarget::new(id, ByteRead::range(0, 4)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     scope.flush(&mut session);
     assert_eq!(runtime.io_router().drive_sync(scheduler, 1), 1);
@@ -265,7 +269,7 @@ async fn only_successful_storage_misses_train_the_transfer_profile() {
                 object,
                 identity: identity.clone(),
                 read: ByteRead::range(128, 64),
-                priority: Priority::Demand,
+                priority: DispatchPriority::Demand,
                 placement: MemoryPlacement::Host,
             },
             Some(scheduler),
@@ -296,7 +300,7 @@ fn block_read(object: ObjectId, identity: ObjectIdentity, read: ByteRead) -> Phy
         object,
         identity,
         read,
-        priority: Priority::Demand,
+        priority: DispatchPriority::Demand,
         placement: MemoryPlacement::Host,
     }
 }

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{ScanProgram, ZoneStats};
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
-    ObjectSpec, Priority, ReadTarget,
+    ByteRead, CoalesceConfig, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
+    ObjectIdentity, ObjectSpec, ReadTarget,
 };
 use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::ScanRequest;
@@ -62,7 +62,7 @@ impl LeafNode for Page {
         if !rows.is_empty() {
             out.push(IoRequest::new(
                 self.target,
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             ));
         }
     }

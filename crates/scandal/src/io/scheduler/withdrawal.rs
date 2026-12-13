@@ -4,19 +4,21 @@
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-use super::demand::{DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter};
-use super::{IoScheduler, ObjectShard, Settlement};
+use super::demand::{
+    DeferredCacheDrops, DemandEntry, DemandEntryState, DemandKey, FetchSubscriber, StripeDemand,
+};
+use super::{IoScheduler, ObjectShard, PendingNotifications};
 use crate::io::session::{CompletionSink, SessionInbox};
 use crate::io::{ByteRead, MemoryPlacement, ReadTarget, ScopeId};
 
 impl DemandEntry {
-    pub(super) fn remove_scope(&mut self, scope_id: ScopeId, withdrawn: &mut Vec<FetchWaiter>) {
+    pub(super) fn remove_scope(&mut self, scope_id: ScopeId, withdrawn: &mut Vec<FetchSubscriber>) {
         self.retainers.retain(|r| r.scope != scope_id);
         self.shared_scopes.retain(|s| *s != scope_id);
         let mut index = 0;
-        while index < self.fetches.len() {
-            if self.fetches[index].scope_id == scope_id {
-                withdrawn.push(self.fetches.swap_remove(index));
+        while index < self.subscribers.len() {
+            if self.subscribers[index].scope_id == scope_id {
+                withdrawn.push(self.subscribers.swap_remove(index));
             } else {
                 index += 1;
             }
@@ -24,15 +26,15 @@ impl DemandEntry {
         self.reject_unfunded(withdrawn);
     }
 
-    /// Existing-only waiters can use a transfer already sent to the host,
+    /// Existing-only subscribers can use a transfer already sent to the host,
     /// but a queued read needs at least one surviving sponsor.
-    pub(super) fn reject_unfunded(&mut self, withdrawn: &mut Vec<FetchWaiter>) {
-        if matches!(self.state, EntryState::Wanted { .. })
-            && !self.fetches.is_empty()
+    pub(super) fn reject_unfunded(&mut self, withdrawn: &mut Vec<FetchSubscriber>) {
+        if matches!(self.state, DemandEntryState::Wanted { .. })
+            && !self.subscribers.is_empty()
             && self.live_priority().is_none()
         {
-            debug_assert!(self.fetches.iter().all(|f| f.priority.is_none()));
-            withdrawn.extend(self.fetches.drain(..));
+            debug_assert!(self.subscribers.iter().all(|f| f.priority.is_none()));
+            withdrawn.extend(self.subscribers.drain(..));
         }
     }
 }
@@ -41,10 +43,10 @@ impl IoScheduler {
     pub(in crate::io) fn withdraw_batch(
         &self,
         owner: usize,
-        settlement: &mut Settlement,
+        notifications: &mut PendingNotifications,
         targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
     ) {
-        self.withdraw_fetches(targets, settlement, |sink| {
+        self.withdraw_fetches(targets, notifications, |sink| {
             matches!(sink,
                 CompletionSink::Batch { batch, .. } if batch.ptr_addr() == owner
             )
@@ -55,9 +57,9 @@ impl IoScheduler {
         &self,
         inbox: &Arc<SessionInbox>,
         targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
-        settlement: &mut Settlement,
+        notifications: &mut PendingNotifications,
     ) {
-        self.withdraw_fetches(targets, settlement, |sink| {
+        self.withdraw_fetches(targets, notifications, |sink| {
             matches!(sink,
                 CompletionSink::Inbox(other,_) if Arc::ptr_eq(inbox,other)
             )
@@ -67,13 +69,15 @@ impl IoScheduler {
     fn withdraw_fetches(
         &self,
         targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
-        settlement: &mut Settlement,
+        notifications: &mut PendingNotifications,
         belongs: impl Fn(&CompletionSink) -> bool,
     ) {
-        self.withdraw_interest(settlement, targets, |entry| {
+        self.withdraw_interest(notifications, targets, |entry| {
             // A batch sink is weak and a departing session still owns its
             // inbox. Neither removal can run a waker under the stripe lock.
-            entry.fetches.retain(|fetch| !belongs(&fetch.sink));
+            entry
+                .subscribers
+                .retain(|subscriber| !belongs(&subscriber.sink));
         });
     }
 
@@ -81,11 +85,11 @@ impl IoScheduler {
     /// still owns all charges for transfers which have left the scheduler.
     pub(super) fn withdraw_interest(
         &self,
-        settlement: &mut Settlement,
+        notifications: &mut PendingNotifications,
         targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
         mut remove: impl FnMut(&mut DemandEntry),
     ) {
-        self.withdraw_targets(targets, None, settlement, |entry, cancelled| {
+        self.withdraw_targets(targets, None, notifications, |entry, cancelled| {
             remove(entry);
             entry.reject_unfunded(cancelled);
         });
@@ -97,8 +101,8 @@ impl IoScheduler {
         &self,
         targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
         release_scope: Option<ScopeId>,
-        settlement: &mut Settlement,
-        mut remove: impl FnMut(&mut DemandEntry, &mut Vec<FetchWaiter>),
+        notifications: &mut PendingNotifications,
+        mut remove: impl FnMut(&mut DemandEntry, &mut Vec<FetchSubscriber>),
     ) {
         let mut targets = targets.peekable();
         while let Some((first, _)) = targets.peek() {
@@ -121,38 +125,38 @@ impl IoScheduler {
                 };
                 for read in aliases.into_iter().chain(std::iter::once(resolved)) {
                     let stripe = shard.sub_shard_for_read(read);
-                    let mut demand = self.retained.edit(
+                    let mut stripe_demand = self.retained_stripes.edit(
                         &shard,
                         stripe,
-                        shard.sub_shards[stripe].demand.lock(),
-                        &mut settlement.deferred,
+                        shard.sub_shards[stripe].stripe_demand.lock(),
+                        &mut notifications.deferred,
                         self.budget(),
                     );
 
                     let (released, lost) = Self::withdraw(
-                        &mut demand,
+                        &mut stripe_demand,
                         (read, placement),
-                        &mut settlement.deferred,
-                        |entry| remove(entry, &mut settlement.cancelled),
+                        &mut notifications.deferred,
+                        |entry| remove(entry, &mut notifications.cancelled),
                     );
                     if read == resolved
                         && let Some(scope) = release_scope
                     {
-                        settlement.driver_changed |= self.withdraw_slabs(
-                            &mut demand,
+                        notifications.driver_changed |= self.withdraw_slabs(
+                            &mut stripe_demand,
                             scope,
                             // A suffix slab may have been published between
                             // choosing the stripe and acquiring its lock.
                             Some((read.resolve_suffix(shard.object_len()), placement)),
-                            &mut settlement.deferred,
+                            &mut notifications.deferred,
                         );
                     }
                     if released {
-                        self.reconcile(&shard, stripe, &mut demand);
+                        self.reconcile(&shard, stripe, &mut stripe_demand);
                     }
 
-                    settlement.driver_changed |= released;
-                    settlement.orphaned |= lost;
+                    notifications.driver_changed |= released;
+                    notifications.orphaned |= lost;
                 }
             }
         }
@@ -162,13 +166,13 @@ impl IoScheduler {
     /// its backing and permit to the caller for release after unlocking.
     pub(super) fn withdraw_slabs(
         &self,
-        demand: &mut Demand,
+        stripe_demand: &mut StripeDemand,
         scope: ScopeId,
         key: Option<DemandKey>,
         deferred: &mut DeferredCacheDrops,
     ) -> bool {
         let mut released = 0;
-        let slabs = &mut demand.gap_slabs;
+        let slabs = &mut stripe_demand.gap_slabs;
         for _ in 0..slabs.len() {
             let Some(mut slab) = slabs.pop_front() else {
                 break;
@@ -187,54 +191,55 @@ impl IoScheduler {
                 slabs.push_back(slab);
             }
         }
-        demand.retained -= released;
+        stripe_demand.retained -= released;
         released > 0
     }
 
     pub(super) fn withdraw(
-        demand: &mut Demand,
+        stripe_demand: &mut StripeDemand,
         key: DemandKey,
         deferred: &mut DeferredCacheDrops,
         remove: impl FnOnce(&mut DemandEntry),
     ) -> (bool, bool) {
         let mut orphaned = false;
         let mut changed = false;
-        let should_remove = if let Some(entry) = demand.entries.get_mut(&key) {
+        let should_remove = if let Some(entry) = stripe_demand.entries.get_mut(&key) {
             // Passive coalescing interest cannot keep a flight active.
-            let was_active = matches!(entry.state, EntryState::InFlight) && entry.needs_flight();
-            let subscribers = entry.fetches.len();
+            let was_active =
+                matches!(entry.state, DemandEntryState::InFlight) && entry.needs_flight();
+            let subscribers = entry.subscribers.len();
             remove(entry);
             let unused = !entry.has_consumers();
             match &mut entry.state {
-                EntryState::Held { buffer, .. } => {
+                DemandEntryState::Held { buffer, .. } => {
                     if unused {
                         changed = true;
                         if key.1 == MemoryPlacement::Host {
-                            demand.retained -= buffer.len();
+                            stripe_demand.retained -= buffer.len();
                         }
                     }
                     unused
                 }
-                EntryState::Wanted {
+                DemandEntryState::Wanted {
                     seed_key: Some((priority, _)),
                 } => {
                     // A removed subscriber may have been the only reason
                     // this ticket was waiting for a worker to resume.
-                    changed = entry.fetches.len() != subscribers;
+                    changed = entry.subscribers.len() != subscribers;
                     // A declined hint stays passive until a new sponsor arrives.
                     let old = *priority;
                     let live = entry.live_priority();
                     if live != Some(old)
-                        && let EntryState::Wanted { seed_key } = &mut entry.state
+                        && let DemandEntryState::Wanted { seed_key } = &mut entry.state
                     {
                         changed = true;
-                        demand.seeds.replace(seed_key, key, live);
+                        stripe_demand.seeds.replace(seed_key, key, live);
                     }
                     unused
                 }
-                EntryState::Wanted { seed_key: None } => unused,
-                EntryState::InFlight => {
-                    changed = entry.fetches.len() != subscribers;
+                DemandEntryState::Wanted { seed_key: None } => unused,
+                DemandEntryState::InFlight => {
+                    changed = entry.subscribers.len() != subscribers;
                     orphaned = was_active && !entry.needs_flight();
                     false
                 }
@@ -244,8 +249,8 @@ impl IoScheduler {
         };
 
         if should_remove {
-            demand.remove_wanted(key);
-            deferred.entry(demand.entries.remove(&key));
+            stripe_demand.remove_wanted(key);
+            deferred.entry(stripe_demand.entries.remove(&key));
         }
         (changed, orphaned)
     }
@@ -268,13 +273,18 @@ impl ObjectShard {
             if offset > 0 {
                 aliases.push(ByteRead::suffix(len));
             } else {
-                let demand = self.sub_shards[0].demand.lock();
-                aliases.extend(demand.entries.keys().filter_map(|&(candidate, where_)| {
-                    (placement == where_
-                        && matches!(candidate, ByteRead::Suffix { .. })
-                        && candidate.resolve_suffix(extent) == read)
-                        .then_some(candidate)
-                }));
+                let stripe_demand = self.sub_shards[0].stripe_demand.lock();
+                aliases.extend(
+                    stripe_demand
+                        .entries
+                        .keys()
+                        .filter_map(|&(candidate, where_)| {
+                            (placement == where_
+                                && matches!(candidate, ByteRead::Suffix { .. })
+                                && candidate.resolve_suffix(extent) == read)
+                                .then_some(candidate)
+                        }),
+                );
             }
         }
         aliases

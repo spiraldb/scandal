@@ -31,8 +31,8 @@ use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
 use scandal::format::{FileFormat, LayoutHints, LayoutRequirements};
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
-    Priority, ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, FetchPriority, IoLimits, IoScheduler, ObjectId, ObjectIdentity,
+    ObjectSpec, PhysicalReadResult, ReadTarget,
 };
 use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
@@ -220,13 +220,13 @@ impl InMemStore {
                     let s = usize::try_from(offset).unwrap_or(0).min(data.len());
                     let e = s.saturating_add(len as usize).min(data.len());
                     let aligned = ByteBuffer::from(data.slice(s..e)).aligned(alignment);
-                    ReadResult::new(BufferHandle::new_host(aligned), Some(total_len))
+                    PhysicalReadResult::new(BufferHandle::new_host(aligned), Some(total_len))
                 }
                 ByteRead::Suffix { len } => {
                     let l = (len as usize).min(data.len());
                     let aligned =
                         ByteBuffer::from(data.slice(data.len() - l..)).aligned(pr.read.alignment());
-                    ReadResult::new(BufferHandle::new_host(aligned), Some(total_len))
+                    PhysicalReadResult::new(BufferHandle::new_host(aligned), Some(total_len))
                 }
             };
             scheduler.complete(pr.id, Ok(res));
@@ -1131,7 +1131,7 @@ impl LazyNode for TwoRttLazyNode {
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let fetch = |offset| [ReadTarget::new(self.object_id, ByteRead::range(offset, 8))];
-            io.fetch_with_options(fetch(0), Priority::Pioneer, false)
+            io.fetch_with_options(fetch(0), FetchPriority::Pioneer, false)
                 .await?;
 
             // Both the original request and the same session must survive suspension.
@@ -1143,7 +1143,7 @@ impl LazyNode for TwoRttLazyNode {
             if !resolved.contains(&self.expected_col_check.0) {
                 vortex_error::vortex_bail!("missing expected projected column after first await");
             }
-            io.fetch_with_options(fetch(8), Priority::Pioneer, false)
+            io.fetch_with_options(fetch(8), FetchPriority::Pioneer, false)
                 .await?;
             Ok(Arc::clone(&self.resolved_plan))
         })

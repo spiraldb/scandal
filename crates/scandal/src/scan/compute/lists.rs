@@ -253,7 +253,7 @@ struct MetadataInputs {
 
 impl DecodeInputCollector for MetadataInputs {
     fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
-        leaf.reads(rows, &mut self.requests);
+        leaf.collect_fetches(rows, &mut self.requests);
     }
     fn nested(&mut self, _: impl FnOnce() -> super::PendingNestedNode) {
         self.pending = true;
@@ -330,6 +330,6 @@ impl<'a> ListMetadata<'a> {
             && inputs
                 .requests
                 .iter()
-                .all(|r| !r.intent.delivers_completion() || buffers.get_request(r).is_some()))
+                .all(|r| buffers.get_request(r).is_some()))
     }
 }

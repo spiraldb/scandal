@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, IoSession, ObjectIdentity, ObjectSpec, Priority,
-    ReadBatchStep, ReadResult, ReadTarget,
+    ByteRead, FetchPriority, IoLimits, IoScheduler, IoSession, ObjectIdentity, ObjectSpec,
+    PhysicalReadResult, ReadBatchStep, ReadTarget,
 };
 use scandal::plan::IoCx;
 use vortex_array::buffer::BufferHandle;
@@ -79,9 +79,10 @@ fn subscription_lifetimes() {
                 let started = Instant::now();
                 for _ in 0..waves {
                     let mut cx = IoCx::new(&scope, &mut session);
-                    let mut batch = Some(cx.submit_fetch((0..width).map(target), Priority::Demand));
+                    let mut batch =
+                        Some(cx.submit_fetch((0..width).map(target), FetchPriority::Normal));
                     let shared = (overlap > 0)
-                        .then(|| cx.submit_fetch((0..overlap).map(target), Priority::Demand));
+                        .then(|| cx.submit_fetch((0..overlap).map(target), FetchPriority::Normal));
                     if mode == Mode::BeforeIssue {
                         drop(batch.take());
                     }
@@ -97,7 +98,10 @@ fn subscription_lifetimes() {
                         };
                         let slot = usize::try_from(offset / 128).expect("slot index");
                         assert_eq!(read.read, target(slot).read);
-                        io.complete(read.id, Ok(ReadResult::new(buffers[slot].clone(), None)));
+                        io.complete(
+                            read.id,
+                            Ok(PhysicalReadResult::new(buffers[slot].clone(), None)),
+                        );
                     }
                     if let Some(mut shared) = shared {
                         verify(shared.poll(), overlap);
@@ -168,7 +172,7 @@ fn measure_dispatch(objects: usize, parked: usize, width: usize, kind: Drain, ro
         ids[..parked]
             .iter()
             .map(|&id| ReadTarget::new(id, ByteRead::range(64, 64))),
-        Priority::Demand,
+        FetchPriority::Normal,
     );
     assert_eq!(io.take_reads(parked, &mut held), parked);
     let publish = |id, session: &mut IoSession| {
@@ -179,7 +183,7 @@ fn measure_dispatch(objects: usize, parked: usize, width: usize, kind: Drain, ro
         };
         IoCx::new(&scope, session).submit_detached(
             ReadTarget::new(id, ByteRead::range(0, len)),
-            Priority::Demand,
+            FetchPriority::Normal,
         )
     };
     let mut batches = ids
@@ -237,7 +241,7 @@ fn measure_dispatch(objects: usize, parked: usize, width: usize, kind: Drain, ro
             for read in reads.drain(..) {
                 let i = index[&read.object];
                 assert!(i >= parked && (kind != Drain::Scoped || i >= objects - width));
-                io.complete(read.id, Ok(ReadResult::new(buffer.clone(), None)));
+                io.complete(read.id, Ok(PhysicalReadResult::new(buffer.clone(), None)));
                 assert!(matches!(batches[i].poll(), ReadBatchStep::Ready(Ok(b)) if b.len()==1));
                 batches[i] = publish(read.object, &mut mine);
             }
@@ -250,7 +254,7 @@ fn measure_dispatch(objects: usize, parked: usize, width: usize, kind: Drain, ro
     assert_eq!(io.in_flight_reads(), parked);
     drop(batches);
     for read in held {
-        io.complete(read.id, Ok(ReadResult::new(buffer.clone(), None)));
+        io.complete(read.id, Ok(PhysicalReadResult::new(buffer.clone(), None)));
     }
     if parked > 0 {
         assert!(matches!(blockers.poll(), ReadBatchStep::Ready(Ok(b)) if b.len()==parked));

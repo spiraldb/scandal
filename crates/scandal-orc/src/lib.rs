@@ -31,7 +31,7 @@ mod tests {
 
     use scandal::compile::{EvidenceEvaluator, ZoneStats};
     use scandal::io::{
-        CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, Priority,
+        CoalesceConfig, FetchPriority, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
         ReadBatchBuilder,
     };
     use scandal::plan::{
@@ -66,7 +66,7 @@ mod tests {
         for r in reqs {
             builder.add_fetch(r.target);
         }
-        let _batch = scope.submit_batch(&mut session, builder, Priority::Pioneer);
+        let _batch = scope.submit_batch(&mut session, builder, FetchPriority::Pioneer);
 
         let mut phys = Vec::new();
         sched.take_reads(16, &mut phys);

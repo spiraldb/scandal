@@ -12,8 +12,8 @@ use std::time::Instant;
 use scandal::Waiter;
 use scandal::budget::{HostMemoryAccountant, SegmentBudget};
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
-    ReadTarget,
+    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec,
+    PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, WorkerStep};
@@ -173,7 +173,7 @@ impl Trial {
             };
             let id = u8::try_from(offset / 2).expect("page id");
             let buffer = BufferHandle::new_host(ByteBuffer::from(vec![id]));
-            io.complete(read.id, Ok(ReadResult::new(buffer, None)));
+            io.complete(read.id, Ok(PhysicalReadResult::new(buffer, None)));
             if i == 0 {
                 first_wakes = live.iter().filter(|(_, w)| w.has_advanced()).count();
                 assert!(first_wakes > 0);

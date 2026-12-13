@@ -52,8 +52,8 @@ use scandal::compile::{
     ScanProgram, ZoneStats,
 };
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
-    PhysicalRead, Priority, ReadResult, ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
+    ObjectSpec, PhysicalRead, PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
@@ -207,7 +207,7 @@ impl LeafNode for MemArrayLeaf {
                         u32::try_from(range.end - range.start).unwrap_or(0),
                     ),
                 ),
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             ));
         }
     }
@@ -367,7 +367,7 @@ fn drive_scan_with_mem_io(scan: &Scan, nworkers: usize) -> VortexResult<(Vec<Arr
             };
             scan.scheduler().complete(
                 pr.id,
-                Ok(ReadResult {
+                Ok(PhysicalReadResult {
                     bytes: BufferHandle::new_host(ByteBuffer::from(Bytes::from(vec![
                         0_u8;
                         byte_len

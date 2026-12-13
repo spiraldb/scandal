@@ -11,7 +11,9 @@ use vortex_buffer::ByteBuffer;
 use crate::io::object::ObjectSpec;
 use crate::io::read_batch::{ReadBatchBuilder, ReadBatchStep};
 use crate::io::scheduler::IoScheduler;
-use crate::io::types::{ByteRead, IoIntent, IoLimits, Priority, ReadResult, ReadTarget};
+use crate::io::types::{
+    ByteRead, FetchPriority, IoIntent, IoLimits, PhysicalReadResult, ReadHint, ReadTarget,
+};
 
 use super::CountWaker;
 
@@ -27,9 +29,9 @@ fn useful_io_follows_live_members_while_credit_follows_acknowledgement() {
         scope.flush(&mut session);
         (scope, session)
     };
-    let fetch = IoIntent::Fetch(Priority::Demand);
+    let fetch = IoIntent::Fetch(FetchPriority::Normal);
     let left = subscribe(0, fetch);
-    let passive = subscribe(16, IoIntent::Announce);
+    let passive = subscribe(16, IoIntent::Hint(ReadHint::Announce));
     let right = subscribe(56, fetch);
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(2, &mut reads), 1);
@@ -47,7 +49,7 @@ fn useful_io_follows_live_members_while_credit_follows_acknowledgement() {
     drop(b);
     assert!(!io.has_live_io());
     drop(passive);
-    let hint = subscribe(0, IoIntent::Prefetch);
+    let hint = subscribe(0, IoIntent::Hint(ReadHint::Prefetch));
     assert!(!io.has_live_io());
     let pending = subscribe(0, fetch);
     assert!(io.has_live_io());
@@ -75,7 +77,7 @@ fn cancelling_a_scan_settles_nested_fetches_before_or_after_flush() {
         let mut session = child.session();
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = builder.submit_into(&mut session, Priority::Demand);
+        let batch = builder.submit_into(&mut session, FetchPriority::Normal);
         if flushed {
             child.flush(&mut session);
         }
@@ -92,7 +94,7 @@ fn cancelling_a_scan_settles_nested_fetches_before_or_after_flush() {
         assert!(matches!(wait.poll(&mut cx), Poll::Ready(Err(_))));
         let late = child.child();
         let mut session = late.session();
-        let _ = session.submit(target, IoIntent::Fetch(Priority::Demand));
+        let _ = session.submit(target, IoIntent::Fetch(FetchPriority::Normal));
         late.flush(&mut session);
         let mut done = Vec::new();
         assert_eq!(session.poll_completions(&mut done), 1);
@@ -109,12 +111,12 @@ fn joining_a_withdrawn_fetch_never_seeds_another_transfer() {
         let page = ReadTarget::new(object, ByteRead::range(0, 64));
         let owner = io.scope();
         let mut active = owner.session();
-        let _ = active.submit(page, IoIntent::Fetch(Priority::Demand));
+        let _ = active.submit(page, IoIntent::Fetch(FetchPriority::Normal));
         owner.flush(&mut active);
         let scan = io.scope();
         if passive {
             let mut session = scan.session();
-            let _ = session.submit(page, IoIntent::Announce);
+            let _ = session.submit(page, IoIntent::Hint(ReadHint::Announce));
             scan.flush(&mut session);
         }
 
@@ -122,7 +124,7 @@ fn joining_a_withdrawn_fetch_never_seeds_another_transfer() {
         let mut session = subscriber.session();
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch_retained(page, true);
-        let batch = builder.submit_into(&mut session, Priority::Prefetch);
+        let batch = builder.submit_into(&mut session, FetchPriority::Normal);
         assert_eq!(io.resource_snapshot().queued_reads, 1);
         owner.clear();
         assert!(
@@ -147,7 +149,7 @@ fn dropping_scope_wakes_owned_batch_before_dispatch() {
         for offset in [0, 64] {
             builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset, 64)));
         }
-        let batch = builder.submit_into(&mut session, Priority::Demand);
+        let batch = builder.submit_into(&mut session, FetchPriority::Normal);
         if flushed {
             scope.flush(&mut session);
         }
@@ -177,13 +179,13 @@ fn release_or_clear_cancels_only_withdrawing_scope_on_shared_read() {
         let sched = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
         let object = sched.register(ObjectSpec::nvme("shared", Some(64)));
         let target = ReadTarget::new(object, ByteRead::range(0, 64));
-        let intent = IoIntent::Fetch(Priority::Demand);
+        let intent = IoIntent::Fetch(FetchPriority::Normal);
         let scope = sched.scope();
         let mut session = scope.session();
         let request = session.submit(target, intent);
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch_retained(target, true);
-        let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
+        let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
         let mut issued = Vec::new();
         assert_eq!(sched.take_reads(1, &mut issued), 1);
         let id = issued[0].id;
@@ -211,7 +213,7 @@ fn release_or_clear_cancels_only_withdrawing_scope_on_shared_read() {
         assert_eq!(other.poll_completions(&mut done), 0);
 
         let bytes = BufferHandle::new_host(ByteBuffer::from(vec![9; 64]));
-        sched.complete(id, Ok(ReadResult::new(bytes, None)));
+        sched.complete(id, Ok(PhysicalReadResult::new(bytes, None)));
         assert_eq!(sched.in_flight_bytes(), 0);
         assert_eq!(session.poll_completions(&mut done), 0);
         done.clear();
@@ -229,7 +231,7 @@ fn release_suffix_after_length_discovery_withdraws_both_representations() {
         let scope = scheduler.scope();
         let mut session = scope.session();
         let target = ReadTarget::new(object, ByteRead::suffix(64));
-        let fetch = IoIntent::Fetch(Priority::Demand);
+        let fetch = IoIntent::Fetch(FetchPriority::Normal);
         let tail = session.submit(target, fetch);
         scope.flush(&mut session);
         let mut reads = Vec::new();
@@ -239,18 +241,21 @@ fn release_suffix_after_length_discovery_withdraws_both_representations() {
         scope.flush(&mut session);
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
         let buffer = BufferHandle::new_host(ByteBuffer::from(vec![1; 64]));
-        scheduler.complete(reads.remove(0).id, Ok(ReadResult::new(buffer, Some(size))));
+        scheduler.complete(
+            reads.remove(0).id,
+            Ok(PhysicalReadResult::new(buffer, Some(size))),
+        );
         let resolved = session.submit(target, fetch);
         scope.flush(&mut session);
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
         assert!(matches!(reads[0].read, ByteRead::Range { .. }));
         session.release(target);
         scope.flush(&mut session);
-        let mut completions = Vec::new();
-        assert_eq!(session.poll_completions(&mut completions), 3);
+        let mut responses = Vec::new();
+        assert_eq!(session.poll_completions(&mut responses), 3);
         for id in [header, tail, resolved] {
             assert!(
-                completions
+                responses
                     .iter()
                     .any(|done| done.request_id == id && done.result.is_ok() == (id == header))
             );
@@ -271,7 +276,7 @@ fn unregistering_the_last_queued_object_wakes_a_parked_driver() {
     let mut session = scope.session();
     let _ = session.submit(
         ReadTarget::new(object, ByteRead::range(0, 64)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     scope.flush(&mut session);
     let waiter = scheduler.driver_waiter();

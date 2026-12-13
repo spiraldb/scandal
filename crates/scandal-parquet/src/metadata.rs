@@ -29,7 +29,7 @@ use vortex_session::VortexSession;
 use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
 use scandal::format::ExpansionRequest;
-use scandal::io::{ByteRead, ObjectId, ObjectIdentity, Priority, ReadTarget};
+use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan};
 
 use super::ParquetFile;
@@ -601,7 +601,7 @@ impl ParquetRangeSlicer {
     pub async fn fetch_ranges(
         object_id: ObjectId,
         ranges: &[Range<u64>],
-        priority: Priority,
+        priority: FetchPriority,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Vec<Bytes>> {
         let targets = Self::build_targets(object_id, ranges)?;
@@ -666,7 +666,10 @@ impl ParquetMetadataLoader {
             .scheduler()
             .recommended_footer_tail_bytes(object_id, None);
         let target = ReadTarget::new(object_id, ByteRead::suffix(tail_len));
-        let handles = io.submit_fetch([target], Priority::Pioneer).wait().await?;
+        let handles = io
+            .submit_fetch([target], FetchPriority::Pioneer)
+            .wait()
+            .await?;
         let file_len = io
             .scheduler()
             .object_len(object_id)
@@ -727,7 +730,7 @@ impl ParquetMetadataLoader {
             let mut bufs = ParquetRangeSlicer::fetch_ranges(
                 self.object_id,
                 std::slice::from_ref(&tail_range),
-                Priority::Pioneer,
+                FetchPriority::Pioneer,
                 io,
             )
             .await?;
@@ -744,7 +747,7 @@ impl ParquetMetadataLoader {
                     let bufs = ParquetRangeSlicer::fetch_ranges(
                         self.object_id,
                         &ranges,
-                        Priority::Pioneer,
+                        FetchPriority::Pioneer,
                         io,
                     )
                     .await?;
@@ -833,7 +836,7 @@ impl ParquetMetadataLoader {
                     let bufs = ParquetRangeSlicer::fetch_ranges(
                         self.object_id,
                         &ranges,
-                        Priority::Pioneer,
+                        FetchPriority::Pioneer,
                         io,
                     )
                     .await?;

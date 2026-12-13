@@ -53,7 +53,7 @@ impl ScanWorker {
                         unreachable!()
                     };
                     let result = result.and_then(|plan| {
-                        if !matches!(step, LazyStep::Expand(_)) {
+                        if !matches!(step, OpenStep::Expand(_)) {
                             subtree
                                 .subtree_context
                                 .row_placement
@@ -72,21 +72,21 @@ impl ScanWorker {
                         Ok(plan)
                     });
                     subtree.plan = match result {
-                        Err(_) if matches!(step, LazyStep::Prefetch) => {
+                        Err(_) if matches!(step, OpenStep::SpeculativeMetadata) => {
                             self.registration.frontier.retry_open(subtree);
                             return Ok(true);
                         }
                         result => result?,
                     };
                     if subtree.plan.is_proven_empty() {
-                        if let LazyStep::Expand(Some(meta)) = step {
+                        if let OpenStep::Expand(Some(meta)) = step {
                             self.maybe_enqueue_empty_result_cache(meta);
                         }
                         self.registration.output.retire_if_placed(
                             subtree.subtree_context.row_placement.delivery_row_range(),
                         );
                     } else {
-                        if let LazyStep::Expand(meta) = step
+                        if let OpenStep::Expand(meta) = step
                             && subtree.plan.cache_identity().is_none()
                         {
                             subtree.cache = meta;

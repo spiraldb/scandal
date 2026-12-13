@@ -30,7 +30,9 @@ use vortex_uuid::initialize as init_uuid;
 mod groups;
 use groups::RowGroups;
 use scandal::compile::CompiledConjunct;
-use scandal::io::{ByteRead, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, ReadResult};
+use scandal::io::{
+    ByteRead, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadResult,
+};
 use scandal::plan::{ColMask, DeleteSource, FieldId, Plan, RowSet};
 
 use crate::bloom::ParquetBloomStore;
@@ -680,7 +682,7 @@ impl ParquetIoPump {
         file_bytes: &Bytes,
         total_len: u64,
         read: &ByteRead,
-    ) -> Result<ReadResult, Arc<VortexError>> {
+    ) -> Result<PhysicalReadResult, Arc<VortexError>> {
         let (start, end, align) = match *read {
             ByteRead::Range {
                 offset,
@@ -702,7 +704,10 @@ impl ParquetIoPump {
         }
         let slice = file_bytes.slice(s..e);
         let bb = ByteBuffer::from(slice).aligned(align);
-        Ok(ReadResult::new(BufferHandle::new_host(bb), Some(total_len)))
+        Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(bb),
+            Some(total_len),
+        ))
     }
 
     /// Executes up to `max_in_flight` queued `PhysicalRead`s concurrently against `store`.
@@ -721,7 +726,7 @@ impl ParquetIoPump {
     async fn exec_store_read(
         store: &Arc<dyn ObjectStore>,
         pr: &PhysicalRead,
-    ) -> Result<ReadResult, Arc<VortexError>> {
+    ) -> Result<PhysicalReadResult, Arc<VortexError>> {
         let path = ObjectPath::parse(pr.identity.location.as_ref())
             .map_err(|e| Arc::new(vortex_err!("{e}")))?;
         match pr.read {
@@ -736,7 +741,7 @@ impl ParquetIoPump {
                     .await
                     .map_err(|e| Arc::new(vortex_err!("{e}")))?;
                 let bb = ByteBuffer::from(bytes).aligned(alignment);
-                Ok(ReadResult::new(BufferHandle::new_host(bb), None))
+                Ok(PhysicalReadResult::new(BufferHandle::new_host(bb), None))
             }
             ByteRead::Suffix { len } => {
                 let meta = store
@@ -750,7 +755,10 @@ impl ParquetIoPump {
                     .await
                     .map_err(|e| Arc::new(vortex_err!("{e}")))?;
                 let bb = ByteBuffer::from(bytes).aligned(pr.read.alignment());
-                Ok(ReadResult::new(BufferHandle::new_host(bb), Some(meta.size)))
+                Ok(PhysicalReadResult::new(
+                    BufferHandle::new_host(bb),
+                    Some(meta.size),
+                ))
             }
         }
     }

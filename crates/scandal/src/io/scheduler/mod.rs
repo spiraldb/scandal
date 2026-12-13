@@ -13,7 +13,7 @@ mod reservation;
 mod seeds;
 mod settlement;
 mod shards;
-pub(super) use settlement::Settlement;
+pub(super) use settlement::PendingNotifications;
 #[cfg(test)]
 mod tests;
 mod withdrawal;
@@ -31,12 +31,12 @@ use crate::budget::SegmentBudget;
 use crate::io::object::{ObjectId, ObjectIdentity, ObjectSpec};
 use crate::io::scope::{IoScope, ScopeId};
 use crate::io::session::{IoSession, SessionId};
-use crate::io::types::{ByteRead, IoLimits, PhysicalRead, PhysicalReadId, ReadResult};
+use crate::io::types::{ByteRead, IoLimits, PhysicalRead, PhysicalReadId, PhysicalReadResult};
 use crate::kernel::ObjectLatencyProfile;
 use crate::sync::{WaitQueue, Waiter};
 
 pub use self::admission::IoResourceSnapshot;
-use self::demand::{Demand, EntryState};
+use self::demand::{DemandEntryState, StripeDemand};
 pub use self::reservation::ReadExpansion;
 use self::reservation::{ReadReservation, ReadSlots};
 use self::shards::ShardIndex;
@@ -54,13 +54,13 @@ pub(super) fn stripe_shift_for_coalesce(max_size: u64) -> u32 {
 
 #[repr(align(128))]
 struct SubShard {
-    demand: Mutex<Demand>,
+    stripe_demand: Mutex<StripeDemand>,
 }
 
 impl SubShard {
     fn new() -> Self {
         Self {
-            demand: Mutex::new(Demand::new()),
+            stripe_demand: Mutex::new(StripeDemand::new()),
         }
     }
 }
@@ -198,10 +198,10 @@ struct PaddedU64(AtomicU64);
 /// Hardened sans-IO `IoScheduler` (`DESIGN.md` §4.1–4.2, `PR #12594`, `R4`, `R12`, `R19`, `S2`, `S9`).
 ///
 /// Zero syscalls, zero `Instant::now()`, zero runtime task spawns:
-/// - **Gap 1 Closed (Detach-on-Retain)**: Slices cut from coalesced buffers into `EntryState::Held`
+/// - **Gap 1 Closed (Detach-on-Retain)**: Slices cut from coalesced buffers into `DemandEntryState::Held`
 ///   copy into standalone allocations whenever `slice_len * 4 < parent_len` (`R4`, `S9`).
-/// - **Gap 2 Closed (Pioneer Priority + `IoLimits`)**: `Demand::seeds` orders by
-///   `(Priority::{Pioneer, Demand, Prefetch}, seq)` and enforces global `IoLimits` + `SegmentBudget` 75% prefetch gate (`R3`, `R19`).
+/// - **Gap 2 Closed (pioneer priority + `IoLimits`)**: `StripeDemand::seeds` orders by
+///   `(DispatchPriority, seq)` and enforces global `IoLimits` + `SegmentBudget` 75% prefetch gate (`R3`, `R19`).
 /// - **Gap 3 Closed (`ReadBatch` $O(1)$ Wake)**: Batched `SessionInbox::deliver_batch` routes directly
 ///   into single-allocation `ReadBatch` slots (`R12`, `S2`).
 pub struct IoScheduler {
@@ -209,9 +209,9 @@ pub struct IoScheduler {
     budget: Option<SegmentBudget>,
     registry: RwLock<Registry>,
     shards: ShardIndex,
-    retained: Arc<reclaim::Retained>,
+    retained_stripes: Arc<reclaim::RetainedStripeIndex>,
     retired_reads: Mutex<HashMap<PhysicalReadId, ReadReservation, FxBuildHasher>>,
-    ready: ready::Ready,
+    ready_stripes: ready::ReadyStripes,
     forming_reads: PaddedUsize,
     in_flight_reads: PaddedUsize,
     pending_fetches: Arc<PaddedUsize>,
@@ -229,7 +229,7 @@ impl fmt::Debug for IoScheduler {
             .field("limits", &self.limits)
             .field("in_flight_reads", &self.in_flight_reads())
             .field("in_flight_bytes", &self.in_flight_bytes())
-            .field("formable_shards", &self.ready.len())
+            .field("formable_shards", &self.ready_stripes.len())
             .finish()
     }
 }
@@ -244,14 +244,14 @@ impl IoScheduler {
     /// Creates a new `IoScheduler` governed by `limits` and optional [`SegmentBudget`].
     #[must_use]
     pub fn new(limits: IoLimits, budget: Option<SegmentBudget>) -> Self {
-        let retained = Arc::new(reclaim::Retained::default());
+        let retained_stripes = Arc::new(reclaim::RetainedStripeIndex::default());
         if let Some(pool) = &budget {
-            pool.register_cache(&retained);
+            pool.register_cache(&retained_stripes);
         }
         Self {
             limits,
             budget,
-            retained,
+            retained_stripes,
             registry: RwLock::new(Registry {
                 by_id: HashMap::with_hasher(FxBuildHasher),
                 by_identity: HashMap::with_hasher(FxBuildHasher),
@@ -259,7 +259,7 @@ impl IoScheduler {
             }),
             shards: ShardIndex::default(),
             retired_reads: Mutex::new(HashMap::with_hasher(FxBuildHasher)),
-            ready: ready::Ready::default(),
+            ready_stripes: ready::ReadyStripes::default(),
             forming_reads: PaddedUsize(AtomicUsize::new(0)),
             in_flight_reads: PaddedUsize(AtomicUsize::new(0)),
             pending_fetches: Arc::new(PaddedUsize(AtomicUsize::new(0))),
@@ -492,7 +492,7 @@ impl IoScheduler {
     }
 
     /// Unregisters an `ObjectId` from the scheduler, releasing any retained `Held` buffers,
-    /// gap slabs and parked fetch waiters. The host must still call [`Self::complete`]
+    /// gap slabs and parked subscribers. The host must still call [`Self::complete`]
     /// for each issued read, including a read whose cancellation it acknowledges.
     pub fn unregister(&self, id: ObjectId) -> bool {
         self.unregister_guarded(id, ())
@@ -518,49 +518,50 @@ impl IoScheduler {
             return false;
         };
 
-        let mut rejected = Settlement::default();
+        let mut rejected = PendingNotifications::default();
         let unreg_err = Arc::new(vortex_err!("ObjectId {:?} unregistered", id));
 
-        // Keep the old slot reachable by completions until every demand lock
+        // Keep the old slot reachable by responses until every demand lock
         // has transferred its charges. Object IDs are never reused. A caller
         // that pinned the slot sees either the live group or a retired demand.
         for (sub_idx, sub) in shard.sub_shards.iter().enumerate() {
-            let mut demand = self.retained.edit(
+            let mut stripe_demand = self.retained_stripes.edit(
                 &shard,
                 sub_idx,
-                sub.demand.lock(),
+                sub.stripe_demand.lock(),
                 &mut rejected.deferred,
                 self.budget(),
             );
-            demand.retired = true;
+            stripe_demand.retired = true;
             // A concurrent completion can already own the physical
-            // group. Its subscribers still leave with this settlement.
-            rejected.driver_changed |= !demand.entries.is_empty() || !demand.gap_slabs.is_empty();
-            demand.retained = 0;
-            let slabs = std::mem::take(&mut demand.gap_slabs);
-            let entries = std::mem::take(&mut demand.entries);
-            demand.wanted_ranges.clear();
-            demand.seeds = Default::default();
+            // group. Its subscribers still leave with these notifications.
+            rejected.driver_changed |=
+                !stripe_demand.entries.is_empty() || !stripe_demand.gap_slabs.is_empty();
+            stripe_demand.retained = 0;
+            let slabs = std::mem::take(&mut stripe_demand.gap_slabs);
+            let entries = std::mem::take(&mut stripe_demand.entries);
+            stripe_demand.wanted_ranges.clear();
+            stripe_demand.seeds = Default::default();
 
-            if !demand.in_flight.is_empty() {
+            if !stripe_demand.in_flight.is_empty() {
                 rejected.orphaned = true;
                 let mut retired = self.retired_reads.lock();
-                for (seq, group) in demand.in_flight.drain() {
+                for (seq, group) in stripe_demand.in_flight.drain() {
                     retired.insert(PhysicalReadId::pack(id, seq), group.reservation);
                 }
             }
-            self.reconcile(&shard, sub_idx, &mut demand);
-            drop(demand);
+            self.reconcile(&shard, sub_idx, &mut stripe_demand);
+            drop(stripe_demand);
             // Cached permits can wake a host that reenters complete(). Settle
             // them only after the ID handoff and outside every demand lock.
             for slab in slabs {
                 rejected.deferred.slab(slab);
             }
             for (_, entry) in entries {
-                if !entry.fetches.is_empty() {
-                    rejected.reject(entry.fetches, Arc::clone(&unreg_err));
+                if !entry.subscribers.is_empty() {
+                    rejected.reject(entry.subscribers, Arc::clone(&unreg_err));
                 }
-                if let EntryState::Held {
+                if let DemandEntryState::Held {
                     buffer, _permit, ..
                 } = entry.state
                 {
@@ -679,18 +680,18 @@ impl IoScheduler {
     pub fn has_pending_io(&self) -> bool {
         self.in_flight_reads.0.load(Ordering::Acquire) > 0
             || self.forming_reads.0.load(Ordering::Acquire) > 0
-            || self.ready.len() > 0
+            || self.ready_stripes.len() > 0
     }
 
     /// Lock-free check for whether new demand seeds are waiting to be formed by `take_reads`.
     #[inline]
     #[must_use]
     pub fn has_formable_io(&self) -> bool {
-        self.ready.len() > 0
+        self.ready_stripes.len() > 0
     }
 
     /// Pricing hint for work that can advance a consumer. Count published
-    /// fetches across queueing, coalescing and retries. Passive
+    /// subscribers across queueing, coalescing and retries. Passive
     /// cache hints and unacknowledged orphan transfers have no waiting consumer.
     pub(crate) fn has_live_io(&self) -> bool {
         self.pending_fetches.0.load(Ordering::Acquire) != 0
@@ -719,7 +720,7 @@ impl IoScheduler {
     /// one-way extent decision, even when the responses race on different stripes.
     /// This does not acknowledge or release the physical read.
     #[must_use]
-    pub fn confirm_cache_extent(&self, read: &PhysicalRead, result: &ReadResult) -> bool {
+    pub fn confirm_cache_extent(&self, read: &PhysicalRead, result: &PhysicalReadResult) -> bool {
         let Some(shard) = self.shard(read.object) else {
             return false;
         };

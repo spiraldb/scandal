@@ -67,7 +67,7 @@ use crate::compile::{
 };
 use crate::host::HostScanTelemetry;
 use crate::io::read_batch::unclaimed::Claim;
-use crate::io::{IoIntent, IoRequest, IoSession, Priority, ReadBatch};
+use crate::io::{FetchPriority, IoIntent, IoRequest, IoSession, ReadBatch, ReadHint};
 use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
@@ -162,9 +162,9 @@ pub(super) struct UnnestElemZonesTaskArgs {
 /// Only an independent open can race other work without binding a query.
 /// A cache entry belongs to a specific expansion, never to an open.
 #[derive(Debug)]
-enum LazyStep {
-    Metadata,
-    Prefetch,
+enum OpenStep {
+    RequiredMetadata,
+    SpeculativeMetadata,
     Expand(Option<super::compute::ResultCacheCandidate>),
 }
 
@@ -178,7 +178,7 @@ enum PendingNodeTask {
     Lazy {
         subtree: PendingSubtree,
         discovery_guard: DiscoveryGuard,
-        step: LazyStep,
+        step: OpenStep,
         task: NodeTask<Arc<Plan>>,
     },
     MorselNested {

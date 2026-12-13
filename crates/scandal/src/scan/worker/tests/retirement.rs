@@ -131,7 +131,7 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
     assert_eq!(scheduler.take_reads(8, &mut reads), 1);
     scheduler.complete(
         reads[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(8)),
             None,
         )),
@@ -169,7 +169,7 @@ impl LazyNode for BusyFile {
         _: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        let mut batch = io.submit_fetch([self.1], Priority::Demand);
+        let mut batch = io.submit_fetch([self.1], FetchPriority::Normal);
         let mut polls = 0;
         Box::pin(std::future::poll_fn(move |cx| {
             polls += 1;
@@ -221,7 +221,7 @@ fn self_waking_file_yields_to_its_io_driver() -> VortexResult<()> {
     assert_eq!(io.take_reads(1, &mut reads), 1);
     io.complete(
         reads[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(4)),
             None,
         )),
@@ -251,7 +251,7 @@ fn self_waking_split_returns_the_observed_epoch_to_the_driver() -> VortexResult<
     assert_eq!(io.take_reads(1, &mut reads), 1);
     io.complete(
         reads[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(4)),
             None,
         )),

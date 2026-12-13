@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
-use super::{LazyStep, PendingNodeTask, ScanWorker, WorkerTask};
+use super::{OpenStep, PendingNodeTask, ScanWorker, WorkerTask};
 use crate::kernel::LateMaterializationMode;
 use crate::scan::scheduling::turn::{
     MIN_PENDING_BYTES, PipelineOccupancy, SchedulingDecision, SchedulingPurpose,
@@ -35,7 +35,7 @@ impl ScanWorker {
                     slot,
                     WorkerTask::PendingNodeTask {
                         pending: PendingNodeTask::Lazy {
-                            step: LazyStep::Metadata | LazyStep::Prefetch,
+                            step: OpenStep::RequiredMetadata | OpenStep::SpeculativeMetadata,
                             ..
                         },
                         ..

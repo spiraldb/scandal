@@ -231,7 +231,7 @@ impl<K: MergeKey> Merge<K> {
         self.open_error.is_none() && self.projection.full
     }
 
-    /// Queues coalesced `Priority::Pioneer` fetches for per-run zone metadata targets before merging begins.
+    /// Queues coalesced `FetchPriority::Pioneer` fetches for per-run zone metadata targets before merging begins.
     /// Once a wave is pending or a cursor has advanced, additional requests are
     /// ignored. Repartitioning then would invalidate the physical cursor positions.
     #[must_use]

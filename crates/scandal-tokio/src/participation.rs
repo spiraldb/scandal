@@ -18,8 +18,8 @@ use scandal::budget::SegmentBudget;
 use crate::{ObjectStoreDriver, ScanArrayStream, SharedIoPump};
 use scandal::host::HostIoDriver;
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalRead, Priority,
-    ReadResult, ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalRead,
+    PhysicalReadResult, ReadHint, ReadTarget,
 };
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::RowIdLeaf;
@@ -55,13 +55,13 @@ impl HostIoDriver for StalledFirstRead {
     fn execute_read<'a>(
         &'a self,
         read: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         Box::pin(async move {
             if read.read == ByteRead::range(0, 64) {
                 self.0.notify_one();
                 return pending().await;
             }
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(0x42, 64)),
                 None,
             ))
@@ -97,10 +97,10 @@ async fn clean_stream_completion_releases_announcements_while_scan_and_participa
     let _future = scan.participate();
     let mut stream = ScanArrayStream::new(Arc::clone(&scan), Arc::clone(&pump), DType::Null);
     let first = ReadTarget::new(object, ByteRead::range(0, 64));
-    scan.announce_reads([IoRequest::new(first, IoIntent::Announce)]);
+    scan.announce_reads([IoRequest::new(first, IoIntent::Hint(ReadHint::Announce))]);
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let _ = session.submit(first, IoIntent::Fetch(Priority::Demand));
+    let _ = session.submit(first, IoIntent::Fetch(FetchPriority::Normal));
     scope.flush(&mut session);
     pump.kick();
     timeout(Duration::from_secs(2), driver.0.notified())
@@ -120,7 +120,7 @@ async fn clean_stream_completion_releases_announcements_while_scan_and_participa
     let mut next = next_scope.session();
     let _ = next.submit(
         ReadTarget::new(object, ByteRead::range(64, 64)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     next_scope.flush(&mut next);
     pump.kick();
@@ -165,20 +165,20 @@ fn last_unstarted_consumer_releases_scan_announcements_without_a_pump() {
 
     scan.announce_reads([IoRequest::new(
         ReadTarget::new(obj, ByteRead::range(0, 4096)),
-        IoIntent::Announce,
+        IoIntent::Hint(ReadHint::Announce),
     )]);
     let announce_scope = sched.scope();
     let mut sess = announce_scope.session();
     let _ = sess.submit(
         ReadTarget::new(obj, ByteRead::range(0, 4096)),
-        IoIntent::Prefetch,
+        IoIntent::Hint(ReadHint::Prefetch),
     );
     announce_scope.flush(&mut sess);
     let mut phys = Vec::new();
     assert_eq!(sched.take_reads(1, &mut phys), 1);
     sched.complete(
         phys[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(0x33, 4096)),
             None,
         )),

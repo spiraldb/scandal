@@ -1,4 +1,4 @@
-//! Worker-local swap-buffer `IoSession` staging submits, withdrawals, and batched completions (`PR #12594`, `R12`).
+//! Worker-local swap-buffer `IoSession` staging submits, withdrawals, and batched responses (`PR #12594`, `R12`).
 
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,9 +12,11 @@ use crate::budget::SegmentBudget;
 use crate::sync::WaitQueue;
 
 use super::read_batch::{BatchSink, BatchSlotId};
-use super::scheduler::{InterestSink, IoScheduler, Settlement};
+use super::scheduler::{InterestSink, IoScheduler, PendingNotifications};
 use super::scope::ScopeId;
-use super::types::{Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, ReadTarget};
+use super::types::{
+    IoIntent, IoRequest, IoRequestId, IoResponse, MemoryPlacement, ReadHint, ReadTarget,
+};
 
 /// Direct target for a `Fetch` request: either a standalone session inbox or a slot in a [`super::ReadBatch`].
 #[derive(Clone, Debug)]
@@ -26,7 +28,7 @@ pub(super) enum CompletionSink {
 /// Only explicit session requests belong to the scope itself. A staged
 /// batch or hint is a weak producer until publication under the stripe lock.
 #[derive(Debug)]
-pub(crate) enum Destination {
+pub(super) enum Destination {
     Session(IoRequestId),
     Batch(BatchSink, BatchSlotId),
     Ahead(InterestSink),
@@ -50,11 +52,42 @@ impl Destination {
     }
 }
 
+/// Sessions and format replays publish through the same batch staging path.
+/// Keep the raw pairs private so only fetches can acquire a batch slot.
+#[derive(Default)]
+pub(super) struct StagedReads(Vec<(IoRequest, Destination)>);
+
+impl StagedReads {
+    pub(super) fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn push_batch(&mut self, req: IoRequest, sink: BatchSink, slot: BatchSlotId) {
+        assert!(
+            req.intent.delivers_completion(),
+            "batch slots require fetches"
+        );
+        self.0.push((req, Destination::Batch(sink, slot)));
+    }
+
+    pub(super) fn drain(&mut self) -> std::vec::Drain<'_, (IoRequest, Destination)> {
+        self.0.drain(..)
+    }
+}
+
 /// Shared completion inbox populated in batched `deliver()` calls by `IoScheduler::complete`.
 pub(crate) struct SessionInbox {
     // Only the session can take the inbox. A producer already detached
     // from the demand table can still race the final withdrawal.
-    arrived: Mutex<Option<Vec<Completion>>>,
+    arrived: Mutex<Option<Vec<IoResponse>>>,
     pub(super) queue: WaitQueue,
 }
 
@@ -76,28 +109,28 @@ impl SessionInbox {
         self.arrived.lock().as_ref().is_none_or(Vec::is_empty)
     }
 
-    fn close(&self, settlement: &mut Settlement) {
+    fn close(&self, notifications: &mut PendingNotifications) {
         let arrived = self.arrived.lock().take();
         if let Some(arrived) = arrived {
-            settlement.discard(arrived);
+            notifications.discard(arrived);
         }
-        settlement.wakes.push(self.queue.clone());
+        notifications.wakes.push(self.queue.clone());
     }
 
     /// Publication and withdrawal have a single order. Both paths return
-    /// discarded grants through the caller's unlocked settlement.
+    /// discarded grants through the caller's unlocked notifications.
     pub(super) fn deliver_batch(
         &self,
-        mut completions: Vec<Completion>,
-        settlement: &mut Settlement,
+        mut responses: Vec<IoResponse>,
+        notifications: &mut PendingNotifications,
     ) {
         let mut inbox = self.arrived.lock();
         if let Some(arrived) = inbox.as_mut() {
-            arrived.append(&mut completions);
-            settlement.wakes.push(self.queue.clone());
+            arrived.append(&mut responses);
+            notifications.wakes.push(self.queue.clone());
         } else {
             drop(inbox);
-            settlement.discard(completions);
+            notifications.discard(responses);
         }
     }
 }
@@ -129,8 +162,8 @@ pub struct IoSession {
     // Only inbox requests belong to this session. A batch can be moved
     // to another worker without transferring the producing session.
     direct: FxHashMap<IoRequestId, (ReadTarget, MemoryPlacement)>,
-    pub(crate) submits: Vec<(IoRequest, Destination)>,
-    pub(super) flushing: Vec<(IoRequest, Destination)>,
+    pub(super) submits: StagedReads,
+    pub(super) flushing: StagedReads,
     pub(crate) releases: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) releasing: Vec<(ReadTarget, MemoryPlacement)>,
     pub(super) active_sessions: Arc<AtomicUsize>,
@@ -143,35 +176,35 @@ impl Drop for IoSession {
             return;
         }
         let io = self.scheduler.upgrade();
-        let mut settlement = Settlement::default();
+        let mut notifications = PendingNotifications::default();
         if !self.direct.is_empty() {
             if let Some(budget) = &self.budget {
-                settlement.protect(budget);
+                notifications.protect(budget);
             }
             if let Some(io) = &io {
                 io.withdraw_inbox(
                     &self.route.inbox,
                     self.direct.values().copied(),
-                    &mut settlement,
+                    &mut notifications,
                 );
             }
-            self.route.inbox.close(&mut settlement);
+            self.route.inbox.close(&mut notifications);
         }
         // Published slots follow the consumer. Only this session can settle
         // batches that never made it to a flush.
         let mut cancelled = None;
-        for (_, sink) in self.submits.drain(..) {
+        for (_, sink) in self.submits.drain() {
             if let Destination::Batch(batch, slot) = sink {
                 let error = cancelled
                     .get_or_insert_with(|| Arc::new(vortex_err!("unpublished batch cancelled")));
-                settlement.queue(
+                notifications.queue(
                     self.route.id,
                     CompletionSink::Batch { batch, slot },
                     Err(Arc::clone(error)),
                 );
             }
         }
-        settlement.finish(io.as_deref());
+        notifications.finish(io.as_deref());
     }
 }
 
@@ -208,8 +241,8 @@ impl IoSession {
             scope_id,
             next_req_seq: 1,
             direct: FxHashMap::default(),
-            submits: Vec::with_capacity(32),
-            flushing: Vec::with_capacity(32),
+            submits: StagedReads(Vec::with_capacity(32)),
+            flushing: StagedReads(Vec::with_capacity(32)),
             releases: Vec::with_capacity(32),
             releasing: Vec::with_capacity(32),
             active_sessions,
@@ -263,13 +296,29 @@ impl IoSession {
         intent: IoIntent,
         placement: MemoryPlacement,
     ) -> IoRequestId {
-        let req = IoRequest::new(target, intent).with_placement(placement);
+        self.stage_direct(IoRequest::new(target, intent).with_placement(placement))
+    }
+
+    /// Preserve placement and shared retention without subscribing for a response.
+    pub(crate) fn announce(&mut self, mut req: IoRequest) {
+        req.intent = IoIntent::Hint(ReadHint::Announce);
+        self.stage_direct(req);
+    }
+
+    fn stage_direct(&mut self, req: IoRequest) -> IoRequestId {
         let request_id = self.next_request_id();
-        if intent.delivers_completion() {
-            self.direct.insert(request_id, (target, placement));
+        if req.intent.delivers_completion() {
+            self.direct
+                .insert(request_id, (req.target, req.placement()));
         }
-        self.submits.push((req, Destination::Session(request_id)));
+        self.submits.0.push((req, Destination::Session(request_id)));
         request_id
+    }
+
+    /// Read-ahead interest belongs only to the continuation.
+    pub(super) fn stage_ahead(&mut self, req: IoRequest, hint: ReadHint, sink: InterestSink) {
+        let hint = IoRequest::new(req.target, IoIntent::Hint(hint)).with_placement(req.placement());
+        self.submits.0.push((hint, Destination::Ahead(sink)));
     }
 
     /// Withdraw published interest in this host target for the whole scope on
@@ -286,9 +335,9 @@ impl IoSession {
         self.releases.push((target, placement));
     }
 
-    /// Drains all arrived completions (both immediate `EntryState::Held` hits from `flush` and
+    /// Drains all arrived responses (both immediate `DemandEntryState::Held` hits from `flush` and
     /// asynchronous physical read deliveries) into `out`.
-    pub fn poll_completions(&mut self, out: &mut Vec<Completion>) -> usize {
+    pub fn poll_completions(&mut self, out: &mut Vec<IoResponse>) -> usize {
         let before = out.len();
         {
             let mut arrived = self.route.inbox.arrived.lock();
@@ -296,8 +345,8 @@ impl IoSession {
                 out.append(arrived);
             }
         }
-        for completion in &out[before..] {
-            self.direct.remove(&completion.request_id);
+        for response in &out[before..] {
+            self.direct.remove(&response.request_id);
         }
         out.len() - before
     }

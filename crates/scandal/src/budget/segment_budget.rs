@@ -24,7 +24,7 @@ pub(crate) use reclaim::Reclaimable;
 use backing::HostPool;
 pub(crate) use backing::{Publication, guard_host, import_host};
 
-use pool::{Claim, Pool};
+use pool::{Pool, ReservationPolicy};
 
 /// Pluggable host memory accounting callback bridging [`SegmentBudget`] Host RAM reservations
 /// (`in_use_bytes` + `SegmentCache` + external `CachedPermit`s) into an embedding engine's
@@ -86,15 +86,16 @@ impl PartialOrd for PioneerKey {
     }
 }
 
-/// Acquisition intent against [`SegmentBudget`].
+/// Only ranked demand can exceed capacity, and only while its key qualifies
+/// under [`SegmentBudget::is_global_pioneer`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BudgetIntent {
-    /// Required demand read by a worker carrying `PioneerKey` (eligible for Global Pioneer overshoot).
-    Demand(PioneerKey),
-    /// Non-pioneer demand read without an active morsel rank.
-    BackgroundDemand,
-    /// Speculative prefetch — strictly declined above 75% budget utilization (`R3`).
-    Prefetch,
+    /// A worker can claim progress credit when its rank qualifies.
+    RankedDemand(PioneerKey),
+    /// Wait for capacity without claiming progress credit.
+    UnrankedDemand,
+    /// Decline immediately when the speculative ceiling would be exceeded.
+    Speculative,
 }
 
 /// Outcome of attempting to acquire raw segment bytes from [`SegmentBudget`].
@@ -282,11 +283,11 @@ impl SegmentBudget {
 }
 
 /// What can be spent to start this physical transfer.
-#[derive(Clone, Copy)]
-pub(crate) enum Transfer {
-    Prefetch,
-    Coalesced,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferPolicy {
     Required,
+    OptionalCoalescing,
+    Speculative,
 }
 
 impl SegmentBudget {
@@ -390,7 +391,7 @@ impl SegmentBudget {
         self.resident_bytes()
     }
 
-    /// Bytes currently retained via external [`CachedPermit`]s (e.g. `IoScheduler` `EntryState::Held`).
+    /// Bytes currently retained via external [`CachedPermit`]s (e.g. `IoScheduler` `DemandEntryState::Held`).
     #[inline]
     #[must_use]
     pub fn external_cached_bytes(&self) -> usize {
@@ -506,7 +507,7 @@ impl SegmentBudget {
         allow_soft_overshoot: bool,
     ) -> VortexResult<bool> {
         self.reserve_demand(bytes, MemoryPlacement::Host, || {
-            allow_soft_overshoot.then_some(Claim::Pioneer)
+            allow_soft_overshoot.then_some(ReservationPolicy::AllowOvershoot)
         })
     }
 
@@ -516,13 +517,15 @@ impl SegmentBudget {
         &self,
         bytes: usize,
         placement: MemoryPlacement,
-        transfer: Transfer,
+        transfer_policy: TransferPolicy,
     ) -> VortexResult<Option<SegmentPermit>> {
         let _callbacks = self.accountant().map(|_| Callbacks::enter());
-        let acquired = match transfer {
-            Transfer::Prefetch => self.try_reserve_prefetch(bytes, placement),
-            Transfer::Coalesced => self.try_reserve_optional_for_dispatch(bytes, placement)?,
-            Transfer::Required => self.try_reserve_for_dispatch(bytes, placement, true)?,
+        let acquired = match transfer_policy {
+            TransferPolicy::Speculative => self.try_reserve_speculative(bytes, placement),
+            TransferPolicy::OptionalCoalescing => {
+                self.try_reserve_optional_for_dispatch(bytes, placement)?
+            }
+            TransferPolicy::Required => self.try_reserve_for_dispatch(bytes, placement, true)?,
         };
         Ok(acquired.then(|| self.permit(bytes, placement)))
     }
@@ -536,7 +539,7 @@ impl SegmentBudget {
         allow_progress: bool,
     ) -> VortexResult<bool> {
         self.reserve_demand(bytes, placement, || {
-            allow_progress.then_some(Claim::Progress)
+            allow_progress.then_some(ReservationPolicy::AllowOneOversize)
         })
     }
 
@@ -547,7 +550,7 @@ impl SegmentBudget {
         bytes: usize,
         placement: MemoryPlacement,
     ) -> VortexResult<bool> {
-        match self.reserve(bytes, placement, Claim::Demand) {
+        match self.reserve(bytes, placement, ReservationPolicy::WithinCapacity) {
             Ok(granted) => Ok(granted),
             Err(denied) => denied.backpressure(),
         }
@@ -555,15 +558,18 @@ impl SegmentBudget {
 
     /// Claim actual transfer bytes under the speculative ceiling. The caller
     /// pairs a successful claim with release_for, just as for demand.
-    fn try_reserve_prefetch(&self, bytes: usize, placement: MemoryPlacement) -> bool {
-        matches!(self.reserve(bytes, placement, Claim::Prefetch), Ok(true))
+    fn try_reserve_speculative(&self, bytes: usize, placement: MemoryPlacement) -> bool {
+        matches!(
+            self.reserve(bytes, placement, ReservationPolicy::SpeculativeCeiling),
+            Ok(true)
+        )
     }
 
     fn reserve(
         &self,
         bytes: usize,
         placement: MemoryPlacement,
-        claim: Claim,
+        policy: ReservationPolicy,
     ) -> Result<bool, Denied> {
         if bytes == 0 {
             return Ok(true);
@@ -571,13 +577,13 @@ impl SegmentBudget {
         match placement {
             MemoryPlacement::Host => self.inner.host.pool.reserve(
                 bytes,
-                claim,
+                policy,
                 self.inner.host.accountant.as_deref(),
                 &self.inner.queue,
             ),
             MemoryPlacement::Device(dev) => {
                 if let Some(device) = self.inner.device_pools.read().get(&dev) {
-                    return device.pool.reserve(bytes, claim, None, &self.inner.queue);
+                    return device.pool.reserve(bytes, policy, None, &self.inner.queue);
                 }
                 self.inner
                     .device_pools
@@ -585,7 +591,7 @@ impl SegmentBudget {
                     .entry(dev)
                     .or_default()
                     .pool
-                    .reserve(bytes, claim, None, &self.inner.queue)
+                    .reserve(bytes, policy, None, &self.inner.queue)
             }
         }
     }
@@ -594,9 +600,10 @@ impl SegmentBudget {
         &self,
         bytes: usize,
         placement: MemoryPlacement,
-        overshoot: impl FnOnce() -> Option<Claim>,
+        overshoot: impl FnOnce() -> Option<ReservationPolicy>,
     ) -> VortexResult<bool> {
-        let mut attempt = self.reserve_required(bytes, placement, Claim::Demand);
+        let mut attempt =
+            self.reserve_required(bytes, placement, ReservationPolicy::WithinCapacity);
         if matches!(attempt, Ok(false))
             && let Some(progress) = overshoot()
         {
@@ -616,7 +623,7 @@ impl SegmentBudget {
 
     /// Bypass soft capacity, evicting auxiliary buffers on hard host pressure.
     fn try_force_reserve_for(&self, bytes: usize, placement: MemoryPlacement) -> VortexResult<()> {
-        match self.reserve_required(bytes, placement, Claim::Pioneer) {
+        match self.reserve_required(bytes, placement, ReservationPolicy::AllowOvershoot) {
             Ok(true) => Ok(()),
             Ok(false) => Err(vortex_err!("segment reservation overflow")),
             Err(denied) => Err(denied.error),
@@ -692,7 +699,7 @@ impl SegmentBudget {
         match self.try_acquire_for_checked(bytes, placement, intent) {
             Ok(outcome) => outcome,
             Err(_) => {
-                if matches!(intent, BudgetIntent::Prefetch) {
+                if matches!(intent, BudgetIntent::Speculative) {
                     BudgetAcquire::Declined
                 } else {
                     BudgetAcquire::Blocked(self.inner.queue.waiter())
@@ -710,8 +717,8 @@ impl SegmentBudget {
         intent: BudgetIntent,
     ) -> VortexResult<BudgetAcquire> {
         let _callbacks = self.accountant().map(|_| Callbacks::enter());
-        if matches!(intent, BudgetIntent::Prefetch) {
-            return Ok(if self.try_reserve_prefetch(bytes, placement) {
+        if matches!(intent, BudgetIntent::Speculative) {
+            return Ok(if self.try_reserve_speculative(bytes, placement) {
                 BudgetAcquire::Granted(self.permit(bytes, placement))
             } else {
                 BudgetAcquire::Declined
@@ -720,7 +727,9 @@ impl SegmentBudget {
         // Subscribe before testing capacity so a concurrent release cannot be missed.
         let waiter = self.inner.queue.waiter();
         if self.reserve_demand(bytes, placement, || match intent {
-            BudgetIntent::Demand(key) if self.is_global_pioneer(key) => Some(Claim::Pioneer),
+            BudgetIntent::RankedDemand(key) if self.is_global_pioneer(key) => {
+                Some(ReservationPolicy::AllowOvershoot)
+            }
             _ => None,
         })? {
             Ok(BudgetAcquire::Granted(self.permit(bytes, placement)))
@@ -753,7 +762,7 @@ impl SegmentBudget {
         Ok(self.permit(bytes, placement))
     }
 
-    /// Account external `cached_bytes` retained outside `SegmentCache` (e.g., `IoScheduler` `EntryState::Held`),
+    /// Account external `cached_bytes` retained outside `SegmentCache` (e.g., `IoScheduler` `DemandEntryState::Held`),
     /// returning `Some(CachedPermit)` if within budget or `None` if full.
     pub fn try_reserve_cached_external(&self, bytes: usize) -> Option<CachedPermit> {
         self.try_reserve_cached_external_for(bytes, MemoryPlacement::Host)
@@ -767,7 +776,9 @@ impl SegmentBudget {
         placement: MemoryPlacement,
     ) -> Option<CachedPermit> {
         let _callbacks = self.accountant().map(|_| Callbacks::enter());
-        let granted = self.reserve(bytes, placement, Claim::Cache).ok()?;
+        let granted = self
+            .reserve(bytes, placement, ReservationPolicy::Resident)
+            .ok()?;
         granted.then(|| CachedPermit {
             inner: Arc::clone(&self.inner),
             bytes,
@@ -928,7 +939,7 @@ impl Drop for SegmentPermit {
     }
 }
 
-/// RAII permit accounting externally held `cached_bytes` (e.g., `IoScheduler` `EntryState::Held`).
+/// RAII permit accounting externally held `cached_bytes` (e.g., `IoScheduler` `DemandEntryState::Held`).
 pub struct CachedPermit {
     inner: Arc<SegmentBudgetInner>,
     bytes: usize,

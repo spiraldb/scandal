@@ -2,7 +2,7 @@
 //! and `ThrottledObjectStore` (`s3_50ms`: 50ms TTFB, 100 MB/s), including:
 //! - Selective `l_shipdate + l_discount` float pruning (`FloatOrder::Ieee754` without `NanCount`),
 //! - ClickBench `LIKE '%vortex%'` (`Plan::Dict` + `memchr::memmem::Finder` + skipped string decode),
-//! - Tier-1.5 `clickbench_10m` (`10,000,000` rows) 1..16T NVMe scaling with `IoIntent::Prefetch`.
+//! - Tier-1.5 `clickbench_10m` (`10,000,000` rows) 1..16T NVMe scaling with `IoIntent::Hint(ReadHint::Prefetch)`.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ use scandal::plan::{
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectIdentity, ObjectSpec, Plan, ReadResult, RowSet,
+    ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
 use scandal_bench::open::open_planned;
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
@@ -1000,8 +1000,8 @@ async fn run_single_scandal_parquet(
     };
     let workers_n = effective_nvme_workers.max(1).min(morsel_cap);
 
-    // Stage `IoIntent::Announce` on S3 (for 1-2 GET cross-morsel coalescing) OR `IoIntent::Prefetch`
-    // on NVMe (so `pread` fills `EntryState::Held` ahead of workers -> ~0% `io_wait_pct`!).
+    // Stage `IoIntent::Hint(ReadHint::Announce)` on S3 (for 1-2 GET cross-morsel coalescing) OR `IoIntent::Hint(ReadHint::Prefetch)`
+    // on NVMe (so `pread` fills `DemandEntryState::Held` ahead of workers -> ~0% `io_wait_pct`!).
     let retain_scope = scheduler.scope();
     let mut retain_sess = retain_scope.session();
     if !is_local {
@@ -1009,7 +1009,7 @@ async fn run_single_scandal_parquet(
         collect_announce_reads(&plan, &program.masks().total_cols, &mut reqs)?;
         if !reqs.is_empty() {
             for r in reqs {
-                let _ = retain_sess.submit(r.target, IoIntent::Announce);
+                let _ = retain_sess.submit(r.target, IoIntent::Hint(ReadHint::Announce));
             }
             retain_scope.flush(&mut retain_sess);
         }
@@ -1025,7 +1025,7 @@ async fn run_single_scandal_parquet(
         collect_announce_reads(&plan, pf_cols, &mut reqs)?;
         if !reqs.is_empty() {
             for r in reqs {
-                let _ = retain_sess.submit(r.target, IoIntent::Prefetch);
+                let _ = retain_sess.submit(r.target, IoIntent::Hint(ReadHint::Prefetch));
             }
             retain_scope.flush(&mut retain_sess);
         }
@@ -1417,7 +1417,7 @@ fn exec_local_pread(
     file: &File,
     file_len: u64,
     read: ByteRead,
-) -> Result<ReadResult, Arc<vortex::error::VortexError>> {
+) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     let (offset, length, align, obj_len) = match read {
         ByteRead::Range {
             offset,
@@ -1437,14 +1437,14 @@ fn exec_local_pread(
     let vec = scandal_bench::runner::pread_exact_uninit(file, length, offset)
         .map_err(|e| Arc::new(vortex::error::vortex_err!("pread error: {e}")))?;
     let bb = vortex::buffer::ByteBuffer::from(vec).aligned(align);
-    Ok(ReadResult::new(BufferHandle::new_host(bb), obj_len))
+    Ok(PhysicalReadResult::new(BufferHandle::new_host(bb), obj_len))
 }
 
 async fn exec_object_store_read(
     store: &Arc<dyn ObjectStore>,
     loc: &ObjPath,
     read: ByteRead,
-) -> Result<ReadResult, Arc<vortex::error::VortexError>> {
+) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     match read {
         ByteRead::Range {
             offset,
@@ -1457,7 +1457,7 @@ async fn exec_object_store_read(
                 .await
                 .map_err(|e| Arc::new(vortex::error::vortex_err!("{e}")))?;
             let bb = vortex::buffer::ByteBuffer::from(bytes).aligned(alignment);
-            Ok(ReadResult::new(BufferHandle::new_host(bb), None))
+            Ok(PhysicalReadResult::new(BufferHandle::new_host(bb), None))
         }
         ByteRead::Suffix { len } => {
             let meta = store
@@ -1470,7 +1470,10 @@ async fn exec_object_store_read(
                 .await
                 .map_err(|e| Arc::new(vortex::error::vortex_err!("{e}")))?;
             let bb = vortex::buffer::ByteBuffer::from(bytes).aligned(read.alignment());
-            Ok(ReadResult::new(BufferHandle::new_host(bb), Some(meta.size)))
+            Ok(PhysicalReadResult::new(
+                BufferHandle::new_host(bb),
+                Some(meta.size),
+            ))
         }
     }
 }

@@ -86,7 +86,7 @@ impl MergePlanIo {
             return Ok(());
         }
         match plan {
-            Plan::Leaf(leaf) => leaf.reads(rows, out),
+            Plan::Leaf(leaf) => leaf.collect_fetches(rows, out),
             Plan::WithFileMetadata { data, .. }
             | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }

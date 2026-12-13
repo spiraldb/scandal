@@ -35,8 +35,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use scandal::compile::{EvidenceEvaluator, ScanProgram};
 use scandal::host::HostScanTelemetry;
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
-    ObjectSpec, Priority, ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
+    ObjectIdentity, ObjectSpec, PhysicalReadResult, ReadTarget,
 };
 use scandal::kernel::{LateMatCostGate, LateMaterializationMode, ObjectLatencyProfile};
 use scandal::operator::scan::ScanRequest;
@@ -143,7 +143,7 @@ impl LeafNode for SyntheticSegmentLeaf {
                 self.obj_id,
                 ByteRead::range(self.byte_range.start, byte_len),
             ),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         ));
     }
 
@@ -273,7 +273,7 @@ fn drive_simulated_scan(
                     let buf = ByteBuffer::zeroed_aligned(len, read.read.alignment());
                     scheduler.complete(
                         read.id,
-                        Ok(ReadResult::new(BufferHandle::new_host(buf), None)),
+                        Ok(PhysicalReadResult::new(BufferHandle::new_host(buf), None)),
                     );
                 }
                 let xfer_ns = if driver.bandwidth_bytes_per_sec == 0 {
@@ -945,7 +945,7 @@ mod tests {
                                 let buf = ByteBuffer::full(0u8, len);
                                 sched.complete(
                                     pr.id,
-                                    Ok(ReadResult::new(BufferHandle::new_host(buf), None)),
+                                    Ok(PhysicalReadResult::new(BufferHandle::new_host(buf), None)),
                                 );
                             }
                         }

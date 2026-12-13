@@ -82,7 +82,7 @@ fn s0_tight_2mib_budget_16_workers_row_ordered_chaos() {
 
                     // Spin-step via epoch-checked Waiter until granted.
                     let permit = loop {
-                        match b.try_acquire(req_bytes, BudgetIntent::Demand(key)) {
+                        match b.try_acquire(req_bytes, BudgetIntent::RankedDemand(key)) {
                             BudgetAcquire::Granted(p) => break p,
                             BudgetAcquire::Blocked(waiter) => {
                                 if !waiter.has_advanced() {
@@ -96,7 +96,7 @@ fn s0_tight_2mib_budget_16_workers_row_ordered_chaos() {
                     // Exercise ListReadState-style depth escalation on Pioneer (depth=1).
                     let elem_key = PioneerKey::new(delivery_row_start, 1, worker_id as u32);
                     let elem_permit = loop {
-                        match b.try_acquire(64 * 1024, BudgetIntent::Demand(elem_key)) {
+                        match b.try_acquire(64 * 1024, BudgetIntent::RankedDemand(elem_key)) {
                             BudgetAcquire::Granted(p) => break p,
                             BudgetAcquire::Blocked(waiter) => {
                                 if !waiter.has_advanced() {

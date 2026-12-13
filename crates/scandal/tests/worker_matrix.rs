@@ -18,8 +18,8 @@ use scandal::format::ExpansionRequest;
 use scandal::format::LayoutDemand;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, Priority, ReadResult,
-    ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec,
+    PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorker, WorkerStep};
@@ -352,7 +352,10 @@ impl LeafNode for DataPage {
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         if !rows.is_empty() {
-            out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
+            out.push(IoRequest::new(
+                self.0,
+                IoIntent::Fetch(FetchPriority::Normal),
+            ));
         }
     }
 
@@ -467,7 +470,7 @@ fn file_permits_follow_pending_data_on_both_hosts() -> VortexResult<()> {
                 let bytes = ByteBuffer::from(vec![value]);
                 scheduler.complete(
                     read.id,
-                    Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),
+                    Ok(PhysicalReadResult::new(BufferHandle::new_host(bytes), None)),
                 );
             };
             finish(1, 1);

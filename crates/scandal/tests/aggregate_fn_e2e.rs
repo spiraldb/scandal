@@ -49,8 +49,8 @@ use vortex_session::registry::CachedId;
 
 use scandal::compile::{ScanProgram, ZoneStats};
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
-    PhysicalRead, Priority, ReadResult, ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
+    ObjectSpec, PhysicalRead, PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, WorkerProgress};
@@ -109,7 +109,7 @@ impl LeafNode for TrackedLeaf {
         self.reads.fetch_add(1, Ordering::Relaxed);
         out.push(IoRequest::new(
             ReadTarget::new(self.object, ByteRead::range(self.offset, 64)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         ));
     }
 
@@ -459,7 +459,7 @@ fn drive_reduction(
             };
             scan.scheduler().complete(
                 pr.id,
-                Ok(ReadResult {
+                Ok(PhysicalReadResult {
                     bytes: BufferHandle::new_host(ByteBuffer::from(Bytes::from(vec![
                         0_u8;
                         byte_len

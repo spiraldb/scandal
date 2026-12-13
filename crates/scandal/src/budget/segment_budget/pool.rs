@@ -14,14 +14,14 @@ const ACCOUNTANT_QUANTUM: usize = 4 * 1024 * 1024;
 const MIN_QUANTUM_CAPACITY: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Claim {
-    Demand,
-    Prefetch,
-    Cache,
+pub(super) enum ReservationPolicy {
+    WithinCapacity,
+    SpeculativeCeiling,
+    Resident,
     /// Allow one transfer past the soft limit when no transfer owns bytes.
-    Progress,
+    AllowOneOversize,
     /// Explicit force or the registered global pioneer.
-    Pioneer,
+    AllowOvershoot,
 }
 
 #[derive(Default)]
@@ -92,12 +92,14 @@ impl Pool {
         self.total() + self.balance.get_mut().spare
     }
 
-    fn limit(&self, claim: Claim, bytes: usize) -> usize {
-        match claim {
-            Claim::Prefetch => self.prefetch_ceiling(),
-            Claim::Pioneer => usize::MAX,
-            Claim::Progress => self.capacity().max(self.cached().saturating_add(bytes)),
-            Claim::Demand | Claim::Cache => self.capacity(),
+    fn limit(&self, policy: ReservationPolicy, bytes: usize) -> usize {
+        match policy {
+            ReservationPolicy::SpeculativeCeiling => self.prefetch_ceiling(),
+            ReservationPolicy::AllowOvershoot => usize::MAX,
+            ReservationPolicy::AllowOneOversize => {
+                self.capacity().max(self.cached().saturating_add(bytes))
+            }
+            ReservationPolicy::WithinCapacity | ReservationPolicy::Resident => self.capacity(),
         }
     }
 
@@ -117,24 +119,27 @@ impl Pool {
     pub(super) fn reserve(
         &self,
         bytes: usize,
-        claim: Claim,
+        policy: ReservationPolicy,
         accountant: Option<&dyn HostMemoryAccountant>,
         queue: &WaitQueue,
     ) -> Result<bool, Denied> {
-        if claim == Claim::Cache && !self.can_cache_segment(bytes) {
+        if policy == ReservationPolicy::Resident && !self.can_cache_segment(bytes) {
             return Ok(false);
         }
         let Some(host) = accountant else {
-            let _guard =
-                matches!(claim, Claim::Cache | Claim::Progress).then(|| self.balance.lock());
-            let cap = self.limit(claim, bytes);
+            let _guard = matches!(
+                policy,
+                ReservationPolicy::Resident | ReservationPolicy::AllowOneOversize
+            )
+            .then(|| self.balance.lock());
+            let cap = self.limit(policy, bytes);
             let granted = self
                 .total
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     used.checked_add(bytes).filter(|&next| next <= cap)
                 })
                 .is_ok();
-            if granted && claim == Claim::Cache {
+            if granted && policy == ReservationPolicy::Resident {
                 self.cached.fetch_add(bytes, Ordering::Release);
             }
             return Ok(granted);
@@ -148,12 +153,12 @@ impl Pool {
                 outstanding: self.active() != 0,
             });
         };
-        if next > self.limit(claim, bytes) {
+        if next > self.limit(policy, bytes) {
             return Ok(false);
         }
         if balance.spare >= bytes {
             balance.spare -= bytes;
-            self.commit(next, bytes, claim);
+            self.commit(next, bytes, policy);
             return Ok(true);
         }
 
@@ -182,10 +187,10 @@ impl Pool {
             Ok(grant) => {
                 balance.spare += grant;
                 if let Some(next) = current.checked_add(bytes)
-                    && next <= self.limit(claim, bytes)
+                    && next <= self.limit(policy, bytes)
                 {
                     balance.spare -= bytes;
-                    self.commit(next, bytes, claim);
+                    self.commit(next, bytes, policy);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -244,9 +249,9 @@ impl Pool {
     }
 
     /// Accounted mutations always hold the spare-credit lock.
-    fn commit(&self, next: usize, bytes: usize, claim: Claim) {
+    fn commit(&self, next: usize, bytes: usize, policy: ReservationPolicy) {
         self.total.store(next, Ordering::Release);
-        if claim == Claim::Cache {
+        if policy == ReservationPolicy::Resident {
             self.cached.fetch_add(bytes, Ordering::Release);
         }
     }

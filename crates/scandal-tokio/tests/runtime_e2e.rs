@@ -2,7 +2,7 @@
 //! 1. Concurrent multi-worker scans sharing one `ScanRuntime` stay strictly under a shared
 //!    `SegmentBudget` + `HostMemoryAccountant` ceiling and return to **exact `0 B`** on completion.
 //! 2. Early stream/worker drop (`LIMIT 10` / abrupt cancellation) with active `Announce`d
-//!    `EntryState::Held` slices and in-flight reads returns `HostMemoryAccountant` to **exact `0 B`**.
+//!    `DemandEntryState::Held` slices and in-flight reads returns `HostMemoryAccountant` to **exact `0 B`**.
 //! 3. `HostMemoryAccountant::try_grow` rejection evicts `SegmentCache` first, backpressures cleanly
 //!    when active permits exist, and surfaces hard OOM errors (`0 B` leaked, zero hang) when `in_use == 0`.
 //! 4. Dropping a `SegmentBudget` with cached segments shrinks `HostMemoryAccountant` to **exact `0 B`**.
@@ -46,9 +46,9 @@ mod runtime_suite {
     use scandal::compile::ScanProgram;
     use scandal::host::HostIoDriver;
     use scandal::io::{
-        ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
-        ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadBatchBuilder, ReadBatchStep,
-        ReadResult, ReadTarget,
+        ByteRead, CoalesceConfig, DispatchPriority, FetchPriority, IoIntent, IoLimits, IoRequest,
+        IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadResult,
+        ReadBatchBuilder, ReadBatchStep, ReadHint, ReadTarget,
     };
     use scandal::operator::scan::{Scan, ScanOrder};
     use scandal::plan::{
@@ -198,7 +198,7 @@ mod runtime_suite {
         fn execute_read<'a>(
             &'a self,
             pr: PhysicalRead,
-        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+        ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
             let yield_polls = self.yield_polls;
             Box::pin(async move {
                 self.physical_reads.fetch_add(1, Ordering::AcqRel);
@@ -228,7 +228,7 @@ mod runtime_suite {
                     }
                 };
                 let aligned = ByteBuffer::from(slice).aligned(pr.read.alignment());
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(aligned),
                     Some(total),
                 ))
@@ -275,7 +275,7 @@ mod runtime_suite {
                     self.object,
                     ByteRead::range_aligned(self.byte_offset, len, Alignment::new(8)),
                 ),
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             ));
         }
 
@@ -573,7 +573,7 @@ mod runtime_suite {
                             obj_id,
                             ByteRead::range_aligned((m as u64) * 8_192, 8_192, Alignment::new(8)),
                         ),
-                        IoIntent::Announce,
+                        IoIntent::Hint(ReadHint::Announce),
                     );
                 }
                 announce_scope.flush(&mut announce_sess);
@@ -654,7 +654,7 @@ mod runtime_suite {
             let key0 = PioneerKey::new(0, 0, 0);
             let _reg0 = budget.register_pioneer(key0);
             let permit_a =
-                match budget.try_acquire_checked(48 * 1024, BudgetIntent::Demand(key0))? {
+                match budget.try_acquire_checked(48 * 1024, BudgetIntent::RankedDemand(key0))? {
                     BudgetAcquire::Granted(p) => p,
                     other => return Err(vortex_err!("expected Granted, got {other:?}")),
                 };
@@ -663,7 +663,7 @@ mod runtime_suite {
             // 3. Request 64 KiB `Demand`: exceeds 128 KiB accountant unless LRU cache evicts!
             //    `SegmentBudget` must evict cached segments (shrinking accountant) and grant cleanly!
             let permit_b =
-                match budget.try_acquire_checked(64 * 1024, BudgetIntent::Demand(key0))? {
+                match budget.try_acquire_checked(64 * 1024, BudgetIntent::RankedDemand(key0))? {
                     BudgetAcquire::Granted(p) => p,
                     other => {
                         return Err(vortex_err!(
@@ -679,7 +679,9 @@ mod runtime_suite {
 
             // 4. With 112 KiB active in permits and 0 B cache left, requesting another 64 KiB
             //    MUST backpressure (`Blocked(waiter)`), NOT fail with OOM!
-            let waiter = match budget.try_acquire_checked(64 * 1024, BudgetIntent::Demand(key0))? {
+            let waiter = match budget
+                .try_acquire_checked(64 * 1024, BudgetIntent::RankedDemand(key0))?
+            {
                 BudgetAcquire::Blocked(w) => w,
                 other => return Err(vortex_err!("expected Blocked backpressure, got {other:?}")),
             };
@@ -696,7 +698,7 @@ mod runtime_suite {
 
             // 5. With `0 B` active (`in_use_bytes == 0`), a single 256 KiB request (> 128 KiB cap)
             //    cannot succeed even as Global Pioneer -> `try_acquire_checked` surfaces `Err` with 0 B leak!
-            let oom_res = budget.try_acquire_checked(256 * 1024, BudgetIntent::Demand(key0));
+            let oom_res = budget.try_acquire_checked(256 * 1024, BudgetIntent::RankedDemand(key0));
             vortex_ensure!(
                 oom_res.is_err(),
                 "expected hard OOM error when single segment exceeds empty accountant"
@@ -763,7 +765,7 @@ mod runtime_suite {
         let mut cx = IoCx::new(&scope, &mut format_session);
         let mut wave = cx.submit_fetch(
             [0, 1, 2].map(|i| ReadTarget::new(obj, ByteRead::range(i * 16 * 1024, 16 * 1024))),
-            Priority::Demand,
+            FetchPriority::Normal,
         );
         let mut phys = Vec::new();
         while phys.len() < 3 {
@@ -775,7 +777,7 @@ mod runtime_suite {
                 assert!(accountant.rejections() > 0);
                 accountant.shrink(16 * 1024);
             }
-            ack.complete(Ok(ReadResult::new(
+            ack.complete(Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(0x33, read.read.len())),
                 None,
             )));
@@ -791,16 +793,16 @@ mod runtime_suite {
         drop(wave);
         assert_eq!(accountant.reserved_bytes(), 0);
 
-        // Part B (#3): Retain 32 KiB backing through `EntryState::Held` (while `in_use == 0`!),
-        // then submit a 24 KiB `Fetch(Demand)` read -> `take_reads` MUST evict `EntryState::Held` instead of OOMing!
+        // Part B (#3): Retain 32 KiB backing through `DemandEntryState::Held` (while `in_use == 0`!),
+        // then submit a 24 KiB `Fetch(Demand)` read -> `take_reads` MUST evict `DemandEntryState::Held` instead of OOMing!
         let hold_scope = sched.scope();
         let mut hold_sess = hold_scope.session();
         let seed = ReadTarget::new(obj, ByteRead::range(64 * 1024, 1024));
         let _ = hold_sess.submit(
             ReadTarget::new(obj, ByteRead::range(65 * 1024, 31 * 1024)),
-            IoIntent::Announce,
+            IoIntent::Hint(ReadHint::Announce),
         );
-        let _ = hold_sess.submit(seed, IoIntent::Prefetch);
+        let _ = hold_sess.submit(seed, IoIntent::Hint(ReadHint::Prefetch));
         hold_scope.flush(&mut hold_sess);
         phys.clear();
         vortex_ensure!(
@@ -809,7 +811,7 @@ mod runtime_suite {
         );
         sched.complete(
             phys[0].id,
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(0x77, phys[0].read.len())),
                 None,
             )),
@@ -826,7 +828,7 @@ mod runtime_suite {
         // Now request 24 KiB while `in_use_bytes == 0` and `Held == 31 KiB` (31 + 24 = 55 KiB > 48 KiB cap!).
         let r_after = sess.submit(
             ReadTarget::new(obj, ByteRead::range(128 * 1024, 24 * 1024)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         scope.flush(&mut sess);
 
@@ -837,7 +839,7 @@ mod runtime_suite {
         );
         sched.complete(
             phys[0].id,
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(0x99, phys[0].read.len())),
                 None,
             )),
@@ -1006,7 +1008,7 @@ mod runtime_suite {
             let scope = io.scope();
             let mut builder = ReadBatchBuilder::default();
             builder.add_fetch(ReadTarget::new(peer, ByteRead::range(0, CAP as u32)));
-            let other = scope.submit_batch(&mut scope.session(), builder, Priority::Demand);
+            let other = scope.submit_batch(&mut scope.session(), builder, FetchPriority::Normal);
             let (read, ack) = io
                 .issue_reads(None, 1)
                 .next()
@@ -1161,7 +1163,7 @@ mod runtime_suite {
         fn execute_read<'a>(
             &'a self,
             read: PhysicalRead,
-        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+        ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
             Box::pin(async move {
                 self.resume.notified().await;
                 self.driver.execute_read(read).await
@@ -1233,7 +1235,7 @@ mod runtime_suite {
             let fetch = |offset| {
                 let mut b = ReadBatchBuilder::default();
                 b.add_fetch(ReadTarget::new(id, ByteRead::range(offset, 8)));
-                scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+                scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal)
             };
             let stale = fetch(0);
             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
@@ -1241,7 +1243,7 @@ mod runtime_suite {
             assert!(futures::poll!(&mut task).is_pending());
             let winner = fetch(8);
             let (_, other) = io.issue_reads(None, 1).next().unwrap();
-            other.complete(Ok(ReadResult::new(
+            other.complete(Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(3, 8)),
                 Some(16),
             )));
@@ -1298,7 +1300,7 @@ mod runtime_suite {
     }
 
     impl FaultyBlock {
-        fn read(&self, request: PhysicalRead) -> SharedVortexResult<ReadResult> {
+        fn read(&self, request: PhysicalRead) -> SharedVortexResult<PhysicalReadResult> {
             let (len, size) = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 assert_eq!(request.read.len(), 8);
                 self.first
@@ -1307,7 +1309,7 @@ mod runtime_suite {
                 assert_eq!(self.accountant.reserved_bytes(), request.read.len());
                 (request.read.len(), 8)
             };
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::from(Bytes::from_owner(CheckedPayload {
                     bytes: vec![17; len],
                     accountant: self.accountant.clone(),
@@ -1324,13 +1326,13 @@ mod runtime_suite {
         fn execute_read_sync(
             &self,
             request: PhysicalRead,
-        ) -> Option<SharedVortexResult<ReadResult>> {
+        ) -> Option<SharedVortexResult<PhysicalReadResult>> {
             self.synchronous.then(|| self.read(request))
         }
         fn execute_read<'a>(
             &'a self,
             request: PhysicalRead,
-        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+        ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
             Box::pin(async move { self.read(request) })
         }
         fn drive_sync(&self, _: &IoScheduler, _: usize) -> usize {
@@ -1363,7 +1365,7 @@ mod runtime_suite {
                     let mut b = ReadBatchBuilder::default();
                     b.add_fetch(ReadTarget::new(id, ByteRead::range(0, 4)));
                     b.add_announce(ReadTarget::new(id, ByteRead::range(4, 4)));
-                    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+                    let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
                     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
                     assert_eq!(read.read.len(), 8);
                     let result = if synchronous {
@@ -1427,7 +1429,7 @@ mod runtime_suite {
                             };
                             b.add_fetch(ReadTarget::new(id, target));
                             let batch =
-                                scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+                                scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
                             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
                             let result = if synchronous {
                                 rt.io_router().execute_read_sync(read).unwrap()
@@ -1497,7 +1499,7 @@ mod runtime_suite {
                 let fetch = |id, read| {
                     let mut b = ReadBatchBuilder::default();
                     b.add_fetch(ReadTarget::new(id, read));
-                    scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+                    scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal)
                 };
                 let original = fetch(file, ByteRead::range(0, 8));
                 let (_, weak) = io.issue_reads(None, 1).next().unwrap();
@@ -1512,12 +1514,18 @@ mod runtime_suite {
                 let late = fetch(file, ByteRead::range_aligned(0, 8, align));
                 let raw = ByteBuffer::copy_from_preferred_aligned([7; 9], align, None)
                     .slice_unaligned(1..);
-                weak.complete(Ok(ReadResult::new(BufferHandle::new_host(raw), None)));
+                weak.complete(Ok(PhysicalReadResult::new(
+                    BufferHandle::new_host(raw),
+                    None,
+                )));
                 assert!(!original.is_ready() && !late.is_ready());
                 let (read, retry) = io.issue_reads(None, 1).next().unwrap();
                 assert_eq!(read.read.alignment(), align);
                 let bytes = ByteBuffer::copy_from_aligned([7; 8], align);
-                retry.complete(Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
+                retry.complete(Ok(PhysicalReadResult::new(
+                    BufferHandle::new_host(bytes),
+                    None,
+                )));
                 for b in [original, late] {
                     let ReadBatchStep::Ready(Ok(out)) = b.poll() else {
                         panic!("missing funded join")
@@ -1571,7 +1579,8 @@ mod runtime_suite {
                 let scope = io.scope();
                 let mut request = ReadBatchBuilder::default();
                 request.add_fetch(ReadTarget::new(id, ByteRead::range(3, 1)));
-                let batch = scope.submit_batch(&mut scope.session(), request, Priority::Demand);
+                let batch =
+                    scope.submit_batch(&mut scope.session(), request, FetchPriority::Normal);
                 let (read, ack) = io.issue_reads(None, 1).next().unwrap();
                 let mut task = rt.io_router().execute_read_with_scheduler(read, Some(io));
                 assert!(futures::poll!(&mut task).is_pending());
@@ -1666,7 +1675,7 @@ mod runtime_suite {
             let scope = rt.scheduler().scope();
             let mut b = ReadBatchBuilder::default();
             b.add_fetch(ReadTarget::new(peer, ByteRead::range(0, CAP as u32)));
-            let wave = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+            let wave = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
             rt.pump().kick();
             let values = tokio::time::timeout(Duration::from_secs(3), wave.wait())
                 .await
@@ -1733,7 +1742,7 @@ mod runtime_suite {
             let alias = (mode >= 3).then(|| {
                 let mut b = ReadBatchBuilder::default();
                 b.add_fetch(ReadTarget::new(obj, read.read));
-                held_scope.submit_batch(&mut held_scope.session(), b, Priority::Demand)
+                held_scope.submit_batch(&mut held_scope.session(), b, FetchPriority::Normal)
             });
             ack.complete(rt.io_router().execute_read_sync(read).unwrap());
             let WorkerStep::Compute(work) = worker.poll()? else {
@@ -1746,7 +1755,7 @@ mod runtime_suite {
             let scope = io.scope();
             let mut b = ReadBatchBuilder::default();
             b.add_fetch(ReadTarget::new(peer, ByteRead::range(0, CAP as u32)));
-            let wave = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+            let wave = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
             assert_eq!(io.issue_reads(None, 1).len(), 0);
             if mode >= 3 {
                 let _registration = rt
@@ -1848,7 +1857,7 @@ mod runtime_suite {
             let scope = io.scope();
             let mut request = ReadBatchBuilder::default();
             request.add_fetch(ReadTarget::new(peer, ByteRead::range(0, CAP as u32)));
-            let batch = scope.submit_batch(&mut scope.session(), request, Priority::Demand);
+            let batch = scope.submit_batch(&mut scope.session(), request, FetchPriority::Normal);
             let wake = rt.budget().waiter();
             assert_eq!(io.issue_reads(None, 1).len(), 0);
             assert!(
@@ -2267,7 +2276,7 @@ mod runtime_suite {
                 object: obj_a,
                 identity: ObjectIdentity::named("s3://bucket/obj_a.bin"),
                 read: ByteRead::range_aligned(0, 4096, Alignment::new(8)),
-                priority: Priority::Demand,
+                priority: DispatchPriority::Demand,
                 placement: scandal::io::MemoryPlacement::Host,
             };
             assert!(
@@ -2309,7 +2318,7 @@ mod runtime_suite {
                 object: obj_eof,
                 identity: eof_identity.clone(),
                 read: ByteRead::range_aligned(0, 192 * 1024, Alignment::new(1)),
-                priority: Priority::Demand,
+                priority: DispatchPriority::Demand,
                 placement: scandal::io::MemoryPlacement::Host,
             };
             let eof_res = runtime
@@ -2516,7 +2525,7 @@ mod runtime_suite {
                     obj_1,
                     ByteRead::range((i * BLOCK_BYTES) as u64, BLOCK_BYTES as u32),
                 );
-                let _ = session.submit(target, IoIntent::Fetch(Priority::Demand));
+                let _ = session.submit(target, IoIntent::Fetch(FetchPriority::Normal));
                 let waiter = scope.inbox_waiter(&mut session);
                 rt_evict.pump().kick();
                 waiter.wait().await;

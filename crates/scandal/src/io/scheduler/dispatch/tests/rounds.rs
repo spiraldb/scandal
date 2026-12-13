@@ -2,8 +2,8 @@
 use crate::budget::{HostMemoryAccountant, SegmentBudget};
 use crate::io::scheduler::tests::Host;
 use crate::io::{
-    ByteRead, DeviceId, IoIntent, IoLimits, IoScheduler, IoScope, MemoryPlacement, ObjectIdentity,
-    ObjectSpec, Priority, ReadBatch, ReadBatchBuilder, ReadTarget,
+    ByteRead, DeviceId, DispatchPriority, FetchPriority, IoIntent, IoLimits, IoScheduler, IoScope,
+    MemoryPlacement, ObjectIdentity, ObjectSpec, ReadBatch, ReadBatchBuilder, ReadHint, ReadTarget,
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ fn replenishing_the_first_stripe_cannot_monopolize_a_shared_object_slot() {
         let scope = io.scope();
         let mut session = scope.session();
         let target = |i: u64| ReadTarget::new(obj, ByteRead::range(i << 22, 32));
-        let intent = IoIntent::Fetch(Priority::Demand);
+        let intent = IoIntent::Fetch(FetchPriority::Normal);
         for i in 0..2 {
             let _ = session.submit(target(i), intent);
         }
@@ -38,7 +38,7 @@ fn replenishing_the_first_stripe_cannot_monopolize_a_shared_object_slot() {
         // attempts it, but it cannot fit beside the outstanding 50 bytes.
         let _ = other.submit(
             ReadTarget::new(obj, ByteRead::range(1024, 60)),
-            IoIntent::Fetch(Priority::Pioneer),
+            IoIntent::Fetch(FetchPriority::Pioneer),
         );
         scope.flush(&mut other);
         for i in 0..6 {
@@ -88,8 +88,8 @@ fn a_waiting_pioneer_does_not_hide_a_smaller_request_in_its_stripe() {
         let mut session = scope.session();
         let first = ReadTarget::new(object, ByteRead::range(0, 60));
         let second = ReadTarget::new(object, ByteRead::range(128, 10));
-        let _ = session.submit(first, IoIntent::Fetch(Priority::Pioneer));
-        let _ = session.submit(second, IoIntent::Fetch(Priority::Demand));
+        let _ = session.submit(first, IoIntent::Fetch(FetchPriority::Pioneer));
+        let _ = session.submit(second, IoIntent::Fetch(FetchPriority::Normal));
         scope.flush(&mut session);
         let mut out = Vec::new();
         let n = if scoped {
@@ -133,7 +133,7 @@ impl Retry {
         let mut b = ReadBatchBuilder::default();
         b.add_fetch(self.target);
         self.scope
-            .submit_batch(&mut self.scope.session(), b, Priority::Demand)
+            .submit_batch(&mut self.scope.session(), b, FetchPriority::Normal)
     }
 }
 impl Wake for Retry {
@@ -154,7 +154,7 @@ fn pricing_a_lone_hint_keeps_drivers_available_until_commit_or_replacement() {
     let scope = io.scope();
     let mut session = scope.session();
     let key = ReadTarget::new(object, ByteRead::range(0, 8));
-    let _ = session.submit(key, IoIntent::Prefetch);
+    let _ = session.submit(key, IoIntent::Hint(ReadHint::Prefetch));
     scope.flush(&mut session);
     let other = io.scope();
     let driver = Arc::clone(&io);
@@ -164,7 +164,10 @@ fn pricing_a_lone_hint_keeps_drivers_available_until_commit_or_replacement() {
         let needed = driver.needs_driver();
         let parked = driver.driver_waiter();
         let mut sibling = other.session();
-        let _ = sibling.submit(key.with_alignment(Alignment::new(8)), IoIntent::Announce);
+        let _ = sibling.submit(
+            key.with_alignment(Alignment::new(8)),
+            IoIntent::Hint(ReadHint::Announce),
+        );
         other.flush(&mut sibling);
         tx.send((needed, parked, other)).unwrap();
     }));
@@ -189,7 +192,7 @@ fn another_driver_can_retire_after_the_last_hint_leaves_the_queue() {
         let mut session = scope.session();
         let _ = session.submit(
             ReadTarget::new(object, ByteRead::range(0, 8)),
-            IoIntent::Prefetch,
+            IoIntent::Hint(ReadHint::Prefetch),
         );
         scope.flush(&mut session);
         let parked = io.driver_waiter();
@@ -206,6 +209,44 @@ fn another_driver_can_retire_after_the_last_hint_leaves_the_queue() {
 }
 
 #[test]
+fn a_join_survives_until_the_last_sponsor_is_denied() {
+    let budget = SegmentBudget::new(1024).with_accountant(Arc::new(Limited::default()));
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+    let key = ReadTarget::new(
+        io.register(ObjectSpec::nvme("shared", None)),
+        ByteRead::range(0, 64),
+    );
+    let scope = io.scope();
+    let joining = scope.subscribing_child();
+    let mut first = scope.session();
+    let mut second = scope.session();
+    let mut join = joining.session();
+    let fetch = IoIntent::Fetch(FetchPriority::Normal);
+    let _ = first.submit(key, fetch);
+    scope.flush(&mut first);
+    let _ = join.submit(key, fetch);
+    joining.flush(&mut join);
+    let _ = second.submit(key, fetch);
+    scope.flush(&mut second);
+
+    let mut done = Vec::new();
+    assert_eq!(io.issue_reads(Some(first.id()), 1).len(), 0);
+    assert_eq!(second.poll_completions(&mut done), 0);
+    assert_eq!(join.poll_completions(&mut done), 0);
+    assert_eq!(first.poll_completions(&mut done), 1);
+    assert!(matches!(&done[0].result, Err(e) if e.to_string().contains("oversize")));
+    done.clear();
+
+    assert_eq!(io.issue_reads(None, 1).len(), 0);
+    assert_eq!(second.poll_completions(&mut done), 1);
+    assert!(matches!(&done[0].result, Err(e) if e.to_string().contains("oversize")));
+    done.clear();
+    assert_eq!(join.poll_completions(&mut done), 1);
+    assert!(matches!(&done[0].result, Err(e) if e.to_string().contains("I/O fetch cancelled")));
+    assert!(!io.has_pending_io());
+}
+
+#[test]
 fn session_pricing_cannot_hide_another_sessions_required_refusal() {
     let host = Arc::new(Limited::default());
     let io = Arc::new(IoScheduler::new(
@@ -218,11 +259,11 @@ fn session_pricing_cannot_hide_another_sessions_required_refusal() {
     );
     let hint = io.scope().speculative_child();
     let mut a = hint.session();
-    let _ = a.submit(key, IoIntent::Fetch(Priority::Demand));
+    let _ = a.submit(key, IoIntent::Fetch(FetchPriority::Normal));
     hint.flush(&mut a);
     let required = io.scope();
     let mut b = required.session();
-    let _ = b.submit(key, IoIntent::Fetch(Priority::Demand));
+    let _ = b.submit(key, IoIntent::Fetch(FetchPriority::Normal));
     required.flush(&mut b);
     let driver = io.driver_waiter();
     assert_eq!(io.issue_reads(Some(a.id()), 1).len(), 0);
@@ -261,7 +302,7 @@ fn callback_created_work_cannot_extend_an_admission_turn() {
         .unwrap();
     let small = target("small", 8);
     let mut session = retry.scope.session();
-    let _ = session.submit(small, IoIntent::Fetch(Priority::Demand));
+    let _ = session.submit(small, IoIntent::Fetch(FetchPriority::Normal));
     retry.scope.flush(&mut session);
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(1, &mut reads), 1);
@@ -297,17 +338,17 @@ fn a_frozen_turn_still_sees_a_sibling_after_priority_changes() {
         ByteRead::range(0, 8),
     );
     let mut b = scope.session();
-    let _ = b.submit(first, IoIntent::Fetch(Priority::Pioneer));
-    let _ = b.submit(second, IoIntent::Fetch(Priority::Demand));
+    let _ = b.submit(first, IoIntent::Fetch(FetchPriority::Pioneer));
+    let _ = b.submit(second, IoIntent::Fetch(FetchPriority::Normal));
     scope.flush(&mut b);
     let mut builder = ReadBatchBuilder::default();
     builder.add_fetch(second);
-    let a = scope.submit_batch(&mut scope.session(), builder, Priority::Pioneer);
+    let a = scope.submit_batch(&mut scope.session(), builder, FetchPriority::Pioneer);
     *host.on_grant.lock() = Some(Box::new(move || drop(a)));
     let mut reads = Vec::new();
     assert_eq!(io.take_reads_for_session(b.id(), 2, &mut reads), 2);
-    assert_eq!(reads[0].priority, Priority::Pioneer);
-    assert_eq!(reads[1].priority, Priority::Demand);
+    assert_eq!(reads[0].priority, DispatchPriority::Pioneer);
+    assert_eq!(reads[1].priority, DispatchPriority::Demand);
     for read in reads {
         io.complete(read.id, Err(Arc::new(vortex_err!("finished"))));
     }
@@ -332,7 +373,7 @@ fn a_memory_wait_does_not_reset_the_byte_window_bypass_limit() {
         for (i, len) in sizes.iter().copied().chain([1; 20]).enumerate() {
             let _ = session.submit_placed(
                 ReadTarget::new(obj, ByteRead::range(i as u64 * 128, len)),
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
                 if len == 100 {
                     MemoryPlacement::Device(DeviceId(2))
                 } else {
@@ -381,7 +422,7 @@ fn pure_memory_pressure_does_not_hide_work_beyond_the_byte_lookahead() {
     for (i, len) in [50; 20].into_iter().chain([1]).enumerate() {
         let _ = session.submit(
             ReadTarget::new(obj, ByteRead::range(i as u64 * 128, len)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
     }
     scope.flush(&mut session);

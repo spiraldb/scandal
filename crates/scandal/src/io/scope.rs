@@ -10,9 +10,11 @@ use vortex_error::VortexResult;
 
 use super::object::{ObjectId, ObjectSpec};
 use super::read_batch::{ReadBatch, ReadBatchBuilder, TaskInputs};
-use super::scheduler::{IoScheduler, Settlement};
+use super::scheduler::{IoScheduler, PendingNotifications};
 use super::session::IoSession;
-use super::types::{ByteRead, MemoryPlacement, Priority};
+use super::types::{
+    ByteRead, DispatchPriority, FetchPriority, IoIntent, MemoryPlacement, ReadHint,
+};
 use crate::sync::Waiter;
 
 /// Registers an object with the host serving a particular execution.
@@ -79,11 +81,16 @@ impl Touched {
         }
     }
 
-    fn withdraw(self, scheduler: &IoScheduler, id: ScopeId, settlement: &mut Settlement) {
+    fn withdraw(
+        self,
+        scheduler: &IoScheduler,
+        id: ScopeId,
+        notifications: &mut PendingNotifications,
+    ) {
         match self {
             Self::Empty => {}
-            Self::One(object, key) => scheduler.drop_scope(id, [object], Some(key), settlement),
-            Self::Objects(objects) => scheduler.drop_scope(id, objects, None, settlement),
+            Self::One(object, key) => scheduler.drop_scope(id, [object], Some(key), notifications),
+            Self::Objects(objects) => scheduler.drop_scope(id, objects, None, notifications),
         }
     }
 }
@@ -97,20 +104,42 @@ struct CancellationGroup {
 
 /// Which fetches a scope may publish when it flushes a session.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FetchAdmission {
+pub(super) enum FetchPolicy {
     Normal,
     Speculative,
     ExistingOnly,
+}
+
+impl FetchPolicy {
+    pub(super) const fn accepts_hints(self) -> bool {
+        !matches!(self, Self::ExistingOnly)
+    }
+
+    /// Lack of a seed does not remove a fetch's subscription.
+    pub(super) const fn dispatch_priority(self, intent: IoIntent) -> Option<DispatchPriority> {
+        match (self, intent) {
+            (Self::ExistingOnly, _) | (_, IoIntent::Hint(ReadHint::Announce)) => None,
+            (_, IoIntent::Hint(ReadHint::Prefetch)) | (Self::Speculative, IoIntent::Fetch(_)) => {
+                Some(DispatchPriority::Speculative)
+            }
+            (Self::Normal, IoIntent::Fetch(FetchPriority::Pioneer)) => {
+                Some(DispatchPriority::Pioneer)
+            }
+            (Self::Normal, IoIntent::Fetch(FetchPriority::Normal)) => {
+                Some(DispatchPriority::Demand)
+            }
+        }
+    }
 }
 
 /// RAII scope tracking every `ObjectId` touched by sessions under a morsel, worker, or scan (`R20`).
 ///
 /// When an `IoScope` drops (e.g., morsel completion, `LIMIT` early stop, or worker cancellation),
 /// it automatically walks only the touched `ObjectShard`s to purge leftover `Announce`, `Prefetch`,
-/// and `EntryState::Held` buffers — preventing leaked pinned memory (`S9`).
+/// and `DemandEntryState::Held` buffers — preventing leaked pinned memory (`S9`).
 pub struct IoScope {
     id: ScopeId,
-    pub(super) admission: FetchAdmission,
+    pub(super) fetch_policy: FetchPolicy,
     scheduler: Arc<IoScheduler>,
     binding: Option<Arc<dyn ObjectBinding>>,
     pub(crate) task_inputs: Option<Arc<TaskInputs>>,
@@ -141,7 +170,7 @@ impl IoScope {
             scheduler,
             binding: None,
             task_inputs: None,
-            admission: FetchAdmission::Normal,
+            fetch_policy: FetchPolicy::Normal,
             touched: Arc::new(Mutex::new(Some(Generation {
                 id,
                 keys: Touched::Empty,
@@ -182,11 +211,11 @@ impl IoScope {
             .chain(children.into_values())
             .filter_map(|touched| touched.lock().take().map(|g| (g.id, g.keys)))
             .collect::<Vec<_>>();
-        let mut settlement = Settlement::default();
+        let mut notifications = PendingNotifications::default();
         for (id, keys) in withdrawals {
-            keys.withdraw(&self.scheduler, id, &mut settlement);
+            keys.withdraw(&self.scheduler, id, &mut notifications);
         }
-        settlement.finish(Some(&self.scheduler));
+        notifications.finish(Some(&self.scheduler));
     }
 
     /// A child clears independently and inherits scan cancellation.
@@ -194,7 +223,7 @@ impl IoScope {
     pub fn child(&self) -> Self {
         let mut child = self.scheduler.scope();
         child.binding.clone_from(&self.binding);
-        child.admission = self.admission;
+        child.fetch_policy = self.fetch_policy;
         child.task_inputs.clone_from(&self.task_inputs);
         if let Some(group) = &self.group {
             child.group = Some(Arc::clone(group));
@@ -211,8 +240,8 @@ impl IoScope {
     /// credit, including direct batch submissions and nested operations.
     pub(crate) fn speculative_child(&self) -> Self {
         let mut child = self.child();
-        if child.admission == FetchAdmission::Normal {
-            child.admission = FetchAdmission::Speculative;
+        if child.fetch_policy == FetchPolicy::Normal {
+            child.fetch_policy = FetchPolicy::Speculative;
         }
         child
     }
@@ -221,7 +250,7 @@ impl IoScope {
     /// interest goes away before flush, fail the slot without seeding I/O.
     pub(crate) fn subscribing_child(&self) -> Self {
         let mut child = self.child();
-        child.admission = FetchAdmission::ExistingOnly;
+        child.fetch_policy = FetchPolicy::ExistingOnly;
         child
     }
 
@@ -258,7 +287,7 @@ impl IoScope {
         &self,
         session: &mut IoSession,
         builder: ReadBatchBuilder,
-        priority: Priority,
+        priority: FetchPriority,
     ) -> ReadBatch {
         let batch = builder.submit_into(session, priority);
         self.flush(session);
@@ -310,7 +339,7 @@ impl IoScope {
         true
     }
 
-    /// Synchronously purges all `Announce`, `Prefetch`, `EntryState::Held`, and gap-slab interests
+    /// Synchronously purges all `Announce`, `Prefetch`, `DemandEntryState::Held`, and gap-slab interests
     /// recorded under this scope and fails outstanding published fetches.
     pub fn clear(&self) {
         let previous = self.rotate();
@@ -331,9 +360,9 @@ impl IoScope {
 
     fn retire(&self, previous: Option<Generation>) {
         if let Some(Generation { id, keys }) = previous {
-            let mut settlement = Settlement::default();
-            keys.withdraw(&self.scheduler, id, &mut settlement);
-            settlement.finish(Some(&self.scheduler));
+            let mut notifications = PendingNotifications::default();
+            keys.withdraw(&self.scheduler, id, &mut notifications);
+            notifications.finish(Some(&self.scheduler));
         }
     }
 }
@@ -353,7 +382,7 @@ impl Drop for IoScope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{ReadBatchStep, ReadResult, ReadTarget};
+    use crate::io::{PhysicalReadResult, ReadBatchStep, ReadTarget};
     use vortex_array::buffer::BufferHandle;
     use vortex_buffer::ByteBuffer;
 
@@ -371,7 +400,7 @@ mod tests {
             let mut submit = || {
                 let mut b = ReadBatchBuilder::default();
                 b.add_fetch(target);
-                child.submit_batch(&mut session, b, Priority::Demand)
+                child.submit_batch(&mut session, b, FetchPriority::Normal)
             };
             let old = submit();
             let flight = issued.then(|| io.issue_reads(None, 1).next().unwrap());
@@ -383,7 +412,7 @@ mod tests {
             assert!(matches!(old.poll(), ReadBatchStep::Ready(Err(_))));
             assert_eq!(fresh.remaining(), 1);
             let (_, ack) = flight.unwrap_or_else(|| io.issue_reads(None, 1).next().unwrap());
-            ack.complete(Ok(ReadResult::new(
+            ack.complete(Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(8, 4)),
                 None,
             )));

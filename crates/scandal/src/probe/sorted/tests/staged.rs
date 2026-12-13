@@ -14,8 +14,8 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
-    Priority, ReadResult, ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
+    ObjectSpec, PhysicalReadResult, ReadHint, ReadTarget,
 };
 use crate::kernel::SortOrder;
 use crate::plan::{
@@ -68,7 +68,10 @@ impl LeafNode for Elements {
     }
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         assert_eq!(rows.to_runs_vec(), RowSet::from_range(4..6).to_runs_vec());
-        out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
+        out.push(IoRequest::new(
+            self.0,
+            IoIntent::Fetch(FetchPriority::Normal),
+        ));
     }
     fn decode(
         &self,
@@ -121,7 +124,7 @@ fn complete(io: &IoScheduler, waiter: &Waiter, offset: u64) {
     assert_eq!(reads[0].read, ByteRead::range(offset, 1));
     io.complete(
         reads[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(1, 1)),
             None,
         )),
@@ -286,8 +289,16 @@ impl LeafNode for Offsets {
         &DType::Primitive(PType::U64, Nullability::NonNullable)
     }
     fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
-        out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
-        for intent in [IoIntent::Announce, IoIntent::Prefetch] {
+        // A passive announcement cannot replace the mapping fetch during deduplication.
+        out.push(IoRequest::new(self.0, IoIntent::Hint(ReadHint::Announce)));
+        out.push(IoRequest::new(
+            self.0,
+            IoIntent::Fetch(FetchPriority::Normal),
+        ));
+        for intent in [
+            IoIntent::Hint(ReadHint::Announce),
+            IoIntent::Hint(ReadHint::Prefetch),
+        ] {
             out.push(IoRequest::new(
                 ReadTarget::new(self.0.object, ByteRead::range(2, 1)),
                 intent,
@@ -396,7 +407,7 @@ fn elements_before_sibling(nested: bool) -> VortexResult<()> {
         .expect("sibling");
     io.complete(
         metadata.id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(1, 1)),
             None,
         )),
@@ -411,7 +422,7 @@ fn elements_before_sibling(nested: bool) -> VortexResult<()> {
     };
     io.complete(
         other.id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(1, 64)),
             None,
         )),

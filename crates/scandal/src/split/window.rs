@@ -523,9 +523,9 @@ impl WindowedPlan {
                     return true;
                 }
                 let mut reqs = Vec::with_capacity(2);
-                leaf.reads(&RowSet::from_range(0..1), &mut reqs);
+                leaf.collect_fetches(&RowSet::from_range(0..1), &mut reqs);
                 if reqs.is_empty() && n > 1 {
-                    leaf.reads(&RowSet::from_range((n - 1)..n), &mut reqs);
+                    leaf.collect_fetches(&RowSet::from_range((n - 1)..n), &mut reqs);
                 }
                 for r in reqs {
                     match *found {
@@ -638,8 +638,8 @@ mod tests {
 
     use crate::compile::{EvidenceEvaluator, ScanProgram};
     use crate::io::{
-        ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
-        Priority, ReadTarget,
+        ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
+        ObjectIdentity, ObjectSpec, ReadTarget,
     };
     use crate::kernel::RowSet;
     use crate::plan::{
@@ -675,7 +675,7 @@ mod tests {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
                     ReadTarget::new(self.object, ByteRead::range(0, 4096)),
-                    IoIntent::Fetch(Priority::Demand),
+                    IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
         }

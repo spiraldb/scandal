@@ -54,9 +54,9 @@ use scandal::plan::{
     gt_eq, lit, lt_eq, root,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectId, ObjectIdentity, ObjectSpec, Plan, Priority, ReadResult, RowSet, SortOrder,
-    ZoneKeySpan,
+    ByteRead, CoalesceConfig, ColMask, FetchPriority, FieldId, IoCx, IoIntent, IoLimits, IoRequest,
+    IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
+    SortOrder, ZoneKeySpan,
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::{RecordBatchStream, SyncPullScanner};
@@ -160,7 +160,10 @@ impl NvmePreadDriver {
         self.bytes.load(Ordering::Acquire)
     }
 
-    fn exec_single(&self, pr: &PhysicalRead) -> vortex::error::SharedVortexResult<ReadResult> {
+    fn exec_single(
+        &self,
+        pr: &PhysicalRead,
+    ) -> vortex::error::SharedVortexResult<PhysicalReadResult> {
         let (file, file_len) = {
             let map = self.files.read();
             let Some((f, fl)) = map.get(&pr.object) else {
@@ -192,7 +195,7 @@ impl NvmePreadDriver {
                 self.gets.fetch_add(1, Ordering::Relaxed);
                 self.bytes
                     .fetch_add(u64::try_from(len).unwrap_or(0), Ordering::Relaxed);
-                Ok(ReadResult::new(BufferHandle::new_host(bb), obj_len))
+                Ok(PhysicalReadResult::new(BufferHandle::new_host(bb), obj_len))
             }
             Err(e) => Err(Arc::new(vortex::error::vortex_err!("pread failed: {e}"))),
         }
@@ -207,14 +210,14 @@ impl HostIoDriver for NvmePreadDriver {
     fn execute_read_sync(
         &self,
         pr: PhysicalRead,
-    ) -> Option<vortex::error::SharedVortexResult<ReadResult>> {
+    ) -> Option<vortex::error::SharedVortexResult<PhysicalReadResult>> {
         Some(self.exec_single(&pr))
     }
 
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, vortex::error::SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, vortex::error::SharedVortexResult<PhysicalReadResult>> {
         let res = self.exec_single(&pr);
         Box::pin(async move { res })
     }
@@ -488,7 +491,7 @@ async fn bench_host_shape_nvme(
         let mut reqs = Vec::new();
         collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
         for r in reqs {
-            let _ = stage_sess.submit(r.target, IoIntent::Prefetch);
+            let _ = stage_sess.submit(r.target, IoIntent::Hint(ReadHint::Prefetch));
         }
         stage_scope.flush(&mut stage_sess);
 
@@ -1052,7 +1055,7 @@ async fn bench_dynamic_filter_case(
             let mut reqs = Vec::new();
             collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
             for r in reqs {
-                let _ = stage_sess.submit(r.target, IoIntent::Announce);
+                let _ = stage_sess.submit(r.target, IoIntent::Hint(ReadHint::Announce));
             }
             stage_scope.flush(&mut stage_sess);
         }
@@ -1476,7 +1479,7 @@ async fn bench_row_limit_case(
             let mut reqs = Vec::new();
             collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
             for r in reqs {
-                let _ = stage_sess.submit(r.target, IoIntent::Announce);
+                let _ = stage_sess.submit(r.target, IoIntent::Hint(ReadHint::Announce));
             }
             stage_scope.flush(&mut stage_sess);
         }
@@ -1634,7 +1637,7 @@ impl LeafNode for OrcStripeStructLeaf {
             if self.block_cache.get(&key).is_none() {
                 out.push(IoRequest::new(
                     self.span_target(s_id, base, elem_sz, &bounds),
-                    IoIntent::Fetch(Priority::Demand),
+                    IoIntent::Fetch(FetchPriority::Normal),
                 ));
             }
         }
@@ -1958,7 +1961,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         {
             let mut b = ReadBatchBuilder::with_capacity(1);
             b.add_fetch(ReadTarget::new(obj_id, ByteRead::Suffix { len: 4_096 }));
-            let batch = scope.submit_batch(&mut sess, b, Priority::Pioneer);
+            let batch = scope.submit_batch(&mut sess, b, FetchPriority::Pioneer);
             wait_read_batch(&batch, &scheduler, host_drv.as_ref()).await?;
         }
 
@@ -1981,7 +1984,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
             for r in reqs {
                 b.add_fetch(r.target);
             }
-            let batch = scope.submit_batch(&mut sess, b, Priority::Pioneer);
+            let batch = scope.submit_batch(&mut sess, b, FetchPriority::Pioneer);
             wait_read_batch(&batch, &scheduler, host_drv.as_ref()).await?;
         } else {
             // Uncoalesced Step A: StripeFooter wave
@@ -1992,7 +1995,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
                     ByteRead::range(d.footer_offset, ORC_STRIPE_FOOTER_BYTES),
                 ));
             }
-            let batch_f = scope.submit_batch(&mut sess, b_foot, Priority::Pioneer);
+            let batch_f = scope.submit_batch(&mut sess, b_foot, FetchPriority::Pioneer);
             wait_read_batch(&batch_f, &scheduler, host_drv.as_ref()).await?;
 
             // Uncoalesced Step B: IndexStreams wave
@@ -2003,7 +2006,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
                     ByteRead::range(d.index_offset, ORC_INDEX_BYTES),
                 ));
             }
-            let batch_i = scope.submit_batch(&mut sess, b_idx, Priority::Pioneer);
+            let batch_i = scope.submit_batch(&mut sess, b_idx, FetchPriority::Pioneer);
             wait_read_batch(&batch_i, &scheduler, host_drv.as_ref()).await?;
         }
 
@@ -2211,7 +2214,7 @@ async fn bench_four_format_unified_stream(
                 dv_id,
                 ByteRead::range(0, u32::try_from(dv_len).unwrap_or(0)),
             ));
-            let dv_batch = scope.submit_batch(&mut s4, dv_b, Priority::Pioneer);
+            let dv_batch = scope.submit_batch(&mut s4, dv_b, FetchPriority::Pioneer);
 
             let vx_format = VortexFormat::new(vx_session.clone());
             let pq_format = ParquetFormat::new(pq_session.clone());
@@ -2330,7 +2333,7 @@ async fn bench_four_format_unified_stream(
             let mut reqs = Vec::new();
             collect_leaf_requests(&unified_root, &ColMask::all(), &mut reqs)?;
             for r in reqs {
-                let _ = stage_sess.submit(r.target, IoIntent::Announce);
+                let _ = stage_sess.submit(r.target, IoIntent::Hint(ReadHint::Announce));
             }
             stage_scope.flush(&mut stage_sess);
         }

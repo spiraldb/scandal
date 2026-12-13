@@ -16,7 +16,7 @@ use scandal::compile::ZoneStats;
 use scandal::format::ExpandedFile;
 use scandal::format::{FileFormat, LayoutRequirements, ZoneGrain};
 use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
+    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
@@ -184,7 +184,7 @@ fn pump(scheduler: &IoScheduler, objects: &mut FxHashMap<ObjectId, (Bytes, usize
                 let at = |pos: u64| usize::try_from(pos).unwrap_or(usize::MAX);
                 let slice = bytes.slice(at(start)..at(end));
                 let buf = ByteBuffer::from(slice).aligned(read.read.alignment());
-                ReadResult::new(BufferHandle::new_host(buf), Some(len))
+                PhysicalReadResult::new(BufferHandle::new_host(buf), Some(len))
             });
         scheduler.complete(read.id, result);
     }

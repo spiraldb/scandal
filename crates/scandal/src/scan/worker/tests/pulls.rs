@@ -105,7 +105,7 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
             ceiling.shrink(4);
             let (read, ack) = io.issue_reads(None, 1).next().expect("resumed input");
             assert_eq!(read.object, target.object);
-            ack.complete(Ok(ReadResult::new(
+            ack.complete(Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::zeroed(4)),
                 None,
             )));
@@ -137,7 +137,10 @@ impl LeafNode for Export {
         4
     }
     fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
-        out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
+        out.push(IoRequest::new(
+            self.0,
+            IoIntent::Fetch(FetchPriority::Normal),
+        ));
     }
     fn decode(&self, _: &RowSet, bufs: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
         let bytes = bufs.get(&self.0).unwrap().as_host().clone();
@@ -175,7 +178,7 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
             .expect("payload staged");
         assert_eq!(read.object, payload.object);
         let complete = || {
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::zeroed(4)),
                 None,
             ))
@@ -231,7 +234,10 @@ impl ZoneSource for ColdZone {
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
         Some(Box::pin(async move {
             self.1.fetch_add(1, Ordering::SeqCst);
-            let bytes = io.submit_fetch([self.0], Priority::Pioneer).wait().await?;
+            let bytes = io
+                .submit_fetch([self.0], FetchPriority::Pioneer)
+                .wait()
+                .await?;
             Ok(Some(if bytes[0].as_host().as_slice()[0] != 0 {
                 Mask::new_true(1)
             } else {
@@ -286,7 +292,7 @@ fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() 
     ceiling.shrink(4);
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.object, target.object);
-    ack.complete(Ok(ReadResult::new(
+    ack.complete(Ok(PhysicalReadResult::new(
         BufferHandle::new_host(ByteBuffer::full(1, 4)),
         None,
     )));
@@ -339,7 +345,7 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
             let ack = ack.or_else(|| resume.then(dispatch));
             if let Some(ack) = ack {
                 assert_eq!(ceiling.0.load(Ordering::SeqCst), 4, "early physical refund");
-                ack.complete(Ok(ReadResult::new(
+                ack.complete(Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::zeroed(4)),
                     None,
                 )));
