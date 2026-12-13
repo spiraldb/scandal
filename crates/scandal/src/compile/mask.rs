@@ -74,20 +74,17 @@ impl QueryMasks {
 
         let (project_cols, agg_cols) = match emit {
             Emit::Project(proj_expr) => {
-                if let Some(explicit) = explicit_project_masks {
-                    Self::merge_masks(&mut union_masks, &mut union_all, explicit);
-                    (
-                        Self::masks_to_col_mask(explicit, root_dt),
-                        ColMask::from_indices(Vec::new()),
-                    )
-                } else {
-                    let p_masks = Self::referenced_field_masks(proj_expr);
-                    Self::merge_masks(&mut union_masks, &mut union_all, &p_masks);
-                    (
-                        Self::masks_to_col_mask(&p_masks, root_dt),
-                        ColMask::from_indices(Vec::new()),
-                    )
-                }
+                // An empty mask names no fields. The projection expression
+                // still determines whether the root or its validity is owed.
+                let masks = match explicit_project_masks {
+                    Some(masks) if !masks.is_empty() => Cow::Borrowed(masks),
+                    _ => Cow::Owned(Self::referenced_field_masks(proj_expr)),
+                };
+                Self::merge_masks(&mut union_masks, &mut union_all, &masks);
+                (
+                    Self::masks_to_col_mask(&masks, root_dt),
+                    ColMask::from_indices(Vec::new()),
+                )
             }
             Emit::Aggregate(requests) => {
                 let a_masks = Self::aggregate_masks(requests);
@@ -652,8 +649,13 @@ impl NodeFolderContext for ReferencedFieldPaths {
                 .as_struct_fields_opt()
                 .ok_or_else(|| vortex_err!("Select child is not a struct"))?;
             let included_fields = selection.normalize_to_included_fields(child_fields.names())?;
-            // Even an empty struct projection inherits its parent's validity.
+            // An empty struct still inherits its parent's validity. Only
+            // a required root can provide it from cardinality alone.
             if included_fields.is_empty() {
+                let parent = &node.children()[0];
+                if parent.is_root() && !parent.dtype().is_nullable() {
+                    return Ok(FoldDownContext::Skip(()));
+                }
                 return Ok(FoldDownContext::Continue(vec![FieldPath::root()]));
             }
 

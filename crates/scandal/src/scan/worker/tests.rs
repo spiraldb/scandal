@@ -5504,6 +5504,58 @@ struct SynthesizingListAndNestedTable {
     nested_arr: ArrayRef,
 }
 
+#[test]
+fn empty_projection_keeps_root_validity_across_physical_layouts() -> VortexResult<()> {
+    let packed = StructArray::try_new(
+        FieldNames::from(["id"]),
+        vec![PrimitiveArray::from_iter([10_i64, 20]).into_array()],
+        2,
+        Validity::from_iter([false, true]),
+    )?
+    .into_array();
+    for plan in [
+        Arc::new(Plan::Nested(Arc::new(FreshNestedNode(packed.clone())))),
+        TrackingLeaf::new(packed.clone()).0,
+    ] {
+        for filter in [Some(eq(lit(1_i32), lit(1_i32)).bind(plan.dtype())?), None] {
+            let bp = Blueprint::compile_masks(plan.dtype(), filter, &[])?;
+            let scan = Scan::open(
+                plan.clone(),
+                ScanSpec::new(Arc::new(bp)),
+                OrderMode::RowOrdered,
+            )?;
+            let mut ctx = ExecutionCtx::new(scan.session().clone());
+            let (mut batches, _) = collect_all_batches(&scan)?;
+            assert_eq!(batches.len(), 1);
+            let st = batches.remove(0).execute::<StructArray>(&mut ctx)?;
+            assert_eq!(st.len(), 2);
+            assert_eq!(st.iter_unmasked_fields().count(), 0);
+            let valid = st.struct_validity().execute_mask(st.len(), &mut ctx)?;
+            assert!(!valid.value(0));
+            assert!(valid.value(1));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_mask_on_a_scalar_is_a_root_projection() -> VortexResult<()> {
+    let (plan, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([17_i64, 23]).into_array());
+    let bp = Blueprint::compile_masks(plan.dtype(), None, &[])?;
+    let scan = Scan::open(plan, ScanSpec::new(Arc::new(bp)), OrderMode::RowOrdered)?;
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    let (mut batches, _) = collect_all_batches(&scan)?;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches
+            .remove(0)
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<i64>(),
+        &[17, 23]
+    );
+    Ok(())
+}
+
 #[derive(Debug)]
 struct FreshNestedNode(ArrayRef);
 
