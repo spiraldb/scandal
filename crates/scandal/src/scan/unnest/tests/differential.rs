@@ -98,13 +98,14 @@ fn input(mapping: ListMapping, elements: Arc<Plan>) -> Arc<Plan> {
 #[test]
 fn parent_contains_preserves_siblings_across_layouts_and_limits() -> VortexResult<()> {
     let parents = vec![
-        Some(vec![4, 5]),
+        Some(vec![4, 2]),
         Some(vec![0, 1]),
         Some(vec![0, 1]),
         Some(vec![1, 1, 2]),
         None,
         Some(vec![]),
     ];
+    // Parent zero matches element 2 but fails contains(1).
     // The deleted parent shares a span with a live parent. The null parent
     // hides a physical match, and a repeated match must be replayed twice.
     let views = input(
@@ -112,11 +113,11 @@ fn parent_contains_preserves_siblings_across_layouts_and_limits() -> VortexResul
             offsets: metadata([4_u32, 0, 0, 1, 1, 0]),
             sizes: metadata([2_u32, 2, 2, 3, 3, 0]),
         },
-        metadata([0_u64, 1, 1, 2, 4, 5]),
+        metadata([0_u64, 1, 1, 2, 4, 2]),
     );
     let offsets = input(
         ListMapping::Offsets(metadata([0_u32, 2, 4, 6, 9, 9, 9])),
-        metadata([4_u64, 5, 0, 1, 0, 1, 1, 1, 2]),
+        metadata([4_u64, 2, 0, 1, 0, 1, 1, 1, 2]),
     );
     for (layout, plan) in [("views", views), ("offsets", offsets)] {
         for selection in [

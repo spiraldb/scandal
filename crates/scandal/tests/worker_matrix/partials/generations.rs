@@ -58,11 +58,20 @@ fn query(cutoff: Arc<Cutoff>) -> VortexResult<ScanSpec> {
 #[test]
 fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
-        for (before, after, replace) in [(1, 1, true), (1, 5, true), (1, 5, false), (5, 5, false)] {
+        for (before, after, replace) in [
+            (1, 1, true),
+            (1, 5, true),
+            (1, 5, false),
+            (5, 5, false),
+            (1, 7, true),
+            (1, 7, false),
+        ] {
             let cutoff = Arc::new(Cutoff(AtomicU64::new(before)));
-            let opens = Arc::new(AtomicUsize::new(0));
+            let opens = [0, 0].map(|n| Arc::new(AtomicUsize::new(n)));
+            let counts = || opens.each_ref().map(|n| n.load(Ordering::Relaxed));
+            let mut first_file = None;
             let scan = Scan::builder(
-                two_files(&opens),
+                two_files(opens.each_ref()),
                 query(Arc::clone(&cutoff))?,
                 OrderMode::Unordered,
             )?
@@ -71,7 +80,7 @@ fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
             let mut batches = Vec::new();
             let mut producer = scan.worker();
             if before == 1 {
-                loop {
+                for _ in 0..128 {
                     match producer.step()? {
                         Progress::Batch(batch) => {
                             batches.push(batch);
@@ -81,10 +90,16 @@ fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
                         _ => vortex_bail!("expected first resident partial"),
                     }
                 }
+                assert_eq!(batches.len(), 1, "resident partial did not make progress");
+                let file = match counts() {
+                    [1, 0] => 0,
+                    [0, 1] => 1,
+                    other => vortex_bail!("expected one open file, observed {other:?}"),
+                };
+                first_file = Some(file);
                 let first = merge(&scan, &batches, 2)?;
                 assert_eq!(first[0], Scalar::from(2_u64));
-                assert_eq!(first[1].as_primitive().as_::<u64>(), Some(3));
-                assert_eq!(opens.load(Ordering::Relaxed), 1);
+                assert_eq!(first[1].as_primitive().as_::<u64>(), Some(3 + 6 * file));
                 assert_eq!(scan.admission().active_file_count, 1);
                 cutoff.0.store(after, Ordering::Release);
                 if replace {
@@ -94,7 +109,7 @@ fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
                 }
             }
             batches.extend(host.drive(std::iter::once((producer, Rendezvous::Solo))));
-            assert_eq!(opens.load(Ordering::Relaxed), 2);
+            assert_eq!(counts(), [1, 1]);
             assert_eq!(scan.admission().active_file_count, 0);
             assert!(!scan.has_unclaimed_work());
 
@@ -102,7 +117,12 @@ fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
             let mut expected = Vec::new();
             let mut digits = output[2].as_primitive().as_::<u64>().expect("fingerprint");
             for id in 1..=6 {
-                let selected = id >= if id <= 3 { before } else { after };
+                let selected = id
+                    >= if first_file == Some((id - 1) / 3) {
+                        before
+                    } else {
+                        after
+                    };
                 if selected {
                     expected.push(id);
                 }

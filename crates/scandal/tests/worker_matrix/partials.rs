@@ -282,10 +282,11 @@ fn fixed_struct_state_can_answer_more_rows_than_the_window() -> VortexResult<()>
     Ok(())
 }
 
-fn two_files(opens: &Arc<AtomicUsize>) -> Arc<Plan> {
+fn two_files(opens: [&Arc<AtomicUsize>; 2]) -> Arc<Plan> {
     let files = [1, 4]
         .into_iter()
-        .map(|base| {
+        .zip(opens)
+        .map(|(base, opens)| {
             Arc::new(Plan::Lazy(Arc::new(WindowedFile {
                 opens: Arc::clone(opens),
                 base,
@@ -300,7 +301,7 @@ fn two_files(opens: &Arc<AtomicUsize>) -> Arc<Plan> {
 fn suspended_partial_holds_the_file_grant_until_the_last_window() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
         let opens = Arc::new(AtomicUsize::new(0));
-        let plan = two_files(&opens);
+        let plan = two_files([&opens, &opens]);
         let scan = Scan::builder(plan, measures(&ID), OrderMode::Unordered)?
             .with_options(
                 ScanOptions::new()
