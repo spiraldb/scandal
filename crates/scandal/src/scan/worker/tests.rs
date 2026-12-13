@@ -5505,6 +5505,29 @@ struct SynthesizingListAndNestedTable {
 }
 
 #[test]
+fn empty_root_selection_in_filter_still_evaluates_on_a_struct() -> VortexResult<()> {
+    let packed = StructArray::try_new(
+        FieldNames::from(["id"]),
+        vec![PrimitiveArray::from_iter([11_i64, 22]).into_array()],
+        2,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let (plan, _, _, _) = TrackingLeaf::new(packed);
+    let empty = crate::plan::select(FieldNames::empty(), root());
+    let filter = crate::plan::is_not_null(empty.clone()).bind(plan.dtype())?;
+    let bp = Blueprint::compile_project(Some(filter), empty.bind(plan.dtype())?);
+    let scan = Scan::open(plan, ScanSpec::new(Arc::new(bp)), OrderMode::RowOrdered)?;
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    let (mut batches, _) = collect_all_batches(&scan)?;
+    assert_eq!(batches.len(), 1);
+    let st = batches.remove(0).execute::<StructArray>(&mut ctx)?;
+    assert_eq!(st.len(), 2);
+    assert_eq!(st.iter_unmasked_fields().count(), 0);
+    Ok(())
+}
+
+#[test]
 fn empty_projection_keeps_root_validity_across_physical_layouts() -> VortexResult<()> {
     let packed = StructArray::try_new(
         FieldNames::from(["id"]),

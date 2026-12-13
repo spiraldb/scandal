@@ -76,8 +76,20 @@ impl QueryMasks {
             Emit::Project(proj_expr) => {
                 // An empty mask names no fields. The projection expression
                 // still determines whether the root or its validity is owed.
+                // Only the final projection can synthesize an empty required
+                // struct. A nested Select still expects its typed input.
                 let masks = match explicit_project_masks {
                     Some(masks) if !masks.is_empty() => Cow::Borrowed(masks),
+                    _ if proj_expr.as_opt::<Select>().is_some()
+                        && proj_expr.child(0).is_root()
+                        && !proj_expr.child(0).dtype().is_nullable()
+                        && proj_expr
+                            .dtype()
+                            .as_struct_fields_opt()
+                            .is_some_and(|sf| sf.nfields() == 0) =>
+                    {
+                        Cow::Borrowed(&[][..])
+                    }
                     _ => Cow::Owned(Self::referenced_field_masks(proj_expr)),
                 };
                 Self::merge_masks(&mut union_masks, &mut union_all, &masks);
@@ -649,13 +661,8 @@ impl NodeFolderContext for ReferencedFieldPaths {
                 .as_struct_fields_opt()
                 .ok_or_else(|| vortex_err!("Select child is not a struct"))?;
             let included_fields = selection.normalize_to_included_fields(child_fields.names())?;
-            // An empty struct still inherits its parent's validity. Only
-            // a required root can provide it from cardinality alone.
+            // Even an empty struct projection inherits its parent's validity.
             if included_fields.is_empty() {
-                let parent = &node.children()[0];
-                if parent.is_root() && !parent.dtype().is_nullable() {
-                    return Ok(FoldDownContext::Skip(()));
-                }
                 return Ok(FoldDownContext::Continue(vec![FieldPath::root()]));
             }
 
