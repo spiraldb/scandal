@@ -9,7 +9,7 @@ use vortex_error::VortexResult;
 
 use super::{ComputeOutcome, ComputeTask, Computed, LeaseBindings, ReadyCompute};
 use crate::scan::agg::{AggregateBatch, PartialCursor, PartialWindow, ScanAggState};
-use crate::scan::frontier::LazyScoutPermit;
+use crate::scan::frontier::FilePermit;
 
 pub(in crate::scan) struct PartialWork {
     pub(super) bindings: Arc<LeaseBindings>,
@@ -19,7 +19,7 @@ pub(in crate::scan) struct PartialWork {
     // throughout the cursor's lifetime, so estimate once before slicing.
     pub(super) input_bytes: usize,
     state: ScanAggState,
-    grant: Option<LazyScoutPermit>,
+    file_permit: Option<Arc<FilePermit>>,
 }
 
 impl ReadyCompute {
@@ -28,7 +28,7 @@ impl ReadyCompute {
         bindings: Arc<LeaseBindings>,
         window: Arc<PartialWindow>,
         batch: AggregateBatch,
-        grant: Option<LazyScoutPermit>,
+        file_permit: Option<Arc<FilePermit>>,
     ) -> VortexResult<(Self, usize)> {
         let input_bytes = match &batch {
             AggregateBatch::Dense(array) => array.nbytes(),
@@ -46,7 +46,7 @@ impl ReadyCompute {
                 cursor: PartialCursor::new(batch),
                 input_bytes,
                 state,
-                grant,
+                file_permit,
             }),
         ))
     }
@@ -77,13 +77,13 @@ impl PartialWork {
             ctx,
         )?;
         let batch = self.window.flush(&mut self.state)?;
-        let (grant, next) = if more {
+        let (file_permit, next) = if more {
             (None, Some(ReadyCompute::resume(row_start, self)))
         } else {
-            (self.grant, None)
+            (self.file_permit, None)
         };
         Ok(Computed {
-            grant,
+            file_permit,
             outcome: Box::new(ComputeOutcome::Partial { batch, next }),
         })
     }

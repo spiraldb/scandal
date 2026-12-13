@@ -110,7 +110,7 @@ fn a_new_root_rechecks_both_the_extent_and_the_value_domain() -> VortexResult<()
         other.bind_reduction(&plan);
         assert_eq!(other.can_reorder_slot(0), plan.has_exact_row_count());
         assert!(!other.can_reorder_slot(1));
-        assert!(other.needs_sequential_fold());
+        assert!(other.requires_ordered_reduction());
     }
     assert!(request.can_reorder_all());
     let original = spec.into_request(crate::compile::EvidenceEvaluator::default_session());

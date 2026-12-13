@@ -393,7 +393,7 @@ fn a_full_quantum_of_handoffs_keeps_the_claimed_input_runnable() -> VortexResult
     let mut owner = scan.worker();
     let mut producers = Vec::new();
     for _ in 0..4 {
-        owner.advance_regions(&mut 1)?;
+        owner.advance_subtrees(&mut 1)?;
         if owner.flush_io_if_dirty() {
             break;
         }
@@ -402,7 +402,7 @@ fn a_full_quantum_of_handoffs_keeps_the_claimed_input_runnable() -> VortexResult
     for _ in 0..PLANNING_QUANTUM {
         let mut peer = scan.worker();
         for _ in 0..4 {
-            peer.advance_regions(&mut 1)?;
+            peer.advance_subtrees(&mut 1)?;
             if peer.dependencies().ready_compute_count != 0 {
                 break;
             }

@@ -628,7 +628,7 @@ impl IoBlockingLazy {
 }
 
 #[test]
-fn idle_worker_blocks_on_frontier_waiter_until_lazy_scout_expands_or_cancels() -> VortexResult<()> {
+fn idle_worker_waits_for_metadata_open_or_cancellation() -> VortexResult<()> {
     let st_dt = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -663,7 +663,7 @@ fn idle_worker_blocks_on_frontier_waiter_until_lazy_scout_expands_or_cancels() -
     let mut w0 = scan.worker();
     let mut w1 = scan.worker();
 
-    // Worker 0 claims the lazy scout and blocks on I/O.
+    // Worker 0 claims the pending subtree and blocks on I/O.
     assert!(matches!(w0.step()?, Progress::Blocked(_)));
 
     // Worker 1 sees an empty frontier with active_scouts == 1 and MUST block on Frontier's
@@ -710,7 +710,7 @@ fn idle_worker_blocks_on_frontier_waiter_until_lazy_scout_expands_or_cancels() -
     drop(a);
     assert!(
         w.has_advanced(),
-        "dropping a worker mid-scout must wake peers"
+        "dropping a worker during a metadata open must wake peers"
     );
     let Progress::Blocked(wait) = b.step()? else {
         panic!("the pending footer must survive worker retirement");
@@ -5965,7 +5965,7 @@ fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance(
     });
 
     // Dynamic filter starts unrestricted (`mode = 0 -> lit(true)` at `dyn_gen == 0`), so outer
-    // `Scout` expands `Plan::Indexed -> Plan::RowSequence` with 0 zones pruned initially!
+    // The worker expands `Plan::Indexed -> Plan::RowSequence` with 0 zones pruned initially!
     let source = Arc::new(EvolvingDynamicSource {
         generation: AtomicU64::new(0),
         mode: Mutex::new(0),

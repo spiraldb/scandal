@@ -115,7 +115,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     let price = |read, exact, expr: &BoundExpression| {
         worker.opportunity(
             &plan([read; 2], exact),
-            &RegionContext::default(),
+            &SubtreeContext::default(),
             &live,
             FilterInput::Root(expr, &ColMask::all()),
         )
@@ -129,10 +129,10 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     assert!(price(read, true, &filter).complete_input);
 
     let mut nested = lease([read; 2], true);
-    nested.lease_evidence.resources.speculative = Some(Arc::new((None, scheduler.scope())));
+    nested.subtree_context.resources.speculative = Some(Arc::new((None, scheduler.scope())));
     let occupied = worker.opportunity(
         &nested.plan,
-        &nested.lease_evidence,
+        &nested.subtree_context,
         &live,
         FilterInput::Root(&filter, &ColMask::all()),
     );
@@ -146,7 +146,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     for pair in [[wide, read], [read, wide]] {
         let mut offer = worker.opportunity(
             &plan(pair, true),
-            &RegionContext::default(),
+            &SubtreeContext::default(),
             &live,
             FilterInput::Root(&filter, &ColMask::all()),
         );

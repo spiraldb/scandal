@@ -34,14 +34,14 @@ impl ReductionOutput {
 type CacheWrite = Option<(PendingResultCacheMeta, u64)>;
 
 impl Worker {
-    // Sequential prefixes move exclusively through FoldOwner. Independent
+    // Sequential prefixes move exclusively through OrderedReductionOwner. Independent
     // contributions travel with the same handoff as unfinished operations.
     pub(super) fn retire_partial(&mut self) -> Option<ScanAggState> {
-        match self.fold_turn {
-            FoldTurn::Independent {
+        match self.reduction_phase {
+            WorkerReductionPhase::Independent {
                 contributed: true, ..
             }
-            | FoldTurn::Finished { contributed: true }
+            | WorkerReductionPhase::Finished { contributed: true }
                 if self.reduction.window().is_none() =>
             {
                 Some(std::mem::take(&mut self.agg_state))
@@ -52,7 +52,7 @@ impl Worker {
 
     pub(super) fn resume_partial(&mut self, mut partial: ScanAggState) -> VortexResult<()> {
         self.agg_state.merge_from(&mut partial)?;
-        self.fold_turn.contributed();
+        self.reduction_phase.contributed();
         Ok(())
     }
 
@@ -78,7 +78,7 @@ impl Worker {
         } else {
             fold(&mut self.agg_state, &mut self.exec_ctx)?;
         }
-        self.fold_turn.contributed();
+        self.reduction_phase.contributed();
         match &mut self.reduction {
             ReductionOutput::Positioned(scratch) => {
                 self.agg_state.merge_selectors_at(scratch, position)?;

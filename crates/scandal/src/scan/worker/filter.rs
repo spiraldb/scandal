@@ -56,9 +56,9 @@ impl Worker {
 
         // Pass 1: evaluate all in-memory zone maps synchronously (0 I/O, 0 task allocs).
         for &c_idx in &order {
-            FieldDemand::promote_partial(&mut state.satisfaction, c_idx, &active_rows);
+            FieldDemand::promote_partial(&mut state.conjunct_satisfaction, c_idx, &active_rows);
             if state
-                .satisfaction
+                .conjunct_satisfaction
                 .get(c_idx)
                 .is_some_and(ConjunctSatisfaction::is_all)
             {
@@ -134,9 +134,9 @@ impl Worker {
 
         while step < order.len() {
             let c_idx = order[step];
-            FieldDemand::promote_partial(&mut state.satisfaction, c_idx, &active_rows);
+            FieldDemand::promote_partial(&mut state.conjunct_satisfaction, c_idx, &active_rows);
             if state
-                .satisfaction
+                .conjunct_satisfaction
                 .get(c_idx)
                 .is_some_and(ConjunctSatisfaction::is_all)
             {
@@ -248,7 +248,7 @@ impl Worker {
 
             if let Some((node, predicate)) = nested_filter {
                 let eval_rows = state
-                    .satisfaction
+                    .conjunct_satisfaction
                     .get(c_idx)
                     .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
                 let is_partial = eval_rows.len() < active_rows.len();
@@ -295,7 +295,7 @@ impl Worker {
                             self.prune_lease(state);
                             return Ok(());
                         }
-                        if self.revalidate_satisfaction(&mut state.satisfaction) {
+                        if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                             state.lease.live_rows = active_rows;
                             return self.rerun_invalidated_dynamic_filter(state, bufs);
                         }
@@ -336,7 +336,7 @@ impl Worker {
                         return Ok(());
                     }
                     if state
-                        .satisfaction
+                        .conjunct_satisfaction
                         .get(c_idx)
                         .is_some_and(ConjunctSatisfaction::is_all)
                     {
@@ -346,11 +346,11 @@ impl Worker {
                 }
 
                 let eval_rows = state
-                    .satisfaction
+                    .conjunct_satisfaction
                     .get(c_idx)
                     .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
                 if eval_rows.is_empty() {
-                    if let Some(slot) = state.satisfaction.get_mut(c_idx) {
+                    if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
                         *slot = ConjunctSatisfaction::All;
                     }
                     step += 1;
@@ -544,7 +544,7 @@ impl Worker {
                                 .filter_cols
                                 .contains_in_dtype(*id, root_dtype);
                             next_referenced
-                                && state.satisfaction.get(next_c).is_none_or(|s| {
+                                && state.conjunct_satisfaction.get(next_c).is_none_or(|s| {
                                     !s.unsatisfied_rows(&active_rows)
                                         .difference(&eval_rows)
                                         .is_empty()
@@ -805,7 +805,10 @@ impl Worker {
         let in_decode = col_mask_contains_path(&decode_cols, &target_path, root_dtype);
         let still_needed = in_decode
             || order[step + 1..].iter().any(|&next_c| {
-                state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
+                state
+                    .conjunct_satisfaction
+                    .get(next_c)
+                    .is_none_or(|s| !s.is_all())
                     && col_mask_contains_path(
                         &bp.conjuncts[next_c].filter_cols,
                         &target_path,
@@ -825,7 +828,7 @@ impl Worker {
                     1_000_000,
                 );
             }
-            if let Some(slot) = state.satisfaction.get_mut(c_idx) {
+            if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
                 *slot = ConjunctSatisfaction::satisfied_for(is_dyn.then_some(cached.dyn_gen));
             }
             return self.advance_filter_step(state, order, step + 1, active_rows, bufs);
@@ -984,9 +987,9 @@ impl Worker {
         }
         let mut observed_ppms: SmallVec<[Option<u64>; 8]> = SmallVec::new();
         for &c_idx in order.get(step..).unwrap_or(&[]) {
-            FieldDemand::promote_partial(&mut state.satisfaction, c_idx, active_rows);
+            FieldDemand::promote_partial(&mut state.conjunct_satisfaction, c_idx, active_rows);
             if state
-                .satisfaction
+                .conjunct_satisfaction
                 .get(c_idx)
                 .is_some_and(ConjunctSatisfaction::is_all)
             {
@@ -1038,7 +1041,7 @@ impl Worker {
         }
         for &next_c in order.get((step + 1)..).unwrap_or(&[]) {
             if state
-                .satisfaction
+                .conjunct_satisfaction
                 .get(next_c)
                 .is_some_and(ConjunctSatisfaction::is_all)
             {
@@ -1075,7 +1078,7 @@ impl Worker {
         }
         for &next_c in order.get((step + 1)..).unwrap_or(&[]) {
             if state
-                .satisfaction
+                .conjunct_satisfaction
                 .get(next_c)
                 .is_some_and(ConjunctSatisfaction::is_all)
             {

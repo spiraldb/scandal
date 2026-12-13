@@ -6,37 +6,37 @@ use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_err};
 
-use super::RegionContext;
+use super::SubtreeContext;
 use crate::plan::{EvidenceSource, Plan, RowSequence, RowSet, RowSpan, ZoneBounds};
 use crate::scan::PriorityOrder;
 use crate::scan::driver::Rank;
 
 #[derive(Clone, Debug)]
-pub(super) enum Visits {
-    Children(RowSequence),
+pub(super) enum RunSource {
+    Partitions(RowSequence),
     /// Only a terminal plan can be revisited by span. Never duplicate
     /// discovery, deletion, or index evaluation at each zone boundary.
-    Spans {
+    ZoneSpans {
         owner: Arc<Plan>,
         bounds: ZoneBounds,
     },
 }
 
-impl Visits {
+impl RunSource {
     pub(super) fn partition_span(&self, i: usize) -> VortexResult<RowSpan> {
         match self {
-            Self::Children(seq) => seq.partition_span(i),
-            Self::Spans { bounds, .. } => bounds
+            Self::Partitions(seq) => seq.partition_span(i),
+            Self::ZoneSpans { bounds, .. } => bounds
                 .range(i)
                 .map(RowSpan::new)
-                .ok_or_else(|| vortex_err!("No row span for visit {i}")),
+                .ok_or_else(|| vortex_err!("No row span for ordinal {i}")),
         }
     }
 
     pub(super) fn locate(&self, row: u64) -> VortexResult<(usize, RowSpan)> {
         match self {
-            Self::Children(seq) => seq.locate(row),
-            Self::Spans { bounds, .. } => {
+            Self::Partitions(seq) => seq.locate(row),
+            Self::ZoneSpans { bounds, .. } => {
                 let index = bounds
                     .overlapping(row..row.saturating_add(1))
                     .next()
@@ -48,15 +48,15 @@ impl Visits {
 
     pub(super) fn scheduling_range(&self, i: usize) -> Range<u64> {
         match self {
-            Self::Children(seq) => seq.scheduling_range(i),
-            Self::Spans { bounds, .. } => bounds.range(i).unwrap_or_default(),
+            Self::Partitions(seq) => seq.scheduling_range(i),
+            Self::ZoneSpans { bounds, .. } => bounds.range(i).unwrap_or_default(),
         }
     }
 
     pub(super) fn children(&self) -> Option<&RowSequence> {
         match self {
-            Self::Children(seq) => Some(seq),
-            Self::Spans { .. } => None,
+            Self::Partitions(seq) => Some(seq),
+            Self::ZoneSpans { .. } => None,
         }
     }
 }
@@ -69,7 +69,7 @@ pub(super) struct ZoneHints {
     pub(super) outer: Option<Arc<ZoneHints>>,
 }
 
-impl RegionContext {
+impl SubtreeContext {
     /// Hints flow through transparent wrappers in the same domain. A
     /// physical cursor consumes them once, before rebasing its children.
     pub(crate) fn offer_order(
@@ -99,16 +99,16 @@ impl ZoneHints {
     pub(super) fn order(
         &self,
         order: &PriorityOrder,
-        visits: &Visits,
+        source: &RunSource,
         selected: Option<&RowSet>,
         indices: &[usize],
     ) -> Option<Vec<usize>> {
-        // Bound both axes. A single visit can cover millions of zones.
+        // Bound both axes. A single subtree can cover millions of zones.
         // Count a shared boundary zone once even across sparse children.
         let mut zones = Vec::with_capacity(indices.len());
         let mut spans = Vec::with_capacity(indices.len());
         for &i in indices {
-            let rows = visits.scheduling_range(i);
+            let rows = source.scheduling_range(i);
             let overlap = self.bounds.overlapping(rows.clone());
             let mut start = zones.len();
             if overlap.len() <= (2 * PriorityOrder::WINDOW - start) {

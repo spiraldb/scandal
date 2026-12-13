@@ -609,7 +609,7 @@ fn checked_sum_inherits_one_grant_through_nested_files() -> VortexResult<()> {
             }
         }
     }
-    panic!("nested checked sum stalled with a single file grant")
+    panic!("nested checked sum stalled with a single file permit")
 }
 
 #[test]

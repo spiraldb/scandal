@@ -51,7 +51,7 @@ impl FieldDemand {
     /// Look ahead only to measures still owed by this region. Rebuild the
     /// union from surviving expressions so shared inputs remain available.
     pub(in crate::scan) fn payload<'a>(bp: &'a Blueprint, lease: &Lease) -> Cow<'a, ColMask> {
-        Self::payload_for(bp, lease.plan.dtype(), &lease.lease_evidence.aggregates)
+        Self::payload_for(bp, lease.plan.dtype(), &lease.subtree_context.aggregates)
     }
 
     pub(super) fn payload_for<'a>(
@@ -261,14 +261,14 @@ mod tests {
                     remaining.push(request.clone());
                 } else {
                     lease
-                        .lease_evidence
+                        .subtree_context
                         .aggregates
                         .consume_whole(slot, requests.len());
                 }
             }
             let expected = Blueprint::compile_aggregates(Some(predicate.clone()), remaining);
             let view =
-                planner.lazy_scan_query(&dtype, &[], false, &lease.lease_evidence.aggregates);
+                planner.lazy_scan_query(&dtype, &[], false, &lease.subtree_context.aggregates);
             assert_eq!(view.aggregates(), expected.aggregates());
             assert_eq!(
                 view.field_masks(),
@@ -288,7 +288,7 @@ mod tests {
                 &dtype,
                 &[ConjunctSatisfaction::All],
                 false,
-                &lease.lease_evidence.aggregates,
+                &lease.subtree_context.aggregates,
             );
             let c = proven.narrow_struct_field("c", &DType::Bool(Nullability::NonNullable));
             assert_eq!(c.aggregate_slot(0), (covered & 4 == 0).then_some(2));

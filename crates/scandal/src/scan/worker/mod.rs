@@ -92,8 +92,8 @@ use super::compute::{
 };
 use super::driver::{OutputControl, PriorityOrder, Progress, Registration, Work};
 use super::frontier::{
-    DiscoveryHold, FoldTurn, PartitionRun, RegionContext, RetainedEvidence, SatisfactionVec,
-    Selection, Visit,
+    DiscoveryGuard, PartitionRun, PendingSubtree, SatisfactionVec, SubtreeContext,
+    SubtreeSelection, WorkerReductionPhase, ZoneRecheck,
 };
 use super::steal::StealableSlot;
 
@@ -134,9 +134,9 @@ struct PreFilterEvidenceTask {
 )]
 enum PendingEvidence {
     Index {
-        visit: Visit,
+        subtree: PendingSubtree,
         index: evidence::IndexScope,
-        hold: DiscoveryHold,
+        discovery_guard: DiscoveryGuard,
         task: evidence::EvidenceTask,
     },
     /// Resume at the same filter step after one path probe or a coalesced
@@ -170,13 +170,13 @@ enum LazyStep {
 #[derive(Debug)]
 enum PendingNode {
     Delete {
-        visit: Visit,
-        hold: DiscoveryHold,
+        subtree: PendingSubtree,
+        discovery_guard: DiscoveryGuard,
         task: NodeTask<RowSet>,
     },
     Lazy {
-        visit: Visit,
-        hold: DiscoveryHold,
+        subtree: PendingSubtree,
+        discovery_guard: DiscoveryGuard,
         step: LazyStep,
         task: NodeTask<Arc<Plan>>,
     },
@@ -391,7 +391,7 @@ pub struct Worker {
     obligation: Obligation,
     stats: WorkerStats,
     issuer: Issuer,
-    fold_turn: FoldTurn,
+    reduction_phase: WorkerReductionPhase,
     reduction: ReductionOutput,
     agg_state: ScanAggState,
     exec_ctx: ExecutionCtx,
@@ -441,12 +441,12 @@ impl Worker {
                 None
             },
             issuer: Issuer::new(work),
-            fold_turn: if planner.ordered_reduction {
-                FoldTurn::AwaitOwner
+            reduction_phase: if planner.ordered_reduction {
+                WorkerReductionPhase::AwaitOwner
             } else if blueprint.is_aggregate() {
-                FoldTurn::Independent { contributed: false }
+                WorkerReductionPhase::Independent { contributed: false }
             } else {
-                FoldTurn::Bypass
+                WorkerReductionPhase::Bypass
             },
             planner,
             io_session,
@@ -500,7 +500,7 @@ impl Worker {
             {
                 match b.value() {
                     Some(true) => {
-                        if let Some(slot) = state.satisfaction.get_mut(c_idx)
+                        if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx)
                             && !slot.is_all()
                         {
                             *slot = ConjunctSatisfaction::AllAtGen(cached.dyn_gen);
@@ -664,7 +664,7 @@ impl Worker {
         if self.reduction.window().is_some() {
             vortex_error::vortex_bail!("streamed partials are collected through output batches");
         }
-        self.fold_turn.collect()?;
+        self.reduction_phase.collect()?;
         Ok(std::mem::take(&mut self.agg_state))
     }
 
@@ -851,10 +851,10 @@ impl Worker {
         let mut pulling = false;
         let mut step = if !self.shared.needs_input() {
             None
-        } else if self.fold_turn == FoldTurn::Driving && self.issuer.pending() {
+        } else if self.reduction_phase == WorkerReductionPhase::Driving && self.issuer.pending() {
             self.wait_for_compute()
         } else if let Some(step) = self
-            .fold_turn
+            .reduction_phase
             .before_poll(&self.shared.frontier, &mut self.agg_state)
         {
             match step {
@@ -871,7 +871,7 @@ impl Worker {
                 if self.issuer.pending() {
                     step = self.wait_for_compute();
                 } else {
-                    self.fold_turn.finish(&self.shared.frontier);
+                    self.reduction_phase.finish(&self.shared.frontier);
                 }
             }
             step
@@ -1108,7 +1108,7 @@ impl Worker {
             self.slots.iter().any(PipelineSlot::is_pending) || self.shared.deque.flags().2;
         if !has_pending && !self.has_ready_unlock() {
             let mut fuel = dispatch::PLANNING_QUANTUM;
-            let _ = self.advance_regions(&mut fuel)?;
+            let _ = self.advance_subtrees(&mut fuel)?;
         }
         let _ = self.flush_io_if_dirty();
         Ok(())
@@ -1304,7 +1304,7 @@ impl Worker {
             //    overlap) and flush ONCE so `IoScheduler` coalesces the entire wave.
             //    Publish resolved demand promptly whenever `io_dirty` is set, coalescing
             //    what is already available without waiting for unrelated `UnlockIo` compute.
-            let admitted = self.advance_regions(&mut fuel)?;
+            let admitted = self.advance_subtrees(&mut fuel)?;
             let flushed = self.flush_io_if_dirty();
             if self.scheduling.stopped == Some(super::AdmissionStop::PublishReads) {
                 return Ok(None);
@@ -1433,7 +1433,7 @@ impl Worker {
                 if let Some((meta, matched_rows)) = kv_filter_bitmap {
                     self.maybe_enqueue_filter_bitmap_write(meta, matched_rows);
                 }
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     state.lease.live_rows = active_rows;
                     self.rerun_invalidated_dynamic_filter(state, &bufs)?;
                 } else {
@@ -1454,7 +1454,7 @@ impl Worker {
                 cached,
                 bufs,
             } => {
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     state.lease.live_rows = active_rows;
                     self.rerun_invalidated_dynamic_filter(state, &bufs)?;
                 } else {
@@ -1479,7 +1479,7 @@ impl Worker {
                 target,
                 bufs,
             } => {
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     self.rerun_invalidated_dynamic_filter(state, &bufs)?;
                 } else {
                     self.start_unnest_offsets_phase(state, *target, &bufs)?;
@@ -1491,7 +1491,7 @@ impl Worker {
                 input,
                 bufs,
             } => {
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     self.rerun_invalidated_dynamic_filter(state, &bufs)?;
                 } else {
                     self.project_columns(state, input, &bufs, true)?;
@@ -1569,7 +1569,7 @@ impl Worker {
                             Arc::clone(&self.shared.bindings),
                             Arc::clone(window),
                             agg_arr,
-                            result.grant,
+                            result.file_permit,
                         )?;
                         self.slots
                             .push(PipelineSlot::ReadyCompute { work, est_bytes });
@@ -1964,7 +1964,7 @@ impl Worker {
         // predicate cannot change only the tail of that selection.
         let inner = match work.inner {
             ComputeTask::Lease(inner)
-                if self.has_stale_dynamic_satisfaction(&inner.state.satisfaction) =>
+                if self.has_stale_dynamic_satisfaction(&inner.state.conjunct_satisfaction) =>
             {
                 inner
             }
@@ -1985,7 +1985,7 @@ impl Worker {
             }
             _ => {}
         }
-        self.revalidate_satisfaction(&mut state.satisfaction);
+        self.revalidate_satisfaction(&mut state.conjunct_satisfaction);
         self.rerun_invalidated_dynamic_filter(state, &bufs)?;
         Ok(None)
     }
@@ -2002,11 +2002,11 @@ impl Worker {
             state.lease.live_rows =
                 resume.remaining(&state.lease.live_rows, self.shared.output.is_reverse_rows());
         }
-        let global_range = state.lease.lease_evidence.placement.physical();
+        let physical_row_range = state.lease.subtree_context.row_placement.physical();
         if !self.prune_live_rows_with_retained_evidence(
-            &global_range,
+            &physical_row_range,
             &mut state.lease.live_rows,
-            &mut state.lease.lease_evidence,
+            &mut state.lease.subtree_context,
         )? {
             self.prune_lease(state);
             return Ok(());
@@ -2033,7 +2033,7 @@ impl Worker {
                 active_rows,
             } => {
                 let mut state = state;
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     state.lease.live_rows = active_rows;
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
@@ -2051,7 +2051,7 @@ impl Worker {
                 share_id,
             } => {
                 let mut state = state;
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     state.lease.live_rows = active_rows;
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
@@ -2082,7 +2082,7 @@ impl Worker {
                 kv_store_meta,
             } => {
                 let mut state = state;
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     state.lease.live_rows = active_rows;
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
@@ -2113,14 +2113,14 @@ impl Worker {
                 key_dtype,
             } => {
                 let mut state = state;
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
                 self.finish_distinct_dict_values_io(state, values_plan, key_dtype, &bufs)
             }
             LeasePhase::UnnestOffsets { target } => {
                 let mut state = state;
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
                 self.finish_unnest_offsets_io(state, target, bufs)
@@ -2132,7 +2132,7 @@ impl Worker {
                 elem_rows,
             } => {
                 let mut state = state;
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
                 self.finish_unnest_elem_filter_io(
@@ -2146,14 +2146,14 @@ impl Worker {
             }
             LeasePhase::UnnestProject { target, final_plan } => {
                 let mut state = state;
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
                 self.finish_unnest_project_io(state, target, final_plan, &bufs, false)
             }
             LeasePhase::Project(input) => {
                 let mut state = state;
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     return self.rerun_invalidated_dynamic_filter(state, &bufs);
                 }
                 self.project_columns(state, input, &bufs, false)
@@ -2215,7 +2215,7 @@ impl Drop for Worker {
         }
         drop(publication);
         self.release_all_slots();
-        self.fold_turn
+        self.reduction_phase
             .retire(&self.shared.frontier, &mut self.agg_state);
     }
 }

@@ -1,4 +1,4 @@
-//! Scope the value of waiting for information to the next physical visit.
+//! Scope the value of waiting for information to the next pending subtree.
 //! No frontier locks, resource probes, or claims here.
 
 use super::Planner;
@@ -15,18 +15,18 @@ pub(in crate::scan) enum Feedback {
     Revisit,
 }
 
-/// What the next visit can do before returning to admission. A local
+/// What the next subtree can do before returning to admission. A local
 /// partition and a queued continuation with the same obligation should
 /// have the same opportunities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::scan) enum RegionStep {
+pub(in crate::scan) enum SubtreeStep {
     Rows,
     Recheck,
     Expand,
     RetryOpen,
 }
 
-impl RegionStep {
+impl SubtreeStep {
     pub fn for_plan(plan: &Plan, evidence: bool) -> Self {
         match plan {
             Plan::Lazy(_) => Self::Expand,
@@ -38,17 +38,17 @@ impl RegionStep {
 }
 
 impl Feedback {
-    pub fn can_skip(self, step: RegionStep) -> bool {
+    pub fn can_skip(self, step: SubtreeStep) -> bool {
         match self {
             Self::None => false,
-            Self::Predicate => step != RegionStep::Rows,
+            Self::Predicate => step != SubtreeStep::Rows,
             Self::Revisit => true,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(in crate::scan) struct RegionDemand {
+pub(in crate::scan) struct TraversalConstraints {
     pub prefix: bool,
     pub limited: bool,
     pub feedback: Feedback,
@@ -57,12 +57,12 @@ pub(in crate::scan) struct RegionDemand {
 }
 
 impl Planner {
-    pub(in crate::scan) fn region_demand(
+    pub(in crate::scan) fn traversal_constraints(
         &self,
         prefix: bool,
         limited: bool,
         priority: Option<&PriorityOrder>,
-    ) -> RegionDemand {
+    ) -> TraversalConstraints {
         let feedback = if priority.is_some_and(|p| p.external_feedback) {
             Feedback::Revisit
         } else if self.has_any_dynamic_conjunct() {
@@ -70,7 +70,7 @@ impl Planner {
         } else {
             Feedback::None
         };
-        RegionDemand {
+        TraversalConstraints {
             prefix,
             limited,
             feedback,

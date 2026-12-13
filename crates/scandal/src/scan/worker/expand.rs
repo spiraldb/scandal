@@ -1,72 +1,71 @@
-//! All visits, including selections, use the same wrapper traversal.
-//! A pending operation keeps its discovery hold until publication or retirement.
+//! All subtrees, including selections, use the same wrapper traversal.
+//! A pending operation keeps its discovery guard until publication or retirement.
 use super::evidence::Acquisition;
 use super::*;
 use crate::scan::planner::expansion::ZoneDemand;
 
 impl Worker {
-    pub(super) fn visit_order(&self) -> Option<&PriorityOrder> {
-        self.priority_order.as_ref()
-    }
-
     /// Resolve each new physical input once, before it can be published.
     /// A failed speculative open must leave the original descriptor intact.
-    pub(super) fn bind_placement(
+    pub(super) fn resolve_row_placement(
         &self,
-        context: &mut RegionContext,
+        subtree_context: &mut SubtreeContext,
         selected: bool,
         plan: &Plan,
     ) -> VortexResult<()> {
-        let required =
-            self.planner.request.needs().row_address || selected || !context.evidence.is_empty();
-        context.placement.resolve(plan, required)
+        let required = self.planner.request.needs().row_address
+            || selected
+            || !subtree_context.zone_rechecks.is_empty();
+        subtree_context.row_placement.resolve(plan, required)
     }
 
-    pub(super) fn recheck_region(
+    pub(super) fn recheck_subtree(
         &mut self,
-        context: &mut RegionContext,
-        selection: &mut Option<Selection>,
+        subtree_context: &mut SubtreeContext,
+        selection: &mut Option<SubtreeSelection>,
     ) -> VortexResult<bool> {
-        let physical = context.placement.physical();
+        let physical = subtree_context.row_placement.physical();
         match selection {
-            Some(selection) => {
-                self.prune_live_rows_with_retained_evidence(&physical, &mut selection.rows, context)
-            }
-            None => Ok(!self.fully_pruned_by_retained_evidence(&physical, context)?),
+            Some(selection) => self.prune_live_rows_with_retained_evidence(
+                &physical,
+                &mut selection.live_rows,
+                subtree_context,
+            ),
+            None => Ok(!self.fully_pruned_by_retained_evidence(&physical, subtree_context)?),
         }
     }
 
-    pub(super) fn advance_visit(
+    pub(super) fn advance_subtree(
         &mut self,
-        mut visit: Visit,
-        hold: DiscoveryHold,
+        mut subtree: PendingSubtree,
+        discovery_guard: DiscoveryGuard,
         ahead: bool,
     ) -> VortexResult<()> {
-        self.ensure_satisfaction_len(&mut visit.satisfaction);
-        self.revalidate_satisfaction(&mut visit.satisfaction);
-        let range = visit.context.placement.delivery();
+        self.ensure_satisfaction_len(&mut subtree.conjunct_satisfaction);
+        self.revalidate_satisfaction(&mut subtree.conjunct_satisfaction);
+        let range = subtree.subtree_context.row_placement.delivery();
         if self.is_past_limit_cutoff(range.start) {
             self.shared.telemetry.mark_cancelled_early();
             self.shared.output.mark_pruned(range);
             return Ok(());
         }
-        if !self.recheck_region(&mut visit.context, &mut visit.selection)? {
+        if !self.recheck_subtree(&mut subtree.subtree_context, &mut subtree.selection)? {
             self.shared.output.mark_pruned(range);
             return Ok(());
         }
         // Only a lazy head was admitted as an open. Wrappers may reveal
-        // one, in which case it must compete for opening capacity.
-        let admitted_open = matches!(visit.plan.as_ref(), Plan::Lazy(_));
+        // one, in which case it must compete for open capacity.
+        let admitted_open = matches!(subtree.plan.as_ref(), Plan::Lazy(_));
         for _ in 0..dispatch::PLANNING_QUANTUM {
-            if visit.plan.is_proven_empty() {
+            if subtree.plan.is_proven_empty() {
                 self.shared.output.mark_pruned(range);
                 return Ok(());
             }
-            visit
-                .context
-                .bind_index(&mut visit.plan, self.planner.request.deletes().is_some());
-            let cache = visit.cache.take();
-            let plan = visit.plan.clone();
+            subtree
+                .subtree_context
+                .bind_index(&mut subtree.plan, self.planner.request.deletes().is_some());
+            let cache = subtree.cache.take();
+            let plan = subtree.plan.clone();
             match plan.as_ref() {
                 Plan::Empty { .. } => {
                     self.shared.output.mark_pruned(range);
@@ -81,10 +80,11 @@ impl Worker {
                         }
                         return Ok(());
                     }
-                    let mut run = PartitionRun::for_region(sequence, visit.context);
-                    if let Some(selection) = visit.selection {
+                    let mut run = PartitionRun::from_subtree(sequence, subtree.subtree_context);
+                    if let Some(selection) = subtree.selection {
                         let covered;
-                        (run, covered) = run.with_selection(selection.rows, selection.opaque)?;
+                        (run, covered) =
+                            run.with_selection(selection.live_rows, selection.has_opaque_deletes)?;
                         if range.start < covered.start {
                             self.shared.output.mark_pruned(range.start..covered.start);
                         }
@@ -93,35 +93,41 @@ impl Worker {
                         }
                     }
                     self.adopt_partition_run(Arc::new(
-                        run.with_satisfaction(visit.satisfaction)
-                            .bind_region(self.visit_order()),
+                        run.with_satisfaction(subtree.conjunct_satisfaction)
+                            .bind_subtree(self.priority_order.as_ref()),
                     ));
                     return Ok(());
                 }
                 Plan::Deleted { data, deletes } => {
-                    let count = match visit.context.placement.count() {
+                    let count = match subtree.subtree_context.row_placement.count() {
                         Some(rows) => rows,
                         None => data.require_row_count("positional deletes")?,
                     };
-                    visit.plan = Arc::clone(data);
-                    let selection = visit.selection.get_or_insert_with(|| Selection {
-                        rows: RowSet::from_range(0..count),
-                        opaque: false,
+                    subtree.plan = Arc::clone(data);
+                    let selection = subtree.selection.get_or_insert_with(|| SubtreeSelection {
+                        live_rows: RowSet::from_range(0..count),
+                        has_opaque_deletes: false,
                     });
-                    selection.opaque |= deletes.cache_digest().is_none();
-                    match DeleteAction::choose(deletes.preloaded(), &selection.rows) {
+                    selection.has_opaque_deletes |= deletes.cache_digest().is_none();
+                    match DeleteAction::choose(deletes.preloaded(), &selection.live_rows) {
                         DeleteAction::Keep(rows) => {
                             if rows.is_empty() {
                                 self.shared.output.mark_pruned(range);
                                 return Ok(());
                             }
-                            selection.rows = rows;
+                            selection.live_rows = rows;
                         }
                         DeleteAction::Fetch => {
-                            let task =
-                                self.spawn_delete_task(Arc::clone(deletes), selection.rows.clone());
+                            let task = self.spawn_delete_task(
+                                Arc::clone(deletes),
+                                selection.live_rows.clone(),
+                            );
                             self.poll_pending_node_slot(
-                                PendingNode::Delete { visit, hold, task },
+                                PendingNode::Delete {
+                                    subtree,
+                                    discovery_guard,
+                                    task,
+                                },
                                 0,
                             )?;
                             return Ok(());
@@ -129,7 +135,7 @@ impl Worker {
                     }
                 }
                 Plan::Indexed { data, evidence } => {
-                    visit.plan = data.clone();
+                    subtree.plan = data.clone();
                     // An index over an unresolved descriptor cannot prove
                     // an empty input, even when its cost estimate is zero.
                     if !data.has_exact_row_count() {
@@ -144,7 +150,7 @@ impl Worker {
                             0
                         },
                         self.shared.output.order_buffer().is_some(),
-                        || self.has_unsatisfied_conjuncts(&visit.satisfaction),
+                        || self.has_unsatisfied_conjuncts(&subtree.conjunct_satisfaction),
                     );
                     match demand {
                         ZoneDemand::Descend => continue,
@@ -155,22 +161,22 @@ impl Worker {
                         ZoneDemand::Evaluate | ZoneDemand::FoldOnly => {}
                     }
                     let index = self.index_scope(evidence, bounds);
-                    match self.acquire_index(&visit, &index, demand)? {
+                    match self.acquire_index(&subtree, &index, demand)? {
                         Acquisition::Ready(progress) => {
-                            if !self.resolve_index(&mut visit, &index, progress)? {
+                            if !self.resolve_index(&mut subtree, &index, progress)? {
                                 return Ok(());
                             }
                             if !self.ready_batches.is_empty() {
-                                self.shared.frontier.publish(visit, None);
+                                self.shared.frontier.publish(subtree, None);
                                 return Ok(());
                             }
                         }
                         Acquisition::Pending { task, bytes } => {
                             self.poll_pending_evidence_slot(
                                 PendingEvidence::Index {
-                                    visit,
+                                    subtree,
                                     index,
-                                    hold,
+                                    discovery_guard,
                                     task,
                                 },
                                 bytes,
@@ -180,43 +186,45 @@ impl Worker {
                     }
                 }
                 Plan::Lazy(_) if !admitted_open => break,
-                Plan::Lazy(lazy) => return self.open_visit(visit, hold, lazy, ahead),
+                Plan::Lazy(lazy) => {
+                    return self.open_subtree(subtree, discovery_guard, lazy, ahead);
+                }
                 Plan::Struct { .. }
                 | Plan::Leaf(_)
                 | Plan::Dict { .. }
                 | Plan::List { .. }
                 | Plan::Nested(_) => {
-                    return self.start_payload(visit, cache);
+                    return self.start_payload(subtree, cache);
                 }
             }
         }
-        self.shared.frontier.publish(visit, None);
+        self.shared.frontier.publish(subtree, None);
         Ok(())
     }
 
-    fn open_visit(
+    fn open_subtree(
         &mut self,
-        mut visit: Visit,
-        hold: DiscoveryHold,
+        mut subtree: PendingSubtree,
+        discovery_guard: DiscoveryGuard,
         lazy: &Arc<dyn LazyNode>,
         ahead: bool,
     ) -> VortexResult<()> {
         let pending_deletes = self.planner.request.deletes().is_some() && self.is_lazy_root(lazy);
-        let range = visit.context.placement.delivery();
-        let whole = visit.selection.is_none();
+        let range = subtree.subtree_context.row_placement.delivery();
+        let whole = subtree.selection.is_none();
         if !pending_deletes && matches!(lazy.layout(), crate::plan::LazyLayout::Descriptor(_)) {
             // A descriptor can reject the region before a required open.
             // Speculation does not bind the query or commit a proof.
             let speculative = whole
                 && ahead
-                && visit.context.resources.file.is_none()
+                && subtree.subtree_context.resources.file_permit.is_none()
                 && self.shared.output.order_buffer().is_none();
             if !speculative {
                 let query = self.planner.lazy_scan_query(
                     lazy.dtype(),
-                    &visit.satisfaction,
-                    !whole || !visit.context.evidence.is_empty(),
-                    &visit.context.aggregates,
+                    &subtree.conjunct_satisfaction,
+                    !whole || !subtree.subtree_context.zone_rechecks.is_empty(),
+                    &subtree.subtree_context.aggregates,
                 );
                 if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
                     self.shared.output.mark_pruned(range);
@@ -231,8 +239,8 @@ impl Worker {
             };
             self.poll_pending_node_slot(
                 PendingNode::Lazy {
-                    visit,
-                    hold,
+                    subtree,
+                    discovery_guard,
                     task,
                     step,
                 },
@@ -250,12 +258,11 @@ impl Worker {
 
                 return Ok(());
             }
-            let demand = &mut visit.context.aggregates;
-            if let Some(requests) = self
-                .planner
-                .request
-                .summary_requests(self.planner.residuals(&visit.satisfaction), pending_deletes)
-            {
+            let demand = &mut subtree.subtree_context.aggregates;
+            if let Some(requests) = self.planner.request.summary_requests(
+                self.planner.residuals(&subtree.conjunct_satisfaction),
+                pending_deletes,
+            ) {
                 let mut summaries: Vec<_> = (0..requests.len())
                     .filter_map(|slot| {
                         if demand.needs_whole(slot)
@@ -283,7 +290,7 @@ impl Worker {
                 }
                 let count = requests.len();
                 if !summaries.is_empty() {
-                    let position = visit.context.position.at_row(range.start);
+                    let position = subtree.subtree_context.position.at_row(range.start);
                     self.reduce_ready(&position, None, |state, _| {
                         for (slot, partial) in summaries {
                             state.fold_partial(slot, &partial)?;
@@ -304,34 +311,42 @@ impl Worker {
         }
         let query = self.planner.lazy_scan_query(
             lazy.dtype(),
-            &visit.satisfaction,
-            !whole || !visit.context.evidence.is_empty(),
-            &visit.context.aggregates,
+            &subtree.conjunct_satisfaction,
+            !whole || !subtree.subtree_context.zone_rechecks.is_empty(),
+            &subtree.subtree_context.aggregates,
         );
         if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
             self.shared.output.mark_pruned(range);
             return Ok(());
         }
         if !pending_deletes && let Some(files) = Self::directory(lazy.as_ref())? {
-            visit
-                .context
-                .placement
-                .check_discovery(&visit.plan, files)?;
-            visit.opened(true);
-            visit.plan = files.clone();
-            self.bind_placement(&mut visit.context, visit.selection.is_some(), &visit.plan)?;
-            self.shared.frontier.publish(visit, None);
+            subtree
+                .subtree_context
+                .row_placement
+                .check_discovery(&subtree.plan, files)?;
+            subtree.opened(true);
+            subtree.plan = files.clone();
+            self.resolve_row_placement(
+                &mut subtree.subtree_context,
+                subtree.selection.is_some(),
+                &subtree.plan,
+            )?;
+            self.shared.frontier.publish(subtree, None);
             return Ok(());
         }
-        let cache = if whole && !pending_deletes && visit.context.aggregates.shared() {
-            self.lazy_result_meta(lazy, &visit.satisfaction, &visit.context)
+        let cache = if whole && !pending_deletes && subtree.subtree_context.aggregates.shared() {
+            self.lazy_result_meta(
+                lazy,
+                &subtree.conjunct_satisfaction,
+                &subtree.subtree_context,
+            )
         } else {
             None
         };
         let cache = match cache {
             Some(meta) => {
                 if let Some(kv) = self.lazy_lookup(&meta, &range) {
-                    return self.lookup_visit(kv, visit, hold, query, meta);
+                    return self.lookup_subtree_result(kv, subtree, discovery_guard, query, meta);
                 }
                 Some(meta)
             }
@@ -340,8 +355,8 @@ impl Worker {
         let task = self.spawn_lazy_task(lazy.clone(), query);
         self.poll_pending_node_slot(
             PendingNode::Lazy {
-                visit,
-                hold,
+                subtree,
+                discovery_guard,
                 task,
                 step: LazyStep::Expand(cache),
             },

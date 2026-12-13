@@ -3,9 +3,9 @@
 use super::{LazyStep, PendingNode, Worker};
 use crate::plan::Plan;
 use crate::scan::frontier::{
-    DiscoveryClaim, DiscoveryHold, LazyScoutPermit, PartitionRun, PrefixWork, Visit,
+    DiscoveryGuard, DiscoveryResult, FilePermit, PartitionRun, PendingSubtree, PrefixWork,
 };
-use crate::scan::planner::regions::RegionStep;
+use crate::scan::planner::traversal::SubtreeStep;
 use crate::scan::scheduling::turn::{Admission, AdmissionStop, Purpose, Turn};
 use std::sync::Arc;
 use vortex_error::VortexResult;
@@ -16,16 +16,16 @@ impl Worker {
         admission: Admission,
         turn: &Turn,
         purpose: Purpose,
-        step: RegionStep,
-        visits: Option<usize>,
+        step: SubtreeStep,
+        ordinal_count: Option<usize>,
         peers: usize,
     ) -> Result<(), AdmissionStop> {
         admission.admits(step)?;
         if purpose == Purpose::Overlap
-            && let Some(visits) = visits
+            && let Some(ordinal_count) = ordinal_count
             && !self.shared.frontier.has_discovery()
             && turn.local_share_used(
-                visits,
+                ordinal_count,
                 peers,
                 self.scheduling.rtt_ns > 0
                     && self.scheduling.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion,
@@ -49,31 +49,36 @@ impl Worker {
         // The frontier invokes the admission check under its own lock.
         // Snapshot advisory membership before entering that transaction.
         let peers = self.shared.peers();
-        let Some((work, permit, hold)) = self.shared.frontier.take_prefix(|start, step, visits| {
-            let expected = buffer.admit_child(start)?;
-            if start == expected {
-                purpose = Purpose::Demand;
-            } else {
-                if let Err(reason) = self.admit_step(admission, turn, purpose, step, visits, peers)
-                {
-                    *stop = reason;
-                    return None;
-                }
-                if step == RegionStep::Expand && !admission.allow_file {
-                    *stop = AdmissionStop::FileGrant;
-                    return None;
-                }
-            }
-            Some(expected)
-        }) else {
+        let Some((work, file_permit, discovery_guard)) =
+            self.shared
+                .frontier
+                .take_prefix(|start, step, ordinal_count| {
+                    let expected = buffer.admit_child(start)?;
+                    if start == expected {
+                        purpose = Purpose::Demand;
+                    } else {
+                        if let Err(reason) =
+                            self.admit_step(admission, turn, purpose, step, ordinal_count, peers)
+                        {
+                            *stop = reason;
+                            return None;
+                        }
+                        if step == SubtreeStep::Expand && !admission.allow_file {
+                            *stop = AdmissionStop::FileGrant;
+                            return None;
+                        }
+                    }
+                    Some(expected)
+                })
+        else {
             return Ok(false);
         };
         match work {
-            PrefixWork::Run(run, index) => {
-                self.start_claimed_child(&run, Some(index), purpose, permit, hold)
+            PrefixWork::Run(run, ordinal) => {
+                self.start_claimed_child(&run, Some(ordinal), purpose, file_permit, discovery_guard)
             }
             PrefixWork::Ready(item) => {
-                self.advance_visit(item.work, hold, purpose.lookahead())?;
+                self.advance_subtree(item.subtree, discovery_guard, purpose.lookahead())?;
                 Ok(true)
             }
         }
@@ -85,10 +90,17 @@ impl Worker {
         admitted: usize,
         purpose: Purpose,
     ) -> VortexResult<bool> {
-        let Some((permit, hold)) = self.shared.frontier.begin_child(run, admitted) else {
+        let Some((file_permit, discovery_guard)) = self.shared.frontier.begin_child(run, admitted)
+        else {
             return Ok(false);
         };
-        self.start_claimed_child(run, run.cursor.claim_at(admitted), purpose, permit, hold)
+        self.start_claimed_child(
+            run,
+            run.cursor.claim_at(admitted),
+            purpose,
+            file_permit,
+            discovery_guard,
+        )
     }
 
     pub(super) fn discover_child(
@@ -108,19 +120,21 @@ impl Worker {
             };
             self.advance_window(&claim.run);
             let task = self.open_metadata(Arc::clone(&claim.node), true);
-            let context = claim.run.child_context(claim.physical, claim.placement);
-            debug_assert!(context.resources.file.is_none());
-            let mut visit = Visit::whole(
+            let subtree_context = claim
+                .run
+                .child_context(claim.physical_index, claim.row_placement);
+            debug_assert!(subtree_context.resources.file_permit.is_none());
+            let mut subtree = PendingSubtree::whole(
                 Arc::new(Plan::Lazy(claim.node)),
-                claim.run.satisfaction.clone(),
-                context,
+                claim.run.conjunct_satisfaction.clone(),
+                subtree_context,
             );
-            visit.opening = claim.grant;
+            subtree.pending_file_permit = claim.file_permit;
             self.poll_pending_node_slot(
                 PendingNode::Lazy {
                     task,
-                    visit,
-                    hold: claim.hold,
+                    subtree,
+                    discovery_guard: claim.discovery_guard,
                     step: LazyStep::Prefetch,
                 },
                 0,
@@ -128,13 +142,13 @@ impl Worker {
             return Ok(true);
         }
         match self.shared.frontier.discover(allow_file) {
-            DiscoveryClaim::Empty => Ok(false),
-            DiscoveryClaim::Blocked => {
+            DiscoveryResult::Empty => Ok(false),
+            DiscoveryResult::Blocked => {
                 *stop = AdmissionStop::FileGrant;
                 Ok(false)
             }
-            DiscoveryClaim::Child(run, index, permit, hold) => {
-                self.start_claimed_child(&run, Some(index), purpose, permit, hold)
+            DiscoveryResult::Child(run, ordinal, file_permit, discovery_guard) => {
+                self.start_claimed_child(&run, Some(ordinal), purpose, file_permit, discovery_guard)
             }
         }
     }
@@ -157,20 +171,20 @@ impl Worker {
         run: &Arc<PartitionRun>,
         claimed: Option<usize>,
         purpose: Purpose,
-        permit: Option<LazyScoutPermit>,
-        hold: DiscoveryHold,
+        file_permit: Option<Arc<FilePermit>>,
+        discovery_guard: DiscoveryGuard,
     ) -> VortexResult<bool> {
-        let Some(i) = claimed else {
+        let Some(ordinal) = claimed else {
             return Ok(false);
         };
         self.advance_window(run);
-        let child = run.child(i)?;
+        let child = run.child(ordinal)?;
         // A provisional reservation belongs to the claim until the physical
-        // boundary is known. The run can only supply an inherited grant.
-        let mut context = run.child_context(child.physical, child.placement);
+        // boundary is known. The run can only supply an inherited file permit.
+        let mut subtree_context = run.child_context(child.physical_index, child.row_placement);
         if self.shared.output.order_buffer().is_some() {
-            let mut next = child.placement.delivery().end;
-            if let Some(gap) = run.gap_after(i) {
+            let mut next = child.row_placement.delivery().end;
+            if let Some(gap) = run.gap_after(ordinal) {
                 debug_assert_eq!(gap.start, next);
                 next = gap.end;
                 self.shared.output.mark_pruned(gap);
@@ -179,40 +193,44 @@ impl Worker {
         }
         // Exact empty seams retire the ordinal. An estimate of zero
         // remains discoverable, including below a known nonempty seam.
-        if child.placement.count() == Some(0) {
+        if child.row_placement.count() == Some(0) {
             return Ok(true);
         }
-        let mut satisfaction = run.satisfaction.clone();
-        let mut selection = child.selection(&mut context, &mut satisfaction)?;
-        if !self.recheck_region(&mut context, &mut selection)? {
-            self.shared.output.mark_pruned(child.placement.delivery());
+        let mut conjunct_satisfaction = run.conjunct_satisfaction.clone();
+        let mut selection = child.selection(&mut subtree_context, &mut conjunct_satisfaction)?;
+        if !self.recheck_subtree(&mut subtree_context, &mut selection)? {
+            self.shared
+                .output
+                .mark_pruned(child.row_placement.delivery());
             return Ok(true);
         }
-        self.revalidate_satisfaction(&mut satisfaction);
+        self.revalidate_satisfaction(&mut conjunct_satisfaction);
         let query = run.sequence_dtype().map(|dtype| {
             self.planner
                 .lazy_scan_query(
                     dtype,
-                    &satisfaction,
-                    selection.is_some() || !context.evidence.is_empty(),
-                    &context.aggregates,
+                    &conjunct_satisfaction,
+                    selection.is_some() || !subtree_context.zone_rechecks.is_empty(),
+                    &subtree_context.aggregates,
                 )
                 .into_view()
         });
         let plan = child.materialize(query.as_deref())?;
-        self.bind_placement(&mut context, selection.is_some(), &plan)?;
-        let opening = permit.filter(|_| plan.requires_file_grant());
-        debug_assert!(opening.is_none() || context.resources.file.is_none());
-        self.advance_visit(
-            Visit {
-                opening,
+        self.resolve_row_placement(&mut subtree_context, selection.is_some(), &plan)?;
+        let pending_file_permit = file_permit.filter(|_| plan.needs_file_permit());
+        debug_assert!(
+            pending_file_permit.is_none() || subtree_context.resources.file_permit.is_none()
+        );
+        self.advance_subtree(
+            PendingSubtree {
+                pending_file_permit,
                 plan,
-                context,
-                satisfaction,
+                subtree_context,
+                conjunct_satisfaction,
                 selection,
                 cache: None,
             },
-            hold,
+            discovery_guard,
             purpose.lookahead(),
         )?;
         Ok(true)

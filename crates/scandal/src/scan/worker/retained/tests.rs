@@ -152,7 +152,7 @@ fn overlap_clips_spans_at_partition_edges() {
 }
 
 #[test]
-fn owner_relative_visits_credit_a_zone_only_at_its_start() -> Result<(), &'static str> {
+fn owner_relative_subtrees_credit_a_zone_only_at_its_start() -> Result<(), &'static str> {
     let bounds = ZoneBounds::Fixed {
         zone_len: 8,
         row_count: 16,

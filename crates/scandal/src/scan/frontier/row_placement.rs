@@ -6,7 +6,7 @@ use std::ops::Range;
 use vortex_error::{VortexResult, vortex_bail};
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) enum Placement {
+pub(crate) enum RowPlacement {
     #[default]
     Pending,
     ReversePending,
@@ -17,7 +17,7 @@ pub(crate) enum Placement {
     },
 }
 
-impl Placement {
+impl RowPlacement {
     pub(crate) fn root(start: u64, domain: RowDomain, reverse: bool) -> Self {
         let Some(count) = domain.exact_count() else {
             return if reverse {

@@ -85,8 +85,8 @@ impl<'a> ZoneWindow<'a> {
     /// Subtract the union once. Candidate windows may contain holes, so test
     /// actual membership for telemetry and clip removals to the candidate
     /// before subtracting (a sparse Roaring selection may span enormous zones).
-    pub(crate) fn prune(&self, live: &mut RowSet, visit_offset: u64) -> u64 {
-        let credit_from = self.child.start.saturating_add(visit_offset);
+    pub(crate) fn prune(&self, live: &mut RowSet, owner_row_offset: u64) -> u64 {
+        let credit_from = self.child.start.saturating_add(owner_row_offset);
         let len = self.child.end - self.child.start;
         let exact = !matches!(live, RowSet::Bitmap { .. } | RowSet::Roaring(_));
         let mut removed: Vec<Range<u64>> = Vec::new();

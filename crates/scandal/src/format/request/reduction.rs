@@ -64,7 +64,7 @@ impl ScanRequest {
             && (0..self.spec.blueprint.aggregates().len()).all(|slot| self.can_reorder_slot(slot))
     }
 
-    pub(crate) fn needs_sequential_fold(&self) -> bool {
+    pub(crate) fn requires_ordered_reduction(&self) -> bool {
         self.spec.blueprint.is_aggregate()
             && (0..self.spec.blueprint.aggregates().len()).any(|slot| {
                 matches!(

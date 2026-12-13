@@ -47,7 +47,7 @@ impl Planner {
     ) -> Self {
         let updates = Arc::clone(request.blueprint().dyn_updates());
         let mut planner = Self {
-            ordered_reduction: request.needs_sequential_fold(),
+            ordered_reduction: request.requires_ordered_reduction(),
             request,
             proofs: vec![None; updates.len()],
             updates,
@@ -168,12 +168,12 @@ impl Planner {
     pub(in crate::scan) fn lazy_scan_query(
         &mut self,
         lazy_dtype: &DType,
-        satisfaction: &[ConjunctSatisfaction],
+        conjunct_satisfaction: &[ConjunctSatisfaction],
         has_row_restriction: bool,
         demand: &AggregateDemand,
     ) -> Region {
         let has_row_restriction = has_row_restriction
-            || satisfaction
+            || conjunct_satisfaction
                 .iter()
                 .any(|proof| matches!(proof, ConjunctSatisfaction::Partial(_)));
         let cur_gens = if self.has_any_dynamic_conjunct() {
@@ -184,7 +184,7 @@ impl Planner {
         let residuals = self
             .request
             .blueprint()
-            .residuals(satisfaction)
+            .residuals(conjunct_satisfaction)
             .snapshot(&cur_gens);
         let (dtype, generations, base) = self.cached_lazy_query.get_or_insert_with(|| {
             (

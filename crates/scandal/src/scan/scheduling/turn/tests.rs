@@ -5,7 +5,7 @@ const RESOURCES: Resources = Resources {
     headroom: 1 << 21,
     file_slots: 4,
 };
-const QUERY: RegionDemand = RegionDemand {
+const QUERY: TraversalConstraints = TraversalConstraints {
     prefix: false,
     limited: false,
     feedback: Feedback::None,
@@ -76,19 +76,19 @@ fn feedback_only_holds_work_it_can_eliminate() {
                 .choose(
                     &turn,
                     pipeline,
-                    RegionDemand { feedback, ..QUERY },
+                    TraversalConstraints { feedback, ..QUERY },
                     RESOURCES,
                     || false,
                 )
                 .unwrap();
             assert_eq!(
                 admission
-                    .admits(RegionStep::Rows)
+                    .admits(SubtreeStep::Rows)
                     .and_then(|()| admission.purpose(Partition)),
                 partition
             );
             assert_eq!(
-                admission.admits(RegionStep::Recheck).is_ok(),
+                admission.admits(SubtreeStep::Recheck).is_ok(),
                 feedback == Feedback::None
             );
             assert_eq!(admission.purpose(Discovery), Ok(discovery));
@@ -111,7 +111,7 @@ fn repolling_cannot_reset_fair_share() {
 #[test]
 fn a_footer_claim_can_reorder_contributions_even_before_payload_admission() {
     let mut scheduler = RunScheduler::default();
-    let demand = RegionDemand {
+    let demand = TraversalConstraints {
         ordered_reduction: true,
         ..QUERY
     };
@@ -132,7 +132,7 @@ fn a_footer_claim_can_reorder_contributions_even_before_payload_admission() {
 }
 
 #[test]
-fn pending_leases_spend_the_visit_window_while_scouts_keep_their_own_allowance() {
+fn pending_payloads_spend_the_task_window_while_opens_keep_their_own_allowance() {
     let scheduler = RunScheduler {
         saw_payload: true,
         ..Default::default()
@@ -153,16 +153,16 @@ fn pending_leases_spend_the_visit_window_while_scouts_keep_their_own_allowance()
         full
     );
 
-    pipeline.work.pending_count = MAX_PIPELINED_VISITS;
+    pipeline.work.pending_count = MAX_PIPELINED_TASKS;
     assert_eq!(
         scheduler.payload_window(pipeline, false, || false),
         Ok(Overlap)
     );
-    // Replace the scout with a private lease continuation.
+    // Replace the pending open with a private morsel continuation.
     pipeline.opening = 0;
     pipeline.metadata = 0;
     assert_eq!(scheduler.payload_window(pipeline, false, || false), full);
-    // A completion changes readiness without retiring the visit.
+    // A completion changes readiness without retiring the task.
     pipeline.work.pending_count -= 1;
     pipeline.work.ready_count += 1;
     assert_eq!(scheduler.payload_window(pipeline, false, || false), full);

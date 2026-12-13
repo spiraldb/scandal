@@ -64,10 +64,10 @@ impl Worker {
         }
     }
 
-    pub(super) fn advance_regions(&mut self, fuel: &mut usize) -> VortexResult<bool> {
+    pub(super) fn advance_subtrees(&mut self, fuel: &mut usize) -> VortexResult<bool> {
         let mut pipeline = self.pipeline();
         let mut turn = self.scheduling.begin(pipeline);
-        let demand = self.planner.region_demand(
+        let demand = self.planner.traversal_constraints(
             self.shared.frontier.uses_prefix(),
             self.shared.output.has_row_limit(),
             self.priority_order.as_ref(),
@@ -174,8 +174,8 @@ impl Worker {
                         }
                         !(ahead && self.is_past_limit_cutoff(start))
                     });
-                    if let Some((visit, hold)) = ready {
-                        self.advance_visit(visit, hold, ahead)?;
+                    if let Some((subtree, discovery_guard)) = ready {
+                        self.advance_subtree(subtree, discovery_guard, ahead)?;
                         true
                     } else {
                         false
@@ -185,8 +185,8 @@ impl Worker {
                     let Some(run) = self.local_runs.last() else {
                         continue;
                     };
-                    let (index, end) = run.cursor.snapshot();
-                    if index == end {
+                    let (ordinal, end) = run.cursor.snapshot();
+                    if ordinal == end {
                         *stop = AdmissionStop::RetryHead;
                         return Ok(None);
                     }
@@ -194,7 +194,7 @@ impl Worker {
                         admission,
                         turn,
                         purpose,
-                        run.next_step(index),
+                        run.next_step(ordinal),
                         Some(run.visit_count),
                         self.shared.peers(),
                     ) {
@@ -203,7 +203,7 @@ impl Worker {
                     }
                     if ahead
                         && run
-                            .row_range(index)
+                            .row_range(ordinal)
                             .is_none_or(|range| self.is_past_limit_cutoff(range.start))
                     {
                         continue;
@@ -211,7 +211,7 @@ impl Worker {
                     // A lost claim invalidates the candidate. Recompute the
                     // new head before considering work from another run.
                     let run = Arc::clone(run);
-                    if !self.claim_from_run(&run, index, purpose)? {
+                    if !self.claim_from_run(&run, ordinal, purpose)? {
                         *stop = AdmissionStop::RetryHead;
                         return Ok(None);
                     }
@@ -232,7 +232,7 @@ impl Worker {
                     let claim = if self.planner.ordered_reduction {
                         self.shared
                             .frontier
-                            .resume_fold_run()
+                            .resume_ordered_reduction()
                             .map(|run| (run, false))
                     } else {
                         self.shared.frontier.steal_run()

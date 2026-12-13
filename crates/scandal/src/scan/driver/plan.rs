@@ -1,5 +1,5 @@
 //! Query binding and initial traversal. A physical root has no cursor. Every
-//! execution seeds new scouts and runs, even for a repeated query.
+//! execution seeds new subtrees and runs, even for a repeated query.
 
 use std::sync::Arc;
 
@@ -9,7 +9,9 @@ use crate::format::{Layout, ScanRequest, ScanSpec};
 use crate::io::IoScheduler;
 use crate::plan::{Emit, Plan, RowDomain};
 use crate::scan::compute::expr_contains_row_idx;
-use crate::scan::frontier::{Frontier, PartitionRun, RegionContext, SourcePosition, Visit};
+use crate::scan::frontier::{
+    Frontier, PartitionRun, PendingSubtree, SourcePosition, SubtreeContext,
+};
 
 use super::{OrderMode, PriorityOrder, Scan, ScanBuilder};
 
@@ -127,14 +129,14 @@ impl ScanShape {
         let bp = request.blueprint();
         let reduction = bp.is_reduction();
         let reverse_rows = self.order_mode == OrderMode::Reverse && !reduction;
-        let mut context = RegionContext::root(&self.root, reverse_rows, index);
+        let mut subtree_context = SubtreeContext::root(&self.root, reverse_rows, index);
         if bp.needs_source_positions() {
-            context.position = SourcePosition::root();
+            subtree_context.position = SourcePosition::root();
         }
         let plan = &self.root;
         let frontier = Arc::new(Frontier::for_output(
             output,
-            request.needs_sequential_fold(),
+            request.requires_ordered_reduction(),
             file_limit,
         ));
         if plan.is_proven_empty() {
@@ -144,11 +146,11 @@ impl ScanShape {
             && sequence.region_count() != 0
         {
             let priority = self.priority_order.as_ref();
-            let run = PartitionRun::for_region(sequence, context).bind_region(priority);
+            let run = PartitionRun::from_subtree(sequence, subtree_context).bind_subtree(priority);
             frontier.publish_run(Arc::new(run), false);
         } else {
             frontier.publish(
-                Visit::whole(plan.clone(), Default::default(), context),
+                PendingSubtree::whole(plan.clone(), Default::default(), subtree_context),
                 None,
             );
         }

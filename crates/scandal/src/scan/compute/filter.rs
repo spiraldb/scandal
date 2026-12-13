@@ -92,7 +92,7 @@ pub(crate) fn compute_live_slots(
     bp: &Blueprint,
     decode_cols: &ColMask,
     remaining_order: &[usize],
-    satisfaction: &[ConjunctSatisfaction],
+    conjunct_satisfaction: &[ConjunctSatisfaction],
     root_dtype: &DType,
 ) -> Vec<bool> {
     let num_root = root_dtype
@@ -122,7 +122,10 @@ pub(crate) fn compute_live_slots(
 
     mark_mask(decode_cols, &mut live);
     for &next_c in remaining_order {
-        if satisfaction.get(next_c).is_none_or(|s| !s.is_all()) {
+        if conjunct_satisfaction
+            .get(next_c)
+            .is_none_or(|s| !s.is_all())
+        {
             mark_mask(&bp.conjuncts[next_c].filter_cols, &mut live);
         }
     }
@@ -150,7 +153,10 @@ pub(crate) fn cache_remaining_filter_cols(
         let in_decode = decode_cols.contains_in_dtype(id, state.lease.plan.dtype());
         let still_needed = in_decode
             || order[step + 1..].iter().any(|&next_c| {
-                state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
+                state
+                    .conjunct_satisfaction
+                    .get(next_c)
+                    .is_none_or(|s| !s.is_all())
                     && bp.conjuncts[next_c].filter_cols.contains(id)
             });
         if !still_needed {
@@ -389,7 +395,10 @@ pub(crate) fn apply_dict_codes_filter(
     let in_decode = col_mask_contains_path(&decode_cols, target_path, root_dtype);
     let still_needed = in_decode
         || order[step + 1..].iter().any(|&next_c| {
-            state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
+            state
+                .conjunct_satisfaction
+                .get(next_c)
+                .is_none_or(|s| !s.is_all())
                 && col_mask_contains_path(
                     &bp.conjuncts[next_c].filter_cols,
                     target_path,
@@ -410,7 +419,7 @@ pub(crate) fn apply_dict_codes_filter(
                 bp,
                 &decode_cols,
                 &order[step + 1..],
-                &state.satisfaction,
+                &state.conjunct_satisfaction,
                 root_dtype,
             );
             state
@@ -490,7 +499,7 @@ pub(crate) fn apply_residual_filters_to_decoded(
     let mut cur_rows = live_rows.clone();
     for (c_idx, conj) in runtime.bindings.blueprint.conjuncts.iter().enumerate() {
         if state
-            .satisfaction
+            .conjunct_satisfaction
             .get(c_idx)
             .is_some_and(ConjunctSatisfaction::is_all)
         {
@@ -503,7 +512,7 @@ pub(crate) fn apply_residual_filters_to_decoded(
         let eval_mask = apply_bound_rebound(decoded.clone(), &conj.eval)?
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
-        let final_mask = match state.satisfaction.get(c_idx) {
+        let final_mask = match state.conjunct_satisfaction.get(c_idx) {
             Some(ConjunctSatisfaction::Partial(sat_rs)) => {
                 let sat_inter = cur_rows.intersect(sat_rs);
                 if sat_inter.is_empty() {
@@ -521,7 +530,7 @@ pub(crate) fn apply_residual_filters_to_decoded(
             .checked_div(len)
             .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
         runtime.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
-        if let Some(proof) = state.satisfaction.get_mut(c_idx) {
+        if let Some(proof) = state.conjunct_satisfaction.get_mut(c_idx) {
             *proof = ConjunctSatisfaction::satisfied_for(
                 runtime
                     .conjunct_dyn_gens

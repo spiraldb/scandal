@@ -293,7 +293,7 @@ fn a_queued_projection_gets_its_issuer_only_after_handoff() -> VortexResult<()> 
     let scan = projection(OrderMode::Unordered, &[17, 29])?.start();
     let mut planner = scan.worker();
     let mut fuel = 128;
-    planner.advance_regions(&mut fuel)?;
+    planner.advance_subtrees(&mut fuel)?;
     assert!(planner.dependencies().ready_compute_count > 0);
     drop(planner);
     let mut receiver = scan.worker();

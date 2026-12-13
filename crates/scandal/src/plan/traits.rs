@@ -2092,7 +2092,7 @@ pub enum LazyLayout<'a> {
 }
 
 impl LazyLayout<'_> {
-    pub(crate) fn needs_grant(self) -> bool {
+    pub(crate) fn needs_file_permit(self) -> bool {
         !matches!(self, Self::InFile)
     }
 

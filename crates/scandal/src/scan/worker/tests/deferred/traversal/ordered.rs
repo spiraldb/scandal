@@ -290,7 +290,7 @@ fn check_four_rows(mode: OrderMode, mut rows: Vec<i64>) {
 }
 
 #[test]
-fn nested_chunk_cannot_wait_for_its_own_file_grant() -> VortexResult<()> {
+fn nested_chunk_cannot_wait_for_its_own_file_permit() -> VortexResult<()> {
     for mode in [
         OrderMode::RowOrdered,
         OrderMode::Reverse,
