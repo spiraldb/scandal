@@ -2,7 +2,6 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::task::Poll;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
@@ -34,8 +33,8 @@ use vortex_functions::expr::byte_length;
 use crate::compile::{Blueprint, EvidenceEvaluator, ZoneStats};
 use crate::format::{ScanRequest, ScanSpec};
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
-    ObjectSpec, PhysicalRead, Priority, ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+    PhysicalRead, Priority, ReadBatchBuilder, ReadResult, ReadTarget,
 };
 use crate::kernel::CoalesceConfig;
 use crate::plan::ListMapping;
@@ -76,7 +75,6 @@ impl LeafNode for CountingLeaf {
             && let Some(obj) = self.object
         {
             out.push(IoRequest::new(
-                IoRequestId(0),
                 ReadTarget::new(obj, ByteRead::range(0, self.byte_len)),
                 IoIntent::Fetch(Priority::Demand),
             ));
@@ -588,27 +586,9 @@ impl LazyNode for IoBlockingLazy {
         let dtype = self.dtype.clone();
         let mut b = ReadBatchBuilder::with_capacity(1);
         let _slot = b.add_fetch(target);
-        let batch = io.session_mut().submit_batch(b, Priority::Demand);
-        io.flush();
+        let batch = io.submit_batch(b, Priority::Demand);
         Box::pin(async move {
-            let _bufs = std::future::poll_fn(|cx| match batch.poll() {
-                ReadBatchStep::Ready(res) => Poll::Ready(res),
-                ReadBatchStep::Blocked(waiter) => {
-                    if waiter.register(cx.waker().clone()) {
-                        match batch.poll() {
-                            ReadBatchStep::Ready(res) => Poll::Ready(res),
-                            ReadBatchStep::Blocked(_) => {
-                                cx.waker().wake_by_ref();
-                                Poll::Pending
-                            }
-                        }
-                    } else {
-                        Poll::Pending
-                    }
-                }
-            })
-            .await
-            .map_err(|e| vortex_error::vortex_err!("{e}"))?;
+            let _bufs = batch.wait().await?;
             let group = |values: Vec<i64>| {
                 let row_count = values.len() as u64;
                 let leaf = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
@@ -758,7 +738,6 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
         fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
-                    IoRequestId(0),
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(Priority::Demand),
                 ));
@@ -891,28 +870,10 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             let mut b = ReadBatchBuilder::with_capacity(1);
             let _ = b.add_fetch(target);
-            let batch = io.session_mut().submit_batch(b, Priority::Demand);
-            io.flush();
+            let batch = io.submit_batch(b, Priority::Demand);
             let res_rows = self.result.clone();
             Box::pin(async move {
-                let _ = std::future::poll_fn(|cx| match batch.poll() {
-                    ReadBatchStep::Ready(res) => Poll::Ready(res),
-                    ReadBatchStep::Blocked(waiter) => {
-                        if waiter.register(cx.waker().clone()) {
-                            match batch.poll() {
-                                ReadBatchStep::Ready(res) => Poll::Ready(res),
-                                ReadBatchStep::Blocked(_) => {
-                                    cx.waker().wake_by_ref();
-                                    Poll::Pending
-                                }
-                            }
-                        } else {
-                            Poll::Pending
-                        }
-                    }
-                })
-                .await
-                .map_err(|e| vortex_error::vortex_err!("{e}"))?;
+                let _ = batch.wait().await?;
                 Ok(IndexEvidence::Exact(res_rows))
             })
         }
@@ -1062,7 +1023,6 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
         fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
-                    IoRequestId(0),
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(Priority::Demand),
                 ));
@@ -1110,30 +1070,12 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
             let target = ReadTarget::new(self.object, ByteRead::range(self.footer_offset, 16));
             let mut b = ReadBatchBuilder::with_capacity(1);
             let _ = b.add_fetch(target);
-            let batch = io.session_mut().submit_batch(b, Priority::Demand);
-            io.flush();
+            let batch = io.submit_batch(b, Priority::Demand);
             let obj = self.object;
             let dtype = self.dtype.clone();
             let chunks = self.chunks.clone();
             Box::pin(async move {
-                let _ = std::future::poll_fn(|cx| match batch.poll() {
-                    ReadBatchStep::Ready(res) => Poll::Ready(res),
-                    ReadBatchStep::Blocked(waiter) => {
-                        if waiter.register(cx.waker().clone()) {
-                            match batch.poll() {
-                                ReadBatchStep::Ready(res) => Poll::Ready(res),
-                                ReadBatchStep::Blocked(_) => {
-                                    cx.waker().wake_by_ref();
-                                    Poll::Pending
-                                }
-                            }
-                        } else {
-                            Poll::Pending
-                        }
-                    }
-                })
-                .await
-                .map_err(|e| vortex_error::vortex_err!("{e}"))?;
+                let _ = batch.wait().await?;
 
                 let mut children = Vec::with_capacity(chunks.len());
                 for (off, vals) in chunks {
@@ -1314,7 +1256,6 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
         fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
-                    IoRequestId(0),
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(Priority::Demand),
                 ));
@@ -1500,19 +1441,37 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
 
 #[test]
 fn read_batch_waiter_is_nondestructive_when_already_ready() {
-    let batch = crate::io::ReadBatch::with_slots(2);
-    assert!(batch.waiter().is_some());
-
-    batch.complete_slot(
-        crate::io::BatchSlotId(0),
-        Ok(BufferHandle::new_host(ByteBuffer::copy_from(b"aaaa"))),
-    );
-    assert!(batch.waiter().is_some());
-
-    batch.complete_slot(
-        crate::io::BatchSlotId(1),
-        Ok(BufferHandle::new_host(ByteBuffer::copy_from(b"bbbb"))),
-    );
+    let io = Arc::new(IoScheduler::default());
+    let scope = io.scope();
+    let mut session = scope.session();
+    let mut builder = ReadBatchBuilder::with_capacity(2);
+    let object = io.register(ObjectSpec::new(
+        ObjectIdentity::named("waiter"),
+        2,
+        None,
+        Some(8),
+    ));
+    for offset in [0, 4] {
+        builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset, 4)));
+    }
+    let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(2, &mut reads), 2);
+    for read in reads.into_iter().rev() {
+        assert!(batch.waiter().is_some());
+        let value = if read.read == ByteRead::range(0, 4) {
+            b'a'
+        } else {
+            b'b'
+        };
+        io.complete(
+            read.id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(value, 4)),
+                None,
+            )),
+        );
+    }
     // Non-destructive waiter check must observe readiness without draining buffers.
     assert!(batch.waiter().is_none());
     assert!(batch.waiter().is_none());
@@ -1550,7 +1509,6 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
         fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
-                    IoRequestId(0),
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(Priority::Demand),
                 ));
@@ -2534,7 +2492,6 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
         fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
-                    IoRequestId(0),
                     ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len)),
                     IoIntent::Fetch(Priority::Demand),
                 ));
@@ -6147,7 +6104,6 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
         }
         fn reads(&self, _rows: &RowSet, out: &mut Vec<IoRequest>) {
             out.push(IoRequest::new(
-                IoRequestId(0),
                 self.target,
                 IoIntent::Fetch(Priority::Demand),
             ));
@@ -6229,10 +6185,7 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
     let res0 = work0.execute()?;
     assert!(w.complete(res0)?.is_none());
 
-    // Next poll advances the worker; chunk 0's resolved follow-up projection read
-    // (`b0` at offset 1000) MUST already be flushed to `IoScheduler`.
-    let _step1 = w.poll()?;
-
+    // Follow-up demand must be visible even if the host does not poll again.
     let mut dispatched = Vec::new();
     let _ = sched.take_reads(10, &mut dispatched);
     assert!(

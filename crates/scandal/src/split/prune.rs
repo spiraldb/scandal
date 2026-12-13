@@ -19,11 +19,11 @@ use crate::plan::{
 enum PrunePhase {
     EvalFalsify {
         c_idx: usize,
-        task: NodeTask<VortexResult<Mask>>,
+        task: NodeTask<Mask>,
     },
     EvalIndex {
         c_idx: usize,
-        task: NodeTask<VortexResult<IndexEvidence>>,
+        task: NodeTask<IndexEvidence>,
     },
 }
 

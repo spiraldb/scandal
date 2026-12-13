@@ -3,8 +3,7 @@ use vortex_buffer::{Alignment, ByteBuffer};
 
 use super::ReadDependencies;
 use crate::io::{
-    ByteRead, DeviceId, IoIntent, IoRequest, IoRequestId, MemoryPlacement, ObjectId, Priority,
-    ReadTarget,
+    ByteRead, DeviceId, IoIntent, IoRequest, MemoryPlacement, ObjectId, Priority, ReadTarget,
 };
 use crate::plan::ReadBuffers;
 
@@ -20,14 +19,10 @@ fn request(i: u64, width: u64) -> IoRequest {
     } else {
         ByteRead::range(slot * 64, 64)
     };
-    IoRequest::new(
-        IoRequestId(i),
-        ReadTarget::new(ObjectId(1), read),
-        IoIntent::Prefetch,
-    )
-    .with_placement(placement)
-    .with_alignment(Alignment::new(1 << (i % 7)))
-    .with_scope_retain(i % 5 == 1)
+    IoRequest::new(ReadTarget::new(ObjectId(1), read), IoIntent::Prefetch)
+        .with_placement(placement)
+        .with_alignment(Alignment::new(1 << (i % 7)))
+        .with_scope_retain(i % 5 == 1)
 }
 
 fn linear_merge(expected: &mut Vec<IoRequest>, wave: &[IoRequest], required: bool) {
@@ -87,13 +82,7 @@ fn demand_keeps_exact_slices_across_partial_misses() {
     let data =
         |start: u8, end| BufferHandle::new_host(ByteBuffer::from((start..end).collect::<Vec<_>>()));
     let cached = ReadBuffers::from_entries(vec![(target(0, 16), data(0, 16))]);
-    let request = |offset| {
-        IoRequest::new(
-            IoRequestId(offset),
-            target(offset, 4),
-            IoIntent::Fetch(Priority::Demand),
-        )
-    };
+    let request = |offset| IoRequest::new(target(offset, 4), IoIntent::Fetch(Priority::Demand));
     for requests in [
         vec![request(1), request(32)],
         vec![request(32), request(1), request(1)],

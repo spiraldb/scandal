@@ -3,11 +3,10 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 
 use crate::io::{
     IoRequest, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
-    ReadBatchStep, ReadTarget,
 };
 use crate::plan::ReadBuffers;
 use crate::sync::Waiter;
@@ -16,20 +15,16 @@ use crate::sync::Waiter;
 pub(super) struct Pending<T> {
     pub work: T,
     batch: ReadBatch,
-    targets: Vec<ReadTarget>,
 }
 
 impl<T> Pending<T> {
     pub fn poll(&mut self) -> VortexResult<ControlFlow<Waiter, ReadBuffers>> {
-        match self.batch.poll() {
-            ReadBatchStep::Blocked(waiter) => Ok(ControlFlow::Break(waiter)),
-            ReadBatchStep::Ready(result) => {
-                let handles = result.map_err(|e| vortex_err!("{e}"))?;
-                Ok(ControlFlow::Continue(ReadBuffers::from_entries(
-                    self.targets.drain(..).zip(handles).collect(),
-                )))
-            }
+        if let Some(waiter) = self.batch.waiter() {
+            return Ok(ControlFlow::Break(waiter));
         }
+        Ok(ControlFlow::Continue(ReadBuffers::from_placed_entries(
+            self.batch.take_entries()?,
+        )))
     }
 }
 
@@ -67,7 +62,7 @@ impl PageReads {
         reuse: bool,
     ) -> Pending<T> {
         let mut builder = ReadBatchBuilder::with_capacity(requests.len());
-        let mut targets = Vec::with_capacity(requests.len());
+        let empty = requests.is_empty();
         let scheduler = next.scope.scheduler();
         // The budget controls physical retention and can always reclaim
         // these buffers. Without one, limit reuse to this one wave, even
@@ -82,12 +77,12 @@ impl PageReads {
             if retain {
                 remaining -= bytes;
             }
-            builder.add_fetch_retained(target, retain);
-            targets.push(target);
+            builder.add_fetch_placed_opts(target, request.placement(), retain);
         }
-        let batch = next.session.submit_batch(builder, Priority::Demand);
-        next.scope.flush(&mut next.session);
-        if targets.is_empty() {
+        let batch = next
+            .scope
+            .submit_batch(&mut next.session, builder, Priority::Demand);
+        if empty {
             if let Some(active) = &self.active {
                 active.scope.clear();
             }
@@ -98,10 +93,6 @@ impl PageReads {
             active.scope.clear();
             std::mem::swap(active, next);
         }
-        Pending {
-            work,
-            batch,
-            targets,
-        }
+        Pending { work, batch }
     }
 }

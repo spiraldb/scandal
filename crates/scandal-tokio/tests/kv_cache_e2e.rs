@@ -31,11 +31,9 @@
 mod kv_cache_e2e_suite {
     use scandal::format::ScanSpec;
     use std::fmt;
-    use std::future::poll_fn;
     use std::ops::Range;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::task::Poll;
     use std::time::{Duration, Instant};
 
     use bytes::Bytes;
@@ -63,8 +61,8 @@ mod kv_cache_e2e_suite {
     use scandal::compile::{Blueprint, EvidenceEvaluator};
     use scandal::host::HostIoDriver;
     use scandal::io::{
-        ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
-        ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+        ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
+        ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
     };
     use scandal::kernel::LateMaterializationMode;
     use scandal::plan::{
@@ -210,7 +208,6 @@ mod kv_cache_e2e_suite {
             let len =
                 u32::try_from(self.byte_range.end - self.byte_range.start).unwrap_or(u32::MAX);
             out.push(IoRequest::new(
-                IoRequestId(0),
                 ReadTarget::new(
                     self.object,
                     ByteRead::range_aligned(self.byte_range.start, len, Alignment::new(8)),
@@ -444,29 +441,24 @@ mod kv_cache_e2e_suite {
     ) -> VortexResult<Vec<ArrayRef>> {
         let mut worker = scan.worker();
         let mut batches = Vec::new();
-        poll_fn(|cx| {
-            loop {
-                fixture.pump_pending_reads();
-                match worker.step() {
-                    Ok(Progress::Batch(arr)) => {
-                        if !arr.is_empty() {
-                            batches.push(arr);
-                        }
+
+        loop {
+            fixture.pump_pending_reads();
+            match worker.step() {
+                Ok(Progress::Batch(arr)) => {
+                    if !arr.is_empty() {
+                        batches.push(arr);
                     }
-                    Ok(Progress::Yield) => continue,
-                    Ok(Progress::Blocked(waiter)) => {
-                        fixture.pump_pending_reads();
-                        if waiter.register(cx.waker().clone()) {
-                            continue;
-                        }
-                        return Poll::Pending;
-                    }
-                    Ok(Progress::Done) => return Poll::Ready(Ok(std::mem::take(&mut batches))),
-                    Err(e) => return Poll::Ready(Err(e)),
                 }
+                Ok(Progress::Yield) => continue,
+                Ok(Progress::Blocked(waiter)) => {
+                    fixture.pump_pending_reads();
+                    waiter.wait().await;
+                }
+                Ok(Progress::Done) => return Ok(std::mem::take(&mut batches)),
+                Err(e) => return Err(e),
             }
-        })
-        .await
+        }
     }
 
     async fn run_scan_aggregates(
@@ -474,24 +466,19 @@ mod kv_cache_e2e_suite {
         scan: &Scan,
     ) -> VortexResult<Vec<Scalar>> {
         let mut worker = scan.worker();
-        poll_fn(|cx| {
-            loop {
-                fixture.pump_pending_reads();
-                match worker.step() {
-                    Ok(Progress::Batch(_) | Progress::Yield) => continue,
-                    Ok(Progress::Blocked(waiter)) => {
-                        fixture.pump_pending_reads();
-                        if waiter.register(cx.waker().clone()) {
-                            continue;
-                        }
-                        return Poll::Pending;
-                    }
-                    Ok(Progress::Done) => return Poll::Ready(worker.finish_aggregates()),
-                    Err(e) => return Poll::Ready(Err(e)),
+
+        loop {
+            fixture.pump_pending_reads();
+            match worker.step() {
+                Ok(Progress::Batch(_) | Progress::Yield) => continue,
+                Ok(Progress::Blocked(waiter)) => {
+                    fixture.pump_pending_reads();
+                    waiter.wait().await;
                 }
+                Ok(Progress::Done) => return worker.finish_aggregates(),
+                Err(e) => return Err(e),
             }
-        })
-        .await
+        }
     }
 
     fn collect_struct_cols_i64(
@@ -1527,40 +1514,34 @@ mod kv_cache_e2e_suite {
         let pump = Arc::clone(runtime.pump());
         let mut vals = Vec::new();
 
-        poll_fn(|cx| {
-            loop {
-                match worker.step() {
-                    Ok(Progress::Batch(arr)) => {
-                        if !arr.is_empty() {
-                            let st = match arr.execute::<StructArray>(&mut exec_ctx) {
-                                Ok(s) => s,
-                                Err(e) => return Poll::Ready(Err(e)),
-                            };
-                            let col = match st
-                                .unmasked_field(0)
-                                .clone()
-                                .execute::<PrimitiveArray>(&mut exec_ctx)
-                            {
-                                Ok(p) => p,
-                                Err(e) => return Poll::Ready(Err(e)),
-                            };
-                            vals.extend_from_slice(col.as_slice::<i64>());
-                        }
+        loop {
+            match worker.step() {
+                Ok(Progress::Batch(arr)) => {
+                    if !arr.is_empty() {
+                        let st = match arr.execute::<StructArray>(&mut exec_ctx) {
+                            Ok(s) => s,
+                            Err(e) => return Err(e),
+                        };
+                        let col = match st
+                            .unmasked_field(0)
+                            .clone()
+                            .execute::<PrimitiveArray>(&mut exec_ctx)
+                        {
+                            Ok(p) => p,
+                            Err(e) => return Err(e),
+                        };
+                        vals.extend_from_slice(col.as_slice::<i64>());
                     }
-                    Ok(Progress::Yield) => continue,
-                    Ok(Progress::Blocked(waiter)) => {
-                        pump.kick();
-                        if waiter.register(cx.waker().clone()) {
-                            continue;
-                        }
-                        return Poll::Pending;
-                    }
-                    Ok(Progress::Done) => return Poll::Ready(Ok(std::mem::take(&mut vals))),
-                    Err(e) => return Poll::Ready(Err(e)),
                 }
+                Ok(Progress::Yield) => continue,
+                Ok(Progress::Blocked(waiter)) => {
+                    pump.kick();
+                    waiter.wait().await;
+                }
+                Ok(Progress::Done) => return Ok(std::mem::take(&mut vals)),
+                Err(e) => return Err(e),
             }
-        })
-        .await
+        }
     }
 
     fn build_unidentified_single_col_plan(

@@ -66,8 +66,8 @@ impl IoScheduler {
     /// outside the dispatch and polling loops.
     #[must_use]
     pub fn admission(&self) -> IoAdmission {
-        // Release the registry before taking a demand lock. Seed rings can contain stale
-        // copies after promotion or cancellation, so count the canonical entries instead.
+        // The ordered index contains only dispatchable tickets. A provisional
+        // offer is off the queue until admission returns its original ticket.
         let seeded: Vec<_> = self
             .registry
             .read()
@@ -86,11 +86,9 @@ impl IoScheduler {
                     continue;
                 }
                 let demand = sub.demand.lock();
-                for ((read, _), entry) in &demand.entries {
-                    if matches!(entry.state, EntryState::Wanted { seed_key: Some(_) }) {
-                        queued_reads += 1;
-                        queued_bytes = queued_bytes.saturating_add(read.len());
-                    }
+                for (read, _) in demand.seeds.queued() {
+                    queued_reads += 1;
+                    queued_bytes = queued_bytes.saturating_add(read.len());
                 }
             }
         }

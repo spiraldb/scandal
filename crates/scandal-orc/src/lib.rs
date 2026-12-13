@@ -61,13 +61,12 @@ mod tests {
             footer_len: 2048,
         };
         let mut reqs = Vec::new();
-        stripe.emit_1rtt_metadata_reads(0, &mut reqs);
+        stripe.emit_1rtt_metadata_reads(&mut reqs);
         let mut builder = ReadBatchBuilder::with_capacity(reqs.len());
         for r in reqs {
             builder.add_fetch(r.target);
         }
-        let _batch = session.submit_batch(builder, Priority::Pioneer);
-        scope.flush(&mut session);
+        let _batch = scope.submit_batch(&mut session, builder, Priority::Pioneer);
 
         let mut phys = Vec::new();
         sched.take_reads(16, &mut phys);

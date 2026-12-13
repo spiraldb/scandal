@@ -34,19 +34,6 @@ struct WakerSlab {
 }
 
 impl WakerSlab {
-    fn insert_or_update(&mut self, waker: Waker) -> (usize, u64, bool) {
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if let Some(existing) = &mut slot.waker
-                && existing.will_wake(&waker)
-            {
-                *existing = waker;
-                return (idx, slot.generation, false);
-            }
-        }
-        let (idx, generation) = self.insert_unique(waker);
-        (idx, generation, true)
-    }
-
     fn insert_unique(&mut self, waker: Waker) -> (usize, u64) {
         if let Some(idx) = self.free.pop() {
             let slot = &mut self.slots[idx];
@@ -135,6 +122,17 @@ impl fmt::Debug for WaitQueue {
     }
 }
 
+/// Workers, probes and splitters forward wakes to the same epoch they
+/// sample before polling. A queue is itself the wake target.
+impl std::task::Wake for WaitQueue {
+    fn wake(self: std::sync::Arc<Self>) {
+        let _ = self.notify_all();
+    }
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        let _ = self.notify_all();
+    }
+}
+
 impl Default for WaitQueue {
     fn default() -> Self {
         Self::new()
@@ -200,7 +198,7 @@ impl WaitQueue {
     /// Advances the epoch (`SeqCst`) and wakes every registered waker outside the internal lock.
     ///
     /// Lock-free fast path: if `waiters_len == 0` after the `SeqCst` epoch bump, returns immediately
-    /// without touching `wakers.lock()`! Store-load `SeqCst` ordering against `Waiter::register`
+    /// without touching `wakers.lock()`! Store-load `SeqCst` ordering against `Waiter::register_scoped`
     /// guarantees zero lost wakeups.
     pub fn notify_all(&self) -> u64 {
         let prev = self.inner.epoch.fetch_add(1, Ordering::AcqRel);
@@ -262,11 +260,11 @@ impl WaitQueueInner {
 /// Dropping `WaitRegistration` (e.g. when a future or stream cancels before [`WaitQueue::notify_all`]
 /// runs) immediately evicts its `(slot_idx, generation)` entry from the slab in `O(1)` time and
 /// decrements [`WaitQueue::waiter_count`] outside the waker drop, preventing stale waker accumulation.
+#[must_use = "the waker is removed when the registration is dropped"]
 pub struct WaitRegistration {
     inner: Arc<WaitQueueInner>,
     slot_idx: usize,
     generation: u64,
-    armed: bool,
 }
 
 impl fmt::Debug for WaitRegistration {
@@ -274,24 +272,12 @@ impl fmt::Debug for WaitRegistration {
         f.debug_struct("WaitRegistration")
             .field("slot_idx", &self.slot_idx)
             .field("generation", &self.generation)
-            .field("armed", &self.armed)
             .finish()
-    }
-}
-
-impl WaitRegistration {
-    /// Detaches this registration so dropping it leaves the parked [`Waker`] installed until the
-    /// next [`WaitQueue::notify_all`] or [`WaitQueue::notify_one`].
-    pub fn detach(mut self) {
-        self.armed = false;
     }
 }
 
 impl Drop for WaitRegistration {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
         let removed = {
             let mut guard = self.inner.lock_wakers();
             let out = guard.remove(self.slot_idx, self.generation);
@@ -351,43 +337,6 @@ impl Waiter {
         self.inner.epoch.load(Ordering::Acquire) != self.observed_epoch
     }
 
-    /// Registers `waker` to be notified on the next state transition.
-    ///
-    /// Returns `true` immediately (without parking `waker`) if the underlying state has already
-    /// advanced since this `Waiter` was created.
-    pub fn register(&self, waker: Waker) -> bool {
-        if self.inner.epoch.load(Ordering::Acquire) != self.observed_epoch {
-            return true;
-        }
-
-        let mut guard = self.inner.lock_wakers();
-        let (slot_idx, generation, inserted_new) = guard.insert_or_update(waker);
-        self.inner
-            .waiters_len
-            .store(guard.live_len, Ordering::Release);
-
-        // Dekker SeqCst store-load fence: guarantees either `notify_*` sees `waiters_len >= 1`
-        // OR we see `epoch != observed_epoch` here!
-        fence(Ordering::SeqCst);
-
-        if self.inner.epoch.load(Ordering::Acquire) != self.observed_epoch {
-            let removed = if inserted_new {
-                let out = guard.remove(slot_idx, generation);
-                self.inner
-                    .waiters_len
-                    .store(guard.live_len, Ordering::Release);
-                out
-            } else {
-                None
-            };
-            drop(guard);
-            drop(removed);
-            return true;
-        }
-
-        false
-    }
-
     /// Registers `waker` with an RAII [`WaitRegistration`] that automatically removes the parked
     /// [`Waker`] from the slab if dropped before [`WaitQueue::notify_all`] fires.
     ///
@@ -420,7 +369,6 @@ impl Waiter {
             inner: Arc::clone(&self.inner),
             slot_idx,
             generation,
-            armed: true,
         })
     }
 
@@ -509,11 +457,13 @@ mod tests {
         let _ = queue.notify_all();
 
         let wakes = StdArc::new(AtomicUsize::new(0));
-        assert!(stale.register(CounterWaker::build(&wakes)));
+        assert!(stale.register_scoped(CounterWaker::build(&wakes)).is_none());
         assert_eq!(wakes.load(StdOrdering::SeqCst), 0);
 
         let live = queue.waiter();
-        assert!(!live.register(CounterWaker::build(&wakes)));
+        let _subscription = live
+            .register_scoped(CounterWaker::build(&wakes))
+            .expect("park");
         let _ = queue.notify_all();
         assert_eq!(wakes.load(StdOrdering::SeqCst), 1);
     }
@@ -587,7 +537,8 @@ mod tests {
                 q_notifier.notify_all();
             });
 
-            let already_advanced = waiter.register(waker);
+            let registration = waiter.register_scoped(waker);
+            let already_advanced = registration.is_none();
             let _ = notifier.join();
 
             let woke_count = wakes.load(StdOrdering::SeqCst);

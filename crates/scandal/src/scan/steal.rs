@@ -13,11 +13,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Wake, Waker};
+use std::task::Waker;
 
 use parking_lot::{Mutex, RwLock};
 
-use crate::sync::{WaitQueue, Waiter};
+use crate::sync::{WaitQueue, WaitRegistration, Waiter};
 
 use super::compute::ReadyCompute;
 use super::scheduling::turn::MIN_PENDING_BYTES;
@@ -32,6 +32,7 @@ mod tests;
 pub(crate) enum StealableSlot {
     PendingIo {
         pending: Box<PendingIo>,
+        pool_wake: Option<WaitRegistration>,
         est_bytes: usize,
     },
     ReadyCompute {
@@ -40,21 +41,6 @@ pub(crate) enum StealableSlot {
     },
     #[doc(hidden)]
     BenchDummy { est_bytes: usize },
-}
-
-#[derive(Debug)]
-struct PoolWakeBridge {
-    queue: WaitQueue,
-}
-
-impl Wake for PoolWakeBridge {
-    fn wake(self: Arc<Self>) {
-        let _ = self.queue.notify_all();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let _ = self.queue.notify_all();
-    }
 }
 
 /// Snapshot of ready/pending counts and byte volumes inside a [`WorkerDeque`].
@@ -176,23 +162,26 @@ impl WorkerDeque {
     /// For `PendingIo`, registers `StealPool`'s wake bridge on the batch's non-destructive waiter
     /// so any parked owner or idle thief wakes the instant its I/O completes.
     pub(crate) fn push_back(&self, slot: StealableSlot) {
-        let batch_clone = match &slot {
-            StealableSlot::PendingIo { pending, .. } => Some(pending.batch.clone()),
-            StealableSlot::ReadyCompute { .. } | StealableSlot::BenchDummy { .. } => None,
-        };
-        {
+        let notify_now = {
             let mut guard = self.state.lock();
             guard.totals.add(slot.charge());
             guard.slots.push_back(slot);
             self.len.fetch_add(1, Ordering::Release);
             self.pool.total_len.fetch_add(1, Ordering::AcqRel);
-        }
-        let notify_now = match batch_clone {
-            None => true,
-            Some(batch) => match batch.waiter() {
-                None => true,
-                Some(w) => w.register(Waker::from(Arc::clone(&self.pool.wake_bridge))),
-            },
+            // Publish both counts before arming the queue. A racing thief
+            // must see the slot or an already completed batch. Only a parked
+            // deque entry needs a subscription to the pool wakeup.
+            match guard.slots.back_mut() {
+                Some(StealableSlot::PendingIo {
+                    pending, pool_wake, ..
+                }) => {
+                    *pool_wake = pending.batch.waiter().and_then(|w| {
+                        w.register_scoped(Waker::from(Arc::clone(&self.pool.wake_queue)))
+                    });
+                    pool_wake.is_none()
+                }
+                _ => true,
+            }
         };
         if notify_now {
             self.pool.notify_one();
@@ -390,22 +379,17 @@ impl WorkerDeque {
 pub(crate) struct StealPool {
     deques: RwLock<Vec<Arc<WorkerDeque>>>,
     total_len: AtomicUsize,
-    wake_queue: WaitQueue,
-    wake_bridge: Arc<PoolWakeBridge>,
+    wake_queue: Arc<WaitQueue>,
 }
 
 impl StealPool {
     #[must_use]
     pub(crate) fn new() -> Arc<Self> {
-        let wake_queue = WaitQueue::new();
-        let wake_bridge = Arc::new(PoolWakeBridge {
-            queue: wake_queue.clone(),
-        });
+        let wake_queue = Arc::new(WaitQueue::new());
         Arc::new(Self {
             deques: RwLock::new(Vec::new()),
             total_len: AtomicUsize::new(0),
             wake_queue,
-            wake_bridge,
         })
     }
 

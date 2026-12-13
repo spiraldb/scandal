@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
@@ -12,8 +11,7 @@ use vortex_error::{SharedVortexResult, vortex_err};
 use crate::budget::DetachPolicy;
 use crate::io::object::ObjectId;
 use crate::io::scope::ScopeId;
-use crate::io::session::CompletionSink;
-use crate::io::types::{ByteRead, Completion, PhysicalReadId, Priority, ReadResult};
+use crate::io::types::{ByteRead, PhysicalReadId, ReadResult};
 
 mod delivery;
 mod retention;
@@ -22,7 +20,8 @@ mod tests;
 
 use self::delivery::Deliveries;
 use self::retention::Interest;
-use super::demand::{DeferredCacheDrops, Demand, DemandKey, EntryState, FetchWaiter};
+use super::Settlement;
+use super::demand::{Demand, DemandKey, EntryState};
 use super::{IoScheduler, ObjectShard};
 
 /// A cached member charged by its own size must own its backing allocation.
@@ -67,11 +66,11 @@ impl IoScheduler {
         let Some(group) = in_flight.get_mut(&seq) else {
             return *retired;
         };
-        if group.members.iter().any(|key| {
-            entries
-                .get(key)
-                .is_some_and(|entry| entry.live_priority().is_some())
-        }) {
+        if group
+            .members
+            .iter()
+            .any(|key| entries.get(key).is_some_and(|entry| entry.needs_flight()))
+        {
             return false;
         }
         for key in group.members.drain(..) {
@@ -105,14 +104,11 @@ impl IoScheduler {
         if let Some(shard) = shard
             && shard.slots.available(shard)
         {
-            let seeded = shard.seeded_mask.load(Ordering::Acquire);
-            let pioneer = shard.pioneer_mask.load(Ordering::Acquire) & seeded;
-            for mut mask in [pioneer, seeded & !pioneer] {
-                while mask != 0 {
-                    let index = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    self.enqueue_formable(shard, index);
-                }
+            let mut mask = shard.seeded_mask.load(Ordering::Acquire);
+            while mask != 0 {
+                let index = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                self.revisit(shard, index);
             }
         }
         if self.may_have_waiting_demand(1) {
@@ -146,7 +142,7 @@ impl IoScheduler {
 
         let stripe = &shard.sub_shards[sub_idx];
         let len = result.as_ref().map_or(0, |read| read.bytes.len());
-        let (group, interest) = {
+        let (group, interest, conflict, short_suffix) = {
             let mut demand = stripe.demand.lock();
             let Some(group) = demand.in_flight.remove(&read_seq) else {
                 if demand.retired {
@@ -155,21 +151,60 @@ impl IoScheduler {
                 }
                 return;
             };
-            demand.in_flight_count = demand.in_flight_count.saturating_sub(1);
-            let interest = result.as_ref().ok().and_then(|read| {
-                Interest::snapshot(
-                    &group,
-                    &demand,
-                    len,
-                    read.object_len.or_else(|| shard.object_len()),
-                )
+            let conflict = result
+                .as_ref()
+                .ok()
+                .and_then(|r| r.object_len)
+                .is_some_and(|len| !shard.accept_length(len));
+            let extent = shard.object_len();
+            let short_suffix = matches!(group.physical_read, ByteRead::Suffix { .. })
+                && extent.is_some_and(|total| {
+                    (len as u64) < total.min(group.physical_read.len() as u64)
+                });
+            let interest = result.as_ref().ok().and_then(|_| {
+                // A short range can fail a required member. No cache transaction
+                // may refund the grant before settlement of such failures.
+                if conflict
+                    || short_suffix
+                    || (matches!(group.physical_read, ByteRead::Range { .. })
+                        && len < group.physical_read.len())
+                {
+                    return None;
+                }
+                if let ByteRead::Suffix { .. } = group.physical_read {
+                    let resolved = group.physical_read.resolve_suffix(extent);
+                    if shard.sub_shard_for_read(resolved) != sub_idx {
+                        return None;
+                    }
+                }
+                // The same extent must govern validation, stripe and cache
+                // identity even if a sibling publishes a length concurrently.
+                Interest::snapshot(&group, &demand, len, extent)
             });
-            (group, interest)
+            (group, interest, conflict, short_suffix)
+        };
+        let result = if conflict {
+            Err(Arc::new(vortex_err!(
+                "conflicting length for registered object {:?}",
+                object_id
+            )))
+        } else if short_suffix && result.is_ok() {
+            Err(Arc::new(vortex_err!(
+                "short suffix for registered object {:?}",
+                object_id
+            )))
+        } else {
+            result
         };
 
         // A synchronous budget callback may unregister, withdraw, or join.
         // Keep every member visible as InFlight until we take the sinks below.
-        let owner = group.reservation.release(self);
+        // Refund for cache admission on success. On a transport failure,
+        // retire the wave first so a budget wake cannot dispatch its siblings.
+        let mut reservation = Some(group.reservation);
+        let owner = reservation
+            .take_if(|_| interest.is_some() && result.is_ok())
+            .and_then(|r| r.release(self));
         let mut retention = match (interest, &result) {
             (Some(interest), Ok(read)) => {
                 Some(interest.acquire(self, group.physical_read, &group.members, &read.bytes))
@@ -182,17 +217,13 @@ impl IoScheduler {
             if demand.retired {
                 drop(demand);
                 drop(retention);
-                self.wake_after_release(owner, Some(&shard));
+                self.wake_after_release(
+                    owner.or_else(|| reservation.and_then(|r| r.release(self))),
+                    Some(&shard),
+                );
                 return;
             }
-            if let Ok(read) = &result
-                && let Some(object_len) = read.object_len
-            {
-                shard.set_object_len(object_len);
-            }
-
             let had_cache = demand.has_host_cache();
-            let mut reissued = false;
             for (index, key) in group.members.into_iter().enumerate() {
                 let Some(mut entry) = demand.entries.remove(&key) else {
                     continue;
@@ -201,8 +232,8 @@ impl IoScheduler {
                 // Keep the original sinks and acquire fresh credit through
                 // ordinary dispatch. Without a range index entry this seed
                 // must run alone, so its next result is terminal.
-                if group.speculative_span
-                    && key.0 != group.physical_read
+                if !conflict
+                    && group.speculative_span
                     && let Some(priority) = deliveries.isolate_required(
                         group.physical_read,
                         result.is_ok().then_some(len),
@@ -210,17 +241,14 @@ impl IoScheduler {
                         &mut entry,
                     )
                 {
-                    let seq = self.next_seed_seq.0.fetch_add(1, Ordering::Relaxed);
-                    entry.state = EntryState::Wanted {
-                        seed_key: Some((priority, seq)),
-                    };
-                    demand.seeds[priority as usize].push_back((seq, key));
+                    let previous = entry.reopen(Some(demand.seeds.insert(key, priority)));
+                    debug_assert!(matches!(previous, EntryState::InFlight));
                     demand.entries.insert(key, entry);
-                    reissued = true;
                     continue;
                 }
                 if let Some(cache) = &mut retention {
-                    cache.observe(&entry);
+                    entry.commit_retention();
+                    cache.observe(key.0, &entry);
                 }
                 let fetches = std::mem::take(&mut entry.fetches);
                 if !fetches.is_empty() {
@@ -242,21 +270,14 @@ impl IoScheduler {
             if let Some(cache) = &mut retention {
                 cache.publish_slab(self, &mut demand);
             }
-            self.settle_fetches(deliveries.fetch_count());
             self.cache_transition(&shard, sub_idx, had_cache, demand.has_host_cache());
-            shard.update_seed_masks(
-                sub_idx,
-                demand.has_seeds(),
-                !demand.seeds[Priority::Pioneer as usize].is_empty(),
-            );
-            // Pair publication with a racing slot release, as in dispatch.
-            if reissued && shard.slots.should_requeue(&shard) {
-                self.enqueue_formable(&shard, sub_idx);
-            }
+            self.reconcile(&shard, sub_idx, &demand);
         }
+        let settlement = deliveries.settle(group.physical_read, result);
+        let owner = owner.or_else(|| reservation.and_then(|r| r.release(self)));
         drop(retention);
+        settlement.notify(Some(self));
         self.wake_after_release(owner, Some(&shard));
-        deliveries.finish(group.physical_read, result);
     }
 
     pub(in crate::io) fn drop_scope(
@@ -264,108 +285,49 @@ impl IoScheduler {
         scope_id: ScopeId,
         objects: impl IntoIterator<Item = ObjectId>,
         exact: Option<DemandKey>,
+        settlement: &mut Settlement,
     ) {
-        let mut withdrawn = Vec::new();
-        let mut released = false;
-        let mut orphaned = false;
-        {
-            for obj_id in objects {
-                let Some(shard) = self.shard(obj_id) else {
-                    continue;
-                };
-                let stripes = match exact {
-                    Some((read, _)) => {
-                        let index = shard.sub_shard_for_read(read);
-                        index..index + 1
-                    }
-                    None => 0..shard.sub_shards.len(),
-                };
-                for index in stripes {
-                    let sub = &shard.sub_shards[index];
-                    let mut deferred = DeferredCacheDrops::default();
-                    let mut demand = sub.demand.lock();
-                    let had_cache = demand.has_host_cache();
-                    let keys: SmallVec<[DemandKey; 1]> = match exact {
-                        Some(key) => smallvec![key],
-                        None => demand.entries.keys().copied().collect(),
-                    };
-                    let mut dropped_held_bytes = 0usize;
-                    for key in keys {
-                        let (changed, freed_host, lost_consumers) =
-                            Self::withdraw(&mut demand, key, &mut deferred, |entry| {
-                                entry.remove_scope(scope_id, &mut withdrawn)
-                            });
-                        orphaned |= lost_consumers;
-                        released |= changed;
-                        if freed_host > 0 {
-                            dropped_held_bytes = dropped_held_bytes.saturating_add(freed_host);
-                        }
-                    }
-                    if dropped_held_bytes > 0 {
-                        self.held_host_bytes
-                            .0
-                            .fetch_sub(dropped_held_bytes, Ordering::Relaxed);
-                    }
-                    let mut dropped_slab_bytes = 0usize;
-                    // Rotate once to preserve lookup order and move out expired slabs.
-                    for _ in 0..demand.gap_slabs.len() {
-                        let Some(mut slab) = demand.gap_slabs.pop_front() else {
-                            break;
-                        };
-                        slab.scopes.retain(|s| *s != scope_id);
-                        if slab.scopes.is_empty() {
-                            dropped_slab_bytes =
-                                dropped_slab_bytes.saturating_add(slab.buffer.len());
-                            deferred.slab(slab);
-                        } else {
-                            demand.gap_slabs.push_back(slab);
-                        }
-                    }
-                    if dropped_slab_bytes > 0 {
-                        self.gap_slab_bytes
-                            .0
-                            .fetch_sub(dropped_slab_bytes, Ordering::Relaxed);
-                        released = true;
-                    }
-                    self.cache_transition(&shard, index, had_cache, demand.has_host_cache());
-                    drop(demand);
-                    drop(deferred);
+        for obj_id in objects {
+            let Some(shard) = self.shard(obj_id) else {
+                continue;
+            };
+            let stripes = match exact {
+                Some((read, _)) => {
+                    let index = shard.sub_shard_for_read(read);
+                    index..index + 1
                 }
-            }
-        }
-        if orphaned {
-            self.notify_orphaned();
-        } else if released && self.may_have_waiting_demand(0) {
-            let _ = self.driver_queue.notify_all();
-        }
-        self.cancel_withdrawn(scope_id, withdrawn);
-    }
-
-    /// The demand lock transfers each sink to exactly one of completion,
-    /// object retirement or withdrawal. Wakers may reenter the scheduler.
-    pub(super) fn cancel_withdrawn(&self, scope_id: ScopeId, withdrawn: Vec<FetchWaiter>) {
-        if withdrawn.is_empty() {
-            return;
-        }
-        self.settle_fetches(withdrawn.len());
-        let mut inboxes = FxHashMap::default();
-        let error = Err(Arc::new(vortex_err!("I/O fetch cancelled by {scope_id:?}")));
-        for fetch in withdrawn {
-            match fetch.sink {
-                CompletionSink::Batch { batch, slot } => batch.complete_slot(slot, error.clone()),
-                CompletionSink::Inbox(inbox) => {
-                    let (_, completions) = inboxes
-                        .entry(fetch.session_id)
-                        .or_insert_with(|| (inbox, Vec::new()));
-                    completions.push(Completion {
-                        request_id: fetch.request_id,
-                        result: error.clone(),
-                    });
+                None => 0..shard.sub_shards.len(),
+            };
+            for index in stripes {
+                let sub = &shard.sub_shards[index];
+                let mut demand = sub.demand.lock();
+                let had_cache = demand.has_host_cache();
+                let keys: SmallVec<[DemandKey; 1]> = match exact {
+                    Some(key) => smallvec![key],
+                    None => demand.entries.keys().copied().collect(),
+                };
+                let mut dropped_held_bytes = 0usize;
+                for key in keys {
+                    let (changed, freed_host, lost_consumers) =
+                        Self::withdraw(&mut demand, key, &mut settlement.deferred, |entry| {
+                            entry.remove_scope(scope_id, &mut settlement.cancelled)
+                        });
+                    settlement.orphaned |= lost_consumers;
+                    settlement.driver_changed |= changed;
+                    if freed_host > 0 {
+                        dropped_held_bytes = dropped_held_bytes.saturating_add(freed_host);
+                    }
                 }
+                self.reconcile(&shard, index, &demand);
+                if dropped_held_bytes > 0 {
+                    self.held_host_bytes
+                        .0
+                        .fetch_sub(dropped_held_bytes, Ordering::Relaxed);
+                }
+                settlement.driver_changed |=
+                    self.withdraw_slabs(&mut demand, scope_id, None, &mut settlement.deferred);
+                self.cache_transition(&shard, index, had_cache, demand.has_host_cache());
             }
-        }
-        for (inbox, mut completions) in inboxes.into_values() {
-            inbox.deliver_batch(&mut completions);
         }
     }
 

@@ -1,4 +1,4 @@
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 
 use vortex_array::buffer::BufferHandle;
@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering;
 
 mod isolation;
 mod pressure;
+mod rounds;
 mod subscribers;
 
 #[test]
@@ -34,11 +35,11 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
         let target = ReadTarget::new(object, ByteRead::range(0, 64));
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = session.submit_batch(builder, Priority::Demand);
-        scope.flush(&mut session);
+        let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
 
         let replacement = Arc::new(sched.scope());
         let other = Arc::clone(&replacement);
+        let (tx, rx) = mpsc::channel();
         let callback = Arc::clone(&sched);
         *host.on_grant.lock() = Some(Box::new(move || {
             let shard = callback.shard(object).unwrap_or_else(|| unreachable!());
@@ -52,11 +53,13 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
                 let mut next = other.session();
                 let _ = next.submit(target, IoIntent::Fetch(Priority::Demand));
                 other.flush(&mut next);
+                tx.send(next).unwrap_or_else(|_| unreachable!());
             }
         }));
         let mut reads = Vec::new();
         assert_eq!(sched.take_reads(1, &mut reads), 0);
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+        let _replacement_consumer = rx.try_recv().ok();
         assert_eq!(sched.admission().queued_reads, usize::from(!retire));
         assert_eq!(host.charged.load(Ordering::Relaxed), 0);
         if !retire {

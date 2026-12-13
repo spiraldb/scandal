@@ -1,54 +1,58 @@
 //! Worker-local swap-buffer `IoSession` staging submits, withdrawals, and batched completions (`PR #12594`, `R12`).
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
-use vortex_array::buffer::BufferHandle;
-use vortex_error::{SharedVortexResult, vortex_err};
+use rustc_hash::FxHashMap;
+use vortex_error::vortex_err;
 
-use crate::sync::{WaitQueue, Waiter};
+use crate::sync::WaitQueue;
 
-use super::read_batch::{BatchSlotId, ReadBatch, ReadBatchBuilder};
-use super::scheduler::ReadAhead;
+use super::read_batch::{BatchSink, BatchSlotId};
+use super::scheduler::{InterestSink, IoScheduler, Settlement};
 use super::scope::ScopeId;
-use super::types::{
-    Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, Priority, ReadTarget,
-};
+use super::types::{Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, ReadTarget};
 
-/// Direct target for a `Fetch` request: either a standalone session inbox or a slot in a [`ReadBatch`].
+/// Direct target for a `Fetch` request: either a standalone session inbox or a slot in a [`super::ReadBatch`].
 #[derive(Clone, Debug)]
-pub(crate) enum CompletionSink {
-    Inbox(Arc<SessionInbox>),
-    Batch { batch: ReadBatch, slot: BatchSlotId },
+pub(super) enum CompletionSink {
+    Inbox(Arc<SessionInbox>, IoRequestId),
+    Batch { batch: BatchSink, slot: BatchSlotId },
 }
 
-/// A conditional read has an owner, but no completion slot. Keeping the
-/// owner until flush also covers cancellation before publication.
-#[derive(Debug, Default)]
+/// Only explicit session requests belong to the scope itself. A staged
+/// batch or hint is a weak producer until publication under the stripe lock.
+#[derive(Debug)]
 pub(crate) enum Destination {
-    #[default]
-    Session,
-    Batch(ReadBatch, BatchSlotId),
-    Ahead(ReadAhead),
+    Session(IoRequestId),
+    Batch(BatchSink, BatchSlotId),
+    Ahead(InterestSink),
 }
 
 impl Destination {
-    pub(super) fn take_batch(&mut self) -> Option<(ReadBatch, BatchSlotId)> {
-        if matches!(self, Self::Batch(..))
-            && let Self::Batch(batch, slot) = std::mem::take(self)
-        {
-            return Some((batch, slot));
+    pub(super) fn live(&self) -> bool {
+        match self {
+            Self::Session(_) => true,
+            Self::Batch(sink, _) => sink.is_live(),
+            Self::Ahead(sink) => sink.live(),
         }
-        None
+    }
+
+    pub(super) fn into_sink(self, inbox: &Arc<SessionInbox>) -> CompletionSink {
+        match self {
+            Self::Session(id) => CompletionSink::Inbox(Arc::clone(inbox), id),
+            Self::Batch(batch, slot) => CompletionSink::Batch { batch, slot },
+            Self::Ahead(_) => unreachable!("a hint has no completion"),
+        }
     }
 }
 
 /// Shared completion inbox populated in batched `deliver()` calls by `IoScheduler::complete`.
 pub(crate) struct SessionInbox {
-    arrived: Mutex<Vec<Completion>>,
-    queue: WaitQueue,
+    pub(super) arrived: Mutex<Vec<Completion>>,
+    pub(super) queue: WaitQueue,
 }
 
 impl fmt::Debug for SessionInbox {
@@ -80,7 +84,7 @@ impl SessionInbox {
 
 /// Unique identifier for a worker `IoSession`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SessionId(pub u32);
+pub struct SessionId(pub u64);
 
 /// Worker-local swap-buffer I/O session (`DESIGN.md` §4.1, `PR #12594`).
 ///
@@ -88,16 +92,18 @@ pub struct SessionId(pub u32);
 /// swaps them into `flushing` / `releasing` inside `IoScope::flush(&mut session)` so vector
 /// capacities are recycled across morsels (~0 steady-state allocations!).
 pub struct IoSession {
+    pub(super) scheduler: Weak<IoScheduler>,
     id: SessionId,
     scope_id: ScopeId,
     next_req_seq: u64,
     pub(crate) inbox: Arc<SessionInbox>,
+    // Only inbox requests belong to this session. A batch can be moved
+    // to another worker without transferring the producing session.
+    direct: FxHashMap<IoRequestId, (ReadTarget, MemoryPlacement)>,
     pub(crate) submits: Vec<(IoRequest, Destination)>,
-    pub(crate) flushing: Vec<(IoRequest, Destination)>,
+    pub(super) flushing: Vec<(IoRequest, Destination)>,
     pub(crate) releases: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) releasing: Vec<(ReadTarget, MemoryPlacement)>,
-    pub(crate) local_ready: Vec<Completion>,
-    bytes_held: Arc<AtomicUsize>,
     pub(crate) flushed_fetches: Arc<AtomicUsize>,
     pub(super) active_sessions: Arc<AtomicUsize>,
 }
@@ -105,16 +111,32 @@ pub struct IoSession {
 impl Drop for IoSession {
     fn drop(&mut self) {
         self.active_sessions.fetch_sub(1, Ordering::AcqRel);
-        // Published slots belong to the scope. Only this session can settle
+        if self.direct.is_empty() && self.submits.is_empty() {
+            return;
+        }
+        let io = self.scheduler.upgrade();
+        let mut settlement = Settlement::default();
+        if !self.direct.is_empty() {
+            if let Some(io) = &io {
+                io.withdraw_inbox(&self.inbox, self.direct.values().copied(), &mut settlement);
+            }
+            settlement.wakes.push(self.inbox.queue.clone());
+        }
+        // Published slots follow the consumer. Only this session can settle
         // batches that never made it to a flush.
         let mut cancelled = None;
         for (_, sink) in self.submits.drain(..) {
             if let Destination::Batch(batch, slot) = sink {
                 let error = cancelled
                     .get_or_insert_with(|| Arc::new(vortex_err!("unpublished batch cancelled")));
-                batch.complete_slot(slot, Err(Arc::clone(error)));
+                settlement.queue(
+                    self.id,
+                    CompletionSink::Batch { batch, slot },
+                    Err(Arc::clone(error)),
+                );
             }
         }
+        settlement.finish(io.as_deref());
     }
 }
 
@@ -125,25 +147,29 @@ impl fmt::Debug for IoSession {
             .field("scope_id", &self.scope_id)
             .field("staged_submits", &self.submits.len())
             .field("staged_releases", &self.releases.len())
-            .field("bytes_held", &self.bytes_held())
             .finish()
     }
 }
 
 impl IoSession {
-    pub(crate) fn new(id: SessionId, scope_id: ScopeId, active_sessions: Arc<AtomicUsize>) -> Self {
+    pub(crate) fn new(
+        scheduler: Weak<IoScheduler>,
+        id: SessionId,
+        scope_id: ScopeId,
+        active_sessions: Arc<AtomicUsize>,
+    ) -> Self {
         active_sessions.fetch_add(1, Ordering::AcqRel);
         Self {
+            scheduler,
             id,
             scope_id,
             next_req_seq: 1,
             inbox: Arc::new(SessionInbox::new()),
+            direct: FxHashMap::default(),
             submits: Vec::with_capacity(32),
             flushing: Vec::with_capacity(32),
             releases: Vec::with_capacity(32),
             releasing: Vec::with_capacity(32),
-            local_ready: Vec::new(),
-            bytes_held: Arc::new(AtomicUsize::new(0)),
             flushed_fetches: Arc::new(AtomicUsize::new(0)),
             active_sessions,
         }
@@ -168,21 +194,25 @@ impl IoSession {
         self.scope_id
     }
 
-    /// Allocates a fresh session-unique `IoRequestId` (bits `61..40` carry 22-bit `SessionId` /
-    /// `DeviceId`, keeping bit 62 clear for `SCOPE_RETAIN_TAG`).
+    /// Allocate a correlation ID within this session. It carries no read policy.
     #[inline]
     pub fn next_request_id(&mut self) -> IoRequestId {
         let seq = self.next_req_seq;
-        self.next_req_seq = self.next_req_seq.wrapping_add(1);
-        IoRequestId((((self.id.0 as u64) & 0x003F_FFFF) << 40) | (seq & 0x00FF_FFFF_FFFF))
+        assert_ne!(seq, u64::MAX, "I/O session sequence exhausted");
+        self.next_req_seq = seq + 1;
+        IoRequestId(seq)
     }
 
+    /// Direct fetches follow this session's inbox until completion or drop.
+    /// Explicit announcements and prefetches remain scope-owned.
     /// Stages a single `IoRequest` into the local submit buffer (zero locks).
     #[inline]
     pub fn submit(&mut self, target: ReadTarget, intent: IoIntent) -> IoRequestId {
         self.submit_placed(target, intent, MemoryPlacement::Host)
     }
 
+    /// Direct fetches follow this session's inbox until completion or drop.
+    /// Explicit announcements and prefetches remain scope-owned.
     /// Stages a single `IoRequest` targeting `placement` (`Host` or `Device(DeviceId)`) into the
     /// local submit buffer (zero locks).
     #[inline]
@@ -192,17 +222,13 @@ impl IoSession {
         intent: IoIntent,
         placement: MemoryPlacement,
     ) -> IoRequestId {
-        let req = IoRequest::new(self.next_request_id(), target, intent).with_placement(placement);
-        let request_id = req.request_id;
-        self.submits.push((req, Destination::Session));
+        let req = IoRequest::new(target, intent).with_placement(placement);
+        let request_id = self.next_request_id();
+        if intent.delivers_completion() {
+            self.direct.insert(request_id, (target, placement));
+        }
+        self.submits.push((req, Destination::Session(request_id)));
         request_id
-    }
-
-    /// Stages an entire [`ReadBatchBuilder`] (`Fetch` reads at `priority` + sibling `Announce` hints,
-    /// preserving per-slot `retain_in_scope` flags) into a single-allocation [`ReadBatch`] for $O(1)$
-    /// completion wake (`R12`, `S2`) with zero side-map allocations!
-    pub fn submit_batch(&mut self, builder: ReadBatchBuilder, priority: Priority) -> ReadBatch {
-        builder.submit_into(self, priority)
     }
 
     /// Withdraw published interest in this host target for the whole scope on
@@ -223,64 +249,13 @@ impl IoSession {
     /// asynchronous physical read deliveries) into `out`.
     pub fn poll_completions(&mut self, out: &mut Vec<Completion>) -> usize {
         let before = out.len();
-        out.append(&mut self.local_ready);
         {
             let mut arrived = self.inbox.arrived.lock();
             out.append(&mut *arrived);
         }
+        for completion in &out[before..] {
+            self.direct.remove(&completion.request_id);
+        }
         out.len() - before
-    }
-
-    /// Returns an epoch-checked [`Waiter`] notified when new completions arrive in this session.
-    #[must_use]
-    pub fn waiter(&self) -> Waiter {
-        self.inbox.queue.waiter()
-    }
-
-    /// Bytes currently accounted as held by this session.
-    #[inline]
-    #[must_use]
-    pub fn bytes_held(&self) -> usize {
-        self.bytes_held.load(Ordering::Acquire)
-    }
-
-    /// Increments session-held byte accounting.
-    #[inline]
-    pub fn add_bytes_held(&self, bytes: usize) {
-        self.bytes_held.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    /// Decrements session-held byte accounting.
-    #[inline]
-    pub fn sub_bytes_held(&self, bytes: usize) {
-        let mut cur = self.bytes_held.load(Ordering::Acquire);
-        loop {
-            let next = cur.saturating_sub(bytes);
-            match self.bytes_held.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    pub(crate) fn deliver_immediate(
-        &mut self,
-        request_id: IoRequestId,
-        batch_slot: Option<(ReadBatch, BatchSlotId)>,
-        result: SharedVortexResult<BufferHandle>,
-    ) {
-        if let Some((batch, slot)) = batch_slot {
-            batch.complete_slot(slot, result);
-        } else {
-            self.local_ready.push(Completion { request_id, result });
-            if self.local_ready.len() == 1 {
-                let _ = self.inbox.queue.notify_all();
-            }
-        }
     }
 }

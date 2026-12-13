@@ -26,7 +26,6 @@
 
 mod runtime_suite {
     use scandal::format::ScanSpec;
-    use std::future::poll_fn;
     use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,8 +41,8 @@ mod runtime_suite {
     use scandal::compile::Blueprint;
     use scandal::host::HostIoDriver;
     use scandal::io::{
-        ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
-        ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+        ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
+        ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
     };
     use scandal::plan::{
         ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
@@ -262,14 +261,13 @@ mod runtime_suite {
 
         fn reads(&self, _rows: &RowSet, out: &mut Vec<IoRequest>) {
             let len = u32::try_from(self.rows * 8).unwrap_or(u32::MAX);
-            out.push(IoRequest {
-                request_id: IoRequestId(0),
-                target: ReadTarget::new(
+            out.push(IoRequest::new(
+                ReadTarget::new(
                     self.object,
                     ByteRead::range_aligned(self.byte_offset, len, Alignment::new(8)),
                 ),
-                intent: IoIntent::Fetch(Priority::Demand),
-            });
+                IoIntent::Fetch(Priority::Demand),
+            ));
         }
 
         fn decode(
@@ -389,34 +387,26 @@ mod runtime_suite {
         let mut vals = Vec::new();
         let mut batches = 0usize;
 
-        poll_fn(|cx| {
-            loop {
-                if let Some(limit_b) = max_batches
-                    && batches >= limit_b
-                {
-                    return Poll::Ready(Ok(std::mem::take(&mut vals)));
-                }
-                match worker.step() {
-                    Ok(Progress::Batch(arr)) => {
-                        if let Err(e) = extract_struct_i64(arr, &mut exec_ctx, &mut vals) {
-                            return Poll::Ready(Err(e));
-                        }
-                        batches += 1;
-                    }
-                    Ok(Progress::Yield) => continue,
-                    Ok(Progress::Blocked(waiter)) => {
-                        pump.kick();
-                        if waiter.register(cx.waker().clone()) {
-                            continue;
-                        }
-                        return Poll::Pending;
-                    }
-                    Ok(Progress::Done) => return Poll::Ready(Ok(std::mem::take(&mut vals))),
-                    Err(e) => return Poll::Ready(Err(e)),
-                }
+        loop {
+            if let Some(limit_b) = max_batches
+                && batches >= limit_b
+            {
+                return Ok(std::mem::take(&mut vals));
             }
-        })
-        .await
+            match worker.step() {
+                Ok(Progress::Batch(arr)) => {
+                    extract_struct_i64(arr, &mut exec_ctx, &mut vals)?;
+                    batches += 1;
+                }
+                Ok(Progress::Yield) => continue,
+                Ok(Progress::Blocked(waiter)) => {
+                    pump.kick();
+                    waiter.wait().await;
+                }
+                Ok(Progress::Done) => return Ok(std::mem::take(&mut vals)),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     async fn drain_scan_values(

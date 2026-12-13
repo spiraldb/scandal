@@ -10,13 +10,12 @@ impl Worker {
         mut pending: PendingNode,
         est_bytes: usize,
     ) -> VortexResult<bool> {
-        let waiter = self.wake_queue.waiter();
-        let waker = Waker::from(Arc::clone(&self.wake_bridge));
+        let waker = Waker::from(Arc::clone(&self.wake_queue));
         let mut cx = Context::from_waker(&waker);
 
-        let (flushed, operation) = match &mut pending {
+        match &mut pending {
             PendingNode::Delete { task, .. } => match task.poll(&mut cx) {
-                Poll::Pending => (task.flushed_fetches() > 0, "DeleteSource::fetch_deleted"),
+                Poll::Pending => {}
                 Poll::Ready(result) => {
                     let deleted = result?;
                     let PendingNode::Delete {
@@ -42,7 +41,7 @@ impl Worker {
                 }
             },
             PendingNode::Lazy { task, .. } => match task.poll(&mut cx) {
-                Poll::Pending => (task.flushed_fetches() > 0, "LazyNode::expand"),
+                Poll::Pending => {}
                 Poll::Ready(result) => {
                     let PendingNode::Lazy {
                         mut visit,
@@ -94,7 +93,7 @@ impl Worker {
                 }
             },
             PendingNode::UnnestElemZones { task, .. } => match task.poll(&mut cx) {
-                Poll::Pending => (task.flushed_fetches() > 0, "EvidenceSource::bind_zone_stat"),
+                Poll::Pending => {}
                 Poll::Ready(Err(e)) => return Err(e),
                 Poll::Ready(Ok((pruned_rows, pruned_zones))) => {
                     let PendingNode::UnnestElemZones {
@@ -129,20 +128,14 @@ impl Worker {
             },
             PendingNode::LeaseNested { state, tasks, .. } => {
                 let mut i = 0;
-                let mut any_ready = false;
-                let mut any_flushed = false;
                 while i < tasks.len() {
                     match tasks[i].1.poll(&mut cx) {
                         Poll::Ready(Err(e)) => return Err(e),
                         Poll::Ready(Ok(arr)) => {
                             let (key, _) = tasks.swap_remove(i);
                             state.selection.insert_nested(key, arr);
-                            any_ready = true;
                         }
                         Poll::Pending => {
-                            if tasks[i].1.flushed_fetches() > 0 {
-                                any_flushed = true;
-                            }
                             i += 1;
                         }
                     }
@@ -160,14 +153,12 @@ impl Worker {
                     self.resume_phase(state, phase, carried_bufs)?;
                     return Ok(true);
                 }
-                (any_ready || any_flushed, "NestedNode::execute")
             }
             PendingNode::NestedFilter { task, .. } => {
-                let (result, advanced) = self.poll_nested_filter(task)?;
-                let Poll::Ready(outcome) = result else {
+                let Poll::Ready(outcome) = task.poll(&mut cx)? else {
                     self.slots
                         .push(PipelineSlot::PendingNode { pending, est_bytes });
-                    return Ok(advanced);
+                    return Ok(false);
                 };
                 let PendingNode::NestedFilter {
                     generation,
@@ -210,11 +201,8 @@ impl Worker {
                 return Ok(true);
             }
         };
-        if !flushed && !self.shared.scheduler.has_pending_io() && !waiter.has_advanced() {
-            vortex_bail!("{operation} returned Poll::Pending with zero I/O submitted or in flight");
-        }
         self.slots
             .push(PipelineSlot::PendingNode { pending, est_bytes });
-        Ok(waiter.has_advanced())
+        Ok(false)
     }
 }

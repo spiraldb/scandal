@@ -21,7 +21,7 @@ A scan engine must **never** own threads, Tokio runtimes, syscalls, or `Instant:
 `vortex-scandal` exposes a pure pull-based state machine:
 - No clock inside the core: `Worker::poll()` / `Worker::step()` take no time argument, and the only time input is explicit host timestamps (`IoScheduler::observe_transfer_sample_ns`)
 - Declarative `IoScheduler::take_reads` / `complete`
-- Epoch-checked `Waiter::register(waker)`
+- Epoch-checked `Waiter::register_scoped(waker)`
 
 This lets every host engine embed `scandal` natively:
 - **DuckDB**: C++ worker threads (`open: None`, `ReusableDict`).

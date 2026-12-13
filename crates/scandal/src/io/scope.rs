@@ -9,9 +9,11 @@ use rustc_hash::FxBuildHasher;
 use vortex_error::VortexResult;
 
 use super::object::{ObjectId, ObjectSpec};
-use super::scheduler::IoScheduler;
+use super::read_batch::{ReadBatch, ReadBatchBuilder};
+use super::scheduler::{IoScheduler, Settlement};
 use super::session::IoSession;
-use super::types::{ByteRead, MemoryPlacement};
+use super::types::{ByteRead, MemoryPlacement, Priority};
+use crate::sync::Waiter;
 
 /// Registers an object with the host serving a particular execution.
 ///
@@ -26,7 +28,7 @@ pub trait ObjectBinding: Send + Sync + fmt::Debug + 'static {
 
 /// Compact identifier for an [`IoScope`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ScopeId(pub u32);
+pub struct ScopeId(pub u64);
 
 // None permanently closes publication. Empty scopes can be reused after clear.
 type Interests = Arc<Mutex<Option<Touched>>>;
@@ -69,11 +71,11 @@ impl Touched {
         }
     }
 
-    fn withdraw(self, scheduler: &IoScheduler, id: ScopeId) {
+    fn withdraw(self, scheduler: &IoScheduler, id: ScopeId, settlement: &mut Settlement) {
         match self {
             Self::Empty => {}
-            Self::One(object, key) => scheduler.drop_scope(id, [object], Some(key)),
-            Self::Objects(objects) => scheduler.drop_scope(id, objects, None),
+            Self::One(object, key) => scheduler.drop_scope(id, [object], Some(key), settlement),
+            Self::Objects(objects) => scheduler.drop_scope(id, objects, None, settlement),
         }
     }
 }
@@ -167,9 +169,11 @@ impl IoScope {
             .chain(children)
             .filter_map(|(id, touched)| touched.lock().take().map(|keys| (id, keys)))
             .collect::<Vec<_>>();
+        let mut settlement = Settlement::default();
         for (id, keys) in withdrawals {
-            keys.withdraw(&self.scheduler, id);
+            keys.withdraw(&self.scheduler, id, &mut settlement);
         }
+        settlement.finish(Some(&self.scheduler));
     }
 
     /// A child clears independently and inherits scan cancellation.
@@ -235,6 +239,31 @@ impl IoScope {
         self.scheduler.session(self)
     }
 
+    /// Publish the full batch before handing out its waitable consumer.
+    pub fn submit_batch(
+        &self,
+        session: &mut IoSession,
+        builder: ReadBatchBuilder,
+        priority: Priority,
+    ) -> ReadBatch {
+        let batch = builder.submit_into(session, priority);
+        self.flush(session);
+        batch
+    }
+
+    /// Publish staged inbox requests and observe their completion epoch.
+    /// An immediate hit or an undrained completion makes the waiter ready.
+    #[must_use]
+    pub fn inbox_waiter(&self, session: &mut IoSession) -> Waiter {
+        self.flush(session);
+        let waiter = session.inbox.queue.waiter();
+        if session.inbox.arrived.lock().is_empty() {
+            waiter
+        } else {
+            Waiter::ready()
+        }
+    }
+
     /// Publish staged requests and releases. Tracking cancellation is mandatory.
     /// Retention of fetched bytes is a separate, per-request choice.
     ///
@@ -264,7 +293,9 @@ impl IoScope {
     pub fn clear(&self) {
         let touched = self.touched.lock().as_mut().map(std::mem::take);
         if let Some(keys) = touched {
-            keys.withdraw(&self.scheduler, self.id);
+            let mut settlement = Settlement::default();
+            keys.withdraw(&self.scheduler, self.id, &mut settlement);
+            settlement.finish(Some(&self.scheduler));
         }
     }
 }

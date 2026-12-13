@@ -1,21 +1,46 @@
 //! Owned futures for format operations that borrow a node, arguments and an I/O context.
 
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll, Waker};
 
 use futures::future::BoxFuture;
+use futures::task::{ArcWake, waker_ref};
+use vortex_error::{VortexResult, vortex_err};
 
 use super::IoCx;
 use crate::io::{IoScheduler, IoScope};
+
+/// A Pending operation must retain a wake path or already have woken.
+/// This includes child sessions and shared-flight followers with no local
+/// submissions. Only the poller owns the original strong reference.
+/// This catches an unregistered Pending. A future that stores a waker must
+/// still arrange to call it when its dependency changes.
+struct TaskWake {
+    parent: Weak<Waker>,
+    signalled: AtomicBool,
+}
+
+impl ArcWake for TaskWake {
+    fn wake_by_ref(this: &Arc<Self>) {
+        this.signalled.store(true, Ordering::Release);
+        if let Some(parent) = this.parent.upgrade() {
+            parent.wake_by_ref();
+        }
+    }
+}
 
 /// A node operation with a dedicated session, driven by the caller's waker.
 ///
 /// Construct the borrowing future on first poll, inside the owning async block. Rust
 /// then drops the operation before what it borrows on completion, cancellation or unwind.
 pub(crate) struct NodeTask<Out> {
-    future: Option<BoxFuture<'static, Out>>,
+    // A stale format waker cannot retain a retired worker.
+    parent: Option<Arc<Waker>>,
+    future: Option<BoxFuture<'static, VortexResult<Out>>>,
+
+    // Probe reports this count as a metric. Only the current poll can authorize a wait.
     flushed_fetches: Arc<AtomicUsize>,
 }
 
@@ -37,7 +62,7 @@ impl<Out: Send + 'static> NodeTask<Out> {
     where
         T: ?Sized + Send + Sync + 'static,
         Arg: Send + Sync + 'static,
-        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, Out>
+        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
             + Send
             + 'static,
     {
@@ -53,7 +78,7 @@ impl<Out: Send + 'static> NodeTask<Out> {
     where
         T: ?Sized + Send + Sync + 'static,
         Arg: Send + Sync + 'static,
-        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, Out>
+        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
             + Send
             + 'static,
     {
@@ -64,6 +89,7 @@ impl<Out: Send + 'static> NodeTask<Out> {
             start(&owner, &arg, &mut io).await
         });
         Self {
+            parent: None,
             future: Some(future),
             flushed_fetches,
         }
@@ -73,14 +99,36 @@ impl<Out: Send + 'static> NodeTask<Out> {
         self.flushed_fetches.load(Ordering::Acquire)
     }
 
-    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Out> {
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<VortexResult<Out>> {
         let Some(future) = self.future.as_mut() else {
-            return Poll::Pending;
+            return Poll::Ready(Err(vortex_err!("completed node task polled again")));
         };
-        let result = future.as_mut().poll(cx);
-        if result.is_ready() {
+        // A previous wake can still be returning while this poll runs.
+        // Only a registration made for this poll can authorize parking.
+        self.parent = None;
+        let parent = Arc::new(cx.waker().clone());
+        let mut signal = Arc::new(TaskWake {
+            parent: Arc::downgrade(&parent),
+            signalled: AtomicBool::new(false),
+        });
+        let wake = &mut signal;
+        let result = {
+            let waker = waker_ref(wake);
+            future.as_mut().poll(&mut Context::from_waker(&waker))
+        };
+        if result.is_pending() {
+            // Acquire uniqueness before checking the flag. A racing wake
+            // either keeps its reference or publishes the flag before drop.
+            if Arc::get_mut(wake).is_none_or(|w| w.signalled.load(Ordering::Acquire)) {
+                self.parent = Some(parent);
+                return Poll::Pending;
+            }
             self.future = None;
+            return Poll::Ready(Err(vortex_err!(
+                "format operation returned Pending with zero I/O submitted or other wakeup registered"
+            )));
         }
+        self.future = None;
         result
     }
 }
@@ -162,5 +210,94 @@ mod tests {
         assert!(matches!(survivor.poll(&mut cx), Poll::Ready(Ok(8))));
         assert_eq!(scheduler.active_sessions(), 0);
         assert!(!scheduler.has_pending_io());
+    }
+
+    #[test]
+    fn descendant_subscription_rebinds_and_completed_io_cannot_hide_a_stall() {
+        let scheduler = Arc::new(IoScheduler::default());
+        let object = scheduler.register(ObjectSpec::new(
+            ObjectIdentity::named("child"),
+            1,
+            None,
+            Some(16),
+        ));
+        let scope = Arc::new(scheduler.scope());
+        let mut task = NodeTask::new_in_scope(
+            Arc::new(object),
+            (),
+            Arc::clone(&scope),
+            |object, (), io| {
+                Box::pin(async move {
+                    let child = io.child_scope();
+                    let mut session = child.session();
+                    let mut nested = crate::plan::IoCx::new(&child, &mut session);
+                    nested
+                        .fetch([ReadTarget::new(*object, ByteRead::range(0, 8))])
+                        .await?;
+                    futures::future::pending::<VortexResult<()>>().await
+                })
+            },
+        );
+        let a = Arc::new(WakeFlag::default());
+        let b = Arc::new(WakeFlag::default());
+        let old = Waker::from(Arc::clone(&a));
+        let new = Waker::from(Arc::clone(&b));
+        for _ in 0..32 {
+            assert!(task.poll(&mut Context::from_waker(&old)).is_pending());
+        }
+        assert!(task.poll(&mut Context::from_waker(&new)).is_pending());
+        drop(old);
+        assert_eq!(Arc::strong_count(&a), 1);
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+        let mut peer = scope.session();
+        let _ = peer.submit(
+            ReadTarget::new(object, ByteRead::range(8, 8)),
+            crate::io::IoIntent::Fetch(crate::io::Priority::Demand),
+        );
+        scope.flush(&mut peer);
+        scheduler.complete(
+            reads[0].id,
+            Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(5, 8)),
+                None,
+            )),
+        );
+        assert!(scheduler.has_pending_io());
+        assert!(b.0.load(Ordering::Acquire));
+        assert!(matches!(
+            task.poll(&mut Context::from_waker(&new)),
+            Poll::Ready(Err(_))
+        ));
+        drop(peer);
+        assert!(!scheduler.has_live_io());
+    }
+
+    #[test]
+    fn previous_poll_waker_cannot_authorize_a_second_suspension() {
+        let scheduler = Arc::new(IoScheduler::default());
+        let held = Arc::new(parking_lot::Mutex::new(None::<Waker>));
+        let mut task = NodeTask::new(Arc::clone(&held), (), &scheduler, |held, (), _| {
+            Box::pin(std::future::poll_fn(move |cx| {
+                let mut previous = held.lock();
+                if previous.is_none() {
+                    *previous = Some(cx.waker().clone());
+                }
+                Poll::<VortexResult<()>>::Pending
+            }))
+        });
+        let flag = Arc::new(WakeFlag::default());
+        let wake = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&wake);
+        assert!(task.poll(&mut cx).is_pending());
+        held.lock().as_ref().expect("registered").wake_by_ref();
+        // A completion is still returning from wake_by_ref, holding the old waker.
+        // The second poll did not register or issue another wake.
+        assert!(matches!(task.poll(&mut cx), Poll::Ready(Err(_))));
+        drop(wake);
+        assert_eq!(Arc::strong_count(&flag), 1);
+        flag.0.store(false, Ordering::Release);
+        held.lock().as_ref().expect("stale").wake_by_ref();
+        assert!(!flag.0.load(Ordering::Acquire));
     }
 }

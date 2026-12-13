@@ -139,14 +139,8 @@ pub(super) fn stage_zone_read_batch(
     retain: bool,
 ) -> ReadBatch {
     let mut b = ReadBatchBuilder::with_capacity(1);
-    if retain {
-        b.add_fetch_retained(target, true);
-    } else {
-        b.add_fetch(target);
-    }
-    let batch = b.submit_into(io.session_mut(), Priority::Pioneer);
-    io.flush();
-    batch
+    b.add_fetch_retained(target, retain);
+    io.submit_batch(b, Priority::Pioneer)
 }
 
 pub(super) async fn await_zone_read_batch(batch: ReadBatch) -> VortexResult<BufferHandle> {

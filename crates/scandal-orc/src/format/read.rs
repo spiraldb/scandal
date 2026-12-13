@@ -58,7 +58,7 @@ impl StripeMetadata {
             footer_len,
         };
         let mut requests = Vec::with_capacity(2);
-        layout.emit_1rtt_metadata_reads(0, &mut requests);
+        layout.emit_1rtt_metadata_reads(&mut requests);
         let [index, footer] =
             fetch::<2>(io, requests.into_iter().map(|r: IoRequest| r.target)).await?;
         let columns = Self::parse_footer(host(&footer)?)?;

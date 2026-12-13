@@ -123,7 +123,9 @@ fn losing_the_prefix_never_publishes_a_buffered_suffix() -> VortexResult<()> {
             panic!("peer should park")
         };
         let wakes = Arc::new(Notify::default());
-        assert!(!waiter.register(Arc::clone(&wakes).into()));
+        let _subscription = waiter
+            .register_scoped(Arc::clone(&wakes).into())
+            .expect("park");
         if executed {
             let held = first.execute()?;
             assert_eq!(wakes.0.load(Ordering::Relaxed), 0);

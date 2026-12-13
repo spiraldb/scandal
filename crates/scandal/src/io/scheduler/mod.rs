@@ -2,29 +2,31 @@
 
 mod admission;
 mod ahead;
-pub(crate) use ahead::ReadAhead;
+pub(crate) use ahead::{InterestSink, ReadAhead};
 mod completion;
 mod demand;
 mod dispatch;
 mod flush;
+mod ready;
 mod reclaim;
 mod reservation;
+mod seeds;
+mod settlement;
 mod shards;
+pub(super) use settlement::Settlement;
 #[cfg(test)]
 mod tests;
 mod withdrawal;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
-use smallvec::SmallVec;
-use vortex_array::buffer::BufferHandle;
-use vortex_error::{SharedVortexResult, vortex_err};
+use vortex_error::vortex_err;
 
 use crate::budget::SegmentBudget;
 use crate::io::object::{ObjectId, ObjectIdentity, ObjectSpec};
@@ -35,7 +37,7 @@ use crate::kernel::ObjectLatencyProfile;
 use crate::sync::{WaitQueue, Waiter};
 
 pub use self::admission::IoAdmission;
-use self::demand::{BatchDeliveries, Demand, EntryState, SessionDeliveries};
+use self::demand::{Demand, EntryState};
 use self::reservation::{ReadReservation, ReadSlots};
 use self::shards::ShardIndex;
 
@@ -52,14 +54,12 @@ pub(super) fn stripe_shift_for_coalesce(max_size: u64) -> u32 {
 
 #[repr(align(128))]
 struct SubShard {
-    queued_in_formable: AtomicBool,
     demand: Mutex<Demand>,
 }
 
 impl SubShard {
     fn new() -> Self {
         Self {
-            queued_in_formable: AtomicBool::new(false),
             demand: Mutex::new(Demand::new()),
         }
     }
@@ -84,7 +84,6 @@ struct ObjectShard {
     latency_bw_bps: CachePadded<AtomicU64>,
     slots: Arc<ReadSlots>,
     seeded_mask: CachePadded<AtomicU16>,
-    pioneer_mask: CachePadded<AtomicU16>,
     object_len: CachePadded<AtomicU64>,
     sub_shards: [SubShard; NUM_SUB_SHARDS],
 }
@@ -107,23 +106,19 @@ impl ObjectShard {
     }
 
     #[inline]
-    fn set_object_len(&self, len: u64) {
-        self.object_len.store(len, Ordering::Release);
-    }
-
-    #[inline]
-    fn update_seed_masks(&self, sub_idx: usize, has_seeds: bool, has_pioneer: bool) {
-        let bit = 1u16 << sub_idx;
-        if has_seeds {
-            self.seeded_mask.fetch_or(bit, Ordering::Release);
-        } else {
-            self.seeded_mask.fetch_and(!bit, Ordering::Release);
-        }
-        if has_pioneer {
-            self.pioneer_mask.fetch_or(bit, Ordering::Release);
-        } else {
-            self.pioneer_mask.fetch_and(!bit, Ordering::Release);
-        }
+    fn accept_length(&self, len: u64) -> bool {
+        // Suffixes published after discovery are keyed by their absolute
+        // range. A different length requires a new object registration.
+        len != u64::MAX
+            && match self.object_len.compare_exchange(
+                u64::MAX,
+                len,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => true,
+                Err(known) => known == len,
+            }
     }
 }
 
@@ -154,8 +149,23 @@ impl Registry {
 #[repr(align(128))]
 struct PaddedUsize(AtomicUsize);
 
-#[repr(align(128))]
-struct PaddedFormable(Mutex<VecDeque<(Arc<ObjectShard>, usize)>>);
+/// One charge moves with each published fetch, including across retries.
+/// Terminal delivery, withdrawal and rejection all release it by ownership.
+struct LiveFetch(Arc<PaddedUsize>);
+
+impl LiveFetch {
+    fn acquire(count: &Arc<PaddedUsize>) -> Self {
+        count.0.fetch_add(1, Ordering::Release);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for LiveFetch {
+    fn drop(&mut self) {
+        let previous = self.0.0.fetch_sub(1, Ordering::Release);
+        debug_assert_ne!(previous, 0);
+    }
+}
 
 #[repr(align(128))]
 struct PaddedU64(AtomicU64);
@@ -176,20 +186,14 @@ pub struct IoScheduler {
     shards: ShardIndex,
     cached_stripes: Mutex<BTreeSet<(ObjectId, usize)>>,
     retired_reads: Mutex<HashMap<PhysicalReadId, ReadReservation, FxBuildHasher>>,
-    formable: [PaddedFormable; NUM_SUB_SHARDS],
-    pioneer_formable: PaddedFormable,
-    pioneer_formable_len: PaddedUsize,
-    formable_cursor: PaddedUsize,
-    formable_len: PaddedUsize,
+    ready: ready::Ready,
     forming_reads: PaddedUsize,
     in_flight_reads: PaddedUsize,
-    pending_fetches: PaddedUsize,
+    pending_fetches: Arc<PaddedUsize>,
     in_flight_bytes: PaddedUsize,
     gap_slab_bytes: PaddedUsize,
     held_host_bytes: PaddedUsize,
-    next_seed_seq: PaddedU64,
-    next_session_id: AtomicU32,
-    next_scope_id: AtomicU32,
+    next_owner_id: AtomicU64,
     active_sessions: Arc<AtomicUsize>,
     driver_queue: WaitQueue,
     orphan_epoch: PaddedU64,
@@ -202,10 +206,7 @@ impl fmt::Debug for IoScheduler {
             .field("limits", &self.limits)
             .field("in_flight_reads", &self.in_flight_reads())
             .field("in_flight_bytes", &self.in_flight_bytes())
-            .field(
-                "formable_shards",
-                &self.formable_len.0.load(Ordering::Relaxed),
-            )
+            .field("formable_shards", &self.ready.len())
             .finish()
     }
 }
@@ -231,20 +232,14 @@ impl IoScheduler {
             shards: ShardIndex::default(),
             cached_stripes: Mutex::default(),
             retired_reads: Mutex::new(HashMap::with_hasher(FxBuildHasher)),
-            formable: std::array::from_fn(|_| PaddedFormable(Mutex::new(VecDeque::new()))),
-            pioneer_formable: PaddedFormable(Mutex::new(VecDeque::new())),
-            pioneer_formable_len: PaddedUsize(AtomicUsize::new(0)),
-            formable_cursor: PaddedUsize(AtomicUsize::new(0)),
-            formable_len: PaddedUsize(AtomicUsize::new(0)),
+            ready: ready::Ready::default(),
             forming_reads: PaddedUsize(AtomicUsize::new(0)),
             in_flight_reads: PaddedUsize(AtomicUsize::new(0)),
-            pending_fetches: PaddedUsize(AtomicUsize::new(0)),
+            pending_fetches: Arc::new(PaddedUsize(AtomicUsize::new(0))),
             in_flight_bytes: PaddedUsize(AtomicUsize::new(0)),
             gap_slab_bytes: PaddedUsize(AtomicUsize::new(0)),
             held_host_bytes: PaddedUsize(AtomicUsize::new(0)),
-            next_seed_seq: PaddedU64(AtomicU64::new(1)),
-            next_session_id: AtomicU32::new(1),
-            next_scope_id: AtomicU32::new(1),
+            next_owner_id: AtomicU64::new(1),
             active_sessions: Arc::new(AtomicUsize::new(0)),
             driver_queue: WaitQueue::new(),
             orphan_epoch: PaddedU64(AtomicU64::new(0)),
@@ -322,7 +317,6 @@ impl IoScheduler {
             latency_bw_bps: CachePadded(AtomicU64::new(profile.bandwidth_bytes_per_sec)),
             slots: Arc::clone(slots),
             seeded_mask: CachePadded(AtomicU16::new(0)),
-            pioneer_mask: CachePadded(AtomicU16::new(0)),
             object_len: CachePadded(AtomicU64::new(spec.len.unwrap_or(u64::MAX))),
             stripe_shift: stripe_shift_for_coalesce(spec.coalesce.map_or(1 << 20, |c| c.max_size)),
             spec,
@@ -499,10 +493,8 @@ impl IoScheduler {
             return false;
         };
 
-        let mut rejected_inboxes: SessionDeliveries = SmallVec::new();
-        let mut rejected_batches: BatchDeliveries = SmallVec::new();
-        let unreg_err: SharedVortexResult<BufferHandle> =
-            Err(Arc::new(vortex_err!("ObjectId {:?} unregistered", id)));
+        let mut rejected = Settlement::default();
+        let unreg_err = Arc::new(vortex_err!("ObjectId {:?} unregistered", id));
 
         // Keep the old slot reachable by completions until every demand lock
         // has transferred its charges. Object IDs are never reused. A caller
@@ -516,13 +508,11 @@ impl IoScheduler {
             demand.retired = true;
             self.cache_transition(&shard, sub_idx, demand.has_host_cache(), false);
             demand.held_host_count = 0;
-            removed_seeds |= demand.has_seeds();
+            removed_seeds |= !demand.seeds.is_empty();
             let slabs = std::mem::take(&mut demand.gap_slabs);
             let entries = std::mem::take(&mut demand.entries);
             demand.wanted_ranges.clear();
-            for ring in &mut demand.seeds {
-                ring.clear();
-            }
+            demand.seeds = Default::default();
 
             if !demand.in_flight.is_empty() {
                 orphaned = true;
@@ -531,27 +521,31 @@ impl IoScheduler {
                     retired.insert(PhysicalReadId::pack(id, seq), group.reservation);
                 }
             }
-            shard.update_seed_masks(sub_idx, false, false);
-            demand.in_flight_count = 0;
+            self.reconcile(&shard, sub_idx, &demand);
             drop(demand);
-            self.remove_formable_if_present(&shard, sub_idx);
             // Cached permits can wake a host that reenters complete(). Settle
             // them only after the ID handoff and outside every demand lock.
-            let slabs: usize = slabs.into_iter().map(|s| s.buffer.len()).sum();
+            let slabs: usize = slabs
+                .into_iter()
+                .map(|s| {
+                    let len = s.buffer.len();
+                    rejected.deferred.slab(s);
+                    len
+                })
+                .sum();
             let mut held = 0usize;
             for (k, entry) in entries {
                 if !entry.fetches.is_empty() {
-                    self.queue_rejected_fetches(
-                        entry.fetches,
-                        &unreg_err,
-                        &mut rejected_inboxes,
-                        &mut rejected_batches,
-                    );
+                    rejected.reject(entry.fetches, Arc::clone(&unreg_err));
                 }
-                if let EntryState::Held { buffer, .. } = entry.state
-                    && k.1 == MemoryPlacement::Host
+                if let EntryState::Held {
+                    buffer, _permit, ..
+                } = entry.state
                 {
-                    held = held.saturating_add(buffer.len());
+                    if k.1 == MemoryPlacement::Host {
+                        held = held.saturating_add(buffer.len());
+                    }
+                    rejected.deferred.buffer(buffer, _permit);
                 }
             }
             drained_slab_bytes = drained_slab_bytes.saturating_add(slabs);
@@ -569,35 +563,40 @@ impl IoScheduler {
                 .0
                 .fetch_sub(drained_held_bytes, Ordering::Relaxed);
         }
-        if orphaned {
-            self.notify_orphaned();
-        } else if removed_seeds
-            || ((drained_slab_bytes > 0 || drained_held_bytes > 0)
-                && self.may_have_waiting_demand(0))
-        {
-            self.notify_driver();
-        }
-        for (_, batch, mut slots) in rejected_batches {
-            batch.complete_slots(&mut slots);
-        }
-        for (_, inbox, mut completions) in rejected_inboxes {
-            inbox.deliver_batch(&mut completions);
-        }
+        rejected.orphaned |= orphaned;
+        rejected.driver_changed |=
+            removed_seeds || drained_slab_bytes > 0 || drained_held_bytes > 0;
+        rejected.finish(Some(self));
         true
+    }
+
+    fn allocate_owner(&self) -> u64 {
+        // Zero marks exhaustion. Never recycle a live scope or inbox.
+        let id = self
+            .next_owner_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .unwrap_or(0);
+        assert_ne!(id, 0, "I/O owner identifiers exhausted");
+        id
     }
 
     /// Creates a new RAII [`IoScope`] bound to this scheduler.
     #[must_use]
     pub fn scope(self: &Arc<Self>) -> IoScope {
-        let id = ScopeId(self.next_scope_id.fetch_add(1, Ordering::Relaxed));
+        let id = ScopeId(self.allocate_owner());
         IoScope::new(id, Arc::clone(self))
     }
 
     /// Creates a new worker [`IoSession`] associated with `scope`.
     #[must_use]
     pub(super) fn session(&self, scope: &IoScope) -> IoSession {
-        let id = SessionId(self.next_session_id.fetch_add(1, Ordering::Relaxed));
-        IoSession::new(id, scope.id(), Arc::clone(&self.active_sessions))
+        let id = SessionId(self.allocate_owner());
+        IoSession::new(
+            Arc::downgrade(scope.scheduler()),
+            id,
+            scope.id(),
+            Arc::clone(&self.active_sessions),
+        )
     }
 
     /// Number of currently live [`IoSession`]s sharing this scheduler across workers/partitions.
@@ -678,35 +677,28 @@ impl IoScheduler {
         }))
     }
 
-    /// Returns `true` iff any `PhysicalRead` is currently in flight, being formed in `take_reads`,
-    /// or any demand seed is queued.
+    /// Samples in-flight, forming and dispatchable work. Concurrent drivers
+    /// can move work between these gauges. Use the driver waiter to park.
     #[inline]
     #[must_use]
     pub fn has_pending_io(&self) -> bool {
         self.in_flight_reads.0.load(Ordering::Acquire) > 0
             || self.forming_reads.0.load(Ordering::Acquire) > 0
-            || self.formable_len.0.load(Ordering::Acquire) > 0
+            || self.ready.len() > 0
     }
 
     /// Lock-free check for whether new demand seeds are waiting to be formed by `take_reads`.
     #[inline]
     #[must_use]
     pub fn has_formable_io(&self) -> bool {
-        self.formable_len.0.load(Ordering::Acquire) > 0
+        self.ready.len() > 0
     }
 
     /// Pricing hint for work that can advance a consumer. Count published
-    /// fetches across queueing, coalescing and retries. Stale seed tickets,
+    /// fetches across queueing, coalescing and retries. Passive
     /// cache hints and unacknowledged orphan transfers have no waiting consumer.
     pub(crate) fn has_live_io(&self) -> bool {
         self.pending_fetches.0.load(Ordering::Acquire) != 0
-    }
-
-    fn settle_fetches(&self, count: usize) {
-        if count != 0 {
-            let previous = self.pending_fetches.0.fetch_sub(count, Ordering::Release);
-            debug_assert!(previous >= count);
-        }
     }
 
     /// Whether a seed is queued or another drain could still requeue it.
@@ -754,105 +746,5 @@ impl IoScheduler {
     #[must_use]
     pub fn object_spec(&self, object_id: ObjectId) -> Option<ObjectSpec> {
         Some(self.shard(object_id)?.spec.clone())
-    }
-
-    fn enqueue_formable(&self, shard: &Arc<ObjectShard>, sub_idx: usize) {
-        let sub = &shard.sub_shards[sub_idx];
-        if !sub.queued_in_formable.load(Ordering::Acquire) {
-            let is_pioneer = (shard.pioneer_mask.load(Ordering::Acquire) & (1u16 << sub_idx)) != 0;
-            if is_pioneer {
-                let mut q = self.pioneer_formable.0.lock();
-                if !sub.queued_in_formable.swap(true, Ordering::AcqRel) {
-                    q.push_back((Arc::clone(shard), sub_idx));
-                    self.pioneer_formable_len.0.fetch_add(1, Ordering::Release);
-                    self.formable_len.0.fetch_add(1, Ordering::Release);
-                }
-            } else {
-                let mut q = self.formable[sub_idx].0.lock();
-                if !sub.queued_in_formable.swap(true, Ordering::AcqRel) {
-                    q.push_back((Arc::clone(shard), sub_idx));
-                    self.formable_len.0.fetch_add(1, Ordering::Release);
-                }
-            }
-        }
-    }
-
-    fn pop_formable(&self) -> Option<(Arc<ObjectShard>, usize)> {
-        if self.pioneer_formable_len.0.load(Ordering::Acquire) > 0 {
-            let mut q = self.pioneer_formable.0.lock();
-            if let Some((shard, sub_idx)) = q.pop_front() {
-                self.pioneer_formable_len.0.fetch_sub(1, Ordering::AcqRel);
-                self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
-                shard.sub_shards[sub_idx]
-                    .queued_in_formable
-                    .store(false, Ordering::Release);
-                return Some((shard, sub_idx));
-            }
-        }
-        let start = self.formable_cursor.0.fetch_add(1, Ordering::Relaxed);
-        for offset in 0..NUM_SUB_SHARDS {
-            let idx = (start.wrapping_add(offset)) & (NUM_SUB_SHARDS - 1);
-            if let Some(mut q) = self.formable[idx].0.try_lock()
-                && let Some((shard, sub_idx)) = q.pop_front()
-            {
-                self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
-                shard.sub_shards[sub_idx]
-                    .queued_in_formable
-                    .store(false, Ordering::Release);
-                return Some((shard, sub_idx));
-            }
-        }
-        for offset in 0..NUM_SUB_SHARDS {
-            let idx = (start.wrapping_add(offset)) & (NUM_SUB_SHARDS - 1);
-            let mut q = self.formable[idx].0.lock();
-            if let Some((shard, sub_idx)) = q.pop_front() {
-                self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
-                shard.sub_shards[sub_idx]
-                    .queued_in_formable
-                    .store(false, Ordering::Release);
-                return Some((shard, sub_idx));
-            }
-        }
-        None
-    }
-
-    fn snapshot_formable(&self) -> smallvec::SmallVec<[(Arc<ObjectShard>, usize); 8]> {
-        let mut out = smallvec::SmallVec::new();
-        {
-            let q = self.pioneer_formable.0.lock();
-            out.extend(q.iter().cloned());
-        }
-        for f in &self.formable {
-            let q = f.0.lock();
-            out.extend(q.iter().cloned());
-        }
-        out
-    }
-
-    fn remove_formable_if_present(&self, shard: &Arc<ObjectShard>, sub_idx: usize) {
-        let sub = &shard.sub_shards[sub_idx];
-        if sub.queued_in_formable.load(Ordering::Acquire) {
-            let mut q = self.formable[sub_idx].0.lock();
-            if sub.queued_in_formable.swap(false, Ordering::AcqRel) {
-                if let Some(pos) = q
-                    .iter()
-                    .position(|(s, si)| Arc::ptr_eq(s, shard) && *si == sub_idx)
-                {
-                    q.remove(pos);
-                    self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
-                } else {
-                    drop(q);
-                    let mut pq = self.pioneer_formable.0.lock();
-                    if let Some(pos) = pq
-                        .iter()
-                        .position(|(s, si)| Arc::ptr_eq(s, shard) && *si == sub_idx)
-                    {
-                        pq.remove(pos);
-                        self.pioneer_formable_len.0.fetch_sub(1, Ordering::AcqRel);
-                        self.formable_len.0.fetch_sub(1, Ordering::AcqRel);
-                    }
-                }
-            }
-        }
     }
 }

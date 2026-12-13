@@ -13,6 +13,7 @@ use crate::io::types::{
 
 use super::super::demand::{Demand, DemandKey, EntryState, InFlightGroup};
 use super::super::reservation::{ReadCharge, ReadReservation};
+use super::super::seeds::{Pass, Ticket};
 use super::super::{IoScheduler, ObjectShard};
 
 #[derive(Clone, Copy)]
@@ -20,10 +21,13 @@ pub(super) struct Seed {
     pub key: DemandKey,
     pub priority: Priority,
     sequence: u64,
-    position: usize,
 }
 
 impl Seed {
+    pub fn ticket(self) -> Ticket {
+        (self.priority, self.sequence)
+    }
+
     fn is_current(self, demand: &Demand) -> bool {
         demand.entries.get(&self.key).is_some_and(|entry| matches!(
             entry.state, EntryState::Wanted { seed_key: Some(token) } if token == (self.priority, self.sequence)
@@ -32,10 +36,14 @@ impl Seed {
 
     /// An upgrade, another dispatch, or cancellation may have consumed this
     /// ticket while the executor was obtaining memory.
-    pub fn restore(self, demand: &mut Demand) {
+    pub fn restore(self, demand: &mut Demand) -> bool {
         if self.is_current(demand) {
-            let queue = &mut demand.seeds[self.priority as usize];
-            queue.insert(self.position.min(queue.len()), (self.sequence, self.key));
+            demand
+                .seeds
+                .restore((self.priority, self.sequence), self.key);
+            true
+        } else {
+            false
         }
     }
 }
@@ -51,7 +59,7 @@ pub(super) struct ReadOffer {
     pub seed: Seed,
     read: ByteRead,
     members: Vec<DemandKey>,
-    speculative_span: bool,
+    needs_speculative_credit: bool,
 }
 
 impl ReadOffer {
@@ -59,12 +67,16 @@ impl ReadOffer {
         demand: &mut Demand,
         session: Option<SessionId>,
         remaining: Option<usize>,
+        pass: Pass,
+        after: Option<Ticket>,
         coalesce: Option<CoalesceConfig>,
         scheduler: &IoScheduler,
     ) -> Option<Self> {
-        let (priority, position, sequence, key) = match session {
-            Some(id) => demand.peek_seed_for_session(id),
-            None => demand.peek_fitting_seed(remaining),
+        let ((priority, sequence), key) = match session {
+            Some(id) => demand
+                .seeds
+                .first_matching(pass, after, |key| demand.entries[&key].seeds_for(id)),
+            None => demand.seeds.fitting(pass, after, remaining),
         }?;
         let (read, placement) = key;
         let limit = if priority == Priority::Pioneer {
@@ -75,18 +87,13 @@ impl ReadOffer {
         if limit.is_some_and(|free| read.len() > free) {
             return None;
         }
-        let alignment = demand.entries.get(&key)?.alignment;
+        let alignment = demand.entries.get(&key)?.alignment();
         let seed = Seed {
             key,
             priority,
             sequence,
-            position,
         };
-        if position == 0 {
-            demand.pop_seed_front(priority);
-        } else {
-            demand.pop_seed_at(priority, position);
-        }
+        demand.seeds.remove((priority, sequence));
 
         let (read, members) = match read {
             ByteRead::Suffix { .. } => (read, vec![key]),
@@ -121,7 +128,7 @@ impl ReadOffer {
         // A prefetch joining a required range costs nothing extra. If a
         // distinct speculative neighbor extends it, fund the enlarged span
         // as speculation and fall back to the seed if it does not fit.
-        let speculative_span = priority == Priority::Prefetch
+        let needs_speculative_credit = priority == Priority::Prefetch
             || (members.len() > 1
                 && scheduler.budget().is_some()
                 && members[1..].iter().any(|key| {
@@ -134,7 +141,7 @@ impl ReadOffer {
             seed,
             read,
             members,
-            speculative_span,
+            needs_speculative_credit,
         })
     }
 
@@ -171,7 +178,7 @@ impl ReadOffer {
             })
         };
         if self.members.len() > 1 {
-            let optional = if self.speculative_span {
+            let optional = if self.needs_speculative_credit {
                 Transfer::Prefetch
             } else {
                 Transfer::Coalesced
@@ -224,10 +231,14 @@ impl ReadOffer {
                         // Another driver may have failed a mixed read and
                         // requeued this neighbor in isolation during funding.
                         && (self.members.len() == 1 || demand.can_coalesce(*key))
-                        && (self.speculative_span || entry.has_required_seed())
-                        && entry.alignment <= self.read.alignment()
-                        && (key.1.is_host() || self.read.preserves_alignment(key.0.with_alignment(entry.alignment)))
-                        && session.is_none_or(|id| entry.has_session(id))
+                        && (self.needs_speculative_credit || entry.has_required_seed())
+                        && entry.alignment() == key.0.alignment()
+                        && (key.1.is_host() || self.read.preserves_alignment(key.0))
+                        && session.is_none_or(|id| if *key == self.seed.key {
+                            entry.seeds_for(id)
+                        } else {
+                            entry.has_session(id)
+                        })
                 })
             })
     }
@@ -249,8 +260,7 @@ impl ReadOffer {
         };
         let id = PhysicalReadId::pack(shard.id, seq);
         let placement = self.seed.key.1;
-        let speculative_span = demand.commit_coalesced_members(&self.members, id);
-        demand.in_flight_count += 1;
+        let speculative_span = demand.commit_coalesced_members(&self.members);
         demand.in_flight.insert(
             seq,
             InFlightGroup {

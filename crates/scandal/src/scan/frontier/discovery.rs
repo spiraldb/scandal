@@ -300,7 +300,7 @@ mod tests {
         let frontier = Frontier::new();
         frontier.set_lazy_scout_limit(1);
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let scope = Arc::new(scheduler.scope());
+        let scope = Arc::new((None, scheduler.scope()));
         let retained = Arc::downgrade(&scope);
         let (mut run, _) = PartitionRun::from_sequence(
             0,

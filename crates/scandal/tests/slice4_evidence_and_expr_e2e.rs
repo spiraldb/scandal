@@ -35,8 +35,8 @@ use futures::future::BoxFuture;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::format::ScanSpec;
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId, ObjectIdentity,
-    ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+    PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::kernel::CoalesceConfig;
 use scandal::plan::{
@@ -252,11 +252,10 @@ impl LeafNode for IoBackedLeaf {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let len_u32 =
             u32::try_from(self.byte_range.end - self.byte_range.start).unwrap_or(u32::MAX);
-        out.push(IoRequest {
-            request_id: IoRequestId(0),
-            target: ReadTarget::new(self.object, ByteRead::range(self.byte_range.start, len_u32)),
-            intent: IoIntent::Fetch(Priority::Demand),
-        });
+        out.push(IoRequest::new(
+            ReadTarget::new(self.object, ByteRead::range(self.byte_range.start, len_u32)),
+            IoIntent::Fetch(Priority::Demand),
+        ));
     }
 
     fn decode(
@@ -842,25 +841,10 @@ impl scandal::plan::DeleteSource for AsyncIoDeleteSource {
         let target = ReadTarget::new(self.object, ByteRead::range(0, 64));
         let mut builder = scandal::io::ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = io.session_mut().submit_batch(builder, Priority::Demand);
-        io.flush();
+        let batch = io.submit_batch(builder, Priority::Demand);
 
         Box::pin(async move {
-            let _read = std::future::poll_fn(|cx| match batch.poll() {
-                scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                scandal::io::ReadBatchStep::Blocked(waiter) => {
-                    if waiter.register(cx.waker().clone()) {
-                        match batch.poll() {
-                            scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                            scandal::io::ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
-                        }
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                }
-            })
-            .await
-            .map_err(|e| vortex_error::vortex_err!("{e}"))?;
+            let _read = batch.wait().await?;
             Ok(out)
         })
     }
@@ -918,25 +902,10 @@ impl scandal::plan::NestedNode for AsyncStructNestedNode {
         let target = ReadTarget::new(self.object, ByteRead::range(0, 64));
         let mut builder = scandal::io::ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = io.session_mut().submit_batch(builder, Priority::Demand);
-        io.flush();
+        let batch = io.submit_batch(builder, Priority::Demand);
 
         Box::pin(async move {
-            let _read = std::future::poll_fn(|cx| match batch.poll() {
-                scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                scandal::io::ReadBatchStep::Blocked(waiter) => {
-                    if waiter.register(cx.waker().clone()) {
-                        match batch.poll() {
-                            scandal::io::ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                            scandal::io::ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
-                        }
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                }
-            })
-            .await
-            .map_err(|e| vortex_error::vortex_err!("{e}"))?;
+            let _read = batch.wait().await?;
             let n = u64::try_from(arr.len()).unwrap_or(0);
             if rows.len() == n {
                 return Ok(arr);

@@ -158,7 +158,7 @@ impl ByteRead {
 
     /// Resolve a suffix against one snapshot of the physical extent. Callers
     /// must use that same snapshot to choose a stripe and its demand key.
-    pub(super) fn resolve_suffix(self, object_len: Option<u64>) -> Self {
+    pub(crate) fn resolve_suffix(self, object_len: Option<u64>) -> Self {
         match (self, object_len) {
             (Self::Suffix { len }, Some(total)) => {
                 let actual = u64::from(len).min(total);
@@ -334,39 +334,37 @@ impl ReadTarget {
 /// Full scheduler I/O request submitted through `IoSession` or `ReadBatch`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IoRequest {
-    pub request_id: IoRequestId,
     pub target: ReadTarget,
     pub intent: IoIntent,
+    placement: MemoryPlacement,
+    scope_retain: bool,
 }
 
 impl IoRequest {
     /// Constructs an `IoRequest` (defaulting `placement` to [`MemoryPlacement::Host`]).
     #[must_use]
-    pub const fn new(request_id: IoRequestId, target: ReadTarget, intent: IoIntent) -> Self {
+    pub const fn new(target: ReadTarget, intent: IoIntent) -> Self {
         Self {
-            request_id,
+            placement: MemoryPlacement::Host,
+            scope_retain: false,
             target,
             intent,
         }
     }
 
-    /// Decodes the [`MemoryPlacement`] carried on this request (defaulting to [`MemoryPlacement::Host`]).
-    ///
-    /// To preserve 100% struct-literal compatibility for existing `IoRequest { request_id, target, intent }`
-    /// callers across format & engine crates, `Device(DeviceId)` placement is encoded losslessly in
-    /// the top bits (`bit 63 = 1` sentinel + `23`-bit `DeviceId` in `bits 62..40`, leaving `40` sequence
-    /// bits in `bits 39..0`) when constructed via [`Self::with_placement`].
+    /// Placement belongs to the logical read, independently of how it
+    /// will be delivered. Every device identifier is preserved in full.
     #[inline]
     #[must_use]
     pub const fn placement(self) -> MemoryPlacement {
-        decode_request_id_placement(self.request_id)
+        self.placement
     }
 
     /// Attaches a target [`MemoryPlacement`] (`Host` or `Device(DeviceId)`) to this `IoRequest`.
     #[inline]
     #[must_use]
     pub const fn with_placement(mut self, placement: MemoryPlacement) -> Self {
-        self.request_id = encode_request_id_placement(self.request_id, placement);
+        self.placement = placement;
         self
     }
 
@@ -384,11 +382,7 @@ impl IoRequest {
     #[inline]
     #[must_use]
     pub const fn with_scope_retain(mut self, retain: bool) -> Self {
-        if retain {
-            self.request_id = IoRequestId(self.request_id.0 | SCOPE_RETAIN_TAG);
-        } else {
-            self.request_id = IoRequestId(self.request_id.0 & !SCOPE_RETAIN_TAG);
-        }
+        self.scope_retain = retain;
         self
     }
 
@@ -396,7 +390,7 @@ impl IoRequest {
     #[inline]
     #[must_use]
     pub const fn scope_retain(self) -> bool {
-        (self.request_id.0 & SCOPE_RETAIN_TAG) != 0
+        self.scope_retain
     }
 
     /// Required [`Alignment`] of this request's target read.
@@ -404,40 +398,6 @@ impl IoRequest {
     #[must_use]
     pub fn alignment(&self) -> Alignment {
         self.target.read.alignment()
-    }
-}
-
-const DEVICE_PLACEMENT_TAG: u64 = 1_u64 << 63;
-const SCOPE_RETAIN_TAG: u64 = 1_u64 << 62;
-const DEVICE_ID_SHIFT: u32 = 40;
-const DEVICE_ID_MASK: u64 = 0x003F_FFFF; // 22 bits of DeviceId (up to 4,194,304 devices), leaving bit 62 for SCOPE_RETAIN_TAG and low 40 bits intact!
-const LOW_40_MASK: u64 = (1_u64 << 40) - 1;
-
-#[inline]
-pub(crate) const fn encode_request_id_placement(
-    id: IoRequestId,
-    placement: MemoryPlacement,
-) -> IoRequestId {
-    let preserved = id.0 & (LOW_40_MASK | SCOPE_RETAIN_TAG);
-    match placement {
-        MemoryPlacement::Host => IoRequestId(
-            (id.0 & !(DEVICE_PLACEMENT_TAG | (DEVICE_ID_MASK << DEVICE_ID_SHIFT))) | preserved,
-        ),
-        MemoryPlacement::Device(dev) => {
-            let dev_bits = (dev.0 as u64) & DEVICE_ID_MASK;
-            IoRequestId(DEVICE_PLACEMENT_TAG | (dev_bits << DEVICE_ID_SHIFT) | preserved)
-        }
-    }
-}
-
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
-pub(crate) const fn decode_request_id_placement(id: IoRequestId) -> MemoryPlacement {
-    if (id.0 & DEVICE_PLACEMENT_TAG) != 0 {
-        let dev = ((id.0 >> DEVICE_ID_SHIFT) & DEVICE_ID_MASK) as u32;
-        MemoryPlacement::Device(DeviceId(dev))
-    } else {
-        MemoryPlacement::Host
     }
 }
 

@@ -26,9 +26,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use scandal::cache::PlanCacheIdentity;
-use scandal::io::{
-    ByteRead, IoIntent, IoRequestId, ObjectId, ObjectIdentity, Priority, ReadTarget,
-};
+use scandal::io::{ByteRead, IoIntent, ObjectId, ObjectIdentity, Priority, ReadTarget};
 use scandal::kernel::{
     AlpExponents, AlpF64Chunk, CompressedProbe, FsstChunk, FsstSymbolTable, SortedNullSpan,
 };
@@ -305,7 +303,7 @@ impl LeafNode for VortexFlatLeaf {
                 ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
             );
             out.push(
-                IoRequest::new(IoRequestId(0), target, IoIntent::Fetch(Priority::Demand))
+                IoRequest::new(target, IoIntent::Fetch(Priority::Demand))
                     .with_scope_retain(retain_raw),
             );
         }

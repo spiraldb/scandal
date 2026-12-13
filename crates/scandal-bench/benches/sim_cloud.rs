@@ -43,15 +43,14 @@ use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStream
 use parquet::file::metadata::PageIndexPolicy;
 use scandal::compile::Blueprint;
 use scandal::format::{ScanSpec, ScanTuning};
-use scandal::io::ReadBatchBuilder;
 use scandal::plan::LazyNode;
 use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, EvalCx, FieldId, FieldTable, IoCx, IoIntent, IoLimits,
-    IoRequest, IoRequestId, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec, OrderMode,
-    Plan, Priority, Progress, ReadBuffers, ReadResult, ReadTarget, RowSet, Scan,
+    IoRequest, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan,
+    Priority, Progress, ReadBuffers, ReadResult, ReadTarget, RowSet, Scan,
 };
 use scandal_bench::open::open_planned;
 use scandal_bench::{
@@ -98,7 +97,6 @@ impl LeafNode for CloudColumnLeaf {
         }
         let byte_len = u32::try_from(self.rows * 4).unwrap_or(u32::MAX);
         out.push(IoRequest::new(
-            IoRequestId(0),
             ReadTarget::new(self.object, ByteRead::range(self.offset, byte_len)),
             IoIntent::Fetch(Priority::Demand),
         ));
@@ -1078,11 +1076,9 @@ async fn run_scandal_parquet_once(
     let mut announce_reqs = Vec::new();
     collect_announce_reads(&plan, &blueprint.masks().total_cols, &mut announce_reqs)?;
     if !announce_reqs.is_empty() {
-        let mut batch = ReadBatchBuilder::with_capacity(0);
         for r in announce_reqs {
-            batch.add_announce(r.target);
+            let _ = retain_sess.submit(r.target, IoIntent::Announce);
         }
-        let _ = retain_sess.submit_batch(batch, Priority::Demand);
         retain_scope.flush(&mut retain_sess);
     }
 
@@ -1215,13 +1211,7 @@ where
         }
 
         if !in_flight.is_empty() {
-            let waiter_fut = poll_fn(|cx| {
-                if drv_waiter.register(cx.waker().clone()) {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            });
+            let waiter_fut = drv_waiter.wait();
             futures::pin_mut!(waiter_fut);
             match select(in_flight.next(), waiter_fut).await {
                 Either::Left((Some((id, res)), _)) => scheduler.complete(id, res),
@@ -1271,7 +1261,7 @@ async fn drive_scan_to_arrow(
                         }
                         Progress::Yield => {}
                         Progress::Blocked(waiter) => {
-                            if !waiter.register(waker.clone()) {
+                            if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                 std::thread::park();
                             }
                         }
@@ -1305,13 +1295,7 @@ async fn drive_scan_to_arrow(
         }
 
         if !in_flight.is_empty() {
-            let waiter_fut = poll_fn(|cx| {
-                if drv_waiter.register(cx.waker().clone()) {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            });
+            let waiter_fut = drv_waiter.wait();
             futures::pin_mut!(waiter_fut);
             match select(in_flight.next(), waiter_fut).await {
                 Either::Left((Some((id, res)), _)) => scan.scheduler().complete(id, res),

@@ -10,8 +10,8 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectIdentity, ObjectSpec,
-    Priority, ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec, Priority,
+    ReadResult, ReadTarget,
 };
 use crate::kernel::SortOrder;
 use vortex_array::buffer::BufferHandle;
@@ -36,11 +36,7 @@ impl LeafNode for Packed {
     }
     fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
         if let Some(target) = self.1 {
-            out.push(IoRequest::new(
-                IoRequestId(0),
-                target,
-                IoIntent::Fetch(Priority::Demand),
-            ));
+            out.push(IoRequest::new(target, IoIntent::Fetch(Priority::Demand)));
         }
     }
     fn decode(

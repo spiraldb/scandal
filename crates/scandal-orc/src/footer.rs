@@ -2,7 +2,7 @@
 
 use vortex_buffer::Alignment;
 
-use scandal::io::{ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, Priority, ReadTarget};
+use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, Priority, ReadTarget};
 
 /// ORC stripe metadata layout for 1-RTT coalesced `StripeFooter + IndexStreams` reads.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -17,9 +17,8 @@ pub struct OrcStripeLayout {
 impl OrcStripeLayout {
     /// Emits `IndexStreams` and `StripeFooter` `IoRequest`s together so `IoScheduler`
     /// coalesces them into 1 `PhysicalRead` on S3 (`CoalesceConfig::object_store()`).
-    pub fn emit_1rtt_metadata_reads(&self, base_req_id: u64, out: &mut Vec<IoRequest>) {
+    pub fn emit_1rtt_metadata_reads(&self, out: &mut Vec<IoRequest>) {
         out.push(IoRequest::new(
-            IoRequestId(base_req_id),
             ReadTarget::new(
                 self.object,
                 ByteRead::Range {
@@ -31,7 +30,6 @@ impl OrcStripeLayout {
             IoIntent::Fetch(Priority::Pioneer),
         ));
         out.push(IoRequest::new(
-            IoRequestId(base_req_id + 1),
             ReadTarget::new(
                 self.object,
                 ByteRead::Range {

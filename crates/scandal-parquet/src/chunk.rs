@@ -32,9 +32,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
 use scandal::cache::PlanCacheIdentity;
-use scandal::io::{
-    IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, Priority, ReadBatchBuilder,
-};
+use scandal::io::{IoIntent, IoRequest, ObjectId, ObjectIdentity, Priority, ReadBatchBuilder};
 use scandal::kernel::{CompressedProbe, NullsOrder, SortOrder, SortedNullSpan, ZoneGallop};
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldTable, KeySlice, LeafNode, Plan, ReadBuffers, ReadPreview,
@@ -280,11 +278,7 @@ impl LeafNode for ParquetColumnChunk {
             && let Ok(targets) = ParquetRangeSlicer::build_targets(self.object_id, &ranges)
         {
             for target in targets {
-                out.push(IoRequest::new(
-                    IoRequestId(0),
-                    target,
-                    IoIntent::Fetch(Priority::Demand),
-                ));
+                out.push(IoRequest::new(target, IoIntent::Fetch(Priority::Demand)));
             }
         }
     }
@@ -719,11 +713,7 @@ impl LeafNode for ParquetDictValuesLeaf {
             std::slice::from_ref(&self.dict_range),
         ) {
             for target in targets {
-                out.push(IoRequest::new(
-                    IoRequestId(0),
-                    target,
-                    IoIntent::Fetch(Priority::Demand),
-                ));
+                out.push(IoRequest::new(target, IoIntent::Fetch(Priority::Demand)));
             }
         }
     }
@@ -864,11 +854,7 @@ impl LeafNode for ParquetDictCodesLeaf {
             && let Ok(targets) = ParquetRangeSlicer::build_targets(self.object_id, &ranges)
         {
             for target in targets {
-                out.push(IoRequest::new(
-                    IoRequestId(0),
-                    target,
-                    IoIntent::Fetch(Priority::Demand),
-                ));
+                out.push(IoRequest::new(target, IoIntent::Fetch(Priority::Demand)));
             }
         }
     }
@@ -1419,7 +1405,7 @@ impl FieldTable for ParquetRowGroupFieldTable {
         let reads = ParquetRangeSlicer::build_targets(shared.object_id, &ranges)
             .ok()?
             .into_iter()
-            .map(|target| IoRequest::new(IoRequestId(0), target, IoIntent::Fetch(Priority::Demand)))
+            .map(|target| IoRequest::new(target, IoIntent::Fetch(Priority::Demand)))
             .collect();
         // Dictionary values may be shared, already decoded or read separately.
         // Never speculate on a combined dictionary and data range.

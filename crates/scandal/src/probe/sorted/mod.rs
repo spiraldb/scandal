@@ -36,8 +36,8 @@ mod tests {
 
     use crate::host::{HostIoDriver, MemoryObjectDriver};
     use crate::io::{
-        ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId,
-        ObjectIdentity, ObjectSpec, Priority, ReadTarget,
+        ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+        Priority, ReadTarget,
     };
     use crate::kernel::{SortOrder, ZoneKeySpan};
     use crate::plan::{
@@ -89,11 +89,7 @@ mod tests {
             if !rows.is_empty()
                 && let Some(target) = self.target
             {
-                out.push(IoRequest::new(
-                    IoRequestId(0),
-                    target,
-                    IoIntent::Fetch(Priority::Demand),
-                ));
+                out.push(IoRequest::new(target, IoIntent::Fetch(Priority::Demand)));
             }
         }
 

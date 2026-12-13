@@ -13,8 +13,8 @@ use std::sync::Arc;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
 use scandal::format::ScanSpec;
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
-    ObjectIdentity, ObjectSpec, Priority, ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectIdentity,
+    ObjectSpec, Priority, ReadResult, ReadTarget,
 };
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
@@ -61,11 +61,7 @@ impl LeafNode for Page {
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         if !rows.is_empty() {
-            out.push(IoRequest::new(
-                IoRequestId(0),
-                self.0,
-                IoIntent::Fetch(Priority::Demand),
-            ));
+            out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
         }
     }
 

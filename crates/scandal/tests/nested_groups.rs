@@ -32,8 +32,8 @@ use vortex_session::VortexSession;
 use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
 use scandal::io::{
-    ByteRead, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectSpec, Priority, ReadBatch,
-    ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
+    ByteRead, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectSpec, Priority, ReadBatchBuilder,
+    ReadResult, ReadTarget,
 };
 use scandal::plan::{
     BoundExpression, ColMask, EvalCx, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldTable,
@@ -45,24 +45,6 @@ use scandal::split::WindowedPlan;
 
 fn row_indices(rows: &RowSet) -> impl Iterator<Item = u64> + '_ {
     rows.to_runs_vec().into_iter().flatten()
-}
-
-async fn await_batch(batch: ReadBatch) -> VortexResult<()> {
-    let _ = std::future::poll_fn(|cx| match batch.poll() {
-        ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-        ReadBatchStep::Blocked(waiter) => {
-            if waiter.register(cx.waker().clone()) {
-                match batch.poll() {
-                    ReadBatchStep::Ready(res) => std::task::Poll::Ready(res),
-                    ReadBatchStep::Blocked(_) => std::task::Poll::Pending,
-                }
-            } else {
-                std::task::Poll::Pending
-            }
-        }
-    })
-    .await?;
-    Ok(())
 }
 
 fn drive_scan_sync(
@@ -333,11 +315,10 @@ impl NestedNode for AsyncIoNestedNode {
         );
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = io.session_mut().submit_batch(builder, Priority::Demand);
-        io.flush();
+        let batch = io.submit_batch(builder, Priority::Demand);
         let fill = self.fill_value;
         Box::pin(async move {
-            await_batch(batch).await?;
+            batch.wait().await?;
             Ok(
                 PrimitiveArray::new(Buffer::from(vec![fill; len]), Validity::NonNullable)
                     .into_array(),
@@ -684,13 +665,12 @@ impl LazyNode for AsyncLazyFile {
         );
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = io.session_mut().submit_batch(builder, Priority::Demand);
-        io.flush();
+        let batch = io.submit_batch(builder, Priority::Demand);
         let n = usize::try_from(self.row_count).unwrap();
         let val = self.value;
         let dt = self.dtype.clone();
         Box::pin(async move {
-            await_batch(batch).await?;
+            batch.wait().await?;
             Ok(Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
                 values: vec![val; n],
                 dtype: dt,

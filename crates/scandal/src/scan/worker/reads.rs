@@ -84,7 +84,8 @@ impl Worker {
     ) -> VortexResult<()> {
         // A sibling can require a stronger alignment for an existing demand.
         // Resolve this before freezing the fetch batch. New siblings remain hints.
-        self.announce_sibling_reads(&state, &phase, &carried_bufs, &mut reads);
+        let prefetch = reads.optional().len();
+        self.collect_sibling_reads(&state, &phase, &carried_bufs, &mut reads);
         let required_bytes = ReadDependencies::bytes(reads.required());
         state.record_storage_bytes_read(required_bytes);
         if let Some(first) = reads.required().first()
@@ -111,17 +112,18 @@ impl Worker {
                 .map(|req| (req.target, req.placement(), req.scope_retain())),
         );
         let ahead = (!reads.optional().is_empty()).then(|| {
-            ReadAhead::stage(
+            ReadAhead::stage_with_hints(
                 &self.shared.scheduler,
                 &mut self.io_session,
                 reads.optional(),
+                prefetch,
             )
         });
         self.io_dirty = true;
         // A hint has no completion slot but still occupies the proposed
         // transfer window until the required batch can advance.
-        let proposed =
-            usize::try_from(ReadDependencies::bytes(reads.optional())).unwrap_or(usize::MAX);
+        let proposed = usize::try_from(ReadDependencies::bytes(&reads.optional()[..prefetch]))
+            .unwrap_or(usize::MAX);
         let est_bytes = carried_bufs
             .total_bytes()
             .saturating_add(usize::try_from(required_bytes).unwrap_or(usize::MAX))
@@ -130,9 +132,7 @@ impl Worker {
             PendingIo {
                 state,
                 phase,
-                batch,
-                ahead,
-                required: reads.into_required(),
+                batch: batch.with_hints(ahead),
                 carried_bufs,
             },
             est_bytes,
@@ -142,8 +142,8 @@ impl Worker {
 
     // Announcements retain bytes already spanned by a coalesced read without
     // issuing standalone reads for columns the filter might eliminate.
-    fn announce_sibling_reads(
-        &mut self,
+    fn collect_sibling_reads(
+        &self,
         state: &LeaseState,
         phase: &LeasePhase,
         carried_bufs: &ReadBuffers,
@@ -171,7 +171,7 @@ impl Worker {
         };
         let blueprint = self.planner.request.blueprint();
         let mut reqs = Vec::new();
-        let demand_count = reads.requests().len();
+
         if selectivity > 0
             && let LeasePhase::DictValues {
                 ancestor_validities,
@@ -199,11 +199,5 @@ impl Worker {
             });
         }
         reads.extend_missing(reqs, carried_bufs);
-        for req in &reads.requests()[demand_count..] {
-            let _ = self
-                .io_session
-                .submit_placed(req.target, IoIntent::Announce, req.placement());
-        }
-        reads.truncate(demand_count);
     }
 }

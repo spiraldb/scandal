@@ -11,7 +11,7 @@ impl Worker {
         &self,
         deletes: Arc<dyn DeleteSource>,
         live_rows: RowSet,
-    ) -> NodeTask<VortexResult<RowSet>> {
+    ) -> NodeTask<RowSet> {
         NodeTask::new_in_scope(
             deletes,
             live_rows,
@@ -46,7 +46,7 @@ impl Worker {
         &self,
         lazy: Arc<dyn LazyNode>,
         speculative: bool,
-    ) -> NodeTask<VortexResult<Arc<Plan>>> {
+    ) -> NodeTask<Arc<Plan>> {
         NodeTask::new_in_scope(
             lazy,
             self.planner.request.keep_opened.clone(),
@@ -81,7 +81,7 @@ impl Worker {
         &self,
         lazy: Arc<dyn LazyNode>,
         query: Region,
-    ) -> NodeTask<VortexResult<Arc<Plan>>> {
+    ) -> NodeTask<Arc<Plan>> {
         let mut request = query.into_request();
         if !self.is_lazy_root(&lazy) {
             request = request.after_file_expansion();
@@ -111,7 +111,7 @@ impl Worker {
         nested: Arc<dyn NestedNode>,
         rows: RowSet,
         masks: Vec<FieldMask>,
-    ) -> NodeTask<VortexResult<ArrayRef>> {
+    ) -> NodeTask<ArrayRef> {
         let gate = self.late_mat_gate;
         NodeTask::new_in_scope(
             nested,
@@ -127,7 +127,7 @@ impl Worker {
     fn spawn_nested_tasks(
         &self,
         uncached_nested: Vec<PendingNestedNode>,
-    ) -> Vec<(NestedCacheKey, NodeTask<VortexResult<ArrayRef>>)> {
+    ) -> Vec<(NestedCacheKey, NodeTask<ArrayRef>)> {
         uncached_nested
             .into_iter()
             .map(|(path, rows, masks, node)| {
@@ -143,7 +143,7 @@ impl Worker {
         nested: Arc<dyn NestedNode>,
         rows: RowSet,
         predicate: BoundExpression,
-    ) -> NodeTask<Option<VortexResult<RowSet>>> {
+    ) -> NodeTask<Option<RowSet>> {
         let gate = self.late_mat_gate;
         NodeTask::new_in_scope(
             nested,
@@ -151,28 +151,14 @@ impl Worker {
             Arc::clone(&self.shared.io_scope),
             move |node, (r, pred), io_cx| {
                 io_cx.set_late_mat_gate(gate);
-                Box::pin(async move { Some(node.eval_filter(r, pred, io_cx)?.await) })
+                Box::pin(async move {
+                    match node.eval_filter(r, pred, io_cx) {
+                        None => Ok(None),
+                        Some(task) => task.await.map(Some),
+                    }
+                })
             },
         )
-    }
-
-    pub(super) fn poll_nested_filter(
-        &self,
-        task: &mut NodeTask<Option<VortexResult<RowSet>>>,
-    ) -> VortexResult<(Poll<Option<RowSet>>, bool)> {
-        let waker = Waker::from(Arc::clone(&self.wake_bridge));
-        let mut cx = Context::from_waker(&waker);
-        let waiter = self.wake_queue.waiter();
-        if let Poll::Ready(outcome) = task.poll(&mut cx) {
-            return Ok((Poll::Ready(outcome.transpose()?), true));
-        }
-        let has_io = task.flushed_fetches() > 0 || self.shared.scheduler.has_pending_io();
-        if !has_io && !waiter.has_advanced() {
-            vortex_bail!(
-                "NestedNode::eval_filter returned Poll::Pending with zero I/O submitted or in flight"
-            );
-        }
-        Ok((Poll::Pending, waiter.has_advanced()))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -207,7 +193,7 @@ impl Worker {
         elem_plan: Arc<Plan>,
         elem_rows: RowSet,
         elem_conjuncts: Vec<CompiledConjunct>,
-    ) -> NodeTask<VortexResult<(RowSet, u64)>> {
+    ) -> NodeTask<(RowSet, u64)> {
         let args = UnnestElemZonesTaskArgs {
             elem_rows,
             elem_conjuncts,

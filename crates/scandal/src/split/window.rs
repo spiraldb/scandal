@@ -578,8 +578,8 @@ mod tests {
 
     use crate::compile::{Blueprint, EvidenceEvaluator};
     use crate::io::{
-        ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectId,
-        ObjectIdentity, ObjectSpec, Priority, ReadTarget,
+        ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+        Priority, ReadTarget,
     };
     use crate::kernel::RowSet;
     use crate::plan::{
@@ -614,7 +614,6 @@ mod tests {
         fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
             if !rows.is_empty() {
                 out.push(IoRequest::new(
-                    IoRequestId(0),
                     ReadTarget::new(self.object, ByteRead::range(0, 4096)),
                     IoIntent::Fetch(Priority::Demand),
                 ));

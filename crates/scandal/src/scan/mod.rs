@@ -46,8 +46,8 @@ mod tests {
     use crate::compile::{Blueprint, ZoneStats};
     use crate::format::ScanSpec;
     use crate::io::{
-        ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, ObjectIdentity, ObjectSpec, Priority,
-        ReadResult, ReadTarget,
+        ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ObjectSpec, Priority, ReadResult,
+        ReadTarget,
     };
     use crate::plan::{
         AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColMask, EvalCx,
@@ -75,9 +75,8 @@ mod tests {
         }
 
         fn reads(&self, _rows: &RowSet, out: &mut Vec<IoRequest>) {
-            out.push(IoRequest {
-                request_id: IoRequestId(0),
-                target: ReadTarget {
+            out.push(IoRequest::new(
+                ReadTarget {
                     object: self.object,
                     read: ByteRead::Range {
                         offset: self.offset,
@@ -85,8 +84,8 @@ mod tests {
                         alignment: Alignment::new(1),
                     },
                 },
-                intent: IoIntent::Fetch(Priority::Demand),
-            });
+                IoIntent::Fetch(Priority::Demand),
+            ));
         }
 
         fn decode(

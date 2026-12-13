@@ -25,6 +25,10 @@ use super::IoScheduler;
 
 mod cancellation;
 mod gap_slabs;
+mod live_cost;
+mod placed;
+mod subscriptions;
+mod terminal;
 
 #[derive(Default)]
 pub(in crate::io::scheduler) struct Host {
@@ -213,16 +217,14 @@ fn s2_read_batch_5000_columns_wakes_exactly_once() {
         let _ = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(c * 4096, 64)));
     }
 
-    let batch = session.submit_batch(builder, Priority::Demand);
-    scope.flush(&mut session);
+    let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
 
     let wakes = Arc::new(AtomicUsize::new(0));
-    match batch.poll() {
-        ReadBatchStep::Blocked(waiter) => {
-            assert!(!waiter.register(CountWaker::build(&wakes)));
-        }
-        ReadBatchStep::Ready(_) => unreachable!("expected Blocked"),
-    }
+    let _subscription = batch
+        .waiter()
+        .expect("batch pending")
+        .register_scoped(CountWaker::build(&wakes))
+        .expect("park");
 
     let mut phys = Vec::with_capacity(COLS as usize);
     assert_eq!(sched.take_reads(COLS as usize, &mut phys), COLS as usize);
@@ -394,8 +396,7 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     let target = ReadTarget::new(obj, ByteRead::range(4096, 65_536));
     let mut b1 = ReadBatchBuilder::with_capacity(1);
     b1.add_fetch_retained(target, true);
-    let batch1 = b1.submit_into(&mut s1, Priority::Demand);
-    scope.flush(&mut s1);
+    let batch1 = scope.submit_batch(&mut s1, b1, Priority::Demand);
 
     let mut phys = Vec::new();
     assert_eq!(sched.take_reads(4, &mut phys), 1);
@@ -412,16 +413,14 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     // Sibling workers sharing `scope` hit `EntryState::Held` synchronously with 0 physical reads!
     let mut b2 = ReadBatchBuilder::with_capacity(1);
     b2.add_fetch_retained(target, true);
-    let batch2 = b2.submit_into(&mut s2, Priority::Demand);
-    scope.flush(&mut s2);
+    let batch2 = scope.submit_batch(&mut s2, b2, Priority::Demand);
     assert!(batch2.is_ready());
     phys.clear();
     assert_eq!(sched.take_reads(4, &mut phys), 0);
 
     let mut b3 = ReadBatchBuilder::with_capacity(1);
     b3.add_fetch_retained(target, true);
-    let batch3 = b3.submit_into(&mut s3, Priority::Demand);
-    scope.flush(&mut s3);
+    let batch3 = scope.submit_batch(&mut s3, b3, Priority::Demand);
     assert!(batch3.is_ready());
     assert_eq!(sched.take_reads(4, &mut phys), 0);
 
@@ -602,6 +601,14 @@ fn bounded_lookahead_admits_smaller_read_behind_oversized_head() {
     // 4096-byte read + 6144-byte oversized head + 2048-byte small read.
     let _ = session.submit(ReadTarget::new(obj, ByteRead::range(0, 4096)), intent);
     let _ = session.submit(ReadTarget::new(obj, ByteRead::range(10_000, 6144)), intent);
+    scope.flush(&mut session);
+    // Abandoned work behind a live head cannot occupy the lookahead window.
+    for _ in 0..256 {
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch(ReadTarget::new(obj, ByteRead::range(20_000, 1)));
+        drop(scope.submit_batch(&mut session, b, Priority::Demand));
+    }
+    assert_eq!(sched.admission().queued_reads, 2);
     let _ = session.submit(ReadTarget::new(obj, ByteRead::range(30_000, 2048)), intent);
     scope.flush(&mut session);
 
@@ -649,7 +656,7 @@ fn large_head_read_is_not_starved_under_continuous_small_reads() {
     let mut phys = Vec::new();
     let n = sched.take_reads(32, &mut phys);
     // 1 initial 4KiB read + at most MAX_HEAD_BYPASSES (8) small reads = 9.
-    assert_eq!(n, 1 + super::demand::Demand::MAX_HEAD_BYPASSES);
+    assert_eq!(n, 1 + super::seeds::Seeds::MAX_HEAD_BYPASSES);
     assert_eq!(phys[0].read, ByteRead::range(0, 4096));
 
     // Complete all in-flight reads so byte credits drain.
@@ -732,10 +739,9 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
         }
     }
     let waiter = sched.driver_waiter();
-    // Suspend the second drain between a failed reservation and requeue.
-    sched.forming_reads.0.fetch_add(1, Ordering::AcqRel);
-    let (shard, index) = sched.pop_formable().unwrap();
-    assert!(!sched.has_formable_io());
+    // Inspecting a candidate never hides it from an independent driver.
+    let (_, (object, index)) = sched.ready.candidates().next().unwrap();
+    assert!(sched.has_formable_io());
     assert_eq!(budget.in_use_bytes(), 64);
     sched.complete(
         reads[0].id,
@@ -744,8 +750,7 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
             None,
         )),
     );
-    sched.enqueue_formable(&shard, index);
-    sched.forming_reads.0.fetch_sub(1, Ordering::AcqRel);
+    sched.revisit(&sched.shard(object).unwrap(), index);
     assert!(waiter.has_advanced());
     assert_eq!(sched.take_reads(1, &mut reads), 1);
     sched.complete(
@@ -872,7 +877,7 @@ fn flush_with_a_pinned_retired_shard_rejects_inbox_and_batch_fetches() {
     let request = session.submit(target, IoIntent::Fetch(Priority::Demand));
     let mut builder = ReadBatchBuilder::with_capacity(1);
     let _ = builder.add_fetch(target);
-    let batch = session.submit_batch(builder, Priority::Demand);
+    let batch = builder.submit_into(&mut session, Priority::Demand);
 
     // Replay the interleaving where flush already loaded the shard but unregister
     // took the demand lock first. Give only this flush the pinned pre-drain view.

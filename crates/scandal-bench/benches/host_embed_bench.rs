@@ -52,9 +52,9 @@ use scandal::plan::{
     gt_eq, lit, lt_eq, root,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoRequestId,
-    IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress,
-    ReadResult, RowSet, Scan, SortOrder, ZoneKeySpan,
+    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
+    ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet,
+    Scan, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::{RecordBatchStream, SyncPullScanner};
@@ -551,7 +551,9 @@ async fn bench_host_shape_nvme(
                                         if drv_w.drive_sync(scan_w.scheduler(), 64) > 0 {
                                             continue;
                                         }
-                                        if !waiter.register(waker.clone()) {
+                                        if let Some(_registration) =
+                                            waiter.register_scoped(waker.clone())
+                                        {
                                             std::thread::park_timeout(Duration::from_millis(1));
                                         }
                                     }
@@ -1049,11 +1051,9 @@ async fn bench_dynamic_filter_case(
         if is_cloud && !publish_dynamic {
             let mut reqs = Vec::new();
             collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
-            let mut b = ReadBatchBuilder::with_capacity(0);
             for r in reqs {
-                b.add_announce(r.target);
+                let _ = stage_sess.submit(r.target, IoIntent::Announce);
             }
-            let _ = stage_sess.submit_batch(b, Priority::Demand);
             stage_scope.flush(&mut stage_sess);
         }
 
@@ -1478,11 +1478,9 @@ async fn bench_row_limit_case(
         if is_cloud && row_limit.is_none() {
             let mut reqs = Vec::new();
             collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
-            let mut b = ReadBatchBuilder::with_capacity(0);
             for r in reqs {
-                b.add_announce(r.target);
+                let _ = stage_sess.submit(r.target, IoIntent::Announce);
             }
-            let _ = stage_sess.submit_batch(b, Priority::Demand);
             stage_scope.flush(&mut stage_sess);
         }
 
@@ -1641,11 +1639,10 @@ impl LeafNode for OrcStripeStructLeaf {
                 block_off: base + bounds.start * elem_sz,
             };
             if self.block_cache.get(&key).is_none() {
-                out.push(IoRequest {
-                    request_id: IoRequestId(0),
-                    target: self.span_target(s_id, base, elem_sz, &bounds),
-                    intent: IoIntent::Fetch(Priority::Demand),
-                });
+                out.push(IoRequest::new(
+                    self.span_target(s_id, base, elem_sz, &bounds),
+                    IoIntent::Fetch(Priority::Demand),
+                ));
             }
         }
     }
@@ -1968,8 +1965,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         {
             let mut b = ReadBatchBuilder::with_capacity(1);
             b.add_fetch(ReadTarget::new(obj_id, ByteRead::Suffix { len: 4_096 }));
-            let batch = sess.submit_batch(b, Priority::Pioneer);
-            scope.flush(&mut sess);
+            let batch = scope.submit_batch(&mut sess, b, Priority::Pioneer);
             wait_read_batch(&batch, &scheduler, host_drv.as_ref()).await?;
         }
 
@@ -1978,7 +1974,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         //    - `orc_uncoalesced_3rtt`: fetches `StripeFooter` first (RTT 2), then `IndexStreams` second (RTT 3)!
         if coalesced_1rtt {
             let mut reqs = Vec::with_capacity(descs.len() * 2);
-            for (idx, d) in descs.iter().enumerate() {
+            for d in descs.iter() {
                 let layout = OrcStripeLayout {
                     object: obj_id,
                     index_offset: d.index_offset,
@@ -1986,14 +1982,13 @@ async fn bench_orc_1rtt_vs_multi_rtt(
                     footer_offset: d.footer_offset,
                     footer_len: ORC_STRIPE_FOOTER_BYTES,
                 };
-                layout.emit_1rtt_metadata_reads((idx * 2) as u64, &mut reqs);
+                layout.emit_1rtt_metadata_reads(&mut reqs);
             }
             let mut b = ReadBatchBuilder::with_capacity(reqs.len());
             for r in reqs {
                 b.add_fetch(r.target);
             }
-            let batch = sess.submit_batch(b, Priority::Pioneer);
-            scope.flush(&mut sess);
+            let batch = scope.submit_batch(&mut sess, b, Priority::Pioneer);
             wait_read_batch(&batch, &scheduler, host_drv.as_ref()).await?;
         } else {
             // Uncoalesced Step A: StripeFooter wave
@@ -2004,8 +1999,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
                     ByteRead::range(d.footer_offset, ORC_STRIPE_FOOTER_BYTES),
                 ));
             }
-            let batch_f = sess.submit_batch(b_foot, Priority::Pioneer);
-            scope.flush(&mut sess);
+            let batch_f = scope.submit_batch(&mut sess, b_foot, Priority::Pioneer);
             wait_read_batch(&batch_f, &scheduler, host_drv.as_ref()).await?;
 
             // Uncoalesced Step B: IndexStreams wave
@@ -2016,8 +2010,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
                     ByteRead::range(d.index_offset, ORC_INDEX_BYTES),
                 ));
             }
-            let batch_i = sess.submit_batch(b_idx, Priority::Pioneer);
-            scope.flush(&mut sess);
+            let batch_i = scope.submit_batch(&mut sess, b_idx, Priority::Pioneer);
             wait_read_batch(&batch_i, &scheduler, host_drv.as_ref()).await?;
         }
 
@@ -2225,8 +2218,7 @@ async fn bench_four_format_unified_stream(
                 dv_id,
                 ByteRead::range(0, u32::try_from(dv_len).unwrap_or(0)),
             ));
-            let dv_batch = s4.submit_batch(dv_b, Priority::Pioneer);
-            scope.flush(&mut s4);
+            let dv_batch = scope.submit_batch(&mut s4, dv_b, Priority::Pioneer);
 
             let vx_format = VortexFormat::new(vx_session.clone());
             let pq_format = ParquetFormat::new(pq_session.clone());
@@ -2344,11 +2336,9 @@ async fn bench_four_format_unified_stream(
         if is_cloud {
             let mut reqs = Vec::new();
             collect_leaf_requests(&unified_root, &ColMask::all(), &mut reqs)?;
-            let mut b = ReadBatchBuilder::with_capacity(0);
             for r in reqs {
-                b.add_announce(r.target);
+                let _ = stage_sess.submit(r.target, IoIntent::Announce);
             }
-            let _ = stage_sess.submit_batch(b, Priority::Demand);
             stage_scope.flush(&mut stage_sess);
         }
 

@@ -42,7 +42,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
@@ -63,7 +63,7 @@ use crate::compile::{
     Blueprint, CompiledConjunct, DictPushdownCompiler, EvidenceEvaluator, IneligibleReason,
 };
 use crate::host::HostScanTelemetry;
-use crate::io::{IoIntent, IoRequest, IoSession, Priority, ReadBatch, ReadBatchStep};
+use crate::io::{IoIntent, IoRequest, IoSession, Priority, ReadBatch};
 use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
@@ -114,21 +114,6 @@ pub struct WorkerStats {
     pub late_mat_morsels: u64,
     pub zones_folded_zero_io: u64,
     pub zones_scanned_fallback: u64,
-}
-
-#[derive(Debug)]
-struct WorkerWakeBridge {
-    queue: WaitQueue,
-}
-
-impl Wake for WorkerWakeBridge {
-    fn wake(self: Arc<Self>) {
-        let _ = self.queue.notify_all();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let _ = self.queue.notify_all();
-    }
 }
 
 #[derive(Debug)]
@@ -183,18 +168,18 @@ enum PendingNode {
     Delete {
         visit: Visit,
         hold: DiscoveryHold,
-        task: NodeTask<VortexResult<RowSet>>,
+        task: NodeTask<RowSet>,
     },
     Lazy {
         visit: Visit,
         hold: DiscoveryHold,
         step: LazyStep,
-        task: NodeTask<VortexResult<Arc<Plan>>>,
+        task: NodeTask<Arc<Plan>>,
     },
     LeaseNested {
         state: LeaseState,
         carried_bufs: ReadBuffers,
-        tasks: Vec<(NestedCacheKey, NodeTask<VortexResult<ArrayRef>>)>,
+        tasks: Vec<(NestedCacheKey, NodeTask<ArrayRef>)>,
         phase: LeasePhase,
     },
     NestedFilter {
@@ -206,7 +191,7 @@ enum PendingNode {
         eval_rows: RowSet,
         is_partial: bool,
         carried_bufs: ReadBuffers,
-        task: NodeTask<Option<VortexResult<RowSet>>>,
+        task: NodeTask<Option<RowSet>>,
     },
     UnnestElemZones {
         state: LeaseState,
@@ -214,7 +199,7 @@ enum PendingNode {
         offsets_plan: super::unnest::UnnestOffsetsPlan,
         rem_offsets: Option<Box<super::unnest::UnnestOffsetsPlan>>,
         carried_bufs: ReadBuffers,
-        task: NodeTask<VortexResult<(RowSet, u64)>>,
+        task: NodeTask<(RowSet, u64)>,
     },
 }
 
@@ -273,8 +258,6 @@ pub(crate) struct PendingIo {
     pub(crate) state: LeaseState,
     phase: LeasePhase,
     pub(crate) batch: ReadBatch,
-    ahead: Option<crate::io::scheduler::ReadAhead>,
-    required: Vec<IoRequest>,
     carried_bufs: ReadBuffers,
 }
 
@@ -373,8 +356,7 @@ pub struct Worker {
     scheduling: RunScheduler,
     flushed_telemetry: HostScanTelemetry,
     slots: Vec<PipelineSlot>,
-    wake_queue: WaitQueue,
-    wake_bridge: Arc<WorkerWakeBridge>,
+    wake_queue: Arc<WaitQueue>,
     park: SmallVec<[WaitRegistration; 4]>,
     /// LIFO stack of claimed `PartitionRun`s: top is the deepest active run (e.g. current file's
     /// chunks for DFS low-memory execution); bottom is the outer run (e.g. multi-file `Lazy`
@@ -417,10 +399,7 @@ impl Worker {
         let worker_idx = work.active_workers.fetch_add(1, Ordering::AcqRel);
         let deque = work.steal_pool.register();
         let io_session = work.io_scope.session();
-        let wake_queue = WaitQueue::new();
-        let wake_bridge = Arc::new(WorkerWakeBridge {
-            queue: wake_queue.clone(),
-        });
+        let wake_queue = Arc::new(WaitQueue::new());
         let mut exec_ctx = ExecutionCtx::new(session.clone());
         let planner = Planner::new(Arc::clone(&work.request), &session, &mut exec_ctx);
         Self {
@@ -451,7 +430,6 @@ impl Worker {
             flushed_telemetry: HostScanTelemetry::default(),
             slots: Vec::with_capacity(4),
             wake_queue,
-            wake_bridge,
             park: SmallVec::new(),
             local_runs: Vec::with_capacity(2),
             ready_batches: VecDeque::new(),
@@ -689,6 +667,7 @@ impl Worker {
                 .push(PipelineSlot::PendingIo { pending, est_bytes });
         } else {
             self.deque.push_back(StealableSlot::PendingIo {
+                pool_wake: None,
                 pending: Box::new(pending),
                 est_bytes,
             });
@@ -863,7 +842,7 @@ impl Worker {
         local: Waiter,
         dependencies: impl IntoIterator<Item = Waiter>,
     ) -> Option<Waiter> {
-        let bridge = Waker::from(Arc::clone(&self.wake_bridge));
+        let bridge = Waker::from(Arc::clone(&self.wake_queue));
         let mut pending = SmallVec::new();
         for waiter in dependencies {
             pending.push(waiter.register_scoped(bridge.clone())?);
@@ -933,6 +912,9 @@ impl Worker {
         }
         let completed = self.complete_inner(result);
         let out = self.settle_input(completed)?.flatten();
+        if self.shared.needs_input() {
+            self.flush_io_if_dirty();
+        }
         self.wake_queue.notify_all();
         if let Some(batch) = out {
             self.finish_batch(batch)
@@ -1287,9 +1269,6 @@ impl Worker {
                 } else {
                     self.advance_filter_step(state, order, next_step, active_rows, &bufs)?;
                 }
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
-                }
                 Ok(None)
             }
             ComputeOutcome::DictValues {
@@ -1323,9 +1302,6 @@ impl Worker {
                         &bufs,
                     )?;
                 }
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
-                }
                 Ok(None)
             }
             ComputeOutcome::ParentsFiltered {
@@ -1337,9 +1313,6 @@ impl Worker {
                     self.rerun_invalidated_dynamic_filter(state, &bufs)?;
                 } else {
                     self.start_unnest_offsets_phase(state, *target, &bufs)?;
-                }
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
                 }
                 Ok(None)
             }
@@ -1353,9 +1326,6 @@ impl Worker {
                 } else {
                     self.project_columns(state, input, &bufs, true)?;
                 }
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
-                }
                 Ok(None)
             }
             ComputeOutcome::UnnestOffsetsResolved {
@@ -1365,9 +1335,6 @@ impl Worker {
                 bufs,
             } => {
                 self.after_unnest_offsets_resolved(state, target, offsets_plan, &bufs)?;
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
-                }
                 Ok(None)
             }
             ComputeOutcome::UnnestElemFilterListsResolved {
@@ -1386,9 +1353,6 @@ impl Worker {
                     elem_rows,
                     &bufs,
                 )?;
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
-                }
                 Ok(None)
             }
             ComputeOutcome::UnnestElemFiltered {
@@ -1398,9 +1362,6 @@ impl Worker {
                 bufs,
             } => {
                 self.start_unnest_project_phase(state, target, final_plan, &bufs)?;
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
-                }
                 Ok(None)
             }
             ComputeOutcome::UnnestPage {
@@ -1673,37 +1634,22 @@ impl Worker {
     }
 
     fn complete_pending_io(&mut self, mut pending: PendingIo) -> VortexResult<()> {
-        match pending.batch.poll() {
-            ReadBatchStep::Ready(Ok(handles)) => {
-                let mut entries = pending.carried_bufs.into_placed_entries();
-                entries.extend(
-                    pending
-                        .required
-                        .into_iter()
-                        .zip(handles)
-                        .map(|(req, handle)| ((req.target, req.placement()), handle)),
-                );
-                if let Some(ahead) = pending.ahead {
-                    let mut arrived = 0u64;
-                    for (key, handle) in ahead.ready() {
-                        arrived = arrived.saturating_add(handle.len() as u64);
-                        entries.push((key, handle));
-                    }
-                    pending.state.record_storage_bytes_read(arrived);
-                    // Keep earlier interests live through publication of this
-                    // batch, even for a stolen continuation on another worker.
-                    pending.state.read_ahead = Some(ahead);
-                }
-                let bufs = ReadBuffers::from_placed_entries(entries);
-                self.resume_phase(pending.state, pending.phase, bufs)
+        let (delivered, hints) = pending.batch.into_ready()?;
+        let mut entries = pending.carried_bufs.into_placed_entries();
+        entries.extend(delivered);
+        if let Some(ahead) = hints {
+            let mut arrived = 0u64;
+            for (key, handle) in ahead.ready() {
+                arrived = arrived.saturating_add(handle.len() as u64);
+                entries.push((key, handle));
             }
-            ReadBatchStep::Ready(Err(e)) => Err(vortex_error::vortex_err!("{e}")),
-            ReadBatchStep::Blocked(_) => {
-                let est_bytes = pending.carried_bufs.total_bytes();
-                self.push_pending_io(pending, est_bytes);
-                Ok(())
-            }
+            pending.state.record_storage_bytes_read(arrived);
+            // Keep earlier interests live through publication of this
+            // batch, even for a stolen continuation on another worker.
+            pending.state.read_ahead = Some(ahead);
         }
+        let bufs = ReadBuffers::from_placed_entries(entries);
+        self.resume_phase(pending.state, pending.phase, bufs)
     }
 
     /// Polls every pending slot in `self.slots` and completed `PendingIo`s in `self.deque`.
@@ -2056,12 +2002,12 @@ impl Drop for Worker {
             let mut slots = std::mem::take(&mut self.slots);
             for slot in self.deque.drain_all() {
                 match slot {
-                    StealableSlot::PendingIo { pending, est_bytes } => {
-                        slots.push(PipelineSlot::PendingIo {
-                            pending: *pending,
-                            est_bytes,
-                        })
-                    }
+                    StealableSlot::PendingIo {
+                        pending, est_bytes, ..
+                    } => slots.push(PipelineSlot::PendingIo {
+                        pending: *pending,
+                        est_bytes,
+                    }),
                     StealableSlot::ReadyCompute { work, est_bytes } => {
                         slots.push(PipelineSlot::ReadyCompute { work, est_bytes })
                     }

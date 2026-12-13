@@ -1,5 +1,6 @@
 //! The 6 plain dyn-compatible plug-in traits and plan-facing descriptor types.
 
+use crate::io::read_batch::PlacedBuffer;
 use std::borrow::Borrow;
 use std::fmt;
 use std::ops::Range;
@@ -603,14 +604,14 @@ impl<'a> IoCx<'a> {
         self.scheduler().metadata_cache()
     }
 
-    /// Returns a mutable reference to the worker's `IoSession`.
-    pub fn session_mut(&mut self) -> &mut IoSession {
-        self.session
-    }
-
-    /// Publish all staged operations to the owning scope.
-    pub fn flush(&mut self) {
-        self.scope.flush(self.session);
+    /// Publish all slots and sibling hints before exposing the completion
+    /// handle. A format cannot suspend on its own unpublished batch.
+    pub fn submit_batch(
+        &mut self,
+        builder: crate::io::ReadBatchBuilder,
+        priority: crate::io::Priority,
+    ) -> ReadBatch {
+        self.scope.submit_batch(self.session, builder, priority)
     }
 
     /// Stage and publish a batch now. The returned batch owns its completion
@@ -635,9 +636,7 @@ impl<'a> IoCx<'a> {
         for target in targets {
             builder.add_fetch_retained(target, retain);
         }
-        let batch = self.session.submit_batch(builder, priority);
-        self.flush();
-        batch
+        self.submit_batch(builder, priority)
     }
 
     /// Submits `targets` as `Demand` fetches, flushes on `self.session` under `self.scope`,
@@ -668,31 +667,19 @@ impl<'a> IoCx<'a> {
         priority: crate::io::Priority,
         retain_in_scope: bool,
     ) -> VortexResult<ReadBuffers> {
-        let targets: Vec<ReadTarget> = targets.into_iter().collect();
-        if targets.is_empty() {
-            return Ok(ReadBuffers::empty());
+        let batch = self.submit_fetches(targets, priority, retain_in_scope);
+        while let Some(waiter) = batch.waiter() {
+            waiter.wait().await;
         }
-        let handles = self
-            .submit_fetches(targets.iter().copied(), priority, retain_in_scope)
-            .wait()
-            .await?;
-        let entries = targets
-            .into_iter()
-            .zip(handles)
-            .map(|(mut target, handle)| {
-                if let crate::io::ByteRead::Suffix { len } = target.read
-                    && let Some(total_len) = self.scheduler().object_len(target.object)
-                {
-                    let actual_len = u64::from(len).min(total_len);
-                    let offset = total_len - actual_len;
-                    if let Ok(actual_len_u32) = u32::try_from(actual_len) {
-                        target.read = crate::io::ByteRead::range(offset, actual_len_u32);
-                    }
-                }
-                (target, handle)
-            })
-            .collect();
-        Ok(ReadBuffers::from_entries(entries))
+        let mut entries = batch.take_entries()?;
+        for ((target, _), _) in &mut entries {
+            if matches!(target.read, crate::io::ByteRead::Suffix { .. }) {
+                target.read = target
+                    .read
+                    .resolve_suffix(self.scheduler().object_len(target.object));
+            }
+        }
+        Ok(ReadBuffers::from_placed_entries(entries))
     }
 }
 
@@ -721,8 +708,6 @@ const fn placed_target_key(
 ) -> ((u32, u8, u64, u32), (u8, u32)) {
     (read_target_key(target), placement_key(placement))
 }
-
-type PlacedBuffer = ((ReadTarget, crate::io::MemoryPlacement), BufferHandle);
 
 /// Plan-facing read buffers passed to `LeafNode::decode` and `LeafNode::probe_sorted`.
 ///
@@ -2964,7 +2949,7 @@ mod tests {
     use vortex_buffer::{Alignment, ByteBuffer};
 
     use super::*;
-    use crate::io::{ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, Priority, ReadTarget};
+    use crate::io::{ByteRead, IoIntent, IoRequest, ObjectId, Priority, ReadTarget};
 
     #[test]
     fn carried_buffer_is_replaced_by_stronger_alignment() {
@@ -2972,7 +2957,7 @@ mod tests {
         let bytes = ByteBuffer::copy_from_aligned([0; 9], alignment);
         let weak = ReadTarget::new(ObjectId(1), ByteRead::range(0, 8));
         let strong = ReadTarget::new(ObjectId(1), ByteRead::range_aligned(0, 8, alignment));
-        let req = IoRequest::new(IoRequestId(0), strong, IoIntent::Fetch(Priority::Demand));
+        let req = IoRequest::new(strong, IoIntent::Fetch(Priority::Demand));
         // The pointer happens to be aligned, but the handle makes no such guarantee.
         let mut lucky = ReadBuffers::from_entries(vec![(
             weak,
@@ -3013,7 +2998,6 @@ mod tests {
         let obj = ObjectId(1);
         let other_obj = ObjectId(2);
         let parent_req = IoRequest::new(
-            IoRequestId(0),
             ReadTarget::new(
                 obj,
                 ByteRead::range_aligned(100, 64, Alignment::of::<u64>()),
@@ -3029,14 +3013,12 @@ mod tests {
         )]);
 
         let exact = IoRequest::new(
-            IoRequestId(1),
             ReadTarget::new(obj, ByteRead::range(100, 64)),
             IoIntent::Fetch(Priority::Demand),
         );
         assert!(bufs.satisfies_request(&exact));
 
         let inner = IoRequest::new(
-            IoRequestId(2),
             ReadTarget::new(obj, ByteRead::range(110, 16)),
             IoIntent::Fetch(Priority::Demand),
         );
@@ -3050,7 +3032,6 @@ mod tests {
         assert_eq!(bufs.get(&inner.target).map(|b| b.len()), Some(16));
 
         let aligned_inner = IoRequest::new(
-            IoRequestId(3),
             ReadTarget::new(
                 obj,
                 ByteRead::range_aligned(110, 16, Alignment::of::<u64>()),
@@ -3061,7 +3042,6 @@ mod tests {
         assert!(!bufs.ensure_subrange_entry(&aligned_inner));
 
         let oob = IoRequest::new(
-            IoRequestId(4),
             ReadTarget::new(obj, ByteRead::range(150, 32)),
             IoIntent::Fetch(Priority::Demand),
         );
@@ -3069,7 +3049,6 @@ mod tests {
         assert!(!bufs.ensure_subrange_entry(&oob));
 
         let wrong_obj = IoRequest::new(
-            IoRequestId(5),
             ReadTarget::new(other_obj, ByteRead::range(110, 16)),
             IoIntent::Fetch(Priority::Demand),
         );

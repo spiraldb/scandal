@@ -8,7 +8,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal::io::{ByteRead, IoIntent, IoRequest, IoRequestId, ObjectId, Priority, ReadTarget};
+use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, Priority, ReadTarget};
 use scandal::plan::{
     EvalCx, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers, RowSet,
     SeekGranularity,
@@ -115,7 +115,6 @@ impl LeafNode for ColumnStreamLeaf {
             return;
         }
         out.push(IoRequest::new(
-            IoRequestId(u64::from(self.stream_id)),
             self.read_target(),
             IoIntent::Fetch(Priority::Demand),
         ));

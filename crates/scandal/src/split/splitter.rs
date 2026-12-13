@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 
 use vortex_error::{VortexResult, vortex_bail};
 
@@ -79,21 +79,6 @@ pub struct SplitterStats {
     pub deleted_rows: u64,
 }
 
-#[derive(Debug)]
-struct WakeBridge {
-    queue: WaitQueue,
-}
-
-impl Wake for WakeBridge {
-    fn wake(self: Arc<Self>) {
-        let _ = self.queue.notify_all();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let _ = self.queue.notify_all();
-    }
-}
-
 #[derive(Clone, Debug)]
 struct PlanSegment {
     global_range: Range<u64>,
@@ -116,7 +101,7 @@ enum FrontierSlot {
     Unresolved(PlanSegment),
     ExpandingLazy {
         seg: PlanSegment,
-        task: NodeTask<VortexResult<Arc<Plan>>>,
+        task: NodeTask<Arc<Plan>>,
     },
     PruningIndexed {
         seg: PlanSegment,
@@ -126,7 +111,7 @@ enum FrontierSlot {
     FetchingDeletes {
         seg: PlanSegment,
         data: Arc<Plan>,
-        task: NodeTask<VortexResult<RowSet>>,
+        task: NodeTask<RowSet>,
     },
     Ready(PlanSegment),
 }
@@ -166,8 +151,7 @@ pub struct Splitter {
     child_sources: Vec<Arc<str>>,
     lazy_expansion: LazyExpansion,
     respect_seek_granularity: bool,
-    wake_queue: WaitQueue,
-    wake_bridge: Arc<WakeBridge>,
+    wake_queue: Arc<WaitQueue>,
     stats: SplitterStats,
     phase: SplitterPhase,
 }
@@ -176,10 +160,7 @@ impl Splitter {
     /// Creates a new `Splitter` targeting `target_splits` balanced partitions.
     #[must_use]
     pub fn new(plan: Arc<Plan>, target_splits: usize) -> Self {
-        let wake_queue = WaitQueue::new();
-        let wake_bridge = Arc::new(WakeBridge {
-            queue: wake_queue.clone(),
-        });
+        let wake_queue = Arc::new(WaitQueue::new());
         Self {
             target_splits: target_splits.max(1),
             scheduler: Arc::new(IoScheduler::new(IoLimits::default(), None)),
@@ -189,7 +170,6 @@ impl Splitter {
             lazy_expansion: LazyExpansion::ToConcretePlans,
             respect_seek_granularity: true,
             wake_queue,
-            wake_bridge,
             stats: SplitterStats::default(),
             phase: SplitterPhase::Pending { root_plan: plan },
         }
@@ -329,7 +309,7 @@ impl Splitter {
             };
 
             let waiter = self.wake_queue.waiter();
-            let waker = Waker::from(Arc::clone(&self.wake_bridge));
+            let waker = Waker::from(Arc::clone(&self.wake_queue));
             let mut cx = Context::from_waker(&waker);
 
             // 1. Synchronous structural expansion & task launch pass.
@@ -344,14 +324,12 @@ impl Splitter {
 
             // 2. Poll all active async tasks concurrently in a single I/O wave.
             let mut any_pending = false;
-            let mut made_progress = false;
             let mut next_slots = Vec::with_capacity(slots.len());
 
             for slot in std::mem::take(slots) {
                 match slot {
                     FrontierSlot::ExpandingLazy { seg, mut task } => match task.poll(&mut cx) {
                         Poll::Ready(Ok(expanded)) => {
-                            made_progress = true;
                             if let Some(new_seg) = Self::finish_lazy_segment(
                                 seg,
                                 expanded,
@@ -373,7 +351,6 @@ impl Splitter {
                         mut driver,
                     } => match driver.poll(&mut cx, &self.scheduler) {
                         Poll::Ready(Ok(runs_opt)) => {
-                            made_progress = true;
                             Self::finish_zoned_segment(
                                 seg,
                                 data,
@@ -394,7 +371,6 @@ impl Splitter {
                         mut task,
                     } => match task.poll(&mut cx) {
                         Poll::Ready(Ok(deleted)) => {
-                            made_progress = true;
                             if let Some(ready_seg) =
                                 Self::finish_deleted_segment(seg, data, deleted, &mut self.stats)
                             {
@@ -412,20 +388,17 @@ impl Splitter {
             }
             *slots = next_slots;
 
-            if made_progress {
-                continue;
-            }
-            if any_pending {
-                if waiter.has_advanced() {
-                    continue;
-                }
-                return Ok(SplitProgress::Blocked(waiter));
-            }
             if slots
                 .iter()
                 .any(|s| matches!(s, FrontierSlot::Unresolved(_)))
             {
                 continue;
+            }
+
+            // Even a synchronous self-wake needs a turn of the host driver.
+            // Return the pre-poll epoch so no callback can be missed.
+            if any_pending {
+                return Ok(SplitProgress::Blocked(waiter));
             }
 
             // All slots are `FrontierSlot::Ready` — extract segments and partition into balanced `Split`s!

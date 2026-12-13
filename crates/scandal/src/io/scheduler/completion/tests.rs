@@ -30,8 +30,7 @@ fn cache_grant_rechecks_registration_and_new_waiters() {
         let target = ReadTarget::new(object, ByteRead::range(0, 64));
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch_retained(target, true);
-        let original = session.submit_batch(builder, Priority::Demand);
-        scope.flush(&mut session);
+        let original = scope.submit_batch(&mut session, builder, Priority::Demand);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
 
@@ -104,14 +103,15 @@ fn full_cache_preserves_live_slabs_and_supersession_wakes_outside_lock() {
             let mut builder = ReadBatchBuilder::with_capacity(2);
             builder.add_fetch_retained(ReadTarget::new(object, ByteRead::range(offset, 32)), true);
             builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset + 56, 8)));
-            let batch = session.submit_batch(builder, Priority::Demand);
-            scope.flush(&mut session);
+            let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
             let mut reads = Vec::new();
             assert_eq!(scheduler.take_reads(2, &mut reads), 1);
             let waiter = budget.waiter();
-            if offset == 128 {
-                assert!(!waiter.register(Waker::from(Arc::clone(&wake))));
-            }
+            let _subscription = (offset == 128).then(|| {
+                waiter
+                    .register_scoped(Waker::from(Arc::clone(&wake)))
+                    .expect("park")
+            });
             let bytes = BufferHandle::new_host(ByteBuffer::full(9, 64));
             scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
             assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
@@ -151,8 +151,7 @@ fn sparse_retained_delivery_outlives_the_slab_without_pinning_it() {
         let mut builder = ReadBatchBuilder::with_capacity(2);
         builder.add_fetch(ReadTarget::new(object, ByteRead::range(0, 48)));
         builder.add_fetch_retained(shared, true);
-        let batch = session.submit_batch(builder, Priority::Demand);
-        scope.flush(&mut session);
+        let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(2, &mut reads), 1);
         assert_eq!(reads[0].read.len(), 64);

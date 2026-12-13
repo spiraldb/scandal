@@ -4,8 +4,8 @@ use bytes::Bytes;
 use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler, ObjectSpec, Priority,
-    ReadResult, ReadTarget,
+    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, Priority, ReadResult,
+    ReadTarget,
 };
 use scandal::plan::{
     ConstantLeaf, IoCx, LazyNode, Plan, PreloadedDeletes, RowSequence, RowSet, bound,
@@ -100,11 +100,7 @@ impl LeafNode for PayloadByte {
         &self.1
     }
     fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
-        out.push(IoRequest {
-            request_id: IoRequestId(0),
-            target: self.0,
-            intent: IoIntent::Fetch(Priority::Demand),
-        });
+        out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
     }
     fn decode(&self, _: &RowSet, bufs: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
         let Some(buf) = bufs.get(&self.0) else {

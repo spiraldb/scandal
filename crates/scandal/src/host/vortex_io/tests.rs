@@ -172,8 +172,7 @@ async fn execute_batch_groups_same_object_ranges_into_one_read_ranges_call() {
     let s1 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 24)));
     let s2 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 32)));
     let s3 = builder.add_fetch(ReadTarget::new(obj, ByteRead::suffix(20)));
-    let batch = builder.submit_into(&mut session, Priority::Demand);
-    scope.flush(&mut session);
+    let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
 
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(32, &mut reads), 4);
@@ -189,10 +188,10 @@ async fn execute_batch_groups_same_object_ranges_into_one_read_ranges_call() {
     let ReadBatchStep::Ready(Ok(bufs)) = batch.poll() else {
         unreachable!("expected ReadBatch to be Ready(Ok(..))");
     };
-    assert_eq!(bufs[s0.0 as usize].as_host().as_ref(), &bytes[0..16]);
-    assert_eq!(bufs[s1.0 as usize].as_host().as_ref(), &bytes[64..88]);
-    assert_eq!(bufs[s2.0 as usize].as_host().as_ref(), &bytes[128..160]);
-    assert_eq!(bufs[s3.0 as usize].as_host().as_ref(), &bytes[236..256]);
+    assert_eq!(bufs[s0.0].as_host().as_ref(), &bytes[0..16]);
+    assert_eq!(bufs[s1.0].as_host().as_ref(), &bytes[64..88]);
+    assert_eq!(bufs[s2.0].as_host().as_ref(), &bytes[128..160]);
+    assert_eq!(bufs[s3.0].as_host().as_ref(), &bytes[236..256]);
 }
 
 #[tokio::test]
@@ -220,8 +219,7 @@ async fn execute_batch_completes_leftovers_with_error_if_read_ranges_terminates_
     builder.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 16)));
     builder.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 16)));
     builder.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 16)));
-    let batch = builder.submit_into(&mut session, Priority::Demand);
-    scope.flush(&mut session);
+    let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
 
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(32, &mut reads), 3);

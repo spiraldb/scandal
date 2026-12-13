@@ -7,6 +7,7 @@ use std::task::{Wake, Waker};
 use std::thread::{self, Thread, ThreadId};
 use std::time::Duration;
 
+use smallvec::SmallVec;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
@@ -153,13 +154,12 @@ impl SyncArrayScanner {
                 }
             };
 
-            let mut advanced = false;
-            for w in &self.pending_waiters {
-                if w.register(unpark_waker.clone()) {
-                    advanced = true;
-                }
-            }
-            if !advanced && !self.pending_waiters.is_empty() {
+            let registrations: Option<SmallVec<[_; 8]>> = self
+                .pending_waiters
+                .iter()
+                .map(|waiter| waiter.register_scoped(unpark_waker.clone()))
+                .collect();
+            if registrations.is_some() && !self.pending_waiters.is_empty() {
                 thread::park_timeout(Duration::from_millis(1));
             }
         }

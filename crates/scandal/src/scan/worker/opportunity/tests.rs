@@ -2,8 +2,7 @@ use super::*;
 use crate::budget::SegmentBudget;
 use crate::format::ScanSpec;
 use crate::io::{
-    ByteRead, DeviceId, IoLimits, IoRequestId, IoScheduler, MemoryPlacement, ObjectSpec,
-    ReadResult, ReadTarget,
+    ByteRead, DeviceId, IoLimits, IoScheduler, MemoryPlacement, ObjectSpec, ReadResult, ReadTarget,
 };
 use crate::plan::{FieldTable, col, gt, lit};
 use crate::scan::{Lease, OrderMode, Scan};
@@ -36,7 +35,6 @@ fn race_needs_free_bytes_and_two_object_slots() {
         spec.concurrency = slots;
         let object = scheduler.register(spec);
         let key = IoRequest::new(
-            IoRequestId(0),
             ReadTarget::new(object, ByteRead::range(0, 4096)),
             IoIntent::Fetch(Priority::Demand),
         );
@@ -86,7 +84,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     let object = scheduler.register(ObjectSpec::object_storage("s3://preview", Some(4096)));
     let target = ReadTarget::new(object, ByteRead::range(512, 1024));
     let intent = IoIntent::Fetch(Priority::Demand);
-    let read = IoRequest::new(IoRequestId(0), target, intent);
+    let read = IoRequest::new(target, intent);
     let key = DType::Primitive(PType::I64, Nullability::NonNullable);
     let physical = DType::struct_(
         [("other", key.clone()), ("k", key.clone())],
@@ -131,7 +129,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     assert!(price(read, true, &filter).complete_input);
 
     let mut nested = lease([read; 2], true);
-    nested.lease_evidence.resources.speculative = Some(Arc::new(scheduler.scope()));
+    nested.lease_evidence.resources.speculative = Some(Arc::new((None, scheduler.scope())));
     let occupied = worker.opportunity(
         &nested.plan,
         &nested.lease_evidence,
