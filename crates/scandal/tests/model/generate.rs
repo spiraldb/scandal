@@ -114,6 +114,7 @@ pub fn case(seed: u64) -> Case {
             newest_first: schedule.pick(2) == 1,
             handoff: schedule.pick(3) == 0,
             late_registration: schedule.pick(4) == 0,
+            offload: schedule.pick(2) == 1,
         },
         contract: Contract::Success,
         control: Control::Clean,
@@ -127,7 +128,7 @@ pub fn variants(c: &Case) -> Vec<(&'static str, Case)> {
     reference.workers = 1;
     reference.reads = 1;
     let mut neighbor = c.clone();
-    let change = match c.seed % 6 {
+    let change = match c.seed % 7 {
         0 => {
             neighbor.layout.evidence = !c.layout.evidence;
             "evidence"
@@ -143,6 +144,10 @@ pub fn variants(c: &Case) -> Vec<(&'static str, Case)> {
         3 => {
             neighbor.schedule.handoff = !c.schedule.handoff;
             "handoff"
+        }
+        5 => {
+            neighbor.schedule.offload = !c.schedule.offload;
+            "offload"
         }
         4 if c.rows.len() > 1 => {
             neighbor.layout.partitions = if c.layout.partitions.is_empty() {

@@ -1,5 +1,8 @@
 //! A consumer may keep an emitted state after the worker that produced it exits.
 
+#[path = "partials/generations.rs"]
+mod generations;
+
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,10 +79,8 @@ fn merge(scan: &Scan, batches: &[ArrayRef], cap: usize) -> VortexResult<Vec<Scal
     // SUM's state includes an emptiness flag. A finalized value cannot be
     // substituted even if the sum of this particular slice is non-null.
     assert_ne!(Some(&types[1]), requests[1].return_dtype().as_ref());
-    let schema = DType::Struct(
-        StructFields::new(FieldNames::from(["a0", "a1"]), types),
-        Nullability::NonNullable,
-    );
+    let names = FieldNames::from_iter((0..types.len()).map(|i| format!("a{i}")));
+    let schema = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     let mut state = ScanAggState::try_new(requests)?;
     for batch in batches.iter().rev() {
@@ -91,7 +92,9 @@ fn merge(scan: &Scan, batches: &[ArrayRef], cap: usize) -> VortexResult<Vec<Scal
         let rows = count.as_primitive().as_::<u64>().expect("non-null count");
         assert!((1..=cap as u64).contains(&rows), "rows={rows} cap={cap}");
         state.fold_partial(0, &count)?;
-        state.fold_partial(1, &fields.field_by_idx(1).expect("sum state"))?;
+        for slot in 1..requests.len() {
+            state.fold_partial(slot, &fields.field_by_idx(slot).expect("sum state"))?;
+        }
     }
     state.finish()
 }
@@ -275,21 +278,25 @@ fn fixed_struct_state_can_answer_more_rows_than_the_window() -> VortexResult<()>
     Ok(())
 }
 
+fn two_files(opens: &Arc<AtomicUsize>) -> Arc<Plan> {
+    let files = [1, 4]
+        .into_iter()
+        .map(|base| {
+            Arc::new(Plan::Lazy(Arc::new(WindowedFile {
+                opens: Arc::clone(opens),
+                base,
+                sum: None,
+            })))
+        })
+        .collect();
+    Plan::from_partitions(ID.clone(), files)
+}
+
 #[test]
 fn suspended_partial_holds_the_file_grant_until_the_last_window() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
         let opens = Arc::new(AtomicUsize::new(0));
-        let files = [1, 4]
-            .into_iter()
-            .map(|base| {
-                Arc::new(Plan::Lazy(Arc::new(WindowedFile {
-                    opens: Arc::clone(&opens),
-                    base,
-                    sum: None,
-                })))
-            })
-            .collect();
-        let plan = Plan::from_partitions(ID.clone(), files);
+        let plan = two_files(&opens);
         let scan = Scan::builder(plan, measures(&ID), OrderMode::Unordered)?
             .with_options(
                 ScanOptions::new()

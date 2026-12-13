@@ -1,3 +1,5 @@
+mod differential;
+
 use std::sync::Arc;
 
 use vortex_array::arrays::StructArray;
@@ -77,7 +79,7 @@ impl<const N: usize> FieldTable for ViewFields<N> {
     }
 }
 
-fn metadata<T: Into<Scalar>>(values: [T; 6]) -> Arc<Plan> {
+fn metadata<T: Into<Scalar>, const N: usize>(values: [T; N]) -> Arc<Plan> {
     let columns = values.map(|v| ConstantLeaf::new(v.into(), 1).into_plan());
     Plan::from_partitions(columns[0].dtype().clone(), columns.into())
 }
@@ -120,7 +122,6 @@ fn overlapping_views_replay_selected_elements_in_parent_order_across_pages() -> 
     let spec = UnnestSpec::new(path, root().bind(&virtual_dtype)?).with_null_handling(mode);
     let filter = not_eq(col("id"), lit(1_u64)).bind(&dtype)?;
     let bp = Arc::new(Blueprint::compile_emit(Some(filter), Emit::unnest(spec)));
-    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
         let mut expected = vec![
             (0, Some(4)),
@@ -139,30 +140,40 @@ fn overlapping_views_replay_selected_elements_in_parent_order_across_pages() -> 
             let scan = Scan::builder(Arc::clone(&plan), ScanSpec::new(Arc::clone(&bp)), order)?
                 .with_chunking(Chunking::Aligned { max_rows })
                 .start();
-            let mut worker = scan.worker();
-            let mut actual = Vec::new();
-            loop {
-                let batch = match worker.step()? {
-                    Progress::Batch(batch) => batch,
-                    Progress::Done => break,
-                    Progress::Yield | Progress::Blocked(_) => continue,
-                };
-                assert!(batch.len() <= max_rows);
-                assert_eq!(batch.dtype(), &virtual_dtype);
-                let st = batch.execute::<StructArray>(&mut ctx)?;
-                for row in 0..st.len() {
-                    let parent = st.unmasked_field(1).execute_scalar(row, &mut ctx)?;
-                    let item = st.unmasked_field(0).execute_scalar(row, &mut ctx)?;
-                    actual.push((
-                        parent.as_primitive().typed_value::<u64>().unwrap(),
-                        item.as_primitive().typed_value::<u64>(),
-                    ));
-                }
-            }
+            let actual = collect_rows(&scan, &virtual_dtype, max_rows)?;
             assert_eq!(actual, expected, "{order:?}, page size {max_rows}");
         }
     }
     Ok(())
+}
+
+fn collect_rows(
+    scan: &Scan,
+    virtual_dtype: &DType,
+    max_rows: usize,
+) -> VortexResult<Vec<(u64, Option<u64>)>> {
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let mut worker = scan.worker();
+    let mut actual = Vec::new();
+    loop {
+        let batch = match worker.step()? {
+            Progress::Batch(batch) => batch,
+            Progress::Done => break,
+            Progress::Yield | Progress::Blocked(_) => continue,
+        };
+        assert!(batch.len() <= max_rows);
+        assert_eq!(batch.dtype(), virtual_dtype);
+        let st = batch.execute::<StructArray>(&mut ctx)?;
+        for row in 0..st.len() {
+            let parent = st.unmasked_field(1).execute_scalar(row, &mut ctx)?;
+            let item = st.unmasked_field(0).execute_scalar(row, &mut ctx)?;
+            actual.push((
+                parent.as_primitive().typed_value::<u64>().unwrap(),
+                item.as_primitive().typed_value::<u64>(),
+            ));
+        }
+    }
+    Ok(actual)
 }
 
 #[test]

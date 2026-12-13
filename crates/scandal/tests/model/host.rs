@@ -8,11 +8,11 @@ use std::task::{Wake, Waker};
 use scandal::Waiter;
 use scandal::host::ReadAck;
 use scandal::io::{ByteRead, ReadResult};
-use scandal::scan::{Progress, ScanParticipant, Worker};
+use scandal::scan::{ComputeResult, ComputeWork, Progress, ScanParticipant, Step, Worker};
 use scandal::sync::WaitRegistration;
 use serde::{Deserialize, Serialize};
-use vortex_array::ExecutionCtx;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::{ArrayRef, ExecutionCtx};
 
 use super::layout::{self, Engine};
 use super::{Case, Check, Contract, Control, Finding, Kind, Output, oracle};
@@ -24,6 +24,8 @@ pub enum Action {
     Deliver(usize, usize),
     Issue(usize),
     Complete(usize),
+    Execute(usize),
+    Return(usize),
     Retire(usize),
     Join(usize),
     Cancel,
@@ -32,6 +34,7 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Observed {
     Batch(usize),
+    Compute { ticket: usize, row: u64 },
     Yield,
     Blocked(usize),
     Done,
@@ -71,7 +74,14 @@ struct Read {
     ack: ReadAck,
 }
 
+enum Task {
+    Issued(ComputeWork),
+    Executed(ComputeResult),
+}
+
 pub(super) struct Host<'a> {
+    tasks: BTreeMap<usize, (usize, Task)>,
+    next_ticket: usize,
     case: &'a Case,
     actors: BTreeMap<usize, Actor>,
     reads: BTreeMap<usize, Read>,
@@ -113,6 +123,8 @@ impl<'a> Host<'a> {
             case,
             actors,
             reads: BTreeMap::new(),
+            tasks: BTreeMap::new(),
+            next_ticket: 0,
             engine,
             _participant: participant,
             ctx,
@@ -127,7 +139,7 @@ impl<'a> Host<'a> {
     }
 
     pub fn finished(&self) -> bool {
-        self.actors.is_empty() && !self.replacing && self.reads.is_empty()
+        self.actors.is_empty() && !self.replacing && self.reads.is_empty() && self.tasks.is_empty()
     }
 
     pub fn enabled(&self) -> Vec<Action> {
@@ -156,7 +168,9 @@ impl<'a> Host<'a> {
             }
             if self.case.schedule.handoff && !self.retired {
                 for (&id, actor) in &self.actors {
-                    if matches!(actor.state, State::Sleeping { .. } | State::Register(..)) {
+                    if !self.tasks.values().any(|(issuer, _)| *issuer == id)
+                        && matches!(actor.state, State::Sleeping { .. } | State::Register(..))
+                    {
                         events.push(Action::Retire(id));
                     }
                 }
@@ -166,6 +180,10 @@ impl<'a> Host<'a> {
         if self.cancelled && !self.actors.is_empty() {
             return events;
         }
+        events.extend(self.tasks.iter().map(|(&ticket, (_, task))| match task {
+            Task::Issued(_) => Action::Execute(ticket),
+            Task::Executed(_) => Action::Return(ticket),
+        }));
         events.extend(self.reads.keys().copied().map(Action::Complete));
         events
     }
@@ -175,7 +193,28 @@ impl<'a> Host<'a> {
         match action {
             Action::Poll(id) => {
                 let actor = self.actors.get_mut(&id).expect("enabled actor");
-                let step = actor.worker.step()?;
+                let step = if self.case.schedule.offload {
+                    match actor.worker.poll()? {
+                        Step::Done => Progress::Done,
+                        Step::Blocked(wait) => Progress::Blocked(wait),
+                        Step::Batch(batch) => Progress::Batch(batch),
+                        Step::Compute(work) => {
+                            if self.cancelled {
+                                return Err(Finding::new(
+                                    Kind::Engine,
+                                    "compute after cancellation",
+                                ));
+                            }
+                            let ticket = self.next_ticket;
+                            self.next_ticket += 1;
+                            let row = work.row_start();
+                            self.tasks.insert(ticket, (id, Task::Issued(work)));
+                            return Ok(Observed::Compute { ticket, row });
+                        }
+                    }
+                } else {
+                    actor.worker.step()?
+                };
                 if self.cancelled && !matches!(step, Progress::Done) {
                     return Err(Finding::new(
                         Kind::Engine,
@@ -184,6 +223,9 @@ impl<'a> Host<'a> {
                 }
                 match step {
                     Progress::Done => {
+                        // Only Done releases speculation. LIMIT may still owe
+                        // committed slices even when input has already closed.
+                        self.tasks.retain(|_, (issuer, _)| *issuer != id);
                         self.actors.remove(&id);
                         Ok(Observed::Done)
                     }
@@ -194,18 +236,30 @@ impl<'a> Host<'a> {
                         actor.state = State::Register(p, wait);
                         Ok(Observed::Blocked(p))
                     }
-                    Progress::Batch(batch) => {
-                        let rows = layout::decode(batch, self.case, &mut self.ctx)?;
-                        let len = rows.len();
-                        if self.output.len() + len > self.case.rows.len() {
-                            return Err(Finding::new(
-                                Kind::Answer,
-                                "emitted more than the entire table",
-                            ));
-                        }
-                        self.output.extend(rows);
-                        Ok(Observed::Batch(len))
-                    }
+                    Progress::Batch(batch) => self.publish(batch),
+                }
+            }
+            Action::Execute(ticket) => {
+                let (issuer, Task::Issued(work)) = self.tasks.remove(&ticket).expect("issued")
+                else {
+                    unreachable!()
+                };
+                let result = work.execute_with(&mut self.ctx)?;
+                self.tasks.insert(ticket, (issuer, Task::Executed(result)));
+                Ok(Observed::Ok)
+            }
+            Action::Return(ticket) => {
+                let (issuer, Task::Executed(result)) =
+                    self.tasks.remove(&ticket).expect("executed")
+                else {
+                    unreachable!()
+                };
+                // A return may publish while parked. Keep the registration
+                // live until the worker's own wake is delivered.
+                let actor = self.actors.get_mut(&issuer).expect("live issuer");
+                match actor.worker.complete(result)? {
+                    Some(batch) => self.publish(batch),
+                    None => Ok(Observed::Ok),
                 }
             }
             Action::Register(id, park) => {
@@ -318,6 +372,19 @@ impl<'a> Host<'a> {
                 Ok(Observed::Cancelled { woken })
             }
         }
+    }
+
+    fn publish(&mut self, batch: ArrayRef) -> Check<Observed> {
+        let rows = layout::decode(batch, self.case, &mut self.ctx)?;
+        let len = rows.len();
+        if self.output.len() + len > self.case.rows.len() {
+            return Err(Finding::new(
+                Kind::Answer,
+                "emitted more than the entire table",
+            ));
+        }
+        self.output.extend(rows);
+        Ok(Observed::Batch(len))
     }
 
     pub fn verify(&self) -> Check<()> {
