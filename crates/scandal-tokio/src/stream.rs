@@ -327,9 +327,9 @@ impl Stream for ScanArrayStream {
                     }
                 }
                 Ok(DriveStep::Yield) => {
-                    if !this.pending_batches.is_empty() {
-                        worker.pause();
-                    }
+                    // A host can discard next() after a self-wake. No
+                    // runnable promise survives the executor turn.
+                    worker.pause();
                     this.pump.kick();
                     if let Some(batch) = this.flush_pending() {
                         this.yield_next = true;

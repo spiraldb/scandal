@@ -2,6 +2,8 @@
 //! single seed off its queue. Its demand entry stays visible to subscribers
 //! until the offer commits, becomes stale, or returns its place in the queue.
 
+use crate::budget::segment_budget::InputWait;
+use std::sync::Weak;
 use vortex_error::VortexError;
 
 use crate::budget::segment_budget::Transfer;
@@ -26,8 +28,11 @@ pub(super) enum Sponsor {
 }
 
 impl Sponsor {
-    pub fn replayable(&self) -> bool {
-        matches!(self, Self::Batch(_, _, RequiredBy::Pull(..)))
+    pub fn pull(&self) -> Option<&Weak<InputWait>> {
+        match self {
+            Self::Batch(_, _, RequiredBy::Pull(wait, _)) => Some(wait),
+            _ => None,
+        }
     }
 
     pub fn owns(&self, owner: &BatchSink) -> bool {

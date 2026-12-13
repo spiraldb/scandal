@@ -450,8 +450,12 @@ impl StealPool {
         let _ = self.wake_queue.notify_one();
     }
 
-    /// Wakes all workers waiting on `StealPool` (e.g. on cancellation or `total_len -> 0`).
-    #[inline]
+    /// Recheck adoption when the original consumer's wait ends.
+    pub(crate) fn adoption_waker(&self) -> Waker {
+        Waker::from(Arc::clone(&self.wake_queue))
+    }
+
+    /// Wake every peer after cancellation or the last removal.
     pub(crate) fn notify_all(&self) {
         let _ = self.wake_queue.notify_all();
     }

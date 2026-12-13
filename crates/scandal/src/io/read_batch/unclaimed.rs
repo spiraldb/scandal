@@ -75,6 +75,9 @@ pub(super) struct Binding {
     pull: Arc<InputPull>,
     registration: Registration,
     retry: Option<SessionId>,
+    // A completed retry can yield the driver once. No parked pull can
+    // pin a grant indefinitely, even if its host abandons a next() future.
+    yielded: bool,
 }
 
 impl Binding {
@@ -82,7 +85,9 @@ impl Binding {
     // One lost slot already commits the wave to another restage.
     fn partial(&self, slots: &[Slot]) -> Option<u64> {
         self.retry?;
-        (slots.iter().any(|s| matches!(s, Slot::Filled(..)))
+        (slots
+            .iter()
+            .any(|s| matches!(s, Slot::Filled(req, _) if req.placement().is_host()))
             && !slots.iter().any(|s| matches!(s, Slot::Reclaimed(_))))
         .then_some(self.registration.key)
     }
@@ -100,11 +105,12 @@ impl Unclaimed {
     pub(in crate::io) fn reclaim(
         &self,
         budget: &SegmentBudget,
-        driver: Option<(&IoScheduler, Option<SessionId>)>,
+        driver: Option<(&IoScheduler, Option<SessionId>, &Weak<InputWait>)>,
     ) -> (bool, Option<BatchSink>) {
         let candidates: Vec<_> = self.0.lock().values().cloned().collect();
         let mut retired = Vec::new();
         let mut protected = None;
+        let mut repoll = None;
         for weak in candidates {
             let Some(batch) = weak.upgrade() else {
                 continue;
@@ -119,22 +125,30 @@ impl Unclaimed {
                 continue;
             };
             if protected.is_none()
-                && let Some((io, session)) = driver
+                && let Some((io, session, contender)) = driver
                 && std::ptr::eq(batch.scheduler.as_ptr(), io)
                 && owner
                     .retry
                     .is_some_and(|id| session.is_none_or(|s| s == id))
-                && batch.remaining.load(Ordering::Acquire) > 0
                 && owner.partial(slots).is_some()
-                && owner
-                    .pull
-                    .0
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|wait| wait.protect_progress())
             {
-                protected = Some(BatchSink(weak));
-                continue;
+                let pull = owner.pull.0.lock();
+                if batch.remaining.load(Ordering::Acquire) != 0 {
+                    if pull.as_ref().is_some_and(|wait| wait.protect_progress()) {
+                        protected = Some(BatchSink(weak));
+                        continue;
+                    }
+                } else if pull.is_some()
+                    && !owner.yielded
+                    && let Some(wait) = contender.upgrade()
+                {
+                    // Alternating completion and admission can otherwise
+                    // replay two waves forever before either gets polled.
+                    owner.yielded = true;
+                    repoll = Some(wait);
+                    protected = Some(BatchSink(weak));
+                    continue;
+                }
             }
             for slot in slots {
                 if let Slot::Filled(req, _) = slot
@@ -144,6 +158,9 @@ impl Unclaimed {
                     retired.push(std::mem::replace(slot, Slot::Reclaimed(req)));
                 }
             }
+        }
+        if let Some(wait) = repoll {
+            wait.invalidate();
         }
         let released = !retired.is_empty();
         if released {
@@ -169,7 +186,7 @@ impl ReadBatch {
         let wave = self.0.wave.lock();
         wave.worker
             .as_ref()
-            .is_some_and(|owner| owner.pull.0.lock().is_none())
+            .is_some_and(|owner| owner.pull.0.lock().as_ref().is_none_or(|w| !w.pending()))
     }
 
     pub(crate) fn bind_pull(&self, pull: &Arc<InputPull>, index: &Arc<Unclaimed>) {
@@ -193,6 +210,7 @@ impl ReadBatch {
             pull: Arc::clone(pull),
             registration,
             retry,
+            yielded: false,
         });
     }
 

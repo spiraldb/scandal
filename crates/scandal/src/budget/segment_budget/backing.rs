@@ -46,7 +46,7 @@ impl Drop for HostPool {
 // thread long after the originating execution has gone away.
 struct Backing {
     bytes: ByteBuffer,
-    _credit: Credit,
+    credit: Option<Credit>,
 }
 
 struct Credit {
@@ -65,6 +65,21 @@ impl Drop for Credit {
     }
 }
 
+impl Drop for Backing {
+    fn drop(&mut self) {
+        // A foreign owner can re-enter admission from its destructor.
+        // Keep this refund visible until both allocation and credit go.
+        let _callbacks = Callbacks::enter();
+        let budget = self.credit.as_ref().and_then(|c| c.budget.upgrade());
+        let _turn = budget.map(|inner| {
+            inner.host.pool.begin_turn();
+            super::ConsumerTurn(inner)
+        });
+        let _credit = self.credit.take();
+        drop(std::mem::take(&mut self.bytes));
+    }
+}
+
 impl AsRef<[u8]> for Backing {
     fn as_ref(&self) -> &[u8] {
         self.bytes.as_slice()
@@ -77,11 +92,11 @@ impl Backing {
         let alignment = bytes.alignment();
         let owner = Self {
             bytes,
-            _credit: Credit {
+            credit: Some(Credit {
                 host: Arc::clone(&inner.host),
                 budget: Arc::downgrade(inner),
                 bytes: charge,
-            },
+            }),
         };
         ByteBuffer::from_bytes_aligned(Bytes::from_owner(owner), alignment)
     }

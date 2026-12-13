@@ -920,6 +920,11 @@ impl Worker {
         let host = if let Some(wait) = &wait {
             let host = wait.waiter();
             pending.push(local.register_scoped(bridge.clone())?);
+            // Once this wait is signalled, an idle peer can take over
+            // even if the host drops its pending pull without resuming.
+            if self.deque.flags().2 {
+                pending.push(host.register_scoped(self.shared.steal_pool.adoption_waker())?);
+            }
             host
         } else {
             local

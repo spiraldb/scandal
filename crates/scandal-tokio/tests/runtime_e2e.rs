@@ -1045,7 +1045,7 @@ mod runtime_suite {
 
     #[test]
     fn idle_peer_takes_an_unfunded_dependency_from_a_paused_owner() -> VortexResult<()> {
-        for explicit in [true, false] {
+        for (explicit, resume_owner) in [(true, false), (false, true), (false, false)] {
             const CAP: usize = 16384;
             let accountant = StrictHostAccountant::new(CAP);
             let rt = ScanRuntime::builder()
@@ -1074,12 +1074,10 @@ mod runtime_suite {
                     panic!("peer must park before delivery")
                 };
                 ack.complete(rt.io_router().execute_read_sync(read).unwrap());
-                assert!(
-                    !wait.has_advanced(),
-                    "local input should wake only its owner"
-                );
-                assert!(matches!(owner.step()?, Progress::Batch(_)));
-                assert!(wait.has_advanced(), "output left peer asleep");
+                assert!(wait.has_advanced(), "notified owner left peer asleep");
+                if resume_owner {
+                    assert!(matches!(owner.step()?, Progress::Batch(_)));
+                }
             }
             assert!(matches!(peer.step()?, Progress::Blocked(_)));
             let (read, ack) = io

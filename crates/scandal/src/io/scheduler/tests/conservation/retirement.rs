@@ -231,3 +231,121 @@ fn a_worker_claim_during_eviction_invalidates_the_previous_refusal() {
     assert!(matches!(other.poll(), ReadBatchStep::Ready(Ok(_))));
     assert_eq!(ledger.charged(), 0);
 }
+
+#[test]
+fn alternating_completions_allow_claim_without_pinning_an_abandoned_pull() {
+    for abandon in [false, true] {
+        let ledger = Ledger::new(8);
+        let budget = SegmentBudget::new(8).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget.clone())));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let mut stage = |name| {
+            let pull = Arc::new(InputPull::default());
+            let wave = ReadBatch::stage(
+                &mut session,
+                Priority::Demand,
+                std::iter::once((key(&io, name, 8), MemoryPlacement::Host, false)),
+            );
+            wave.bind_pull(&pull, budget.unclaimed());
+            scope.flush(&mut session);
+            (pull, wave)
+        };
+        let (a, first) = stage("a");
+        let (b, second) = stage("b");
+        let arm = |pull: &InputPull, batch: &ReadBatch| {
+            pull.pause();
+            let wait = budget.input_wait(&Arc::new(WaitQueue::new())).unwrap();
+            let waiter = wait.waiter();
+            let bridge = batch
+                .waiter()
+                .unwrap()
+                .register_scoped(Waker::from(wait.clone()))
+                .unwrap();
+            pull.park(wait);
+            (waiter, bridge)
+        };
+        let complete = || {
+            let (_, ack) = io.issue_reads(None, 1).next().expect("ready input");
+            ack.complete(Ok(ledger.read(8)));
+        };
+        let _a = arm(&a, &first);
+        let _b = arm(&b, &second);
+        complete();
+        complete();
+        let retry = |batch: ReadBatch, session: &mut crate::io::IoSession| {
+            let crate::io::read_batch::unclaimed::Claim::Restaged { batch, .. } =
+                batch.claim(session).unwrap()
+            else {
+                panic!("expected replay")
+            };
+            scope.flush(session);
+            batch
+        };
+        let first = retry(first, &mut session);
+        let _a = arm(&a, &first);
+        complete();
+        let second = retry(second, &mut session);
+        let (signal, _b) = arm(&b, &second);
+        // A fair driver alternates A, drain, B, drain. B's first
+        // drain must not take A's just-completed retry away again.
+        assert_eq!(io.issue_reads(None, 1).len(), 0);
+        assert!(signal.has_advanced());
+        let mut first = Some(first);
+        if !abandon {
+            a.pause();
+            assert!(matches!(
+                first.take().unwrap().claim(&mut session).unwrap(),
+                crate::io::read_batch::unclaimed::Claim::Ready(..)
+            ));
+        }
+        let _b = arm(&b, &second);
+        complete();
+        b.pause();
+        assert!(matches!(
+            second.claim(&mut session).unwrap(),
+            crate::io::read_batch::unclaimed::Claim::Ready(..)
+        ));
+        assert_eq!(ledger.charged(), 0);
+        drop(first);
+        assert!(!io.has_pending_io());
+    }
+}
+
+#[test]
+fn reentrant_single_allocation_drop_finishes_before_a_hard_refusal() {
+    struct Reenter(Arc<IoScheduler>);
+    impl AsRef<[u8]> for Reenter {
+        fn as_ref(&self) -> &[u8] {
+            &[0; 8]
+        }
+    }
+    impl Drop for Reenter {
+        fn drop(&mut self) {
+            assert_eq!(self.0.issue_reads(None, 1).len(), 0);
+        }
+    }
+    let ledger = Ledger::new(8);
+    let budget = SegmentBudget::new(8).with_accountant(ledger.clone());
+    let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget)));
+    let scope = io.scope();
+    let submit = |name| {
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch(key(&io, name, 8));
+        scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+    };
+    let wave = submit("owner");
+    let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+    ack.complete(Ok(ReadResult::new(
+        BufferHandle::new_host(ByteBuffer::from(Bytes::from_owner(Reenter(io.clone())))),
+        None,
+    )));
+    let pending = submit("contender");
+    drop(wave);
+    assert_eq!(ledger.charged(), 0);
+    assert!(!pending.is_ready());
+    let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+    ack.complete(Ok(ledger.read(8)));
+    assert!(matches!(pending.poll(), ReadBatchStep::Ready(Ok(_))));
+    assert_eq!(ledger.charged(), 0);
+}

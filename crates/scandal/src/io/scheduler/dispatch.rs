@@ -163,7 +163,7 @@ impl IoScheduler {
                         && let Some((_, sponsor)) = &required
                         && offer.seed.key.1.is_host()
                     {
-                        let driver = sponsor.replayable().then_some((self, session_filter));
+                        let driver = sponsor.pull().map(|wait| (self, session_filter, wait));
                         let (released, owner) = budget.unclaimed().reclaim(budget, driver);
                         protected = owner;
                         if released {
