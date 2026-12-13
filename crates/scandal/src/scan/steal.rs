@@ -30,14 +30,14 @@ pub(crate) enum StealableTask {
     PendingMorselReads {
         pending: Box<PendingMorselReads>,
         pool_wake: Option<WaitRegistration>,
-        est_bytes: usize,
+        estimated_bytes: usize,
     },
     ReadyCompute {
         work: ReadyCompute,
-        est_bytes: usize,
+        estimated_bytes: usize,
     },
     #[doc(hidden)]
-    BenchDummy { est_bytes: usize },
+    BenchDummy { estimated_bytes: usize },
 }
 
 /// Snapshot of ready/pending counts and byte volumes inside a [`WorkerDeque`].
@@ -62,13 +62,17 @@ enum TaskWeight {
 impl StealableTask {
     fn weight(&self) -> TaskWeight {
         match self {
-            Self::PendingMorselReads { est_bytes, .. } => TaskWeight::Pending(*est_bytes),
-            Self::ReadyCompute { work, est_bytes } if work.unlocks_io() => {
-                TaskWeight::Unlock(*est_bytes)
+            Self::PendingMorselReads {
+                estimated_bytes, ..
+            } => TaskWeight::Pending(*estimated_bytes),
+            Self::ReadyCompute {
+                work,
+                estimated_bytes,
+            } if work.unlocks_io() => TaskWeight::Unlock(*estimated_bytes),
+            Self::ReadyCompute {
+                estimated_bytes, ..
             }
-            Self::ReadyCompute { est_bytes, .. } | Self::BenchDummy { est_bytes } => {
-                TaskWeight::Emit(*est_bytes)
-            }
+            | Self::BenchDummy { estimated_bytes } => TaskWeight::Emit(*estimated_bytes),
         }
     }
 }
@@ -689,8 +693,9 @@ impl Default for BenchStealPool {
 
 impl BenchWorkerDeque {
     pub fn push_dummy_ready(&self) {
-        self.deque
-            .push_back(StealableTask::BenchDummy { est_bytes: 64 });
+        self.deque.push_back(StealableTask::BenchDummy {
+            estimated_bytes: 64,
+        });
     }
 
     pub fn pop_ready(&self) -> bool {

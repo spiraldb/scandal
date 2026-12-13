@@ -83,7 +83,10 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
         )
         .ok_or_else(|| vortex_err!("no zones"))?;
     assert!(zones.zone_count() >= 3, "fixture needs several row groups");
-    let last_zone_rows = *zones.rows.last().ok_or_else(|| vortex_err!("no zones"))?;
+    let last_zone_rows = *zones
+        .zone_row_counts
+        .last()
+        .ok_or_else(|| vortex_err!("no zones"))?;
 
     let base_request = build_request(
         &dt,
@@ -123,7 +126,7 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
     let (plan, _) = fixture.plan("deleted", &addressed)?;
     assert_eq!(
         plan.estimated_physical_rows(),
-        zones.rows.iter().sum::<u64>()
+        zones.zone_row_counts.iter().sum::<u64>()
     );
     Ok(())
 }
@@ -269,7 +272,10 @@ fn summarize_and_zone_aggregates_match_brute_force() -> VortexResult<()> {
                 .zone_aggregates(&only, ZoneGrain::Finest)
                 .ok_or_else(|| vortex_err!("{table}.{column}: no zone answers"))?;
             // Zones address physical rows, deleted ones included: a row's `id` is its position.
-            assert_eq!(zones.rows.iter().sum::<u64>(), ROWS.unsigned_abs());
+            assert_eq!(
+                zones.zone_row_counts.iter().sum::<u64>(),
+                ROWS.unsigned_abs()
+            );
             for (zone, range) in zones.row_ranges().enumerate() {
                 let zone_values: Vec<Option<i64>> = rows
                     .iter()

@@ -17,7 +17,7 @@ pub(in crate::scan) struct AggregatePartialTask {
     cursor: PartialCursor,
     // Advisory scheduler charge. Slices may share their backing allocation
     // throughout the cursor's lifetime, so estimate once before slicing.
-    pub(super) input_bytes: usize,
+    pub(super) estimated_input_bytes: usize,
     state: AccumulatorSet,
     file_permit: Option<Arc<FilePermit>>,
 }
@@ -30,13 +30,13 @@ impl ReadyCompute {
         batch: AggregateBatch,
         file_permit: Option<Arc<FilePermit>>,
     ) -> VortexResult<(Self, usize)> {
-        let input_bytes = match &batch {
+        let estimated_input_bytes = match &batch {
             AggregateBatch::Dense(array) => array.nbytes(),
             AggregateBatch::Projected { batches, .. } => batches
                 .iter()
                 .fold(0_u64, |sum, a| sum.saturating_add(a.nbytes())),
         };
-        let input_bytes = usize::try_from(input_bytes).unwrap_or(usize::MAX);
+        let estimated_input_bytes = usize::try_from(estimated_input_bytes).unwrap_or(usize::MAX);
         let state = AccumulatorSet::try_new(bindings.program.aggregates())?;
         Ok(Self::resume(
             delivery_row_start,
@@ -44,7 +44,7 @@ impl ReadyCompute {
                 bindings,
                 window,
                 cursor: PartialCursor::new(batch),
-                input_bytes,
+                estimated_input_bytes,
                 state,
                 file_permit,
             }),
@@ -52,7 +52,7 @@ impl ReadyCompute {
     }
 
     fn resume(delivery_row_start: u64, partial: Box<AggregatePartialTask>) -> (Self, usize) {
-        let bytes = partial.input_bytes;
+        let bytes = partial.estimated_input_bytes;
         (
             Self {
                 unlocks_io: false,

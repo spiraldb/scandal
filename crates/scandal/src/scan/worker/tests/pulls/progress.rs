@@ -113,7 +113,10 @@ fn stealing_the_only_continuation_transfers_progress_with_its_input() -> VortexR
         owner
             .registration
             .deque
-            .push_back(StealableTask::ReadyCompute { work, est_bytes: 4 });
+            .push_back(StealableTask::ReadyCompute {
+                work,
+                estimated_bytes: 4,
+            });
         owner.continue_compute(turn);
         let acquire = || pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand);
         let BudgetAcquire::Blocked(wait) = acquire()? else {

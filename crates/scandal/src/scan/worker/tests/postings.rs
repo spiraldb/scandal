@@ -108,7 +108,7 @@ fn scan_rows(plan: Arc<Plan>, request: ScanRequest, order: ScanOrder) -> VortexR
     let scan = Scan::open_with_scheduler(plan, request, scheduler.clone(), order)?;
     let rows = drain_scan_i64(&scan, &scheduler)?;
     // Each 4-row group contains tags on both sides of the static search keys.
-    assert_eq!(scan.telemetry().zones_pruned_static, 0);
+    assert_eq!(scan.telemetry().static_zones_pruned, 0);
     Ok(rows)
 }
 

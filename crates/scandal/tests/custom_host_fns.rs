@@ -766,7 +766,7 @@ fn drive_scan_sans_io(
         for pr in &scratch_reads {
             all_phys_reads.push(pr.clone());
             let byte_len = match pr.read {
-                ByteRead::Range { len, .. } | ByteRead::Suffix { len } => {
+                ByteRead::Range { len_bytes: len, .. } | ByteRead::Suffix { len_bytes: len } => {
                     usize::try_from(len).unwrap_or(0)
                 }
             };
@@ -777,7 +777,7 @@ fn drive_scan_sans_io(
                         0_u8;
                         byte_len
                     ]))),
-                    object_len: None,
+                    object_len_bytes: None,
                 }),
             );
         }

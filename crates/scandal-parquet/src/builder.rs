@@ -685,11 +685,11 @@ impl ParquetIoPump {
     ) -> Result<PhysicalReadResult, Arc<VortexError>> {
         let (start, end, align) = match *read {
             ByteRead::Range {
-                offset,
-                len,
+                byte_offset: offset,
+                len_bytes: len,
                 alignment,
             } => (offset, offset.saturating_add(u64::from(len)), alignment),
-            ByteRead::Suffix { len } => {
+            ByteRead::Suffix { len_bytes: len } => {
                 let actual = u64::from(len).min(total_len);
                 (total_len - actual, total_len, read.alignment())
             }
@@ -731,8 +731,8 @@ impl ParquetIoPump {
             .map_err(|e| Arc::new(vortex_err!("{e}")))?;
         match pr.read {
             ByteRead::Range {
-                offset,
-                len,
+                byte_offset: offset,
+                len_bytes: len,
                 alignment,
             } => {
                 let end = offset.saturating_add(u64::from(len));
@@ -743,7 +743,7 @@ impl ParquetIoPump {
                 let bb = ByteBuffer::from(bytes).aligned(alignment);
                 Ok(PhysicalReadResult::new(BufferHandle::new_host(bb), None))
             }
-            ByteRead::Suffix { len } => {
+            ByteRead::Suffix { len_bytes: len } => {
                 let meta = store
                     .head(&path)
                     .await

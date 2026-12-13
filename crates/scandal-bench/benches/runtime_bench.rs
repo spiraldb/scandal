@@ -883,8 +883,8 @@ async fn run_backend_suite(
         // Explicitly tear down warm caches at end of mode and verify 0 B across all trackers!
         if let Some(ref rt) = eng.runtime {
             let _ = rt.clear_caches();
-            if rt.budget().in_use_bytes() != 0
-                || rt.budget().cached_bytes() != 0
+            if rt.budget().active_bytes() != 0
+                || rt.budget().resident_bytes() != 0
                 || rt.block_cache_resident_bytes() != 0
             {
                 return Err(format!(
@@ -1245,12 +1245,12 @@ async fn execute_concurrent_wave(
             .into());
         }
         if let Some(ref rt) = eng.runtime
-            && rt.budget().in_use_bytes() != 0
+            && rt.budget().active_bytes() != 0
         {
             return Err(format!(
                 "[{}] ScanRuntime SegmentBudget in_use leaked {} B!",
                 eng.mode.label(),
-                rt.budget().in_use_bytes()
+                rt.budget().active_bytes()
             )
             .into());
         }

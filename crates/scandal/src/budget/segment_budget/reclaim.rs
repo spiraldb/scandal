@@ -6,7 +6,7 @@ use crate::sync::CallbackPanicGuard;
 use std::sync::{Arc, Weak};
 
 pub(crate) trait Reclaimable: Send + Sync + 'static {
-    fn weight(&self) -> usize;
+    fn retained_bytes(&self) -> usize;
     fn evict(&self, budget: &SegmentBudget, target: usize) -> usize;
 }
 
@@ -14,7 +14,7 @@ impl SegmentBudget {
     pub(crate) fn register_cache<T: Reclaimable>(&self, cache: &Arc<T>) {
         let weak = Arc::downgrade(cache);
         let weak: Weak<dyn Reclaimable> = weak;
-        let mut owners = self.inner.caches.lock();
+        let mut owners = self.pools.caches.lock();
         owners.retain(|old| old.strong_count() != 0);
         if !owners.iter().any(|old| old.ptr_eq(&weak)) {
             owners.push(weak);
@@ -35,12 +35,12 @@ impl SegmentBudget {
         if matches!(result, Ok(true)) || !placement.is_host() {
             return result;
         }
-        let owners = self.inner.caches.lock().clone();
+        let owners = self.pools.caches.lock().clone();
         let snapshot: Vec<_> = owners
             .into_iter()
             .filter_map(|owner| {
-                let weight = owner.upgrade()?.weight();
-                (weight != 0).then_some((owner, weight))
+                let retained_bytes = owner.upgrade()?.retained_bytes();
+                (retained_bytes != 0).then_some((owner, retained_bytes))
             })
             .collect();
         for (owner, mut remaining) in snapshot {
@@ -70,7 +70,7 @@ impl SegmentBudget {
 
 #[cfg(test)]
 impl<F: Fn() -> usize + Send + Sync + 'static> Reclaimable for F {
-    fn weight(&self) -> usize {
+    fn retained_bytes(&self) -> usize {
         1
     }
     fn evict(&self, _: &SegmentBudget, _: usize) -> usize {

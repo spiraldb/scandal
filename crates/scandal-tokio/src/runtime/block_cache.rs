@@ -214,7 +214,7 @@ impl<'a> ReadThrough<'a> {
             // One backend value at a time. A backend may return a view into
             // a larger private allocation. Never import that owner into L1.
             let grant = match scheduler.and_then(IoScheduler::budget) {
-                Some(pool) => Some(pool.try_reserve_cached_external(bytes)?),
+                Some(pool) => Some(pool.try_reserve_resident_bytes(bytes)?),
                 None => match self.cache {
                     Some(cache) => Some(cache.reserve(bytes)?),
                     None => None,
@@ -262,7 +262,7 @@ impl<'a> ReadThrough<'a> {
             Some(cache) => cache.reserve(len as usize)?,
             None => scheduler
                 .budget()?
-                .try_reserve_cached_external(len as usize)?,
+                .try_reserve_resident_bytes(len as usize)?,
         };
         let window = scheduler.try_expand_read(extra)?;
         request.read = ByteRead::range(span.start, len);
@@ -322,7 +322,7 @@ impl<'a> ReadThrough<'a> {
 
     fn publish(&self, read: PhysicalReadResult) -> SharedVortexResult<PhysicalReadResult> {
         read.check_extent(self.size)?;
-        let size = self.size.or(read.object_len);
+        let size = self.size.or(read.object_len_bytes);
         if size == Some(u64::MAX) {
             return Err(Arc::new(vortex_err!("invalid object length")));
         }

@@ -27,7 +27,7 @@ fn competing_claims_share_capacity_and_only_one_transfer_can_overshoot() {
                     budget.try_reserve_for(60, placement)
                 });
                 gate.wait();
-                let cached = budget.try_reserve_cached_external_for(50, placement);
+                let cached = budget.try_reserve_resident_bytes_for(50, placement);
                 let granted = active.join().expect("demand");
                 assert_ne!(granted, cached.is_some());
                 if granted {
@@ -35,7 +35,7 @@ fn competing_claims_share_capacity_and_only_one_transfer_can_overshoot() {
                 }
             });
             let _cached = budget
-                .try_reserve_cached_external_for(25, placement)
+                .try_reserve_resident_bytes_for(25, placement)
                 .expect("cache");
             assert!(!budget.try_reserve_speculative(51, placement));
             assert!(budget.try_reserve_speculative(50, placement));
@@ -58,8 +58,8 @@ fn competing_claims_share_capacity_and_only_one_transfer_can_overshoot() {
             budget.release_for(110, placement);
         }
         assert_eq!(budget.total_bytes(), 0);
-        assert_eq!(budget.device_in_use_bytes(DeviceId(7)), 0);
-        assert_eq!(budget.device_cached_bytes(DeviceId(7)), 0);
+        assert_eq!(budget.device_active_bytes(DeviceId(7)), 0);
+        assert_eq!(budget.device_resident_bytes(DeviceId(7)), 0);
     }
 }
 
@@ -89,12 +89,12 @@ impl HostMemoryAccountant for Reentrant {
 fn grow_and_shrink_can_synchronously_release_cached_grants() {
     let host = Arc::new(Reentrant::default());
     let budget = SegmentBudget::new(100).with_accountant(Arc::clone(&host) as _);
-    let first = budget.try_reserve_cached_external(10).expect("first");
-    let second = budget.try_reserve_cached_external(20).expect("second");
+    let first = budget.try_reserve_resident_bytes(10).expect("first");
+    let second = budget.try_reserve_resident_bytes(20).expect("second");
     *host.grow_victim.lock() = Some(first);
     *host.shrink_victim.lock() = Some(second);
     assert!(budget.try_reserve_speculative(45, HOST));
-    assert_eq!(budget.cached_bytes(), 0);
+    assert_eq!(budget.resident_bytes(), 0);
     assert_eq!(budget.total_bytes(), 45);
     assert_eq!(host.used.load(Ordering::Acquire), 45);
     budget.release_for(45, HOST);
@@ -173,7 +173,7 @@ fn concurrent_growth_is_transient_and_lost_prefetch_race_returns_the_grant() {
 fn changing_device_limit_preserves_live_transfer_and_cached_claims() {
     let budget = SegmentBudget::new(100).with_device_limit(DeviceId(7), 100);
     let cached = budget
-        .try_reserve_cached_external_for(30, DEVICE)
+        .try_reserve_resident_bytes_for(30, DEVICE)
         .expect("cache");
     assert!(budget.try_reserve_for(60, DEVICE));
     budget.set_device_limit(DeviceId(7), 50);
@@ -192,7 +192,7 @@ fn first_limit_keeps_raw_active_and_cached_claims_across_host_bindings() {
     let original = SegmentBudget::new(100);
     let active = original.try_force_acquire_for(30, DEVICE).expect("active");
     let cached = original
-        .try_reserve_cached_external_for(20, DEVICE)
+        .try_reserve_resident_bytes_for(20, DEVICE)
         .expect("cache");
     assert!(original.try_reserve_for(10, DEVICE));
     assert_eq!(original.device_capacity_bytes(DeviceId(7)), None);
@@ -282,7 +282,7 @@ fn optional_reads_and_cache_insertions_do_not_evict_auxiliary_data() {
         budget.try_reserve_optional_for_dispatch(30, HOST),
         Ok(false)
     ));
-    assert!(budget.try_reserve_cached_external(30).is_none());
+    assert!(budget.try_reserve_resident_bytes(30).is_none());
     assert_eq!(evictions.load(Ordering::Relaxed), 0);
     assert!(!budget.try_reserve_for(30, HOST));
     assert_eq!(evictions.load(Ordering::Relaxed), 1);

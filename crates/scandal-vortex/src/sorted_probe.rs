@@ -244,7 +244,7 @@ impl VortexZoneMetaSpec {
             return Ok(None);
         };
         let answers = ZoneAnswers {
-            rows: table.rows().clone(),
+            zone_row_counts: table.rows().clone(),
             columns,
             fine: false,
         };

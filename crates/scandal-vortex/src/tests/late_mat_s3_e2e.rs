@@ -71,11 +71,11 @@ fn slice_vortex_read(
     let total_len = u64::try_from(file_bytes.len()).unwrap_or(u64::MAX);
     let (start, end, align) = match *read {
         ByteRead::Range {
-            offset,
-            len,
+            byte_offset: offset,
+            len_bytes: len,
             alignment,
         } => (offset, offset.saturating_add(u64::from(len)), alignment),
-        ByteRead::Suffix { len } => {
+        ByteRead::Suffix { len_bytes: len } => {
             let actual = u64::from(len).min(total_len);
             (total_len - actual, total_len, read.alignment())
         }
@@ -342,14 +342,14 @@ mod tests {
             assert_eq!(prices_adap, expected_prices);
             assert_eq!(prices_nvme, expected_prices);
 
-            assert_eq!(telem_late.fused_single_rtt_morsels, 0);
-            assert!(telem_late.late_mat_morsels > 0);
+            assert_eq!(telem_late.morsels_offered_fused_reads, 0);
+            assert!(telem_late.morsels_with_deferred_reads > 0);
 
             assert!(
-                telem_adap.fused_single_rtt_morsels > 0,
+                telem_adap.morsels_offered_fused_reads > 0,
                 "S3 50 ms Vortex Q6 scan must fuse morsels into 1-RTT"
             );
-            assert_eq!(telem_adap.late_mat_morsels, 0);
+            assert_eq!(telem_adap.morsels_with_deferred_reads, 0);
             assert_eq!(
                 stats_adap.rtt_waves, 1,
                 "entire S3 Vortex Q6 scan must finish in 1 RTT wave (AlwaysLate took {} waves)",
@@ -369,8 +369,8 @@ mod tests {
             );
 
             // NVMe stays strictly late-materialized (zero behavior change on local SSD).
-            assert_eq!(telem_nvme.fused_single_rtt_morsels, 0);
-            assert!(telem_nvme.late_mat_morsels > 0);
+            assert_eq!(telem_nvme.morsels_offered_fused_reads, 0);
+            assert!(telem_nvme.morsels_with_deferred_reads > 0);
 
             Ok(())
         })

@@ -107,14 +107,18 @@ fn drive_scheduler(scheduler: &IoScheduler, objects: &[(scandal::io::ObjectId, B
         };
         let total = u64::try_from(data.len()).unwrap_or(0);
         let slice = match pr.read {
-            ByteRead::Range { offset, len, .. } => {
+            ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } => {
                 let s = usize::try_from(offset).unwrap_or(0);
                 let e = s
                     .saturating_add(usize::try_from(len).unwrap_or(0))
                     .min(data.len());
                 data.slice(s..e)
             }
-            ByteRead::Suffix { len } => {
+            ByteRead::Suffix { len_bytes: len } => {
                 let l = usize::try_from(len).unwrap_or(0).min(data.len());
                 data.slice(data.len() - l..)
             }
@@ -123,7 +127,7 @@ fn drive_scheduler(scheduler: &IoScheduler, objects: &[(scandal::io::ObjectId, B
             pr.id,
             Ok(PhysicalReadResult {
                 bytes: BufferHandle::new_host(ByteBuffer::from(slice)),
-                object_len: Some(total),
+                object_len_bytes: Some(total),
             }),
         );
     }
@@ -271,8 +275,8 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
                 scandal::io::ReadTarget {
                     object: self.object,
                     read: ByteRead::Range {
-                        offset: 0,
-                        len: 8,
+                        byte_offset: 0,
+                        len_bytes: 8,
                         alignment: vortex_buffer::Alignment::new(4),
                     },
                 },
@@ -288,8 +292,8 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
             let target = scandal::io::ReadTarget {
                 object: self.object,
                 read: ByteRead::Range {
-                    offset: 0,
-                    len: 8,
+                    byte_offset: 0,
+                    len_bytes: 8,
                     alignment: vortex_buffer::Alignment::new(4),
                 },
             };

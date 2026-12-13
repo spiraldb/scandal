@@ -142,8 +142,8 @@ fn write(
 fn assert_same(actual: &ZoneAnswers, expected: &ZoneAnswers, case: &str) -> VortexResult<()> {
     assert_eq!(actual.fine, expected.fine, "{case} fine");
     assert_eq!(
-        actual.rows.as_slice(),
-        expected.rows.as_slice(),
+        actual.zone_row_counts.as_slice(),
+        expected.zone_row_counts.as_slice(),
         "{case} rows"
     );
     assert_eq!(

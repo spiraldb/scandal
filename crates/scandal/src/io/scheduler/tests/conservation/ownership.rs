@@ -80,8 +80,8 @@ impl Model {
     }
 
     fn resource_snapshot(&self, scheduler: usize) -> IoResourceSnapshot {
-        let queued_reads = self.queued(scheduler).len();
-        let submitted_reads = self
+        let queued_logical_reads = self.queued(scheduler).len();
+        let in_flight_reads = self
             .flights
             .keys()
             .filter(|k| k.scheduler == scheduler)
@@ -92,11 +92,11 @@ impl Model {
             .filter(|k| k.scheduler == scheduler)
             .collect::<BTreeSet<_>>();
         IoResourceSnapshot {
-            queued_reads,
-            queued_bytes: SIZE * queued_reads,
-            submitted_reads,
-            submitted_bytes: SIZE * submitted_reads,
-            retained_bytes: SIZE * retained.len(),
+            queued_logical_reads,
+            queued_logical_bytes: SIZE * queued_logical_reads,
+            in_flight_reads,
+            in_flight_bytes: SIZE * in_flight_reads,
+            reclaimable_host_bytes: SIZE * retained.len(),
         }
     }
 
@@ -258,7 +258,7 @@ impl Run {
 
     fn copy(&mut self, from: Alias, to: Alias) {
         let key = self.model.views[&from].key();
-        let grant = self.pool.try_reserve_cached_external(SIZE).unwrap();
+        let grant = self.pool.try_reserve_resident_bytes(SIZE).unwrap();
         let bytes = grant.attach_host(self.views[&from].clone()).unwrap();
         assert_ne!(bytes.as_ptr(), self.views[&from].as_ptr());
         self.model.views.insert(to, Backing::Copy(key, to));
@@ -320,7 +320,7 @@ impl Run {
         // Ledger::tagged uses a foreign owner. At a quiescent point it
         // must have been retired even when the imported backing stays paid.
         assert_eq!(self.ledger.allocations.load(Ordering::SeqCst), 0);
-        assert_eq!(self.pool.in_use_bytes(), active);
+        assert_eq!(self.pool.active_bytes(), active);
         assert_eq!(self.pool.resident_bytes(), resident, "{:?}", self.model);
         assert_eq!(self.pool.total_bytes(), active + resident);
         assert_eq!(self.ledger.charged(), active + resident);

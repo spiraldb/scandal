@@ -6,112 +6,110 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// (DataFusion `MetricsSet`, DuckDB `TableFunction` profiling, ClickHouse `ProfileEvents`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostScanTelemetry {
-    /// Zones pruned in 0 leaf I/O by static Stage-1 `ScanProgram` conjuncts.
-    pub zones_pruned_static: u64,
-    /// Zones pruned mid-scan in 0 leaf I/O by runtime [`super::DynamicFilter`] pushdown.
-    pub zones_pruned_dynamic: u64,
+    /// Zones pruned by static `ScanProgram` conjuncts.
+    pub static_zones_pruned: u64,
+    /// Zones pruned by dynamic predicates during file opening or execution.
+    pub dynamic_zones_pruned: u64,
     /// Total post-filter / post-`LIMIT` rows emitted across all workers.
     pub rows_emitted: u64,
-    /// Morsels offered filter and payload reads together. Admission can
-    /// decline a hint, and actual transfers can span multiple round trips.
-    pub fused_single_rtt_morsels: u64,
-    /// Morsels whose initial decision deferred payload reads. A rejecting
-    /// predicate may eliminate those reads altogether.
-    pub late_mat_morsels: u64,
+    /// Morsels offered additional filter or payload reads in the initial wave.
+    /// A scheduling decision does not establish the number of round trips.
+    pub morsels_offered_fused_reads: u64,
+    /// Morsels whose initial policy deferred additional reads. The remaining
+    /// work may require no payload at all.
+    pub morsels_with_deferred_reads: u64,
     /// `true` iff the scan terminated early (`RowLimit` reached or stream/scanner dropped before exhaustion).
     pub cancelled_early: bool,
-    /// Zones folded or pruned in 0 leaf I/O during `Emit::Aggregate`.
-    pub zones_folded_zero_io: u64,
-    /// Zones that fell back to leaf scanning during `Emit::Aggregate`.
-    pub zones_scanned_fallback: u64,
+    /// Zones rejected by subtree evidence during scalar aggregation. Excludes
+    /// open-time pruning, field probes and later rechecks. Evidence may require I/O.
+    pub aggregate_zones_pruned: u64,
+    /// Whole lazy nodes answered by summaries, independent of their zone count.
+    pub nodes_answered_from_metadata: u64,
+    /// Live zones whose remaining aggregate inputs were all answered by metadata.
+    pub zones_answered_from_metadata: u64,
+    /// Zones with residual rows at the resident metadata decision. A later
+    /// field or lazy summary can still answer them.
+    pub zones_with_residual_rows: u64,
 }
 
 #[repr(align(64))]
 #[derive(Debug, Default)]
 struct Padded<T>(T);
 
+impl Padded<AtomicU64> {
+    #[inline]
+    fn record_delta(&self, previous: u64, current: u64) {
+        let delta = current.saturating_sub(previous);
+        if delta != 0 {
+            self.0.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Shared lock-free telemetry accumulator across all workers of a `Scan`.
 ///
 /// Workers flush incremental deltas on each batch/completion and in `Drop`, so `Scan::telemetry()`,
-/// `RecordBatchStream::telemetry()`, and `SyncPullScanner::telemetry()` remain exact both
-/// mid-scan and after workers have dropped.
+/// `RecordBatchStream::telemetry()`, and `SyncPullScanner::telemetry()` reflect published progress.
+/// A live snapshot may span concurrent updates.
 #[derive(Debug, Default)]
 pub(crate) struct SharedScanTelemetry {
-    zones_pruned_static: Padded<AtomicU64>,
-    zones_pruned_dynamic: Padded<AtomicU64>,
+    static_zones_pruned: Padded<AtomicU64>,
+    dynamic_zones_pruned: Padded<AtomicU64>,
     rows_emitted: Padded<AtomicU64>,
-    fused_single_rtt_morsels: Padded<AtomicU64>,
-    late_mat_morsels: Padded<AtomicU64>,
+    morsels_offered_fused_reads: Padded<AtomicU64>,
+    morsels_with_deferred_reads: Padded<AtomicU64>,
     cancelled_early: Padded<AtomicBool>,
-    zones_folded_zero_io: Padded<AtomicU64>,
-    zones_scanned_fallback: Padded<AtomicU64>,
+    aggregate_zones_pruned: Padded<AtomicU64>,
+    nodes_answered_from_metadata: Padded<AtomicU64>,
+    zones_answered_from_metadata: Padded<AtomicU64>,
+    zones_with_residual_rows: Padded<AtomicU64>,
 }
 
 impl SharedScanTelemetry {
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self {
-            zones_pruned_static: Padded(AtomicU64::new(0)),
-            zones_pruned_dynamic: Padded(AtomicU64::new(0)),
+            static_zones_pruned: Padded(AtomicU64::new(0)),
+            dynamic_zones_pruned: Padded(AtomicU64::new(0)),
             rows_emitted: Padded(AtomicU64::new(0)),
-            fused_single_rtt_morsels: Padded(AtomicU64::new(0)),
-            late_mat_morsels: Padded(AtomicU64::new(0)),
+            morsels_offered_fused_reads: Padded(AtomicU64::new(0)),
+            morsels_with_deferred_reads: Padded(AtomicU64::new(0)),
             cancelled_early: Padded(AtomicBool::new(false)),
-            zones_folded_zero_io: Padded(AtomicU64::new(0)),
-            zones_scanned_fallback: Padded(AtomicU64::new(0)),
+            aggregate_zones_pruned: Padded(AtomicU64::new(0)),
+            nodes_answered_from_metadata: Padded(AtomicU64::new(0)),
+            zones_answered_from_metadata: Padded(AtomicU64::new(0)),
+            zones_with_residual_rows: Padded(AtomicU64::new(0)),
         }
     }
 
     #[inline]
     pub(crate) fn record_delta(&self, prev: &HostScanTelemetry, cur: &HostScanTelemetry) {
-        let d_zs = cur
-            .zones_pruned_static
-            .saturating_sub(prev.zones_pruned_static);
-        if d_zs > 0 {
-            self.zones_pruned_static
-                .0
-                .fetch_add(d_zs, Ordering::Relaxed);
-        }
-        let d_zd = cur
-            .zones_pruned_dynamic
-            .saturating_sub(prev.zones_pruned_dynamic);
-        if d_zd > 0 {
-            self.zones_pruned_dynamic
-                .0
-                .fetch_add(d_zd, Ordering::Relaxed);
-        }
-        let d_rows = cur.rows_emitted.saturating_sub(prev.rows_emitted);
-        if d_rows > 0 {
-            self.rows_emitted.0.fetch_add(d_rows, Ordering::Relaxed);
-        }
-        let d_fused = cur
-            .fused_single_rtt_morsels
-            .saturating_sub(prev.fused_single_rtt_morsels);
-        if d_fused > 0 {
-            self.fused_single_rtt_morsels
-                .0
-                .fetch_add(d_fused, Ordering::Relaxed);
-        }
-        let d_late = cur.late_mat_morsels.saturating_sub(prev.late_mat_morsels);
-        if d_late > 0 {
-            self.late_mat_morsels.0.fetch_add(d_late, Ordering::Relaxed);
-        }
-        let d_zf = cur
-            .zones_folded_zero_io
-            .saturating_sub(prev.zones_folded_zero_io);
-        if d_zf > 0 {
-            self.zones_folded_zero_io
-                .0
-                .fetch_add(d_zf, Ordering::Relaxed);
-        }
-        let d_zfb = cur
-            .zones_scanned_fallback
-            .saturating_sub(prev.zones_scanned_fallback);
-        if d_zfb > 0 {
-            self.zones_scanned_fallback
-                .0
-                .fetch_add(d_zfb, Ordering::Relaxed);
-        }
+        self.static_zones_pruned
+            .record_delta(prev.static_zones_pruned, cur.static_zones_pruned);
+        self.dynamic_zones_pruned
+            .record_delta(prev.dynamic_zones_pruned, cur.dynamic_zones_pruned);
+        self.rows_emitted
+            .record_delta(prev.rows_emitted, cur.rows_emitted);
+        self.morsels_offered_fused_reads.record_delta(
+            prev.morsels_offered_fused_reads,
+            cur.morsels_offered_fused_reads,
+        );
+        self.morsels_with_deferred_reads.record_delta(
+            prev.morsels_with_deferred_reads,
+            cur.morsels_with_deferred_reads,
+        );
+        self.aggregate_zones_pruned
+            .record_delta(prev.aggregate_zones_pruned, cur.aggregate_zones_pruned);
+        self.nodes_answered_from_metadata.record_delta(
+            prev.nodes_answered_from_metadata,
+            cur.nodes_answered_from_metadata,
+        );
+        self.zones_answered_from_metadata.record_delta(
+            prev.zones_answered_from_metadata,
+            cur.zones_answered_from_metadata,
+        );
+        self.zones_with_residual_rows
+            .record_delta(prev.zones_with_residual_rows, cur.zones_with_residual_rows);
     }
 
     #[inline]
@@ -122,14 +120,22 @@ impl SharedScanTelemetry {
     #[must_use]
     pub(crate) fn snapshot(&self) -> HostScanTelemetry {
         HostScanTelemetry {
-            zones_pruned_static: self.zones_pruned_static.0.load(Ordering::Acquire),
-            zones_pruned_dynamic: self.zones_pruned_dynamic.0.load(Ordering::Acquire),
+            static_zones_pruned: self.static_zones_pruned.0.load(Ordering::Acquire),
+            dynamic_zones_pruned: self.dynamic_zones_pruned.0.load(Ordering::Acquire),
             rows_emitted: self.rows_emitted.0.load(Ordering::Acquire),
-            fused_single_rtt_morsels: self.fused_single_rtt_morsels.0.load(Ordering::Acquire),
-            late_mat_morsels: self.late_mat_morsels.0.load(Ordering::Acquire),
+            morsels_offered_fused_reads: self.morsels_offered_fused_reads.0.load(Ordering::Acquire),
+            morsels_with_deferred_reads: self.morsels_with_deferred_reads.0.load(Ordering::Acquire),
             cancelled_early: self.cancelled_early.0.load(Ordering::Acquire),
-            zones_folded_zero_io: self.zones_folded_zero_io.0.load(Ordering::Acquire),
-            zones_scanned_fallback: self.zones_scanned_fallback.0.load(Ordering::Acquire),
+            aggregate_zones_pruned: self.aggregate_zones_pruned.0.load(Ordering::Acquire),
+            nodes_answered_from_metadata: self
+                .nodes_answered_from_metadata
+                .0
+                .load(Ordering::Acquire),
+            zones_answered_from_metadata: self
+                .zones_answered_from_metadata
+                .0
+                .load(Ordering::Acquire),
+            zones_with_residual_rows: self.zones_with_residual_rows.0.load(Ordering::Acquire),
         }
     }
 }

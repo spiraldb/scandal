@@ -9,8 +9,8 @@
 //!    under bounded peak generator RAM using `tpchgen` + `tpchgen-arrow` 4.0 (`batch_size = 65_536`).
 //! 2. **Suite 1 — Direct `60M`-Row `SegmentBudget` Live-Gauge & Zero-Leak Proof**:
 //!    Scans all `60M` `lineitem` rows (`Q1` full projection & `Q6` selective filter) on `16`
-//!    threads with explicit `64 MiB` and `128 MiB` `SegmentBudget`s, sampling `in_use_bytes()` and
-//!    `cached_bytes()` at `200 µs` intervals and asserting `in_use_bytes() == 0` (`0 B` leaked).
+//!    threads with explicit `64 MiB` and `128 MiB` `SegmentBudget`s, sampling total_bytes()
+//!    every 200 µs and checking budget and scheduler balances independently at shutdown.
 //! 3. **Suite 2 — DataFusion 56 SQL `SF=10` Head-to-Head (`Q1, Q3, Q5, Q6, Q9, Q18`)**:
 //!    Sweeps `df-parquet`, `vortex-datafusion`, `scandal-df-pq(64M/128M, shared/dedic)`, and
 //!    `scandal-df-vx(64M/128M, shared/dedic)` under DataFusion `FairSpillPool` (`512 MiB` / `1 GiB`)
@@ -172,7 +172,7 @@ mod os_rss {
 }
 
 /// High-frequency background sampler recording OS RSS, DataFusion `MemoryPool::reserved()`,
-/// and optional direct `SegmentBudget::{in_use_bytes, cached_bytes}` high-water marks.
+/// and optional direct `SegmentBudget::{active_bytes, resident_bytes}` high-water marks.
 struct MemorySampler {
     rss_start: u64,
     peak_rss: Arc<AtomicU64>,
@@ -201,9 +201,7 @@ impl MemorySampler {
     ) -> Self {
         let (rss_start, _) = os_rss::sample_rss_bytes();
         let init_pool = pool.as_ref().map_or(0, |p| p.reserved());
-        let init_seg = budget
-            .as_ref()
-            .map_or(0, |b| b.in_use_bytes().saturating_add(b.cached_bytes()));
+        let init_seg = budget.as_ref().map_or(0, |b| b.total_bytes());
         let init_inf = scheduler.as_ref().map_or(0, |s| s.in_flight_bytes());
 
         let peak_rss = Arc::new(AtomicU64::new(rss_start));
@@ -226,7 +224,7 @@ impl MemorySampler {
                     pp.fetch_max(p.reserved(), Ordering::Relaxed);
                 }
                 if let Some(ref b) = budget {
-                    let tot = b.in_use_bytes().saturating_add(b.cached_bytes());
+                    let tot = b.total_bytes();
                     pst.fetch_max(tot, Ordering::Relaxed);
                 }
                 if let Some(ref s) = scheduler {
@@ -1081,13 +1079,10 @@ async fn run_direct_segment_budget_suite(
                 drop(scheduler);
                 let mem = sampler.finish();
 
-                let leaked = budget
-                    .in_use_bytes()
-                    .saturating_add(budget.cached_bytes())
-                    .saturating_add(leaked_inf);
-                if leaked != 0 {
+                let budget_bytes = budget.total_bytes();
+                if budget_bytes != 0 || leaked_inf != 0 {
                     return Err(format!(
-                        "SegmentBudget/IoScheduler leaked {leaked} bytes on {w_label}/{fmt_label}/{budget_mib}M!"
+                        "SegmentBudget retained {budget_bytes} bytes and IoScheduler reports {leaked_inf} in flight on {w_label}/{fmt_label}/{budget_mib}M!"
                     )
                     .into());
                 }
@@ -1111,7 +1106,7 @@ async fn run_direct_segment_budget_suite(
                     (mem.peak_seg_total_bytes as f64) / MIB_F64,
                     (mem.peak_io_inflight_bytes as f64) / MIB_F64,
                     (mem.peak_rss_bytes as f64) / MIB_F64,
-                    leaked
+                    budget_bytes
                 );
             }
         }
@@ -1373,8 +1368,8 @@ fn collect_scandal_telemetry(plan: &dyn ExecutionPlan) -> (bool, f64, f64, u64, 
         if let Some(sc) = (node as &dyn std::any::Any).downcast_ref::<ScandalExec>() {
             *found = true;
             let t = sc.telemetry();
-            *st_pr += t.scan.zones_pruned_static;
-            *dy_pr += t.scan.zones_pruned_dynamic;
+            *st_pr += t.scan.static_zones_pruned;
+            *dy_pr += t.scan.dynamic_zones_pruned;
             *bytes += t.pump.bytes_read;
         }
         for child in node.children() {

@@ -412,7 +412,8 @@ impl ScandalTableConfig {
             Some(CoalesceConfig::nvme())
         } else {
             Some(
-                CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024).with_unconditional_gap(64 * 1024),
+                CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024)
+                    .with_unconditional_gap_bytes(64 * 1024),
             )
         }
     }

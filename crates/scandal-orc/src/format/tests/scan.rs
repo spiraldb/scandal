@@ -137,7 +137,7 @@ fn expanded_zones_cover_retained_strides_in_both_open_modes() -> VortexResult<()
                 }
                 let table =
                     table.ok_or_else(|| vortex_err!("missing retained stride statistics"))?;
-                assert_eq!(table.rows.as_slice(), expected);
+                assert_eq!(table.zone_row_counts.as_slice(), expected);
                 for zone in 0..expected.len() {
                     let min = table.column(0)?.execute_scalar(zone, &mut exec_ctx())?;
                     assert_eq!(

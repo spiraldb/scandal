@@ -307,11 +307,15 @@ fn pump_dummy_reads(scheduler: &IoScheduler, out_ranges: &mut Vec<Range<u64>>) {
     scheduler.take_reads(64, &mut prs);
     for pr in prs {
         let len = match pr.read {
-            ByteRead::Range { offset, len, .. } => {
+            ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } => {
                 out_ranges.push(offset..(offset + u64::from(len)));
                 usize::try_from(len).unwrap_or(64)
             }
-            ByteRead::Suffix { len, .. } => usize::try_from(len).unwrap_or(64),
+            ByteRead::Suffix { len_bytes: len, .. } => usize::try_from(len).unwrap_or(64),
         };
         let buf = BufferHandle::new_host(ByteBuffer::from(Bytes::from(vec![0_u8; len])));
         scheduler.complete(pr.id, Ok(PhysicalReadResult::new(buf, None)));
@@ -740,9 +744,9 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
     assert!(k_decodes_ratio_no >= 1);
 
     //    c) REJECTED on serial S3 by minimum leaf floor (`est_k_leaf_bytes = 512 KiB < 1 MiB` when object-store
-    //       coalescing `distance >= 256 KiB` is active — both `CoalesceConfig::object_store()` `1 MiB`
+    //       coalescing `max_gap_bytes >= 256 KiB` is active — both `CoalesceConfig::object_store()` `1 MiB`
     //       and BDP-calibrated `256 KiB / 64 KiB`), even though `32 KiB / 512 KiB = 6.25% <= 20%` —
-    //       AND ACCEPTED on NVMe (`CoalesceConfig::nvme()`, `distance < 256 KiB`)!
+    //       AND ACCEPTED on NVMe (`CoalesceConfig::nvme()`, `max_gap_bytes < 256 KiB`)!
     let (out_s3_small, calls_s3_small, k_gets_s3_small, k_decodes_s3_small, _) =
         run_indexed_scan_case(
             IoLimits::new(0, 1),
@@ -767,7 +771,10 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
             estimated_bytes: 32 * 1_024,
         },
         IndexEvidence::Exact(exact_rs.clone()),
-        Some(CoalesceConfig::new(256 * 1_024, 16 * 1_048_576).with_unconditional_gap(64 * 1_024)),
+        Some(
+            CoalesceConfig::new(256 * 1_024, 16 * 1_048_576)
+                .with_unconditional_gap_bytes(64 * 1_024),
+        ),
         512 * 1_024,
     )?;
     assert_eq!(out_s3_256k, vec![7_770]);

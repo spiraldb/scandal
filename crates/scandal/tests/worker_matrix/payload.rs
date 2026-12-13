@@ -161,7 +161,10 @@ fn trial(
         let mut reads = Vec::new();
         let mut held = None;
         let queued = delivery == Delivery::Queued;
-        assert_eq!(io.resource_snapshot().queued_reads, 1 + usize::from(fused));
+        assert_eq!(
+            io.resource_snapshot().queued_logical_reads,
+            1 + usize::from(fused)
+        );
         let limit = if queued { 1 } else { 3 };
         let issued = match host {
             Host::Fixed => io.take_reads_for_session(worker.session_id(), limit, &mut reads),
@@ -238,7 +241,7 @@ fn trial(
         );
         assert_eq!(demanded, key > 0 && !(fused && delivery == Delivery::Ready));
         // Check before dropping the worker or acknowledging a cancelled physical read.
-        assert_eq!(io.resource_snapshot().queued_reads, 0);
+        assert_eq!(io.resource_snapshot().queued_logical_reads, 0);
         assert_eq!(io.take_reads(3, &mut reads), 0);
         if let Some(id) = held {
             assert!(io.retire_if_unused(id), "payload retained after exhaustion");
@@ -254,7 +257,7 @@ fn trial(
     let emits = key > 0 && failure.is_none();
     assert_eq!(values.as_slice(), if emits { &[42_u64][..] } else { &[] });
     assert_eq!(decodes.load(Ordering::Relaxed), usize::from(emits));
-    assert_eq!(scan.resource_snapshot().scheduler.submitted_reads, 0);
+    assert_eq!(scan.resource_snapshot().scheduler.in_flight_reads, 0);
     Ok(())
 }
 

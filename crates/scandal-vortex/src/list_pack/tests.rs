@@ -389,7 +389,11 @@ fn listview_s3_batches_metadata_and_speculatively_prefetches_elements_in_one_wav
                     }
                     let mut wave = Vec::new();
                     for pr in reqs.drain(..) {
-                        let scandal::io::ByteRead::Range { offset, .. } = pr.read else {
+                        let scandal::io::ByteRead::Range {
+                            byte_offset: offset,
+                            ..
+                        } = pr.read
+                        else {
                             vortex_bail!("expected a segment range");
                         };
                         let data = by_offset

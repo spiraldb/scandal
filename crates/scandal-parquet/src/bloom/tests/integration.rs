@@ -17,7 +17,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::ScanProgram;
-use scandal::format::{IndexProbeCounters, IndexProbeCounts, LayoutRequirements, ZoneGrain};
+use scandal::format::{IndexProbeCounters, IndexProbeSnapshot, LayoutRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
@@ -241,7 +241,7 @@ fn planned_zones_probe_their_own_row_group_bloom_filter() -> VortexResult<()> {
     let probes = u64::try_from(zones.len()).unwrap_or(0);
     assert_eq!(
         counters.snapshot(),
-        IndexProbeCounts {
+        IndexProbeSnapshot {
             probes,
             zones_pruned: pruned
         }

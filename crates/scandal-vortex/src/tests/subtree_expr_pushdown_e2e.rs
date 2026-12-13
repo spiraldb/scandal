@@ -443,8 +443,8 @@ fn pump_reads_recording_ranges(
     for rd in reads {
         let res: Result<PhysicalReadResult, Arc<VortexError>> = match rd.read {
             ByteRead::Range {
-                offset,
-                len,
+                byte_offset: offset,
+                len_bytes: len,
                 alignment,
             } => {
                 recorded_ranges.push(offset..(offset + u64::from(len)));
@@ -459,7 +459,7 @@ fn pump_reads_recording_ranges(
                     Err(Arc::new(vortex_err!("range {s}..{e} out of bounds")))
                 }
             }
-            ByteRead::Suffix { len } => {
+            ByteRead::Suffix { len_bytes: len } => {
                 let take = usize::try_from(len).unwrap_or(0).min(file_bytes.len());
                 let s = file_bytes.len() - take;
                 recorded_ranges.push((s as u64)..total_len);

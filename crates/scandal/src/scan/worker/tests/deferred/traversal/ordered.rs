@@ -85,8 +85,8 @@ fn drain(scan: &Scan, mut worker: ScanWorker, retire_at: Option<usize>) -> Vorte
             WorkerProgress::Done => {
                 drop(worker);
                 assert!(scan.is_drained()?);
-                assert_eq!(scan.resource_snapshot().active_file_count, 0);
-                assert_eq!(scan.resource_snapshot().scheduler.submitted_bytes, 0);
+                assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+                assert_eq!(scan.resource_snapshot().scheduler.in_flight_bytes, 0);
                 return Ok(actual);
             }
             WorkerProgress::Blocked(wait) => {
@@ -320,10 +320,10 @@ fn nested_chunk_cannot_wait_for_its_own_file_permit() -> VortexResult<()> {
         let WorkerProgress::Blocked(wait) = worker.step()? else {
             panic!("expected pending nested discovery");
         };
-        assert_eq!(scan.resource_snapshot().active_file_count, 1);
+        assert_eq!(scan.resource_snapshot().active_file_permits, 1);
         resume_after(wait, || service_reads(&scan));
         check_four_rows(mode, drain(&scan, worker, None)?);
-        assert_eq!(scan.resource_snapshot().peak_file_count, 1);
+        assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
     }
     Ok(())
 }
@@ -357,7 +357,7 @@ fn wrappers_compete_for_the_same_opening_capacity() -> VortexResult<()> {
             complete(&scheduler, read);
         }
         assert!(matches!(worker.step()?, WorkerProgress::Done));
-        assert_eq!(scan.resource_snapshot().scheduler.submitted_bytes, 0);
+        assert_eq!(scan.resource_snapshot().scheduler.in_flight_bytes, 0);
     }
     Ok(())
 }
@@ -406,7 +406,7 @@ fn file_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
             let mut reads = Vec::new();
             let count = scheduler.take_reads(8, &mut reads);
             assert_eq!(
-                (count, scan.resource_snapshot().active_file_count),
+                (count, scan.resource_snapshot().active_file_permits),
                 (1, 1),
                 "{mode:?} wrapped={wrapped}"
             );
@@ -492,7 +492,7 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
                 complete(&scheduler, read);
             }
             assert!(matches!(first.step()?, WorkerProgress::Done));
-            assert_eq!(scan.resource_snapshot().scheduler.submitted_bytes, 0);
+            assert_eq!(scan.resource_snapshot().scheduler.in_flight_bytes, 0);
         }
     }
     Ok(())

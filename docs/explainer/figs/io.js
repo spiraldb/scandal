@@ -8,7 +8,7 @@
   // includes the seed and any announced ranges. Right pass from the seed, then left pass:
   //  - stop at the first candidate whose gap from the current edge exceeds cfg.gap (distance);
   //  - skip, without stopping, a candidate that would make the read longer than cfg.max;
-  //  - bridge a gap <= cfg.ucond (unconditional_gap) always; a wider gap only if the merged span is
+  //  - bridge a gap <= cfg.ucond (unconditional_gap_bytes) always; a wider gap only if the merged span is
   //    at most twice the union of member bytes;
   //  - a guard-rejected candidate is remembered (skipped_right / skipped_left) and joins the read if
   //    a later candidate on that side is accepted.

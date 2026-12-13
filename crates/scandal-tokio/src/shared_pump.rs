@@ -1261,7 +1261,7 @@ mod tests {
         scope.flush(&mut session);
         pump.kick_for_session(session.id());
         pump.kick();
-        assert_eq!(sched.resource_snapshot().queued_reads, 1);
+        assert_eq!(sched.resource_snapshot().queued_logical_reads, 1);
         assert_eq!(sched.in_flight_reads(), 0);
         assert!(!pump.is_background_active());
         Ok(())
@@ -1286,11 +1286,11 @@ mod tests {
             .issue_owned_reads(None, 1)
             .next()
             .ok_or_else(|| vortex_err!("read not issued"))?;
-        assert_eq!(sched.resource_snapshot().submitted_bytes, 64);
+        assert_eq!(sched.resource_snapshot().in_flight_bytes, 64);
         let generation = pump.start_on(rt.handle());
         pump.handoff(&generation, vec![(pr, PumpRead::new(ack, &pump.telemetry))]);
         drop(rt);
-        assert_eq!(sched.resource_snapshot().submitted_bytes, 0);
+        assert_eq!(sched.resource_snapshot().in_flight_bytes, 0);
         assert_eq!(pump.telemetry.tasks.load(Ordering::Acquire), 0);
         let mut completions = Vec::new();
         assert_eq!(session.poll_completions(&mut completions), 1);

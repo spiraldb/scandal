@@ -1421,8 +1421,8 @@ fn visit_plan_metrics(
     if let Some(sc_exec) = (plan as &dyn std::any::Any).downcast_ref::<ScandalExec>() {
         *found = true;
         let tel = sc_exec.telemetry();
-        *static_pruned += tel.scan.zones_pruned_static;
-        *dyn_pruned += tel.scan.zones_pruned_dynamic;
+        *static_pruned += tel.scan.static_zones_pruned;
+        *dyn_pruned += tel.scan.dynamic_zones_pruned;
         let mean_us = tel.pump.mean_wake_lag_us();
         let peak_us = tel.pump.max_wake_lag_us();
         if tel.pump.pump_wakes > 0 {
@@ -1451,8 +1451,8 @@ fn visit_plan_metrics(
                 "io_pump_max_wake_lag_us" => {
                     *max_wake_us = (*max_wake_us).max(val);
                 }
-                "physical_gets" => *pump_gets += val,
-                "bytes_read" => *pump_bytes += val,
+                "physical_gets" | "io_physical_gets" => *pump_gets += val,
+                "bytes_read" | "bytes_scanned" => *pump_bytes += val,
                 "max_in_flight" => *max_if = (*max_if).max(entry.value().as_usize()),
                 _ => {}
             }

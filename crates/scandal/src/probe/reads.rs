@@ -143,7 +143,10 @@ impl Reads {
             }
             self.requests.sort_unstable_by_key(|req| {
                 let off = match req.target.read {
-                    ByteRead::Range { offset, .. } => offset,
+                    ByteRead::Range {
+                        byte_offset: offset,
+                        ..
+                    } => offset,
                     ByteRead::Suffix { .. } => u64::MAX,
                 };
                 (req.target.object.0, off)

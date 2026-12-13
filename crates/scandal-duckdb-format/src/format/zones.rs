@@ -82,7 +82,7 @@ impl DuckDbFile {
                     has_deletes,
                 )?;
                 let zone = FileZone {
-                    rows: rg.tuple_count,
+                    row_count: rg.tuple_count,
                     stats,
                     sorted_descending: None,
                 };
@@ -129,7 +129,7 @@ impl DuckDbFile {
             })
             .collect::<Option<Vec<_>>>()?;
         Some(ZoneAnswers {
-            rows: zones.iter().map(|z| z.zone.rows).collect(),
+            zone_row_counts: zones.iter().map(|z| z.zone.row_count).collect(),
             columns,
             fine: false,
         })

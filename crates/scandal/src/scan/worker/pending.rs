@@ -8,7 +8,7 @@ impl ScanWorker {
     pub(super) fn poll_pending_node_slot(
         &mut self,
         mut pending: PendingNodeTask,
-        est_bytes: usize,
+        estimated_bytes: usize,
     ) -> VortexResult<bool> {
         let waker = Waker::from(Arc::clone(&self.wake_queue));
         let mut cx = Context::from_waker(&waker);
@@ -118,7 +118,7 @@ impl ScanWorker {
                         return Ok(true);
                     }
                     if pruned_zones > 0 {
-                        self.stats.zones_pruned_static += pruned_zones;
+                        self.stats.static_zones_pruned += pruned_zones;
                         self.flush_telemetry();
                     }
                     self.after_unnest_elem_zones_pruned(
@@ -164,8 +164,10 @@ impl ScanWorker {
             }
             PendingNodeTask::NestedFilter { task, .. } => {
                 let Poll::Ready(outcome) = task.poll(&mut cx)? else {
-                    self.slots
-                        .push(WorkerTask::PendingNodeTask { pending, est_bytes });
+                    self.slots.push(WorkerTask::PendingNodeTask {
+                        pending,
+                        estimated_bytes,
+                    });
                     return Ok(false);
                 };
                 let PendingNodeTask::NestedFilter {
@@ -209,8 +211,10 @@ impl ScanWorker {
                 return Ok(true);
             }
         };
-        self.slots
-            .push(WorkerTask::PendingNodeTask { pending, est_bytes });
+        self.slots.push(WorkerTask::PendingNodeTask {
+            pending,
+            estimated_bytes,
+        });
         Ok(false)
     }
 }

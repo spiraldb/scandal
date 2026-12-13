@@ -66,7 +66,10 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
         assert_eq!(sched.take_reads(1, &mut reads), 0);
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
         let replacement_consumer = rx.try_recv().ok();
-        assert_eq!(sched.resource_snapshot().queued_reads, usize::from(!retire));
+        assert_eq!(
+            sched.resource_snapshot().queued_logical_reads,
+            usize::from(!retire)
+        );
         assert_eq!(host.charged.load(Ordering::Relaxed), 0);
         if !retire {
             assert_eq!(sched.take_reads(1, &mut reads), 1);
@@ -120,12 +123,12 @@ fn small_completion_returns_full_capacity_to_another_driver() {
         threads.spawn(|| assert_eq!(sched.take_reads(1, &mut reads), 1));
     });
     assert_eq!(reads[1].read, full);
-    assert_eq!(budget.in_use_bytes(), CAPACITY);
+    assert_eq!(budget.active_bytes(), CAPACITY);
     sched.complete(
         reads[1].id,
         Err(Arc::new(vortex_error::vortex_err!("cancelled"))),
     );
-    assert_eq!(budget.in_use_bytes(), 0);
+    assert_eq!(budget.active_bytes(), 0);
 }
 
 #[test]
@@ -171,8 +174,8 @@ fn concurrent_sub_shards_share_slots_and_refund_losing_reservations() {
         });
         let mut reads: Vec<_> = outputs.into_iter().flatten().collect();
         assert_eq!(reads.len(), 1);
-        assert_eq!(sched.resource_snapshot().queued_reads, N - 1);
-        assert_eq!(budget.in_use_bytes(), 4096);
+        assert_eq!(sched.resource_snapshot().queued_logical_reads, N - 1);
+        assert_eq!(budget.active_bytes(), 4096);
 
         // Each completion must make the next seed dispatchable without another flush.
         for i in 0..N {
@@ -184,11 +187,11 @@ fn concurrent_sub_shards_share_slots_and_refund_losing_reservations() {
         }
         assert_eq!(sched.in_flight_reads(), 0);
         assert_eq!(sched.in_flight_bytes(), 0);
-        assert_eq!(sched.resource_snapshot().queued_reads, 0);
+        assert_eq!(sched.resource_snapshot().queued_logical_reads, 0);
         let mut responses = Vec::new();
         assert_eq!(session.poll_completions(&mut responses), N);
         drop(responses);
-        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(budget.active_bytes(), 0);
     }
 }
 
@@ -256,7 +259,7 @@ fn replacement_waits_for_retired_object_credit_across_generations() {
     let cancel = |id| sched.complete(id, Err(Arc::new(vortex_error::vortex_err!("cancelled"))));
     cancel(reads[0].id);
     assert_eq!(sched.take_reads(2, &mut reads), 0);
-    assert_eq!(budget.in_use_bytes(), 64);
+    assert_eq!(budget.active_bytes(), 64);
     let waiter = sched.driver_waiter();
     thread::scope(|threads| {
         threads.spawn(|| cancel(reads[1].id));
@@ -267,10 +270,10 @@ fn replacement_waits_for_retired_object_credit_across_generations() {
     assert_eq!(reads[2].object, current);
     cancel(reads[1].id);
     assert_eq!(sched.in_flight_reads(), 1);
-    assert_eq!(budget.in_use_bytes(), 64);
+    assert_eq!(budget.active_bytes(), 64);
     assert!(sched.unregister(current));
     cancel(reads[2].id);
-    assert_eq!(budget.in_use_bytes(), 0);
+    assert_eq!(budget.active_bytes(), 0);
     assert!(!sched.has_pending_io());
     assert!(!sched.registry.read().by_identity.contains_key(&identity));
 }
@@ -361,7 +364,7 @@ fn idle_window_does_not_subsidize_coalescing_gaps() {
             assert_eq!(out[0].read, ByteRead::range(0, size));
             let sibling_seeded = intent != IoIntent::Hint(ReadHint::Prefetch) || size <= 8;
             assert_eq!(
-                scheduler.resource_snapshot().queued_reads,
+                scheduler.resource_snapshot().queued_logical_reads,
                 usize::from(sibling_seeded)
             );
             scheduler.complete(

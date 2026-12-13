@@ -301,7 +301,11 @@ impl<'a> Host<'a> {
                         "unmetered queued read could not issue",
                     ));
                 };
-                let ByteRead::Range { offset, .. } = read.read else {
+                let ByteRead::Range {
+                    byte_offset: offset,
+                    ..
+                } = read.read
+                else {
                     return Err(Finding::new(Kind::Harness, "unexpected suffix"));
                 };
                 let offset = usize::try_from(offset)
@@ -396,18 +400,18 @@ impl<'a> Host<'a> {
         let gauge = self.engine.io.resource_snapshot();
         let bytes: usize = self.reads.values().map(|r| r.bytes).sum();
         let expected = bytes + usize::from(self.case.control == Control::ExtraByte && bytes > 0);
-        if gauge.submitted_reads != self.reads.len() {
+        if gauge.in_flight_reads != self.reads.len() {
             return Err(Finding::new(
                 Kind::Conservation,
                 format!(
                     "outstanding reads expected {}, observed {}",
                     self.reads.len(),
-                    gauge.submitted_reads
+                    gauge.in_flight_reads
                 ),
             ));
         }
-        if gauge.submitted_bytes != expected {
-            let delta = expected as i128 - gauge.submitted_bytes as i128;
+        if gauge.in_flight_bytes != expected {
+            let delta = expected as i128 - gauge.in_flight_bytes as i128;
             return Err(Finding::new(
                 Kind::Conservation,
                 format!(
@@ -437,7 +441,10 @@ impl<'a> Host<'a> {
             ));
         }
         let gauge = self.engine.io.resource_snapshot();
-        if gauge.queued_reads != 0 || gauge.queued_bytes != 0 || self.engine.io.has_pending_io() {
+        if gauge.queued_logical_reads != 0
+            || gauge.queued_logical_bytes != 0
+            || self.engine.io.has_pending_io()
+        {
             return Err(Finding::new(
                 Kind::Conservation,
                 format!("undrained I/O: {gauge:?}"),

@@ -118,8 +118,8 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
         let telemetry = scan.telemetry();
         assert_eq!(
             (
-                telemetry.zones_pruned_static,
-                telemetry.zones_pruned_dynamic
+                telemetry.static_zones_pruned,
+                telemetry.dynamic_zones_pruned
             ),
             (4, 2)
         );

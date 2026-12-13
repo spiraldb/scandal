@@ -81,7 +81,7 @@ impl Race {
                 .expect("exact physical request")
                 .id
         };
-        assert_eq!(io.resource_snapshot().submitted_bytes, 4097);
+        assert_eq!(io.resource_snapshot().in_flight_bytes, 4097);
         drop(producer);
         Ok(Self {
             scan,
@@ -136,7 +136,7 @@ impl Race {
                     assert!(!retry, "required page was never retried");
                     assert_eq!(ids, expected);
                     assert_eq!(self.io.take_reads(2, &mut Vec::new()), 0);
-                    assert_eq!(self.io.resource_snapshot().retained_bytes, 0);
+                    assert_eq!(self.io.resource_snapshot().reclaimable_host_bytes, 0);
                     return Ok(());
                 }
             };
@@ -157,13 +157,13 @@ fn cancelling_with_a_parked_worker_releases_both_interests_immediately() -> Vort
         if resident {
             race.deliver(race.payload, 2);
             assert_eq!(
-                race.io.resource_snapshot().retained_bytes,
+                race.io.resource_snapshot().reclaimable_host_bytes,
                 PAGE_BYTES as usize
             );
         }
         race.scan.cancel();
         assert!(race.io.retire_if_unused(race.probe));
-        assert_eq!(race.io.resource_snapshot().retained_bytes, 0);
+        assert_eq!(race.io.resource_snapshot().reclaimable_host_bytes, 0);
         if !resident {
             assert!(race.io.retire_if_unused(race.payload));
             race.deliver(race.payload, 2);
@@ -203,7 +203,7 @@ fn page_resolves_residual_after_handoff_without_waiting_for_probe() -> VortexRes
                 race.finish(&mut worker, expected, false)?;
                 assert_eq!(race.decodes.load(Ordering::Relaxed), 1);
                 assert_eq!(io.retire_if_unused(race.probe), !shared);
-                assert_eq!(io.resource_snapshot().submitted_reads, 1);
+                assert_eq!(io.resource_snapshot().in_flight_reads, 1);
                 assert_eq!(io.in_flight_bytes(), 1);
                 if let Some(id) = subscription {
                     race.deliver(race.probe, 1);

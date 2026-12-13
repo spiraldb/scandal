@@ -89,8 +89,8 @@ fn pump_multi_objects(scheduler: &IoScheduler, objects: &FxHashMap<ObjectId, Byt
                 let total_len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
                 match pr.read {
                     ByteRead::Range {
-                        offset,
-                        len,
+                        byte_offset: offset,
+                        len_bytes: len,
                         alignment,
                     } => {
                         st.bytes += u64::from(len);
@@ -106,7 +106,7 @@ fn pump_multi_objects(scheduler: &IoScheduler, objects: &FxHashMap<ObjectId, Byt
                             Err(Arc::new(vortex_err!("range {s}..{e} out of bounds")))
                         }
                     }
-                    ByteRead::Suffix { len } => {
+                    ByteRead::Suffix { len_bytes: len } => {
                         let take = usize::try_from(len).unwrap_or(0).min(raw.len());
                         st.bytes += take as u64;
                         let s = raw.len() - take;

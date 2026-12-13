@@ -94,7 +94,7 @@ impl Link {
         self.sample.peak_io = self
             .sample
             .peak_io
-            .max(state.submitted_bytes + state.retained_bytes);
+            .max(state.in_flight_bytes + state.reclaimable_host_bytes);
     }
 
     fn dispatch(&mut self, io: &IoScheduler) {

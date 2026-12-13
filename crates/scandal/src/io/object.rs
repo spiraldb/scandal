@@ -71,7 +71,7 @@ pub struct ObjectSpec {
     /// Optional coalescing window (`None` disables coalescing for this object).
     pub coalesce: Option<CoalesceConfig>,
     /// Known byte length of the object, if already discovered (enables `Suffix` -> `Range` lowering).
-    pub len: Option<u64>,
+    pub object_len_bytes: Option<u64>,
     /// Optional scheduling override, independent of storage identity and backend defaults.
     pub latency_override: Option<ObjectLatencyProfile>,
 }
@@ -83,13 +83,13 @@ impl ObjectSpec {
         identity: ObjectIdentity,
         concurrency: usize,
         coalesce: Option<CoalesceConfig>,
-        len: Option<u64>,
+        object_len_bytes: Option<u64>,
     ) -> Self {
         Self {
             identity,
             concurrency,
             coalesce,
-            len,
+            object_len_bytes,
             latency_override: None,
             binding_ordinal: None,
         }
@@ -105,23 +105,23 @@ impl ObjectSpec {
 
     /// Preset for an object on local NVMe SSD (`50 µs` RTT, `3 GiB/s` bandwidth).
     #[must_use]
-    pub fn nvme(location: impl Into<Arc<str>>, len: Option<u64>) -> Self {
+    pub fn nvme(location: impl Into<Arc<str>>, object_len_bytes: Option<u64>) -> Self {
         Self::new(
             ObjectIdentity::named(location),
             128,
             Some(CoalesceConfig::nvme()),
-            len,
+            object_len_bytes,
         )
     }
 
     /// Preset for an object on high-TTFB cloud object storage (`S3`/`GCS`, `50 ms` RTT, `100 MiB/s` bandwidth).
     #[must_use]
-    pub fn object_storage(location: impl Into<Arc<str>>, len: Option<u64>) -> Self {
+    pub fn object_storage(location: impl Into<Arc<str>>, object_len_bytes: Option<u64>) -> Self {
         Self::new(
             ObjectIdentity::named(location),
             64,
             Some(CoalesceConfig::object_store()),
-            len,
+            object_len_bytes,
         )
     }
 

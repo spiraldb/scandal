@@ -94,24 +94,24 @@ pub(crate) trait ObjectReader: Send + Sync {
 /// Reads an object through positional reads of a handle that knows the object's length.
 pub(crate) fn read_with(
     read: ByteRead,
-    object_len: impl FnOnce() -> VortexResult<u64>,
+    object_len_bytes: impl FnOnce() -> VortexResult<u64>,
     read_into: impl FnOnce(&mut [u8], u64) -> VortexResult<()>,
 ) -> VortexResult<PhysicalReadResult> {
-    let (offset, len, alignment, object_len) = match read {
+    let (offset, len, alignment, object_len_bytes) = match read {
         ByteRead::Range {
-            offset,
-            len,
+            byte_offset: offset,
+            len_bytes: len,
             alignment,
         } => (offset, len, alignment, None),
-        ByteRead::Suffix { len } => {
-            let object_len = object_len()?;
-            let len = u64::from(len).min(object_len);
+        ByteRead::Suffix { len_bytes: len } => {
+            let object_len_bytes = object_len_bytes()?;
+            let len = u64::from(len).min(object_len_bytes);
             let len = u32::try_from(len)?;
             (
-                object_len - u64::from(len),
+                object_len_bytes - u64::from(len),
                 len,
                 Alignment::none(),
-                Some(object_len),
+                Some(object_len_bytes),
             )
         }
     };
@@ -124,7 +124,7 @@ pub(crate) fn read_with(
     read_into(buffer.as_mut_slice(), offset)?;
     Ok(PhysicalReadResult::new(
         BufferHandle::new_host(buffer.freeze()),
-        object_len,
+        object_len_bytes,
     ))
 }
 

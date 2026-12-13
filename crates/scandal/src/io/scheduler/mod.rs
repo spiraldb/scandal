@@ -44,8 +44,8 @@ use self::shards::ShardIndex;
 pub(super) const NUM_SUB_SHARDS: usize = 16;
 
 #[inline]
-pub(super) fn stripe_shift_for_coalesce(max_size: u64) -> u32 {
-    max_size
+pub(super) fn stripe_shift_for_coalesce(max_span_bytes: u64) -> u32 {
+    max_span_bytes
         .max(1 << 22)
         .next_power_of_two()
         .trailing_zeros()
@@ -84,7 +84,7 @@ struct ObjectShard {
     latency_bw_bps: CachePadded<AtomicU64>,
     slots: Arc<ReadSlots>,
     seeded_mask: CachePadded<AtomicU16>,
-    object_len: CachePadded<AtomicU64>,
+    object_len_bytes: CachePadded<AtomicU64>,
     sub_shards: [SubShard; NUM_SUB_SHARDS],
 }
 
@@ -92,16 +92,17 @@ impl ObjectShard {
     #[inline]
     fn sub_shard_for_read(&self, read: ByteRead) -> usize {
         match read {
-            ByteRead::Range { offset, .. } => {
-                ((offset >> self.stripe_shift) as usize) & (NUM_SUB_SHARDS - 1)
-            }
+            ByteRead::Range {
+                byte_offset: offset,
+                ..
+            } => ((offset >> self.stripe_shift) as usize) & (NUM_SUB_SHARDS - 1),
             ByteRead::Suffix { .. } => 0,
         }
     }
 
     #[inline]
     fn object_len(&self) -> Option<u64> {
-        let len = self.object_len.load(Ordering::Acquire);
+        let len = self.object_len_bytes.load(Ordering::Acquire);
         if len == u64::MAX { None } else { Some(len) }
     }
 
@@ -110,7 +111,7 @@ impl ObjectShard {
         // Suffixes published after discovery are keyed by their absolute
         // range. A different length requires a new object registration.
         len != u64::MAX
-            && match self.object_len.compare_exchange(
+            && match self.object_len_bytes.compare_exchange(
                 u64::MAX,
                 len,
                 Ordering::AcqRel,
@@ -342,8 +343,12 @@ impl IoScheduler {
             latency_bw_bps: CachePadded(AtomicU64::new(profile.bandwidth_bytes_per_sec)),
             slots: Arc::clone(slots),
             seeded_mask: CachePadded(AtomicU16::new(0)),
-            object_len: CachePadded(AtomicU64::new(spec.len.unwrap_or(u64::MAX))),
-            stripe_shift: stripe_shift_for_coalesce(spec.coalesce.map_or(1 << 20, |c| c.max_size)),
+            object_len_bytes: CachePadded(AtomicU64::new(
+                spec.object_len_bytes.unwrap_or(u64::MAX),
+            )),
+            stripe_shift: stripe_shift_for_coalesce(
+                spec.coalesce.map_or(1 << 20, |c| c.max_span_bytes),
+            ),
             spec,
         });
         reg.by_id.insert(id, Arc::clone(&shard));
@@ -421,7 +426,9 @@ impl IoScheduler {
             let reg = self.registry.read();
             match reg.by_id.get(&object_id) {
                 Some(shard) => {
-                    let len = file_len.or_else(|| shard.object_len()).or(shard.spec.len);
+                    let len = file_len
+                        .or_else(|| shard.object_len())
+                        .or(shard.spec.object_len_bytes);
                     (
                         shard.latency_rtt_ns.load(Ordering::Relaxed),
                         shard.latency_bw_bps.load(Ordering::Relaxed),
@@ -436,7 +443,7 @@ impl IoScheduler {
         let bdp_bytes = u64::try_from((u128::from(rtt_ns) * u128::from(bw_bps)) / 1_000_000_000)
             .unwrap_or(HARD_MAX_TAIL_BYTES);
         let max_tail = coalesce.map_or(DEFAULT_MAX_TAIL_BYTES, |c| {
-            c.distance.clamp(MIN_TAIL_BYTES, HARD_MAX_TAIL_BYTES)
+            c.max_gap_bytes.clamp(MIN_TAIL_BYTES, HARD_MAX_TAIL_BYTES)
         });
         let mut target = bdp_bytes.clamp(MIN_TAIL_BYTES, max_tail);
         if let Some(len) = known_len {
@@ -727,7 +734,7 @@ impl IoScheduler {
         let Some(bytes) = result.bytes.as_host_opt() else {
             return false;
         };
-        let Some(size) = result.object_len.or_else(|| shard.object_len()) else {
+        let Some(size) = result.object_len_bytes.or_else(|| shard.object_len()) else {
             return false;
         };
         read.placement.is_host()

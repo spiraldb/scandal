@@ -171,8 +171,8 @@ impl ScanWorker {
                 });
             }
         }
-        self.stats.zones_folded_zero_io += consumed_zone_count;
-        self.stats.zones_scanned_fallback += live_count - consumed_zone_count;
+        self.stats.zones_answered_from_metadata += consumed_zone_count;
+        self.stats.zones_with_residual_rows += live_count - consumed_zone_count;
         self.flush_telemetry();
         Ok(reduction)
     }

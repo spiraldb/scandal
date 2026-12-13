@@ -130,8 +130,8 @@ fn pump_scheduler_counted(scheduler: &IoScheduler, file_bytes: &ByteBuffer) -> P
         stats.gets += 1;
         let res: Result<PhysicalReadResult, Arc<VortexError>> = match pr.read {
             ByteRead::Range {
-                offset,
-                len,
+                byte_offset: offset,
+                len_bytes: len,
                 alignment,
             } => {
                 stats.bytes += u64::from(len);
@@ -147,7 +147,7 @@ fn pump_scheduler_counted(scheduler: &IoScheduler, file_bytes: &ByteBuffer) -> P
                     Err(Arc::new(vortex_err!("range {s}..{e} out of bounds")))
                 }
             }
-            ByteRead::Suffix { len } => {
+            ByteRead::Suffix { len_bytes: len } => {
                 let take = usize::try_from(len).unwrap_or(0).min(file_bytes.len());
                 stats.bytes += u64::try_from(take).unwrap_or(0);
                 let s = file_bytes.len() - take;
@@ -478,8 +478,8 @@ fn vortex_sorted_nan_tail_matches_probe_without_evidence() -> VortexResult<()> {
                 .zone_spec(key)?
                 .ok_or_else(|| vortex_err!("expected zoned key"))?;
             let ByteRead::Range {
-                offset,
-                len,
+                byte_offset: offset,
+                len_bytes: len,
                 alignment,
             } = spec.target.read
             else {
@@ -886,8 +886,8 @@ fn sorted_probe_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
                         &bytes_b
                     };
                     if let ByteRead::Range {
-                        offset,
-                        len,
+                        byte_offset: offset,
+                        len_bytes: len,
                         alignment,
                     } = pr.read
                     {

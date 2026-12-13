@@ -6,7 +6,7 @@ impl ScanWorker {
     pub(super) fn poll_pending_evidence_slot(
         &mut self,
         pending: PendingEvidence,
-        est_bytes: usize,
+        estimated_bytes: usize,
     ) -> VortexResult<bool> {
         let waker = Waker::from(Arc::clone(&self.wake_queue));
         let mut cx = Context::from_waker(&waker);
@@ -75,18 +75,20 @@ impl ScanWorker {
                 }
             }
         };
-        self.slots
-            .push(WorkerTask::PendingEvidence { pending, est_bytes });
+        self.slots.push(WorkerTask::PendingEvidence {
+            pending,
+            estimated_bytes,
+        });
         Ok(progressed)
     }
 
     pub(super) fn record_evidence(&mut self, decision: &PruningResult, aggregate: bool) {
         let pruned = decision.static_zones_pruned + decision.dynamic_zones_pruned;
         if pruned != 0 {
-            self.stats.zones_pruned_static += decision.static_zones_pruned;
-            self.stats.zones_pruned_dynamic += decision.dynamic_zones_pruned;
+            self.stats.static_zones_pruned += decision.static_zones_pruned;
+            self.stats.dynamic_zones_pruned += decision.dynamic_zones_pruned;
             if aggregate {
-                self.stats.zones_folded_zero_io += pruned;
+                self.stats.aggregate_zones_pruned += pruned;
             }
             self.flush_telemetry();
         }

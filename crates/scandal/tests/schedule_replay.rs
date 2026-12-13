@@ -242,7 +242,11 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
             let index = schedule.choose(pending.len());
             trace.record('C', index);
             let read = pending.remove(index);
-            let ByteRead::Range { offset, .. } = read.read else {
+            let ByteRead::Range {
+                byte_offset: offset,
+                ..
+            } = read.read
+            else {
                 vortex_bail!("unexpected suffix read");
             };
             let start = usize::try_from(offset).map_err(|_| vortex_err!("invalid offset"))?;

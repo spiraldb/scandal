@@ -81,8 +81,8 @@ mod tests {
                 ReadTarget {
                     object: self.object,
                     read: ByteRead::Range {
-                        offset: self.offset,
-                        len: u32::try_from(self.rows * 4).unwrap_or(u32::MAX),
+                        byte_offset: self.offset,
+                        len_bytes: u32::try_from(self.rows * 4).unwrap_or(u32::MAX),
                         alignment: Alignment::new(1),
                     },
                 },
@@ -99,8 +99,8 @@ mod tests {
             let target = ReadTarget {
                 object: self.object,
                 read: ByteRead::Range {
-                    offset: self.offset,
-                    len: u32::try_from(self.rows * 4).unwrap_or(u32::MAX),
+                    byte_offset: self.offset,
+                    len_bytes: u32::try_from(self.rows * 4).unwrap_or(u32::MAX),
                     alignment: Alignment::new(1),
                 },
             };
@@ -235,9 +235,8 @@ mod tests {
             scan.scheduler().take_reads(16, &mut phys_reads);
             for pr in &phys_reads {
                 let len = match pr.read {
-                    ByteRead::Range { len, .. } | ByteRead::Suffix { len } => {
-                        usize::try_from(len).unwrap_or(0)
-                    }
+                    ByteRead::Range { len_bytes: len, .. }
+                    | ByteRead::Suffix { len_bytes: len } => usize::try_from(len).unwrap_or(0),
                 };
                 let mut raw = Vec::with_capacity(len);
                 for i in 0..(len / 4) {
@@ -248,7 +247,7 @@ mod tests {
                     pr.id,
                     Ok(PhysicalReadResult {
                         bytes: BufferHandle::new_host(buf),
-                        object_len: None,
+                        object_len_bytes: None,
                     }),
                 );
                 any_active = true;
@@ -409,9 +408,8 @@ mod tests {
             });
             for pr in &phys_reads {
                 let len = match pr.read {
-                    ByteRead::Range { len, .. } | ByteRead::Suffix { len } => {
-                        usize::try_from(len).unwrap_or(0)
-                    }
+                    ByteRead::Range { len_bytes: len, .. }
+                    | ByteRead::Suffix { len_bytes: len } => usize::try_from(len).unwrap_or(0),
                 };
                 let mut raw = Vec::with_capacity(len);
                 for i in 0..(len / 4) {
@@ -422,7 +420,7 @@ mod tests {
                     pr.id,
                     Ok(PhysicalReadResult {
                         bytes: BufferHandle::new_host(buf),
-                        object_len: None,
+                        object_len_bytes: None,
                     }),
                 );
                 any_active = true;
@@ -654,9 +652,8 @@ mod tests {
             scan.scheduler().take_reads(16, &mut phys_reads);
             for pr in &phys_reads {
                 let len = match pr.read {
-                    ByteRead::Range { len, .. } | ByteRead::Suffix { len } => {
-                        usize::try_from(len).unwrap_or(0)
-                    }
+                    ByteRead::Range { len_bytes: len, .. }
+                    | ByteRead::Suffix { len_bytes: len } => usize::try_from(len).unwrap_or(0),
                 };
                 let mut raw = Vec::with_capacity(len);
                 for i in 0..(len / 4) {
@@ -667,7 +664,7 @@ mod tests {
                     pr.id,
                     Ok(PhysicalReadResult {
                         bytes: BufferHandle::new_host(buf),
-                        object_len: None,
+                        object_len_bytes: None,
                     }),
                 );
             }
@@ -743,9 +740,8 @@ mod tests {
             scan.scheduler().take_reads(32, &mut phys_reads);
             for pr in &phys_reads {
                 let len = match pr.read {
-                    ByteRead::Range { len, .. } | ByteRead::Suffix { len } => {
-                        usize::try_from(len).unwrap_or(0)
-                    }
+                    ByteRead::Range { len_bytes: len, .. }
+                    | ByteRead::Suffix { len_bytes: len } => usize::try_from(len).unwrap_or(0),
                 };
                 let mut raw = Vec::with_capacity(len);
                 for i in 0..(len / 4) {
@@ -756,7 +752,7 @@ mod tests {
                     pr.id,
                     Ok(PhysicalReadResult {
                         bytes: BufferHandle::new_host(buf),
-                        object_len: None,
+                        object_len_bytes: None,
                     }),
                 );
             }
@@ -919,9 +915,8 @@ mod tests {
             scheduler_b.take_reads(16, &mut reads_b);
             for pr in &reads_b {
                 let len = match pr.read {
-                    ByteRead::Range { len, .. } | ByteRead::Suffix { len } => {
-                        usize::try_from(len).unwrap_or(0)
-                    }
+                    ByteRead::Range { len_bytes: len, .. }
+                    | ByteRead::Suffix { len_bytes: len } => usize::try_from(len).unwrap_or(0),
                 };
                 let mut raw = Vec::with_capacity(len);
                 for r in 0..(len / 4) {
@@ -931,7 +926,7 @@ mod tests {
                     pr.id,
                     Ok(PhysicalReadResult {
                         bytes: BufferHandle::new_host(ByteBuffer::from(Bytes::from(raw))),
-                        object_len: None,
+                        object_len_bytes: None,
                     }),
                 );
             }
@@ -1046,10 +1041,12 @@ mod tests {
             scheduler.take_reads(16, &mut phys_reads);
             for pr in &phys_reads {
                 let (off, len) = match pr.read {
-                    ByteRead::Range { offset, len, .. } => {
-                        (offset, usize::try_from(len).unwrap_or(0))
-                    }
-                    ByteRead::Suffix { len } => (0, usize::try_from(len).unwrap_or(0)),
+                    ByteRead::Range {
+                        byte_offset: offset,
+                        len_bytes: len,
+                        ..
+                    } => (offset, usize::try_from(len).unwrap_or(0)),
+                    ByteRead::Suffix { len_bytes: len } => (0, usize::try_from(len).unwrap_or(0)),
                 };
                 let mut raw = Vec::with_capacity(len);
                 for idx in 0..(len / 4) {
@@ -1060,7 +1057,7 @@ mod tests {
                     pr.id,
                     Ok(PhysicalReadResult {
                         bytes: BufferHandle::new_host(ByteBuffer::from(Bytes::from(raw))),
-                        object_len: None,
+                        object_len_bytes: None,
                     }),
                 );
             }

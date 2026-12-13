@@ -164,7 +164,7 @@ impl IoScheduler {
             };
             let mismatch = device_result == Some(group.placement.is_host());
             // An invalid response cannot establish a file extent.
-            let supplied = result.as_ref().ok().and_then(|r| r.object_len);
+            let supplied = result.as_ref().ok().and_then(|r| r.object_len_bytes);
             let valid = |extent| group.physical_read.accepts(len, extent);
             let mut conflict = match &result {
                 Ok(read) => read.check_extent(shard.object_len()).is_err(),
@@ -456,14 +456,14 @@ impl IoScheduler {
             }
             Some(
                 budget
-                    .try_reserve_cached_external(bytes.len())
+                    .try_reserve_resident_bytes(bytes.len())
                     .ok_or_else(|| Arc::new(vortex_err!("optional alignment declined")))?,
             )
         } else if retain
             && budget.accountant().is_none()
             && DetachPolicy::should_detach(bytes.len(), host.len())
         {
-            budget.try_reserve_cached_external(bytes.len())
+            budget.try_reserve_resident_bytes(bytes.len())
         } else {
             None
         };
@@ -490,11 +490,12 @@ impl IoScheduler {
         let range = match (phys_read, member) {
             (
                 ByteRead::Range {
-                    offset: phys_off, ..
+                    byte_offset: phys_off,
+                    ..
                 },
                 ByteRead::Range {
-                    offset: mem_off,
-                    len: mem_len,
+                    byte_offset: mem_off,
+                    len_bytes: mem_len,
                     ..
                 },
             ) => {
@@ -510,7 +511,7 @@ impl IoScheduler {
                 }
                 rel_start..rel_end
             }
-            (ByteRead::Suffix { .. }, ByteRead::Suffix { len }) => {
+            (ByteRead::Suffix { .. }, ByteRead::Suffix { len_bytes: len }) => {
                 let req_len = (len as usize).min(parent_len);
                 parent_len - req_len..parent_len
             }

@@ -69,7 +69,7 @@ impl VortexFileNode {
             })
             .collect::<VortexResult<Option<Vec<_>>>>()?;
         Ok(columns.map(|columns| ZoneAnswers {
-            rows: table.rows().clone(),
+            zone_row_counts: table.rows().clone(),
             columns,
             fine: false,
         }))
@@ -89,7 +89,7 @@ impl VortexFileNode {
                 .map_while(|(z, entry)| {
                     let start = u64::try_from(z).ok()?.checked_mul(zone_len)?;
                     (start < rows).then(|| FileZone {
-                        rows: zone_len.min(rows - start),
+                        row_count: zone_len.min(rows - start),
                         // Bounds include truncated and byte-bounded ones; exactness still
                         // needs both true extremes.
                         stats: ZoneStats {
@@ -102,7 +102,7 @@ impl VortexFileNode {
                 .collect(),
             None if self.has_zone_map(col) => return None,
             None => vec![FileZone {
-                rows,
+                row_count: rows,
                 stats: self.file_zone_stats(col)?,
                 sorted_descending: file_sorted,
             }],

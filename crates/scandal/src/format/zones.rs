@@ -34,8 +34,8 @@ pub enum ZoneGrain {
 #[derive(Clone, Debug, Default)]
 pub struct ZoneAnswers {
     /// Rows in each zone; together the zones cover the column's rows.
-    pub rows: Buffer<u64>,
-    /// One array per request, in request order, each `rows.len()` long and typed as the request's
+    pub zone_row_counts: Buffer<u64>,
+    /// One array per request, in request order, each `zone_row_counts.len()` long and typed as the request's
     /// [`MetadataRequest::return_dtype`] made nullable (an all-null bool column for a request with no
     /// result over its input). A zone is null where metadata cannot prove its result.
     /// Exact aggregate results and inclusive bounds occupy distinct [`MetadataRequest`] slots.
@@ -71,7 +71,7 @@ impl ZoneAnswers {
                 return false;
             }
         }
-        self.rows
+        self.zone_row_counts
             .iter()
             .try_fold(physical_rows, |remaining, &rows| {
                 if rows == 0 {
@@ -85,12 +85,12 @@ impl ZoneAnswers {
     /// The number of zones.
     #[must_use]
     pub fn zone_count(&self) -> usize {
-        self.rows.len()
+        self.zone_row_counts.len()
     }
 
     /// Each zone's row range within the column, in file order.
     pub fn row_ranges(&self) -> impl Iterator<Item = Range<u64>> + '_ {
-        self.rows.iter().scan(0_u64, |start, &rows| {
+        self.zone_row_counts.iter().scan(0_u64, |start, &rows| {
             let range = *start..start.saturating_add(rows);
             *start = range.end;
             Some(range)
@@ -111,9 +111,9 @@ impl ZoneAnswers {
             vortex_bail!("zone answers to concatenate answer different requests");
         }
         let fine = parts.iter().all(|part| part.fine);
-        let rows: Buffer<u64> = parts
+        let zone_row_counts: Buffer<u64> = parts
             .iter()
-            .flat_map(|part| part.rows.iter().copied())
+            .flat_map(|part| part.zone_row_counts.iter().copied())
             .collect();
         let columns = (0..width)
             .map(|request| {
@@ -126,7 +126,7 @@ impl ZoneAnswers {
             })
             .collect::<VortexResult<_>>()?;
         Ok(Some(Self {
-            rows,
+            zone_row_counts,
             columns,
             fine,
         }))
@@ -165,11 +165,11 @@ impl ZoneAnswers {
     /// The answer column of request `request`.
     pub fn column(&self, request: usize) -> VortexResult<&ArrayRef> {
         match self.columns.get(request) {
-            Some(column) if column.len() == self.rows.len() => Ok(column),
+            Some(column) if column.len() == self.zone_row_counts.len() => Ok(column),
             Some(column) => vortex_bail!(
                 "zone answer {request} has {} rows for {} zones",
                 column.len(),
-                self.rows.len()
+                self.zone_row_counts.len()
             ),
             None => vortex_bail!("no zone answer for request {request}"),
         }
@@ -217,7 +217,7 @@ impl ZoneAnswerCache {
 #[derive(Clone, Debug)]
 pub struct FileZone {
     /// Rows in the zone.
-    pub rows: u64,
+    pub row_count: u64,
     /// The column's bounds, null count and `NaN` count in the zone.
     pub stats: ZoneStats,
     /// Rows inside the zone are proven sorted on the column: `Some(false)` ascending,
@@ -268,7 +268,7 @@ impl FileZones {
             })
             .collect::<VortexResult<_>>()?;
         Ok(ZoneAnswers {
-            rows: self.zones.iter().map(|zone| zone.rows).collect(),
+            zone_row_counts: self.zones.iter().map(|zone| zone.row_count).collect(),
             columns,
             fine: self.fine,
         })
@@ -282,7 +282,8 @@ impl FileZone {
     pub fn answer(&self, request: &MetadataRequest, dtype: &DType) -> Option<Scalar> {
         // A declared or proven order says nothing about where nulls sit, while `IsSorted` places
         // them first and `IsSortedDescending` last: claim it only when no zone row mixes the two.
-        let nulls_placed = matches!(self.stats.null_count, Some(nc) if nc == 0 || nc == self.rows);
+        let nulls_placed =
+            matches!(self.stats.null_count, Some(nc) if nc == 0 || nc == self.row_count);
         let sorted = |descending: bool, strict: bool| {
             (!strict && nulls_placed && self.sorted_descending == Some(descending))
                 .then(|| Scalar::from(true))
@@ -293,7 +294,7 @@ impl FileZone {
         if let Some(opts) = request.as_opt::<IsSortedDescending>() {
             return sorted(true, opts.strict);
         }
-        let partial = request.metadata_partial(Some(&self.stats), self.rows, Some(dtype))?;
+        let partial = request.metadata_partial(Some(&self.stats), self.row_count, Some(dtype))?;
         if partial
             .dtype()
             .eq_ignore_nullability(&request.return_dtype()?)

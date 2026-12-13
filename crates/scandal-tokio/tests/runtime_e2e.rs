@@ -215,14 +215,18 @@ mod runtime_suite {
                 drop(guard);
                 let total = u64::try_from(data.len()).unwrap_or(0);
                 let slice = match pr.read {
-                    ByteRead::Range { offset, len, .. } => {
+                    ByteRead::Range {
+                        byte_offset: offset,
+                        len_bytes: len,
+                        ..
+                    } => {
                         let s = usize::try_from(offset).unwrap_or(0).min(data.len());
                         let e = s
                             .saturating_add(usize::try_from(len).unwrap_or(0))
                             .min(data.len());
                         data.slice(s..e)
                     }
-                    ByteRead::Suffix { len } => {
+                    ByteRead::Suffix { len_bytes: len } => {
                         let l = usize::try_from(len).unwrap_or(0).min(data.len());
                         data.slice(data.len() - l..)
                     }
@@ -526,7 +530,7 @@ mod runtime_suite {
                 accountant.reserved_bytes()
             );
             vortex_ensure!(
-                runtime.budget().in_use_bytes() == 0 && runtime.budget().cached_bytes() == 0,
+                runtime.budget().active_bytes() == 0 && runtime.budget().resident_bytes() == 0,
                 "SegmentBudget non-zero after completion: {:?}",
                 runtime.budget()
             );
@@ -632,7 +636,7 @@ mod runtime_suite {
                 accountant.reserved_bytes()
             );
             vortex_ensure!(
-                runtime.budget().in_use_bytes() == 0 && runtime.budget().cached_bytes() == 0,
+                runtime.budget().active_bytes() == 0 && runtime.budget().resident_bytes() == 0,
                 "SegmentBudget leaked bytes after early stream drop: {:?}",
                 runtime.budget()
             );
@@ -696,7 +700,7 @@ mod runtime_suite {
                 accountant.reserved_bytes()
             );
 
-            // 5. With `0 B` active (`in_use_bytes == 0`), a single 256 KiB request (> 128 KiB cap)
+            // 5. With `0 B` active (`active_bytes == 0`), a single 256 KiB request (> 128 KiB cap)
             //    cannot succeed even as Global Pioneer -> `try_acquire_checked` surfaces `Err` with 0 B leak!
             let oom_res = budget.try_acquire_checked(256 * 1024, BudgetIntent::RankedDemand(key0));
             vortex_ensure!(
@@ -704,7 +708,7 @@ mod runtime_suite {
                 "expected hard OOM error when single segment exceeds empty accountant"
             );
             vortex_ensure!(
-                accountant.reserved_bytes() == 0 && budget.in_use_bytes() == 0,
+                accountant.reserved_bytes() == 0 && budget.active_bytes() == 0,
                 "0 B must remain reserved after hard OOM rejection"
             );
 
@@ -819,13 +823,13 @@ mod runtime_suite {
         hold_sess.release(seed);
         hold_scope.flush(&mut hold_sess);
         vortex_ensure!(
-            sched.resource_snapshot().retained_bytes == 31 * 1024
+            sched.resource_snapshot().reclaimable_host_bytes == 31 * 1024
                 && accountant.reserved_bytes() == 32 * 1024,
             "expected 31 KiB indexed on one 32 KiB backing, got {}",
             accountant.reserved_bytes()
         );
 
-        // Now request 24 KiB while `in_use_bytes == 0` and `Held == 31 KiB` (31 + 24 = 55 KiB > 48 KiB cap!).
+        // Now request 24 KiB while `active_bytes == 0` and `Held == 31 KiB` (31 + 24 = 55 KiB > 48 KiB cap!).
         let r_after = sess.submit(
             ReadTarget::new(obj, ByteRead::range(128 * 1024, 24 * 1024)),
             IoIntent::Fetch(FetchPriority::Normal),
@@ -917,7 +921,7 @@ mod runtime_suite {
         let WorkerProgress::Blocked(parked) = peer.step()? else {
             panic!("expected a second demand")
         };
-        assert!(io.resource_snapshot().queued_reads > 0);
+        assert!(io.resource_snapshot().queued_logical_reads > 0);
         if paused {
             first.pause();
         }

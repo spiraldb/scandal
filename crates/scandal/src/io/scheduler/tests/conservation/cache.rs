@@ -21,7 +21,7 @@ fn retained(
     let ReadBatchStep::Ready(Ok(handles)) = batch.poll() else {
         panic!("missing delivery")
     };
-    assert_eq!(io.resource_snapshot().retained_bytes, 64);
+    assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 64);
     (scope, handles)
 }
 
@@ -62,8 +62,8 @@ fn shared_pool_reclaims_across_schedulers_and_skips_an_exported_alias() {
             assert_eq!(ledger.charged(), 128);
             drop(ack);
         }
-        assert_eq!(first.resource_snapshot().retained_bytes, 0);
-        assert_eq!(second.resource_snapshot().retained_bytes, 0);
+        assert_eq!(first.resource_snapshot().reclaimable_host_bytes, 0);
+        assert_eq!(second.resource_snapshot().reclaimable_host_bytes, 0);
         assert_eq!(ledger.charged(), 64);
         assert_eq!(exported[0].as_host().as_slice(), &[5; 64]);
         drop(exported);
@@ -83,10 +83,10 @@ fn replacing_the_accountant_never_reclaims_the_original_pools_cache() {
     drop(handles);
     let other = original.clone().with_accountant(Ledger::new(32));
     assert!(other.try_force_acquire(64).is_err());
-    assert_eq!(io.resource_snapshot().retained_bytes, 64);
+    assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 64);
     assert_eq!(ledger.charged(), 64);
     let grant = original.try_force_acquire(128).unwrap();
-    assert_eq!(io.resource_snapshot().retained_bytes, 0);
+    assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 0);
     drop((grant, scope));
     assert_eq!(ledger.charged(), 0);
 }
@@ -206,8 +206,8 @@ fn optional_alignment_cannot_displace_another_schedulers_cache() {
                 )));
                 let listener = earlier.unwrap_or_else(join);
                 assert!(matches!(listener.poll(), ReadBatchStep::Ready(Err(_))));
-                assert_eq!(peer.resource_snapshot().retained_bytes, 8);
-                assert_eq!(io.resource_snapshot().retained_bytes, 8);
+                assert_eq!(peer.resource_snapshot().reclaimable_host_bytes, 8);
+                assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 8);
                 assert_eq!(io.issue_reads(None, 1).len(), 0);
                 drop((scope, subscriber, peer_scope));
                 assert_eq!(ledger.charged(), 0);
@@ -256,7 +256,7 @@ fn a_declined_late_subscriber_cannot_retain_the_required_transfer() {
             )));
             assert!(matches!(optional.poll(), ReadBatchStep::Ready(Err(_))));
             assert!(matches!(required.poll(), ReadBatchStep::Ready(Ok(_))));
-            assert_eq!(io.resource_snapshot().retained_bytes, 0);
+            assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 0);
             assert_eq!(ledger.charged(), 0);
             assert_eq!(budget.total_bytes(), if hard { 0 } else { 8 });
             drop(subscriber);
@@ -297,7 +297,7 @@ fn rejected_retention_does_not_enlarge_an_independent_gap_hint() {
         )));
         assert!(matches!(join.poll(), ReadBatchStep::Ready(Err(_))));
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
-        assert_eq!(io.resource_snapshot().retained_bytes, 0);
+        assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 0);
         assert_eq!(pool.total_bytes(), 16);
     }
 }

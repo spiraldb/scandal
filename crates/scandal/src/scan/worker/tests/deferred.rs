@@ -175,7 +175,7 @@ fn limit_stops_virtual_directory_after_nested_lazy_discovery() -> VortexResult<(
         .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
         .start();
     assert_eq!(values(&scan)?, [4, 5]);
-    assert_eq!(scan.resource_snapshot().active_file_count, 0);
+    assert_eq!(scan.resource_snapshot().active_file_permits, 0);
     Ok(())
 }
 
@@ -350,11 +350,11 @@ fn empty_seams_share_no_opening_rights_with_the_pioneer() -> VortexResult<()> {
         let mut worker = scan.worker();
         assert!(matches!(worker.step()?, WorkerProgress::Yield));
         assert_eq!(source.materialized.load(Ordering::Relaxed), 0);
-        assert_eq!(scan.resource_snapshot().active_file_count, 0);
+        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
         drop(worker);
         assert_eq!(values(&scan)?, [7]);
         assert_eq!(source.materialized.load(Ordering::Relaxed), 1);
-        assert_eq!(scan.resource_snapshot().active_file_count, 0);
+        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
     }
     Ok(())
 }

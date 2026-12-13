@@ -165,7 +165,12 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
         sub_leaf.reads(&sel_rows, &mut reqs);
         let mut entries = Vec::with_capacity(reqs.len());
         for r in reqs {
-            if let ByteRead::Range { offset, len, .. } = r.target.read {
+            if let ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } = r.target.read
+            {
                 let s = usize::try_from(offset).unwrap_or(0);
                 let e = s + usize::try_from(len).unwrap_or(0);
                 let bb = ByteBuffer::from(file_bytes.slice(s..e));
@@ -686,7 +691,12 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
                 let mut reads = Vec::new();
                 scheduler.take_reads(64, &mut reads);
                 for rd in reads {
-                    if let ByteRead::Range { offset, len, .. } = rd.read {
+                    if let ByteRead::Range {
+                        byte_offset: offset,
+                        len_bytes: len,
+                        ..
+                    } = rd.read
+                    {
                         read_ranges.push(offset..offset + u64::from(len));
                         let s = usize::try_from(offset).unwrap_or(0);
                         let e = s + usize::try_from(len).unwrap_or(0);

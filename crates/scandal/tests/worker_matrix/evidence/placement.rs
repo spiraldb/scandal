@@ -124,7 +124,7 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
                 assert_eq!(io.in_flight_bytes(), 1);
                 io.complete(probe, Err(Arc::new(vortex_err!("cancelled probe"))));
                 assert_eq!(io.in_flight_bytes(), 0);
-                assert_eq!(io.resource_snapshot().retained_bytes, 0);
+                assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 0);
                 return Ok(());
             }
         };

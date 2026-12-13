@@ -104,7 +104,7 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
     let mut reads = vec![];
     assert_eq!(scheduler.take_reads(4, &mut reads), 1);
     assert_eq!(manifest.materializations.load(Ordering::Relaxed), 1);
-    assert_eq!(scan.resource_snapshot().active_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
     scan.cancel();
     scheduler.complete(
         reads[0].id,
@@ -467,6 +467,6 @@ fn a_manifest_permit_cannot_open_every_file_in_a_directory() -> VortexResult<()>
     let mut reads = Vec::new();
     scheduler.take_reads(4, &mut reads);
     assert_eq!(reads.len(), 1);
-    assert_eq!(scan.resource_snapshot().active_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
     Ok(())
 }

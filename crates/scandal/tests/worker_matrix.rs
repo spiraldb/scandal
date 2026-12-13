@@ -461,7 +461,7 @@ fn file_permits_follow_pending_data_on_both_hosts() -> VortexResult<()> {
             let mut pending = Vec::new();
             assert_eq!(scheduler.take_reads(4, &mut pending), 2);
             assert_eq!(opens.load(Ordering::Relaxed), 2);
-            assert_eq!(scan.resource_snapshot().active_file_count, 2);
+            assert_eq!(scan.resource_snapshot().active_file_permits, 2);
             let finish = |idx: usize, value: u8| {
                 let read = pending
                     .iter()
@@ -478,8 +478,8 @@ fn file_permits_follow_pending_data_on_both_hosts() -> VortexResult<()> {
                 finish(0, 0);
             }
             let batches = host.drive(workers.into_iter().map(|worker| (worker, Rendezvous::Solo)));
-            assert_eq!(scan.resource_snapshot().active_file_count, 0);
-            assert_eq!(scan.resource_snapshot().peak_file_count, 2);
+            assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+            assert_eq!(scan.resource_snapshot().peak_file_permits, 2);
             if limited {
                 // The only match must end the scan before the stalled read returns.
                 finish(0, 0);
@@ -487,9 +487,9 @@ fn file_permits_follow_pending_data_on_both_hosts() -> VortexResult<()> {
                 assert_eq!(opens.load(Ordering::Relaxed), 4);
             }
             let io = scan.resource_snapshot().scheduler;
-            assert_eq!(io.queued_reads, 0);
-            assert_eq!(io.submitted_reads, 0);
-            assert_eq!(io.submitted_bytes, 0);
+            assert_eq!(io.queued_logical_reads, 0);
+            assert_eq!(io.in_flight_reads, 0);
+            assert_eq!(io.in_flight_bytes, 0);
             let mut ctx = ExecutionCtx::new(scan.session().clone());
             let mut ids = Vec::new();
             for batch in batches {
@@ -567,9 +567,9 @@ fn ordered_handoff(host: Host, mode: ScanOrder, local: bool) -> VortexResult<()>
         &[u64::from(DATA[OFFSET])]
     );
     let io = scan.resource_snapshot().scheduler;
-    assert_eq!((io.queued_reads, io.queued_bytes), (0, 0));
-    assert_eq!((io.submitted_reads, io.submitted_bytes), (0, 0));
-    assert_eq!(scan.resource_snapshot().active_file_count, 0);
+    assert_eq!((io.queued_logical_reads, io.queued_logical_bytes), (0, 0));
+    assert_eq!((io.in_flight_reads, io.in_flight_bytes), (0, 0));
+    assert_eq!(scan.resource_snapshot().active_file_permits, 0);
     Ok(())
 }
 

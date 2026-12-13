@@ -51,7 +51,7 @@ pub struct ExpansionRequest {
     /// Where membership indexes credit probes for this execution.
     pub(crate) index_probes: Option<Arc<IndexProbeCounters>>,
     /// Where nodes count zones pruned while expanding.
-    pub(crate) pruned: Option<Arc<PrunedZones>>,
+    pub(crate) pruned: Option<Arc<ZonePruningCounters>>,
 }
 
 impl ExpansionRequest {
@@ -249,7 +249,7 @@ impl ExpansionRequest {
 
     /// Counts the zones nodes prune while expanding in `pruned`.
     #[must_use]
-    pub fn with_pruned(mut self, pruned: Arc<PrunedZones>) -> Self {
+    pub fn with_pruned(mut self, pruned: Arc<ZonePruningCounters>) -> Self {
         self.pruned = Some(pruned);
         self
     }
@@ -295,12 +295,12 @@ impl ExpansionRequest {
 
 /// Zones nodes pruned while expanding, before the scan saw them.
 #[derive(Debug, Default)]
-pub struct PrunedZones {
+pub struct ZonePruningCounters {
     static_zones: AtomicU64,
     dynamic_zones: AtomicU64,
 }
 
-impl PrunedZones {
+impl ZonePruningCounters {
     /// Credits `static_zones` and `dynamic_zones` pruned zones.
     pub fn record(&self, static_zones: u64, dynamic_zones: u64) {
         self.static_zones.fetch_add(static_zones, Ordering::Relaxed);

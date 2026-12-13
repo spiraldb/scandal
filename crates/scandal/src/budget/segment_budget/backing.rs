@@ -7,9 +7,7 @@ use crate::sync::CallbackPanicGuard;
 use bytes::Bytes;
 use vortex_buffer::{Alignment, ByteBuffer};
 
-use super::{
-    ActiveBytesPermit, HostMemoryAccountant, Pool, ResidentBytesPermit, SegmentBudgetInner,
-};
+use super::{ActiveBytesPermit, HostMemoryAccountant, Pool, ResidentBytesPermit, SegmentPools};
 
 pub(super) struct HostPool {
     pub(super) pool: Pool,
@@ -27,9 +25,9 @@ impl HostPool {
         })
     }
 
-    pub(super) fn release(&self, bytes: usize, resident: bool) {
+    pub(super) fn release(&self, bytes: usize, is_resident: bool) {
         self.pool
-            .release(bytes, resident, self.accountant.as_deref());
+            .release(bytes, is_resident, self.accountant.as_deref());
     }
 }
 
@@ -53,7 +51,7 @@ struct HostBufferOwner {
 
 struct BackingBytesPermit {
     host: Arc<HostPool>,
-    budget: Weak<SegmentBudgetInner>,
+    budget: Weak<SegmentPools>,
     bytes: usize,
 }
 
@@ -61,8 +59,8 @@ impl Drop for BackingBytesPermit {
     fn drop(&mut self) {
         let _callbacks = CallbackPanicGuard::enter();
         self.host.release(self.bytes, true);
-        if let Some(inner) = self.budget.upgrade() {
-            let _ = inner.queue.notify_all();
+        if let Some(pools) = self.budget.upgrade() {
+            let _ = pools.queue.notify_all();
         }
     }
 }
@@ -73,9 +71,9 @@ impl Drop for HostBufferOwner {
         // Keep this refund visible until both allocation and credit go.
         let _callbacks = CallbackPanicGuard::enter();
         let budget = self.credit.as_ref().and_then(|c| c.budget.upgrade());
-        let _turn = budget.map(|inner| {
-            inner.host.pool.begin_turn();
-            super::InputProgressGuard(inner)
+        let _turn = budget.map(|pools| {
+            pools.host.pool.begin_turn();
+            super::InputProgressGuard(pools)
         });
         let _credit = self.credit.take();
         let bytes = std::mem::take(&mut self.bytes);
@@ -103,14 +101,14 @@ pub(crate) fn guard_host(bytes: ByteBuffer) -> ByteBuffer {
 }
 
 impl HostBufferOwner {
-    fn attach(bytes: ByteBuffer, inner: &Arc<SegmentBudgetInner>, charge: usize) -> ByteBuffer {
+    fn attach(bytes: ByteBuffer, pools: &Arc<SegmentPools>, charge: usize) -> ByteBuffer {
         debug_assert!(!bytes.is_empty() && bytes.len() <= charge);
         let alignment = bytes.alignment();
         let owner = Self {
             bytes,
             credit: Some(BackingBytesPermit {
-                host: Arc::clone(&inner.host),
-                budget: Arc::downgrade(inner),
+                host: Arc::clone(&pools.host),
+                budget: Arc::downgrade(pools),
                 bytes: charge,
             }),
         };
@@ -123,15 +121,15 @@ impl HostBufferOwner {
 #[must_use]
 pub(crate) struct PublicationGuard {
     pin: Option<ByteBuffer>,
-    inner: Arc<SegmentBudgetInner>,
+    pools: Arc<SegmentPools>,
     bytes: usize,
 }
 
 impl Drop for PublicationGuard {
     fn drop(&mut self) {
-        self.inner.host.pool.publish(self.bytes);
+        self.pools.host.pool.publish(self.bytes);
         drop(self.pin.take());
-        let _ = self.inner.queue.notify_all();
+        let _ = self.pools.queue.notify_all();
     }
 }
 
@@ -162,10 +160,10 @@ impl ActiveBytesPermit {
     pub(crate) fn publish(mut self, bytes: ByteBuffer) -> (ByteBuffer, PublicationGuard) {
         debug_assert!(self.placement.is_host());
         let charge = std::mem::take(&mut self.bytes);
-        let buffer = HostBufferOwner::attach(bytes, &self.inner, charge);
+        let buffer = HostBufferOwner::attach(bytes, &self.pools, charge);
         let publication = PublicationGuard {
             pin: Some(buffer.clone()),
-            inner: Arc::clone(&self.inner),
+            pools: Arc::clone(&self.pools),
             bytes: charge,
         };
         (buffer, publication)
@@ -190,6 +188,6 @@ impl ResidentBytesPermit {
 
     pub(crate) fn attach(mut self, bytes: ByteBuffer) -> ByteBuffer {
         debug_assert!(self.placement.is_host());
-        HostBufferOwner::attach(bytes, &self.inner, std::mem::take(&mut self.bytes))
+        HostBufferOwner::attach(bytes, &self.pools, std::mem::take(&mut self.bytes))
     }
 }

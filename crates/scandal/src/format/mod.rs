@@ -35,12 +35,12 @@ use vortex_error::VortexResult;
 
 pub use self::directory::{Directory, FileCatalog, FileMetadataSink, FileSchemaPolicy};
 pub use self::file_plan::{ExpandedFile, FileZoneMetadata, FileZoneSource};
-pub use self::index::{IndexProbeCounters, IndexProbeCounts};
+pub use self::index::{IndexProbeCounters, IndexProbeSnapshot};
 pub use self::layout::Layout;
 pub use self::parts::PlanPart;
 pub(crate) use self::parts::expand_whole;
 pub use self::request::{
-    ExpansionRequest, LayoutHints, LayoutRequirements, OrderedScanRequirement, PrunedZones,
+    ExpansionRequest, LayoutHints, LayoutRequirements, OrderedScanRequirement, ZonePruningCounters,
     ZoneRankingHint,
 };
 pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};

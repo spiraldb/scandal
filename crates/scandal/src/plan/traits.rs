@@ -708,8 +708,12 @@ const READ_BUFFERS_SORT_THRESHOLD: usize = 16;
 #[inline]
 const fn read_target_key(target: &ReadTarget) -> (u32, u8, u64, u32) {
     match target.read {
-        crate::io::ByteRead::Range { offset, len, .. } => (target.object.0, 0, offset, len),
-        crate::io::ByteRead::Suffix { len } => (target.object.0, 1, 0, len),
+        crate::io::ByteRead::Range {
+            byte_offset: offset,
+            len_bytes: len,
+            ..
+        } => (target.object.0, 0, offset, len),
+        crate::io::ByteRead::Suffix { len_bytes: len } => (target.object.0, 1, 0, len),
     }
 }
 
@@ -897,8 +901,8 @@ impl ReadBuffers {
             return true;
         }
         let crate::io::ByteRead::Range {
-            offset,
-            len,
+            byte_offset: offset,
+            len_bytes: len,
             alignment,
         } = req.target.read
         else {
@@ -919,8 +923,8 @@ impl ReadBuffers {
                 return false;
             }
             let crate::io::ByteRead::Range {
-                offset: e_off,
-                len: e_len,
+                byte_offset: e_off,
+                len_bytes: e_len,
                 ..
             } = t.read
             else {
@@ -942,8 +946,8 @@ impl ReadBuffers {
             return true;
         }
         let crate::io::ByteRead::Range {
-            offset,
-            len,
+            byte_offset: offset,
+            len_bytes: len,
             alignment,
         } = req.target.read
         else {
@@ -965,8 +969,8 @@ impl ReadBuffers {
             }
             let host = buf.as_host_opt()?;
             let crate::io::ByteRead::Range {
-                offset: e_off,
-                len: e_len,
+                byte_offset: e_off,
+                len_bytes: e_len,
                 ..
             } = t.read
             else {
@@ -1041,7 +1045,11 @@ impl ReadBuffers {
             if target.object != object_id || !placement.is_host() {
                 continue;
             }
-            let crate::io::ByteRead::Range { offset, .. } = target.read else {
+            let crate::io::ByteRead::Range {
+                byte_offset: offset,
+                ..
+            } = target.read
+            else {
                 continue;
             };
             let Some(host) = handle.as_host_opt() else {

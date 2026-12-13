@@ -31,7 +31,7 @@ fn race_needs_free_bytes_and_two_object_slots() {
         let page = BufferHandle::new_host(ByteBuffer::full(0, retained as usize));
         scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(page, None)));
         assert_eq!(
-            scheduler.resource_snapshot().retained_bytes,
+            scheduler.resource_snapshot().reclaimable_host_bytes,
             retained as usize
         );
 

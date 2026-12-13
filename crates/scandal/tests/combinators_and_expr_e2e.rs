@@ -361,7 +361,7 @@ fn drive_scan_with_mem_io(scan: &Scan, nworkers: usize) -> VortexResult<(Vec<Arr
         scan.scheduler().take_reads(32, &mut reads_buf);
         for pr in &reads_buf {
             let byte_len = match pr.read {
-                ByteRead::Range { len, .. } | ByteRead::Suffix { len } => {
+                ByteRead::Range { len_bytes: len, .. } | ByteRead::Suffix { len_bytes: len } => {
                     usize::try_from(len).unwrap_or(0)
                 }
             };
@@ -372,7 +372,7 @@ fn drive_scan_with_mem_io(scan: &Scan, nworkers: usize) -> VortexResult<(Vec<Arr
                         0_u8;
                         byte_len
                     ]))),
-                    object_len: None,
+                    object_len_bytes: None,
                 }),
             );
         }
@@ -380,7 +380,7 @@ fn drive_scan_with_mem_io(scan: &Scan, nworkers: usize) -> VortexResult<(Vec<Arr
             break;
         }
     }
-    let total_pruned: u64 = workers.iter().map(|w| w.stats().zones_pruned_static).sum();
+    let total_pruned: u64 = workers.iter().map(|w| w.stats().static_zones_pruned).sum();
     Ok((batches, total_pruned))
 }
 

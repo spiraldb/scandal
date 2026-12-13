@@ -34,8 +34,8 @@ pub struct ScandalExecTelemetry {
 }
 
 struct Metrics {
-    zones_pruned_static: Count,
-    zones_pruned_dynamic: Count,
+    static_zones_pruned: Count,
+    dynamic_zones_pruned: Count,
     rows_emitted: Count,
     cancelled_early: Gauge,
     physical_gets: Count,
@@ -48,8 +48,8 @@ struct Metrics {
 impl Metrics {
     fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
         Self {
-            zones_pruned_static: MetricBuilder::new(metrics).global_counter("zones_pruned_static"),
-            zones_pruned_dynamic: MetricBuilder::new(metrics)
+            static_zones_pruned: MetricBuilder::new(metrics).global_counter("zones_pruned_static"),
+            dynamic_zones_pruned: MetricBuilder::new(metrics)
                 .global_counter("zones_pruned_dynamic"),
             rows_emitted: MetricBuilder::new(metrics).global_counter("rows_emitted"),
             cancelled_early: MetricBuilder::new(metrics).gauge("cancelled_early", 0),
@@ -66,14 +66,14 @@ impl Metrics {
             counter.add(usize::try_from(new.saturating_sub(old)).unwrap_or(usize::MAX));
         };
         add(
-            &self.zones_pruned_static,
-            prev.scan.zones_pruned_static,
-            next.scan.zones_pruned_static,
+            &self.static_zones_pruned,
+            prev.scan.static_zones_pruned,
+            next.scan.static_zones_pruned,
         );
         add(
-            &self.zones_pruned_dynamic,
-            prev.scan.zones_pruned_dynamic,
-            next.scan.zones_pruned_dynamic,
+            &self.dynamic_zones_pruned,
+            prev.scan.dynamic_zones_pruned,
+            next.scan.dynamic_zones_pruned,
         );
         add(
             &self.rows_emitted,

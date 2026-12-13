@@ -223,7 +223,7 @@ fn a_late_optional_alias_cannot_force_reissue_or_export_a_larger_slab() {
     assert_eq!(inbox.poll_completions(&mut out), 1);
     assert!(out[0].result.is_err());
     assert!(matches!(retained.poll(), ReadBatchStep::Ready(Err(_))));
-    assert_eq!(io.resource_snapshot().retained_bytes, 0);
+    assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 0);
     assert!(!io.has_pending_io());
     assert_eq!(ledger.charged(), 0);
 }

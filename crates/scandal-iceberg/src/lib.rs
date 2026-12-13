@@ -25,7 +25,9 @@ mod tests {
     use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
     use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-    use scandal::format::{IndexProbeCounters, LayoutHints, LayoutRequirements, PrunedZones};
+    use scandal::format::{
+        IndexProbeCounters, LayoutHints, LayoutRequirements, ZonePruningCounters,
+    };
     use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity};
     use scandal::operator::scan::ScanRequest;
     use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
@@ -259,7 +261,7 @@ mod tests {
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let filter = bound::gt(bound::root(dtype.clone()), bound::lit(50_i64));
         let probes = Arc::new(IndexProbeCounters::default());
-        let pruned = Arc::new(PrunedZones::default());
+        let pruned = Arc::new(ZonePruningCounters::default());
         let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&dtype))
             .with_requirements(LayoutRequirements {
                 finest_zones: vec![FieldId(0)],

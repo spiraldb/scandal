@@ -509,7 +509,7 @@ impl ZoneTable {
     /// The table's answers, `columns` in request order.
     pub(super) fn into_answers(self, columns: Vec<ArrayRef>) -> ZoneAnswers {
         ZoneAnswers {
-            rows: self.rows.into_iter().collect(),
+            zone_row_counts: self.rows.into_iter().collect(),
             columns,
             fine: self.fine,
         }

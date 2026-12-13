@@ -101,7 +101,7 @@ pub(super) enum DemandEntryState {
     Held {
         // Capture declared alignment outside the lock, including for devices.
         alignment: Alignment,
-        backing: usize,
+        backing_bytes: usize,
         buffer: BufferHandle,
         _permit: Option<ResidentBytesPermit>,
     },
@@ -316,7 +316,7 @@ pub(super) struct InFlightGroup {
 }
 
 pub(super) struct CoalescedSlab {
-    pub(super) backing: usize,
+    pub(super) backing_bytes: usize,
     pub(super) placement: MemoryPlacement,
     pub(super) offset: u64,
     pub(super) end: u64,
@@ -344,10 +344,10 @@ impl IoScheduler {
         (read, placement): DemandKey,
         alignment: Alignment,
         start: usize,
-        backing: usize,
+        backing_bytes: usize,
         exact: bool,
     ) -> bool {
-        (!exact || backing <= read.len())
+        (!exact || backing_bytes <= read.len())
             && (!self.requires_in_place(placement)
                 || (alignment >= read.alignment()
                     && start.is_multiple_of(usize::from(read.alignment()))))
@@ -363,7 +363,12 @@ impl CoalescedSlab {
         (read, placement): DemandKey,
         exact: bool,
     ) -> Option<(usize, Range<usize>)> {
-        let ByteRead::Range { offset, len, .. } = read else {
+        let ByteRead::Range {
+            byte_offset: offset,
+            len_bytes: len,
+            ..
+        } = read
+        else {
             return None;
         };
         let end = offset.checked_add(u64::from(len))?;
@@ -378,7 +383,7 @@ impl CoalescedSlab {
                     (read, placement),
                     slab.buffer.alignment(),
                     start,
-                    slab.backing,
+                    slab.backing_bytes,
                     exact,
                 ))
             .then_some((index, start..stop))
@@ -424,7 +429,12 @@ impl StripeDemand {
     }
 
     pub(super) fn remove_wanted(&mut self, (read, placement): DemandKey) {
-        if let ByteRead::Range { offset, len, .. } = read {
+        if let ByteRead::Range {
+            byte_offset: offset,
+            len_bytes: len,
+            ..
+        } = read
+        {
             self.wanted_ranges.remove(&(placement, offset, len));
         }
     }
@@ -442,7 +452,9 @@ impl StripeDemand {
             return true;
         }
         let ByteRead::Range {
-            offset: start, len, ..
+            byte_offset: start,
+            len_bytes: len,
+            ..
         } = physical
         else {
             return false;
@@ -458,7 +470,12 @@ impl StripeDemand {
             let Some(entry) = self.entries.get(key) else {
                 continue;
             };
-            let ByteRead::Range { offset, len, .. } = key.0 else {
+            let ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } = key.0
+            else {
                 return false;
             };
             let mut direct = false;
@@ -509,7 +526,7 @@ impl StripeDemand {
             return false;
         }
 
-        matches!(read, ByteRead::Range { offset, len, .. }
+        matches!(read, ByteRead::Range { byte_offset: offset, len_bytes: len, .. }
             if self.wanted_ranges.contains(&(placement, offset, len)))
     }
 
@@ -543,7 +560,7 @@ impl StripeDemand {
             );
         };
 
-        if u64::from(seed_len) < config.max_size {
+        if u64::from(seed_len) < config.max_span_bytes {
             let alignment = |off, len| {
                 let entry = &self.entries[&(ByteRead::range(off, len), seed_placement)];
                 session_filter
@@ -567,7 +584,7 @@ impl StripeDemand {
                     continue;
                 }
                 let gap = off.saturating_sub(end);
-                if gap > config.distance {
+                if gap > config.max_gap_bytes {
                     break;
                 }
                 let Some(align) = alignment(off, len) else {
@@ -584,7 +601,7 @@ impl StripeDemand {
                 let step = 1u64 << align_mask;
                 let aligned_start = start & !(step - 1);
                 let span = cand_end.saturating_sub(aligned_start);
-                if span <= config.max_size && span <= u64::from(u32::MAX) {
+                if span <= config.max_span_bytes && span <= u64::from(u32::MAX) {
                     let mut total_useful = useful_bytes;
                     let mut cov_e = right_cov_end;
                     for &(so, sl, _) in &skipped_right {
@@ -597,8 +614,8 @@ impl StripeDemand {
                         total_useful.saturating_add(cand_right.saturating_sub(off.max(cov_e)));
                     cov_e = cov_e.max(cand_right);
 
-                    let allows =
-                        gap <= config.unconditional_gap || span <= total_useful.saturating_mul(2);
+                    let allows = gap <= config.unconditional_gap_bytes
+                        || span <= total_useful.saturating_mul(2);
                     if allows {
                         for (so, sl, sa) in skipped_right.drain(..) {
                             member_keys.push((ByteRead::range_aligned(so, sl, sa), seed_placement));
@@ -623,7 +640,7 @@ impl StripeDemand {
                 };
                 let cand_right = off.saturating_add(u64::from(len));
                 let gap = start.saturating_sub(cand_right);
-                if gap > config.distance {
+                if gap > config.max_gap_bytes {
                     break;
                 }
                 let mut cand_align = max_align.max(align);
@@ -637,7 +654,7 @@ impl StripeDemand {
                 let step = 1u64 << (cand_align.exponent() as u64).min(62);
                 let aligned_start = raw_start & !(step - 1);
                 let span = cand_end.saturating_sub(aligned_start);
-                if span <= config.max_size && span <= u64::from(u32::MAX) {
+                if span <= config.max_span_bytes && span <= u64::from(u32::MAX) {
                     let mut total_useful = useful_bytes;
                     let mut cov_s = left_cov_start;
                     for &(so, sl, _) in &skipped_left {
@@ -650,8 +667,8 @@ impl StripeDemand {
                         total_useful.saturating_add(cand_right.min(cov_s).saturating_sub(off));
                     cov_s = cov_s.min(off);
 
-                    let allows =
-                        gap <= config.unconditional_gap || span <= total_useful.saturating_mul(2);
+                    let allows = gap <= config.unconditional_gap_bytes
+                        || span <= total_useful.saturating_mul(2);
                     if allows {
                         for (so, sl, sa) in skipped_left.drain(..) {
                             member_keys.push((ByteRead::range_aligned(so, sl, sa), seed_placement));

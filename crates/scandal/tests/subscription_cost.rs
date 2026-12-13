@@ -93,7 +93,11 @@ fn subscription_lifetimes() {
                         drop(batch.take());
                     }
                     for read in reads.drain(..) {
-                        let ByteRead::Range { offset, .. } = read.read else {
+                        let ByteRead::Range {
+                            byte_offset: offset,
+                            ..
+                        } = read.read
+                        else {
                             panic!("expected positional read");
                         };
                         let slot = usize::try_from(offset / 128).expect("slot index");

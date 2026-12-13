@@ -143,8 +143,8 @@ fn s0_tight_2mib_budget_16_workers_row_ordered_chaos() {
         assert_eq!(actual, expected_morsels);
     });
 
-    assert_eq!(budget.in_use_bytes(), 0);
-    assert!(budget.cached_bytes() <= budget.capacity_bytes());
+    assert_eq!(budget.active_bytes(), 0);
+    assert!(budget.resident_bytes() <= budget.capacity_bytes());
 }
 
 #[derive(Debug)]
@@ -212,7 +212,7 @@ fn cached_and_active_reservations_cannot_spend_the_same_host_grant() {
                     .expect("pressure is transient")
             });
             gate.wait();
-            let cached = budget.try_reserve_cached_external(3 * MIB);
+            let cached = budget.try_reserve_resident_bytes(3 * MIB);
             (grant.join().expect("worker"), cached)
         });
         assert_ne!(active, cached.is_some());
@@ -240,7 +240,7 @@ fn bounded_budget_defaults_host_io_reservation_and_surfaces_accountant_rejection
     let permit = budget
         .try_force_acquire(192 * 1024)
         .expect("192 KiB inside 256 KiB accountant must succeed");
-    assert_eq!(budget.cached_bytes(), 0);
+    assert_eq!(budget.resident_bytes(), 0);
     assert_eq!(acc.used.load(Ordering::Acquire), 192 * 1024);
     // A blocked driver must sleep until a real grant is returned.
     let waiter = budget.waiter();
@@ -251,13 +251,13 @@ fn bounded_budget_defaults_host_io_reservation_and_surfaces_accountant_rejection
     assert!(!waiter.has_advanced());
     drop(permit);
     assert!(waiter.has_advanced());
-    assert_eq!(budget.in_use_bytes(), 0);
+    assert_eq!(budget.active_bytes(), 0);
     assert_eq!(acc.used.load(Ordering::Acquire), 0);
 
     // Requesting 512 KiB (<= 1 MiB budget, > 256 KiB accountant) with 0 active/cached bytes MUST surface Err!
     assert!(budget.try_reserve_host_checked(512 * 1024, false).is_err());
     assert!(budget.try_force_acquire(512 * 1024).is_err());
-    assert_eq!(budget.in_use_bytes(), 0);
+    assert_eq!(budget.active_bytes(), 0);
     assert_eq!(acc.used.load(Ordering::Acquire), 0);
 }
 
@@ -274,7 +274,7 @@ fn quantized_grants_fall_back_to_exact_and_failed_growth_restores_spare() {
     assert!(budget.try_force_acquire(5 * MIB).is_err());
     assert_eq!(budget.total_bytes(), MIB);
     let cached = budget
-        .try_reserve_cached_external(3 * MIB)
+        .try_reserve_resident_bytes(3 * MIB)
         .expect("restored spare");
     assert_eq!(acc.used.load(Ordering::Acquire), 4 * MIB);
     let last = budget.try_force_acquire(MIB).expect("exact last MiB");

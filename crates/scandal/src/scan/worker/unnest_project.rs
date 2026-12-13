@@ -87,9 +87,9 @@ impl ScanWorker {
                 rem_offsets,
             }
         };
-        let est_bytes = carried.total_bytes();
+        let estimated_bytes = carried.total_bytes();
         let work = ReadyCompute::new(self.compute_snapshot(), execution, carried, operation);
-        self.push_ready_compute(work, est_bytes);
+        self.push_ready_compute(work, estimated_bytes);
         Ok(())
     }
 
@@ -136,14 +136,14 @@ impl ScanWorker {
                 buffers,
             )?;
         if parent_has_lists || elem_has_lists {
-            let est_bytes = buffers.total_bytes();
+            let estimated_bytes = buffers.total_bytes();
             let work = ReadyCompute::new(
                 self.compute_snapshot(),
                 execution,
                 buffers.clone(),
                 MorselOperation::ResolveUnnestProjectLists { target, final_plan },
             );
-            self.push_ready_compute(work, est_bytes);
+            self.push_ready_compute(work, estimated_bytes);
             return Ok(());
         }
 

@@ -87,10 +87,12 @@ impl ReadFanout {
     /// already satisfy a late join. Suffixes have no alignment requirement.
     fn aligned(read: &PhysicalReadResult, physical: ByteRead, member: ByteRead) -> bool {
         let (
-            ByteRead::Range { offset: start, .. },
             ByteRead::Range {
-                offset,
-                len,
+                byte_offset: start, ..
+            },
+            ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
                 alignment,
             },
         ) = (physical, member)

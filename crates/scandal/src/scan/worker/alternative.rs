@@ -256,9 +256,9 @@ impl ScanWorker {
         if idle.recheck {
             self.wake_queue.notify_all();
         }
-        self.stats.evidence_prefetch_bytes = self
+        self.stats.offered_filter_bytes = self
             .stats
-            .evidence_prefetch_bytes
+            .offered_filter_bytes
             .saturating_add(idle.issued as u64);
     }
 }

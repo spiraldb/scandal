@@ -56,7 +56,7 @@ impl LazyNode for File {
 fn file(domain: RowDomain, rows: &[u64]) -> Arc<Plan> {
     let unknown = Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable));
     let answers = ZoneAnswers {
-        rows: rows.iter().copied().collect(),
+        zone_row_counts: rows.iter().copied().collect(),
         columns: vec![ConstantArray::new(unknown, rows.len()).into_array()],
         fine: true,
     };
@@ -100,7 +100,7 @@ fn malformed_zone_tables_cannot_prove_a_partition() {
 
     let mut answers = ask(&file(full, &[u64::MAX])).expect("one valid zone");
     let malformed = |table| Plan::Lazy(Arc::new(File(full, table)));
-    answers.rows = [1, u64::MAX - 1].into_iter().collect();
+    answers.zone_row_counts = [1, u64::MAX - 1].into_iter().collect();
     assert!(ask(&malformed(answers.clone())).is_none());
     answers.columns[0] = ConstantArray::new(Scalar::null(KEY), 2).into_array();
     assert!(ask(&malformed(answers.clone())).is_none());
@@ -230,7 +230,7 @@ fn mixed_zone_table_finalizes_sum_without_losing_bounds() -> VortexResult<()> {
     });
     let constant = Scalar::from(5_i32).into_nullable();
     let zone = FileZone {
-        rows: 3,
+        row_count: 3,
         sorted_descending: None,
         stats: ZoneStats {
             min: Some(constant.clone()),

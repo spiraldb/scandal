@@ -7,9 +7,9 @@
 mod distinct;
 mod partial;
 
+use parking_lot::Mutex;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::{ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, SchemaRef};
@@ -29,6 +29,7 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use scandal::compile::EvidenceEvaluator;
+use scandal::host::HostScanTelemetry;
 use scandal::operator::scan::Scan;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
@@ -359,67 +360,93 @@ fn bind_extremum_fn(data_type: &DataType, is_max: bool) -> AggregateFnRef {
 /// Pump traffic includes concurrent users of the same runtime.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScandalAggTelemetry {
-    /// Number of zones answered completely in 0 leaf I/O from `ZoneSource` summaries.
-    pub zones_folded_zero_io: u64,
-    /// Number of uncertain or fallback zones requiring leaf column reads.
-    pub zones_scanned_fallback: u64,
-    /// Total physical I/O GETs issued by `SharedIoPump` during execution (excluding cached footers).
+    /// Zones rejected by subtree evidence during scalar aggregation. Excludes
+    /// open-time pruning, field probes and later rechecks. Evidence may require I/O.
+    pub aggregate_zones_pruned: u64,
+    /// Whole lazy nodes answered by summaries, independent of their zone count.
+    pub nodes_answered_from_metadata: u64,
+    /// Live zones whose remaining aggregate inputs were all answered by metadata.
+    pub zones_answered_from_metadata: u64,
+    /// Zones with residual rows at the resident metadata decision. A later
+    /// field or lazy summary can still answer them.
+    pub zones_with_residual_rows: u64,
+    /// Reads dispatched by the pump, including driver cache hits.
     pub physical_gets: u64,
-    /// Total bytes transferred by `SharedIoPump` during execution.
+    /// Bytes returned to the pump. A storage driver may read a wider range.
     pub bytes_transferred: u64,
 }
 
+/// Publish one completed run to the host. DataFusion's counters accumulate
+/// independently across executions of this physical plan.
 #[derive(Debug)]
 struct SharedAggCounters {
-    zones_folded_zero_io: AtomicU64,
-    zones_scanned_fallback: AtomicU64,
-    physical_gets: AtomicU64,
-    bytes_transferred: AtomicU64,
-    m_folded: Count,
-    m_fallback: Count,
-    m_gets: Count,
-    m_bytes: Count,
+    latest: Mutex<ScandalAggTelemetry>,
+    aggregate_zones_pruned: Count,
+    nodes_answered_from_metadata: Count,
+    zones_answered_from_metadata: Count,
+    zones_with_residual_rows: Count,
+    physical_gets: Count,
+    bytes_transferred: Count,
+    legacy_resolved: Count,
 }
 
 impl SharedAggCounters {
     fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
+        let counter = |name| MetricBuilder::new(metrics).global_counter(name);
         Self {
-            zones_folded_zero_io: AtomicU64::new(0),
-            zones_scanned_fallback: AtomicU64::new(0),
-            physical_gets: AtomicU64::new(0),
-            bytes_transferred: AtomicU64::new(0),
-            m_folded: MetricBuilder::new(metrics).global_counter("zones_folded_zero_io"),
-            m_fallback: MetricBuilder::new(metrics).global_counter("zones_scanned_fallback"),
-            m_gets: MetricBuilder::new(metrics).global_counter("io_physical_gets"),
-            m_bytes: MetricBuilder::new(metrics).global_counter("bytes_scanned"),
+            latest: Mutex::default(),
+            aggregate_zones_pruned: counter("aggregate_zones_pruned"),
+            nodes_answered_from_metadata: counter("nodes_answered_from_metadata"),
+            zones_answered_from_metadata: counter("zones_answered_from_metadata"),
+            zones_with_residual_rows: counter("zones_scanned_fallback"),
+            physical_gets: counter("io_physical_gets"),
+            bytes_transferred: counter("bytes_scanned"),
+            legacy_resolved: counter("zones_folded_zero_io"),
         }
     }
 
-    fn record(&self, t: ScandalAggTelemetry) {
-        self.zones_folded_zero_io
-            .store(t.zones_folded_zero_io, Ordering::Release);
-        self.zones_scanned_fallback
-            .store(t.zones_scanned_fallback, Ordering::Release);
-        self.physical_gets.store(t.physical_gets, Ordering::Release);
-        self.bytes_transferred
-            .store(t.bytes_transferred, Ordering::Release);
-        self.m_folded
-            .add(usize::try_from(t.zones_folded_zero_io).unwrap_or(usize::MAX));
-        self.m_fallback
-            .add(usize::try_from(t.zones_scanned_fallback).unwrap_or(usize::MAX));
-        self.m_gets
-            .add(usize::try_from(t.physical_gets).unwrap_or(usize::MAX));
-        self.m_bytes
-            .add(usize::try_from(t.bytes_transferred).unwrap_or(usize::MAX));
+    fn record(&self, t: &HostScanTelemetry, physical_gets: u64, bytes_transferred: u64) {
+        let snapshot = ScandalAggTelemetry {
+            aggregate_zones_pruned: t.aggregate_zones_pruned,
+            nodes_answered_from_metadata: t.nodes_answered_from_metadata,
+            zones_answered_from_metadata: t.zones_answered_from_metadata,
+            zones_with_residual_rows: t.zones_with_residual_rows,
+            physical_gets,
+            bytes_transferred,
+        };
+        let add =
+            |count: &Count, value: u64| count.add(usize::try_from(value).unwrap_or(usize::MAX));
+        add(
+            &self.aggregate_zones_pruned,
+            snapshot.aggregate_zones_pruned,
+        );
+        add(
+            &self.nodes_answered_from_metadata,
+            snapshot.nodes_answered_from_metadata,
+        );
+        add(
+            &self.zones_answered_from_metadata,
+            snapshot.zones_answered_from_metadata,
+        );
+        add(
+            &self.zones_with_residual_rows,
+            snapshot.zones_with_residual_rows,
+        );
+        add(&self.physical_gets, snapshot.physical_gets);
+        add(&self.bytes_transferred, snapshot.bytes_transferred);
+        // Existing dashboards expect this mixed total. It cannot establish
+        // a zone count or the absence of I/O.
+        add(
+            &self.legacy_resolved,
+            t.aggregate_zones_pruned
+                .saturating_add(t.nodes_answered_from_metadata)
+                .saturating_add(t.zones_answered_from_metadata),
+        );
+        *self.latest.lock() = snapshot;
     }
 
     fn snapshot(&self) -> ScandalAggTelemetry {
-        ScandalAggTelemetry {
-            zones_folded_zero_io: self.zones_folded_zero_io.load(Ordering::Acquire),
-            zones_scanned_fallback: self.zones_scanned_fallback.load(Ordering::Acquire),
-            physical_gets: self.physical_gets.load(Ordering::Acquire),
-            bytes_transferred: self.bytes_transferred.load(Ordering::Acquire),
-        }
+        *self.latest.lock()
     }
 }
 
@@ -436,12 +463,8 @@ impl RunState for SharedAggScanState {
     fn finish(&self) {
         let metrics = self.state.io.metrics();
         let telemetry = self.scan().telemetry();
-        self.counters.record(ScandalAggTelemetry {
-            physical_gets: metrics.physical_gets,
-            bytes_transferred: metrics.bytes_read,
-            zones_folded_zero_io: telemetry.zones_folded_zero_io,
-            zones_scanned_fallback: telemetry.zones_scanned_fallback,
-        });
+        self.counters
+            .record(&telemetry, metrics.physical_gets, metrics.bytes_read);
     }
 }
 

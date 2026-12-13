@@ -22,8 +22,8 @@ impl OrcStripeLayout {
             ReadTarget::new(
                 self.object,
                 ByteRead::Range {
-                    offset: self.index_offset,
-                    len: self.index_len,
+                    byte_offset: self.index_offset,
+                    len_bytes: self.index_len,
                     alignment: Alignment::new(1),
                 },
             ),
@@ -33,8 +33,8 @@ impl OrcStripeLayout {
             ReadTarget::new(
                 self.object,
                 ByteRead::Range {
-                    offset: self.footer_offset,
-                    len: self.footer_len,
+                    byte_offset: self.footer_offset,
+                    len_bytes: self.footer_len,
                     alignment: Alignment::new(1),
                 },
             ),

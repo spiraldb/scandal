@@ -13,7 +13,7 @@ use vortex_session::VortexSession;
 
 use crate::ScanRequest;
 use crate::cache::ScanKvCache;
-use crate::format::{ExpansionRequest, FileMetadataSink, IndexProbeCounters, PrunedZones};
+use crate::format::{ExpansionRequest, FileMetadataSink, IndexProbeCounters, ZonePruningCounters};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::ConjunctEwmaTable;
@@ -286,7 +286,7 @@ impl ScanBuilder {
         let mut bindings = request.for_execution(&session);
         bindings.file_metadata_sink = file_metadata_sink;
         bindings.index_probes = index_probes;
-        bindings.pruned = Some(Arc::new(PrunedZones::default()));
+        bindings.pruned = Some(Arc::new(ZonePruningCounters::default()));
 
         // Only legal preferences may reach either the format or the
         // frontier. Changing the order of partials can change overflow or

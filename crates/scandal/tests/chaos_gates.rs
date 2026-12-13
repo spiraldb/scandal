@@ -216,7 +216,7 @@ fn s4_large_list_statpopgen_fanout_drops_offsets_permit() {
     } = state
     {
         drop(offsets_permit);
-        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(budget.active_bytes(), 0);
         let _next = ListReadState::NeedElements {
             parent_rows,
             elem_rows: RowSet::from_range(0..531_328),

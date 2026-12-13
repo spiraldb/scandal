@@ -608,7 +608,12 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     val_leaf.reads(&RowSet::from_range(0..1), &mut dict_reqs);
     assert_eq!(dict_reqs.len(), 1);
     let data_off = u64::try_from(meta.row_group(0).column(0).data_page_offset()).unwrap_or(0);
-    if let ByteRead::Range { offset, len, .. } = dict_reqs[0].target.read {
+    if let ByteRead::Range {
+        byte_offset: offset,
+        len_bytes: len,
+        ..
+    } = dict_reqs[0].target.read
+    {
         assert_eq!(
             offset + u64::from(len),
             data_off,

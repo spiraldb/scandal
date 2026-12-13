@@ -217,7 +217,7 @@ fn assert_matches(answers: &ZoneAnswers, k: &[Option<i64>], zones: &[Range<usize
         let values = rows.iter().flatten();
         let at = |i: usize| at(answers, i, z);
         assert_eq!(
-            answers.rows[z],
+            answers.zone_row_counts[z],
             u64::try_from(rows.len()).unwrap_or(0),
             "zone {z} rows"
         );

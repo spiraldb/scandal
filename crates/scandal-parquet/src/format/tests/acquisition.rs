@@ -11,7 +11,7 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::compile::ScanProgram;
-use scandal::format::{IndexProbeCounters, IndexProbeCounts, LayoutRequirements};
+use scandal::format::{IndexProbeCounters, IndexProbeSnapshot, LayoutRequirements};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
@@ -133,7 +133,7 @@ impl Trace {
                             held.ok_or_else(|| vortex_err!("missing pending Bloom read"))?;
                         let io = scan.scheduler();
                         assert!(io.retire_if_unused(id));
-                        assert_eq!(io.resource_snapshot().submitted_reads, 1);
+                        assert_eq!(io.resource_snapshot().in_flight_reads, 1);
                         let bloom = &trace.reads[0];
                         assert_eq!(
                             io.in_flight_bytes(),
@@ -171,7 +171,12 @@ impl Trace {
             }
             for read in reads.drain(..) {
                 assert_eq!(read.object, object);
-                let ByteRead::Range { offset, len, .. } = read.read else {
+                let ByteRead::Range {
+                    byte_offset: offset,
+                    len_bytes: len,
+                    ..
+                } = read.read
+                else {
                     vortex_bail!("unexpected suffix read after loading the footer")
                 };
                 let range = offset..offset + u64::from(len);
@@ -309,7 +314,7 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
     let (plan, gets, _) = run_sans_io(&scheduler, bytes, file.plan_file(&request, &mut io))?;
     assert_eq!(gets, 0, "planning must leave both index tiers cold");
     assert_eq!(
-        scheduler.resource_snapshot().queued_reads,
+        scheduler.resource_snapshot().queued_logical_reads,
         0,
         "plan queued a read"
     );
@@ -335,12 +340,12 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
     let wait = policy == EvidencePolicy::WaitForEvidence;
     trace.check_reads(metadata, wait)?;
     let expected = if count && wait {
-        IndexProbeCounts {
+        IndexProbeSnapshot {
             probes: 2,
             zones_pruned: 1,
         }
     } else {
-        IndexProbeCounts::default()
+        IndexProbeSnapshot::default()
     };
     assert_eq!(counters.snapshot(), expected);
     Ok(())
