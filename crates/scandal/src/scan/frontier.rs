@@ -8,6 +8,8 @@ pub(super) use fold::FoldTurn;
 mod placement;
 pub(crate) use placement::Placement;
 mod prefix;
+#[cfg(test)]
+mod properties;
 mod run;
 mod visits;
 pub(crate) use admission::{LazyScoutPermit, RegionContext, SourcePosition};

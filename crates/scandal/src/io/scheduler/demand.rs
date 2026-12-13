@@ -1,5 +1,8 @@
 //! Per-object `Demand` state machine, ordered seed index, and bidirectional range coalescing.
 
+#[cfg(test)]
+mod properties;
+
 use crate::io::read_batch::unclaimed::Extent;
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
