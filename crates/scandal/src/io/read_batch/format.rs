@@ -1,7 +1,6 @@
 //! A format can issue sibling reads eagerly. Only its own poll can
 //! request replacement of reclaimed bytes in the original scope.
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::task::Waker;
 
 use vortex_array::buffer::BufferHandle;
@@ -10,8 +9,8 @@ use vortex_error::{VortexResult, vortex_err};
 use crate::budget::SegmentBudget;
 use crate::io::Priority;
 use crate::io::scheduler::{IoScheduler, Settlement};
-use crate::io::scope::{FetchAdmission, IoScope};
-use crate::io::session::{IoSession, SessionId};
+use crate::io::scope::{FetchAdmission, IoScope, ScopeId};
+use crate::io::session::{IoSession, SessionRoute};
 use crate::sync::{Callbacks, WaitQueue, WaitRegistration, Waiter};
 
 use super::unclaimed::Claim;
@@ -29,9 +28,8 @@ pub struct FormatBatch<'scope> {
 struct Replay<'scope> {
     scope: &'scope IoScope,
     budget: &'scope SegmentBudget,
-    epoch: u64,
-    session: SessionId,
-    fetches: Arc<AtomicUsize>,
+    generation: ScopeId,
+    route: SessionRoute,
     wait: Option<Arc<InputWait>>,
     bridge: Option<WaitRegistration>,
 }
@@ -92,9 +90,8 @@ impl<'scope> FormatBatch<'scope> {
                 let mut replay = Box::new(Replay {
                     scope,
                     budget,
-                    epoch: scope.epoch(),
-                    session: session.id(),
-                    fetches: session.flushed_fetches_counter(),
+                    generation: scope.generation(),
+                    route: session.route.clone(),
                     wait: None,
                     bridge: None,
                 });
@@ -103,7 +100,7 @@ impl<'scope> FormatBatch<'scope> {
             });
         scope
             .scheduler()
-            .flush(session, scope, replay.as_ref().map(|r| r.epoch));
+            .flush(session, scope, replay.as_ref().map(|r| r.generation));
         Self { batch, replay }
     }
 
@@ -126,7 +123,7 @@ impl<'scope> FormatBatch<'scope> {
         let _turn = replay.budget.consumer_turn();
         replay.disarm();
         let mut submits = Vec::new();
-        match self.batch.claim_into(replay.session, &mut submits) {
+        match self.batch.claim_into(replay.route.id, &mut submits) {
             Err(err) => ReadBatchStep::Ready(Err(Arc::new(err))),
             Ok(Claim::Ready(entries, _)) => ReadBatchStep::Ready(Ok(entries)),
             Ok(Claim::Restaged { batch, .. }) => {
@@ -134,9 +131,8 @@ impl<'scope> FormatBatch<'scope> {
                 let waiter = replay.arm(&self.batch);
                 replay.scheduler().publish(
                     replay.scope,
-                    Some(replay.epoch),
-                    replay.session,
-                    &replay.fetches,
+                    replay.generation,
+                    &replay.route,
                     &mut submits,
                     Settlement::default(),
                 );

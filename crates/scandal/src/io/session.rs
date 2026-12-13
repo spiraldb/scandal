@@ -26,7 +26,7 @@ pub(super) enum CompletionSink {
 /// batch or hint is a weak producer until publication under the stripe lock.
 #[derive(Debug)]
 pub(crate) enum Destination {
-    Session(Arc<SessionInbox>, IoRequestId),
+    Session(IoRequestId),
     Batch(BatchSink, BatchSlotId),
     Ahead(InterestSink),
 }
@@ -40,9 +40,9 @@ impl Destination {
         }
     }
 
-    pub(super) fn into_sink(self) -> CompletionSink {
+    pub(super) fn into_sink(self, route: &SessionRoute) -> CompletionSink {
         match self {
-            Self::Session(inbox, id) => CompletionSink::Inbox(inbox, id),
+            Self::Session(id) => CompletionSink::Inbox(Arc::clone(&route.inbox), id),
             Self::Batch(batch, slot) => CompletionSink::Batch { batch, slot },
             Self::Ahead(_) => unreachable!("a hint has no completion"),
         }
@@ -105,6 +105,15 @@ impl SessionInbox {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionId(pub u64);
 
+/// A batch can publish a replacement on its original route without
+/// borrowing the session's staging buffers or owning its inbox lifetime.
+#[derive(Clone)]
+pub(super) struct SessionRoute {
+    pub(super) id: SessionId,
+    pub(super) inbox: Arc<SessionInbox>,
+    pub(super) flushed_fetches: Arc<AtomicUsize>,
+}
+
 /// Worker-local swap-buffer I/O session (`DESIGN.md` §4.1, `PR #12594`).
 ///
 /// Stages `submits` and `releases` locally with zero atomic/mutex overhead per request, then
@@ -112,10 +121,9 @@ pub struct SessionId(pub u64);
 /// capacities are recycled across morsels (~0 steady-state allocations!).
 pub struct IoSession {
     pub(super) scheduler: Weak<IoScheduler>,
-    id: SessionId,
+    pub(super) route: SessionRoute,
     scope_id: ScopeId,
     next_req_seq: u64,
-    pub(crate) inbox: Arc<SessionInbox>,
     // Only inbox requests belong to this session. A batch can be moved
     // to another worker without transferring the producing session.
     direct: FxHashMap<IoRequestId, (ReadTarget, MemoryPlacement)>,
@@ -123,7 +131,6 @@ pub struct IoSession {
     pub(super) flushing: Vec<(IoRequest, Destination)>,
     pub(crate) releases: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) releasing: Vec<(ReadTarget, MemoryPlacement)>,
-    pub(crate) flushed_fetches: Arc<AtomicUsize>,
     pub(super) active_sessions: Arc<AtomicUsize>,
 }
 
@@ -137,9 +144,13 @@ impl Drop for IoSession {
         let mut settlement = Settlement::default();
         if !self.direct.is_empty() {
             if let Some(io) = &io {
-                io.withdraw_inbox(&self.inbox, self.direct.values().copied(), &mut settlement);
+                io.withdraw_inbox(
+                    &self.route.inbox,
+                    self.direct.values().copied(),
+                    &mut settlement,
+                );
             }
-            self.inbox.close(&mut settlement);
+            self.route.inbox.close(&mut settlement);
         }
         // Published slots follow the consumer. Only this session can settle
         // batches that never made it to a flush.
@@ -149,7 +160,7 @@ impl Drop for IoSession {
                 let error = cancelled
                     .get_or_insert_with(|| Arc::new(vortex_err!("unpublished batch cancelled")));
                 settlement.queue(
-                    self.id,
+                    self.route.id,
                     CompletionSink::Batch { batch, slot },
                     Err(Arc::clone(error)),
                 );
@@ -162,7 +173,7 @@ impl Drop for IoSession {
 impl fmt::Debug for IoSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IoSession")
-            .field("id", &self.id)
+            .field("id", &self.route.id)
             .field("scope_id", &self.scope_id)
             .field("staged_submits", &self.submits.len())
             .field("staged_releases", &self.releases.len())
@@ -180,30 +191,32 @@ impl IoSession {
         active_sessions.fetch_add(1, Ordering::AcqRel);
         Self {
             scheduler,
-            id,
+            route: SessionRoute {
+                id,
+                inbox: Arc::new(SessionInbox::new()),
+                flushed_fetches: Arc::new(AtomicUsize::new(0)),
+            },
             scope_id,
             next_req_seq: 1,
-            inbox: Arc::new(SessionInbox::new()),
             direct: FxHashMap::default(),
             submits: Vec::with_capacity(32),
             flushing: Vec::with_capacity(32),
             releases: Vec::with_capacity(32),
             releasing: Vec::with_capacity(32),
-            flushed_fetches: Arc::new(AtomicUsize::new(0)),
             active_sessions,
         }
     }
 
     #[inline]
     pub(crate) fn flushed_fetches_counter(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.flushed_fetches)
+        Arc::clone(&self.route.flushed_fetches)
     }
 
     /// Unique identifier of this session.
     #[inline]
     #[must_use]
     pub const fn id(&self) -> SessionId {
-        self.id
+        self.route.id
     }
 
     /// Owning `ScopeId` for RAII interest cleanup.
@@ -246,10 +259,7 @@ impl IoSession {
         if intent.delivers_completion() {
             self.direct.insert(request_id, (target, placement));
         }
-        self.submits.push((
-            req,
-            Destination::Session(Arc::clone(&self.inbox), request_id),
-        ));
+        self.submits.push((req, Destination::Session(request_id)));
         request_id
     }
 
@@ -272,7 +282,7 @@ impl IoSession {
     pub fn poll_completions(&mut self, out: &mut Vec<Completion>) -> usize {
         let before = out.len();
         {
-            let mut arrived = self.inbox.arrived.lock();
+            let mut arrived = self.route.inbox.arrived.lock();
             if let Some(arrived) = arrived.as_mut() {
                 out.append(arrived);
             }

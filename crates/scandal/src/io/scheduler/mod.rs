@@ -587,7 +587,7 @@ impl IoScheduler {
         true
     }
 
-    fn allocate_owner(&self) -> u64 {
+    pub(super) fn allocate_owner(&self) -> u64 {
         // Zero marks exhaustion. Never recycle a live scope or inbox.
         let id = self
             .next_owner_id

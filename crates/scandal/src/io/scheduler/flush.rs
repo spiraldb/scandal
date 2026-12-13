@@ -3,13 +3,13 @@
 use crate::sync::Callbacks;
 use std::mem;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use smallvec::SmallVec;
 use vortex_error::vortex_err;
 
-use crate::io::scope::{FetchAdmission, IoScope};
-use crate::io::session::{Destination, IoSession, SessionId};
+use crate::io::scope::{FetchAdmission, IoScope, ScopeId};
+use crate::io::session::{Destination, IoSession, SessionRoute};
 use crate::io::types::{ByteRead, IoIntent, IoRequest, MemoryPlacement, Priority};
 
 use super::demand::{
@@ -28,7 +28,7 @@ impl IoScheduler {
         &self,
         session: &mut IoSession,
         scope: &IoScope,
-        epoch: Option<u64>,
+        generation: Option<ScopeId>,
     ) {
         assert!(
             session.scope_id() == scope.id()
@@ -45,7 +45,7 @@ impl IoScheduler {
         mem::swap(&mut session.submits, &mut session.flushing);
         mem::swap(&mut session.releases, &mut session.releasing);
 
-        let scope_id = session.scope_id();
+        let scope_id = generation.unwrap_or_else(|| scope.generation());
 
         let mut settlement = Settlement::default();
         self.withdraw_targets(
@@ -59,9 +59,8 @@ impl IoScheduler {
 
         self.publish(
             scope,
-            epoch,
-            session.id(),
-            &session.flushed_fetches,
+            scope_id,
+            &session.route,
             &mut session.flushing,
             settlement,
         );
@@ -72,13 +71,12 @@ impl IoScheduler {
     pub(in crate::io) fn publish(
         &self,
         scope: &IoScope,
-        epoch: Option<u64>,
-        session_id: SessionId,
-        counter: &AtomicUsize,
+        scope_id: ScopeId,
+        route: &SessionRoute,
         submits: &mut Vec<(IoRequest, Destination)>,
         mut settlement: Settlement,
     ) {
-        let scope_id = scope.id();
+        let session_id = route.id;
         let optional = scope.admission != FetchAdmission::Normal;
         // Batch consecutive submissions to the same stripe.
         if !submits.is_empty() {
@@ -120,7 +118,7 @@ impl IoScheduler {
                         let req = first;
                         (req.target.read.resolve_suffix(object_len), req.placement())
                     });
-                    scope.record_touched(obj_id, key, epoch)
+                    scope.record_touched(obj_id, key, scope_id)
                 }) else {
                     let error = Arc::new(if registered {
                         vortex_err!("I/O scope {:?} cancelled", scope_id)
@@ -130,7 +128,8 @@ impl IoScheduler {
                     for (req, destination) in run {
                         if req.intent.delivers_completion() && destination.live() {
                             fetch_cnt += 1;
-                            immediate_hits.push((destination.into_sink(), Err(Arc::clone(&error))));
+                            immediate_hits
+                                .push((destination.into_sink(route), Err(Arc::clone(&error))));
                         }
                     }
                     continue;
@@ -219,7 +218,7 @@ impl IoScheduler {
                         };
                         let refused = |destination: Destination| {
                             (
-                                destination.into_sink(),
+                                destination.into_sink(route),
                                 Err(Arc::new(vortex_err!("optional I/O declined"))),
                             )
                         };
@@ -282,16 +281,17 @@ impl IoScheduler {
                                             entry.retainers.retain(|r| !r.consumed_by(scope_id));
                                         }
                                         immediate_hits.push((
-                                            destination.into_sink(),
+                                            destination.into_sink(route),
                                             Ok((buf_clone, req_align, None)),
                                         ));
                                     }
                                 }
                                 EntryState::InFlight => {
                                     if let Some(priority) = fetch_priority {
-                                        entry
-                                            .fetches
-                                            .push(subscriber(priority, destination.into_sink()));
+                                        entry.fetches.push(subscriber(
+                                            priority,
+                                            destination.into_sink(route),
+                                        ));
                                     }
                                 }
                                 EntryState::Wanted { seed_key } => {
@@ -300,9 +300,10 @@ impl IoScheduler {
                                         // even though this exact ticket is queued.
                                         dispatch_changed |=
                                             may_seed && priority != Priority::Prefetch;
-                                        entry
-                                            .fetches
-                                            .push(subscriber(priority, destination.into_sink()));
+                                        entry.fetches.push(subscriber(
+                                            priority,
+                                            destination.into_sink(route),
+                                        ));
                                     }
 
                                     if let Some(new_prio) = seed_priority.filter(|_| may_seed) {
@@ -333,7 +334,7 @@ impl IoScheduler {
                                 let buffer = &slab.buffer;
                                 if req.intent.delivers_completion() {
                                     immediate_hits.push((
-                                        destination.into_sink(),
+                                        destination.into_sink(route),
                                         Ok((buffer.clone(), req_align, Some(range))),
                                     ));
                                 }
@@ -357,7 +358,7 @@ impl IoScheduler {
                                 shared_scopes.push(scope_id);
                             }
                             if let Some(priority) = fetch_priority {
-                                fetches.push(subscriber(priority, destination.into_sink()));
+                                fetches.push(subscriber(priority, destination.into_sink(route)));
                             } else {
                                 retainers.push(hint);
                             }
@@ -388,7 +389,9 @@ impl IoScheduler {
             }
 
             if fetch_cnt != 0 {
-                counter.fetch_add(fetch_cnt, Ordering::Release);
+                route
+                    .flushed_fetches
+                    .fetch_add(fetch_cnt, Ordering::Release);
             }
 
             for (sink, res) in immediate_hits {
