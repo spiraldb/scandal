@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::budget::SegmentPermit;
+use crate::budget::segment_budget::{Publication, guard_host};
 use crate::io::object::{ObjectId, ObjectIdentity};
+use crate::io::types::ReadResult;
+use vortex_array::buffer::BufferHandle;
 
 use super::{IoScheduler, ObjectShard};
 
@@ -120,7 +123,7 @@ pub(super) struct Acknowledging<'a> {
     scheduler: &'a IoScheduler,
     live: Option<&'a Arc<ObjectShard>>,
     slots: Arc<ReadSlots>,
-    pub(super) charge: ReadCharge,
+    charge: ReadCharge,
 }
 
 impl ReadReservation {
@@ -134,6 +137,27 @@ impl ReadReservation {
             live,
             slots: self.slots,
             charge: self.charge,
+        }
+    }
+}
+
+impl Acknowledging<'_> {
+    /// Move the grant to the original allocation. A cached device
+    /// result acquires its own permit after releasing the transport's.
+    pub(super) fn publish(&mut self, read: &mut ReadResult, retain: bool) -> Option<Publication> {
+        let Some(bytes) = read.bytes.as_host_opt() else {
+            if retain {
+                drop(self.charge.permit.take());
+            }
+            return None;
+        };
+        if let Some(permit) = self.charge.permit.take_if(|_| !bytes.is_empty()) {
+            let (buffer, pin) = permit.publish(bytes.clone());
+            read.bytes = BufferHandle::new_host(buffer);
+            Some(pin)
+        } else {
+            read.bytes = BufferHandle::new_host(guard_host(bytes.clone()));
+            None
         }
     }
 }

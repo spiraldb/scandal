@@ -188,7 +188,7 @@ fn discovery_never_retains_unreachable_or_short_suffix_bytes() {
         );
         assert_eq!(
             matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))),
-            len == 64
+            len == 64 && placement.is_host()
         );
         assert_eq!(io.admission().retained_bytes, cache);
         assert_eq!(budget.device_cached_bytes(device), 0);

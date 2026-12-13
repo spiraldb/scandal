@@ -30,6 +30,7 @@
 use std::any::Any;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
@@ -67,6 +68,7 @@ use scandal::scan::{OrderMode, Progress, Scan};
 
 #[derive(Clone, Debug)]
 struct MockDeviceBuffer {
+    fail_len: bool,
     device: DeviceId,
     backing: Arc<[u8]>,
     offset: usize,
@@ -84,6 +86,7 @@ impl MockDeviceBuffer {
     ) -> Arc<Self> {
         let len = bytes.len();
         Arc::new(Self {
+            fail_len: false,
             device,
             backing: Arc::from(bytes),
             offset: 0,
@@ -119,6 +122,7 @@ impl DeviceBuffer for MockDeviceBuffer {
     }
 
     fn len(&self) -> usize {
+        assert!(!self.fail_len, "injected device measurement failure");
         self.len
     }
 
@@ -152,6 +156,7 @@ impl DeviceBuffer for MockDeviceBuffer {
         };
         let align = Alignment::try_from(effective).unwrap_or_else(|_| Alignment::of::<u8>());
         Arc::new(Self {
+            fail_len: false,
             device: self.device,
             backing: Arc::clone(&self.backing),
             offset: sub_offset,
@@ -540,6 +545,106 @@ mod vortex_io_mocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_is_conserved_across_reversed_completion_and_consumer_drop() {
+        let devices = [DeviceId(0), DeviceId(1 << 22), DeviceId(u32::MAX)];
+        let budget = SegmentBudget::new(1024);
+        for &id in &devices {
+            budget.set_device_limit(id, 32);
+        }
+        let io = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
+        let object = io.register(ObjectSpec::new(
+            ObjectIdentity::named("placement"),
+            8,
+            None,
+            Some(32),
+        ));
+        let target = ReadTarget::new(object, ByteRead::range(0, 32));
+        let scope = io.scope();
+        for &id in &devices {
+            let mut session = scope.session();
+            let placement = MemoryPlacement::Device(id);
+            let _ = session.submit_placed(target, IoIntent::Fetch(Priority::Demand), placement);
+            let mut b = ReadBatchBuilder::default();
+            b.add_fetch_placed(target, placement);
+            let batch = scope.submit_batch(&mut session, b, Priority::Demand);
+            drop(session);
+            assert_eq!(io.admission().queued_reads, 1);
+            drop(batch);
+            assert_eq!(io.admission().queued_reads, 0);
+            assert!(!io.has_pending_io());
+        }
+        let mut b = ReadBatchBuilder::default();
+        for id in devices {
+            b.add_fetch_placed(target, MemoryPlacement::Device(id));
+        }
+        let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+        let mut reads = Vec::new();
+        assert_eq!(io.take_reads(3, &mut reads), 3);
+        for id in devices {
+            assert_eq!(budget.device_in_use_bytes(id), 32);
+        }
+        for read in reads.into_iter().rev() {
+            let id = read.placement.device_id().expect("device");
+            let value = devices.iter().position(|&d| d == id).unwrap() as u8;
+            io.complete(
+                read.id,
+                Ok(ReadResult::new(
+                    BufferHandle::new_device(MockDeviceBuffer::new(
+                        id,
+                        vec![value; 32],
+                        Alignment::new(1),
+                        Arc::default(),
+                    )),
+                    None,
+                )),
+            );
+            assert_eq!(budget.device_in_use_bytes(id), 0);
+        }
+        let ReadBatchStep::Ready(Ok(entries)) = batch.poll() else {
+            panic!("device slots failed")
+        };
+        assert_eq!(entries.len(), devices.len());
+        for (index, buffer) in entries.into_iter().enumerate() {
+            let value = buffer
+                .as_device_opt()
+                .and_then(|d| d.as_any().downcast_ref::<MockDeviceBuffer>())
+                .unwrap();
+            assert_eq!(value.device, devices[index]);
+            assert_eq!(value.device_bytes(), &[index as u8; 32]);
+        }
+        assert!(!io.has_pending_io());
+    }
+
+    #[test]
+    fn device_measurement_panic_closes_the_issued_batch_before_unwind() {
+        let device = DeviceId(4);
+        let budget = SegmentBudget::new(8).with_device_limit(device, 8);
+        let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget.clone())));
+        let scope = io.scope();
+        let object = io.register(ObjectSpec::nvme("length", Some(8)));
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch_placed(
+            ReadTarget::new(object, ByteRead::range(0, 8)),
+            MemoryPlacement::Device(device),
+        );
+        let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+        let waiter = batch.waiter().unwrap();
+        let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+        let mut device_buffer =
+            MockDeviceBuffer::new(device, vec![7; 8], Alignment::new(1), Arc::default());
+        Arc::get_mut(&mut device_buffer).unwrap().fail_len = true;
+        let read = ReadResult::new(BufferHandle::new_device(device_buffer), None);
+        assert!(catch_unwind(AssertUnwindSafe(|| ack.complete(Ok(read)))).is_err());
+        assert!(waiter.has_advanced());
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+        assert_eq!(budget.device_in_use_bytes(device), 0);
+        assert!(!io.has_pending_io());
+    }
 
     #[derive(Debug, Default)]
     struct OneHostSlot(AtomicUsize);

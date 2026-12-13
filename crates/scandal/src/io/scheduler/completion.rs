@@ -87,7 +87,7 @@ impl IoScheduler {
     fn complete_retired(&self, id: PhysicalReadId, result: SharedVortexResult<ReadResult>) {
         let reservation = self.retired_reads.lock().remove(&id);
         let _ack = reservation.map(|r| r.acknowledge(self, None));
-        drop(result);
+        let _ = Callbacks::invoke(|| drop(result));
     }
 
     // Only the current generation can have dispatchable seeds. A release
@@ -140,35 +140,60 @@ impl IoScheduler {
         };
 
         let stripe = &shard.sub_shards[sub_idx];
-        let len = result.as_ref().map_or(0, |read| read.bytes.len());
+        // Measuring a device buffer invokes host code.
+        let measured = result
+            .as_ref()
+            .map_or(Some(0), |read| Callbacks::invoke(|| read.bytes.len()));
+        let len = measured.unwrap_or_default();
         let device_result = result.as_ref().ok().map(|read| read.bytes.is_on_device());
-        let (group, interest, conflict, short_suffix, mismatch) = {
+        let (group, interest, conflict, invalid) = {
             let mut demand = stripe.demand.lock();
             let Some(group) = demand.in_flight.remove(&read_seq) else {
-                if demand.retired {
-                    drop(demand);
-                    self.complete_retired(id, result);
-                }
+                drop(demand);
+                self.complete_retired(id, result);
                 return;
             };
             let mismatch = device_result == Some(group.placement.is_host());
-            let conflict = result
-                .as_ref()
-                .ok()
-                .filter(|_| !mismatch)
-                .and_then(|r| r.object_len)
-                .is_some_and(|len| !shard.accept_length(len));
+            // An invalid response cannot establish a file extent.
+            let supplied = result.as_ref().ok().and_then(|r| r.object_len);
+            let short_suffix = |extent: Option<u64>| {
+                matches!(group.physical_read, ByteRead::Suffix { .. })
+                    && extent.is_some_and(|total| {
+                        (len as u64) < total.min(group.physical_read.len() as u64)
+                    })
+            };
+            let mut conflict = false;
+            let invalid = if measured.is_none() {
+                Some(vortex_err!("device measurement failed"))
+            } else if mismatch {
+                Some(vortex_err!(
+                    "host returned a buffer on the wrong memory placement"
+                ))
+            } else if len > group.physical_read.len() {
+                Some(vortex_err!("read returned more than its admitted range"))
+            } else if short_suffix(supplied) {
+                Some(vortex_err!(
+                    "short suffix for registered object {:?}",
+                    object_id
+                ))
+            } else if supplied.is_some_and(|size| !shard.accept_length(size)) {
+                conflict = true;
+                Some(vortex_err!(
+                    "conflicting length for registered object {:?}",
+                    object_id
+                ))
+            } else {
+                None
+            };
             let extent = shard.object_len();
-            let short_suffix = matches!(group.physical_read, ByteRead::Suffix { .. })
-                && extent.is_some_and(|total| {
-                    (len as u64) < total.min(group.physical_read.len() as u64)
-                });
+            let invalid = invalid.or_else(|| {
+                short_suffix(extent)
+                    .then(|| vortex_err!("short suffix for registered object {:?}", object_id))
+            });
             let interest = result.as_ref().ok().and_then(|_| {
                 // A short range can fail a required member. No cache transaction
                 // may refund the grant before settlement of such failures.
-                if mismatch
-                    || conflict
-                    || short_suffix
+                if invalid.is_some()
                     || (matches!(group.physical_read, ByteRead::Range { .. })
                         && len < group.physical_read.len())
                 {
@@ -184,53 +209,23 @@ impl IoScheduler {
                 // identity even if a sibling publishes a length concurrently.
                 Interest::snapshot(&group, &demand, len, extent)
             });
-            (group, interest, conflict, short_suffix, mismatch)
+            (group, interest, conflict, invalid)
         };
         let mut ack = group.reservation.acknowledge(self, Some(&shard));
-        let mut result = result.and_then(|read| {
-            if mismatch && self.budget().is_some_and(|b| b.accountant().is_some()) {
-                Err(Arc::new(vortex_err!(
-                    "host returned a buffer on the wrong memory placement"
-                )))
-            } else if len > group.physical_read.len() {
-                Err(Arc::new(vortex_err!(
-                    "read returned more than its admitted range"
-                )))
-            } else if conflict {
-                Err(Arc::new(vortex_err!(
-                    "conflicting length for registered object {:?}",
-                    object_id
-                )))
-            } else if short_suffix {
-                Err(Arc::new(vortex_err!(
-                    "short suffix for registered object {:?}",
-                    object_id
-                )))
-            } else {
-                Ok(read)
+        // A rejected payload can re-enter the driver from its destructor.
+        // Keep it until the failed sinks and siblings have been retired.
+        let mut rejected = None;
+        let mut result = match (result, invalid) {
+            (Ok(read), Some(error)) => {
+                rejected = Some(read);
+                Err(Arc::new(error))
             }
-        });
-
-        // A synchronous budget callback may unregister, withdraw, or join.
-        // Keep every member visible as InFlight until we take the sinks below.
-        // A metered host read changes owners without releasing and buying
-        // the same credit again. Even a short suffix retains the full grant.
-        let publication = if let Ok(read) = &mut result
-            && let Some(bytes) = read.bytes.as_host_opt()
-            && !bytes.is_empty()
-            && let Some(permit) = ack.charge.permit.take_if(|p| p.placement().is_host())
-        {
-            let (buffer, publication) = permit.publish(bytes.clone());
-            read.bytes = BufferHandle::new_host(buffer);
-            Some(publication)
-        } else {
-            None
+            (result, _) => result,
         };
-        // Device retention still has a distinct cache grant. Return the
-        // device transfer permit first, preserving its existing contract.
-        if !group.placement.is_host() && interest.is_some() && result.is_ok() {
-            drop(ack.charge.permit.take());
-        }
+        let publication = result
+            .as_mut()
+            .ok()
+            .and_then(|read| ack.publish(read, interest.is_some()));
         let mut retention = match (interest, &result) {
             (Some(interest), Ok(read)) => Some(interest.acquire(
                 self,
@@ -247,6 +242,7 @@ impl IoScheduler {
             if demand.retired {
                 drop(demand);
                 drop(retention);
+                let _ = Callbacks::invoke(|| drop((rejected, result)));
                 return;
             }
             let had_cache = demand.has_host_cache();
@@ -305,6 +301,7 @@ impl IoScheduler {
         }
         let settlement = deliveries.settle(self, group.physical_read, result);
         drop(retention);
+        let _ = Callbacks::invoke(|| drop(rejected));
         drop(ack);
         // A synchronous wake can immediately consume the final alias.
         // Bridge the transition with runnable interest, so no producer

@@ -20,6 +20,7 @@ mod backing;
 mod pool;
 
 use backing::HostPool;
+pub(crate) use backing::{Publication, guard_host};
 
 use pool::{Claim, Pool};
 

@@ -76,7 +76,8 @@ impl Drop for Backing {
             super::ConsumerTurn(inner)
         });
         let _credit = self.credit.take();
-        drop(std::mem::take(&mut self.bytes));
+        let bytes = std::mem::take(&mut self.bytes);
+        let _ = Callbacks::invoke(|| drop(bytes));
     }
 }
 
@@ -84,6 +85,19 @@ impl AsRef<[u8]> for Backing {
     fn as_ref(&self) -> &[u8] {
         self.bytes.as_slice()
     }
+}
+
+/// Foreign allocations can also arrive on unmetered reads. Route the
+/// last destructor through the same callback boundary as a paid owner.
+pub(crate) fn guard_host(bytes: ByteBuffer) -> ByteBuffer {
+    let alignment = bytes.alignment();
+    ByteBuffer::from_bytes_aligned(
+        Bytes::from_owner(Backing {
+            bytes,
+            credit: None,
+        }),
+        alignment,
+    )
 }
 
 impl Backing {
