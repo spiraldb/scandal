@@ -13,11 +13,11 @@ use crate::io::scope::{FetchAdmission, IoScope};
 use crate::io::session::{CompletionSink, Destination, IoSession};
 use crate::io::types::{ByteRead, IoIntent, MemoryPlacement, Priority};
 
-use super::IoScheduler;
 use super::demand::{
-    CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter,
-    Hint, ImmediateHit, Retainer,
+    CoalescedSlab, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter, Hint, ImmediateHit,
+    Retainer,
 };
+use super::{IoScheduler, Settlement};
 
 impl IoScheduler {
     /// Flushes staged submits and releases from `session` into per-object shards using swap-buffers.
@@ -41,13 +41,15 @@ impl IoScheduler {
         let scope_id = session.scope_id();
         let session_id = session.id();
         let optional = scope.admission != FetchAdmission::Normal;
-        let mut withdrawn = Vec::new();
-        let (released, orphaned) =
-            self.withdraw_targets(session.releasing.drain(..), Some(scope_id), |entry| {
-                entry.remove_scope(scope_id, &mut withdrawn)
-            });
-        self.cancel_withdrawn(withdrawn);
-        let mut newly_formable = released && self.may_have_waiting_demand(0);
+        let mut settlement = Settlement::default();
+        self.withdraw_targets(
+            session.releasing.drain(..),
+            Some(scope_id),
+            &mut settlement,
+            |entry, cancelled| entry.remove_scope(scope_id, cancelled),
+        );
+        // Old releases close staged siblings before this flush can publish them.
+        settlement.drain();
 
         // Batch consecutive submissions to the same stripe.
         if !session.flushing.is_empty() {
@@ -86,7 +88,6 @@ impl IoScheduler {
                 }
                 let run_end = idx;
 
-                let mut deferred = DeferredCacheDrops::default();
                 // The slot guard can outlive unregistration. Either the drain will see
                 // our fetches under this lock, or we must reject them here.
                 let live = shard_opt.and_then(|shard| {
@@ -157,6 +158,7 @@ impl IoScheduler {
                         let req_align = norm_read.alignment();
                         let d_key: DemandKey = (norm_read, placement);
                         let hint = Retainer {
+                            alignment: req_align,
                             scope: scope_id,
                             hint: match batch_opt {
                                 Destination::Ahead(read) => read.hint(req.intent),
@@ -219,17 +221,6 @@ impl IoScheduler {
                             {
                                 continue;
                             }
-                            if may_seed && req_align > entry.alignment {
-                                entry.alignment = req_align;
-                                if has_coalesce
-                                    && let ByteRead::Range { offset, len, .. } = norm_read
-                                    && let Some(alignment) =
-                                        wanted_ranges.get_mut(&(placement, offset, len))
-                                {
-                                    *alignment = entry.alignment;
-                                }
-                            }
-
                             if req.scope_retain()
                                 && (!req.intent.delivers_completion()
                                     || matches!(entry.state, EntryState::Held { .. }))
@@ -256,7 +247,7 @@ impl IoScheduler {
                                                     .0
                                                     .fetch_sub(buf_clone.len(), Ordering::Relaxed);
                                             }
-                                            deferred.entry(entries.remove(&d_key));
+                                            settlement.deferred.entry(entries.remove(&d_key));
                                         } else {
                                             entry.retainers.retain(|r| !r.consumed_by(scope_id));
                                         }
@@ -351,13 +342,12 @@ impl IoScheduler {
                             }
 
                             if has_coalesce && let ByteRead::Range { offset, len, .. } = norm_read {
-                                wanted_ranges.insert((placement, offset, len), req_align);
+                                wanted_ranges.insert((placement, offset, len));
                             }
 
                             entries.insert(
                                 d_key,
                                 DemandEntry {
-                                    alignment: req_align,
                                     state: EntryState::Wanted { seed_key },
                                     fetches,
                                     retainers,
@@ -376,7 +366,7 @@ impl IoScheduler {
 
                 if shard_has_seeds {
                     self.enqueue_formable(shard, sub_idx);
-                    newly_formable = true;
+                    settlement.driver_changed = true;
                 }
             }
 
@@ -388,14 +378,14 @@ impl IoScheduler {
                 // releasing the shard lock.
                 let res =
                     res.and_then(|(buffer, alignment)| Self::aligned_handle(buffer, alignment));
-                session.deliver_immediate(req_id, batch_slot, res);
+                let sink = match batch_slot {
+                    Some((batch, slot)) => CompletionSink::Batch { batch, slot },
+                    None => CompletionSink::Inbox(Arc::clone(&session.inbox)),
+                };
+                settlement.queue(session_id, req_id, sink, res);
             }
         }
 
-        if orphaned {
-            self.notify_orphaned();
-        } else if newly_formable {
-            self.notify_driver();
-        }
+        settlement.finish(Some(self));
     }
 }

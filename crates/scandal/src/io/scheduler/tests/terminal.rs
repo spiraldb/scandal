@@ -30,7 +30,7 @@ impl Wake for CheckClosed {
 
 #[test]
 fn cancellation_and_read_error_close_the_wave_before_callbacks() {
-    for event in ["scope", "release", "transport", "budget"] {
+    for event in ["scope", "release", "transport", "budget", "short"] {
         let budget = SegmentBudget::new(1024);
         let io = Arc::new(IoScheduler::new(IoLimits::new(64, 1), Some(budget.clone())));
         let scope = io.scope();
@@ -43,7 +43,7 @@ fn cancellation_and_read_error_close_the_wave_before_callbacks() {
             )
         };
         let first = target("first");
-        b.add_fetch(first);
+        b.add_fetch_retained(first, event == "short");
         b.add_fetch(target("second"));
         let batch = scope.submit_batch(&mut session, b, Priority::Demand);
         let mut reads = Vec::new();
@@ -52,7 +52,7 @@ fn cancellation_and_read_error_close_the_wave_before_callbacks() {
             "release" => io.driver_waiter(),
             _ => {
                 assert_eq!(io.take_reads(1, &mut reads), 1);
-                if event == "budget" {
+                if matches!(event, "budget" | "short") {
                     budget.waiter()
                 } else {
                     io.driver_waiter()
@@ -72,6 +72,13 @@ fn cancellation_and_read_error_close_the_wave_before_callbacks() {
                 session.release(first);
                 scope.flush(&mut session);
             }
+            "short" => io.complete(
+                reads[0].id,
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::full(1, 16)),
+                    None,
+                )),
+            ),
             _ => io.complete(reads[0].id, Err(Arc::new(vortex_err!("read failed")))),
         }
         assert!(wake.woke.load(Ordering::Acquire), "{event}");
@@ -264,4 +271,95 @@ fn retry_needs_a_sponsor_but_issued_bytes_survive_its_departure() {
             check(0, 0);
         }
     }
+}
+
+/// The first failed subscriber must never wake a driver into dispatching
+/// the second subscriber's sibling, including across cancellation scopes.
+#[test]
+fn shared_failure_and_group_cancellation_retire_all_consumers_before_wake() {
+    for cancel_group in [true, false] {
+        let io = Arc::new(IoScheduler::new(IoLimits::new(128, 3), None));
+        let root = io.scope().with_cancellation_group();
+        let child = root.child().child();
+        let page = |name| {
+            ReadTarget::new(
+                io.register(ObjectSpec::nvme(name, Some(32))),
+                ByteRead::range(0, 32),
+            )
+        };
+        let shared = page("shared");
+        let submit = |scope: &crate::io::IoScope, other| {
+            let mut b = ReadBatchBuilder::default();
+            b.add_fetch(shared);
+            b.add_fetch(page(other));
+            scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+        };
+        let first = submit(&root, "first");
+        let second = submit(&child, "second");
+        let mut reads = Vec::new();
+        let waiter = if cancel_group {
+            first.waiter().expect("pending")
+        } else {
+            assert_eq!(io.take_reads(1, &mut reads), 1);
+            assert_eq!(reads[0].object, shared.object);
+            io.driver_waiter()
+        };
+        let wake = Arc::new(CheckClosed {
+            scheduler: io.clone(),
+            woke: AtomicBool::new(false),
+        });
+        let _subscription = waiter
+            .register_scoped(Waker::from(wake.clone()))
+            .expect("park");
+        if cancel_group {
+            root.cancel_group();
+        } else {
+            io.complete(reads[0].id, Err(Arc::new(vortex_err!("shared failure"))));
+        }
+        assert!(wake.woke.load(Ordering::Acquire));
+        for batch in [first, second] {
+            assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+        }
+        assert_eq!(io.in_flight_bytes(), 0);
+    }
+}
+
+#[test]
+fn declined_seed_cannot_dispatch_its_sibling_during_the_same_drain() {
+    let budget = SegmentBudget::new(1024);
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(budget.clone()),
+    ));
+    let scope = io.scope().speculative_child();
+    let target = |name, len| {
+        ReadTarget::new(
+            io.register(ObjectSpec::nvme(name, Some(64))),
+            ByteRead::range(0, len),
+        )
+    };
+    let mut b = ReadBatchBuilder::default();
+    b.add_fetch(target("oversized", 64));
+    b.add_fetch(target("sibling", 32));
+    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    // Both requests fit at publication. Before dispatch the remaining
+    // prefetch headroom falls to 48 bytes, enough for only the sibling.
+    let _pressure = budget.try_force_acquire(720).expect("concurrent use");
+    assert_eq!(budget.prefetch_headroom_bytes(), 48);
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(1, &mut reads), 0);
+    assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+    assert!(!io.has_live_io());
+    let mut b = ReadBatchBuilder::default();
+    b.add_fetch(target("independent", 32));
+    let peer = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    assert_eq!(io.take_reads(1, &mut reads), 1);
+    io.complete(
+        reads[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::full(1, 32)),
+            None,
+        )),
+    );
+    assert!(matches!(peer.poll(), ReadBatchStep::Ready(Ok(_))));
 }

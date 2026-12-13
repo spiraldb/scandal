@@ -58,7 +58,7 @@ fn parked_peers_do_not_outlive_their_wait() -> VortexResult<()> {
     };
     for _ in 0..32 {
         let mut peer = scan.worker();
-        let bridge = Arc::downgrade(&peer.wake_bridge);
+        let bridge = Arc::downgrade(&peer.wake_queue);
         let Step::Blocked(waiter) = peer.poll()? else {
             panic!("missing head")
         };

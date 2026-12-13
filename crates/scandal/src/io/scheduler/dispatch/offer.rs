@@ -75,7 +75,7 @@ impl ReadOffer {
         if limit.is_some_and(|free| read.len() > free) {
             return None;
         }
-        let alignment = demand.entries.get(&key)?.alignment;
+        let alignment = demand.entries.get(&key)?.alignment();
         let seed = Seed {
             key,
             priority,
@@ -225,8 +225,8 @@ impl ReadOffer {
                         // requeued this neighbor in isolation during funding.
                         && (self.members.len() == 1 || demand.can_coalesce(*key))
                         && (self.speculative_span || entry.has_required_seed())
-                        && entry.alignment <= self.read.alignment()
-                        && (key.1.is_host() || self.read.preserves_alignment(key.0.with_alignment(entry.alignment)))
+                        && entry.alignment() == key.0.alignment()
+                        && (key.1.is_host() || self.read.preserves_alignment(key.0))
                         && session.is_none_or(|id| if *key == self.seed.key {
                             entry.seeds_for(id)
                         } else {

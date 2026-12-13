@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Wake, Waker};
+use std::task::Waker;
 
 use parking_lot::{Mutex, RwLock};
 
@@ -41,21 +41,6 @@ pub(crate) enum StealableSlot {
     },
     #[doc(hidden)]
     BenchDummy { est_bytes: usize },
-}
-
-#[derive(Debug)]
-struct PoolWakeBridge {
-    queue: WaitQueue,
-}
-
-impl Wake for PoolWakeBridge {
-    fn wake(self: Arc<Self>) {
-        let _ = self.queue.notify_all();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let _ = self.queue.notify_all();
-    }
 }
 
 /// Snapshot of ready/pending counts and byte volumes inside a [`WorkerDeque`].
@@ -191,7 +176,7 @@ impl WorkerDeque {
                     pending, pool_wake, ..
                 }) => {
                     *pool_wake = pending.batch.waiter().and_then(|w| {
-                        w.register_scoped(Waker::from(Arc::clone(&self.pool.wake_bridge)))
+                        w.register_scoped(Waker::from(Arc::clone(&self.pool.wake_queue)))
                     });
                     pool_wake.is_none()
                 }
@@ -394,22 +379,17 @@ impl WorkerDeque {
 pub(crate) struct StealPool {
     deques: RwLock<Vec<Arc<WorkerDeque>>>,
     total_len: AtomicUsize,
-    wake_queue: WaitQueue,
-    wake_bridge: Arc<PoolWakeBridge>,
+    wake_queue: Arc<WaitQueue>,
 }
 
 impl StealPool {
     #[must_use]
     pub(crate) fn new() -> Arc<Self> {
-        let wake_queue = WaitQueue::new();
-        let wake_bridge = Arc::new(PoolWakeBridge {
-            queue: wake_queue.clone(),
-        });
+        let wake_queue = Arc::new(WaitQueue::new());
         Arc::new(Self {
             deques: RwLock::new(Vec::new()),
             total_len: AtomicUsize::new(0),
             wake_queue,
-            wake_bridge,
         })
     }
 

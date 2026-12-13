@@ -47,7 +47,7 @@ use scandal::io::ReadResult;
 use scandal::scan::DriveStep;
 use scandal::scan::InlineExecutor;
 use scandal::scan::Worker;
-use scandal::sync::{WaitQueue, WaitRegistration};
+use scandal::sync::WaitRegistration;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::buffer::BufferHandle;
@@ -320,7 +320,6 @@ struct Inner {
     reader: Arc<dyn ObjectReader>,
     registered_refs: Mutex<HashMap<ObjectId, usize>>,
     has_remote_objects: AtomicBool,
-    io_progress: WaitQueue,
 }
 
 /// RAII lease on an [`ObjectId`] registered with [`DuckDbIo`]'s [`IoScheduler`].
@@ -382,7 +381,6 @@ impl DuckDbIo {
             reader,
             registered_refs: Mutex::default(),
             has_remote_objects: AtomicBool::new(false),
-            io_progress: WaitQueue::new(),
         }))
     }
 
@@ -441,7 +439,7 @@ impl DuckDbIo {
                     let DriveStep::Blocked(waiter) = progress else {
                         continue;
                     };
-                    let progress_waiter = self.0.io_progress.waiter();
+                    let progress_waiter = self.0.scheduler.driver_waiter();
                     let budget_waiter = self.0.scheduler.budget().map(|b| b.waiter());
                     let subscribe = |waker: &Waker| {
                         let worker = waiter.register_scoped(waker.clone())?;
@@ -614,9 +612,6 @@ impl DuckDbIo {
             ))
         });
         self.0.scheduler.complete(read.id, result.map_err(Arc::new));
-        if self.0.io_progress.waiter_count() > 0 {
-            let _ = self.0.io_progress.notify_all();
-        }
     }
 }
 
@@ -665,7 +660,6 @@ impl Drop for DuckDbReadTask {
                     "DuckDB dropped the read's task before running it"
                 ))),
             );
-            let _ = self.io.0.io_progress.notify_all();
         }
     }
 }

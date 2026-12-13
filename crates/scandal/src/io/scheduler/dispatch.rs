@@ -11,7 +11,7 @@ use crate::io::types::{PhysicalRead, Priority};
 
 use self::offer::{Admission, ReadOffer};
 use super::demand::{Demand, DemandKey, EntryState};
-use super::{IoScheduler, completion::Fanout};
+use super::{IoScheduler, Settlement};
 
 mod offer;
 
@@ -58,7 +58,6 @@ impl IoScheduler {
         let _forming = FormingGuard(&self.forming_reads.0);
 
         let start_len = out.len();
-        let mut rejected = Fanout::default();
 
         // For session-scoped drains (`take_reads_for_session`), snapshot the formable shards
         // instead of popping them so a sibling worker's concurrent drain never observes a
@@ -129,17 +128,13 @@ impl IoScheduler {
                 // Idle progress credit exists only to unblock a consumer.
                 // No future completion can make this hint fit the window.
                 let limit = self.limits.in_flight_bytes;
-                if offer.seed.priority == Priority::Prefetch
+                let admission = if offer.seed.priority == Priority::Prefetch
                     && limit != 0
                     && offer.seed.key.0.len() > limit
                 {
-                    self.decline_hint(&mut demand, offer.seed.key, &mut rejected);
-                    continue;
-                }
-                // The dense unmetered case stays under one guard. The host
-                // may synchronously change demand, release permits, or retire
-                // this object during a memory request.
-                let charge = if let Some(budget) = offer.budget(self) {
+                    Admission::DeclineHint
+                } else if let Some(budget) = offer.budget(self) {
+                    // Host callbacks can change demand while this lock is free.
                     drop(demand);
                     let decision = offer.fund(self, budget);
                     demand = stripe.demand.lock();
@@ -150,29 +145,35 @@ impl IoScheduler {
                         }
                         break;
                     }
-                    match decision {
-                        Admission::Funded(charge) => charge,
-                        Admission::Wait => {
-                            retry_capacity = false;
-                            waiting_for_memory = true;
-                            offer.seed.restore(&mut demand);
-                            break;
-                        }
-                        Admission::DeclineHint => {
-                            self.decline_hint(&mut demand, offer.seed.key, &mut rejected);
-                            continue;
-                        }
-                        Admission::Denied(error) => {
-                            let key = offer.seed.key;
+                    decision
+                } else {
+                    Admission::Funded(offer.unmetered())
+                };
+                let charge = match admission {
+                    Admission::Funded(charge) => charge,
+                    Admission::Wait => {
+                        retry_capacity = false;
+                        waiting_for_memory = true;
+                        offer.seed.restore(&mut demand);
+                        break;
+                    }
+                    Admission::DeclineHint | Admission::Denied(_) => {
+                        let key = offer.seed.key;
+                        let mut settlement = Settlement::default();
+                        if let Admission::Denied(error) = admission {
                             if let Some(entry) = demand.entries.remove(&key) {
                                 demand.remove_wanted(key);
-                                rejected.reject(entry.fetches, Arc::new(error));
+                                settlement.reject(entry.fetches, Arc::new(error));
                             }
-                            continue;
+                        } else {
+                            Self::decline_hint(&mut demand, key, &mut settlement);
                         }
+                        // An error can withdraw the very next candidate.
+                        drop(demand);
+                        settlement.finish(Some(self));
+                        demand = stripe.demand.lock();
+                        continue;
                     }
-                } else {
-                    offer.unmetered()
                 };
                 match self.try_admit_read(&shard, charge, offer.can_borrow_bytes()) {
                     Ok(reservation) => {
@@ -209,7 +210,6 @@ impl IoScheduler {
                 self.enqueue_formable(&shard, index);
             }
         }
-        rejected.finish();
         // Another driver may have observed the grant return while these
         // stripes were off queue and gone back to sleep on the new epoch.
         if (retry_parked && self.in_flight_reads() == 0)
@@ -223,7 +223,7 @@ impl IoScheduler {
 
     /// A declined seed can still be a passive coalescing target. Only
     /// subscribers need a terminal response, delivered after unlocking.
-    fn decline_hint(&self, demand: &mut Demand, key: DemandKey, rejected: &mut Fanout) {
+    fn decline_hint(demand: &mut Demand, key: DemandKey, rejected: &mut Settlement) {
         let Some(entry) = demand.entries.get_mut(&key) else {
             return;
         };

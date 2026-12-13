@@ -10,7 +10,7 @@ use vortex_error::{SharedVortexResult, VortexError, VortexResult, vortex_err};
 
 use crate::sync::{WaitQueue, Waiter};
 
-use super::scheduler::{IoScheduler, ReadAhead};
+use super::scheduler::{IoScheduler, ReadAhead, Settlement};
 use super::session::{Destination, IoSession};
 use super::types::{IoIntent, IoRequest, MemoryPlacement, Priority, ReadTarget};
 
@@ -43,8 +43,10 @@ impl BatchSink {
         slot: BatchSlotId,
         result: SharedVortexResult<BufferHandle>,
     ) {
-        if let Some(wake) = self.settle(&[(slot, result)]) {
-            let _ = wake.notify_all();
+        if let Some(batch) = self.0.upgrade() {
+            let mut settlement = Settlement::default();
+            self.settle(&[(slot, result)], &mut settlement);
+            settlement.finish(batch.scheduler.upgrade().as_deref());
         }
     }
 
@@ -53,9 +55,13 @@ impl BatchSink {
     pub(super) fn settle(
         &self,
         items: &[(BatchSlotId, SharedVortexResult<BufferHandle>)],
-    ) -> Option<WaitQueue> {
-        let batch = self.0.upgrade()?;
-        batch.deliver(items).then(|| batch.queue.clone())
+        settlement: &mut Settlement,
+    ) {
+        if let Some(batch) = self.0.upgrade()
+            && batch.deliver(items, settlement)
+        {
+            settlement.wakes.push(batch.queue.clone());
+        }
     }
 }
 
@@ -99,7 +105,11 @@ struct BatchState {
 impl BatchState {
     // Serialize the first terminal transition with slot delivery. Never
     // invoke a wake, withdraw a dependency or drop an owner under this lock.
-    fn deliver(&self, items: &[(BatchSlotId, SharedVortexResult<BufferHandle>)]) -> bool {
+    fn deliver(
+        &self,
+        items: &[(BatchSlotId, SharedVortexResult<BufferHandle>)],
+        settlement: &mut Settlement,
+    ) -> bool {
         let mut wave = self.wave.lock();
         let Outcome::Slots(slots) = &mut wave.output else {
             return false;
@@ -121,7 +131,7 @@ impl BatchState {
                     );
                     self.remaining.store(0, Ordering::Release);
                     drop(wave);
-                    self.retire(retired);
+                    self.retire(retired, settlement);
                     return true;
                 }
                 Ok(buffer) => buffer,
@@ -138,16 +148,24 @@ impl BatchState {
         remaining == 0
     }
 
-    fn retire(&self, wave: Wave) {
-        if let Outcome::Slots(slots) = &wave.output
-            && let Some(scheduler) = self.scheduler.upgrade()
-        {
-            scheduler.withdraw_batch(
-                std::ptr::from_ref(self).addr(),
-                slots.iter().filter_map(Slot::pending),
-            );
+    fn retire(&self, wave: Wave, settlement: &mut Settlement) {
+        if let Some(hints) = wave.hints {
+            hints.retire(settlement);
         }
-        drop(wave);
+        if let Outcome::Slots(slots) = wave.output {
+            if let Some(scheduler) = self.scheduler.upgrade() {
+                scheduler.withdraw_batch(
+                    std::ptr::from_ref(self).addr(),
+                    settlement,
+                    slots.iter().filter_map(Slot::pending),
+                );
+            }
+            for slot in slots {
+                if let Slot::Filled(Some(buffer)) = slot {
+                    settlement.defer(buffer);
+                }
+            }
+        }
     }
 }
 
@@ -166,8 +184,10 @@ impl Drop for ReadBatch {
         let pending = self.0.remaining.swap(0, Ordering::AcqRel) != 0;
         drop(wave);
         if pending {
-            self.0.retire(retired);
-            let _ = self.0.queue.notify_all();
+            let mut settlement = Settlement::default();
+            self.0.retire(retired, &mut settlement);
+            settlement.wakes.push(self.0.queue.clone());
+            settlement.finish(self.0.scheduler.upgrade().as_deref());
         }
     }
 }

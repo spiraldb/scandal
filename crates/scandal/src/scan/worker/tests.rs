@@ -6192,10 +6192,7 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
     let res0 = work0.execute()?;
     assert!(w.complete(res0)?.is_none());
 
-    // Next poll advances the worker; chunk 0's resolved follow-up projection read
-    // (`b0` at offset 1000) MUST already be flushed to `IoScheduler`.
-    let _step1 = w.poll()?;
-
+    // Follow-up demand must be visible even if the host does not poll again.
     let mut dispatched = Vec::new();
     let _ = sched.take_reads(10, &mut dispatched);
     assert!(

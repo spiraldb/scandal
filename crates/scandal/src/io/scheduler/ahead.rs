@@ -6,17 +6,15 @@ use std::sync::{Arc, Weak};
 
 use vortex_array::buffer::BufferHandle;
 
-use super::IoScheduler;
 use super::demand::{CoalescedSlab, EntryState, Hint};
+use super::{IoScheduler, Settlement};
 use crate::budget::DetachPolicy;
 use crate::io::session::Destination;
 use crate::io::{IoIntent, IoRequest, IoSession, MemoryPlacement, ReadTarget};
 
-#[derive(Clone, Debug)]
-pub(crate) struct ReadAhead(Arc<Interest>);
-
 #[derive(Debug)]
-pub(crate) struct Interest {
+pub(crate) struct ReadAhead {
+    publication: Option<Arc<()>>,
     scheduler: Arc<IoScheduler>,
     owner: (crate::io::SessionId, crate::io::IoRequestId),
     prefetch: usize,
@@ -42,12 +40,14 @@ impl ReadAhead {
         prefetch: usize,
     ) -> Self {
         debug_assert!(prefetch <= requests.len());
-        let interest = Self(Arc::new(Interest {
+        let publication = Arc::new(());
+        let interest = Self {
+            publication: Some(Arc::clone(&publication)),
             scheduler: Arc::clone(scheduler),
             owner: (session.id(), session.next_request_id()),
             prefetch,
             requests: requests.into(),
-        }));
+        };
         session.submits.reserve(requests.len());
         for (i, req) in requests.iter().enumerate() {
             let intent = if i < prefetch {
@@ -60,8 +60,8 @@ impl ReadAhead {
             session.submits.push((
                 request,
                 Destination::Ahead(InterestSink {
-                    owner: interest.0.owner,
-                    live: Arc::downgrade(&interest.0),
+                    owner: interest.owner,
+                    live: Arc::downgrade(&publication),
                 }),
             ));
         }
@@ -73,13 +73,13 @@ impl ReadAhead {
     pub(crate) fn ready(
         &self,
     ) -> impl Iterator<Item = ((ReadTarget, MemoryPlacement), BufferHandle)> + '_ {
-        self.0.requests[..self.0.prefetch].iter().filter_map(|req| {
+        self.requests[..self.prefetch].iter().filter_map(|req| {
             // A shared segment needs a real subscription to establish
             // retention for subsequent morsels, even on a cache hit.
             if req.scope_retain() {
                 return None;
             }
-            let buffer = self.0.scheduler.resident(*req)?;
+            let buffer = self.scheduler.resident(*req)?;
             Some(((req.target, req.placement()), buffer))
         })
     }
@@ -88,7 +88,7 @@ impl ReadAhead {
 #[derive(Debug)]
 pub(crate) struct InterestSink {
     owner: (crate::io::SessionId, crate::io::IoRequestId),
-    live: Weak<Interest>,
+    live: Weak<()>,
 }
 
 impl InterestSink {
@@ -128,15 +128,32 @@ impl IoScheduler {
     }
 }
 
-impl Drop for Interest {
-    fn drop(&mut self) {
+impl ReadAhead {
+    pub(in crate::io) fn retire(mut self, settlement: &mut Settlement) {
+        self.withdraw(settlement);
+    }
+
+    fn withdraw(&mut self, settlement: &mut Settlement) {
+        // Close publication before acquiring any demand lock.
+        drop(self.publication.take());
+
         // Withdraw just these keys, never a sibling's interest in the same
         // scope. Clearing a whole object would scan all other queued reads.
-        self.scheduler.withdraw_interest(
+        self.scheduler.withdraw_interest(settlement,
             self.requests.iter().map(|req| (req.target, req.placement())),
             |entry| {
                 entry.retainers.retain(|r| !matches!(r.hint, Hint::Ahead(session, id, _) if (session,id) == self.owner));
             },
         );
+    }
+}
+
+impl Drop for ReadAhead {
+    fn drop(&mut self) {
+        if self.publication.is_some() {
+            let mut settlement = Settlement::default();
+            self.withdraw(&mut settlement);
+            settlement.finish(Some(&self.scheduler));
+        }
     }
 }

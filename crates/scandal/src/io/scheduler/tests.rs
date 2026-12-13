@@ -25,6 +25,7 @@ use super::IoScheduler;
 
 mod cancellation;
 mod gap_slabs;
+mod live_cost;
 mod subscriptions;
 mod terminal;
 

@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -32,10 +32,10 @@ use crate::plan::{
     AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, FieldMaskOps, NodeTask, Plan,
     ReadBuffers, RowSet, ZoneSelection,
 };
-use crate::probe::projection::{ProbeWake, Projection, Projections};
+use crate::probe::projection::{Projection, Projections};
 use crate::probe::reads::Cache;
 use crate::scan::worker::WORKER_SESSION;
-use crate::sync::Waiter;
+use crate::sync::{WaitQueue, Waiter};
 
 use self::chunks::FileEntry;
 use self::key_match::{expand_row_set_ordinals, prune_chunk_zones_for_keys, shift_row_set_left};
@@ -199,7 +199,7 @@ pub struct Probe {
     finished_input: bool,
     state: PointProbeState,
     exec: WaveExecState,
-    prereq_wake: Arc<ProbeWake>,
+    prereq_wake: Arc<WaitQueue>,
     pub(super) io_scope: IoScope,
     pub(super) io_session: IoSession,
     cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>,
@@ -448,8 +448,9 @@ impl Probe {
                     surviving,
                     mut task,
                 } => {
-                    let (progress, waiter) = self.prereq_wake.poll(&mut task);
-                    match progress {
+                    let waiter = self.prereq_wake.waiter();
+                    let waker = Waker::from(self.prereq_wake.clone());
+                    match task.poll(&mut Context::from_waker(&waker)) {
                         Poll::Ready(Ok(del_rows_in_src)) => {
                             let chunk_rows = self.files[file_idx].chunks[chunk_idx]
                                 .local_range
@@ -507,8 +508,9 @@ impl Probe {
                     mut acc_mins,
                     mut task,
                 } => {
-                    let (progress, waiter) = self.prereq_wake.poll(&mut task);
-                    match progress {
+                    let waiter = self.prereq_wake.waiter();
+                    let waker = Waker::from(self.prereq_wake.clone());
+                    match task.poll(&mut Context::from_waker(&waker)) {
                         Poll::Ready(Ok(summaries)) => {
                             // A short column might omit any zone. Using its prefix
                             // could assign a later bound to the wrong physical rows.

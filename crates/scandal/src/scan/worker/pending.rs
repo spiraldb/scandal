@@ -10,8 +10,7 @@ impl Worker {
         mut pending: PendingNode,
         est_bytes: usize,
     ) -> VortexResult<bool> {
-        let waiter = self.wake_queue.waiter();
-        let waker = Waker::from(Arc::clone(&self.wake_bridge));
+        let waker = Waker::from(Arc::clone(&self.wake_queue));
         let mut cx = Context::from_waker(&waker);
 
         match &mut pending {
@@ -156,11 +155,10 @@ impl Worker {
                 }
             }
             PendingNode::NestedFilter { task, .. } => {
-                let result = self.poll_nested_filter(task)?;
-                let Poll::Ready(outcome) = result else {
+                let Poll::Ready(outcome) = task.poll(&mut cx)? else {
                     self.slots
                         .push(PipelineSlot::PendingNode { pending, est_bytes });
-                    return Ok(waiter.has_advanced());
+                    return Ok(false);
                 };
                 let PendingNode::NestedFilter {
                     generation,
@@ -205,6 +203,6 @@ impl Worker {
         };
         self.slots
             .push(PipelineSlot::PendingNode { pending, est_bytes });
-        Ok(waiter.has_advanced())
+        Ok(false)
     }
 }

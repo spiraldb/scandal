@@ -6,8 +6,7 @@ use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use vortex_array::buffer::BufferHandle;
-use vortex_error::{SharedVortexResult, vortex_err};
+use vortex_error::vortex_err;
 
 use crate::sync::WaitQueue;
 
@@ -107,7 +106,6 @@ pub struct IoSession {
     pub(super) flushing: Vec<(IoRequest, Destination)>,
     pub(crate) releases: Vec<(ReadTarget, MemoryPlacement)>,
     pub(crate) releasing: Vec<(ReadTarget, MemoryPlacement)>,
-    pub(crate) local_ready: Vec<Completion>,
     pub(crate) flushed_fetches: Arc<AtomicUsize>,
     pub(super) active_sessions: Arc<AtomicUsize>,
 }
@@ -164,7 +162,6 @@ impl IoSession {
             flushing: Vec::with_capacity(32),
             releases: Vec::with_capacity(32),
             releasing: Vec::with_capacity(32),
-            local_ready: Vec::new(),
             flushed_fetches: Arc::new(AtomicUsize::new(0)),
             active_sessions,
         }
@@ -244,7 +241,6 @@ impl IoSession {
     /// asynchronous physical read deliveries) into `out`.
     pub fn poll_completions(&mut self, out: &mut Vec<Completion>) -> usize {
         let before = out.len();
-        out.append(&mut self.local_ready);
         {
             let mut arrived = self.inbox.arrived.lock();
             out.append(&mut *arrived);
@@ -253,21 +249,5 @@ impl IoSession {
             self.direct.remove(&completion.request_id);
         }
         out.len() - before
-    }
-
-    pub(super) fn deliver_immediate(
-        &mut self,
-        request_id: IoRequestId,
-        batch_slot: Option<(BatchSink, BatchSlotId)>,
-        result: SharedVortexResult<BufferHandle>,
-    ) {
-        if let Some((batch, slot)) = batch_slot {
-            batch.complete_slot(slot, result);
-        } else {
-            self.local_ready.push(Completion { request_id, result });
-            if self.local_ready.len() == 1 {
-                let _ = self.inbox.queue.notify_all();
-            }
-        }
     }
 }

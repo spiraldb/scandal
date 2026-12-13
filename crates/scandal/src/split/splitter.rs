@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 
 use vortex_error::{VortexResult, vortex_bail};
 
@@ -77,21 +77,6 @@ pub struct SplitterStats {
     pub pruned_rows: u64,
     pub delete_sources_resolved: usize,
     pub deleted_rows: u64,
-}
-
-#[derive(Debug)]
-struct WakeBridge {
-    queue: WaitQueue,
-}
-
-impl Wake for WakeBridge {
-    fn wake(self: Arc<Self>) {
-        let _ = self.queue.notify_all();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let _ = self.queue.notify_all();
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -166,8 +151,7 @@ pub struct Splitter {
     child_sources: Vec<Arc<str>>,
     lazy_expansion: LazyExpansion,
     respect_seek_granularity: bool,
-    wake_queue: WaitQueue,
-    wake_bridge: Arc<WakeBridge>,
+    wake_queue: Arc<WaitQueue>,
     stats: SplitterStats,
     phase: SplitterPhase,
 }
@@ -176,10 +160,7 @@ impl Splitter {
     /// Creates a new `Splitter` targeting `target_splits` balanced partitions.
     #[must_use]
     pub fn new(plan: Arc<Plan>, target_splits: usize) -> Self {
-        let wake_queue = WaitQueue::new();
-        let wake_bridge = Arc::new(WakeBridge {
-            queue: wake_queue.clone(),
-        });
+        let wake_queue = Arc::new(WaitQueue::new());
         Self {
             target_splits: target_splits.max(1),
             scheduler: Arc::new(IoScheduler::new(IoLimits::default(), None)),
@@ -189,7 +170,6 @@ impl Splitter {
             lazy_expansion: LazyExpansion::ToConcretePlans,
             respect_seek_granularity: true,
             wake_queue,
-            wake_bridge,
             stats: SplitterStats::default(),
             phase: SplitterPhase::Pending { root_plan: plan },
         }
@@ -329,7 +309,7 @@ impl Splitter {
             };
 
             let waiter = self.wake_queue.waiter();
-            let waker = Waker::from(Arc::clone(&self.wake_bridge));
+            let waker = Waker::from(Arc::clone(&self.wake_queue));
             let mut cx = Context::from_waker(&waker);
 
             // 1. Synchronous structural expansion & task launch pass.

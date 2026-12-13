@@ -1,6 +1,6 @@
 //! Per-object `Demand` state machine, priority seed rings, and bidirectional range coalescing.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -32,6 +32,10 @@ pub(super) type BatchDeliveries = SmallVec<[(usize, BatchSink, Vec<BatchSlotComp
 pub(super) struct DeferredCacheDrops(SmallVec<[(BufferHandle, Option<CachedPermit>); 2]>);
 
 impl DeferredCacheDrops {
+    pub(super) fn buffer(&mut self, buffer: BufferHandle, permit: Option<CachedPermit>) {
+        self.0.push((buffer, permit));
+    }
+
     pub(super) fn entry(&mut self, removed: Option<DemandEntry>) {
         if let Some(entry) = removed
             && let EntryState::Held { buffer, _permit } = entry.state
@@ -89,6 +93,7 @@ pub(super) enum Hint {
 }
 
 pub(super) struct Retainer {
+    pub alignment: Alignment,
     pub scope: ScopeId,
     pub hint: Hint,
 }
@@ -100,7 +105,6 @@ impl Retainer {
 }
 
 pub(super) struct DemandEntry {
-    pub(super) alignment: Alignment,
     pub(super) state: EntryState,
     /// Active `Fetch` subscribers awaiting completion delivery.
     pub(super) fetches: SmallVec<[FetchWaiter; 2]>,
@@ -114,6 +118,25 @@ pub(super) struct DemandEntry {
 }
 
 impl DemandEntry {
+    /// The range index describes membership only. Price a transfer using
+    /// live sponsors. A speculative join cannot expand a required span.
+    pub(super) fn alignment(&self) -> Alignment {
+        self.fetches
+            .iter()
+            .filter(|f| f.priority.is_some_and(|p| p != Priority::Prefetch))
+            .map(|f| f.alignment)
+            .max()
+            .or_else(|| {
+                self.fetches
+                    .iter()
+                    .filter(|f| f.priority.is_some())
+                    .map(|f| f.alignment)
+                    .chain(self.retainers.iter().map(|r| r.alignment))
+                    .max()
+            })
+            .unwrap_or(Alignment::new(1))
+    }
+
     pub(super) fn wants_retention(&self) -> bool {
         !self.shared_scopes.is_empty() || self.fetches.iter().any(|f| f.retain)
     }
@@ -132,9 +155,11 @@ impl DemandEntry {
                 continue;
             }
             if previous.hint == hint.hint {
+                previous.alignment = previous.alignment.max(hint.alignment);
                 return;
             }
             if !matches!(previous.hint, Hint::Ahead(..)) && !matches!(hint.hint, Hint::Ahead(..)) {
+                previous.alignment = previous.alignment.max(hint.alignment);
                 previous.hint = Hint::Prefetch;
                 return;
             }
@@ -254,7 +279,7 @@ pub(super) struct Demand {
     /// on commit, cancellation and rejection never scan unrelated ranges.
     /// A seed reissued after a mixed read failed stays out of this index
     /// so it can neither gather neighbors nor be gathered by another seed.
-    pub(super) wanted_ranges: BTreeMap<(MemoryPlacement, u64, u32), Alignment>,
+    pub(super) wanted_ranges: BTreeSet<(MemoryPlacement, u64, u32)>,
     pub(super) seeds: [VecDeque<(u64, DemandKey)>; 3],
     /// Number of consecutive times the current head seed was bypassed by a smaller read.
     pub(super) head_bypass_count: usize,
@@ -274,7 +299,7 @@ impl Demand {
             held_host_count: 0,
             next_read_seq: 1,
             entries: HashMap::with_hasher(FxBuildHasher),
-            wanted_ranges: BTreeMap::new(),
+            wanted_ranges: BTreeSet::new(),
             seeds: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             head_bypass_count: 0,
             in_flight: HashMap::with_hasher(FxBuildHasher),
@@ -406,7 +431,7 @@ impl Demand {
 
     pub(super) fn can_coalesce(&self, (read, placement): DemandKey) -> bool {
         matches!(read, ByteRead::Range { offset, len, .. }
-            if self.wanted_ranges.contains_key(&(placement, offset, len)))
+            if self.wanted_ranges.contains(&(placement, offset, len)))
     }
 
     /// Bidirectional aligned range coalescing planner around `seed` within [`MemoryPlacement`]
@@ -437,6 +462,12 @@ impl Demand {
         };
 
         if u64::from(seed_len) < config.max_size {
+            let alignment = |off, len| {
+                let entry = &self.entries[&(ByteRead::range(off, len), seed_placement)];
+                session_filter
+                    .is_none_or(|id| entry.has_session(id))
+                    .then(|| entry.alignment())
+            };
             let first = (seed_placement, 0, 0);
             let pivot = (seed_placement, seed_offset, 0);
             let last = (seed_placement, u64::MAX, u32::MAX);
@@ -449,7 +480,7 @@ impl Demand {
             let mut left_cov_start = seed_start;
 
             // Grow right across offsets >= seed_offset within `seed_placement`.
-            for (&(_, off, len), &align) in self.wanted_ranges.range(pivot..=last) {
+            for &(_, off, len) in self.wanted_ranges.range(pivot..=last) {
                 if off == seed_offset && len == seed_len {
                     continue;
                 }
@@ -457,12 +488,9 @@ impl Demand {
                 if gap > config.distance {
                     break;
                 }
-                if let Some(sid) = session_filter {
-                    let key = (ByteRead::range_aligned(off, len, align), seed_placement);
-                    if !self.entries.get(&key).is_some_and(|e| e.has_session(sid)) {
-                        continue;
-                    }
-                }
+                let Some(align) = alignment(off, len) else {
+                    continue;
+                };
                 let mut cand_align = max_align.max(align);
                 let cand_right = off.saturating_add(u64::from(len));
                 let mut cand_end = end.max(cand_right);
@@ -506,13 +534,10 @@ impl Demand {
             }
 
             // Grow left across offsets < seed_offset in reverse order within `seed_placement`.
-            for (&(_, off, len), &align) in self.wanted_ranges.range(first..pivot).rev() {
-                if let Some(sid) = session_filter {
-                    let key = (ByteRead::range_aligned(off, len, align), seed_placement);
-                    if !self.entries.get(&key).is_some_and(|e| e.has_session(sid)) {
-                        continue;
-                    }
-                }
+            for &(_, off, len) in self.wanted_ranges.range(first..pivot).rev() {
+                let Some(align) = alignment(off, len) else {
+                    continue;
+                };
                 let cand_right = off.saturating_add(u64::from(len));
                 let gap = start.saturating_sub(cand_right);
                 if gap > config.distance {

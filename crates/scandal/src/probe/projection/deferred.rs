@@ -13,9 +13,9 @@ use vortex_error::{VortexResult, vortex_err};
 use crate::io::IoScope;
 use crate::plan::NodeTask;
 use crate::scan::compute::NestedCacheKey;
-use crate::sync::{WaitRegistration, Waiter};
+use crate::sync::{WaitQueue, WaitRegistration, Waiter};
 
-use super::{Dependencies, ProbeWake, Reads, Selection};
+use super::{Dependencies, Reads, Selection};
 
 #[derive(Debug)]
 struct NestedRead {
@@ -51,7 +51,7 @@ pub(super) struct Deferred {
     pub(super) dirty: FxHashSet<usize>,
     tasks: FuturesUnordered<NestedRead>,
     submitted: Arc<AtomicUsize>,
-    wake: Arc<ProbeWake>,
+    wake: Arc<WaitQueue>,
     ordinary_wait: Option<WaitRegistration>,
     list_wait: Option<WaitRegistration>,
 }
@@ -131,14 +131,14 @@ impl Deferred {
         self.tasks.is_empty() && self.dirty.is_empty()
     }
     pub(super) fn waiter(&self) -> Waiter {
-        self.wake.0.waiter()
+        self.wake.waiter()
     }
 
     pub(super) fn bridge(&mut self, ordinary: Option<&Waiter>, list: Option<&Waiter>) {
         let register = |waiter: &Waiter| {
             let registration = waiter.register_scoped(Waker::from(Arc::clone(&self.wake)));
             if registration.is_none() {
-                self.wake.0.notify_all();
+                self.wake.notify_all();
             }
             registration
         };

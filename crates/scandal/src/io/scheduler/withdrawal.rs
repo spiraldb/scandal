@@ -4,8 +4,8 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::IoScheduler;
 use super::demand::{DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter};
+use super::{IoScheduler, Settlement};
 use crate::io::session::{CompletionSink, SessionInbox};
 use crate::io::{MemoryPlacement, ReadTarget, ScopeId};
 
@@ -41,9 +41,10 @@ impl IoScheduler {
     pub(in crate::io) fn withdraw_batch(
         &self,
         owner: usize,
+        settlement: &mut Settlement,
         targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
     ) {
-        self.withdraw_fetches(targets, |sink| {
+        self.withdraw_fetches(targets, settlement, |sink| {
             matches!(sink,
                 CompletionSink::Batch { batch, .. } if batch.ptr_addr() == owner
             )
@@ -55,19 +56,22 @@ impl IoScheduler {
         inbox: &Arc<SessionInbox>,
         targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
     ) {
-        self.withdraw_fetches(targets, |sink| {
+        let mut settlement = Settlement::default();
+        self.withdraw_fetches(targets, &mut settlement, |sink| {
             matches!(sink,
                 CompletionSink::Inbox(other) if Arc::ptr_eq(inbox,other)
             )
         });
+        settlement.finish(Some(self));
     }
 
     fn withdraw_fetches(
         &self,
         targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
+        settlement: &mut Settlement,
         belongs: impl Fn(&CompletionSink) -> bool,
     ) {
-        self.withdraw_interest(targets, |entry| {
+        self.withdraw_interest(settlement, targets, |entry| {
             // A batch sink is weak and a departing session still owns its
             // inbox. Neither removal can run a waker under the stripe lock.
             entry.fetches.retain(|fetch| !belongs(&fetch.sink));
@@ -78,20 +82,14 @@ impl IoScheduler {
     /// still owns all charges for transfers which have left the scheduler.
     pub(super) fn withdraw_interest(
         &self,
+        settlement: &mut Settlement,
         targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
         mut remove: impl FnMut(&mut DemandEntry),
     ) {
-        let mut withdrawn = Vec::new();
-        let (released, orphaned) = self.withdraw_targets(targets, None, |entry| {
+        self.withdraw_targets(targets, None, settlement, |entry, cancelled| {
             remove(entry);
-            entry.reject_unfunded(&mut withdrawn);
+            entry.reject_unfunded(cancelled);
         });
-        self.cancel_withdrawn(withdrawn);
-        if orphaned {
-            self.notify_orphaned();
-        } else if released && self.may_have_waiting_demand(0) {
-            self.notify_driver();
-        }
     }
 
     /// Targeted withdrawal takes time proportional to the subscriptions
@@ -100,11 +98,10 @@ impl IoScheduler {
         &self,
         targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
         release_scope: Option<ScopeId>,
-        mut remove: impl FnMut(&mut DemandEntry),
-    ) -> (bool, bool) {
+        settlement: &mut Settlement,
+        mut remove: impl FnMut(&mut DemandEntry, &mut Vec<FetchWaiter>),
+    ) {
         let mut targets = targets.peekable();
-        let mut changed = false;
-        let mut orphaned = false;
         while let Some((first, _)) = targets.peek() {
             let id = first.object;
             let mut run = std::iter::from_fn(|| targets.next_if(|(t, _)| t.object == id));
@@ -112,7 +109,6 @@ impl IoScheduler {
                 run.for_each(drop);
                 continue;
             };
-            let mut deferred = DeferredCacheDrops::default();
             let mut freed_bytes = 0usize;
             for (target, placement) in &mut run {
                 // A suffix can resolve to a different stripe after discovery.
@@ -122,20 +118,24 @@ impl IoScheduler {
                     let stripe = shard.sub_shard_for_read(read);
                     let mut demand = shard.sub_shards[stripe].demand.lock();
                     let had_cache = demand.has_host_cache();
-                    let (released, freed, lost) =
-                        Self::withdraw(&mut demand, (read, placement), &mut deferred, &mut remove);
+                    let (released, freed, lost) = Self::withdraw(
+                        &mut demand,
+                        (read, placement),
+                        &mut settlement.deferred,
+                        |entry| remove(entry, &mut settlement.cancelled),
+                    );
                     if let Some(scope) = release_scope {
-                        changed |= self.withdraw_slabs(
+                        settlement.driver_changed |= self.withdraw_slabs(
                             &mut demand,
                             scope,
                             Some((read, placement)),
-                            &mut deferred,
+                            &mut settlement.deferred,
                         );
                     }
                     self.cache_transition(&shard, stripe, had_cache, demand.has_host_cache());
                     freed_bytes = freed_bytes.saturating_add(freed);
-                    changed |= released;
-                    orphaned |= lost;
+                    settlement.driver_changed |= released;
+                    settlement.orphaned |= lost;
                 }
             }
             if freed_bytes != 0 {
@@ -144,7 +144,6 @@ impl IoScheduler {
                     .fetch_sub(freed_bytes, Ordering::Relaxed);
             }
         }
-        (changed, orphaned)
     }
 
     /// Rotation preserves newest-hit order, while the last grant transfers

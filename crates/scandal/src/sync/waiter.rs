@@ -122,6 +122,17 @@ impl fmt::Debug for WaitQueue {
     }
 }
 
+/// Workers, probes and splitters forward wakes to the same epoch they
+/// sample before polling. A queue is itself the wake target.
+impl std::task::Wake for WaitQueue {
+    fn wake(self: std::sync::Arc<Self>) {
+        let _ = self.notify_all();
+    }
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        let _ = self.notify_all();
+    }
+}
+
 impl Default for WaitQueue {
     fn default() -> Self {
         Self::new()

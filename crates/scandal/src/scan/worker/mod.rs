@@ -42,7 +42,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
@@ -114,21 +114,6 @@ pub struct WorkerStats {
     pub late_mat_morsels: u64,
     pub zones_folded_zero_io: u64,
     pub zones_scanned_fallback: u64,
-}
-
-#[derive(Debug)]
-struct WorkerWakeBridge {
-    queue: WaitQueue,
-}
-
-impl Wake for WorkerWakeBridge {
-    fn wake(self: Arc<Self>) {
-        let _ = self.queue.notify_all();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let _ = self.queue.notify_all();
-    }
 }
 
 #[derive(Debug)]
@@ -372,8 +357,7 @@ pub struct Worker {
     scheduling: RunScheduler,
     flushed_telemetry: HostScanTelemetry,
     slots: Vec<PipelineSlot>,
-    wake_queue: WaitQueue,
-    wake_bridge: Arc<WorkerWakeBridge>,
+    wake_queue: Arc<WaitQueue>,
     park: SmallVec<[WaitRegistration; 4]>,
     /// LIFO stack of claimed `PartitionRun`s: top is the deepest active run (e.g. current file's
     /// chunks for DFS low-memory execution); bottom is the outer run (e.g. multi-file `Lazy`
@@ -416,10 +400,7 @@ impl Worker {
         let worker_idx = work.active_workers.fetch_add(1, Ordering::AcqRel);
         let deque = work.steal_pool.register();
         let io_session = work.io_scope.session();
-        let wake_queue = WaitQueue::new();
-        let wake_bridge = Arc::new(WorkerWakeBridge {
-            queue: wake_queue.clone(),
-        });
+        let wake_queue = Arc::new(WaitQueue::new());
         let mut exec_ctx = ExecutionCtx::new(session.clone());
         let planner = Planner::new(Arc::clone(&work.request), &session, &mut exec_ctx);
         Self {
@@ -450,7 +431,6 @@ impl Worker {
             flushed_telemetry: HostScanTelemetry::default(),
             slots: Vec::with_capacity(4),
             wake_queue,
-            wake_bridge,
             park: SmallVec::new(),
             local_runs: Vec::with_capacity(2),
             ready_batches: VecDeque::new(),
@@ -863,7 +843,7 @@ impl Worker {
         local: Waiter,
         dependencies: impl IntoIterator<Item = Waiter>,
     ) -> Option<Waiter> {
-        let bridge = Waker::from(Arc::clone(&self.wake_bridge));
+        let bridge = Waker::from(Arc::clone(&self.wake_queue));
         let mut pending = SmallVec::new();
         for waiter in dependencies {
             pending.push(waiter.register_scoped(bridge.clone())?);
@@ -933,6 +913,9 @@ impl Worker {
         }
         let completed = self.complete_inner(result);
         let out = self.settle_input(completed)?.flatten();
+        if self.shared.needs_input() {
+            self.flush_io_if_dirty();
+        }
         self.wake_queue.notify_all();
         if let Some(batch) = out {
             self.finish_batch(batch)
@@ -1287,9 +1270,6 @@ impl Worker {
                 } else {
                     self.advance_filter_step(state, order, next_step, active_rows, &bufs)?;
                 }
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
-                }
                 Ok(None)
             }
             ComputeOutcome::DictValues {
@@ -1323,9 +1303,6 @@ impl Worker {
                         &bufs,
                     )?;
                 }
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
-                }
                 Ok(None)
             }
             ComputeOutcome::ParentsFiltered {
@@ -1337,9 +1314,6 @@ impl Worker {
                     self.rerun_invalidated_dynamic_filter(state, &bufs)?;
                 } else {
                     self.start_unnest_offsets_phase(state, *target, &bufs)?;
-                }
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
                 }
                 Ok(None)
             }
@@ -1353,9 +1327,6 @@ impl Worker {
                 } else {
                     self.project_columns(state, input, &bufs, true)?;
                 }
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
-                }
                 Ok(None)
             }
             ComputeOutcome::UnnestOffsetsResolved {
@@ -1365,9 +1336,6 @@ impl Worker {
                 bufs,
             } => {
                 self.after_unnest_offsets_resolved(state, target, offsets_plan, &bufs)?;
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
-                }
                 Ok(None)
             }
             ComputeOutcome::UnnestElemFilterListsResolved {
@@ -1386,9 +1354,6 @@ impl Worker {
                     elem_rows,
                     &bufs,
                 )?;
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
-                }
                 Ok(None)
             }
             ComputeOutcome::UnnestElemFiltered {
@@ -1398,9 +1363,6 @@ impl Worker {
                 bufs,
             } => {
                 self.start_unnest_project_phase(state, target, final_plan, &bufs)?;
-                if !self.has_ready_unlock() {
-                    self.flush_io_if_dirty();
-                }
                 Ok(None)
             }
             ComputeOutcome::UnnestPage {

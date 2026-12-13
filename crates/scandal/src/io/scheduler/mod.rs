@@ -9,7 +9,9 @@ mod dispatch;
 mod flush;
 mod reclaim;
 mod reservation;
+mod settlement;
 mod shards;
+pub(super) use settlement::Settlement;
 #[cfg(test)]
 mod tests;
 mod withdrawal;
@@ -526,7 +528,7 @@ impl IoScheduler {
             return false;
         };
 
-        let mut rejected = completion::Fanout::default();
+        let mut rejected = Settlement::default();
         let unreg_err = Arc::new(vortex_err!("ObjectId {:?} unregistered", id));
 
         // Keep the old slot reachable by completions until every demand lock
@@ -561,16 +563,24 @@ impl IoScheduler {
             self.remove_formable_if_present(&shard, sub_idx);
             // Cached permits can wake a host that reenters complete(). Settle
             // them only after the ID handoff and outside every demand lock.
-            let slabs: usize = slabs.into_iter().map(|s| s.buffer.len()).sum();
+            let slabs: usize = slabs
+                .into_iter()
+                .map(|s| {
+                    let len = s.buffer.len();
+                    rejected.deferred.slab(s);
+                    len
+                })
+                .sum();
             let mut held = 0usize;
             for (k, entry) in entries {
                 if !entry.fetches.is_empty() {
                     rejected.reject(entry.fetches, Arc::clone(&unreg_err));
                 }
-                if let EntryState::Held { buffer, .. } = entry.state
-                    && k.1 == MemoryPlacement::Host
-                {
-                    held = held.saturating_add(buffer.len());
+                if let EntryState::Held { buffer, _permit } = entry.state {
+                    if k.1 == MemoryPlacement::Host {
+                        held = held.saturating_add(buffer.len());
+                    }
+                    rejected.deferred.buffer(buffer, _permit);
                 }
             }
             drained_slab_bytes = drained_slab_bytes.saturating_add(slabs);
@@ -588,15 +598,10 @@ impl IoScheduler {
                 .0
                 .fetch_sub(drained_held_bytes, Ordering::Relaxed);
         }
-        rejected.finish();
-        if orphaned {
-            self.notify_orphaned();
-        } else if removed_seeds
-            || ((drained_slab_bytes > 0 || drained_held_bytes > 0)
-                && self.may_have_waiting_demand(0))
-        {
-            self.notify_driver();
-        }
+        rejected.orphaned |= orphaned;
+        rejected.driver_changed |=
+            removed_seeds || drained_slab_bytes > 0 || drained_held_bytes > 0;
+        rejected.finish(Some(self));
         true
     }
 

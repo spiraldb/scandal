@@ -8,7 +8,7 @@ impl Worker {
         pending: PendingEvidence,
         est_bytes: usize,
     ) -> VortexResult<bool> {
-        let waker = Waker::from(Arc::clone(&self.wake_bridge));
+        let waker = Waker::from(Arc::clone(&self.wake_queue));
         let mut cx = Context::from_waker(&waker);
 
         let mut progressed = false;

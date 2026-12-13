@@ -165,7 +165,7 @@ impl Worker {
         &self,
         task: &mut NodeTask<Option<RowSet>>,
     ) -> VortexResult<Poll<Option<RowSet>>> {
-        let waker = Waker::from(Arc::clone(&self.wake_bridge));
+        let waker = Waker::from(Arc::clone(&self.wake_queue));
         match task.poll(&mut Context::from_waker(&waker)) {
             Poll::Ready(result) => result.map(Poll::Ready),
             Poll::Pending => Ok(Poll::Pending),

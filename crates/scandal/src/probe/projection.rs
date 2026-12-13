@@ -5,7 +5,6 @@ mod deferred;
 
 use std::mem;
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
 
 use rustc_hash::FxHashSet;
 use vortex_array::arrays::StructArray;
@@ -16,34 +15,13 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{IoRequest, IoScope, IoSession};
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColMask, FieldId, FieldMask, LeafNode, NodeTask, Plan, ReadBuffers, RowSet};
+use crate::plan::{ColMask, FieldId, FieldMask, LeafNode, Plan, ReadBuffers, RowSet};
 use crate::scan::compute::{PendingNestedNode, PlanPath, SelectionInputs, SelectionState};
-use crate::sync::{WaitQueue, Waiter};
+use crate::sync::Waiter;
 
 use self::deferred::Deferred;
 use super::reads::{Cache, Reads};
 use super::search::Search;
-
-#[derive(Debug, Default)]
-pub(super) struct ProbeWake(WaitQueue);
-
-impl Wake for ProbeWake {
-    fn wake(self: Arc<Self>) {
-        self.0.notify_all();
-    }
-}
-
-impl ProbeWake {
-    pub(super) fn poll<T: Send + 'static>(
-        self: &Arc<Self>,
-        task: &mut NodeTask<T>,
-    ) -> (Poll<VortexResult<T>>, Waiter) {
-        // Snapshot before polling so a synchronous wake cannot be lost.
-        let waiter = self.0.waiter();
-        let waker = Waker::from(Arc::clone(self));
-        (task.poll(&mut Context::from_waker(&waker)), waiter)
-    }
-}
 
 #[derive(Debug)]
 struct Selection {

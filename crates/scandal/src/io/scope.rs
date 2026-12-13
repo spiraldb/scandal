@@ -10,7 +10,7 @@ use vortex_error::VortexResult;
 
 use super::object::{ObjectId, ObjectSpec};
 use super::read_batch::{ReadBatch, ReadBatchBuilder};
-use super::scheduler::IoScheduler;
+use super::scheduler::{IoScheduler, Settlement};
 use super::session::IoSession;
 use super::types::{ByteRead, MemoryPlacement, Priority};
 use crate::sync::Waiter;
@@ -71,11 +71,11 @@ impl Touched {
         }
     }
 
-    fn withdraw(self, scheduler: &IoScheduler, id: ScopeId) {
+    fn withdraw(self, scheduler: &IoScheduler, id: ScopeId, settlement: &mut Settlement) {
         match self {
             Self::Empty => {}
-            Self::One(object, key) => scheduler.drop_scope(id, [object], Some(key)),
-            Self::Objects(objects) => scheduler.drop_scope(id, objects, None),
+            Self::One(object, key) => scheduler.drop_scope(id, [object], Some(key), settlement),
+            Self::Objects(objects) => scheduler.drop_scope(id, objects, None, settlement),
         }
     }
 }
@@ -169,9 +169,11 @@ impl IoScope {
             .chain(children)
             .filter_map(|(id, touched)| touched.lock().take().map(|keys| (id, keys)))
             .collect::<Vec<_>>();
+        let mut settlement = Settlement::default();
         for (id, keys) in withdrawals {
-            keys.withdraw(&self.scheduler, id);
+            keys.withdraw(&self.scheduler, id, &mut settlement);
         }
+        settlement.finish(Some(&self.scheduler));
     }
 
     /// A child clears independently and inherits scan cancellation.
@@ -255,7 +257,7 @@ impl IoScope {
     pub fn inbox_waiter(&self, session: &mut IoSession) -> Waiter {
         self.flush(session);
         let waiter = session.inbox.queue.waiter();
-        if session.local_ready.is_empty() && session.inbox.arrived.lock().is_empty() {
+        if session.inbox.arrived.lock().is_empty() {
             waiter
         } else {
             Waiter::ready()
@@ -291,7 +293,9 @@ impl IoScope {
     pub fn clear(&self) {
         let touched = self.touched.lock().as_mut().map(std::mem::take);
         if let Some(keys) = touched {
-            keys.withdraw(&self.scheduler, self.id);
+            let mut settlement = Settlement::default();
+            keys.withdraw(&self.scheduler, self.id, &mut settlement);
+            settlement.finish(Some(&self.scheduler));
         }
     }
 }

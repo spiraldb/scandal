@@ -57,7 +57,7 @@ impl Interest {
                         .any(|fetch| r.consumed_by(fetch.scope_id))
                 })
             {
-                interest.slices.push((index, entry.alignment));
+                interest.slices.push((index, entry.alignment()));
                 retained = retained.saturating_add(key.0.len());
             }
         }
