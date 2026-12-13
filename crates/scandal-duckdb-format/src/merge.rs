@@ -152,7 +152,13 @@ impl<K: MergeKey> DuckDbMergeExt<K> for Merge<K> {
     ) -> VortexResult<Self> {
         let mut prepared = Vec::with_capacity(runs.len());
         for &(db, table_name) in runs {
-            prepared.push(db.merge_run::<K>(table_name, key_col, order)?);
+            let table = db.table_on(table_name, &scheduler)?;
+            prepared.push(table.merge_run::<K>(
+                db.object_id(),
+                db.metadata_store(),
+                key_col,
+                order,
+            )?);
         }
         Ok(Self::open_duckdb_runs(
             prepared, key_col, proj_cols, order, policy, scheduler,

@@ -147,43 +147,6 @@ impl DuckDbTableMeta {
 }
 
 impl DuckDbDatabase {
-    // In-memory images have a caller-supplied object id. An I/O open
-    // already knows the unique registry in which that id was allocated.
-    fn probe_table(
-        &self,
-        table_name: &str,
-        scheduler: &Arc<IoScheduler>,
-    ) -> VortexResult<&DuckDbTableMeta> {
-        vortex_ensure!(
-            self.registry
-                .as_ref()
-                .is_none_or(|id| id.ptr_eq(&Arc::downgrade(scheduler))),
-            "DuckDB object belongs to another I/O scheduler"
-        );
-        let table = self
-            .catalog()
-            .table(table_name)
-            .ok_or_else(|| vortex_err!("DuckDB table {table_name:?} not found in catalog"))?;
-        // Probe keys can be supplied after construction. A synchronous
-        // probe needs resident descriptors for every possible key.
-        if self.options.defers_columns() {
-            for (rg, group) in table
-                .row_groups
-                .iter()
-                .enumerate()
-                .filter(|(_, rg)| rg.tuple_count != 0)
-            {
-                for col in 0..group.column_pointers.len() {
-                    table.load_column_segments(self.metadata_store(),rg,col).map_err(|e|match e {
-                        MetaReadError::NeedBlock(_) => vortex_err!("synchronous DuckDB probes require resident column metadata, open with eager column discovery"),
-                        MetaReadError::Corrupt(error) => error,
-                    })?;
-                }
-            }
-        }
-        Ok(table)
-    }
-
     /// Extracts `(plan_row_range, ZoneKeySpan<K>)` bounds for `table_name` from `BaseStatistics`.
     pub fn sorted_probe_zones<K: ProbeKey>(
         &self,
@@ -198,7 +161,9 @@ impl DuckDbDatabase {
         tbl.sorted_probe_zones(self.metadata_store(), key_col, order)
     }
 
-    /// Requires resident column metadata. Opens a [`SortedProbe<K>`] over `table_name` with RowGroup `BaseStatistics` `ZoneKeySpan`s
+    /// Requires resident metadata for the fields actually read. Use
+    /// `DuckDbOpenOptions::new()` to discover all column blocks up front.
+    /// Opens a [`SortedProbe<K>`] over `table_name` with RowGroup `BaseStatistics` `ZoneKeySpan`s
     /// installed for `ZoneGallop` (chain `.with_match_mode(MatchMode::Exclude)` for anti-joins).
     pub fn open_sorted_probe<K: ProbeKey>(
         &self,
@@ -209,7 +174,7 @@ impl DuckDbDatabase {
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<SortedProbe<K>> {
-        let tbl = self.probe_table(table_name, &scheduler)?;
+        let tbl = self.table_on(table_name, &scheduler)?;
         let spans = tbl.sorted_probe_zones(self.metadata_store(), key_col, order)?;
         let plan = DuckDbPlanBuilder::new(
             self.object_id(),
@@ -224,7 +189,9 @@ impl DuckDbDatabase {
         )
     }
 
-    /// Requires resident column metadata. Opens a [`RandomProbe`] (`ProbeWave::RowIds` & `ProbeWave::Keys`) over `table_name` with a
+    /// Requires resident metadata for the fields actually read. Use
+    /// `DuckDbOpenOptions::new()` to discover all column blocks up front.
+    /// Opens a [`RandomProbe`] (`ProbeWave::RowIds` & `ProbeWave::Keys`) over `table_name` with a
     /// dedicated `S3FifoCache` (`32 MiB` data + `8 MiB` pinned reserve).
     pub fn open_random_probe(
         &self,
@@ -244,7 +211,7 @@ impl DuckDbDatabase {
         scheduler: Arc<IoScheduler>,
         cache: ProbeCache,
     ) -> VortexResult<RandomProbe> {
-        let tbl = self.probe_table(table_name, &scheduler)?;
+        let tbl = self.table_on(table_name, &scheduler)?;
         cache.check_scheduler(&scheduler)?;
         let plan = tbl.random_probe_plan(self.object_id(), self.metadata_store())?;
         Ok(

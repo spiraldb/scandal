@@ -1523,13 +1523,32 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         lazy_db.metadata_store().len()
     );
 
+    // Every key descriptor is resident after scanning column zero.
+    // Other columns still have missing blocks and cannot veto either probe.
+    let narrow = ColMask::from_indices(vec![FieldId(0)]);
+    let _ = execute_scan_parallel(
+        lazy_db.table_plan("wide_lazy")?,
+        Arc::new(Blueprint::compile(&dt, None, narrow.clone())?),
+        Arc::clone(&lazy_sched),
+        Arc::clone(&lazy_drv),
+        2,
+        OrderMode::Unordered,
+    )?;
+    assert!(lazy_db.metadata_store().len() < all_meta_ids.len());
+    let before = lazy_drv.object_gets(lazy_oid);
+    let _ = lazy_db.open_sorted_probe::<i64>(
+        "wide_lazy",
+        FieldId(0),
+        narrow.clone(),
+        scandal::kernel::SortOrder::ascending_sql(),
+        scandal::probe::SortedProbeOrderMode::KeyOrdered,
+        Arc::clone(&lazy_sched),
+    )?;
+    let _ = lazy_db.open_random_probe("wide_lazy", narrow, Arc::clone(&lazy_sched))?;
+    assert_eq!(lazy_drv.object_gets(lazy_oid), before);
+
     // A whole-file shortcut used to hide the missing eager dependency.
     // The same synchronous plan must work when the budget rules it out.
-    assert!(
-        lazy_db
-            .open_random_probe("wide_lazy", ColMask::all(), Arc::clone(&lazy_sched))
-            .is_err()
-    );
     for pool in [None, Some(scandal::SegmentBudget::new(64 << 20))] {
         let io = Arc::new(IoScheduler::new(IoLimits::nvme(), pool));
         let id = io.register(ObjectSpec::nvme("wide", Some(file_len)));

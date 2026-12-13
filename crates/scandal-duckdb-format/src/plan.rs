@@ -319,7 +319,7 @@ impl DuckDbFieldTable {
             .load_column_segments(&self.meta_store, self.row_group_idx, col_idx)
             .map_err(|e| match e {
                 MetaReadError::NeedBlock(b) => {
-                    vortex_err!("Missing prefetched DuckDB metadata block {b}")
+                    vortex_err!("Missing prefetched DuckDB metadata block {b} for column {col_idx}. Open with eager column discovery for synchronous access")
                 }
                 MetaReadError::Corrupt(err) => err,
             })?;
@@ -359,7 +359,7 @@ pub struct DuckDbDatabase {
     object_id: ObjectId,
     catalog: Arc<DuckDbCatalog>,
     meta_store: Arc<MetadataBlockStore>,
-    pub(crate) options: DuckDbOpenOptions,
+    options: DuckDbOpenOptions,
 }
 
 impl DuckDbDatabase {
@@ -386,6 +386,24 @@ impl DuckDbDatabase {
             meta_store,
             options,
         }
+    }
+
+    // In-memory images have a caller-supplied object id. An I/O open
+    // already knows the unique registry in which that id was allocated.
+    pub(crate) fn table_on(
+        &self,
+        table_name: &str,
+        scheduler: &Arc<scandal::io::IoScheduler>,
+    ) -> VortexResult<&DuckDbTableMeta> {
+        vortex_ensure!(
+            self.registry
+                .as_ref()
+                .is_none_or(|id| id.ptr_eq(&Arc::downgrade(scheduler))),
+            "DuckDB object belongs to another I/O scheduler"
+        );
+        self.catalog()
+            .table(table_name)
+            .ok_or_else(|| vortex_err!("DuckDB table {table_name:?} not found in catalog"))
     }
 
     /// Returns the parsed [`DuckDbCatalog`].
