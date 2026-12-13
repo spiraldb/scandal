@@ -117,7 +117,7 @@ impl IoScheduler {
                 self.revisit(shard, index);
             }
         }
-        if self.needs_driver() {
+        if self.has_live_io() || self.has_formable_io() {
             self.notify_driver();
         }
     }

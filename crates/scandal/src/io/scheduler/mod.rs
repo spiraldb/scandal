@@ -149,11 +149,19 @@ impl Registry {
 #[repr(align(128))]
 struct PaddedUsize(AtomicUsize);
 
-struct Activity<'a>(&'a AtomicUsize);
+struct Activity<'a>(&'a IoScheduler);
 
 impl Drop for Activity<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let io = self.0;
+        let previous = io.forming_reads.0.fetch_sub(1, Ordering::AcqRel);
+        debug_assert_ne!(previous, 0);
+        // A competing driver may be parked for a provisional hint without
+        // any subscriber to signal its departure. Retire only after all
+        // restoration, publication and withdrawal callbacks are complete.
+        if previous == 1 && !io.needs_driver() {
+            io.notify_driver();
+        }
     }
 }
 
@@ -162,7 +170,7 @@ impl IoScheduler {
     // reservations alone account for the work being driven.
     fn activity(&self) -> Activity<'_> {
         self.forming_reads.0.fetch_add(1, Ordering::AcqRel);
-        Activity(&self.forming_reads.0)
+        Activity(self)
     }
 }
 

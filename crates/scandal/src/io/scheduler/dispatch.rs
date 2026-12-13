@@ -295,12 +295,8 @@ impl IoScheduler {
                 retry_capacity_after_drain = true;
             }
         }
-        // A competing pump can be parked for a lone hint, with no
-        // subscriber to signal its departure. Taking or declining the last
-        // seed retires that obligation. A restored offer may also have
-        // missed a competing release while it was outside the directory.
-        rejected.driver_changed |= !self.needs_driver()
-            || restored
+        // An offer may have missed a release while it was outside the directory.
+        rejected.driver_changed |= restored
             || (retry_capacity_after_drain && self.in_flight_reads() == 0)
             || (waiting_for_memory && memory.is_some_and(|w| w.has_advanced()));
         // Wake once after closing all losing interests. A synchronous retry

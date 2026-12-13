@@ -88,10 +88,6 @@ impl Settlement {
     /// A withdrawn sponsor can invalidate another operation. Follow those
     /// edges iteratively. Each batch can retire its owned slots only once.
     pub(super) fn drain(&mut self, scheduler: Option<&IoScheduler>) {
-        // A pump following a shared transfer may now be able to retire.
-        // Include terminal deliveries even if their sinks disappeared.
-        let resolved =
-            !(self.cancelled.is_empty() && self.batches.is_empty() && self.sessions.is_empty());
         while !self.cancelled.is_empty() || !self.batches.is_empty() {
             if !self.cancelled.is_empty() {
                 let cancelled = std::mem::take(&mut self.cancelled);
@@ -113,7 +109,6 @@ impl Settlement {
         for (_, inbox, completions) in std::mem::take(&mut self.sessions) {
             inbox.deliver_batch(completions, self);
         }
-        self.driver_changed |= resolved && scheduler.is_some_and(|io| !io.has_live_io());
         // Disposal-only aliases leave before the publishing producer
         // retires. They cannot justify rejecting an unrelated hard claim.
         std::mem::take(&mut self.deferred).dispose(scheduler.and_then(IoScheduler::budget));
