@@ -87,7 +87,7 @@ impl RowSequence {
         stream::iter(self.files(request)?)
             .map(|file| async move {
                 let (child, _) = file?;
-                let Plan::Lazy(node) = child.as_ref() else {
+                let Plan::Lazy(node) = child.execution_data().as_ref() else {
                     return Ok(child);
                 };
                 let scope = io.child_scope();
@@ -160,7 +160,7 @@ impl Plan {
         if request.requires_positions() && !self.has_exact_row_count() {
             vortex_bail!("row addresses require exact physical extent before expansion");
         }
-        match self.as_ref() {
+        match self.execution_data().as_ref() {
             Self::Lazy(node) => {
                 let parts = node.expand_parts(request, io).await?;
                 if request.requires_positions() {
@@ -200,7 +200,7 @@ impl Plan {
             if rows.iter().any(|&row| row >= extent) {
                 vortex_bail!("requested row outside physical domain 0..{extent}");
             }
-            let located = match self.as_ref() {
+            let located = match self.execution_data().as_ref() {
                 Self::Lazy(node) => node.locate_rows(rows),
                 Self::RowSequence(sequence) => Some(sequence.locate_rows(rows)?),
                 _ => None,
@@ -234,7 +234,7 @@ impl Plan {
         if request.requires_positions() {
             vortex_bail!("use expand_parts for row addresses");
         }
-        match self.as_ref() {
+        match self.execution_data().as_ref() {
             Self::RowSequence(sequence) if sequence.expand_by_ordinal() => {
                 sequence.open_files(request, io, concurrency).await
             }
@@ -261,7 +261,7 @@ impl Plan {
                 self.dtype(),
             );
         }
-        match self.as_ref() {
+        match self.execution_data().as_ref() {
             Self::Lazy(node) => node.expand(request, io).await,
             Self::RowSequence(sequence) if sequence.expand_by_ordinal() => {
                 let plans = sequence.open_files(request, io, concurrency).await?;
@@ -288,7 +288,7 @@ async fn expand_children(
             let extent = span
                 .map(RowSpan::row_count)
                 .or_else(|| plan.row_domain().exact_count());
-            let parts = match plan.as_ref() {
+            let parts = match plan.execution_data().as_ref() {
                 Plan::Lazy(node) => {
                     let scope = io.child_scope();
                     let mut session = scope.session();

@@ -216,9 +216,9 @@ impl Worker {
 
     pub(super) fn leaf_row_elem_bytes(data: &Plan, filter_cols: &ColMask) -> u64 {
         match data {
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-                Self::leaf_row_elem_bytes(data, filter_cols)
-            }
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => Self::leaf_row_elem_bytes(data, filter_cols),
             Plan::Dict { codes, .. } => Self::dtype_elem_bytes(&WindowedPlan::dtype(codes)),
             _ => match data.dtype() {
                 DType::Struct(sf, _) => {

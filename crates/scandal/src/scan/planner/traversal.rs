@@ -29,6 +29,7 @@ pub(in crate::scan) enum SubtreeStep {
 impl SubtreeStep {
     pub fn for_plan(plan: &Plan, evidence: bool) -> Self {
         match plan {
+            Plan::WithFileMetadata { data, .. } => Self::for_plan(data, evidence),
             Plan::Lazy(_) => Self::Expand,
             Plan::Indexed { .. } => Self::Recheck,
             _ if evidence => Self::Recheck,

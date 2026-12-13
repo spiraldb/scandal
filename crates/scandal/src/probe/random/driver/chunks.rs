@@ -105,7 +105,10 @@ impl FileEntry {
         // entire subtree for siblings so traversal replays all ancestor offsets.
         let child = part.materialize(None)?;
         let mut inner = child.as_ref();
-        while let Plan::Indexed { data, .. } | Plan::Deleted { data, .. } = inner {
+        while let Plan::Indexed { data, .. }
+        | Plan::WithFileMetadata { data, .. }
+        | Plan::Deleted { data, .. } = inner
+        {
             inner = data;
         }
         if matches!(inner, Plan::RowSequence(_)) && !inner.is_proven_empty() {
@@ -127,6 +130,9 @@ impl FileEntry {
     ) -> VortexResult<()> {
         let range = span.rows();
         match plan.as_ref() {
+            Plan::WithFileMetadata { data, .. } => {
+                self.visit(data, span, depth, rows, zones, deletes)?;
+            }
             Plan::Indexed { data, evidence } => {
                 if !evidence.zone_bounds().covers_plan(data) {
                     return self.visit(data, span, depth, rows, zones, deletes);

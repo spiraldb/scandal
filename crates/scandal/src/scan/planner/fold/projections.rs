@@ -17,7 +17,10 @@ pub(super) enum ProjectionLayout {
 
 impl ProjectionLayout {
     pub(super) fn resolve(plan: &Plan, columns: &ColMask) -> Self {
-        if let Plan::Indexed { data, .. } | Plan::Deleted { data, .. } = plan {
+        if let Plan::Indexed { data, .. }
+        | Plan::WithFileMetadata { data, .. }
+        | Plan::Deleted { data, .. } = plan
+        {
             return Self::resolve(data, columns);
         }
         // A struct dtype alone says nothing about whether the leaf or

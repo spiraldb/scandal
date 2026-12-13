@@ -5,14 +5,16 @@ use super::{Plan, RowSequence};
 
 impl Plan {
     /// Upper bound on the work units a scan of this plan can hand out before expanding any
-    /// node, looking through index and delete wrappers so a pruned scan does not look like one
+    /// node, looking through metadata, index and delete wrappers so a pruned scan does not look like one
     /// unit: a sequence's partitions, one for an unexpanded node, none for an
     /// empty plan.
     #[must_use]
     pub fn work_units(&self) -> usize {
         match self {
             Self::RowSequence(seq) => seq.region_count(),
-            Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.work_units(),
+            Self::WithFileMetadata { data, .. }
+            | Self::Indexed { data, .. }
+            | Self::Deleted { data, .. } => data.work_units(),
             Self::Empty { .. } => 0,
             Self::Lazy(_) => 1,
             Self::Struct { .. }
@@ -29,7 +31,9 @@ impl Plan {
     pub fn has_lazy_nodes(&self) -> bool {
         match self {
             Self::Lazy(_) => true,
-            Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.has_lazy_nodes(),
+            Self::WithFileMetadata { data, .. }
+            | Self::Indexed { data, .. }
+            | Self::Deleted { data, .. } => data.has_lazy_nodes(),
             Self::RowSequence(RowSequence::Stored(children)) => children.has_lazy_nodes(),
             // A partition can expose more work without opening another file.
             // For example a Parquet row group can split into page windows.

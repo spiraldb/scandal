@@ -55,11 +55,14 @@ impl Worker {
         }
         // Only a lazy head was admitted as an open. Wrappers may reveal
         // one, in which case it must compete for open capacity.
-        let admitted_open = matches!(subtree.plan.as_ref(), Plan::Lazy(_));
+        let admitted_open = matches!(subtree.plan.execution_data().as_ref(), Plan::Lazy(_));
         for _ in 0..dispatch::PLANNING_QUANTUM {
             if subtree.plan.is_proven_empty() {
                 self.shared.output.mark_pruned(range);
                 return Ok(());
+            }
+            if matches!(subtree.plan.as_ref(), Plan::WithFileMetadata { .. }) {
+                subtree.plan = Arc::clone(subtree.plan.execution_data());
             }
             subtree
                 .subtree_context
@@ -67,6 +70,7 @@ impl Worker {
             let cache = subtree.cache.take();
             let plan = subtree.plan.clone();
             match plan.as_ref() {
+                Plan::WithFileMetadata { .. } => unreachable!("resident metadata already removed"),
                 Plan::Empty { .. } => {
                     self.shared.output.mark_pruned(range);
                     return Ok(());

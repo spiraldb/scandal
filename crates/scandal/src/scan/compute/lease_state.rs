@@ -129,7 +129,9 @@ impl DictValuesKey {
     pub(crate) fn from_values_plan(values: &Arc<Plan>) -> Self {
         match values.as_ref() {
             Plan::Leaf(leaf) => Self::Leaf(PinnedArcKey::new(Arc::clone(leaf))),
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::from_values_plan(data),
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => Self::from_values_plan(data),
             _ => Self::Plan(PinnedArcKey::new(Arc::clone(values))),
         }
     }
@@ -429,10 +431,11 @@ impl LeaseState {
             return Ok(());
         }
         match plan {
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => self
-                .collect_speculative_list_candidates_at_path(
-                    blueprint, data, rows, masks, plan_path, is_root, out,
-                ),
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => self.collect_speculative_list_candidates_at_path(
+                blueprint, data, rows, masks, plan_path, is_root, out,
+            ),
             Plan::Struct { fields, .. } => {
                 let sf_opt = fields.dtype().as_struct_fields_opt();
                 for (idx, child) in fields.fields(masks)? {
@@ -576,10 +579,11 @@ impl LeaseState {
         }
         match plan {
             Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => self
-                .has_ready_unresolved_lists_at_plan_path(
-                    blueprint, data, rows, masks, plan_path, is_root, bufs,
-                ),
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => self.has_ready_unresolved_lists_at_plan_path(
+                blueprint, data, rows, masks, plan_path, is_root, bufs,
+            ),
             Plan::Struct { fields, row_count } => {
                 let root = FieldPath::root();
                 let projection = ProjectedFields::resolve(

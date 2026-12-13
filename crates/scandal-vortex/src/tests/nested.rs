@@ -1033,7 +1033,9 @@ fn collect_plan_targets(
                 collect_plan_targets(&child, &sub_masks, reqs)?;
             }
         }
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::WithFileMetadata { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::Deleted { data, .. } => {
             collect_plan_targets(data, masks, reqs)?;
         }
         Plan::RowSequence(RowSequence::OnDemand(seq)) => {

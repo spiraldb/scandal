@@ -186,6 +186,13 @@ pub enum Plan {
         row_count: u64,
         fields: Arc<dyn FieldTable>,
     },
+    /// A lowered file with resident plan-time answers. Only the data is executable.
+    /// Construct through [`crate::format::FilePlan::with_file_zones`].
+    #[non_exhaustive]
+    WithFileMetadata {
+        data: Arc<Plan>,
+        metadata: crate::format::FileZoneMetadata,
+    },
     Indexed {
         data: Arc<Plan>,
         evidence: Arc<dyn EvidenceSource>,
@@ -225,7 +232,9 @@ impl Plan {
         match self {
             Self::Deleted { .. } | Self::Lazy(_) => false,
             Self::RowSequence(RowSequence::OnDemand(source)) => source.preserves_physical_rows(),
-            Self::Indexed { data, .. } => data.preserves_physical_rows(),
+            Self::WithFileMetadata { data, .. } | Self::Indexed { data, .. } => {
+                data.preserves_physical_rows()
+            }
             Self::RowSequence(RowSequence::Stored(children)) => children.preserves_physical_rows(),
             Self::Struct { .. }
             | Self::Dict { .. }
@@ -271,7 +280,9 @@ impl Plan {
         match self {
             Self::Lazy(node) => node.has_exact_row_count(),
             Self::RowSequence(seq) => seq.domain().exact_count().is_some(),
-            Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.has_exact_row_count(),
+            Self::WithFileMetadata { data, .. }
+            | Self::Indexed { data, .. }
+            | Self::Deleted { data, .. } => data.has_exact_row_count(),
             Self::Dict { codes, .. } => codes.has_exact_row_count(),
             Self::Struct { .. }
             | Self::List { .. }
@@ -300,7 +311,9 @@ impl Plan {
         match self {
             Self::Struct { row_count, .. } | Self::List { row_count, .. } => *row_count,
             Self::RowSequence(seq) => seq.row_count(),
-            Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.row_count(),
+            Self::WithFileMetadata { data, .. }
+            | Self::Indexed { data, .. }
+            | Self::Deleted { data, .. } => data.row_count(),
             Self::Dict { codes, .. } => codes.row_count(),
             Self::Nested(node) => node.row_count(),
             Self::Lazy(node) => node.row_count(),
@@ -316,7 +329,9 @@ impl Plan {
             Self::Dict { dtype, .. } | Self::List { dtype, .. } => dtype,
             Self::RowSequence(seq) => seq.dtype(),
             Self::Struct { fields, .. } => fields.dtype(),
-            Self::Indexed { data, .. } | Self::Deleted { data, .. } => data.dtype(),
+            Self::WithFileMetadata { data, .. }
+            | Self::Indexed { data, .. }
+            | Self::Deleted { data, .. } => data.dtype(),
             Self::Nested(node) => node.dtype(),
             Self::Lazy(node) => node.dtype(),
             Self::Leaf(node) => node.dtype(),
@@ -327,7 +342,7 @@ impl Plan {
     /// Resolves the optional physical [`crate::cache::PlanCacheIdentity`] of this plan tree.
     ///
     /// - `Lazy`, `Struct`, `Leaf` delegate directly to their node's `cache_identity()`.
-    /// - `Indexed` delegates to `data.cache_identity()` (index evidence never alters logical rows).
+    /// - `Indexed` and `WithFileMetadata` delegate to `data.cache_identity()`.
     /// - `Deleted` fails closed unless **both** `data.cache_identity()` and `deletes.cache_digest()`
     ///   return `Some`, folding the delete digest into [`crate::cache::PlanCacheIdentity::with_delete_digest`].
     /// - Multi-file `RowSequence`, `Dict`, `List`, and `Nested` return `None`.
@@ -337,7 +352,9 @@ impl Plan {
             Self::Lazy(node) => node.cache_identity(),
             Self::Struct { fields, .. } => fields.cache_identity(),
             Self::Leaf(node) => node.cache_identity(),
-            Self::Indexed { data, .. } => data.cache_identity(),
+            Self::WithFileMetadata { data, .. } | Self::Indexed { data, .. } => {
+                data.cache_identity()
+            }
             Self::Deleted { data, deletes } => {
                 let base = data.cache_identity()?;
                 let del_digest = deletes.cache_digest()?;

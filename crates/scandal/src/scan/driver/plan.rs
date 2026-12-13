@@ -133,7 +133,7 @@ impl ScanShape {
         if bp.needs_source_positions() {
             subtree_context.position = SourcePosition::root();
         }
-        let plan = &self.root;
+        let plan = self.root.execution_data();
         let frontier = Arc::new(Frontier::for_output(
             output,
             request.requires_ordered_reduction(),

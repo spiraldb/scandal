@@ -58,10 +58,12 @@ impl Plan {
             .exact_count()
             .ok_or_else(|| vortex_err!("splitting runs requires exact physical positions"))?;
         let whole = || Ok(vec![(Arc::clone(self), 0..total)]);
-        let data = match self.as_ref() {
-            Self::Indexed { data, .. } => data,
-            _ => self,
-        };
+        let mut data = self;
+        while let Self::Indexed { data: child, .. } | Self::WithFileMetadata { data: child, .. } =
+            data.as_ref()
+        {
+            data = child;
+        }
         let Self::RowSequence(sequence) = data.as_ref() else {
             return whole();
         };

@@ -430,7 +430,7 @@ impl Splitter {
         total: u64,
         request: &ScanRequest,
     ) -> VortexResult<(Vec<FrontierSlot>, Option<usize>)> {
-        if let Plan::RowSequence(seq) = root_plan.as_ref()
+        if let Plan::RowSequence(seq) = root_plan.execution_data().as_ref()
             && !self.child_sources.is_empty()
             && self.child_sources.len() == seq.region_count()
         {
@@ -529,6 +529,11 @@ impl Splitter {
                         changed = true;
                         stats.segments_pruned += 1;
                         continue;
+                    }
+                    Plan::WithFileMetadata { data, .. } => {
+                        changed = true;
+                        seg.plan = Arc::clone(data);
+                        next.push(FrontierSlot::Unresolved(seg));
                     }
                     Plan::Lazy(lazy) => {
                         if lazy
@@ -785,6 +790,17 @@ impl Splitter {
         if Self::contains_unresolved_inner(plan, has_filters, expand_lazy) {
             return true;
         }
+        if let Plan::WithFileMetadata { data, .. } = plan {
+            return Self::should_descend_sequence(
+                data,
+                current_count,
+                target_splits,
+                seg_rows,
+                ideal_split_rows,
+                has_filters,
+                expand_lazy,
+            );
+        }
         let Plan::RowSequence(seq) = plan else {
             return false;
         };
@@ -807,6 +823,9 @@ impl Splitter {
 
     fn contains_unresolved_inner(plan: &Plan, has_filters: bool, expand_lazy: bool) -> bool {
         match plan {
+            Plan::WithFileMetadata { data, .. } => {
+                Self::contains_unresolved_inner(data, has_filters, expand_lazy)
+            }
             Plan::Lazy(_) => expand_lazy,
             Plan::Deleted { .. } => true,
             Plan::Indexed { data, .. } => {
@@ -1092,9 +1111,9 @@ impl Splitter {
     fn has_opaque_window(plan: &Plan) -> bool {
         match plan {
             Plan::Lazy(_) | Plan::Nested(_) => true,
-            Plan::Deleted { data, .. } | Plan::Indexed { data, .. } => {
-                Self::has_opaque_window(data)
-            }
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Deleted { data, .. }
+            | Plan::Indexed { data, .. } => Self::has_opaque_window(data),
             Plan::Dict { codes, .. } => Self::has_opaque_window(codes),
             Plan::RowSequence(RowSequence::Stored(children)) => {
                 children.iter().any(|child| Self::has_opaque_window(child))

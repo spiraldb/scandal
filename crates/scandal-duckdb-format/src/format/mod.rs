@@ -309,10 +309,7 @@ impl DuckDbFile {
                 dynamic_zones_pruned,
                 plan: builder.with_surviving_row_groups(surviving).build()?,
             };
-            if static_zones_pruned == 0 && dynamic_zones_pruned == 0 {
-                return Ok(plan.with_file_zones(request, || Arc::new(self.clone())));
-            }
-            Ok(plan)
+            Ok(plan.with_file_zones(request, || Arc::new(self.clone())))
         }
         .boxed()
     }

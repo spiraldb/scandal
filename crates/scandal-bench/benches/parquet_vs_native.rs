@@ -1277,7 +1277,9 @@ fn count_plan_morsels(plan: &Plan) -> usize {
         Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
             children.iter().map(|c| count_plan_morsels(c)).sum()
         }
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => count_plan_morsels(data),
+        Plan::WithFileMetadata { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::Deleted { data, .. } => count_plan_morsels(data),
         _ => 1,
     }
 }
@@ -1371,7 +1373,9 @@ fn collect_announce_reads(
                 collect_leaf_reads(&child, &rows, out);
             }
         }
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::WithFileMetadata { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
         Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {

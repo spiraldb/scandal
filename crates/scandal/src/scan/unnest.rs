@@ -343,7 +343,7 @@ pub(crate) fn prune_elem_zones<'a>(
                     prune_elem_zones(data, cur_rows, elem_conjuncts, io, exec_ctx).await?;
                 Ok((next_rows, pruned_zones + sub_pruned))
             }
-            Plan::Deleted { data, .. } => {
+            Plan::WithFileMetadata { data, .. } | Plan::Deleted { data, .. } => {
                 prune_elem_zones(data, elem_rows, elem_conjuncts, io, exec_ctx).await
             }
             Plan::Struct { .. } => {
@@ -767,7 +767,10 @@ fn collect_parent_reads_with_orig_cache(
         }
         return Ok(());
     }
-    if let Plan::Indexed { data, .. } | Plan::Deleted { data, .. } = plan {
+    if let Plan::Indexed { data, .. }
+    | Plan::WithFileMetadata { data, .. }
+    | Plan::Deleted { data, .. } = plan
+    {
         return collect_parent_reads_with_orig_cache(
             state,
             blueprint,
@@ -996,7 +999,10 @@ fn decode_parent_plan_with_orig_cache(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let mut cur = plan;
-    while let Plan::Indexed { data, .. } | Plan::Deleted { data, .. } = cur {
+    while let Plan::Indexed { data, .. }
+    | Plan::WithFileMetadata { data, .. }
+    | Plan::Deleted { data, .. } = cur
+    {
         cur = data;
     }
     if let Plan::Struct { fields, .. } = cur {

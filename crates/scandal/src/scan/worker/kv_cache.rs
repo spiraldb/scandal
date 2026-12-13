@@ -408,9 +408,9 @@ impl Worker {
             Plan::Struct { fields, .. } => fields.cache_identity(),
             Plan::Leaf(leaf) => leaf.cache_identity(),
             Plan::Lazy(lazy) => lazy.cache_identity(),
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-                Self::raw_plan_identity_without_deletes(data)
-            }
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => Self::raw_plan_identity_without_deletes(data),
             _ => None,
         }?;
         id.delete_digest = None;

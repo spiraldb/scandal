@@ -56,7 +56,9 @@ impl SelectionState {
             Plan::Leaf(_) | Plan::RowSequence(_) if col.0 == 0 && !plan.dtype().is_struct() => {
                 Ok(Some(Arc::clone(plan)))
             }
-            Plan::Indexed { data, .. } => Self::direct_column(data, masks, col),
+            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
+                Self::direct_column(data, masks, col)
+            }
             Plan::Struct { fields, row_count } if fields.validity()?.is_none() => {
                 let projected =
                     ProjectedFields::resolve(fields.as_ref(), *row_count, masks, None, None)?;
@@ -246,7 +248,9 @@ impl SelectionState {
                 }
                 Ok(())
             }
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => {
                 self.collect_inputs(blueprint, data, rows, masks, plan_path, cur_path, out)
             }
             Plan::RowSequence(seq) => {

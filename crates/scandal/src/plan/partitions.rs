@@ -33,9 +33,9 @@ impl Plan {
     fn may_require_nested_stage(&self) -> bool {
         match self {
             Self::Leaf(_) | Self::Empty { .. } => false,
-            Self::Deleted { data, .. } | Self::Indexed { data, .. } => {
-                data.may_require_nested_stage()
-            }
+            Self::WithFileMetadata { data, .. }
+            | Self::Deleted { data, .. }
+            | Self::Indexed { data, .. } => data.may_require_nested_stage(),
             Self::RowSequence(seq) => seq.may_require_nested_stage(),
             Self::Dict { codes, values, .. } => {
                 codes.may_require_nested_stage() || values.may_require_nested_stage()
@@ -48,7 +48,9 @@ impl Plan {
     pub(crate) fn lazy_layout(&self) -> Option<LazyLayout<'_>> {
         match self {
             Self::Lazy(node) => Some(node.layout()),
-            Self::Deleted { data, .. } | Self::Indexed { data, .. } => data.lazy_layout(),
+            Self::WithFileMetadata { data, .. }
+            | Self::Deleted { data, .. }
+            | Self::Indexed { data, .. } => data.lazy_layout(),
             _ => None,
         }
     }
@@ -63,7 +65,9 @@ impl Plan {
     fn may_open_files(&self) -> bool {
         match self {
             Self::RowSequence(seq) => seq.may_open_files(),
-            Self::Deleted { data, .. } | Self::Indexed { data, .. } => data.may_open_files(),
+            Self::WithFileMetadata { data, .. }
+            | Self::Deleted { data, .. }
+            | Self::Indexed { data, .. } => data.may_open_files(),
             Self::Lazy(node) => node.layout().needs_file_permit(),
             _ => false,
         }
