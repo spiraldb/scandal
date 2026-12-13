@@ -350,16 +350,18 @@ impl<T: ByteWeighted> OrderBuffer<T> {
     /// A dense prefix could satisfy LIMIT by this exclusive row. Filtering
     /// and pruning move the horizon forward, so defer later runs without
     /// consuming their cursors or tightening the permanent cutoff.
-    pub(crate) fn can_start_run_child(&self, row_start: u64) -> bool {
+    pub(crate) fn admit_child(&self, row_start: u64) -> Option<u64> {
         let guard = Self::lock_state(&self.inner.state);
-        if let Some(remaining) = guard.remaining_limit
-            && (guard.exhausted || row_start >= guard.next_expected_row.saturating_add(remaining))
+        let expected = guard.next_expected_row;
+        if guard.exhausted
+            || guard
+                .remaining_limit
+                .is_some_and(|remaining| row_start >= expected.saturating_add(remaining))
         {
-            return false;
+            return None;
         }
-        guard.exhausted
-            || row_start <= guard.next_expected_row
-            || guard.buffered_bytes < self.reorder_ceiling_bytes()
+        (row_start <= expected || guard.buffered_bytes < self.reorder_ceiling_bytes())
+            .then_some(expected)
     }
 
     /// Committed spans that a worker can still drain, including gaps.

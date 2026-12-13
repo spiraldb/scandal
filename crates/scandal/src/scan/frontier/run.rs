@@ -477,11 +477,20 @@ impl PartitionRun {
                 node
             }
         };
-        node.discovery()?;
+        if !matches!(node.layout(), crate::plan::LazyLayout::Descriptor(_)) {
+            return None;
+        }
         // Validate the same seams as demand materialization. Leave an
         // invalid span unclaimed so only a required visit reports it.
         let span = sequence.known_span(physical).ok()?;
         let placement = self.placement().child(span).ok()?;
+        if node.has_exact_row_count()
+            && placement
+                .count()
+                .is_some_and(|count| count != node.row_count())
+        {
+            return None;
+        }
         Some((physical, placement, node))
     }
 

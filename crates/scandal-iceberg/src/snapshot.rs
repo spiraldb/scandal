@@ -19,7 +19,8 @@ use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::format::ScanRequest;
 use scandal::io::ObjectIdentity;
 use scandal::plan::{
-    DeleteSource, EvidenceSource, FieldMaskOps, IoCx, LazyNode, Plan, RowSet, ZoneBounds,
+    DeleteSource, EvidenceSource, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan, RowSet,
+    ZoneBounds,
 };
 
 /// Iceberg manifest content kind.
@@ -396,6 +397,10 @@ impl IcebergSnapshotNode {
 }
 
 impl LazyNode for IcebergSnapshotNode {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Directory(None)
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }

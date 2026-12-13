@@ -11,7 +11,7 @@ mod prefix;
 mod run;
 mod visits;
 pub(crate) use admission::{LazyScoutPermit, RegionContext, SourcePosition};
-pub(crate) use prefix::PrefixWork;
+pub(in crate::scan) use prefix::PrefixWork;
 pub use run::PartitionRun;
 
 use std::borrow::Cow;
@@ -139,7 +139,7 @@ impl Visit {
     }
 
     fn needs_grant(&self) -> bool {
-        self.context.grant.is_none() && self.plan.is_unopened_file()
+        self.context.grant.is_none() && self.plan.requires_file_grant()
     }
 
     pub(crate) fn rows(&self) -> Cow<'_, RowSet> {
@@ -208,10 +208,10 @@ impl Drop for DiscoveryHold {
 }
 
 #[derive(Debug)]
-struct ReadyVisit {
+pub(in crate::scan) struct ReadyVisit {
     needs_grant: bool,
     rank: Option<Rank>,
-    work: Visit,
+    pub(in crate::scan) work: Visit,
     step: RegionStep,
 }
 
@@ -348,7 +348,7 @@ impl Frontier {
             needs_grant,
         };
         if self.uses_prefix() {
-            state.prefix.offer_ready(entry.work, entry.needs_grant);
+            state.prefix.offer_ready(entry);
         } else if step == RegionStep::RetryOpen {
             state.retries.push_back(entry);
         } else if selected {
@@ -459,7 +459,7 @@ impl Frontier {
         let permit = self.reserve(visit.needs_grant, false)?;
         let mut work = queue.pop_front()?.work;
         if let Some(grant) = permit {
-            work.context.grant = Some(admission::FileGrant::Reserved(grant));
+            work.context.grant = Some(grant);
         }
         Some((work, self.hold(&mut state)))
     }
@@ -660,7 +660,7 @@ mod tests {
         Visit,
     };
     use crate::plan::{
-        AggRequest, ConstantLeaf, IoCx, LazyNode, Plan, RowSet, SeekGranularity, root,
+        AggRequest, ConstantLeaf, IoCx, LazyLayout, LazyNode, Plan, RowSet, SeekGranularity, root,
     };
     use vortex_array::scalar::Scalar;
 
@@ -679,6 +679,10 @@ mod tests {
     }
 
     impl LazyNode for DummyLazyFile {
+        fn layout(&self) -> LazyLayout<'_> {
+            LazyLayout::File
+        }
+
         fn visit_summary(&self, _: &AggRequest, _: usize) -> Option<Scalar> {
             self.score.clone()
         }
@@ -745,10 +749,7 @@ mod tests {
                 })));
                 let context = RegionContext {
                     placement: Placement::root(start, crate::plan::RowDomain::Exact(16), false),
-                    grant: frontier
-                        .reserve(true, false)
-                        .unwrap()
-                        .map(super::admission::FileGrant::Reserved),
+                    grant: frontier.reserve(true, false).unwrap(),
                     ..Default::default()
                 };
                 frontier.publish(

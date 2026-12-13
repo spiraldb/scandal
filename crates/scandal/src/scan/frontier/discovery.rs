@@ -277,17 +277,23 @@ mod tests {
         };
         let mut reverse = reverse;
         reverse.retained_evidence.position = context.position.clone();
-        let later = reverse.child_context(reverse.physical_index(0), None);
-        let earlier = reverse.child_context(reverse.physical_index(1), None);
+        let later = reverse.child_context(reverse.physical_index(0), Default::default(), None);
+        let earlier = reverse.child_context(reverse.physical_index(1), Default::default(), None);
         assert!(earlier.partitioned);
         assert_eq!(
             later.position,
-            run(context).child_context(last, None).position
+            run(context)
+                .child_context(last, Default::default(), None)
+                .position
         );
         let first_file = run(earlier);
         let second_file = run(later);
-        let a = first_file.child_context(last, None).position;
-        let b = second_file.child_context(0, None).position;
+        let a = first_file
+            .child_context(last, Default::default(), None)
+            .position;
+        let b = second_file
+            .child_context(0, Default::default(), None)
+            .position;
         assert!(a.at_row(0) < a.at_row(u64::MAX));
         assert!(a.at_row(u64::MAX) < b.at_row(0));
     }

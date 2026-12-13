@@ -8,8 +8,8 @@ use std::sync::Arc;
 use scandal::compile::Blueprint;
 use scandal::format::{ScanRequest, ScanSpec};
 use scandal::plan::{
-    BoundExpression, EvidenceCost, EvidenceSource, IndexEvidence, IoCx, LazyNode, PartitionSource,
-    Plan, RegionIndex, RowIdLeaf, RowSet, ScanQuery, ZoneBounds, eq, lit, root,
+    BoundExpression, EvidenceCost, EvidenceSource, IndexEvidence, IoCx, LazyLayout, LazyNode,
+    PartitionSource, Plan, RegionIndex, RowIdLeaf, RowSet, ScanQuery, ZoneBounds, eq, lit, root,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::ResolvedDeleteSource;
@@ -97,6 +97,10 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
 struct Directory(Arc<Plan>);
 
 impl LazyNode for Directory {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Directory(Some(&self.0))
+    }
+
     fn row_count(&self) -> u64 {
         4
     }
@@ -105,9 +109,6 @@ impl LazyNode for Directory {
     }
     fn dtype(&self) -> &DType {
         &ID
-    }
-    fn file_layout(&self) -> Option<&Arc<Plan>> {
-        Some(&self.0)
     }
     fn expand<'a>(
         &'a self,

@@ -38,7 +38,7 @@ use scandal::io::{
 use scandal::kernel::RowSet;
 use scandal::plan::{
     AggregateFnRef, BoundExpression, ColMask, CompareOperator, DeleteSource, EvidenceSource,
-    FieldId, FloatOrder, IoCx, LazyNode, Plan, ScalarCompareMode, ZoneBounds, and, col,
+    FieldId, FloatOrder, IoCx, LazyLayout, LazyNode, Plan, ScalarCompareMode, ZoneBounds, and, col,
     compare_with_mode, gt_eq, lit, lt, or,
 };
 use scandal::split::{LazyExpansion, Split, SplitProgress, SplitState};
@@ -827,6 +827,10 @@ struct CountingManifestNode {
 }
 
 impl LazyNode for CountingManifestNode {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Directory(None)
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }
@@ -1098,6 +1102,10 @@ struct TwoRttLazyNode {
 }
 
 impl LazyNode for TwoRttLazyNode {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }

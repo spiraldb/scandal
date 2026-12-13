@@ -6,12 +6,22 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Weak};
 
-use super::{DiscoveryHold, Frontier, LazyScoutPermit, PartitionRun, Visit};
+use super::{DiscoveryHold, Frontier, LazyScoutPermit, PartitionRun, ReadyVisit};
+use crate::scan::planner::regions::RegionStep;
 
 #[derive(Debug)]
-pub(crate) enum PrefixWork {
-    Ready(Box<Visit>, bool),
+pub(in crate::scan) enum PrefixWork {
+    Ready(Box<ReadyVisit>),
     Run(Arc<PartitionRun>, usize),
+}
+
+impl PrefixWork {
+    fn step(&self) -> RegionStep {
+        match self {
+            Self::Ready(visit) => visit.step,
+            Self::Run(run, index) => run.next_step(*index),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -58,13 +68,10 @@ impl PrefixQueue {
         });
         self.serial = self.serial.wrapping_add(1);
     }
-}
-
-impl PrefixQueue {
-    pub(super) fn offer_ready(&mut self, item: Visit, needs_grant: bool) {
-        let start = item.context.placement.delivery().start;
+    pub(super) fn offer_ready(&mut self, item: ReadyVisit) {
+        let start = item.work.context.placement.delivery().start;
         self.unclaimed += 1;
-        self.push(start, PrefixWork::Ready(Box::new(item), needs_grant));
+        self.push(start, PrefixWork::Ready(Box::new(item)));
     }
 
     pub(super) fn offer_run(&mut self, run: Arc<PartitionRun>) {
@@ -88,32 +95,24 @@ impl Frontier {
             .prefix
             .heads
             .peek()
-            .is_some_and(|head| match &head.work {
-                PrefixWork::Ready(visit, _) => {
-                    matches!(visit.plan.as_ref(), crate::plan::Plan::Lazy(_))
-                }
-                PrefixWork::Run(run, _) => run.is_lazy_parent,
-            })
+            .is_some_and(|head| head.work.step() == RegionStep::Expand)
     }
 
-    pub(crate) fn take_prefix(
+    pub(in crate::scan) fn take_prefix(
         self: &Arc<Self>,
-        expected: u64,
-        allows: impl FnOnce(u64) -> bool,
+        admit: impl FnOnce(u64, RegionStep, Option<usize>) -> Option<u64>,
     ) -> Option<(PrefixWork, Option<LazyScoutPermit>, DiscoveryHold)> {
         // Keep the pioneer charged through reservation, including the
         // unsuccessful path. Drop the pin only after releasing the mutex.
         let pioneer;
         let (work, permit, hold) = {
             let mut state = self.state.lock();
-            if !allows(state.prefix.heads.peek()?.start) {
-                return None;
-            }
             let next = state.prefix.heads.peek()?;
-            let needs = match &next.work {
-                PrefixWork::Ready(_, needs) => *needs,
-                PrefixWork::Run(run, index) => run.needs_grant(*index),
+            let (needs, visits) = match &next.work {
+                PrefixWork::Ready(item) => (item.needs_grant, None),
+                PrefixWork::Run(run, index) => (run.needs_grant(*index), Some(run.visit_count)),
             };
+            let expected = admit(next.start, next.work.step(), visits)?;
             // Reserve space for undiscovered work at the ordered head.
             // Once that file is active, all remaining slots can overlap it.
             pioneer = state
@@ -129,10 +128,10 @@ impl Frontier {
                 state.prefix.pioneer = Some((expected, Arc::downgrade(grant)));
             }
             let mut head = state.prefix.heads.pop()?;
-            if let PrefixWork::Ready(item, _) = &mut head.work
+            if let PrefixWork::Ready(item) = &mut head.work
                 && let Some(grant) = permit.take()
             {
-                item.context.grant = Some(super::admission::FileGrant::Reserved(grant));
+                item.work.context.grant = Some(grant);
             }
             state.prefix.unclaimed -= 1;
             (head.work, permit, self.hold(&mut state))
@@ -314,7 +313,7 @@ mod tests {
         assert_eq!(frontier.unclaimed_work(), 3);
         for index in first..end {
             let Some((PrefixWork::Run(run, ordinal), _, _hold)) =
-                frontier.take_prefix(index as u64, |start| start == index as u64)
+                frontier.take_prefix(|start, _, _| (start == index as u64).then_some(start))
             else {
                 panic!("missing ordered child {index}")
             };

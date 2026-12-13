@@ -52,7 +52,7 @@ impl Worker {
         pipeline
     }
 
-    fn peers(&self) -> usize {
+    pub(super) fn peers(&self) -> usize {
         self.shared
             .active_workers
             .load(Ordering::Relaxed)
@@ -107,6 +107,13 @@ impl Worker {
                     });
                 match decision {
                     Ok(admission) => admission,
+                    Err(reason)
+                        if demand.prefix
+                            && pipeline.work.ready_count == 0
+                            && matches!(reason, AdmissionStop::Window | AdmissionStop::Memory) =>
+                    {
+                        Admission::pioneer(demand, reason)
+                    }
                     Err(reason) => {
                         self.scheduling.stopped = Some(reason);
                         break;
@@ -148,6 +155,9 @@ impl Worker {
                 continue;
             }
             let purpose = match admission.purpose(source) {
+                // A closed optional window can still admit the earliest
+                // required row. Check its position under the claim lock.
+                Err(_) if source == WorkSource::OrderedPrefix => Purpose::Demand,
                 Ok(purpose) => purpose,
                 Err(reason) => {
                     *stop = reason;
@@ -158,7 +168,7 @@ impl Worker {
             let claimed = match source {
                 WorkSource::OrderedPrefix => {
                     *stop = AdmissionStop::OrderedHead;
-                    self.admit_prefix(purpose)?
+                    self.admit_prefix(admission, turn, purpose, stop)?
                 }
                 WorkSource::ReadyRegion => {
                     let ready = self.shared.frontier.pop_front_if(|start, step| {
@@ -184,21 +194,14 @@ impl Worker {
                         *stop = AdmissionStop::RetryHead;
                         return Ok(None);
                     }
-                    if ahead && let Err(reason) = admission.admits(run.next_step(index)) {
+                    if let Err(reason) = self.admit_step(
+                        admission,
+                        turn,
+                        purpose,
+                        run.next_step(index),
+                        Some(run.visit_count),
+                    ) {
                         *stop = reason;
-                        continue;
-                    }
-                    if purpose == Purpose::Overlap
-                        && !self.shared.frontier.has_discovery()
-                        && turn.local_share_used(
-                            run.visit_count,
-                            self.peers(),
-                            self.scheduling.rtt_ns > 0
-                                && self.scheduling.rtt_ns
-                                    < self.late_mat_gate.min_rtt_ns_for_fusion,
-                        )
-                    {
-                        *stop = AdmissionStop::FairShare;
                         continue;
                     }
                     if ahead

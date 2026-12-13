@@ -13,7 +13,8 @@ use scandal::format::{
 };
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{
-    BoundExpression, CompareOperator, IoCx, LazyNode, Plan, RowIdLeaf, dynamic, eq, lit, root,
+    BoundExpression, CompareOperator, IoCx, LazyLayout, LazyNode, Plan, RowIdLeaf, dynamic, eq,
+    lit, root,
 };
 use scandal::scan::{OrderMode, Scan, ScanOptions, Step};
 use vortex_array::arrays::PrimitiveArray;
@@ -101,6 +102,10 @@ struct File {
 }
 
 impl LazyNode for File {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn row_count(&self) -> u64 {
         self.plan.row_count()
     }

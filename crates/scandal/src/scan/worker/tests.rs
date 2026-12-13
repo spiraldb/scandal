@@ -44,8 +44,8 @@ use crate::plan::{
     AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx,
     EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable,
-    IndexEvidence, IoCx, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers,
-    RowSet, ScalarFnExprExt, ScalarFnVTable, ScanQuery, SeekGranularity, ShareId,
+    IndexEvidence, IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan,
+    ReadBuffers, RowSet, ScalarFnExprExt, ScalarFnVTable, ScanQuery, SeekGranularity, ShareId,
     UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneSelection, and, cast, col, dynamic, eq,
     get_item, gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
@@ -435,6 +435,10 @@ struct EphemeralDictLazyNode {
 }
 
 impl LazyNode for EphemeralDictLazyNode {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }
@@ -564,6 +568,10 @@ struct IoBlockingLazy {
 }
 
 impl LazyNode for IoBlockingLazy {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn row_count(&self) -> u64 {
         0
     }
@@ -1083,6 +1091,10 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
     }
 
     impl LazyNode for LazyFile {
+        fn layout(&self) -> LazyLayout<'_> {
+            LazyLayout::File
+        }
+
         fn row_count(&self) -> u64 {
             0
         }
@@ -2300,6 +2312,10 @@ struct QueryRecordingLazyFile {
 }
 
 impl LazyNode for QueryRecordingLazyFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn has_exact_row_count(&self) -> bool {
         self.inner.has_exact_row_count()
     }

@@ -204,7 +204,7 @@ impl Worker {
         let pending_deletes = self.planner.request.deletes().is_some() && self.is_lazy_root(lazy);
         let range = visit.context.placement.delivery();
         let whole = visit.selection.is_none();
-        if !pending_deletes && lazy.discovery().is_some() {
+        if !pending_deletes && matches!(lazy.layout(), crate::plan::LazyLayout::Descriptor(_)) {
             // A descriptor can reject the region before a required open.
             // Speculation does not bind the query or commit a proof.
             let speculative = whole && ahead && self.shared.output.order_buffer().is_none();
@@ -314,6 +314,7 @@ impl Worker {
                 .context
                 .placement
                 .check_discovery(&visit.plan, files)?;
+            visit.context.grant = None;
             visit.plan = files.clone();
             self.bind_placement(&mut visit.context, visit.selection.is_some(), &visit.plan)?;
             self.shared.frontier.publish(visit, None);

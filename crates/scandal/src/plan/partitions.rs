@@ -7,7 +7,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
-use super::{Plan, RowDomain, RowSequence};
+use super::{LazyLayout, Plan, RowDomain, RowSequence};
 
 /// An immutable list of physical children. The extent and boundaries are derived together,
 /// so a caller cannot accidentally report an empty parent for a nonempty child.
@@ -44,24 +44,29 @@ impl Plan {
         }
     }
 
-    pub(crate) fn is_unopened_file(&self) -> bool {
+    /// Masks and evidence leave the physical boundary unchanged.
+    pub(crate) fn lazy_layout(&self) -> Option<LazyLayout<'_>> {
         match self {
-            Self::Lazy(node) => node.is_unopened_file(),
-            Self::Deleted { data, .. } | Self::Indexed { data, .. } => data.is_unopened_file(),
-            _ => false,
+            Self::Lazy(node) => Some(node.layout()),
+            Self::Deleted { data, .. } | Self::Indexed { data, .. } => data.lazy_layout(),
+            _ => None,
         }
+    }
+
+    /// An opaque directory needs capacity until it publishes its children.
+    /// A resident directory can immediately admit its files independently.
+    pub(crate) fn requires_file_grant(&self) -> bool {
+        self.lazy_layout().is_some_and(LazyLayout::needs_grant)
     }
 
     fn may_open_files(&self) -> bool {
         match self {
             Self::RowSequence(seq) => seq.may_open_files(),
             Self::Deleted { data, .. } | Self::Indexed { data, .. } => data.may_open_files(),
-            Self::Lazy(node) => {
-                node.is_unopened_file()
-                    || node
-                        .file_layout()
-                        .is_some_and(|files| files.may_open_files())
-            }
+            Self::Lazy(node) => match node.layout() {
+                LazyLayout::Directory(Some(files)) => files.may_open_files(),
+                layout => layout.needs_grant(),
+            },
             _ => false,
         }
     }

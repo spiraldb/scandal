@@ -158,8 +158,8 @@ mod tests {
     use crate::format::ScanSpec;
     use crate::io::{MetadataCache, ObjectIdentity};
     use crate::plan::{
-        EvidenceCost, EvidenceSource, IndexEvidence, IoCx, LazyNode, Plan, PreparedIndex,
-        PruneDecision, ScanQuery, ZoneBounds, col, eq, in_list, lit, or,
+        EvidenceCost, EvidenceSource, IndexEvidence, IoCx, LazyLayout, LazyNode, Plan,
+        PreparedIndex, PruneDecision, ScanQuery, ZoneBounds, col, eq, in_list, lit, or,
     };
 
     fn test_schema() -> DType {
@@ -361,6 +361,10 @@ mod tests {
     struct PrunableLazy(DType);
 
     impl LazyNode for PrunableLazy {
+        fn layout(&self) -> LazyLayout<'_> {
+            LazyLayout::File
+        }
+
         fn row_count(&self) -> u64 {
             100
         }

@@ -160,9 +160,10 @@ fn ancestor_seam_survives_wrapped_estimated_zero_until_file_open() -> VortexResu
 #[derive(Debug)]
 struct Chunk(Arc<Plan>);
 impl LazyNode for Chunk {
-    fn is_unopened_file(&self) -> bool {
-        false
+    fn layout(&self) -> crate::plan::LazyLayout<'_> {
+        crate::plan::LazyLayout::InFile
     }
+
     fn row_count(&self) -> u64 {
         self.0.row_count()
     }
@@ -247,6 +248,126 @@ fn wrappers_compete_for_the_same_opening_capacity() -> VortexResult<()> {
         }
         assert!(matches!(worker.step()?, Progress::Done));
         assert_eq!(scan.admission().scheduler.submitted_bytes, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn file_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
+    for mode in [
+        OrderMode::Unordered,
+        OrderMode::RowOrdered,
+        OrderMode::Reverse,
+    ] {
+        for wrapped in [false, true] {
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+            let files: Vec<_> = (0..2)
+                .map(|i| {
+                    let directory =
+                        Plan::from_partition_source(Arc::new(OneChild(groups(&scheduler, i), 2)));
+                    let inner = if wrapped {
+                        let chunk = Arc::new(Plan::Lazy(Arc::new(Chunk(directory))));
+                        Plan::from_partitions(chunk.dtype().clone(), vec![chunk])
+                    } else {
+                        directory
+                    };
+                    Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
+                        dtype: inner.dtype().clone(),
+                        inner,
+                        recorded_filters: Arc::default(),
+                    })))
+                })
+                .collect();
+            let input = Plan::from_partitions(files[0].dtype().clone(), files);
+            let scan = Scan::builder_with_scheduler(
+                input.clone(),
+                request(&input),
+                scheduler.clone(),
+                mode,
+            )?
+            .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+            .start();
+            let mut first = scan.worker();
+            let mut peer = scan.worker();
+            assert!(matches!(first.step()?, Progress::Blocked(_)));
+            assert!(matches!(peer.step()?, Progress::Blocked(_)));
+            let mut reads = Vec::new();
+            let count = scheduler.take_reads(8, &mut reads);
+            assert_eq!(
+                (count, scan.admission().active_file_count),
+                (1, 1),
+                "{mode:?} wrapped={wrapped}"
+            );
+            drop(first);
+            complete(&scheduler, reads.pop().unwrap());
+            let mut actual = drain(&scan, &mut peer)?;
+            actual.sort_unstable();
+            assert_eq!(actual, [10, 10, 20, 20]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        for handoff in [false, true] {
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+            let children: Vec<_> = (0..4).map(|i| groups(&scheduler, i)).collect();
+            let input = Plan::from_partitions(children[0].dtype().clone(), children);
+            let scan = Scan::builder_with_scheduler(
+                input.clone(),
+                request(&input),
+                scheduler.clone(),
+                mode,
+            )?
+            .with_options(
+                ScanOptions::new().with_max_concurrent_lazy_scouts(if handoff { 1 } else { 4 }),
+            )
+            .start();
+            let mut first = scan.worker();
+            first
+                .shared
+                .output
+                .order_buffer()
+                .unwrap()
+                .set_reorder_ceiling_bytes(1);
+            let mut reads = Vec::new();
+            assert!(matches!(first.step()?, Progress::Blocked(_)));
+            if handoff {
+                assert_eq!(scheduler.take_reads(4, &mut reads), 1);
+                let mut peer = scan.worker();
+                assert!(matches!(peer.step()?, Progress::Blocked(_)));
+                assert_eq!(scheduler.take_reads(4, &mut reads), 1);
+                drop(peer);
+            } else {
+                assert_eq!(scheduler.take_reads(4, &mut reads), 4);
+                reads.sort_unstable_by_key(|read| read.object.0);
+                if mode == OrderMode::Reverse {
+                    reads.reverse();
+                }
+            }
+            complete(&scheduler, reads.remove(0));
+            let mut published = false;
+            for _ in 0..12 {
+                match first.step()? {
+                    Progress::Batch(batch) => {
+                        assert_eq!(batch.len(), 1);
+                        published = true;
+                        break;
+                    }
+                    Progress::Yield | Progress::Blocked(_) => {}
+                    Progress::Done => panic!("later reads are still outstanding"),
+                }
+            }
+            assert!(published, "{mode:?}, handoff={handoff}");
+            scan.cancel();
+            for read in reads {
+                complete(&scheduler, read);
+            }
+            assert!(matches!(first.step()?, Progress::Done));
+            assert_eq!(scan.admission().scheduler.submitted_bytes, 0);
+        }
     }
     Ok(())
 }

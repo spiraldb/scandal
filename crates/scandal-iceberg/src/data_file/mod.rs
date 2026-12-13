@@ -18,8 +18,8 @@ use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
 use scandal::format::{FileFormat, ScanRequest, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, FieldId, IoCx, Plan, RowSet};
+use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
@@ -168,6 +168,10 @@ impl IcebergDataFile {
 }
 
 impl LazyNode for IcebergDataFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }

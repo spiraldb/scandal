@@ -10,7 +10,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::format::{ScanRequest, ZoneAnswers, ZoneGrain};
-use crate::plan::{AggRequest, IoCx, LazyNode, Plan, RowDomain};
+use crate::plan::{AggRequest, IoCx, LazyLayout, LazyNode, Plan, RowDomain};
 
 const KEY: DType = DType::Primitive(PType::I64, Nullability::Nullable);
 
@@ -18,6 +18,10 @@ const KEY: DType = DType::Primitive(PType::I64, Nullability::Nullable);
 struct File(RowDomain, ZoneAnswers);
 
 impl LazyNode for File {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn row_count(&self) -> u64 {
         self.0.estimate()
     }

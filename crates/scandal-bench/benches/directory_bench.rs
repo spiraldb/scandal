@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
 use scandal::format::{Directory, FileFormat, ScanRequest, ScanSpec};
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
-use scandal::plan::{IoCx, LazyNode, Plan};
+use scandal::plan::{IoCx, LazyLayout, LazyNode, Plan};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
@@ -31,6 +31,10 @@ struct StubFormat(DType);
 struct StubFile(DType);
 
 impl LazyNode for StubFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn row_count(&self) -> u64 {
         ROWS
     }

@@ -9,7 +9,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use scandal::io::ObjectId;
-use scandal::plan::{AggRequest, FieldMaskOps, IoCx, LazyNode, Plan};
+use scandal::plan::{AggRequest, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan};
 
 use crate::catalog::DuckDbTableMeta;
 use crate::deser::{MetaReadError, MetadataBlockStore};
@@ -199,6 +199,10 @@ impl DuckDbLazyRowGroup {
 }
 
 impl LazyNode for DuckDbLazyRowGroup {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::InFile
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }
@@ -340,6 +344,10 @@ impl DuckDbLazyTable {
 }
 
 impl LazyNode for DuckDbLazyTable {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }

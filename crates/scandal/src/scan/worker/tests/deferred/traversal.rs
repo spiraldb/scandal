@@ -10,9 +10,10 @@ struct SelectedGroups(IoBlockingLazy);
 mod ordered;
 
 impl LazyNode for SelectedGroups {
-    fn is_unopened_file(&self) -> bool {
-        false
+    fn layout(&self) -> crate::plan::LazyLayout<'_> {
+        crate::plan::LazyLayout::InFile
     }
+
     fn row_count(&self) -> u64 {
         2
     }
@@ -119,9 +120,10 @@ struct Descriptor {
 }
 
 impl LazyNode for Descriptor {
-    fn discovery(&self) -> Option<&dyn FileDiscovery> {
-        Some(self)
+    fn layout(&self) -> crate::plan::LazyLayout<'_> {
+        crate::plan::LazyLayout::Descriptor(self)
     }
+
     fn row_count(&self) -> u64 {
         if self.exact { 4 } else { 0 }
     }

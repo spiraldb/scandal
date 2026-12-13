@@ -37,8 +37,8 @@ use scandal::io::{
 };
 use scandal::plan::{
     BoundExpression, ColMask, EvalCx, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldTable,
-    IoCx, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity, and_collect,
-    col, gt, lit, not_eq,
+    IoCx, LazyLayout, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity,
+    and_collect, col, gt, lit, not_eq,
 };
 use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
 use scandal::split::WindowedPlan;
@@ -654,6 +654,10 @@ struct AsyncLazyFile {
 }
 
 impl LazyNode for AsyncLazyFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }

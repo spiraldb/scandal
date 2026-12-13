@@ -13,7 +13,7 @@ use super::PlanPart;
 use crate::compile::Blueprint;
 use crate::format::{ScanRequest, ScanSpec};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
-use crate::plan::{IoCx, LazyNode, PartitionIndex, PartitionSource, Plan, ScanQuery};
+use crate::plan::{IoCx, LazyLayout, LazyNode, PartitionIndex, PartitionSource, Plan, ScanQuery};
 
 fn int() -> DType {
     DType::Primitive(PType::I64, Nullability::NonNullable)
@@ -27,6 +27,10 @@ struct Piece {
 }
 
 impl LazyNode for Piece {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn has_exact_row_count(&self) -> bool {
         self.rows != 0
     }
@@ -74,6 +78,10 @@ impl Pieces {
 }
 
 impl LazyNode for Pieces {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Directory(None)
+    }
+
     fn row_count(&self) -> u64 {
         self.0.row_count()
     }
@@ -276,6 +284,10 @@ fn addressed_children_retain_host_binding_and_absolute_offsets() -> VortexResult
 struct DeferredFile(Piece, Mutex<Option<oneshot::Receiver<()>>>);
 
 impl LazyNode for DeferredFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn row_count(&self) -> u64 {
         100
     }

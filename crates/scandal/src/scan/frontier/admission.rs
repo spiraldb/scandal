@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use super::{Frontier, PartitionRun, Placement, RetainedEvidence};
-use crate::plan::{Plan, RegionIndex, RowSequence};
+use crate::plan::{LazyLayout, Plan, RegionIndex, RowSequence};
 use crate::scan::planner::fold::AggregateDemand;
 use crate::sync::WaitQueue;
 
@@ -89,23 +89,6 @@ impl SourcePosition {
     }
 }
 
-/// A file slot is provisional until its first in-file split. Descendants
-/// then share it, even through conservative virtual chunk descriptions.
-/// They must never wait for a second slot held by their own siblings.
-#[derive(Clone, Debug)]
-pub(crate) enum FileGrant {
-    Reserved(LazyScoutPermit),
-    InFile(LazyScoutPermit),
-}
-
-impl FileGrant {
-    pub(crate) fn permit(&self) -> &LazyScoutPermit {
-        match self {
-            Self::Reserved(g) | Self::InFile(g) => g,
-        }
-    }
-}
-
 /// Values inherited by visits, payloads, pending operations and stolen work.
 /// Only the evidence vector determines whether proofs need revalidation.
 #[derive(Clone, Debug, Default)]
@@ -121,7 +104,7 @@ pub(crate) struct RegionContext {
     /// within this particular visit when a dynamic proof advances.
     pub(crate) visit_offset: u64,
     pub(super) hints: Option<Arc<super::visits::ZoneHints>>,
-    pub(crate) grant: Option<FileGrant>,
+    pub(crate) grant: Option<LazyScoutPermit>,
     /// Retain a racing filter page only until its region is pruned or consumed.
     pub(crate) speculative: Option<Arc<crate::io::IoScope>>,
 }
@@ -146,7 +129,10 @@ impl RegionContext {
             Plan::RowSequence(_) | Plan::Indexed { .. } | Plan::Deleted { .. } => return,
             Plan::Lazy(node)
                 if !root_deletes
-                    && (node.discovery().is_some() || node.file_layout().is_some()) =>
+                    && (matches!(
+                        node.layout(),
+                        LazyLayout::Descriptor(_) | LazyLayout::Directory(Some(_))
+                    )) =>
             {
                 return;
             }
@@ -174,21 +160,9 @@ pub(super) struct RunGrant {
 
 impl PartitionRun {
     pub(super) fn share_grant(mut self) -> Self {
-        // A lazy manifest initially needs a file slot itself. Once it
-        // reveals independent files, each child competes for its own slot.
-        // Only partitions inside the same open file share its grant.
-        let permit = match self.retained_evidence.grant.take() {
-            Some(FileGrant::Reserved(_))
-                if self
-                    .source
-                    .children()
-                    .is_some_and(RowSequence::may_open_files) =>
-            {
-                None
-            }
-            Some(FileGrant::Reserved(grant) | FileGrant::InFile(grant)) => Some(grant),
-            None => None,
-        };
+        // Every split under a file shares its grant. The directory's
+        // pre-materialization hint cannot create or revoke file ownership.
+        let permit = self.retained_evidence.grant.take();
         self.grant = permit.map(|grant| {
             Arc::new(Mutex::new(RunGrant {
                 remaining: self.grant_count(),
@@ -201,22 +175,24 @@ impl PartitionRun {
     pub(crate) fn child_context(
         &self,
         physical: usize,
+        placement: Placement,
         permit: Option<LazyScoutPermit>,
     ) -> RegionContext {
         let mut context = self.retained_evidence.clone();
         context.partitioned = true;
         context.position.descend(physical);
+        context.placement = placement;
         context.grant = match &self.grant {
-            None => permit.map(FileGrant::Reserved),
+            None => permit,
             Some(shared) => {
                 let mut run = shared.lock();
+                debug_assert!(permit.is_none() && run.remaining > 0);
                 run.remaining -= 1;
-                let grant = if run.remaining == 0 {
+                if run.remaining == 0 {
                     run.grant.take()
                 } else {
                     run.grant.clone()
-                };
-                grant.map(FileGrant::InFile)
+                }
             }
         };
         context

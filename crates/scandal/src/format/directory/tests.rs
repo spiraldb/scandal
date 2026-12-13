@@ -12,7 +12,7 @@ use super::{Directory, KeepOpened};
 use crate::compile::Blueprint;
 use crate::format::{FileFormat, ScanRequest, ScanSpec, ScanTuning};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
-use crate::plan::{IoCx, LazyNode, Plan, RowSet};
+use crate::plan::{IoCx, LazyLayout, LazyNode, Plan, RowSet};
 use crate::scan::{OrderMode, Progress};
 use crate::split::{ResolvedDeleteSource, SplitProgress, Splitter};
 
@@ -33,6 +33,10 @@ struct StubFile {
 }
 
 impl LazyNode for StubFile {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn is_reusable_metadata(&self) -> bool {
         self.reusable
     }

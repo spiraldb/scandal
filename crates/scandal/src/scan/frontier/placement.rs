@@ -107,15 +107,12 @@ impl Placement {
     /// without positional demand may instead start a new local domain.
     pub(crate) fn resolve(&mut self, plan: &Plan, required: bool) -> VortexResult<()> {
         let count = plan.row_domain().exact_count();
-        if count.is_none() && self.count().is_some() {
-            // Transparent wrappers cannot weaken an exact directory span.
-            let mut descriptor = plan;
-            while let Plan::Indexed { data, .. } | Plan::Deleted { data, .. } = descriptor {
-                descriptor = data.as_ref();
-            }
-            if matches!(descriptor,Plan::Lazy(node) if node.discovery().is_some()) {
-                return Ok(());
-            }
+        // A schema projection or window may hide the raw metadata operation.
+        // An exact parent still places the lazy child until expansion supplies
+        // its own extent. Never manufacture positions for a directory with
+        // unknown internal seams.
+        if count.is_none() && self.count().is_some() && plan.lazy_layout().is_some() {
+            return Ok(());
         }
         if count == Some(0) {
             return Ok(());

@@ -22,8 +22,8 @@ use scandal::compile::CompiledConjunct;
 use scandal::format::FilePlan;
 use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, DeleteSource, FieldId, IoCx, ScanQuery};
+use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -165,6 +165,10 @@ impl VortexFileNode {
 }
 
 impl LazyNode for VortexFileNode {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn is_reusable_metadata(&self) -> bool {
         true
     }

@@ -8,7 +8,8 @@ use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::format::{FilePlan, FileZone, FileZones, ScanRequest, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, EvidenceSource, FieldMaskOps, IoCx, LazyNode, Plan, ZoneBounds, ZoneSelection,
+    AggRequest, EvidenceSource, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan, ZoneBounds,
+    ZoneSelection,
 };
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
@@ -112,6 +113,10 @@ struct PlannedStrides {
 }
 
 impl LazyNode for PlannedStrides {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::InFile
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }

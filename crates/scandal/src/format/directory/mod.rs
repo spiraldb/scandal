@@ -14,7 +14,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{FileFormat, Layout, PlanPart, ScanRequest};
 use crate::io::ObjectSpec;
-use crate::plan::{FileDiscovery, IoCx, LazyNode, Plan, RowSequence, SchemaProjection};
+use crate::plan::{FileDiscovery, IoCx, LazyLayout, LazyNode, Plan, RowSequence, SchemaProjection};
 
 /// Keeps the files a directory opens while the scan runs, so the host can hand them to later
 /// directories already open.
@@ -200,9 +200,9 @@ impl UnopenedFile {
         // how to look up an existing identity on the scheduler.
         io.bind_object(object)?;
         let file = format.open(object, io).await?;
-        if file.discovery().is_some() {
+        if !matches!(file.layout(), LazyLayout::File | LazyLayout::InFile) {
             vortex_bail!(
-                "format returned an unopened descriptor for {}",
+                "format did not return an opened file for {}",
                 object.identity.location
             );
         }
@@ -242,8 +242,8 @@ impl FileDiscovery for UnopenedFile {
 }
 
 impl LazyNode for UnopenedFile {
-    fn discovery(&self) -> Option<&dyn FileDiscovery> {
-        Some(self)
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Descriptor(self)
     }
 
     fn is_reusable_metadata(&self) -> bool {

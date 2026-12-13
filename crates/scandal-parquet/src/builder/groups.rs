@@ -12,8 +12,8 @@ use scandal::ScanQuery;
 use scandal::format::ScanRequest;
 use scandal::io::{IoIntent, IoRequest, IoRequestId, Priority};
 use scandal::plan::{
-    AggRequest, DeleteSource, FieldId, IoCx, LazyNode, PartitionIndex, PartitionSource, Plan,
-    ReadPreview, RowSet, ValueBound,
+    AggRequest, DeleteSource, FieldId, IoCx, LazyLayout, LazyNode, PartitionIndex, PartitionSource,
+    Plan, ReadPreview, RowSet, ValueBound,
 };
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -337,9 +337,10 @@ struct PendingPages {
 }
 
 impl LazyNode for PendingPages {
-    fn is_unopened_file(&self) -> bool {
-        false
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::InFile
     }
+
     fn row_count(&self) -> u64 {
         self.row_count
     }

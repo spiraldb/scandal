@@ -401,6 +401,29 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
     panic!("no progress on a single surviving list")
 }
 
+#[derive(Debug)]
+struct Manifest(Arc<Plan>);
+
+impl LazyNode for Manifest {
+    fn layout(&self) -> crate::plan::LazyLayout<'_> {
+        crate::plan::LazyLayout::Directory(None)
+    }
+
+    fn row_count(&self) -> u64 {
+        self.0.row_count()
+    }
+    fn dtype(&self) -> &DType {
+        self.0.dtype()
+    }
+    fn expand<'a>(
+        &'a self,
+        _: &'a ScanRequest,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        ready(Ok(self.0.clone())).boxed()
+    }
+}
+
 #[test]
 fn a_manifest_grant_cannot_open_every_file_in_a_directory() -> VortexResult<()> {
     let dtype = DType::Struct(
@@ -422,11 +445,10 @@ fn a_manifest_grant_cannot_open_every_file_in_a_directory() -> VortexResult<()> 
             })))
         })
         .collect();
-    let manifest = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
-        dtype: dtype.clone(),
-        inner: Plan::from_partitions(dtype.clone(), files),
-        recorded_filters: Arc::default(),
-    })));
+    let manifest = Arc::new(Plan::Lazy(Arc::new(Manifest(Plan::from_partitions(
+        dtype.clone(),
+        files,
+    )))));
     let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
     let scan = Scan::builder_with_scheduler(
         manifest,

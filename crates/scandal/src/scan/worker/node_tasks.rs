@@ -4,6 +4,7 @@ use vortex_error::vortex_bail;
 
 use super::*;
 use crate::format::Region;
+use crate::plan::LazyLayout;
 
 impl Worker {
     pub(super) fn spawn_delete_task(
@@ -28,7 +29,9 @@ impl Worker {
     /// A resident directory is available before any projection. Its
     /// descriptors must describe the same input as the parent.
     pub(super) fn directory(node: &dyn LazyNode) -> VortexResult<Option<&Arc<Plan>>> {
-        let layout = node.file_layout();
+        let LazyLayout::Directory(layout) = node.layout() else {
+            return Ok(None);
+        };
         if let Some(files) = layout
             && files.dtype() != node.dtype()
         {
@@ -58,7 +61,7 @@ impl Worker {
             },
             |node, keep, io| {
                 Box::pin(async move {
-                    let Some(source) = node.discovery() else {
+                    let LazyLayout::Descriptor(source) = node.layout() else {
                         vortex_bail!("file no longer offers metadata discovery");
                     };
                     let file = source.open(keep.as_deref(), io).await?;
@@ -69,8 +72,8 @@ impl Worker {
                             file.dtype()
                         );
                     }
-                    if file.discovery().is_some() {
-                        vortex_bail!("metadata discovery returned another unopened file");
+                    if !matches!(file.layout(), LazyLayout::File | LazyLayout::InFile) {
+                        vortex_bail!("metadata discovery must return the opened file");
                     }
                     Ok(Arc::new(Plan::Lazy(file)))
                 })

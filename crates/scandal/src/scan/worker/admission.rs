@@ -5,30 +5,70 @@ use crate::plan::Plan;
 use crate::scan::frontier::{
     DiscoveryClaim, DiscoveryHold, LazyScoutPermit, PartitionRun, PrefixWork, Visit,
 };
-use crate::scan::scheduling::turn::{AdmissionStop, Purpose};
+use crate::scan::planner::regions::RegionStep;
+use crate::scan::scheduling::turn::{Admission, AdmissionStop, Purpose, Turn};
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
 impl Worker {
-    pub(super) fn admit_prefix(&mut self, purpose: Purpose) -> VortexResult<bool> {
+    pub(super) fn admit_step(
+        &self,
+        admission: Admission,
+        turn: &Turn,
+        purpose: Purpose,
+        step: RegionStep,
+        visits: Option<usize>,
+    ) -> Result<(), AdmissionStop> {
+        admission.admits(step)?;
+        if purpose == Purpose::Overlap
+            && let Some(visits) = visits
+            && !self.shared.frontier.has_discovery()
+            && turn.local_share_used(
+                visits,
+                self.peers(),
+                self.scheduling.rtt_ns > 0
+                    && self.scheduling.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion,
+            )
+        {
+            return Err(AdmissionStop::FairShare);
+        }
+        Ok(())
+    }
+
+    pub(super) fn admit_prefix(
+        &mut self,
+        admission: Admission,
+        turn: &Turn,
+        mut purpose: Purpose,
+        stop: &mut AdmissionStop,
+    ) -> VortexResult<bool> {
         let Some(buffer) = self.shared.output.order_buffer() else {
             return Ok(false);
         };
-        let Some((work, permit, hold)) = self
-            .shared
-            .frontier
-            .take_prefix(buffer.next_expected_row(), |start| {
-                buffer.can_start_run_child(start)
-            })
-        else {
+        let Some((work, permit, hold)) = self.shared.frontier.take_prefix(|start, step, visits| {
+            let expected = buffer.admit_child(start)?;
+            if start == expected {
+                purpose = Purpose::Demand;
+            } else {
+                if let Err(reason) = self.admit_step(admission, turn, purpose, step, visits) {
+                    *stop = reason;
+                    return None;
+                }
+                if step == RegionStep::Expand && !admission.allow_file {
+                    *stop = AdmissionStop::FileGrant;
+                    return None;
+                }
+            }
+            Some(expected)
+        }) else {
             return Ok(false);
         };
         match work {
             PrefixWork::Run(run, index) => {
                 self.start_claimed_child(&run, Some(index), purpose, permit, hold)
             }
-            PrefixWork::Ready(item, _) => {
-                self.advance_visit(*item, hold, purpose.lookahead())?;
+            PrefixWork::Ready(item) => {
+                self.advance_visit(item.work, hold, purpose.lookahead())?;
                 Ok(true)
             }
         }
@@ -63,8 +103,9 @@ impl Worker {
             };
             self.advance_window(&claim.run);
             let task = self.open_metadata(Arc::clone(&claim.node), true);
-            let mut context = claim.run.child_context(claim.physical, claim.grant);
-            context.placement = claim.placement;
+            let context = claim
+                .run
+                .child_context(claim.physical, claim.placement, claim.grant);
             let visit = Visit::whole(
                 Arc::new(Plan::Lazy(claim.node)),
                 claim.run.satisfaction.clone(),
@@ -119,9 +160,8 @@ impl Worker {
         };
         self.advance_window(run);
         let child = run.child(i)?;
-        let provisional = permit.is_some() && run.sequence_dtype().is_some();
-        let mut context = run.child_context(child.physical, permit);
-        context.placement = child.placement;
+        let provisional = permit.is_some();
+        let mut context = run.child_context(child.physical, child.placement, permit);
         let mut satisfaction = run.satisfaction.clone();
         let mut selection = child.selection(&mut context, &mut satisfaction)?;
         if self.shared.output.order_buffer().is_some() {
@@ -150,7 +190,7 @@ impl Worker {
         });
         let plan = child.materialize(query.as_deref())?;
         self.bind_placement(&mut context, selection.is_some(), &plan)?;
-        if provisional && !plan.is_unopened_file() {
+        if provisional && !plan.requires_file_grant() {
             context.grant = None;
         }
         self.advance_visit(

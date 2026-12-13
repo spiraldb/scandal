@@ -19,8 +19,8 @@ use scandal::io::{
     ReadResult, ReadTarget,
 };
 use scandal::plan::{
-    EvalCx, EvidenceSource, IoCx, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan,
-    ReadBuffers, RowIdLeaf, RowSet, ScanQuery, ZoneBounds, eq, lit, root,
+    EvalCx, EvidenceSource, IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource,
+    Plan, ReadBuffers, RowIdLeaf, RowSet, ScanQuery, ZoneBounds, eq, lit, root,
 };
 use scandal::scan::{OrderMode, Scan, ScanOptions, Step, Worker};
 use tokio::runtime::Builder;
@@ -373,6 +373,10 @@ struct File {
 }
 
 impl LazyNode for File {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn has_exact_row_count(&self) -> bool {
         true
     }
@@ -565,6 +569,10 @@ mod perf;
 struct Unopened;
 
 impl LazyNode for Unopened {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::File
+    }
+
     fn row_count(&self) -> u64 {
         0
     }
