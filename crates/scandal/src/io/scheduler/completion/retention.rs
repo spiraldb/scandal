@@ -7,6 +7,7 @@ use vortex_buffer::Alignment;
 
 use super::super::reservation::Acknowledging;
 use crate::budget::{CachedPermit, DetachPolicy};
+use crate::io::scope::ScopeId;
 use crate::io::types::{ByteRead, MemoryPlacement};
 use crate::sync::Callbacks;
 
@@ -19,8 +20,20 @@ use super::{IoScheduler, SliceUse};
 #[derive(Default)]
 pub(super) struct Interest {
     slab: Option<(u64, u64)>,
-    shared_only: bool,
+    gap: bool,
     slices: SmallVec<[(usize, Alignment); 2]>,
+}
+
+impl DemandEntry {
+    fn keeps_member(&self) -> bool {
+        self.wants_retention()
+            || self.retainers.iter().any(|r| {
+                !self
+                    .fetches
+                    .iter()
+                    .any(|fetch| r.consumed_by(fetch.scope_id))
+            })
+    }
 }
 
 impl Interest {
@@ -49,14 +62,7 @@ impl Interest {
                     .iter()
                     .any(|r| !matches!(r.hint, Hint::Ahead(..)));
             shared |= entry.wants_retention();
-            if entry.wants_retention()
-                || entry.retainers.iter().any(|r| {
-                    !entry
-                        .fetches
-                        .iter()
-                        .any(|fetch| r.consumed_by(fetch.scope_id))
-                })
-            {
+            if entry.keeps_member() {
                 // Discovery replaces suffix keys with absolute ranges. Only
                 // an addressable host slab can outlive this publication.
                 if matches!(key.0, ByteRead::Range { .. }) {
@@ -84,8 +90,7 @@ impl Interest {
         // except when a few one-shot hints would pin a large backing allocation.
         if scope_owned && group.placement == MemoryPlacement::Host && len > 0 {
             let useful_gap = len > useful && !DetachPolicy::should_detach(retained, len);
-            interest.shared_only =
-                !useful_gap && matches!(group.physical_read, ByteRead::Range { .. });
+            interest.gap = len > useful || matches!(group.physical_read, ByteRead::Suffix { .. });
             interest.slab = match group.physical_read {
                 ByteRead::Range { offset, .. }
                     if len == group.physical_read.len() && (shared || useful_gap) =>
@@ -137,7 +142,7 @@ impl Interest {
             && let Some(grant) =
                 Grant::acquire(scheduler, parent.len(), MemoryPlacement::Host, funded)
         {
-            retention.shared_only = self.shared_only;
+            retention.gap = self.gap.then(Gap::default);
             retention.slab = Some(CoalescedSlab {
                 backing: physical.len(),
                 placement: MemoryPlacement::Host,
@@ -229,10 +234,18 @@ impl Grant {
     }
 }
 
+// A provisional slab grant carries no authority to pin bytes on behalf
+// of a one-shot reader. Decide that only after selecting every recipient.
+#[derive(Default)]
+struct Gap {
+    candidates: SmallVec<[(ScopeId, ByteRead); 2]>,
+    retained: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Retention {
     slab: Option<CoalescedSlab>,
-    shared_only: bool,
+    gap: Option<Gap>,
     held: SmallVec<[(usize, Option<EntryState>); 2]>,
     next: usize,
 }
@@ -248,8 +261,11 @@ impl Retention {
             .extend(entry.shared_scopes.iter().map(|&scope| (scope, read)));
         // Only a real gap (or a discovered suffix) gives a one-shot consumer
         // an independent reason to keep the entire transfer.
-        if !self.shared_only {
-            slab.owners.extend(
+        if let Some(gap) = &mut self.gap {
+            if entry.keeps_member() {
+                gap.retained = gap.retained.saturating_add(read.len());
+            }
+            gap.candidates.extend(
                 entry
                     .retainers
                     .iter()
@@ -305,6 +321,12 @@ impl Retention {
         demand: &mut Demand,
         superseded: &mut DeferredCacheDrops,
     ) {
+        if let Some(gap) = self.gap.take()
+            && let Some(slab) = &mut self.slab
+            && !DetachPolicy::should_detach(gap.retained, slab.buffer.len())
+        {
+            slab.owners.extend(gap.candidates);
+        }
         let Some(slab) = self.slab.take_if(|slab| !slab.owners.is_empty()) else {
             return;
         };

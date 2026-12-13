@@ -136,6 +136,7 @@ impl IoScheduler {
                 // No future completion can make this hint fit the window.
                 let limit = self.limits.in_flight_bytes;
                 let mut refusing = None;
+                let mut handoff = false;
                 let admission = if offer.seed.priority == Priority::Prefetch
                     && limit != 0
                     && offer.seed.key.0.len() > limit
@@ -209,6 +210,12 @@ impl IoScheduler {
                             invalidated.insert((object, sub_idx));
                             break;
                         }
+                        // A scoped drain cannot settle another session's
+                        // refusal. A global driver may have parked while
+                        // this offer held the only visible ticket.
+                        handoff = session_filter.is_some()
+                            && current.is_none()
+                            && offer.required_by(&demand, None).is_some();
                         if matches!(decision, Admission::Denied(_)) {
                             refusing = current
                                 .filter(|(_, s)| {
@@ -233,7 +240,7 @@ impl IoScheduler {
                         // Restore immediately for a competing driver, but
                         // advance this turn past the blocked operation.
                         after = Some(offer.seed.ticket());
-                        offer.seed.restore(&mut demand);
+                        restored |= offer.seed.restore(&mut demand) && handoff;
                         continue;
                     }
                     Admission::DeclineHint | Admission::Denied(_) => {

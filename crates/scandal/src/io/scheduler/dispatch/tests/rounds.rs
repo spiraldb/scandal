@@ -143,6 +143,36 @@ impl Wake for Retry {
 }
 
 #[test]
+fn session_pricing_cannot_hide_another_sessions_required_refusal() {
+    let host = Arc::new(Limited::default());
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(SegmentBudget::new(1024).with_accountant(host.clone())),
+    ));
+    let key = ReadTarget::new(
+        io.register(ObjectSpec::nvme("shared", None)),
+        ByteRead::range(0, 64),
+    );
+    let hint = io.scope().speculative_child();
+    let mut a = hint.session();
+    let _ = a.submit(key, IoIntent::Fetch(Priority::Demand));
+    hint.flush(&mut a);
+    let required = io.scope();
+    let mut b = required.session();
+    let _ = b.submit(key, IoIntent::Fetch(Priority::Demand));
+    required.flush(&mut b);
+    let driver = io.driver_waiter();
+    assert_eq!(io.issue_reads(Some(a.id()), 1).len(), 0);
+    // Pricing may remove the seed while the global driver registers.
+    // A filtered drain must leave it visible or signal the handoff.
+    assert!(host.0.load(Ordering::Relaxed) == 0 || driver.has_advanced());
+    assert_eq!(io.issue_reads(None, 1).len(), 0);
+    let mut done = Vec::new();
+    assert_eq!(b.poll_completions(&mut done), 1);
+    assert!(done[0].result.is_err());
+}
+
+#[test]
 fn callback_created_work_cannot_extend_an_admission_turn() {
     let host = Arc::new(Limited::default());
     let io = Arc::new(IoScheduler::new(

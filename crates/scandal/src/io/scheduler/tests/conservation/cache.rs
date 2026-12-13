@@ -256,6 +256,41 @@ fn a_declined_late_subscriber_cannot_retain_the_required_transfer() {
 }
 
 #[test]
+fn rejected_retention_does_not_enlarge_an_independent_gap_hint() {
+    for retain in [false, true] {
+        let pool = SegmentBudget::new(32);
+        let _busy = pool.try_force_acquire(16).unwrap();
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool.clone())));
+        let object = io.register(ObjectSpec::nvme("gap", Some(16)));
+        let first = ReadTarget::new(object, ByteRead::range(0, 8));
+        let last = ReadTarget::new(object, ByteRead::range(15, 1));
+        let hints = io.scope();
+        let mut h = hints.session();
+        let _ = h.submit(last, IoIntent::Announce);
+        hints.flush(&mut h);
+        let owner = io.scope();
+        let mut reads = ReadBatchBuilder::default();
+        reads.add_fetch(first);
+        reads.add_fetch(last);
+        let batch = owner.submit_batch(&mut owner.session(), reads, Priority::Demand);
+        let (pr, ack) = io.issue_reads(None, 1).next().unwrap();
+        assert_eq!(pr.read.len(), 16);
+        let child = owner.speculative_child();
+        let mut reads = ReadBatchBuilder::default();
+        let align = Alignment::new(8);
+        reads.add_fetch_retained(first.with_alignment(align), retain);
+        let join = child.submit_batch(&mut child.session(), reads, Priority::Demand);
+        let weak =
+            ByteBuffer::copy_from_preferred_aligned([1; 17], align, None).slice_unaligned(1..);
+        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(weak), None)));
+        assert!(matches!(join.poll(), ReadBatchStep::Ready(Err(_))));
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+        assert_eq!(io.admission().retained_bytes, 0);
+        assert_eq!(pool.total_bytes(), 16);
+    }
+}
+
+#[test]
 fn late_alignment_reopens_all_siblings_before_a_direct_batch_can_pin_the_slab() {
     for (same_member, reverse) in [(false, false), (false, true), (true, false)] {
         let len = if same_member { 8 } else { 16 };
