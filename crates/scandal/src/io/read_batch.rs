@@ -29,7 +29,6 @@ pub(crate) struct BatchSink(Weak<BatchState>);
 
 pub(crate) mod unclaimed;
 use unclaimed::Binding;
-pub(crate) use unclaimed::InputPull;
 pub(super) use unclaimed::RequiredBy;
 
 impl BatchSink {

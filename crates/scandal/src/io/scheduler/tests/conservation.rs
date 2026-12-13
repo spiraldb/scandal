@@ -15,7 +15,6 @@ use vortex_buffer::{Alignment, Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::budget::{HostMemoryAccountant, SegmentBudget};
-use crate::io::read_batch::InputPull;
 use crate::io::{
     ByteRead, DeviceId, IoIntent, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity,
     ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,

@@ -14,8 +14,9 @@ use crate::io::scope::{FetchAdmission, IoScope};
 use crate::io::session::{IoSession, SessionId};
 use crate::sync::{Callbacks, WaitQueue, WaitRegistration, Waiter};
 
-use super::unclaimed::{Claim, InputPull};
+use super::unclaimed::Claim;
 use super::{PlacedBuffer, ReadBatch, ReadBatchBuilder, ReadBatchStep};
+use crate::budget::segment_budget::InputWait;
 
 /// Eager format input. The scope authorizes retries without lending
 /// the format a mutable session across a suspension.
@@ -31,14 +32,13 @@ struct Replay<'scope> {
     epoch: u64,
     session: SessionId,
     fetches: Arc<AtomicUsize>,
-    pull: Arc<InputPull>,
+    wait: Option<Arc<InputWait>>,
     bridge: Option<WaitRegistration>,
 }
 
 impl Drop for Replay<'_> {
     fn drop(&mut self) {
-        self.bridge = None;
-        self.pull.pause();
+        self.disarm();
     }
 }
 
@@ -47,9 +47,15 @@ impl Replay<'_> {
         self.scope.scheduler()
     }
 
-    fn arm(&mut self, batch: &ReadBatch) -> Waiter {
+    fn disarm(&mut self) {
         self.bridge = None;
-        self.pull.pause();
+        if let Some(wait) = self.wait.take() {
+            wait.invalidate();
+        }
+    }
+
+    fn arm(&mut self, batch: &ReadBatch) -> Waiter {
+        self.disarm();
         let Some(ready) = batch.waiter() else {
             return Waiter::ready();
         };
@@ -59,7 +65,8 @@ impl Replay<'_> {
             return Waiter::ready();
         };
         self.bridge = Some(bridge);
-        self.pull.park(wait);
+        batch.sponsor(&wait);
+        self.wait = Some(wait);
         host
     }
 }
@@ -81,15 +88,14 @@ impl<'scope> FormatBatch<'scope> {
                     && priority != Priority::Prefetch
             })
             .map(|budget| {
-                let pull = Arc::new(InputPull::default());
-                batch.bind_pull(&pull, budget.unclaimed());
+                batch.track(budget.unclaimed());
                 let mut replay = Box::new(Replay {
                     scope,
                     budget,
                     epoch: scope.epoch(),
                     session: session.id(),
                     fetches: session.flushed_fetches_counter(),
-                    pull,
+                    wait: None,
                     bridge: None,
                 });
                 let _ = replay.arm(&batch);
@@ -109,8 +115,8 @@ impl<'scope> FormatBatch<'scope> {
             return ReadBatchStep::Ready(self.batch.take_entries().map_err(Arc::new));
         };
         if !self.batch.is_ready() {
-            if let Some(waiter) = replay.pull.pending_waiter() {
-                return ReadBatchStep::Blocked(waiter);
+            if let Some(wait) = replay.wait.as_ref().filter(|w| w.pending()) {
+                return ReadBatchStep::Blocked(wait.waiter());
             }
             let waiter = replay.arm(&self.batch);
             replay.scheduler().notify_driver();
@@ -118,8 +124,7 @@ impl<'scope> FormatBatch<'scope> {
         }
         let _callbacks = Callbacks::enter();
         let _turn = replay.budget.consumer_turn();
-        replay.bridge = None;
-        replay.pull.pause();
+        replay.disarm();
         let mut submits = Vec::new();
         match self.batch.claim_into(replay.session, &mut submits) {
             Err(err) => ReadBatchStep::Ready(Err(Arc::new(err))),

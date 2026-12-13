@@ -90,7 +90,6 @@ fn reclaiming_partial_input_keeps_the_original_failure_and_wait_epoch() {
         IoLimits::new(128, 2),
         Some(budget.clone()),
     ));
-    let pull = Arc::new(InputPull::default());
     let scope = io.scope();
     let mut b = ReadBatchBuilder::default();
     for name in ["partial", "unfinished"] {
@@ -98,7 +97,7 @@ fn reclaiming_partial_input_keeps_the_original_failure_and_wait_epoch() {
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
     }
     let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
-    batch.bind_pull(&pull, budget.unclaimed());
+    batch.track(budget.unclaimed());
     let mut reads = io.issue_reads(None, 2);
     let (_, a) = reads.next().unwrap();
     let (_, b) = reads.next().unwrap();
@@ -122,7 +121,7 @@ fn reclaiming_partial_input_keeps_the_original_failure_and_wait_epoch() {
 
 #[test]
 fn denial_from_an_earlier_pull_cannot_reject_a_new_wait() {
-    struct Reject(Mutex<Option<(Arc<InputPull>, Arc<InputWait>)>>);
+    struct Reject(Mutex<Option<Arc<InputWait>>>);
     impl fmt::Debug for Reject {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("Reject")
@@ -130,9 +129,8 @@ fn denial_from_an_earlier_pull_cannot_reject_a_new_wait() {
     }
     impl HostMemoryAccountant for Reject {
         fn try_grow(&self, _bytes: usize) -> VortexResult<()> {
-            if let Some((pull, next)) = self.0.lock().take() {
-                pull.pause();
-                pull.park(next);
+            if let Some(wait) = self.0.lock().take() {
+                wait.invalidate();
             }
             Err(vortex_err!("injected refusal"))
         }
@@ -146,10 +144,6 @@ fn denial_from_an_earlier_pull_cannot_reject_a_new_wait() {
         IoLimits::new(128, 2),
         Some(budget.clone()),
     ));
-    let pull = Arc::new(InputPull::default());
-    let wake = Arc::new(WaitQueue::new());
-    pull.park(budget.input_wait(&wake));
-    *host.0.lock() = Some((pull.clone(), budget.input_wait(&wake)));
     let obj = io.register(ObjectSpec::nvme("reentrant", Some(64)));
     let scope = io.scope();
     let mut b = ReadBatchBuilder::default();
@@ -161,7 +155,12 @@ fn denial_from_an_earlier_pull_cannot_reject_a_new_wait() {
     );
     scope.flush(&mut direct);
     let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
-    batch.bind_pull(&pull, budget.unclaimed());
+    batch.track(budget.unclaimed());
+    let earlier = budget.input_wait(&Arc::new(WaitQueue::new()));
+    let next = budget.input_wait(&Arc::new(WaitQueue::new()));
+    batch.sponsor(&earlier);
+    batch.sponsor(&next);
+    *host.0.lock() = Some(earlier);
     assert_eq!(io.issue_reads(None, 1).len(), 0);
     let mut done = Vec::new();
     assert_eq!(direct.poll_completions(&mut done), 1);
@@ -170,7 +169,6 @@ fn denial_from_an_earlier_pull_cannot_reject_a_new_wait() {
     assert_eq!(io.issue_reads(None, 1).len(), 0);
     assert!(batch.claim(&mut scope.session()).is_err());
     assert!(!io.has_pending_io());
-    pull.pause();
 }
 
 pub(super) struct Fault;

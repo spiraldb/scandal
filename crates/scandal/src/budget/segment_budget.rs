@@ -207,6 +207,7 @@ impl Drop for ConsumerTurn {
 /// The first notification consumes this wait. A wake does not promise
 /// that the host will poll again (e.g. a dropped stream next() future).
 pub(crate) struct InputWait {
+    pub(crate) round: u64,
     wake: Arc<WaitQueue>,
     epoch: u64,
     refunds: WaitQueue,
@@ -269,6 +270,7 @@ impl SegmentBudget {
     pub(crate) fn input_wait(&self, wake: &Arc<WaitQueue>) -> Arc<InputWait> {
         debug_assert!(self.accountant().is_some());
         Arc::new(InputWait {
+            round: self.unclaimed().round(),
             wake: Arc::clone(wake),
             epoch: wake.epoch(),
             refunds: self.inner.queue.clone(),

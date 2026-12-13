@@ -1,6 +1,7 @@
 //! Run the actual format boundary against a hard host ceiling.
 use super::*;
 use crate::plan::IoCx;
+use std::sync::Barrier;
 
 fn key(io: &IoScheduler, name: &str, bytes: u32) -> ReadTarget {
     ReadTarget::new(
@@ -111,5 +112,87 @@ fn abandoned_format_replay_withdraws_unissued_and_preserves_inflight_credit() {
         }
         assert_eq!(ledger.charged(), 0);
         assert!(!io.has_pending_io());
+    }
+}
+
+#[test]
+fn all_contenders_parked_before_a_denial_yield_to_the_same_complete_retry() {
+    let ledger = Ledger::new(8);
+    let budget = SegmentBudget::new(8).with_accountant(ledger.clone());
+    let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget)));
+    let scope = io.scope();
+    let mut session = scope.session();
+    let mut cx = IoCx::new(&scope, &mut session);
+    let mut a = cx.submit_fetch([key(&io, "a", 8)], Priority::Demand);
+    let mut b = cx.submit_fetch([key(&io, "b", 8)], Priority::Demand);
+    let complete = || {
+        let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+        ack.complete(Ok(ledger.read(8)));
+    };
+    complete();
+    complete();
+    assert!(matches!(a.poll(), ReadBatchStep::Blocked(_)));
+    complete();
+    let mut c = cx.submit_fetch([key(&io, "c", 8)], Priority::Demand);
+    let ReadBatchStep::Blocked(wb) = b.poll() else {
+        panic!("expected B retry")
+    };
+    let ReadBatchStep::Blocked(wc) = c.poll() else {
+        panic!("expected C wait")
+    };
+    // B and C can be in different stripes or priced in separate drains.
+    for _ in 0..3 {
+        assert_eq!(io.issue_reads(None, 3).len(), 0);
+    }
+    assert!(wb.has_advanced() && wc.has_advanced());
+    assert!(matches!(a.poll(), ReadBatchStep::Ready(Ok(_))));
+    drop(c);
+    assert!(matches!(b.poll(), ReadBatchStep::Blocked(_)));
+    complete();
+    assert!(matches!(b.poll(), ReadBatchStep::Ready(Ok(_))));
+    assert_eq!(ledger.charged(), 0);
+    assert!(!io.has_pending_io());
+}
+
+#[test]
+fn retiring_a_format_wait_between_delivery_and_notification_never_loses_the_wake() {
+    struct Stop(Barrier);
+    impl Wake for Stop {
+        fn wake(self: Arc<Self>) {
+            self.0.wait();
+            self.0.wait();
+        }
+    }
+    for claim in [true, false] {
+        let ledger = Ledger::new(8);
+        let budget = SegmentBudget::new(8).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget.clone())));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let mut batch =
+            IoCx::new(&scope, &mut session).submit_fetch([key(&io, "footer", 8)], Priority::Demand);
+        let ReadBatchStep::Blocked(old) = batch.poll() else {
+            panic!("missing wait")
+        };
+        let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+        let stop = Arc::new(Stop(Barrier::new(2)));
+        // The publishing pin is released after slot delivery, before notification.
+        let _reg = budget
+            .waiter()
+            .register_scoped(Waker::from(stop.clone()))
+            .unwrap();
+        let bytes = ledger.read(8);
+        thread::scope(|threads| {
+            threads.spawn(move || ack.complete(Ok(bytes)));
+            stop.0.wait();
+            let before = old.has_advanced();
+            let result = claim.then(|| batch.poll());
+            drop(batch);
+            let after = old.has_advanced();
+            stop.0.wait();
+            assert!(!before && after);
+            assert!(!claim || matches!(result, Some(ReadBatchStep::Ready(Ok(_)))));
+        });
+        assert_eq!(ledger.charged(), 0);
     }
 }

@@ -25,7 +25,7 @@ fn equal_priority_direct_join_reactivates_a_dormant_ticket() {
         Priority::Demand,
         std::iter::once((target, MemoryPlacement::Host, false)),
     );
-    wave.bind_pull(&Arc::new(InputPull::default()), budget.unclaimed());
+    wave.track(budget.unclaimed());
     scope.flush(&mut session);
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
     ack.complete(Ok(ledger.read(8)));
@@ -197,7 +197,7 @@ fn a_worker_claim_during_eviction_invalidates_the_previous_refusal() {
         Priority::Demand,
         std::iter::once((key(&io, "producer", 8), MemoryPlacement::Host, false)),
     );
-    input.bind_pull(&Arc::new(InputPull::default()), budget.unclaimed());
+    input.track(budget.unclaimed());
     scope.flush(&mut session);
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
     ack.complete(Ok(ledger.read(8)));
@@ -241,20 +241,18 @@ fn alternating_completions_allow_claim_without_pinning_an_abandoned_pull() {
         let scope = io.scope();
         let mut session = scope.session();
         let mut stage = |name| {
-            let pull = Arc::new(InputPull::default());
             let wave = ReadBatch::stage(
                 &mut session,
                 Priority::Demand,
                 std::iter::once((key(&io, name, 8), MemoryPlacement::Host, false)),
             );
-            wave.bind_pull(&pull, budget.unclaimed());
+            wave.track(budget.unclaimed());
             scope.flush(&mut session);
-            (pull, wave)
+            wave
         };
-        let (a, first) = stage("a");
-        let (b, second) = stage("b");
-        let arm = |pull: &InputPull, batch: &ReadBatch| {
-            pull.pause();
+        let first = stage("a");
+        let second = stage("b");
+        let arm = |batch: &ReadBatch| {
             let wait = budget.input_wait(&Arc::new(WaitQueue::new()));
             let waiter = wait.waiter();
             let bridge = batch
@@ -262,15 +260,15 @@ fn alternating_completions_allow_claim_without_pinning_an_abandoned_pull() {
                 .unwrap()
                 .register_scoped(Waker::from(wait.clone()))
                 .unwrap();
-            pull.park(wait);
+            batch.sponsor(&wait);
             (waiter, bridge)
         };
         let complete = || {
             let (_, ack) = io.issue_reads(None, 1).next().expect("ready input");
             ack.complete(Ok(ledger.read(8)));
         };
-        let _a = arm(&a, &first);
-        let _b = arm(&b, &second);
+        let _a = arm(&first);
+        let _b = arm(&second);
         complete();
         complete();
         let retry = |batch: ReadBatch, session: &mut crate::io::IoSession| {
@@ -283,25 +281,23 @@ fn alternating_completions_allow_claim_without_pinning_an_abandoned_pull() {
             batch
         };
         let first = retry(first, &mut session);
-        let _a = arm(&a, &first);
+        let _a = arm(&first);
         complete();
         let second = retry(second, &mut session);
-        let (signal, _b) = arm(&b, &second);
+        let (signal, _b) = arm(&second);
         // A fair driver alternates A, drain, B, drain. B's first
         // drain must not take A's just-completed retry away again.
         assert_eq!(io.issue_reads(None, 1).len(), 0);
         assert!(signal.has_advanced());
         let mut first = Some(first);
         if !abandon {
-            a.pause();
             assert!(matches!(
                 first.take().unwrap().claim(&mut session).unwrap(),
                 crate::io::read_batch::unclaimed::Claim::Ready(..)
             ));
         }
-        let _b = arm(&b, &second);
+        let _b = arm(&second);
         complete();
-        b.pause();
         assert!(matches!(
             second.claim(&mut session).unwrap(),
             crate::io::read_batch::unclaimed::Claim::Ready(..)

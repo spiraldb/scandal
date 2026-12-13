@@ -1570,7 +1570,7 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
         OrderMode::Unordered,
     )?;
 
-    // Worker 0 starts alone and stages Chunk 0 (local) + Chunks 1..7 (stealable deque) into 1 read.
+    // Worker 0 stages all eight unclaimed chunks in one coalesced read.
     let mut w0 = scan.worker();
     assert!(matches!(w0.poll()?, Step::Blocked(_)));
 
@@ -1583,8 +1583,8 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
     );
     assert_eq!(
         scan.unclaimed_work(),
-        7,
-        "stealable lookahead chunks must remain visible to host thread-join checks"
+        8,
+        "every unclaimed input must remain visible to host thread-join checks"
     );
 
     // Worker 1 joins while the coalesced read is still in flight: must block on StealPool, NOT Done!

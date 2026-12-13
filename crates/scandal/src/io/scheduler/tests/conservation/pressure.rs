@@ -4,18 +4,13 @@ use super::*;
 use crate::io::read_batch::unclaimed::Claim;
 use crate::io::{IoSession, ReadBatch};
 
-fn worker_wave(
-    session: &mut IoSession,
-    budget: &SegmentBudget,
-    pull: &Arc<InputPull>,
-    keys: &[ReadTarget],
-) -> ReadBatch {
+fn worker_wave(session: &mut IoSession, budget: &SegmentBudget, keys: &[ReadTarget]) -> ReadBatch {
     let batch = ReadBatch::stage(
         session,
         Priority::Demand,
         keys.iter().map(|key| (*key, MemoryPlacement::Host, false)),
     );
-    batch.bind_pull(pull, budget.unclaimed());
+    batch.track(budget.unclaimed());
     batch
 }
 
@@ -40,18 +35,11 @@ fn two_active_partial_waves_cannot_deadlock_each_other() {
         let budget = SegmentBudget::new(8).with_accountant(ledger.clone());
         let io = Arc::new(IoScheduler::new(IoLimits::new(8, 2), Some(budget.clone())));
         let scope = io.scope();
-        let a = Arc::new(InputPull::default());
+        let a = budget.input_wait(&Arc::new(WaitQueue::new()));
         let b = if shared_pull {
             a.clone()
         } else {
-            Arc::new(InputPull::default())
-        };
-        let wake = Arc::new(WaitQueue::new());
-        let park = || {
-            a.park(budget.input_wait(&wake));
-            if !shared_pull {
-                b.park(budget.input_wait(&wake));
-            }
+            budget.input_wait(&Arc::new(WaitQueue::new()))
         };
         let mut one = scope.session();
         let mut two = scope.session();
@@ -63,11 +51,12 @@ fn two_active_partial_waves_cannot_deadlock_each_other() {
         };
         let ka = [key("a1"), key("a2")];
         let kb = [key("b1"), key("b2")];
-        let wa = worker_wave(&mut one, &budget, &a, &ka);
-        let wb = worker_wave(&mut two, &budget, &b, &kb);
+        let wa = worker_wave(&mut one, &budget, &ka);
+        let wb = worker_wave(&mut two, &budget, &kb);
         scope.flush(&mut one);
         scope.flush(&mut two);
-        park();
+        wa.sponsor(&a);
+        wb.sponsor(&b);
         for id in [one.id(), two.id()] {
             let (read, ack) = io.issue_reads(Some(id), 1).next().unwrap();
             assert_eq!(read.read.len(), 4);
@@ -79,15 +68,22 @@ fn two_active_partial_waves_cannot_deadlock_each_other() {
             ack.complete(Ok(ledger.read(4)));
         }
         assert!(wa.is_ready() && wb.is_ready());
-        a.pause();
-        b.pause();
+        a.invalidate();
+        b.invalidate();
         let ra = claim_retry(wa, &mut one);
         let rb = claim_retry(wb, &mut two);
         scope.flush(&mut one);
         scope.flush(&mut two);
         assert_eq!(ledger.charged(), 0);
-        park();
-        for (session, wave, keys, pull) in [(&mut one, ra, ka, &a), (&mut two, rb, kb, &b)] {
+        let a = budget.input_wait(&Arc::new(WaitQueue::new()));
+        let b = if shared_pull {
+            a.clone()
+        } else {
+            budget.input_wait(&Arc::new(WaitQueue::new()))
+        };
+        ra.sponsor(&a);
+        rb.sponsor(&b);
+        for (session, wave, keys) in [(&mut one, ra, ka), (&mut two, rb, kb)] {
             let (read, ack) = io
                 .issue_reads(Some(session.id()), 1)
                 .next()
@@ -103,7 +99,6 @@ fn two_active_partial_waves_cannot_deadlock_each_other() {
             assert_ne!(other.object, read.object);
             assert!(keys.iter().any(|k| k.object == other.object));
             ack.complete(Ok(ledger.read(4)));
-            pull.pause();
             let Claim::Ready(out, _) = wave.claim(session).unwrap() else {
                 panic!("unbounded replay")
             };
@@ -111,12 +106,7 @@ fn two_active_partial_waves_cannot_deadlock_each_other() {
             assert_eq!(out[0].0.0, keys[0]);
             assert_eq!(out[1].0.0, keys[1]);
             drop(out);
-            if shared_pull {
-                pull.park(budget.input_wait(&wake));
-            }
         }
-        a.pause();
-        b.pause();
         assert_eq!(ledger.charged(), 0);
         assert!(!io.has_pending_io());
     }
@@ -130,40 +120,41 @@ fn a_shared_slab_does_not_inflate_the_minimum_working_set() {
         let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget.clone())));
         let scope = io.scope();
         let mut session = scope.session();
-        let pull = Arc::new(InputPull::default());
-        let idle = Arc::new(InputPull::default());
         let owner = io.register(ObjectSpec::object_storage("slab", Some(8)));
         let neighbor = ReadTarget::new(owner, ByteRead::range(0, 4));
         let first = ReadTarget::new(owner, ByteRead::range(4, 4));
         let other = io.register(ObjectSpec::nvme("other", Some(8)));
         let last = ReadTarget::new(other, ByteRead::range(0, size));
-        let _paused = worker_wave(&mut session, &budget, &idle, &[neighbor]);
-        let batch = worker_wave(&mut session, &budget, &pull, &[first, last]);
+        let _paused = worker_wave(&mut session, &budget, &[neighbor]);
+        let batch = worker_wave(&mut session, &budget, &[first, last]);
         scope.flush(&mut session);
         let wake = Arc::new(WaitQueue::new());
-        pull.park(budget.input_wait(&wake));
+        let pull = budget.input_wait(&wake);
+        batch.sponsor(&pull);
         let (read, ack) = io.issue_reads(None, 1).next().unwrap();
         assert_eq!(read.read.len(), 8);
         ack.complete(Ok(ledger.read(8)));
         let (next, ack) = io.issue_reads(None, 1).next().unwrap();
         assert_eq!(next.object, other);
         ack.complete(Ok(ledger.read(size as usize)));
-        pull.pause();
+        pull.invalidate();
         let Claim::Restaged { batch, bytes, .. } = batch.claim(&mut session).unwrap() else {
             panic!("larger alias must go")
         };
         assert_eq!(bytes, 4 + u64::from(size));
         assert_eq!(ledger.charged(), 0);
         scope.flush(&mut session);
-        pull.park(budget.input_wait(&wake));
+        let pull = budget.input_wait(&wake);
+        batch.sponsor(&pull);
         if size == 4 {
             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
             assert_eq!(read.read.len(), 4);
             assert_eq!(ledger.charged(), 4);
-            pull.pause();
+            pull.invalidate();
             assert_eq!(ledger.charged(), 4);
             ack.complete(Ok(ledger.read(4)));
-            pull.park(budget.input_wait(&wake));
+            let pull = budget.input_wait(&wake);
+            batch.sponsor(&pull);
             let (_, ack) = io.issue_reads(None, 1).next().unwrap();
             ack.complete(Ok(ledger.read(4)));
             assert!(matches!(batch.claim(&mut session), Ok(Claim::Ready(..))));
@@ -174,7 +165,7 @@ fn a_shared_slab_does_not_inflate_the_minimum_working_set() {
             assert!(batch.is_ready());
             assert!(batch.claim(&mut session).is_err());
         }
-        pull.pause();
+        pull.invalidate();
         assert_eq!(ledger.charged(), 0);
         assert!(!io.has_pending_io());
     }
@@ -189,12 +180,11 @@ fn overlapping_retries_only_pay_for_the_transfers_they_issue() {
         let budget = SegmentBudget::new(8).with_accountant(ledger.clone());
         let io = Arc::new(IoScheduler::new(IoLimits::new(8, 2), Some(budget.clone())));
         let scope = io.scope();
-        let wake = Arc::new(WaitQueue::new());
-        let a = Arc::new(InputPull::default());
+        let a = budget.input_wait(&Arc::new(WaitQueue::new()));
         let b = if shared {
             a.clone()
         } else {
-            Arc::new(InputPull::default())
+            budget.input_wait(&Arc::new(WaitQueue::new()))
         };
         let mut one = scope.session();
         let mut two = scope.session();
@@ -205,8 +195,8 @@ fn overlapping_retries_only_pay_for_the_transfers_they_issue() {
             )
         };
         let [x, y, z] = [key("X"), key("Y"), key("Z")];
-        let restage = |session: &mut IoSession, pull: &Arc<InputPull>, keys: &[ReadTarget]| {
-            let wave = worker_wave(session, &budget, pull, keys);
+        let restage = |session: &mut IoSession, keys: &[ReadTarget]| {
+            let wave = worker_wave(session, &budget, keys);
             scope.flush(session);
             for (_, ack) in io.issue_reads(Some(session.id()), 2) {
                 ack.complete(Ok(ledger.read(4)));
@@ -215,8 +205,8 @@ fn overlapping_retries_only_pay_for_the_transfers_they_issue() {
             assert!(budget.unclaimed().reclaim(&budget, None).0);
             claim_retry(wave, session)
         };
-        let wa = restage(&mut one, &a, &[x, y]);
-        let wb = restage(&mut two, &b, &[y, z]);
+        let wa = restage(&mut one, &[x, y]);
+        let wb = restage(&mut two, &[y, z]);
         let mut first = scope.session();
         let _ = first.submit(x, IoIntent::Fetch(Priority::Demand));
         if contested {
@@ -225,10 +215,8 @@ fn overlapping_retries_only_pay_for_the_transfers_they_issue() {
         scope.flush(&mut first);
         scope.flush(&mut two);
         scope.flush(&mut one);
-        a.park(budget.input_wait(&wake));
-        if !shared {
-            b.park(budget.input_wait(&wake));
-        }
+        wa.sponsor(&a);
+        wb.sponsor(&b);
         let (read, ack) = io.issue_reads(Some(one.id()), 1).next().unwrap();
         assert_eq!(read.object, x.object);
         assert_eq!(ledger.charged(), 4);
@@ -252,6 +240,7 @@ fn overlapping_retries_only_pay_for_the_transfers_they_issue() {
             // X was protected despite B being the first Y subscriber.
             // B lost Z, so release the shared Y before restoring its set.
             let retry = claim_retry(wb, &mut two);
+            retry.sponsor(&b);
             assert_eq!(ledger.charged(), 0);
             scope.flush(&mut two);
             let reads = io.issue_reads(None, 2);
@@ -279,14 +268,13 @@ fn recovery_uses_the_resolved_key_and_never_pins_a_late_slab() {
     let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget.clone())));
     let scope = io.scope();
     let mut session = scope.session();
-    let pull = Arc::new(InputPull::default());
     let slab = io.register(ObjectSpec::object_storage("coalesced", Some(8)));
     let x = ReadTarget::new(slab, ByteRead::range(0, 4));
     let y = ReadTarget::new(
         io.register(ObjectSpec::nvme("suffix", Some(4))),
         ByteRead::suffix(64),
     );
-    let wave = worker_wave(&mut session, &budget, &pull, &[x, y]);
+    let wave = worker_wave(&mut session, &budget, &[x, y]);
     scope.flush(&mut session);
     for _ in 0..2 {
         let (read, ack) = io.issue_reads(None, 1).next().unwrap();
@@ -307,7 +295,8 @@ fn recovery_uses_the_resolved_key_and_never_pins_a_late_slab() {
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 8);
     scope.flush(&mut session);
-    pull.park(budget.input_wait(&Arc::new(WaitQueue::new())));
+    let pull = budget.input_wait(&Arc::new(WaitQueue::new()));
+    batch.sponsor(&pull);
     ack.complete(Ok(ledger.read(8)));
     assert!(matches!(other.poll(), ReadBatchStep::Ready(Ok(_))));
     assert_eq!(ledger.charged(), 0);

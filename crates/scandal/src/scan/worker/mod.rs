@@ -64,7 +64,6 @@ use crate::compile::{
     Blueprint, CompiledConjunct, DictPushdownCompiler, EvidenceEvaluator, IneligibleReason,
 };
 use crate::host::HostScanTelemetry;
-use crate::io::read_batch::InputPull;
 use crate::io::read_batch::unclaimed::Claim;
 use crate::io::{IoIntent, IoRequest, IoSession, Priority, ReadBatch};
 use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
@@ -264,11 +263,18 @@ pub(crate) struct PendingIo {
     carried_bufs: ReadBuffers,
 }
 
+impl PendingIo {
+    pub(super) fn row_start(&self) -> u64 {
+        self.state.lease.row_range().start
+    }
+}
+
 /// Transfer live operations intact, including read batches, delivery cursors,
 /// proofs and grants. Their next poll registers the receiving worker's waker.
 #[derive(Debug)]
 pub(super) struct Handoff {
     slots: Vec<PipelineSlot>,
+    queued: Vec<StealableSlot>,
     fold: Option<ScanAggState>,
 }
 
@@ -277,10 +283,6 @@ pub(super) struct Handoff {
 enum PipelineSlot {
     /// A multi-page interval must reach the ordered head before reading elements.
     AwaitHead(Box<unnest_offsets::PagedLease>),
-    PendingIo {
-        pending: PendingIo,
-        est_bytes: usize,
-    },
     PendingEvidence {
         pending: PendingEvidence,
         est_bytes: usize,
@@ -304,8 +306,7 @@ impl PipelineSlot {
     fn est_bytes(&self) -> usize {
         match self {
             Self::AwaitHead(page) => page.bufs.total_bytes(),
-            Self::PendingIo { est_bytes, .. }
-            | Self::PendingEvidence { est_bytes, .. }
+            Self::PendingEvidence { est_bytes, .. }
             | Self::PendingNode { est_bytes, .. }
             | Self::PendingKv { est_bytes, .. }
             | Self::ReadyCompute { est_bytes, .. } => *est_bytes,
@@ -371,7 +372,6 @@ pub struct Worker {
     slots: Vec<PipelineSlot>,
     wake_queue: Arc<WaitQueue>,
     suspension: Option<Suspension>,
-    input_pull: Option<Arc<InputPull>>,
     /// LIFO stack of claimed `PartitionRun`s: top is the deepest active run (e.g. current file's
     /// chunks for DFS low-memory execution); bottom is the outer run (e.g. multi-file `Lazy`
     /// table list, enabling 1-ahead footer overlap without losing DFS locality).
@@ -445,11 +445,6 @@ impl Worker {
             slots: Vec::with_capacity(4),
             wake_queue,
             suspension: None,
-            input_pull: work
-                .scheduler
-                .budget()
-                .and_then(SegmentBudget::accountant)
-                .map(|_| Arc::new(InputPull::default())),
             local_runs: Vec::with_capacity(2),
             ready_batches: VecDeque::new(),
             stats: WorkerStats::default(),
@@ -681,16 +676,11 @@ impl Worker {
         if est_bytes > 0 {
             self.scheduling.last_bytes = est_bytes;
         }
-        if self.slots.is_empty() {
-            self.slots
-                .push(PipelineSlot::PendingIo { pending, est_bytes });
-        } else {
-            self.deque.push_back(StealableSlot::PendingIo {
-                pool_wake: None,
-                pending: Box::new(pending),
-                est_bytes,
-            });
-        }
+        self.deque.push_back(StealableSlot::PendingIo {
+            pool_wake: None,
+            pending: Box::new(pending),
+            est_bytes,
+        });
     }
 
     fn release_all_slots(&mut self) {
@@ -763,7 +753,7 @@ impl Worker {
     }
 
     fn abort_early(&mut self) {
-        self.end_park();
+        self.pause();
         self.issuer.stop();
         let had_remaining = !self.shared.frontier.is_exhausted()
             || self.local_runs.iter().any(|r| r.cursor.remaining() > 0)
@@ -810,7 +800,8 @@ impl Worker {
     }
 
     fn poll_turn(&mut self, await_input: bool) -> VortexResult<Option<Step>> {
-        self.end_park();
+        self.pause();
+        let mut pulling = false;
         let mut step = if !self.shared.needs_input() {
             None
         } else if self.fold_turn == FoldTurn::Driving && self.issuer.pending() {
@@ -826,6 +817,7 @@ impl Worker {
                 done => Some(done),
             }
         } else {
+            pulling = await_input;
             let polled = self.poll_inner();
             let mut step = self.settle_input(polled)?.flatten();
             if matches!(step, Some(Step::Done)) {
@@ -837,24 +829,14 @@ impl Worker {
             }
             step
         };
-        if await_input
+        if pulling
             && matches!(step, Some(Step::Blocked(_)))
-            && let (
-                Some(pull),
-                Some(Suspension::Park {
-                    wait: Some(wait), ..
-                }),
-            ) = (&self.input_pull, &self.suspension)
+            && let Some(Suspension::Park {
+                wait: Some(wait), ..
+            }) = &self.suspension
+            && self.shared.steal_pool.sponsor(wait)
         {
-            pull.park(Arc::clone(wait));
-            if self.deque.flags().2
-                || self
-                    .slots
-                    .iter()
-                    .any(|s| matches!(s, PipelineSlot::PendingIo { .. }))
-            {
-                self.shared.scheduler.notify_driver();
-            }
+            self.shared.scheduler.notify_driver();
         }
         if !matches!(step, Some(Step::Batch(_))) && !self.shared.needs_input() {
             drop(step);
@@ -909,7 +891,7 @@ impl Worker {
             .shared
             .scheduler
             .budget()
-            .filter(|_| self.input_pull.is_some())
+            .filter(|_| self.shared.steal_pool.metered)
             .map(|b| b.input_wait(&Arc::new(WaitQueue::new())));
         let bridge = match &wait {
             Some(wait) => Waker::from(Arc::clone(wait)),
@@ -921,25 +903,12 @@ impl Worker {
         let host = if let Some(wait) = &wait {
             let host = wait.waiter();
             pending.push(local.register_scoped(bridge.clone())?);
-            // Once this wait is signalled, an idle peer can take over
-            // even if the host drops its pending pull without resuming.
-            if self.deque.flags().2 {
-                pending.push(host.register_scoped(self.shared.steal_pool.adoption_waker())?);
-            }
             host
         } else {
             local
         };
         for waiter in dependencies {
             pending.push(waiter.register_scoped(bridge.clone())?);
-        }
-        for slot in &self.slots {
-            if let PipelineSlot::PendingIo { pending: io, .. } = slot {
-                if io.batch.is_ready() && self.await_delivery_head(io) {
-                    continue;
-                }
-                pending.push(io.batch.waiter()?.register_scoped(bridge.clone())?);
-            }
         }
         if host.has_advanced() {
             return None;
@@ -955,22 +924,12 @@ impl Worker {
     /// Withdraw a pending wait when the host returns buffered output
     /// instead of awaiting this worker. The next poll rechecks all inputs.
     pub fn pause(&mut self) {
-        self.end_park();
-        if self.input_pull.is_some() && self.deque.flags().2 {
-            self.shared.steal_pool.notify_all();
-        }
-    }
-
-    fn end_park(&mut self) {
         if let Some(Suspension::Park {
             _registrations,
             wait,
         }) = self.suspension.take()
         {
             drop(_registrations);
-            if let Some(pull) = &self.input_pull {
-                pull.pause();
-            }
             if let Some(wait) = wait {
                 wait.invalidate();
             } else {
@@ -1044,7 +1003,7 @@ impl Worker {
 
     fn complete_turn(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>> {
         let (result, _turn) = self.issuer.accept(result)?;
-        self.end_park();
+        self.pause();
         if !self.shared.needs_input() {
             self.abort_early();
             return self.shared.failure().map_or(Ok(None), Err);
@@ -1204,7 +1163,7 @@ impl Worker {
                 .shared
                 .output
                 .order_buffer()
-                .filter(|_| self.input_pull.is_some() || self.shared.frontier.uses_prefix())
+                .filter(|_| self.shared.steal_pool.metered || self.shared.frontier.uses_prefix())
                 .map(|ob| ob.progress_waiter());
 
             let polled_progress = self.poll_slots()?;
@@ -1246,13 +1205,8 @@ impl Worker {
                         };
                         return Ok(Some(Step::Compute(self.issuer.issue(work))));
                     }
-                    StealableSlot::PendingIo {
-                        pending, est_bytes, ..
-                    } => {
-                        if let Some(pull) = &self.input_pull {
-                            pending.batch.handoff(pull);
-                        }
-                        self.accept_ready_io(*pending, est_bytes)?;
+                    StealableSlot::PendingIo { pending, .. } => {
+                        self.complete_pending_io(*pending)?;
                         let _ = self.flush_io_if_dirty();
                         continue;
                     }
@@ -1267,15 +1221,16 @@ impl Worker {
             if let Some(batch) = self.pop_ready_batch()? {
                 return Ok(Some(Step::Batch(batch)));
             }
-            if let Some(Handoff { mut slots, fold }) = self.shared.frontier.take_pending() {
-                if let Some(pull) = &self.input_pull {
-                    for slot in &slots {
-                        if let PipelineSlot::PendingIo { pending, .. } = slot {
-                            pending.batch.handoff(pull);
-                        }
-                    }
-                }
+            if let Some(Handoff {
+                mut slots,
+                queued,
+                fold,
+            }) = self.shared.frontier.take_pending()
+            {
                 self.slots.append(&mut slots);
+                for slot in queued {
+                    self.deque.push_back(slot);
+                }
                 if let Some(fold) = fold {
                     self.resume_partial(fold)?;
                 }
@@ -1338,15 +1293,6 @@ impl Worker {
                 .steal_pool
                 .ready_peer(&self.deque, &mut self.steal_victim_hint)
             {
-                continue;
-            }
-            if let Some(pull) = &self.input_pull
-                && let Some((pending, est_bytes)) = self.shared.steal_pool.adopt_idle(&self.deque)
-            {
-                pending.batch.handoff(pull);
-                self.stats.steals += 1;
-                self.slots
-                    .push(PipelineSlot::PendingIo { pending, est_bytes });
                 continue;
             }
             let steal_waiter = self.shared.steal_pool.waiter_at(steal_epoch);
@@ -1801,25 +1747,6 @@ impl Worker {
         )
     }
 
-    // A zero-copy output behind the delivery head can hold the entire
-    // budget while the head still needs input. Leave the later wave
-    // reclaimable in a local slot until the order buffer advances.
-    fn await_delivery_head(&self, pending: &PendingIo) -> bool {
-        self.input_pull.is_some()
-            && self.shared.output.order_buffer().is_some_and(|buffer| {
-                buffer.await_head(pending.state.lease.row_range().start, true)
-            })
-    }
-
-    fn accept_ready_io(&mut self, pending: PendingIo, est_bytes: usize) -> VortexResult<()> {
-        if self.await_delivery_head(&pending) {
-            self.slots
-                .push(PipelineSlot::PendingIo { pending, est_bytes });
-            return Ok(());
-        }
-        self.complete_pending_io(pending)
-    }
-
     fn complete_pending_io(&mut self, mut pending: PendingIo) -> VortexResult<()> {
         let mut entries = pending.carried_bufs.into_placed_entries();
         let hints = match pending.batch.claim(&mut self.io_session)? {
@@ -1866,7 +1793,7 @@ impl Worker {
         let mut progressed = false;
         // Leave surplus successes in their original slots while compute
         // is ready. A thief may consume them, or pressure may reclaim them.
-        let mut claim = self.input_pull.is_none()
+        let claim = !self.shared.steal_pool.metered
             || (!self.slots.iter().any(|s| !s.is_pending())
                 && self.deque.summary().ready_count == 0);
         // Preserve the allocation on the common synchronous path. The stealable
@@ -1890,19 +1817,6 @@ impl Worker {
                 }
                 ready @ PipelineSlot::ReadyCompute { .. } => {
                     self.slots.push(ready);
-                }
-                PipelineSlot::PendingIo { pending, est_bytes } => {
-                    if claim && pending.batch.is_ready() && !self.await_delivery_head(&pending) {
-                        claim = self.input_pull.is_none();
-                        progressed = true;
-                        if let Err(e) = self.complete_pending_io(pending) {
-                            self.slots.extend(iter);
-                            return Err(e);
-                        }
-                    } else {
-                        self.slots
-                            .push(PipelineSlot::PendingIo { pending, est_bytes });
-                    }
                 }
                 PipelineSlot::PendingEvidence { pending, est_bytes } => {
                     match self.poll_pending_evidence_slot(pending, est_bytes) {
@@ -1940,11 +1854,10 @@ impl Worker {
 
         if claim && !self.deque.is_empty() {
             let mut ready_io = Vec::new();
-            self.deque
-                .drain_ready_io(&mut ready_io, self.input_pull.is_some());
-            for (pending, est_bytes) in ready_io {
+            self.deque.drain_ready_io(&mut ready_io);
+            for pending in ready_io {
                 progressed = true;
-                self.accept_ready_io(pending, est_bytes)?;
+                self.complete_pending_io(pending)?;
             }
         }
         Ok(progressed)
@@ -2198,7 +2111,7 @@ impl Drop for Worker {
             || !self.ready_batches.is_empty()
             || !self.local_runs.is_empty())
         .then(|| self.shared.frontier.publishing());
-        self.end_park();
+        self.pause();
         self.flush_telemetry();
         let preserve_work = self.shared.needs_input();
         if preserve_work && !self.ready_batches.is_empty() {
@@ -2215,24 +2128,15 @@ impl Drop for Worker {
                     returned_any = true;
                 }
             }
-            let mut slots = std::mem::take(&mut self.slots);
-            for slot in self.deque.drain_all() {
-                match slot {
-                    StealableSlot::PendingIo {
-                        pending, est_bytes, ..
-                    } => slots.push(PipelineSlot::PendingIo {
-                        pending: *pending,
-                        est_bytes,
-                    }),
-                    StealableSlot::ReadyCompute { work, est_bytes } => {
-                        slots.push(PipelineSlot::ReadyCompute { work, est_bytes })
-                    }
-                    StealableSlot::BenchDummy { .. } => {}
-                }
-            }
+            let slots = std::mem::take(&mut self.slots);
+            let queued = self.deque.drain_all();
             let fold = self.retire_partial();
-            if !slots.is_empty() || fold.is_some() {
-                self.shared.frontier.return_pending(Handoff { slots, fold });
+            if !slots.is_empty() || !queued.is_empty() || fold.is_some() {
+                self.shared.frontier.return_pending(Handoff {
+                    slots,
+                    queued,
+                    fold,
+                });
                 returned_any = true;
             }
             if returned_any {

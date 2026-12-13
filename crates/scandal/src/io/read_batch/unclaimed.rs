@@ -1,7 +1,8 @@
 //! A worker can pay for lookahead while no host is pulling. Until claim,
 //! the successful payloads can be shed under hard pressure. The batch
 //! still owns its exact keys, unfinished subscriptions and terminal errors.
-use std::sync::atomic::Ordering;
+use smallvec::SmallVec;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
@@ -16,35 +17,6 @@ use crate::io::scheduler::ReadAhead;
 use crate::io::session::Destination;
 use crate::io::session::SessionId;
 use crate::io::{IoRequest, IoSession};
-
-/// A metered worker can stage reads between pulls. Its pending waves
-/// all depend on the same host wait. A new wait has a new identity, even
-/// when it is for the same bytes on the same worker.
-#[derive(Default)]
-pub(crate) struct InputPull(Mutex<Option<Arc<InputWait>>>);
-
-impl InputPull {
-    pub(super) fn pending_waiter(&self) -> Option<crate::sync::Waiter> {
-        self.0
-            .lock()
-            .as_ref()
-            .filter(|w| w.pending())
-            .map(|w| w.waiter())
-    }
-
-    pub(crate) fn park(&self, wait: Arc<InputWait>) {
-        let mut current = self.0.lock();
-        debug_assert!(current.is_none());
-        *current = Some(wait);
-    }
-
-    pub(crate) fn pause(&self) {
-        let old = self.0.lock().take();
-        if let Some(wait) = old {
-            wait.release_progress();
-        }
-    }
-}
 
 /// A host refusal belongs only to the pull which encountered it.
 /// Holding this witness cannot prolong the wait or keep a consumer alive.
@@ -67,7 +39,10 @@ impl RequiredBy {
 /// Each index belongs to the pool whose grants these waves can return.
 /// It never owns the wave, its buffers or a worker.
 #[derive(Default)]
-pub(crate) struct Unclaimed(Mutex<BTreeMap<u64, Weak<BatchState>>>);
+pub(crate) struct Unclaimed {
+    waves: Mutex<BTreeMap<u64, Weak<BatchState>>>,
+    round: AtomicU64,
+}
 
 struct Registration {
     index: Arc<Unclaimed>,
@@ -76,17 +51,17 @@ struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.index.0.lock().remove(&self.key);
+        self.index.waves.lock().remove(&self.key);
     }
 }
 
 pub(super) struct Binding {
-    pull: Arc<InputPull>,
+    // Only a consumer actually parked on this operation can justify
+    // refusing it. No waiter or worker is kept alive by a dependency.
+    waits: SmallVec<[Weak<InputWait>; 1]>,
     registration: Registration,
     retry: Option<SessionId>,
-    // A completed retry can yield the driver once. No parked pull can
-    // pin a grant indefinitely, even if its host abandons a next() future.
-    yielded: bool,
+    cutoff: Option<u64>,
 }
 
 impl Binding {
@@ -101,13 +76,24 @@ impl Binding {
         .then_some(self.registration.key)
     }
 
+    fn pending(&self) -> impl Iterator<Item = Arc<InputWait>> + '_ {
+        self.waits
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|w| w.pending())
+    }
+
     pub(super) fn required_by(&self, slots: &[Slot]) -> Option<RequiredBy> {
-        let wait = Arc::downgrade(self.pull.0.lock().as_ref().filter(|wait| wait.pending())?);
-        Some(RequiredBy::Pull(wait, self.partial(slots)))
+        let wait = self.pending().next()?;
+        Some(RequiredBy::Pull(Arc::downgrade(&wait), self.partial(slots)))
     }
 }
 
 impl Unclaimed {
+    pub(crate) fn round(&self) -> u64 {
+        self.round.load(Ordering::Acquire)
+    }
+
     /// Preserve the oldest intact partial retry that this driver can
     /// finish. A non-replayable consumer can displace even that wave.
     /// No balance is held for unfinished requests.
@@ -116,7 +102,7 @@ impl Unclaimed {
         budget: &SegmentBudget,
         driver: Option<(&IoScheduler, Option<SessionId>, &Weak<InputWait>)>,
     ) -> (bool, Option<BatchSink>) {
-        let candidates: Vec<_> = self.0.lock().values().cloned().collect();
+        let candidates: Vec<_> = self.waves.lock().values().cloned().collect();
         let mut retired = Vec::new();
         let mut protected = None;
         let mut repoll = None;
@@ -133,30 +119,33 @@ impl Unclaimed {
             else {
                 continue;
             };
-            if protected.is_none()
-                && let Some((io, session, contender)) = driver
-                && std::ptr::eq(batch.scheduler.as_ptr(), io)
-                && owner
-                    .retry
-                    .is_some_and(|id| session.is_none_or(|s| s == id))
+            if let Some((io, session, contender)) = driver
                 && owner.partial(slots).is_some()
             {
-                let pull = owner.pull.0.lock();
                 if batch.remaining.load(Ordering::Acquire) != 0 {
-                    if pull.as_ref().is_some_and(|wait| wait.protect_progress()) {
+                    if protected.is_none()
+                        && std::ptr::eq(batch.scheduler.as_ptr(), io)
+                        && owner
+                            .retry
+                            .is_some_and(|id| session.is_none_or(|s| s == id))
+                        && owner.pending().any(|w| w.protect_progress())
+                    {
                         protected = Some(BatchSink(weak));
                         continue;
                     }
-                } else if pull.is_some()
-                    && !owner.yielded
+                } else if !owner.waits.is_empty()
                     && let Some(wait) = contender.upgrade()
                 {
-                    // Alternating completion and admission can otherwise
-                    // replay two waves forever before either gets polled.
-                    owner.yielded = true;
-                    repoll = Some(wait);
-                    protected = Some(BatchSink(weak));
-                    continue;
+                    // Every contender parked before this first denial
+                    // must repoll. A single bit would let a different
+                    // stripe evict the winner during the very same drain.
+                    let cutoff = *owner.cutoff.get_or_insert_with(|| {
+                        self.round.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+                    });
+                    if wait.round < cutoff {
+                        repoll = Some(wait);
+                        continue;
+                    }
                 }
             }
             for slot in slots {
@@ -190,21 +179,28 @@ pub(crate) enum Claim {
 }
 
 impl ReadBatch {
-    // Only an idle continuation needs a new worker to make it required.
-    pub(crate) fn can_adopt(&self) -> bool {
-        let wave = self.0.wave.lock();
-        wave.worker
-            .as_ref()
-            .is_some_and(|owner| owner.pull.0.lock().as_ref().is_none_or(|w| !w.pending()))
+    pub(crate) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
+        let mut wave = self.0.wave.lock();
+        let Some(owner) = wave.worker.as_mut() else {
+            return false;
+        };
+        if self.is_ready() || !wait.pending() {
+            return false;
+        }
+        owner
+            .waits
+            .retain(|w| w.upgrade().is_some_and(|old| old.pending()));
+        owner.waits.push(Arc::downgrade(wait));
+        true
     }
 
-    pub(crate) fn bind_pull(&self, pull: &Arc<InputPull>, index: &Arc<Unclaimed>) {
-        self.bind(pull, index, None);
+    pub(crate) fn track(&self, index: &Arc<Unclaimed>) {
+        self.bind(index, None);
     }
 
-    fn bind(&self, pull: &Arc<InputPull>, index: &Arc<Unclaimed>, retry: Option<SessionId>) {
+    fn bind(&self, index: &Arc<Unclaimed>, retry: Option<SessionId>) {
         let key = {
-            let mut waves = index.0.lock();
+            let mut waves = index.waves.lock();
             let key = waves.last_key_value().map_or(0, |(&k, _)| k + 1);
             waves.insert(key, Arc::downgrade(&self.0));
             key
@@ -216,29 +212,11 @@ impl ReadBatch {
         let mut wave = self.0.wave.lock();
         debug_assert!(wave.worker.is_none());
         wave.worker = Some(Binding {
-            pull: Arc::clone(pull),
+            waits: SmallVec::new(),
             registration,
             retry,
-            yielded: false,
+            cutoff: None,
         });
-    }
-
-    pub(crate) fn handoff(&self, pull: &Arc<InputPull>) {
-        let previous = {
-            let mut wave = self.0.wave.lock();
-            let Some(binding) = &mut wave.worker else {
-                return;
-            };
-            if Arc::ptr_eq(&binding.pull, pull) {
-                return;
-            }
-            let previous = binding.pull.0.lock().clone();
-            binding.pull = Arc::clone(pull);
-            previous
-        };
-        if let Some(wait) = previous {
-            wait.release_progress();
-        }
     }
 
     /// A failed transfer always wins. If one host slot was lost, a
@@ -288,7 +266,7 @@ impl ReadBatch {
         }
         let batch =
             Self::stage_ordered(&self.0.scheduler, submits, slots.into_iter()).with_hints(hints);
-        batch.bind(&binding.pull, &binding.registration.index, Some(id));
+        batch.bind(&binding.registration.index, Some(id));
         Ok(Claim::Restaged {
             batch,
             retained,

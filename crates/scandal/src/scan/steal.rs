@@ -20,8 +20,11 @@ use parking_lot::{Mutex, RwLock};
 use crate::sync::{WaitQueue, WaitRegistration, Waiter};
 
 use super::compute::ReadyCompute;
+use super::driver::DeliveryBatch;
 use super::scheduling::turn::MIN_PENDING_BYTES;
 use super::worker::PendingIo;
+use crate::budget::segment_budget::InputWait;
+use crate::sync::OrderBuffer;
 
 #[cfg(test)]
 mod tests;
@@ -162,6 +165,7 @@ impl WorkerDeque {
     /// For `PendingIo`, registers `StealPool`'s wake bridge on the batch's non-destructive waiter
     /// so any parked owner or idle thief wakes the instant its I/O completes.
     pub(crate) fn push_back(&self, slot: StealableSlot) {
+        let shared_input = self.pool.metered && matches!(slot, StealableSlot::PendingIo { .. });
         let notify_now = {
             let mut guard = self.state.lock();
             guard.totals.add(slot.charge());
@@ -175,15 +179,21 @@ impl WorkerDeque {
                 Some(StealableSlot::PendingIo {
                     pending, pool_wake, ..
                 }) => {
-                    *pool_wake = pending.batch.waiter().and_then(|w| {
-                        w.register_scoped(Waker::from(Arc::clone(&self.pool.wake_queue)))
-                    });
-                    pool_wake.is_none()
+                    if pool_wake.is_none() {
+                        *pool_wake = pending.batch.waiter().and_then(|w| {
+                            w.register_scoped(Waker::from(Arc::clone(&self.pool.wake_queue)))
+                        });
+                    }
+                    pending.batch.is_ready()
                 }
                 _ => true,
             }
         };
-        if notify_now {
+        if shared_input {
+            // A newly visible dependency can need an already parked
+            // peer to sponsor it before it can ever become ready.
+            self.pool.notify_all();
+        } else if notify_now {
             self.pool.notify_one();
         }
     }
@@ -203,7 +213,7 @@ impl WorkerDeque {
     }
 
     /// Pops `PendingIo` slots whose `ReadBatch` has completed so the owner can advance them.
-    pub(crate) fn drain_ready_io(&self, out: &mut Vec<(PendingIo, usize)>, single: bool) {
+    pub(crate) fn drain_ready_io(&self, out: &mut Vec<PendingIo>) {
         if self.len.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -217,16 +227,13 @@ impl WorkerDeque {
             while i < guard.slots.len() {
                 let is_ready = matches!(
                     &guard.slots[i],
-                    StealableSlot::PendingIo { pending, .. } if pending.batch.is_ready()
+                    StealableSlot::PendingIo { pending, .. } if self.pool.ready(pending)
                 );
-                if is_ready
-                    && let Some(StealableSlot::PendingIo {
-                        pending, est_bytes, ..
-                    }) = guard.remove(i)
+                if is_ready && let Some(StealableSlot::PendingIo { pending, .. }) = guard.remove(i)
                 {
                     removed += 1;
-                    out.push((*pending, est_bytes));
-                    if single {
+                    out.push(*pending);
+                    if self.pool.metered {
                         break;
                     }
                 } else {
@@ -323,7 +330,7 @@ impl WorkerDeque {
             let prio = match slot {
                 StealableSlot::ReadyCompute { work, .. } if work.unlocks_io() => 0,
                 StealableSlot::ReadyCompute { .. } | StealableSlot::BenchDummy { .. } => 1,
-                StealableSlot::PendingIo { pending, .. } if pending.batch.is_ready() => 2,
+                StealableSlot::PendingIo { pending, .. } if self.pool.ready(pending) => 2,
                 StealableSlot::PendingIo { .. } => continue,
             };
             if prio < best_prio {
@@ -352,7 +359,7 @@ impl WorkerDeque {
         }
         guard.slots.iter().any(|slot| match slot {
             StealableSlot::ReadyCompute { .. } | StealableSlot::BenchDummy { .. } => true,
-            StealableSlot::PendingIo { pending, .. } => pending.batch.is_ready(),
+            StealableSlot::PendingIo { pending, .. } => self.pool.ready(pending),
         })
     }
 
@@ -383,6 +390,8 @@ impl WorkerDeque {
 /// Scan-wide registry of per-worker stealable [`WorkerDeque`]s.
 #[derive(Debug)]
 pub(crate) struct StealPool {
+    pub(super) metered: bool,
+    order: Option<Arc<OrderBuffer<DeliveryBatch>>>,
     deques: RwLock<Vec<Arc<WorkerDeque>>>,
     total_len: AtomicUsize,
     wake_queue: Arc<WaitQueue>,
@@ -390,9 +399,11 @@ pub(crate) struct StealPool {
 
 impl StealPool {
     #[must_use]
-    pub(crate) fn new() -> Arc<Self> {
+    pub(super) fn new(metered: bool, order: Option<Arc<OrderBuffer<DeliveryBatch>>>) -> Arc<Self> {
         let wake_queue = Arc::new(WaitQueue::new());
         Arc::new(Self {
+            metered,
+            order: order.filter(|_| metered),
             deques: RwLock::new(Vec::new()),
             total_len: AtomicUsize::new(0),
             wake_queue,
@@ -450,11 +461,6 @@ impl StealPool {
         let _ = self.wake_queue.notify_one();
     }
 
-    /// Recheck adoption when the original consumer's wait ends.
-    pub(crate) fn adoption_waker(&self) -> Waker {
-        Waker::from(Arc::clone(&self.wake_queue))
-    }
-
     /// Wake every peer after cancellation or the last removal.
     pub(crate) fn notify_all(&self) {
         let _ = self.wake_queue.notify_all();
@@ -487,40 +493,35 @@ impl StealPool {
         false
     }
 
-    /// Before parking without work, take responsibility for a queued
-    /// dependency whose producer has stopped pulling. Waiting on the pool
-    /// alone cannot make that dependency indispensable to the I/O driver.
-    pub(crate) fn adopt_idle(&self, own: &Arc<WorkerDeque>) -> Option<(PendingIo, usize)> {
-        if self.total_len() == 0 {
-            return None;
+    fn eligible(&self, pending: &PendingIo) -> bool {
+        self.order
+            .as_ref()
+            .is_none_or(|order| !order.await_head(pending.row_start(), true))
+    }
+
+    fn ready(&self, pending: &PendingIo) -> bool {
+        pending.batch.is_ready() && self.eligible(pending)
+    }
+
+    /// A genuine parked pull can finish any eligible payload in the pool.
+    /// The payload stays put until it can actually run. A notification
+    /// invalidates this registration across all of its dependencies.
+    pub(super) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
+        if self.total_len() == 0 || !wait.pending() {
+            return false;
         }
-        let deques = self.deques.read();
-        for peer in deques
-            .iter()
-            .filter(|p| !Arc::ptr_eq(p, own) && !p.is_empty())
-        {
-            let mut guard = peer.state.lock();
-            let Some(index) = guard.slots.iter().position(
-                |s| matches!(s,StealableSlot::PendingIo{pending,..} if pending.batch.can_adopt()),
-            ) else {
-                continue;
-            };
-            let Some(StealableSlot::PendingIo {
-                pending,
-                est_bytes,
-                pool_wake,
-            }) = guard.remove(index)
-            else {
-                unreachable!("selected pending slot")
-            };
-            peer.len.fetch_sub(1, Ordering::Release);
-            drop(guard);
-            drop(deques);
-            drop(pool_wake);
-            self.dec_total(1);
-            return Some((*pending, est_bytes));
+        let mut armed = false;
+        for deque in self.deques.read().iter().filter(|d| !d.is_empty()) {
+            let state = deque.state.lock();
+            for slot in &state.slots {
+                if let StealableSlot::PendingIo { pending, .. } = slot
+                    && self.eligible(pending)
+                {
+                    armed |= pending.batch.sponsor(wait);
+                }
+            }
         }
-        None
+        armed
     }
 
     /// Probes up to `MAX_STEAL_PROBES` peer deques in round-robin starting at `*victim_hint`
@@ -581,7 +582,7 @@ impl BenchStealPool {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            pool: StealPool::new(),
+            pool: StealPool::new(false, None),
         }
     }
 

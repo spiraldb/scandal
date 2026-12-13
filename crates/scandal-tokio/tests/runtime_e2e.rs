@@ -1044,57 +1044,72 @@ mod runtime_suite {
     }
 
     #[test]
-    fn idle_peer_takes_an_unfunded_dependency_from_a_paused_owner() -> VortexResult<()> {
-        for (explicit, resume_owner) in [(true, false), (false, true), (false, false)] {
-            const CAP: usize = 16384;
-            let accountant = StrictHostAccountant::new(CAP);
-            let rt = ScanRuntime::builder()
-                .with_memory_budget_bytes(2 * CAP)
-                .with_accountant(accountant.clone())
-                .with_io_limits(IoLimits::new(2 * CAP, 2))
-                .build();
-            let obj = rt.register_memory_object(
-                ObjectSpec::object_storage("adopt", Some((2 * CAP) as u64)),
-                encode_i64_payload(0, 4096),
-            );
-            let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
-            let scan = rt.open_scan(plan, bp, OrderMode::Unordered)?;
-            let mut owner = scan.worker();
-            assert!(matches!(owner.step()?, Progress::Blocked(_)));
-            let io = rt.scheduler();
-            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
-            assert_eq!(read.read, ByteRead::range(0, CAP as u32));
-            let mut peer = scan.worker();
-            if explicit {
-                owner.pause();
-                ack.complete(rt.io_router().execute_read_sync(read).unwrap());
-                assert_eq!(accountant.reserved_bytes(), CAP);
-            } else {
-                let Progress::Blocked(wait) = peer.step()? else {
-                    panic!("peer must park before delivery")
-                };
-                ack.complete(rt.io_router().execute_read_sync(read).unwrap());
-                assert!(wait.has_advanced(), "notified owner left peer asleep");
-                if resume_owner {
-                    assert!(matches!(owner.step()?, Progress::Batch(_)));
+    fn a_parked_peer_can_finish_both_payloads_after_a_pause_or_a_lost_pull() -> VortexResult<()> {
+        for metered in [false, true] {
+            for order in [OrderMode::Unordered, OrderMode::RowOrdered] {
+                for (explicit, resume_owner) in [(true, false), (false, true), (false, false)] {
+                    const CAP: usize = 16384;
+                    let accountant = StrictHostAccountant::new(CAP);
+                    let builder = ScanRuntime::builder().with_memory_budget_bytes(2 * CAP);
+                    let rt = if metered {
+                        builder
+                            .with_accountant(accountant.clone())
+                            .with_io_limits(IoLimits::new(2 * CAP, 2))
+                    } else {
+                        builder.with_io_limits(IoLimits::new(CAP, 2))
+                    }
+                    .build();
+                    let obj = rt.register_memory_object(
+                        ObjectSpec::object_storage("adopt", Some((2 * CAP) as u64)),
+                        encode_i64_payload(0, 4096),
+                    );
+                    let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
+                    let scan = rt.open_scan(plan, bp, order)?;
+                    let mut owner = scan.worker();
+                    assert!(matches!(owner.step()?, Progress::Blocked(_)));
+                    let io = rt.scheduler();
+                    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+                    assert_eq!(read.read, ByteRead::range(0, CAP as u32));
+                    let mut peer = scan.worker();
+                    if explicit {
+                        owner.pause();
+                        ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                        assert_eq!(accountant.reserved_bytes(), if metered { CAP } else { 0 });
+                    } else {
+                        let Progress::Blocked(wait) = peer.step()? else {
+                            panic!("peer must park before delivery")
+                        };
+                        ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                        assert!(wait.has_advanced(), "notified owner left peer asleep");
+                    }
+                    let consumer = if resume_owner { &mut owner } else { &mut peer };
+                    let Progress::Batch(head) = consumer.step()? else {
+                        panic!("lost head")
+                    };
+                    let mut out = Vec::new();
+                    extract_struct_i64(head, &mut scan.session().create_execution_ctx(), &mut out)?;
+                    assert_eq!(out, (0..2048).collect::<Vec<_>>());
+                    assert!(matches!(peer.step()?, Progress::Blocked(_)));
+                    let (read, ack) = io
+                        .issue_reads(None, 1)
+                        .next()
+                        .expect("peer must drive the next slot");
+                    assert_eq!(read.read, ByteRead::range(CAP as u64, CAP as u32));
+                    ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+                    let Progress::Batch(batch) = peer.step()? else {
+                        panic!("peer lost the second input")
+                    };
+                    extract_struct_i64(
+                        batch,
+                        &mut scan.session().create_execution_ctx(),
+                        &mut out,
+                    )?;
+                    assert_eq!(out, (0..4096).collect::<Vec<_>>());
+                    scan.cancel();
+                    drop((owner, peer));
+                    assert_eq!(accountant.reserved_bytes(), 0);
                 }
             }
-            assert!(matches!(peer.step()?, Progress::Blocked(_)));
-            let (read, ack) = io
-                .issue_reads(None, 1)
-                .next()
-                .expect("peer must activate the unfunded slot");
-            assert_eq!(read.read, ByteRead::range(CAP as u64, CAP as u32));
-            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
-            let Progress::Batch(batch) = peer.step()? else {
-                panic!("peer lost the adopted work")
-            };
-            let mut out = Vec::new();
-            extract_struct_i64(batch, &mut scan.session().create_execution_ctx(), &mut out)?;
-            assert_eq!(out, (2048..4096).collect::<Vec<_>>());
-            scan.cancel();
-            drop((owner, peer));
-            assert_eq!(accountant.reserved_bytes(), 0);
         }
         Ok(())
     }
