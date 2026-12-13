@@ -47,7 +47,7 @@ use scandal::io::ReadResult;
 use scandal::scan::DriveStep;
 use scandal::scan::InlineExecutor;
 use scandal::scan::Worker;
-use scandal::sync::WaitQueue;
+use scandal::sync::{WaitQueue, WaitRegistration};
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::buffer::BufferHandle;
@@ -185,7 +185,7 @@ enum ParkState {
 }
 
 impl ParkWaker {
-    /// Resets the waker before a fresh `waiter.register` attempt on the owning worker task.
+    /// Resets the waker before a new park attempt on the owning worker task.
     fn reset(&self) {
         let mut state = self.0.lock();
         *state = ParkState::Polling;
@@ -263,6 +263,9 @@ impl Latch {
 /// or `Arc<Latch>` on every blocked poll.
 #[derive(Default)]
 pub(crate) struct WorkerWaitState {
+    // A parked DuckDB task outlives step_worker. The next drive or task
+    // cancellation retires all three sources together.
+    parked: [Option<WaitRegistration>; 3],
     park_waker: Option<(Arc<ParkWaker>, Waker)>,
     latch: Option<(Arc<Latch>, Waker)>,
 }
@@ -414,6 +417,7 @@ impl DuckDbIo {
         wait_state: &mut WorkerWaitState,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
+        wait_state.parked = Default::default();
         loop {
             match worker.drive(exec_ctx, &mut InlineExecutor) {
                 Ok(DriveStep::Batch(array)) => return Polled::Ready(Some(Ok(array))),
@@ -439,17 +443,21 @@ impl DuckDbIo {
                     };
                     let progress_waiter = self.0.io_progress.waiter();
                     let budget_waiter = self.0.scheduler.budget().map(|b| b.waiter());
+                    let subscribe = |waker: &Waker| {
+                        let worker = waiter.register_scoped(waker.clone())?;
+                        let io = progress_waiter.register_scoped(waker.clone())?;
+                        let memory = match &budget_waiter {
+                            Some(source) => Some(source.register_scoped(waker.clone())?),
+                            None => None,
+                        };
+                        Some([Some(worker), Some(io), memory])
+                    };
                     match waiting {
                         Waiting::Park(task) => {
                             let (park_waker, waker) = wait_state.park_waker();
-                            let woken = waiter.register(waker.clone())
-                                || progress_waiter.register(waker.clone())
-                                || budget_waiter
-                                    .as_ref()
-                                    .is_some_and(|bw| bw.register(waker.clone()));
-                            if woken {
+                            let Some(registrations) = subscribe(waker) else {
                                 continue;
-                            }
+                            };
                             if !self.0.has_remote_objects.load(Ordering::Relaxed) {
                                 if self.perform_next() {
                                     continue;
@@ -458,20 +466,16 @@ impl DuckDbIo {
                                 return reads;
                             }
                             if park_waker.park(task) {
+                                wait_state.parked = registrations;
                                 NATIVE_IO_STATS.parked.fetch_add(1, Ordering::Relaxed);
                                 return Polled::Blocked(IoWait::Parked);
                             }
                         }
                         Waiting::Block => {
                             let (latch, waker) = wait_state.latch();
-                            let woken = waiter.register(waker.clone())
-                                || progress_waiter.register(waker.clone())
-                                || budget_waiter
-                                    .as_ref()
-                                    .is_some_and(|bw| bw.register(waker.clone()));
-                            if woken {
+                            let Some(_registrations) = subscribe(waker) else {
                                 continue;
-                            }
+                            };
                             if !self.0.has_remote_objects.load(Ordering::Relaxed) {
                                 if self.perform_next() {
                                     continue;

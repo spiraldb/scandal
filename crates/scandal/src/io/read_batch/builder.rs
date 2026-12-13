@@ -57,7 +57,7 @@ impl ReadBatchBuilder {
 
     /// Submits all staged `Fetch` reads (preserving per-slot `retain_in_scope` flags) and sibling
     /// `Announce` hints into `session` at `priority`, returning the owning [`ReadBatch`].
-    pub fn submit_into(self, session: &mut IoSession, priority: Priority) -> ReadBatch {
+    pub(crate) fn submit_into(self, session: &mut IoSession, priority: Priority) -> ReadBatch {
         let batch = ReadBatch::stage(session, priority, self.fetches.into_iter());
         if !self.announces.is_empty()
             && let Some(io) = session.scheduler.upgrade()

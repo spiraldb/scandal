@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use hashbrown::HashMap;
-use rustc_hash::FxBuildHasher;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
@@ -16,8 +16,7 @@ use crate::io::read_batch::{BatchSink, BatchSlotId};
 use crate::io::scope::ScopeId;
 use crate::io::session::{CompletionSink, SessionId, SessionInbox};
 use crate::io::types::{
-    ByteRead, CoalesceConfig, Completion, IoIntent, IoRequestId, MemoryPlacement, PhysicalReadId,
-    Priority,
+    ByteRead, CoalesceConfig, Completion, IoIntent, IoRequestId, MemoryPlacement, Priority,
 };
 
 use super::reservation::ReadReservation;
@@ -57,7 +56,7 @@ pub(super) enum EntryState {
     /// Queued in `Demand`, optionally seeded in `Demand::seeds` at `(Priority, seq)`.
     Wanted { seed_key: Option<(Priority, u64)> },
     /// Merged into an active `PhysicalRead` currently dispatched to the external I/O driver.
-    InFlight { _read_id: PhysicalReadId },
+    InFlight,
     /// Previously fetched via coalescing (`Announce`/`Prefetch`); detached slice retained until consumed or scope-dropped (`R4`, `S9`).
     Held {
         buffer: BufferHandle,
@@ -163,14 +162,15 @@ impl DemandEntry {
                 .any(|r| matches!(r.hint, Hint::Ahead(session, _, _) if id == session))
     }
 
+    /// An issued transfer can outlive its sponsor while a subscriber waits.
+    pub(super) fn needs_flight(&self) -> bool {
+        !self.fetches.is_empty() || self.live_priority().is_some()
+    }
+
     pub(super) fn live_priority(&self) -> Option<Priority> {
         self.fetches
             .iter()
-            .filter_map(|fetch| {
-                fetch.priority.or_else(|| {
-                    matches!(self.state, EntryState::InFlight { .. }).then_some(Priority::Prefetch)
-                })
-            })
+            .filter_map(|fetch| fetch.priority)
             .min()
             .or_else(|| {
                 self.retainers
@@ -216,7 +216,9 @@ pub(super) struct CoalescedSlab {
     pub(super) offset: u64,
     pub(super) end: u64,
     pub(super) buffer: BufferHandle,
-    pub(super) scopes: SmallVec<[ScopeId; 2]>,
+    /// Each cache grant has a scope and a normalized target. Multiple grants
+    /// on the same backing still consume just one permit.
+    pub(super) owners: FxHashSet<(ScopeId, ByteRead)>,
     pub(super) sessions: SmallVec<[SessionId; 2]>,
     pub(super) _permit: Option<CachedPermit>,
 }
@@ -246,7 +248,6 @@ pub(super) struct Demand {
     /// Set under the demand lock before draining, including for flushes that pinned the old shard.
     pub(super) retired: bool,
     pub(super) held_host_count: usize,
-    pub(super) in_flight_count: usize,
     pub(super) next_read_seq: u32,
     pub(super) entries: HashMap<DemandKey, DemandEntry, FxBuildHasher>,
     /// Only coalescing objects index positional reads. Membership changes
@@ -271,7 +272,6 @@ impl Demand {
         Self {
             retired: false,
             held_host_count: 0,
-            in_flight_count: 0,
             next_read_seq: 1,
             entries: HashMap::with_hasher(FxBuildHasher),
             wanted_ranges: BTreeMap::new(),
@@ -576,16 +576,12 @@ impl Demand {
     }
 
     /// Commits `members` to `EntryState::InFlight` and strips them from `wanted_ranges`.
-    pub(super) fn commit_coalesced_members(
-        &mut self,
-        members: &[DemandKey],
-        phys_id: PhysicalReadId,
-    ) -> bool {
+    pub(super) fn commit_coalesced_members(&mut self, members: &[DemandKey]) -> bool {
         let mut speculative_span = false;
         for &m in members {
             if let Some(m_entry) = self.entries.get_mut(&m) {
                 speculative_span |= members.len() > 1 && !m_entry.has_required_seed();
-                m_entry.state = EntryState::InFlight { _read_id: phys_id };
+                m_entry.state = EntryState::InFlight;
             }
         }
         if !self.wanted_ranges.is_empty() {

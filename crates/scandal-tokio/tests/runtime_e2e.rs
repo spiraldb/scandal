@@ -26,7 +26,6 @@
 
 mod runtime_suite {
     use scandal::format::ScanSpec;
-    use std::future::poll_fn;
     use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -389,34 +388,26 @@ mod runtime_suite {
         let mut vals = Vec::new();
         let mut batches = 0usize;
 
-        poll_fn(|cx| {
-            loop {
-                if let Some(limit_b) = max_batches
-                    && batches >= limit_b
-                {
-                    return Poll::Ready(Ok(std::mem::take(&mut vals)));
-                }
-                match worker.step() {
-                    Ok(Progress::Batch(arr)) => {
-                        if let Err(e) = extract_struct_i64(arr, &mut exec_ctx, &mut vals) {
-                            return Poll::Ready(Err(e));
-                        }
-                        batches += 1;
-                    }
-                    Ok(Progress::Yield) => continue,
-                    Ok(Progress::Blocked(waiter)) => {
-                        pump.kick();
-                        if waiter.register(cx.waker().clone()) {
-                            continue;
-                        }
-                        return Poll::Pending;
-                    }
-                    Ok(Progress::Done) => return Poll::Ready(Ok(std::mem::take(&mut vals))),
-                    Err(e) => return Poll::Ready(Err(e)),
-                }
+        loop {
+            if let Some(limit_b) = max_batches
+                && batches >= limit_b
+            {
+                return Ok(std::mem::take(&mut vals));
             }
-        })
-        .await
+            match worker.step() {
+                Ok(Progress::Batch(arr)) => {
+                    extract_struct_i64(arr, &mut exec_ctx, &mut vals)?;
+                    batches += 1;
+                }
+                Ok(Progress::Yield) => continue,
+                Ok(Progress::Blocked(waiter)) => {
+                    pump.kick();
+                    waiter.wait().await;
+                }
+                Ok(Progress::Done) => return Ok(std::mem::take(&mut vals)),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     async fn drain_scan_values(

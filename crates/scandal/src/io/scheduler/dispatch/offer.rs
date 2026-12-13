@@ -253,8 +253,7 @@ impl ReadOffer {
         };
         let id = PhysicalReadId::pack(shard.id, seq);
         let placement = self.seed.key.1;
-        let speculative_span = demand.commit_coalesced_members(&self.members, id);
-        demand.in_flight_count += 1;
+        let speculative_span = demand.commit_coalesced_members(&self.members);
         demand.in_flight.insert(
             seq,
             InFlightGroup {

@@ -610,9 +610,7 @@ impl<'a> IoCx<'a> {
         builder: crate::io::ReadBatchBuilder,
         priority: crate::io::Priority,
     ) -> ReadBatch {
-        let batch = self.session.submit_batch(builder, priority);
-        self.scope.flush(self.session);
-        batch
+        self.scope.submit_batch(self.session, builder, priority)
     }
 
     /// Stage and publish a batch now. The returned batch owns its completion

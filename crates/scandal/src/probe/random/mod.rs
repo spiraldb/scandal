@@ -217,7 +217,9 @@ mod tests {
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(2, &mut reads), 1);
         let host = Arc::new(ProbeHost::default());
-        assert!(!waiter.register(Waker::from(Arc::clone(&host))));
+        let _subscription = waiter
+            .register_scoped(Waker::from(Arc::clone(&host)))
+            .expect("park");
         let buffer = BufferHandle::new_host(ByteBuffer::full(1, 1));
         scheduler.complete(reads[0].id, Ok(ReadResult::new(buffer, None)));
         assert!(host.0.load(Ordering::Acquire));

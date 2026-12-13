@@ -85,8 +85,9 @@ impl PageReads {
             builder.add_fetch_retained(target, retain);
             targets.push(target);
         }
-        let batch = next.session.submit_batch(builder, Priority::Demand);
-        next.scope.flush(&mut next.session);
+        let batch = next
+            .scope
+            .submit_batch(&mut next.session, builder, Priority::Demand);
         if targets.is_empty() {
             if let Some(active) = &self.active {
                 active.scope.clear();

@@ -1699,8 +1699,7 @@ async fn fetch_raw_segments(
             ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
         ));
     }
-    let batch = io_sess.submit_batch(builder, Priority::Demand);
-    scope.flush(&mut io_sess);
+    let batch = scope.submit_batch(&mut io_sess, builder, Priority::Demand);
 
     loop {
         match batch.poll() {
@@ -1941,8 +1940,7 @@ mod tests {
             let mut session = scope.session();
             let mut builder = ReadBatchBuilder::with_capacity(1);
             builder.add_fetch(ReadTarget::new(object, ByteRead::range(0, 64)));
-            let batch = session.submit_batch(builder, Priority::Demand);
-            scope.flush(&mut session);
+            let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
             let ReadBatchStep::Blocked(waiter) = batch.poll() else {
                 vortex_bail!("expected an outstanding read");
             };

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
@@ -12,8 +11,7 @@ use vortex_error::{SharedVortexResult, vortex_err};
 use crate::budget::DetachPolicy;
 use crate::io::object::ObjectId;
 use crate::io::scope::ScopeId;
-use crate::io::session::CompletionSink;
-use crate::io::types::{ByteRead, Completion, PhysicalReadId, Priority, ReadResult};
+use crate::io::types::{ByteRead, PhysicalReadId, Priority, ReadResult};
 
 mod delivery;
 mod retention;
@@ -21,6 +19,7 @@ mod retention;
 mod tests;
 
 use self::delivery::Deliveries;
+pub(super) use self::delivery::Fanout;
 use self::retention::Interest;
 use super::demand::{DeferredCacheDrops, Demand, DemandKey, EntryState, FetchWaiter};
 use super::{IoScheduler, ObjectShard};
@@ -67,11 +66,11 @@ impl IoScheduler {
         let Some(group) = in_flight.get_mut(&seq) else {
             return *retired;
         };
-        if group.members.iter().any(|key| {
-            entries
-                .get(key)
-                .is_some_and(|entry| entry.live_priority().is_some())
-        }) {
+        if group
+            .members
+            .iter()
+            .any(|key| entries.get(key).is_some_and(|entry| entry.needs_flight()))
+        {
             return false;
         }
         for key in group.members.drain(..) {
@@ -146,7 +145,7 @@ impl IoScheduler {
 
         let stripe = &shard.sub_shards[sub_idx];
         let len = result.as_ref().map_or(0, |read| read.bytes.len());
-        let (group, interest) = {
+        let (group, interest, conflict) = {
             let mut demand = stripe.demand.lock();
             let Some(group) = demand.in_flight.remove(&read_seq) else {
                 if demand.retired {
@@ -155,7 +154,11 @@ impl IoScheduler {
                 }
                 return;
             };
-            demand.in_flight_count = demand.in_flight_count.saturating_sub(1);
+            let conflict = result
+                .as_ref()
+                .ok()
+                .and_then(|r| r.object_len)
+                .is_some_and(|len| !shard.accept_length(len));
             let interest = result.as_ref().ok().and_then(|read| {
                 Interest::snapshot(
                     &group,
@@ -164,12 +167,25 @@ impl IoScheduler {
                     read.object_len.or_else(|| shard.object_len()),
                 )
             });
-            (group, interest)
+            (group, interest, conflict)
+        };
+        let result = if conflict {
+            Err(Arc::new(vortex_err!(
+                "conflicting length for registered object {:?}",
+                object_id
+            )))
+        } else {
+            result
         };
 
         // A synchronous budget callback may unregister, withdraw, or join.
         // Keep every member visible as InFlight until we take the sinks below.
-        let owner = group.reservation.release(self);
+        // Refund for cache admission on success. On a transport failure,
+        // retire the wave first so a budget wake cannot dispatch its siblings.
+        let mut reservation = Some(group.reservation);
+        let owner = reservation
+            .take_if(|_| interest.is_some() && result.is_ok())
+            .and_then(|r| r.release(self));
         let mut retention = match (interest, &result) {
             (Some(interest), Ok(read)) => {
                 Some(interest.acquire(self, group.physical_read, &group.members, &read.bytes))
@@ -182,15 +198,12 @@ impl IoScheduler {
             if demand.retired {
                 drop(demand);
                 drop(retention);
-                self.wake_after_release(owner, Some(&shard));
+                self.wake_after_release(
+                    owner.or_else(|| reservation.and_then(|r| r.release(self))),
+                    Some(&shard),
+                );
                 return;
             }
-            if let Ok(read) = &result
-                && let Some(object_len) = read.object_len
-            {
-                shard.set_object_len(object_len);
-            }
-
             let had_cache = demand.has_host_cache();
             let mut reissued = false;
             for (index, key) in group.members.into_iter().enumerate() {
@@ -221,7 +234,7 @@ impl IoScheduler {
                 }
                 if let Some(cache) = &mut retention {
                     entry.commit_retention();
-                    cache.observe(&entry);
+                    cache.observe(key.0, &entry);
                 }
                 let fetches = std::mem::take(&mut entry.fetches);
                 if !fetches.is_empty() {
@@ -254,9 +267,11 @@ impl IoScheduler {
                 self.enqueue_formable(&shard, sub_idx);
             }
         }
+        let notify = deliveries.settle(group.physical_read, result);
+        let owner = owner.or_else(|| reservation.and_then(|r| r.release(self)));
         drop(retention);
+        notify.notify();
         self.wake_after_release(owner, Some(&shard));
-        deliveries.finish(group.physical_read, result);
     }
 
     pub(in crate::io) fn drop_scope(
@@ -306,39 +321,19 @@ impl IoScheduler {
                             .0
                             .fetch_sub(dropped_held_bytes, Ordering::Relaxed);
                     }
-                    let mut dropped_slab_bytes = 0usize;
-                    // Rotate once to preserve lookup order and move out expired slabs.
-                    for _ in 0..demand.gap_slabs.len() {
-                        let Some(mut slab) = demand.gap_slabs.pop_front() else {
-                            break;
-                        };
-                        slab.scopes.retain(|s| *s != scope_id);
-                        if slab.scopes.is_empty() {
-                            dropped_slab_bytes =
-                                dropped_slab_bytes.saturating_add(slab.buffer.len());
-                            deferred.slab(slab);
-                        } else {
-                            demand.gap_slabs.push_back(slab);
-                        }
-                    }
-                    if dropped_slab_bytes > 0 {
-                        self.gap_slab_bytes
-                            .0
-                            .fetch_sub(dropped_slab_bytes, Ordering::Relaxed);
-                        released = true;
-                    }
+                    released |= self.withdraw_slabs(&mut demand, scope_id, None, &mut deferred);
                     self.cache_transition(&shard, index, had_cache, demand.has_host_cache());
                     drop(demand);
                     drop(deferred);
                 }
             }
         }
+        self.cancel_withdrawn(withdrawn);
         if orphaned {
             self.notify_orphaned();
         } else if released && self.may_have_waiting_demand(0) {
             let _ = self.driver_queue.notify_all();
         }
-        self.cancel_withdrawn(withdrawn);
     }
 
     /// The demand lock transfers each sink to exactly one of completion,
@@ -347,26 +342,9 @@ impl IoScheduler {
         if withdrawn.is_empty() {
             return;
         }
-        let mut inboxes = FxHashMap::default();
-        let error = Err(Arc::new(vortex_err!("I/O fetch cancelled")));
-        for fetch in withdrawn {
-            drop(fetch.live);
-            match fetch.sink {
-                CompletionSink::Batch { batch, slot } => batch.complete_slot(slot, error.clone()),
-                CompletionSink::Inbox(inbox) => {
-                    let (_, completions) = inboxes
-                        .entry(fetch.session_id)
-                        .or_insert_with(|| (inbox, Vec::new()));
-                    completions.push(Completion {
-                        request_id: fetch.request_id,
-                        result: error.clone(),
-                    });
-                }
-            }
-        }
-        for (inbox, mut completions) in inboxes.into_values() {
-            inbox.deliver_batch(&mut completions);
-        }
+        let mut fanout = Fanout::default();
+        fanout.reject(withdrawn, Arc::new(vortex_err!("I/O fetch cancelled")));
+        fanout.finish();
     }
 
     pub(super) fn aligned_handle(

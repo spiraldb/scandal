@@ -34,8 +34,7 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
         let target = ReadTarget::new(object, ByteRead::range(0, 64));
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = session.submit_batch(builder, Priority::Demand);
-        scope.flush(&mut session);
+        let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
 
         let replacement = Arc::new(sched.scope());
         let other = Arc::clone(&replacement);

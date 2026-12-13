@@ -4,17 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use smallvec::SmallVec;
-use vortex_array::buffer::BufferHandle;
-use vortex_error::{SharedVortexResult, vortex_err};
+use vortex_error::vortex_err;
 
-use crate::io::session::{CompletionSink, SessionId};
-use crate::io::types::{Completion, PhysicalRead, Priority};
+use crate::io::session::SessionId;
+use crate::io::types::{PhysicalRead, Priority};
 
 use self::offer::{Admission, ReadOffer};
-use super::IoScheduler;
-use super::demand::{
-    BatchDeliveries, Demand, DemandKey, EntryState, FetchWaiter, SessionDeliveries,
-};
+use super::demand::{Demand, DemandKey, EntryState};
+use super::{IoScheduler, completion::Fanout};
 
 mod offer;
 
@@ -61,8 +58,7 @@ impl IoScheduler {
         let _forming = FormingGuard(&self.forming_reads.0);
 
         let start_len = out.len();
-        let mut rejected_inboxes: SessionDeliveries = SmallVec::new();
-        let mut rejected_batches: BatchDeliveries = SmallVec::new();
+        let mut rejected = Fanout::default();
 
         // For session-scoped drains (`take_reads_for_session`), snapshot the formable shards
         // instead of popping them so a sibling worker's concurrent drain never observes a
@@ -137,12 +133,7 @@ impl IoScheduler {
                     && limit != 0
                     && offer.seed.key.0.len() > limit
                 {
-                    self.decline_hint(
-                        &mut demand,
-                        offer.seed.key,
-                        &mut rejected_inboxes,
-                        &mut rejected_batches,
-                    );
+                    self.decline_hint(&mut demand, offer.seed.key, &mut rejected);
                     continue;
                 }
                 // The dense unmetered case stays under one guard. The host
@@ -168,24 +159,14 @@ impl IoScheduler {
                             break;
                         }
                         Admission::DeclineHint => {
-                            self.decline_hint(
-                                &mut demand,
-                                offer.seed.key,
-                                &mut rejected_inboxes,
-                                &mut rejected_batches,
-                            );
+                            self.decline_hint(&mut demand, offer.seed.key, &mut rejected);
                             continue;
                         }
                         Admission::Denied(error) => {
                             let key = offer.seed.key;
                             if let Some(entry) = demand.entries.remove(&key) {
                                 demand.remove_wanted(key);
-                                self.queue_rejected_fetches(
-                                    entry.fetches,
-                                    &Err(Arc::new(error)),
-                                    &mut rejected_inboxes,
-                                    &mut rejected_batches,
-                                );
+                                rejected.reject(entry.fetches, Arc::new(error));
                             }
                             continue;
                         }
@@ -228,6 +209,7 @@ impl IoScheduler {
                 self.enqueue_formable(&shard, index);
             }
         }
+        rejected.finish();
         // Another driver may have observed the grant return while these
         // stripes were off queue and gone back to sleep on the new epoch.
         if (retry_parked && self.in_flight_reads() == 0)
@@ -236,25 +218,12 @@ impl IoScheduler {
             self.notify_driver();
         }
 
-        for (_, batch, slots) in rejected_batches {
-            batch.complete_slots(&slots);
-        }
-        for (_, inbox, mut completions) in rejected_inboxes {
-            inbox.deliver_batch(&mut completions);
-        }
-
         out.len() - start_len
     }
 
     /// A declined seed can still be a passive coalescing target. Only
     /// subscribers need a terminal response, delivered after unlocking.
-    fn decline_hint(
-        &self,
-        demand: &mut Demand,
-        key: DemandKey,
-        inboxes: &mut SessionDeliveries,
-        batches: &mut BatchDeliveries,
-    ) {
+    fn decline_hint(&self, demand: &mut Demand, key: DemandKey, rejected: &mut Fanout) {
         let Some(entry) = demand.entries.get_mut(&key) else {
             return;
         };
@@ -266,64 +235,14 @@ impl IoScheduler {
                     .iter()
                     .all(|fetch| fetch.priority.is_none_or(|p| p == Priority::Prefetch))
             );
-            self.queue_rejected_fetches(
+            rejected.reject(
                 entry.fetches.drain(..),
-                &Err(Arc::new(vortex_err!("optional I/O declined"))),
-                inboxes,
-                batches,
+                Arc::new(vortex_err!("optional I/O declined")),
             );
         }
         if !entry.has_consumers() {
             demand.entries.remove(&key);
             demand.remove_wanted(key);
-        }
-    }
-
-    pub(super) fn queue_rejected_fetches(
-        &self,
-        fetches: impl IntoIterator<Item = FetchWaiter>,
-        shared_err: &SharedVortexResult<BufferHandle>,
-        per_session_deliveries: &mut SessionDeliveries,
-        per_batch_deliveries: &mut BatchDeliveries,
-    ) {
-        for fw in fetches {
-            match fw.sink {
-                CompletionSink::Inbox(inbox) => {
-                    if let Some((_, _, list)) = per_session_deliveries
-                        .iter_mut()
-                        .find(|(sid, _, _)| *sid == fw.session_id)
-                    {
-                        list.push(Completion {
-                            request_id: fw.request_id,
-                            result: shared_err.clone(),
-                        });
-                    } else {
-                        per_session_deliveries.push((
-                            fw.session_id,
-                            inbox,
-                            vec![Completion {
-                                request_id: fw.request_id,
-                                result: shared_err.clone(),
-                            }],
-                        ));
-                    }
-                }
-                CompletionSink::Batch { batch, slot } => {
-                    let b_addr = batch.ptr_addr();
-                    if let Some((_, _, slots)) = per_batch_deliveries
-                        .iter_mut()
-                        .find(|(addr, _, _)| *addr == b_addr)
-                    {
-                        slots.push((slot, shared_err.clone()));
-                    } else {
-                        per_batch_deliveries.push((
-                            b_addr,
-                            batch,
-                            vec![(slot, shared_err.clone())],
-                        ));
-                    }
-                }
-            }
         }
     }
 }

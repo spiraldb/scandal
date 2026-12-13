@@ -551,7 +551,9 @@ async fn bench_host_shape_nvme(
                                         if drv_w.drive_sync(scan_w.scheduler(), 64) > 0 {
                                             continue;
                                         }
-                                        if !waiter.register(waker.clone()) {
+                                        if let Some(_registration) =
+                                            waiter.register_scoped(waker.clone())
+                                        {
                                             std::thread::park_timeout(Duration::from_millis(1));
                                         }
                                     }
@@ -1964,8 +1966,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         {
             let mut b = ReadBatchBuilder::with_capacity(1);
             b.add_fetch(ReadTarget::new(obj_id, ByteRead::Suffix { len: 4_096 }));
-            let batch = sess.submit_batch(b, Priority::Pioneer);
-            scope.flush(&mut sess);
+            let batch = scope.submit_batch(&mut sess, b, Priority::Pioneer);
             wait_read_batch(&batch, &scheduler, host_drv.as_ref()).await?;
         }
 
@@ -1988,8 +1989,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
             for r in reqs {
                 b.add_fetch(r.target);
             }
-            let batch = sess.submit_batch(b, Priority::Pioneer);
-            scope.flush(&mut sess);
+            let batch = scope.submit_batch(&mut sess, b, Priority::Pioneer);
             wait_read_batch(&batch, &scheduler, host_drv.as_ref()).await?;
         } else {
             // Uncoalesced Step A: StripeFooter wave
@@ -2000,8 +2000,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
                     ByteRead::range(d.footer_offset, ORC_STRIPE_FOOTER_BYTES),
                 ));
             }
-            let batch_f = sess.submit_batch(b_foot, Priority::Pioneer);
-            scope.flush(&mut sess);
+            let batch_f = scope.submit_batch(&mut sess, b_foot, Priority::Pioneer);
             wait_read_batch(&batch_f, &scheduler, host_drv.as_ref()).await?;
 
             // Uncoalesced Step B: IndexStreams wave
@@ -2012,8 +2011,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
                     ByteRead::range(d.index_offset, ORC_INDEX_BYTES),
                 ));
             }
-            let batch_i = sess.submit_batch(b_idx, Priority::Pioneer);
-            scope.flush(&mut sess);
+            let batch_i = scope.submit_batch(&mut sess, b_idx, Priority::Pioneer);
             wait_read_batch(&batch_i, &scheduler, host_drv.as_ref()).await?;
         }
 
@@ -2221,8 +2219,7 @@ async fn bench_four_format_unified_stream(
                 dv_id,
                 ByteRead::range(0, u32::try_from(dv_len).unwrap_or(0)),
             ));
-            let dv_batch = s4.submit_batch(dv_b, Priority::Pioneer);
-            scope.flush(&mut s4);
+            let dv_batch = scope.submit_batch(&mut s4, dv_b, Priority::Pioneer);
 
             let vx_format = VortexFormat::new(vx_session.clone());
             let pq_format = ParquetFormat::new(pq_session.clone());

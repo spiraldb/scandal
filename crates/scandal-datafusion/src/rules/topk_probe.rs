@@ -9,10 +9,8 @@
 
 use std::any::Any;
 use std::fmt;
-use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::Poll;
 
 use arrow_array::{
     ArrayRef as ArrowArrayRef, RecordBatch, StructArray as ArrowStructArray, UInt64Array,
@@ -551,28 +549,21 @@ async fn hydrate_deferred_columns_via_random_probe(
         .map_err(vortex_to_df_err)?;
     probe.finish();
 
-    let probe_batch: ProbeBatch = poll_fn(|cx| {
-        loop {
-            match probe.step() {
-                Ok(PointProbeProgress::Batch(b)) => return Poll::Ready(Ok(b)),
-                Ok(PointProbeProgress::Yield) => continue,
-                Ok(PointProbeProgress::Blocked(waiter)) => {
-                    pump.kick();
-                    if waiter.register(cx.waker().clone()) {
-                        continue;
-                    }
-                    return Poll::Pending;
-                }
-                Ok(PointProbeProgress::Done | PointProbeProgress::NeedWave) => {
-                    return Poll::Ready(Err(DataFusionError::Internal(
-                        "Probe::Random finished without emitting ProbeBatch".to_string(),
-                    )));
-                }
-                Err(e) => return Poll::Ready(Err(vortex_to_df_err(e))),
+    let probe_batch: ProbeBatch = loop {
+        match probe.step().map_err(vortex_to_df_err)? {
+            PointProbeProgress::Batch(b) => break b,
+            PointProbeProgress::Yield => continue,
+            PointProbeProgress::Blocked(waiter) => {
+                pump.kick();
+                waiter.wait().await;
+            }
+            PointProbeProgress::Done | PointProbeProgress::NeedWave => {
+                return Err(DataFusionError::Internal(
+                    "Probe::Random finished without emitting ProbeBatch".to_string(),
+                ));
             }
         }
-    })
-    .await?;
+    };
 
     let post_metrics = pump.metrics();
     let probe_stats = probe.stats();

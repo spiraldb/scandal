@@ -1147,13 +1147,7 @@ async fn run_single_scandal_parquet(
                 }
 
                 if !in_flight.is_empty() {
-                    let waiter_fut = poll_fn(|cx| {
-                        if drv_waiter.register(cx.waker().clone()) {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
-                    });
+                    let waiter_fut = drv_waiter.wait();
                     futures::pin_mut!(waiter_fut);
                     match select(in_flight.next(), waiter_fut).await {
                         Either::Left((Some((id, res)), _)) => {
@@ -1265,7 +1259,7 @@ fn run_worker_blocking(
                     }
                 }
                 let _ = (local_fd, &mut inline_reads);
-                if !waiter.register(waker.clone()) {
+                if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                     std::thread::park();
                 }
                 wait_ns = wait_ns.saturating_add(

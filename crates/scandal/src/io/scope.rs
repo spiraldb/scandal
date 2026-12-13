@@ -9,9 +9,11 @@ use rustc_hash::FxBuildHasher;
 use vortex_error::VortexResult;
 
 use super::object::{ObjectId, ObjectSpec};
+use super::read_batch::{ReadBatch, ReadBatchBuilder};
 use super::scheduler::IoScheduler;
 use super::session::IoSession;
-use super::types::{ByteRead, MemoryPlacement};
+use super::types::{ByteRead, MemoryPlacement, Priority};
+use crate::sync::Waiter;
 
 /// Registers an object with the host serving a particular execution.
 ///
@@ -233,6 +235,31 @@ impl IoScope {
     #[must_use]
     pub fn session(&self) -> IoSession {
         self.scheduler.session(self)
+    }
+
+    /// Publish the full batch before handing out its waitable consumer.
+    pub fn submit_batch(
+        &self,
+        session: &mut IoSession,
+        builder: ReadBatchBuilder,
+        priority: Priority,
+    ) -> ReadBatch {
+        let batch = builder.submit_into(session, priority);
+        self.flush(session);
+        batch
+    }
+
+    /// Publish staged inbox requests and observe their completion epoch.
+    /// An immediate hit or an undrained completion makes the waiter ready.
+    #[must_use]
+    pub fn inbox_waiter(&self, session: &mut IoSession) -> Waiter {
+        self.flush(session);
+        let waiter = session.inbox.queue.waiter();
+        if session.local_ready.is_empty() && session.inbox.arrived.lock().is_empty() {
+            waiter
+        } else {
+            Waiter::ready()
+        }
     }
 
     /// Publish staged requests and releases. Tracking cancellation is mandatory.

@@ -8,10 +8,11 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
-use vortex_error::SharedVortexResult;
+use vortex_error::{SharedVortexResult, VortexError};
 
-use crate::io::session::CompletionSink;
+use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::{ByteRead, Completion, Priority, ReadResult};
+use crate::sync::WaitQueue;
 
 use super::super::demand::{
     BatchDeliveries, DemandEntry, DemandKey, EntryState, FetchWaiter, SessionDeliveries,
@@ -90,11 +91,12 @@ impl Deliveries {
         self.members.push((member, fetches));
     }
 
-    pub(super) fn finish(self, physical: ByteRead, result: SharedVortexResult<ReadResult>) {
-        let mut sessions = SessionDeliveries::new();
-        let mut batches = BatchDeliveries::new();
-        let mut session_index = FxHashMap::default();
-        let mut batch_index = FxHashMap::default();
+    pub(super) fn settle(
+        self,
+        physical: ByteRead,
+        result: SharedVortexResult<ReadResult>,
+    ) -> Notifications {
+        let mut fanout = Fanout::default();
         let members = self.members.len();
         for (source, waiters) in self.members {
             let member = match (source, &result) {
@@ -126,55 +128,89 @@ impl Deliveries {
             };
             let single = members == 1 && waiters.len() == 1;
             for fetch in waiters {
-                drop(fetch.live);
-                // Device alignment upgrades can fail independently.
+                // Passive subscribers never upgrade the physical read.
                 let delivery = match &member {
-                    Ok(buf) if buf.is_on_device() && !buf.is_aligned_to(fetch.alignment) => {
+                    Ok(buf) if !buf.is_aligned_to(fetch.alignment) => {
                         IoScheduler::aligned_handle(buf.clone(), fetch.alignment)
                     }
                     _ => member.clone(),
                 };
-                match fetch.sink {
-                    CompletionSink::Inbox(inbox) => {
-                        let key = fetch.session_id;
-                        let index = Self::index(&mut session_index, &sessions, key);
-                        if index == sessions.len() {
-                            sessions.push((
-                                key,
-                                inbox,
-                                Vec::with_capacity(if index == 0 { members } else { 1 }),
-                            ));
-                        }
-                        sessions[index].2.push(Completion {
-                            request_id: fetch.request_id,
-                            result: delivery,
-                        });
-                    }
-                    CompletionSink::Batch { batch, slot } => {
-                        if single {
-                            batch.complete_slot(slot, delivery);
-                            return;
-                        }
-                        let key = batch.ptr_addr();
-                        let index = Self::index(&mut batch_index, &batches, key);
-                        if index == batches.len() {
-                            batches.push((
-                                key,
-                                batch,
-                                Vec::with_capacity(if index == 0 { members } else { 1 }),
-                            ));
-                        }
-                        batches[index].2.push((slot, delivery));
-                    }
+                if single && let CompletionSink::Batch { batch, slot } = &fetch.sink {
+                    drop(fetch.live);
+                    let mut notify = Notifications::default();
+                    notify.batches.extend(batch.settle(&[(*slot, delivery)]));
+                    return notify;
                 }
+                fanout.push(fetch, delivery);
             }
         }
-        for (_, batch, slots) in batches {
-            batch.complete_slots(&slots);
+        fanout.settle()
+    }
+}
+
+/// Settle logical credits while collecting results. Only finish can invoke a
+/// consumer, even when scope cancellation detached many siblings together.
+#[derive(Default)]
+pub(in crate::io::scheduler) struct Fanout {
+    sessions: SessionDeliveries,
+    batches: BatchDeliveries,
+    session_index: FxHashMap<SessionId, usize>,
+    batch_index: FxHashMap<usize, usize>,
+}
+
+impl Fanout {
+    pub(in crate::io::scheduler) fn reject(
+        &mut self,
+        fetches: impl IntoIterator<Item = FetchWaiter>,
+        error: Arc<VortexError>,
+    ) {
+        for fetch in fetches {
+            self.push(fetch, Err(Arc::clone(&error)));
         }
-        for (_, inbox, mut completions) in sessions {
-            inbox.deliver_batch(&mut completions);
+    }
+    fn push(&mut self, fetch: FetchWaiter, delivery: SharedVortexResult<BufferHandle>) {
+        drop(fetch.live);
+        let Self {
+            sessions,
+            batches,
+            session_index,
+            batch_index,
+        } = self;
+        match fetch.sink {
+            CompletionSink::Inbox(inbox) => {
+                let key = fetch.session_id;
+                let index = Self::index(session_index, sessions, key);
+                if index == sessions.len() {
+                    sessions.push((key, inbox, Vec::with_capacity(1)));
+                }
+                sessions[index].2.push(Completion {
+                    request_id: fetch.request_id,
+                    result: delivery,
+                });
+            }
+            CompletionSink::Batch { batch, slot } => {
+                let key = batch.ptr_addr();
+                let index = Self::index(batch_index, batches, key);
+                if index == batches.len() {
+                    batches.push((key, batch, Vec::with_capacity(1)));
+                }
+                batches[index].2.push((slot, delivery));
+            }
         }
+    }
+    pub(in crate::io::scheduler) fn finish(self) {
+        self.settle().notify();
+    }
+
+    fn settle(self) -> Notifications {
+        let mut notify = Notifications {
+            sessions: self.sessions,
+            batches: SmallVec::new(),
+        };
+        for (_, batch, slots) in self.batches {
+            notify.batches.extend(batch.settle(&slots));
+        }
+        notify
     }
 
     // Two inline sinks cover the common case. For wider fan-out, index only
@@ -191,5 +227,25 @@ impl Deliveries {
             return groups.len();
         }
         *overflow.entry(key).or_insert(groups.len())
+    }
+}
+
+/// Settled batches no longer own outstanding subscriptions. Only their
+/// queues need to survive until physical admission has been refunded.
+#[derive(Default)]
+#[must_use]
+pub(super) struct Notifications {
+    sessions: SessionDeliveries,
+    batches: SmallVec<[WaitQueue; 2]>,
+}
+
+impl Notifications {
+    pub(super) fn notify(self) {
+        for queue in self.batches {
+            let _ = queue.notify_all();
+        }
+        for (_, inbox, mut completions) in self.sessions {
+            inbox.deliver_batch(&mut completions);
+        }
     }
 }

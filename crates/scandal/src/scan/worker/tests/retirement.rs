@@ -3,6 +3,7 @@ use std::task::Poll;
 
 use super::*;
 use crate::io::ReadBatchStep;
+use crate::split::{SplitProgress, Splitter};
 
 #[test]
 fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResult<()> {
@@ -120,7 +121,9 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
         scan: scan.clone(),
         wakes: AtomicUsize::new(0),
     });
-    assert!(!wait.register(std::task::Waker::from(observer.clone())));
+    let _subscription = wait
+        .register_scoped(std::task::Waker::from(observer.clone()))
+        .expect("park");
     drop(owner);
     assert!(observer.wakes.load(Ordering::Relaxed) > 0);
     assert!(matches!(peer.poll()?, Step::Blocked(_)));
@@ -151,6 +154,9 @@ struct BusyFile(Arc<Plan>, ReadTarget);
 impl LazyNode for BusyFile {
     fn layout(&self) -> LazyLayout<'_> {
         LazyLayout::Opaque
+    }
+    fn has_exact_row_count(&self) -> bool {
+        true
     }
     fn row_count(&self) -> u64 {
         1
@@ -212,5 +218,34 @@ fn self_waking_file_yields_to_its_io_driver() -> VortexResult<()> {
     );
     assert!(matches!(worker.step()?, Progress::Batch(_)));
     assert!(matches!(worker.step()?, Progress::Done));
+    Ok(())
+}
+
+#[test]
+fn self_waking_split_returns_the_observed_epoch_to_the_driver() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::default());
+    let target = ReadTarget::new(
+        io.register(ObjectSpec::nvme("busy-split", Some(4))),
+        ByteRead::range(0, 4),
+    );
+    let plan = Arc::new(Plan::Lazy(Arc::new(BusyFile(
+        TrackingLeaf::new(PrimitiveArray::from_iter([10_i64]).into_array()).0,
+        target,
+    ))));
+    let mut splitter = Splitter::new(plan, 1).with_scheduler(io.clone());
+    let SplitProgress::Blocked(waiter) = splitter.step()? else {
+        panic!("split should need the lazy input")
+    };
+    assert!(waiter.has_advanced());
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(1, &mut reads), 1);
+    io.complete(
+        reads[0].id,
+        Ok(ReadResult::new(
+            BufferHandle::new_host(ByteBuffer::zeroed(4)),
+            None,
+        )),
+    );
+    assert!(matches!(splitter.step()?,SplitProgress::Done(splits) if splits.len()==1));
     Ok(())
 }

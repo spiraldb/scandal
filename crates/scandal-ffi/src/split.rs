@@ -59,9 +59,9 @@ pub extern "C" fn scandal_table_split(
                 )
             })? {
                 SplitProgress::Done(splits) => break splits,
-                SplitProgress::Blocked(_) => {
+                SplitProgress::Blocked(waiter) => {
                     let completed = tbl.io_driver.drive_sync(&scheduler, 64);
-                    if completed == 0 {
+                    if completed == 0 && !waiter.has_advanced() {
                         return Err((
                             ScandalStatus::Internal,
                             "splitter stalled with no pending I/O".to_owned(),

@@ -26,6 +26,7 @@ use super::IoScheduler;
 mod cancellation;
 mod gap_slabs;
 mod subscriptions;
+mod terminal;
 
 #[derive(Default)]
 pub(in crate::io::scheduler) struct Host {
@@ -214,16 +215,14 @@ fn s2_read_batch_5000_columns_wakes_exactly_once() {
         let _ = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(c * 4096, 64)));
     }
 
-    let batch = session.submit_batch(builder, Priority::Demand);
-    scope.flush(&mut session);
+    let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
 
     let wakes = Arc::new(AtomicUsize::new(0));
-    match batch.poll() {
-        ReadBatchStep::Blocked(waiter) => {
-            assert!(!waiter.register(CountWaker::build(&wakes)));
-        }
-        ReadBatchStep::Ready(_) => unreachable!("expected Blocked"),
-    }
+    let _subscription = batch
+        .waiter()
+        .expect("batch pending")
+        .register_scoped(CountWaker::build(&wakes))
+        .expect("park");
 
     let mut phys = Vec::with_capacity(COLS as usize);
     assert_eq!(sched.take_reads(COLS as usize, &mut phys), COLS as usize);
@@ -395,8 +394,7 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     let target = ReadTarget::new(obj, ByteRead::range(4096, 65_536));
     let mut b1 = ReadBatchBuilder::with_capacity(1);
     b1.add_fetch_retained(target, true);
-    let batch1 = b1.submit_into(&mut s1, Priority::Demand);
-    scope.flush(&mut s1);
+    let batch1 = scope.submit_batch(&mut s1, b1, Priority::Demand);
 
     let mut phys = Vec::new();
     assert_eq!(sched.take_reads(4, &mut phys), 1);
@@ -413,16 +411,14 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     // Sibling workers sharing `scope` hit `EntryState::Held` synchronously with 0 physical reads!
     let mut b2 = ReadBatchBuilder::with_capacity(1);
     b2.add_fetch_retained(target, true);
-    let batch2 = b2.submit_into(&mut s2, Priority::Demand);
-    scope.flush(&mut s2);
+    let batch2 = scope.submit_batch(&mut s2, b2, Priority::Demand);
     assert!(batch2.is_ready());
     phys.clear();
     assert_eq!(sched.take_reads(4, &mut phys), 0);
 
     let mut b3 = ReadBatchBuilder::with_capacity(1);
     b3.add_fetch_retained(target, true);
-    let batch3 = b3.submit_into(&mut s3, Priority::Demand);
-    scope.flush(&mut s3);
+    let batch3 = scope.submit_batch(&mut s3, b3, Priority::Demand);
     assert!(batch3.is_ready());
     assert_eq!(sched.take_reads(4, &mut phys), 0);
 
@@ -873,7 +869,7 @@ fn flush_with_a_pinned_retired_shard_rejects_inbox_and_batch_fetches() {
     let request = session.submit(target, IoIntent::Fetch(Priority::Demand));
     let mut builder = ReadBatchBuilder::with_capacity(1);
     let _ = builder.add_fetch(target);
-    let batch = session.submit_batch(builder, Priority::Demand);
+    let batch = builder.submit_into(&mut session, Priority::Demand);
 
     // Replay the interleaving where flush already loaded the shard but unregister
     // took the demand lock first. Give only this flush the pinned pre-drain view.

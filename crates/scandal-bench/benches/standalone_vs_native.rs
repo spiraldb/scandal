@@ -718,14 +718,7 @@ async fn measure_scandal_vortex_median(
                     .drive_async(&scheduler, io_concurrency)
                     .await;
                 if pumped == 0 {
-                    poll_fn(|cx| {
-                        if drv_waiter.register(cx.waker().clone()) {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
-                    })
-                    .await;
+                    drv_waiter.wait().await;
                 }
             };
             (node.dtype().clone(), plan)
@@ -888,7 +881,7 @@ fn run_nvme_worker_blocking(
                     );
                     continue;
                 }
-                if !waiter.register(waker.clone()) {
+                if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                     std::thread::park();
                 }
                 wait_ns = wait_ns.saturating_add(
@@ -1060,7 +1053,7 @@ async fn run_scandal_cloud_to_arrow(
                         Progress::Yield => {}
                         Progress::Blocked(waiter) => {
                             let block_t0 = Instant::now();
-                            if !waiter.register(waker.clone()) {
+                            if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                 std::thread::park();
                             }
                             wait_ns = wait_ns.saturating_add(
@@ -1097,13 +1090,7 @@ async fn run_scandal_cloud_to_arrow(
         }
 
         if !in_flight.is_empty() {
-            let waiter_fut = poll_fn(|cx| {
-                if drv_waiter.register(cx.waker().clone()) {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            });
+            let waiter_fut = drv_waiter.wait();
             futures::pin_mut!(waiter_fut);
             match select(in_flight.next(), waiter_fut).await {
                 Either::Left((Some((id, res)), _)) => {
@@ -1668,14 +1655,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
                     .drive_async(&scheduler, 64)
                     .await;
                 if pumped == 0 {
-                    poll_fn(|cx| {
-                        if drv_waiter.register(cx.waker().clone()) {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
-                    })
-                    .await;
+                    drv_waiter.wait().await;
                 }
             };
             (node.dtype().clone(), plan)

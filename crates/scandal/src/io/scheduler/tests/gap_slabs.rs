@@ -74,7 +74,10 @@ fn budget_wakes_after_unlocking_withdrawn_and_consumed_cache_entries() {
             shard: scheduler.shard(object).unwrap_or_else(|| unreachable!()),
             woke: AtomicBool::new(false),
         });
-        assert!(!budget.waiter().register(Waker::from(Arc::clone(&wake))));
+        let _subscription = budget
+            .waiter()
+            .register_scoped(Waker::from(Arc::clone(&wake)))
+            .expect("park");
         match action {
             Action::Clear => scope.clear(),
             Action::DropSlab => drop(scope),
@@ -170,8 +173,7 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
     let mut peer = child.session();
     let mut builder = ReadBatchBuilder::with_capacity(1);
     builder.add_fetch_retained(target(gap), true);
-    let batch = peer.submit_batch(builder, Priority::Prefetch);
-    child.flush(&mut peer);
+    let batch = child.submit_batch(&mut peer, builder, Priority::Prefetch);
     assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
     scope.clear();
     assert!(scheduler.read_is_resident(request(gap)));

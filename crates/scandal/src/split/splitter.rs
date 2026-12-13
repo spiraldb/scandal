@@ -344,14 +344,12 @@ impl Splitter {
 
             // 2. Poll all active async tasks concurrently in a single I/O wave.
             let mut any_pending = false;
-            let mut made_progress = false;
             let mut next_slots = Vec::with_capacity(slots.len());
 
             for slot in std::mem::take(slots) {
                 match slot {
                     FrontierSlot::ExpandingLazy { seg, mut task } => match task.poll(&mut cx) {
                         Poll::Ready(Ok(expanded)) => {
-                            made_progress = true;
                             if let Some(new_seg) = Self::finish_lazy_segment(
                                 seg,
                                 expanded,
@@ -373,7 +371,6 @@ impl Splitter {
                         mut driver,
                     } => match driver.poll(&mut cx, &self.scheduler) {
                         Poll::Ready(Ok(runs_opt)) => {
-                            made_progress = true;
                             Self::finish_zoned_segment(
                                 seg,
                                 data,
@@ -394,7 +391,6 @@ impl Splitter {
                         mut task,
                     } => match task.poll(&mut cx) {
                         Poll::Ready(Ok(deleted)) => {
-                            made_progress = true;
                             if let Some(ready_seg) =
                                 Self::finish_deleted_segment(seg, data, deleted, &mut self.stats)
                             {
@@ -412,20 +408,17 @@ impl Splitter {
             }
             *slots = next_slots;
 
-            if made_progress {
-                continue;
-            }
-            if any_pending {
-                if waiter.has_advanced() {
-                    continue;
-                }
-                return Ok(SplitProgress::Blocked(waiter));
-            }
             if slots
                 .iter()
                 .any(|s| matches!(s, FrontierSlot::Unresolved(_)))
             {
                 continue;
+            }
+
+            // Even a synchronous self-wake needs a turn of the host driver.
+            // Return the pre-poll epoch so no callback can be missed.
+            if any_pending {
+                return Ok(SplitProgress::Blocked(waiter));
             }
 
             // All slots are `FrontierSlot::Ready` — extract segments and partition into balanced `Split`s!

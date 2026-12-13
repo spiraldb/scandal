@@ -1,0 +1,267 @@
+//! Observe the external scheduling and accounting boundary during retirement.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Wake, Waker};
+
+use vortex_array::buffer::BufferHandle;
+use vortex_buffer::{Alignment, ByteBuffer};
+use vortex_error::vortex_err;
+
+use super::IoScheduler;
+use crate::budget::SegmentBudget;
+use crate::io::{
+    ByteRead, IoLimits, ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadResult,
+    ReadTarget,
+};
+
+struct CheckClosed {
+    scheduler: Arc<IoScheduler>,
+    woke: AtomicBool,
+}
+
+impl Wake for CheckClosed {
+    fn wake(self: Arc<Self>) {
+        assert!(!self.scheduler.has_live_io());
+        assert_eq!(self.scheduler.take_reads(1, &mut Vec::new()), 0);
+        self.woke.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn cancellation_and_read_error_close_the_wave_before_callbacks() {
+    for event in ["scope", "release", "transport", "budget"] {
+        let budget = SegmentBudget::new(1024);
+        let io = Arc::new(IoScheduler::new(IoLimits::new(64, 1), Some(budget.clone())));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let mut b = ReadBatchBuilder::with_capacity(2);
+        let target = |name| {
+            ReadTarget::new(
+                io.register(ObjectSpec::nvme(name, Some(32))),
+                ByteRead::range(0, 32),
+            )
+        };
+        let first = target("first");
+        b.add_fetch(first);
+        b.add_fetch(target("second"));
+        let batch = scope.submit_batch(&mut session, b, Priority::Demand);
+        let mut reads = Vec::new();
+        let waiter = match event {
+            "scope" => batch.waiter().unwrap_or_else(|| unreachable!()),
+            "release" => io.driver_waiter(),
+            _ => {
+                assert_eq!(io.take_reads(1, &mut reads), 1);
+                if event == "budget" {
+                    budget.waiter()
+                } else {
+                    io.driver_waiter()
+                }
+            }
+        };
+        let wake = Arc::new(CheckClosed {
+            scheduler: Arc::clone(&io),
+            woke: AtomicBool::new(false),
+        });
+        let _subscription = waiter
+            .register_scoped(Waker::from(Arc::clone(&wake)))
+            .expect("park");
+        match event {
+            "scope" => scope.clear(),
+            "release" => {
+                session.release(first);
+                scope.flush(&mut session);
+            }
+            _ => io.complete(reads[0].id, Err(Arc::new(vortex_err!("read failed")))),
+        }
+        assert!(wake.woke.load(Ordering::Acquire), "{event}");
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+        assert_eq!(io.in_flight_bytes(), 0);
+    }
+}
+
+#[test]
+fn a_subscriber_can_request_alignment_but_cannot_enlarge_a_read() {
+    for scoped in [true, false] {
+        let io = Arc::new(IoScheduler::default());
+        let scope = io.scope();
+        let mut owner = scope.session();
+        let child = scope.subscribing_child();
+        let mut passive = child.session();
+        let obj = io.register(ObjectSpec::nvme("passive", Some(64)));
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 32)));
+        let sponsor = scope.submit_batch(&mut owner, b, Priority::Demand);
+        let align = Alignment::new(8);
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch(ReadTarget::new(obj, ByteRead::range_aligned(0, 32, align)));
+        b.add_announce(ReadTarget::new(obj, ByteRead::range(32, 32)));
+        let joined = child.submit_batch(&mut passive, b, Priority::Demand);
+        let mut reads = Vec::new();
+        let count = if scoped {
+            io.take_reads_for_session(owner.id(), 1, &mut reads)
+        } else {
+            io.take_reads(1, &mut reads)
+        };
+        assert_eq!(count, 1);
+        assert_eq!(reads[0].read.len(), 32);
+        let bytes = ByteBuffer::full(17, 33).slice(1..33);
+        let buffer = BufferHandle::new_host(bytes);
+        assert!(!buffer.is_aligned_to(align));
+        io.complete(reads[0].id, Ok(ReadResult::new(buffer, None)));
+        assert!(matches!(sponsor.poll(), ReadBatchStep::Ready(Ok(_))));
+        let ReadBatchStep::Ready(Ok(buf)) = joined.poll() else {
+            unreachable!()
+        };
+        assert!(buf[0].is_aligned_to(align));
+        assert_eq!(buf[0].as_host().as_slice(), &[17; 32]);
+    }
+}
+
+#[test]
+fn a_cached_transfer_belongs_only_to_retaining_targets() {
+    for count in [1, 2] {
+        let budget = SegmentBudget::new(1024);
+        let io = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(budget.clone()),
+        ));
+        let scope = io.scope();
+        let mut owner = scope.session();
+        let other = io.scope();
+        let mut peer = other.session();
+        let obj = io.register(ObjectSpec::nvme("retention", Some(64)));
+        let target = |i: u64| ReadTarget::new(obj, ByteRead::range(i * 32, 32));
+        let mut b = ReadBatchBuilder::default();
+        for i in 0..count {
+            b.add_fetch_retained(target(i), true);
+        }
+        let sponsor = scope.submit_batch(&mut owner, b, Priority::Demand);
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch(target(0));
+        let joined = other.submit_batch(&mut peer, b, Priority::Demand);
+        let mut reads = Vec::new();
+        assert_eq!(io.take_reads(2, &mut reads), 1);
+        let size = 32 * count as usize;
+        let bytes = BufferHandle::new_host(ByteBuffer::full(1, size));
+        io.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+        assert!(matches!(sponsor.poll(), ReadBatchStep::Ready(Ok(_))));
+        assert!(matches!(joined.poll(), ReadBatchStep::Ready(Ok(_))));
+        for i in 0..count {
+            assert_eq!(budget.external_cached_bytes(), size);
+            assert_eq!(io.admission().retained_bytes, size);
+            owner.release(target(i));
+            scope.flush(&mut owner);
+        }
+        assert_eq!(budget.external_cached_bytes(), 0);
+        assert_eq!(io.admission().retained_bytes, 0);
+    }
+}
+
+#[test]
+fn suffix_ownership_survives_a_conflicting_length_report() {
+    let io = Arc::new(IoScheduler::default());
+    let scope = io.scope();
+    let mut session = scope.session();
+    let obj = io.register(ObjectSpec::nvme("immutable", Some(128)));
+    let mut b = ReadBatchBuilder::default();
+    b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 8)));
+    let first = scope.submit_batch(&mut session, b, Priority::Demand);
+    let mut reads = Vec::new();
+    assert_eq!(io.take_reads(1, &mut reads), 1);
+    let mut b = ReadBatchBuilder::default();
+    b.add_fetch(ReadTarget::new(obj, ByteRead::suffix(16)));
+    let suffix = scope.submit_batch(&mut session, b, Priority::Demand);
+    let bytes = BufferHandle::new_host(ByteBuffer::full(0, 8));
+    io.complete(reads[0].id, Ok(ReadResult::new(bytes, Some(256))));
+    drop(suffix);
+    assert!(!io.has_live_io());
+    assert_eq!(io.take_reads(1, &mut reads), 0);
+    assert!(matches!(first.poll(), ReadBatchStep::Ready(Err(_))));
+}
+
+/// Model a failed mixed span, the isolated replacement, and a duplicate
+/// acknowledgement using only operations visible to the transport.
+#[test]
+fn retry_needs_a_sponsor_but_issued_bytes_survive_its_departure() {
+    for abandon_at in 0..=3 {
+        for short in [false, true] {
+            let budget = SegmentBudget::new(1024);
+            let io = Arc::new(IoScheduler::new(IoLimits::new(64, 1), Some(budget.clone())));
+            let scope = io.scope();
+            let mut owner = scope.session();
+            let join = scope.subscribing_child();
+            let mut peer = join.session();
+            let obj = io.register(ObjectSpec::nvme("mixed", Some(64)));
+            let page = ReadTarget::new(obj, ByteRead::range(32, 32));
+            let mut builder = ReadBatchBuilder::default();
+            builder.add_fetch_retained(page, true);
+            builder.add_announce(ReadTarget::new(obj, ByteRead::range(0, 32)));
+            let mut sponsor = Some(scope.submit_batch(&mut owner, builder, Priority::Demand));
+            let mut listener = ReadBatchBuilder::default();
+            let align = Alignment::new(8);
+            listener.add_fetch(page.with_alignment(align));
+            let passive = join.submit_batch(&mut peer, listener, Priority::Demand);
+            let mut reads = Vec::new();
+            assert_eq!(io.take_reads(2, &mut reads), 1);
+            assert_eq!(reads[0].read, ByteRead::range(0, 64));
+            let check = |active, cache| {
+                assert_eq!(io.in_flight_bytes(), active);
+                assert_eq!(io.in_flight_reads(), usize::from(active != 0));
+                assert_eq!(budget.in_use_bytes(), active);
+                assert_eq!(io.admission().retained_bytes, cache);
+                assert_eq!(budget.external_cached_bytes(), cache);
+            };
+            check(64, 0);
+            if abandon_at == 0 {
+                drop(sponsor.take());
+            }
+            let failed = if short {
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::full(3, 16)),
+                    None,
+                ))
+            } else {
+                Err(Arc::new(vortex_err!("neighbor failed")))
+            };
+            io.complete(reads[0].id, failed);
+            check(0, 0);
+            if abandon_at == 1 {
+                drop(sponsor.take());
+            }
+            if abandon_at < 2 {
+                assert!(matches!(passive.poll(), ReadBatchStep::Ready(Err(_))));
+                assert_eq!(io.take_reads(1, &mut reads), 0);
+                assert!(!io.has_live_io());
+                continue;
+            }
+            assert_eq!(io.take_reads(1, &mut reads), 1);
+            assert_eq!(reads[1].read, page.read);
+            assert_ne!(reads[1].id, reads[0].id);
+            if abandon_at == 2 {
+                drop(sponsor.take());
+            }
+            assert!(!io.retire_if_unused(reads[1].id));
+            io.complete(reads[0].id, Err(Arc::new(vortex_err!("duplicate"))));
+            check(32, 0);
+            let bytes = ByteBuffer::full(9, 33).slice(1..33);
+            io.complete(
+                reads[1].id,
+                Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),
+            );
+            let ReadBatchStep::Ready(Ok(output)) = passive.poll() else {
+                panic!("missing shared delivery")
+            };
+            assert!(output[0].is_aligned_to(align));
+            assert_eq!(output[0].as_host().as_slice(), &[9; 32]);
+            assert!(!io.has_live_io());
+            if let Some(sponsor) = sponsor {
+                assert!(matches!(sponsor.poll(), ReadBatchStep::Ready(Ok(_))));
+                check(0, 32);
+                owner.release(page);
+                scope.flush(&mut owner);
+            }
+            check(0, 0);
+        }
+    }
+}

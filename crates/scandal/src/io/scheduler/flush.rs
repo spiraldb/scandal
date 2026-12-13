@@ -42,9 +42,11 @@ impl IoScheduler {
         let session_id = session.id();
         let optional = scope.admission != FetchAdmission::Normal;
         let mut withdrawn = Vec::new();
-        let (released, orphaned) = self.withdraw_targets(session.releasing.drain(..), |entry| {
-            entry.remove_scope(scope_id, &mut withdrawn)
-        });
+        let (released, orphaned) =
+            self.withdraw_targets(session.releasing.drain(..), Some(scope_id), |entry| {
+                entry.remove_scope(scope_id, &mut withdrawn)
+            });
+        self.cancel_withdrawn(withdrawn);
         let mut newly_formable = released && self.may_have_waiting_demand(0);
 
         // Batch consecutive submissions to the same stripe.
@@ -134,11 +136,14 @@ impl IoScheduler {
                         }
                         let req = *req_ref;
                         let placement = req.placement();
-                        if matches!(req.intent, IoIntent::Prefetch)
-                            && (scope.admission == FetchAdmission::ExistingOnly
-                                || self.budget.as_ref().is_some_and(|budget| {
-                                    !budget.allows_prefetch_for(req.target.read.len(), placement)
-                                }))
+                        let may_seed = scope.admission != FetchAdmission::ExistingOnly;
+                        if !may_seed && !req.intent.delivers_completion() {
+                            continue;
+                        }
+                        if req.intent == IoIntent::Prefetch
+                            && self.budget.as_ref().is_some_and(|budget| {
+                                !budget.allows_prefetch_for(req.target.read.len(), placement)
+                            })
                         {
                             continue;
                         }
@@ -161,7 +166,6 @@ impl IoScheduler {
                         };
                         let fetch_priority =
                             seed_priority.filter(|_| req.intent.delivers_completion());
-                        let may_seed = scope.admission != FetchAdmission::ExistingOnly;
                         let subscriber = |priority, batch| FetchWaiter {
                             priority: may_seed.then_some(priority),
                             live: super::LiveFetch::acquire(&self.pending_fetches),
@@ -177,7 +181,7 @@ impl IoScheduler {
                         };
 
                         let Demand {
-                            in_flight_count,
+                            in_flight,
                             held_host_count,
                             entries,
                             wanted_ranges,
@@ -263,7 +267,7 @@ impl IoScheduler {
                                         ));
                                     }
                                 }
-                                EntryState::InFlight { .. } => {
+                                EntryState::InFlight => {
                                     if let Some(priority) = fetch_priority {
                                         entry
                                             .fetches
@@ -291,7 +295,7 @@ impl IoScheduler {
                                             seeds[new_prio as usize].push_back((seq, d_key));
                                             *seed_key = Some(key);
                                             shard_has_seeds =
-                                                *in_flight_count < shard.spec.concurrency;
+                                                in_flight.len() < shard.spec.concurrency;
                                         }
                                     }
                                 }
@@ -303,8 +307,8 @@ impl IoScheduler {
                                 let slab = &mut gap_slabs[index];
                                 // A retaining consumer can outlive the scope that fetched
                                 // the bytes. Register hits just like exact held entries.
-                                if req.scope_retain() && !slab.scopes.contains(&scope_id) {
-                                    slab.scopes.push(scope_id);
+                                if req.scope_retain() {
+                                    slab.owners.insert((scope_id, norm_read));
                                 }
                                 let buffer = &slab.buffer;
                                 if req.intent.delivers_completion() {
@@ -330,7 +334,7 @@ impl IoScheduler {
                                 let seq = self.next_seed_seq.0.fetch_add(1, Ordering::Relaxed);
                                 let key = (prio, seq);
                                 seeds[prio as usize].push_back((seq, d_key));
-                                shard_has_seeds = *in_flight_count < shard.spec.concurrency;
+                                shard_has_seeds = in_flight.len() < shard.spec.concurrency;
                                 key
                             });
 
@@ -393,6 +397,5 @@ impl IoScheduler {
         } else if newly_formable {
             self.notify_driver();
         }
-        self.cancel_withdrawn(withdrawn);
     }
 }

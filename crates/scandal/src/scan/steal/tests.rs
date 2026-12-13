@@ -119,7 +119,9 @@ fn final_steal_can_wake_a_retiring_worker() {
     let peer = pool.register();
     owner.push_back(StealableSlot::BenchDummy { est_bytes: 1 });
     let waiter = pool.waiter_at(pool.epoch());
-    assert!(!waiter.register(Waker::from(Arc::new(RetireOnWake(pool.clone())))));
+    let _subscription = waiter
+        .register_scoped(Waker::from(Arc::new(RetireOnWake(pool.clone()))))
+        .expect("park");
     assert!(pool.try_steal(&peer, &mut 0).is_some());
     assert!(waiter.has_advanced());
     pool.unregister(&owner);

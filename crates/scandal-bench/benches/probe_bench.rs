@@ -1326,7 +1326,7 @@ async fn bench_sorted_probe_mode(
                                     continue;
                                 }
                             }
-                            if !waiter.register(waker.clone()) {
+                            if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                 std::thread::park_timeout(Duration::from_millis(1));
                             }
                         }

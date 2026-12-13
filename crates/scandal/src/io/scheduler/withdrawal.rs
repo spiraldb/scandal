@@ -82,7 +82,7 @@ impl IoScheduler {
         mut remove: impl FnMut(&mut DemandEntry),
     ) {
         let mut withdrawn = Vec::new();
-        let (released, orphaned) = self.withdraw_targets(targets, |entry| {
+        let (released, orphaned) = self.withdraw_targets(targets, None, |entry| {
             remove(entry);
             entry.reject_unfunded(&mut withdrawn);
         });
@@ -99,6 +99,7 @@ impl IoScheduler {
     pub(super) fn withdraw_targets(
         &self,
         targets: impl Iterator<Item = (ReadTarget, MemoryPlacement)>,
+        release_scope: Option<ScopeId>,
         mut remove: impl FnMut(&mut DemandEntry),
     ) -> (bool, bool) {
         let mut targets = targets.peekable();
@@ -123,6 +124,14 @@ impl IoScheduler {
                     let had_cache = demand.has_host_cache();
                     let (released, freed, lost) =
                         Self::withdraw(&mut demand, (read, placement), &mut deferred, &mut remove);
+                    if let Some(scope) = release_scope {
+                        changed |= self.withdraw_slabs(
+                            &mut demand,
+                            scope,
+                            Some((read, placement)),
+                            &mut deferred,
+                        );
+                    }
                     self.cache_transition(&shard, stripe, had_cache, demand.has_host_cache());
                     freed_bytes = freed_bytes.saturating_add(freed);
                     changed |= released;
@@ -138,6 +147,41 @@ impl IoScheduler {
         (changed, orphaned)
     }
 
+    /// Rotation preserves newest-hit order, while the last grant transfers
+    /// its backing and permit to the caller for release after unlocking.
+    pub(super) fn withdraw_slabs(
+        &self,
+        demand: &mut Demand,
+        scope: ScopeId,
+        key: Option<DemandKey>,
+        deferred: &mut DeferredCacheDrops,
+    ) -> bool {
+        let mut released = 0;
+        let slabs = &mut demand.gap_slabs;
+        for _ in 0..slabs.len() {
+            let Some(mut slab) = slabs.pop_front() else {
+                break;
+            };
+            match key {
+                Some((read, placement)) if slab.placement == placement => {
+                    slab.owners.remove(&(scope, read));
+                }
+                None => slab.owners.retain(|(owner, _)| *owner != scope),
+                _ => {}
+            }
+            if slab.owners.is_empty() {
+                released += slab.buffer.len();
+                deferred.slab(slab);
+            } else {
+                slabs.push_back(slab);
+            }
+        }
+        if released > 0 {
+            self.gap_slab_bytes.0.fetch_sub(released, Ordering::Relaxed);
+        }
+        released > 0
+    }
+
     pub(super) fn withdraw(
         demand: &mut Demand,
         key: DemandKey,
@@ -149,8 +193,7 @@ impl IoScheduler {
         let mut freed_host_held = 0usize;
         let should_remove = if let Some(entry) = demand.entries.get_mut(&key) {
             // Passive coalescing interest cannot keep a flight active.
-            let was_active = matches!(entry.state, EntryState::InFlight { .. })
-                && entry.live_priority().is_some();
+            let was_active = matches!(entry.state, EntryState::InFlight) && entry.needs_flight();
             remove(entry);
             let unused = !entry.has_consumers();
             match &mut entry.state {
@@ -181,8 +224,8 @@ impl IoScheduler {
                     }
                     unused
                 }
-                EntryState::InFlight { .. } => {
-                    orphaned = was_active && entry.live_priority().is_none();
+                EntryState::InFlight => {
+                    orphaned = was_active && !entry.needs_flight();
                     false
                 }
             }

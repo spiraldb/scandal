@@ -450,7 +450,7 @@ fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
             panic!("checked fold already owned")
         };
         let host = Arc::new(FoldWake::default());
-        assert!(!wait.register(host.clone().into()));
+        let _subscription = wait.register_scoped(host.clone().into()).expect("park");
         drop(idle);
         assert_eq!(
             Arc::strong_count(&host),
@@ -464,7 +464,7 @@ fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
         panic!("peer overtook outstanding checked sum")
     };
     let host = Arc::new(FoldWake::default());
-    assert!(!turnover.register(host.clone().into()));
+    let _registration = turnover.register_scoped(host.clone().into()).expect("park");
     assert!(owner.complete(first.execute()?)?.is_none());
     assert!(
         !turnover.has_advanced(),

@@ -1,8 +1,8 @@
 //! Owned futures for format operations that borrow a node, arguments and an I/O context.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 
 use futures::future::BoxFuture;
@@ -15,15 +15,19 @@ use crate::io::{IoScheduler, IoScope};
 /// A Pending operation must retain a wake path or already have woken.
 /// This includes child sessions and shared-flight followers with no local
 /// submissions. Only the poller owns the original strong reference.
+/// This catches an unregistered Pending. A future that stores a waker must
+/// still arrange to call it when its dependency changes.
 struct TaskWake {
-    parent: Waker,
+    parent: Weak<Waker>,
     signalled: AtomicBool,
 }
 
 impl ArcWake for TaskWake {
     fn wake_by_ref(this: &Arc<Self>) {
         this.signalled.store(true, Ordering::Release);
-        this.parent.wake_by_ref();
+        if let Some(parent) = this.parent.upgrade() {
+            parent.wake_by_ref();
+        }
     }
 }
 
@@ -32,6 +36,8 @@ impl ArcWake for TaskWake {
 /// Construct the borrowing future on first poll, inside the owning async block. Rust
 /// then drops the operation before what it borrows on completion, cancellation or unwind.
 pub(crate) struct NodeTask<Out> {
+    // A stale format waker cannot retain a retired worker.
+    parent: Option<Arc<Waker>>,
     future: Option<BoxFuture<'static, VortexResult<Out>>>,
 
     // Probe reports this count as a metric. Only the current poll can authorize a wait.
@@ -83,6 +89,7 @@ impl<Out: Send + 'static> NodeTask<Out> {
             start(&owner, &arg, &mut io).await
         });
         Self {
+            parent: None,
             future: Some(future),
             flushed_fetches,
         }
@@ -98,8 +105,10 @@ impl<Out: Send + 'static> NodeTask<Out> {
         };
         // A previous wake can still be returning while this poll runs.
         // Only a registration made for this poll can authorize parking.
+        self.parent = None;
+        let parent = Arc::new(cx.waker().clone());
         let mut signal = Arc::new(TaskWake {
-            parent: cx.waker().clone(),
+            parent: Arc::downgrade(&parent),
             signalled: AtomicBool::new(false),
         });
         let wake = &mut signal;
@@ -111,6 +120,7 @@ impl<Out: Send + 'static> NodeTask<Out> {
             // Acquire uniqueness before checking the flag. A racing wake
             // either keeps its reference or publishes the flag before drop.
             if Arc::get_mut(wake).is_none_or(|w| w.signalled.load(Ordering::Acquire)) {
+                self.parent = Some(parent);
                 return Poll::Pending;
             }
             self.future = None;
@@ -276,11 +286,18 @@ mod tests {
                 Poll::<VortexResult<()>>::Pending
             }))
         });
-        let mut cx = Context::from_waker(Waker::noop());
+        let flag = Arc::new(WakeFlag::default());
+        let wake = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&wake);
         assert!(task.poll(&mut cx).is_pending());
         held.lock().as_ref().expect("registered").wake_by_ref();
         // A completion is still returning from wake_by_ref, holding the old waker.
         // The second poll did not register or issue another wake.
         assert!(matches!(task.poll(&mut cx), Poll::Ready(Err(_))));
+        drop(wake);
+        assert_eq!(Arc::strong_count(&flag), 1);
+        flag.0.store(false, Ordering::Release);
+        held.lock().as_ref().expect("stale").wake_by_ref();
+        assert!(!flag.0.load(Ordering::Acquire));
     }
 }

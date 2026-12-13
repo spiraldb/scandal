@@ -1458,8 +1458,7 @@ fn read_batch_waiter_is_nondestructive_when_already_ready() {
     for offset in [0, 4] {
         builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset, 4)));
     }
-    let batch = session.submit_batch(builder, Priority::Demand);
-    scope.flush(&mut session);
+    let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(2, &mut reads), 2);
     for read in reads.into_iter().rev() {

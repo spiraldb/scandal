@@ -18,13 +18,11 @@
     reason = "benchmark throughput & ratio reporting"
 )]
 
-use std::future::poll_fn;
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -472,8 +470,7 @@ async fn fetch_targets(
     for &t in targets {
         builder.add_fetch(t);
     }
-    let batch = session.submit_batch(builder, Priority::Demand);
-    scope.flush(session);
+    let batch = scope.submit_batch(session, builder, Priority::Demand);
 
     if driver.is_synchronous() {
         loop {
@@ -505,14 +502,7 @@ async fn fetch_targets(
                 sched.complete(id, res);
             });
         }
-        poll_fn(|cx| {
-            if waiter.register(cx.waker().clone()) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
+        waiter.wait().await;
     }
 }
 

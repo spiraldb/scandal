@@ -899,10 +899,8 @@ impl Drop for PartitionLease {
 
 #[cfg(test)]
 mod tests {
-    use std::future::poll_fn;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::task::Poll;
     use std::time::Duration;
 
     use bytes::Bytes;
@@ -924,7 +922,7 @@ mod tests {
     use scandal::host::{HostIoDriver, MemoryObjectDriver};
     use scandal::io::{
         ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead,
-        Priority, ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
+        Priority, ReadBatchBuilder, ReadResult, ReadTarget,
     };
     use scandal::plan::ConstantLeaf;
     use scandal::scan::{OrderMode, Scan};
@@ -997,7 +995,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             assert!(scheduler.has_formable_io());
-            let waiter = session.waiter();
+            let waiter = scope.inbox_waiter(&mut session);
             drop(permit);
             waiter.wait().await;
         })
@@ -1061,7 +1059,7 @@ mod tests {
                     let mut completions = Vec::new();
                     timeout(Duration::from_secs(2), async {
                         loop {
-                            let waiter = session.waiter();
+                            let waiter = scope.inbox_waiter(&mut session);
                             if session.poll_completions(&mut completions) != 0 {
                                 break;
                             }
@@ -1140,7 +1138,7 @@ mod tests {
             let mut completions = Vec::new();
             timeout(Duration::from_secs(2), async {
                 loop {
-                    let waiter = session.waiter();
+                    let waiter = second_scope.inbox_waiter(&mut session);
                     if session.poll_completions(&mut completions) != 0 {
                         break;
                     }
@@ -1291,22 +1289,12 @@ mod tests {
                 let off = u64::try_from(i * 4096).unwrap_or(0);
                 builder.add_fetch(ReadTarget::new(obj, ByteRead::range(off, 64)));
             }
-            let batch = sess.submit_batch(builder, Priority::Demand);
-            scope.flush(&mut sess);
+            let batch = scope.submit_batch(&mut sess, builder, Priority::Demand);
 
             // Single `kick()` drains `INLINE_SYNC_KICK_BUDGET` inline and hands remaining reads
             // to the background pump without losing wakeups even if the caller never kicks again!
             pump.kick();
-            let handles = poll_fn(|cx| match batch.poll() {
-                ReadBatchStep::Ready(res) => Poll::Ready(res),
-                ReadBatchStep::Blocked(waiter) => {
-                    if waiter.register(cx.waker().clone()) {
-                        cx.waker().wake_by_ref();
-                    }
-                    Poll::Pending
-                }
-            })
-            .await?;
+            let handles = batch.wait().await?;
 
             assert_eq!(handles.len(), total_reads);
             for h in &handles {

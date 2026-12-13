@@ -114,8 +114,7 @@ impl<K> KeySpanWave<K> {
             return Ok(None);
         }
         *requests += builder.fetch_len();
-        let batch = session.submit_batch(builder, Priority::Pioneer);
-        scope.flush(session);
+        let batch = scope.submit_batch(session, builder, Priority::Pioneer);
         Ok(Some(Self { batch, runs }))
     }
 
@@ -245,8 +244,7 @@ mod tests {
         for offset in 0..5 {
             builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset, 1)));
         }
-        let batch = session.submit_batch(builder, Priority::Demand);
-        scope.flush(&mut session);
+        let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
         let mut reads = Vec::new();
         assert_eq!(io.take_reads(5, &mut reads), 5);
         let mut wave = KeySpanWave {

@@ -75,7 +75,7 @@ fn cancelling_a_scan_settles_nested_fetches_before_or_after_flush() {
         let mut session = child.session();
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
-        let batch = session.submit_batch(builder, Priority::Demand);
+        let batch = builder.submit_into(&mut session, Priority::Demand);
         if flushed {
             child.flush(&mut session);
         }
@@ -122,7 +122,7 @@ fn joining_a_withdrawn_fetch_never_seeds_another_transfer() {
         let mut session = subscriber.session();
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch_retained(page, true);
-        let batch = session.submit_batch(builder, Priority::Prefetch);
+        let batch = builder.submit_into(&mut session, Priority::Prefetch);
         assert_eq!(io.admission().queued_reads, 1);
         owner.clear();
         assert!(
@@ -147,7 +147,7 @@ fn dropping_scope_wakes_owned_batch_before_dispatch() {
         for offset in [0, 64] {
             builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset, 64)));
         }
-        let batch = session.submit_batch(builder, Priority::Demand);
+        let batch = builder.submit_into(&mut session, Priority::Demand);
         if flushed {
             scope.flush(&mut session);
         }
@@ -183,8 +183,7 @@ fn release_or_clear_cancels_only_withdrawing_scope_on_shared_read() {
         let request = session.submit(target, intent);
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch_retained(target, true);
-        let batch = session.submit_batch(builder, Priority::Demand);
-        scope.flush(&mut session);
+        let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
         let mut issued = Vec::new();
         assert_eq!(sched.take_reads(1, &mut issued), 1);
         let id = issued[0].id;
@@ -193,7 +192,7 @@ fn release_or_clear_cancels_only_withdrawing_scope_on_shared_read() {
         let mut other = sibling.session();
         let survivor = other.submit(target, intent);
         sibling.flush(&mut other);
-        let waiter = session.waiter();
+        let waiter = scope.inbox_waiter(&mut session);
         if clear {
             scope.clear();
         } else {

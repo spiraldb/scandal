@@ -19,7 +19,7 @@ use super::{IoScheduler, SliceUse};
 #[derive(Default)]
 pub(super) struct Interest {
     slab: Option<(u64, u64)>,
-    requires_shared: bool,
+    shared_only: bool,
     slices: SmallVec<[(usize, Alignment); 2]>,
 }
 
@@ -66,7 +66,7 @@ impl Interest {
         // except when a few one-shot hints would pin a large backing allocation.
         if scope_owned && group.placement == MemoryPlacement::Host && len > 0 {
             let useful_gap = len > useful && !DetachPolicy::should_detach(retained, len);
-            interest.requires_shared =
+            interest.shared_only =
                 !useful_gap && matches!(group.physical_read, ByteRead::Range { .. });
             interest.slab = match group.physical_read {
                 ByteRead::Range { offset, .. }
@@ -96,13 +96,13 @@ impl Interest {
         if let Some((offset, end)) = self.slab
             && let Some(grant) = Grant::acquire(scheduler, parent.len(), MemoryPlacement::Host)
         {
-            retention.requires_shared = self.requires_shared;
+            retention.shared_only = self.shared_only;
             retention.slab = Some(CoalescedSlab {
                 placement: MemoryPlacement::Host,
                 offset,
                 end,
                 buffer: parent.clone(),
-                scopes: SmallVec::new(),
+                owners: Default::default(),
                 sessions: SmallVec::new(),
                 _permit: grant.0,
             });
@@ -158,34 +158,35 @@ impl Grant {
 #[derive(Default)]
 pub(super) struct Retention {
     slab: Option<CoalescedSlab>,
-    requires_shared: bool,
+    shared_only: bool,
     held: SmallVec<[(usize, Option<EntryState>); 2]>,
     next: usize,
     superseded: DeferredCacheDrops,
 }
 
 impl Retention {
-    pub(super) fn observe(&mut self, entry: &DemandEntry) {
+    pub(super) fn observe(&mut self, read: ByteRead, entry: &DemandEntry) {
         let Some(slab) = &mut self.slab else {
             return;
         };
-        self.requires_shared &= entry.shared_scopes.is_empty();
         for fetch in &entry.fetches {
             if !slab.sessions.contains(&fetch.session_id) {
                 slab.sessions.push(fetch.session_id);
             }
         }
-        for &scope in entry
-            .retainers
-            .iter()
-            .filter(|r| !matches!(r.hint, Hint::Ahead(..)))
-            .map(|r| &r.scope)
-            .chain(&entry.shared_scopes)
-            .chain(entry.fetches.iter().map(|fetch| &fetch.scope_id))
-        {
-            if !slab.scopes.contains(&scope) {
-                slab.scopes.push(scope);
-            }
+        slab.owners
+            .extend(entry.shared_scopes.iter().map(|&scope| (scope, read)));
+        // Only a real gap (or a discovered suffix) gives a one-shot consumer
+        // an independent reason to keep the entire transfer.
+        if !self.shared_only {
+            slab.owners.extend(
+                entry
+                    .retainers
+                    .iter()
+                    .filter(|r| !matches!(r.hint, Hint::Ahead(..)))
+                    .map(|r| (r.scope, read))
+                    .chain(entry.fetches.iter().map(|f| (f.scope_id, read))),
+            );
         }
     }
 
@@ -230,10 +231,7 @@ impl Retention {
     }
 
     pub(super) fn publish_slab(&mut self, scheduler: &IoScheduler, demand: &mut Demand) {
-        let Some(slab) = self
-            .slab
-            .take_if(|slab| !self.requires_shared && !slab.scopes.is_empty())
-        else {
+        let Some(slab) = self.slab.take_if(|slab| !slab.owners.is_empty()) else {
             return;
         };
         let slabs = &mut demand.gap_slabs;

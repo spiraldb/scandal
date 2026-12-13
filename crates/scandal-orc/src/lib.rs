@@ -66,8 +66,7 @@ mod tests {
         for r in reqs {
             builder.add_fetch(r.target);
         }
-        let _batch = session.submit_batch(builder, Priority::Pioneer);
-        scope.flush(&mut session);
+        let _batch = scope.submit_batch(&mut session, builder, Priority::Pioneer);
 
         let mut phys = Vec::new();
         sched.take_reads(16, &mut phys);

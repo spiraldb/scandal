@@ -688,6 +688,7 @@ impl Worker {
                 .push(PipelineSlot::PendingIo { pending, est_bytes });
         } else {
             self.deque.push_back(StealableSlot::PendingIo {
+                pool_wake: None,
                 pending: Box::new(pending),
                 est_bytes,
             });
@@ -2055,12 +2056,12 @@ impl Drop for Worker {
             let mut slots = std::mem::take(&mut self.slots);
             for slot in self.deque.drain_all() {
                 match slot {
-                    StealableSlot::PendingIo { pending, est_bytes } => {
-                        slots.push(PipelineSlot::PendingIo {
-                            pending: *pending,
-                            est_bytes,
-                        })
-                    }
+                    StealableSlot::PendingIo {
+                        pending, est_bytes, ..
+                    } => slots.push(PipelineSlot::PendingIo {
+                        pending: *pending,
+                        est_bytes,
+                    }),
                     StealableSlot::ReadyCompute { work, est_bytes } => {
                         slots.push(PipelineSlot::ReadyCompute { work, est_bytes })
                     }

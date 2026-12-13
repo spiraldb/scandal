@@ -172,8 +172,7 @@ async fn execute_batch_groups_same_object_ranges_into_one_read_ranges_call() {
     let s1 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 24)));
     let s2 = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 32)));
     let s3 = builder.add_fetch(ReadTarget::new(obj, ByteRead::suffix(20)));
-    let batch = builder.submit_into(&mut session, Priority::Demand);
-    scope.flush(&mut session);
+    let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
 
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(32, &mut reads), 4);
@@ -220,8 +219,7 @@ async fn execute_batch_completes_leftovers_with_error_if_read_ranges_terminates_
     builder.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 16)));
     builder.add_fetch(ReadTarget::new(obj, ByteRead::range(64, 16)));
     builder.add_fetch(ReadTarget::new(obj, ByteRead::range(128, 16)));
-    let batch = builder.submit_into(&mut session, Priority::Demand);
-    scope.flush(&mut session);
+    let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
 
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(32, &mut reads), 3);

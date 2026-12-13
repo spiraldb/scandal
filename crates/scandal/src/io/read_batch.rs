@@ -43,13 +43,19 @@ impl BatchSink {
         slot: BatchSlotId,
         result: SharedVortexResult<BufferHandle>,
     ) {
-        self.complete_slots(&[(slot, result)]);
+        if let Some(wake) = self.settle(&[(slot, result)]) {
+            let _ = wake.notify_all();
+        }
     }
 
-    pub(super) fn complete_slots(&self, items: &[(BatchSlotId, SharedVortexResult<BufferHandle>)]) {
-        if let Some(batch) = self.0.upgrade() {
-            batch.deliver(items);
-        }
+    /// Separate final settlement from wakeup. A resource refund can itself
+    /// run a synchronous callback, so close all siblings before either wake.
+    pub(super) fn settle(
+        &self,
+        items: &[(BatchSlotId, SharedVortexResult<BufferHandle>)],
+    ) -> Option<WaitQueue> {
+        let batch = self.0.upgrade()?;
+        batch.deliver(items).then(|| batch.queue.clone())
     }
 }
 
@@ -93,14 +99,14 @@ struct BatchState {
 impl BatchState {
     // Serialize the first terminal transition with slot delivery. Never
     // invoke a wake, withdraw a dependency or drop an owner under this lock.
-    fn deliver(&self, items: &[(BatchSlotId, SharedVortexResult<BufferHandle>)]) {
+    fn deliver(&self, items: &[(BatchSlotId, SharedVortexResult<BufferHandle>)]) -> bool {
         let mut wave = self.wave.lock();
         let Outcome::Slots(slots) = &mut wave.output else {
-            return;
+            return false;
         };
         let mut remaining = self.remaining.load(Ordering::Relaxed);
         if remaining == 0 {
-            return;
+            return false;
         }
         for (id, result) in items {
             let slot = &mut slots[id.0];
@@ -116,7 +122,7 @@ impl BatchState {
                     self.remaining.store(0, Ordering::Release);
                     drop(wave);
                     self.retire(retired);
-                    return;
+                    return true;
                 }
                 Ok(buffer) => buffer,
             };
@@ -129,9 +135,7 @@ impl BatchState {
         }
         self.remaining.store(remaining, Ordering::Release);
         drop(wave);
-        if remaining == 0 {
-            let _ = self.queue.notify_all();
-        }
+        remaining == 0
     }
 
     fn retire(&self, wave: Wave) {
@@ -144,7 +148,6 @@ impl BatchState {
             );
         }
         drop(wave);
-        let _ = self.queue.notify_all();
     }
 }
 
@@ -164,6 +167,7 @@ impl Drop for ReadBatch {
         drop(wave);
         if pending {
             self.0.retire(retired);
+            let _ = self.0.queue.notify_all();
         }
     }
 }

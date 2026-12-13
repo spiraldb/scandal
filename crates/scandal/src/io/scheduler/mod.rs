@@ -22,9 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize
 use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
-use smallvec::SmallVec;
-use vortex_array::buffer::BufferHandle;
-use vortex_error::{SharedVortexResult, vortex_err};
+use vortex_error::vortex_err;
 
 use crate::budget::SegmentBudget;
 use crate::io::object::{ObjectId, ObjectIdentity, ObjectSpec};
@@ -35,7 +33,7 @@ use crate::kernel::ObjectLatencyProfile;
 use crate::sync::{WaitQueue, Waiter};
 
 pub use self::admission::IoAdmission;
-use self::demand::{BatchDeliveries, Demand, EntryState, SessionDeliveries};
+use self::demand::{Demand, EntryState};
 use self::reservation::{ReadReservation, ReadSlots};
 use self::shards::ShardIndex;
 
@@ -107,8 +105,19 @@ impl ObjectShard {
     }
 
     #[inline]
-    fn set_object_len(&self, len: u64) {
-        self.object_len.store(len, Ordering::Release);
+    fn accept_length(&self, len: u64) -> bool {
+        // Suffixes published after discovery are keyed by their absolute
+        // range. A different length requires a new object registration.
+        len != u64::MAX
+            && match self.object_len.compare_exchange(
+                u64::MAX,
+                len,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => true,
+                Err(known) => known == len,
+            }
     }
 
     #[inline]
@@ -517,10 +526,8 @@ impl IoScheduler {
             return false;
         };
 
-        let mut rejected_inboxes: SessionDeliveries = SmallVec::new();
-        let mut rejected_batches: BatchDeliveries = SmallVec::new();
-        let unreg_err: SharedVortexResult<BufferHandle> =
-            Err(Arc::new(vortex_err!("ObjectId {:?} unregistered", id)));
+        let mut rejected = completion::Fanout::default();
+        let unreg_err = Arc::new(vortex_err!("ObjectId {:?} unregistered", id));
 
         // Keep the old slot reachable by completions until every demand lock
         // has transferred its charges. Object IDs are never reused. A caller
@@ -550,7 +557,6 @@ impl IoScheduler {
                 }
             }
             shard.update_seed_masks(sub_idx, false, false);
-            demand.in_flight_count = 0;
             drop(demand);
             self.remove_formable_if_present(&shard, sub_idx);
             // Cached permits can wake a host that reenters complete(). Settle
@@ -559,12 +565,7 @@ impl IoScheduler {
             let mut held = 0usize;
             for (k, entry) in entries {
                 if !entry.fetches.is_empty() {
-                    self.queue_rejected_fetches(
-                        entry.fetches,
-                        &unreg_err,
-                        &mut rejected_inboxes,
-                        &mut rejected_batches,
-                    );
+                    rejected.reject(entry.fetches, Arc::clone(&unreg_err));
                 }
                 if let EntryState::Held { buffer, .. } = entry.state
                     && k.1 == MemoryPlacement::Host
@@ -587,6 +588,7 @@ impl IoScheduler {
                 .0
                 .fetch_sub(drained_held_bytes, Ordering::Relaxed);
         }
+        rejected.finish();
         if orphaned {
             self.notify_orphaned();
         } else if removed_seeds
@@ -594,12 +596,6 @@ impl IoScheduler {
                 && self.may_have_waiting_demand(0))
         {
             self.notify_driver();
-        }
-        for (_, batch, slots) in rejected_batches {
-            batch.complete_slots(&slots);
-        }
-        for (_, inbox, mut completions) in rejected_inboxes {
-            inbox.deliver_batch(&mut completions);
         }
         true
     }

@@ -104,7 +104,9 @@ fn draining_a_partial_segment_allows_reentrant_poll_and_cancellation() {
         buffer: buffer.clone(),
         polled: AtomicBool::new(false),
     });
-    assert!(!parked.register(Waker::from(Arc::clone(&poller))));
+    let _subscription = parked
+        .register_scoped(Waker::from(Arc::clone(&poller)))
+        .expect("park");
     let OrderedStep::Blocked(waiter) = delivery.pop_next(&buffer).unwrap() else {
         panic!("segment delivered before its tail");
     };

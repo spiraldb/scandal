@@ -990,7 +990,7 @@ fn run_cloud_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                                 out.clear();
                                 break;
                             }
-                            sess.waiter().wait().await;
+                            sc.inbox_waiter(&mut sess).wait().await;
                         }
                     }
                 }));

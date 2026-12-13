@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Poll, Wake, Waker};
+use std::task::{Wake, Waker};
 use std::thread::Thread;
 use std::time::Instant;
 
-use futures::future::{Either, poll_fn, select};
+use futures::future::{Either, select};
 use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -198,7 +198,7 @@ impl ScandalRunner {
                                     }
                                 }
                                 let _ = (&local_c, &mut inline_reads);
-                                if !waiter.register(waker.clone()) {
+                                if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                     std::thread::park();
                                 }
                                 wait_ns = wait_ns.saturating_add(
@@ -258,13 +258,7 @@ impl ScandalRunner {
                 }
 
                 if !in_flight.is_empty() {
-                    let waiter_fut = poll_fn(|cx| {
-                        if drv_waiter.register(cx.waker().clone()) {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
-                    });
+                    let waiter_fut = drv_waiter.wait();
                     futures::pin_mut!(waiter_fut);
                     match select(in_flight.next(), waiter_fut).await {
                         Either::Left((Some((id, res)), _)) => match res {

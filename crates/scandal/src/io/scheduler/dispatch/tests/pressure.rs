@@ -212,10 +212,9 @@ fn optional_metadata_rejection_settles_inbox_and_direct_builder() {
         builder.add_fetch(metadata);
         let batch = builder.submit_into(&mut session, Priority::Pioneer);
         let request = session.submit(metadata, IoIntent::Fetch(Priority::Demand));
-        let waiter = session.waiter();
         let claim = || budget.try_force_acquire(50).expect("concurrent use");
         let _early = pressure_before_flush.then(claim);
-        scope.flush(&mut session);
+        let waiter = scope.inbox_waiter(&mut session);
         let _late = (!pressure_before_flush && window == 0).then(claim);
         assert_eq!(sched.take_reads(1, &mut Vec::new()), 0);
         assert!(waiter.has_advanced());
@@ -239,8 +238,7 @@ fn shared_metadata_borrows_progress_only_while_required() {
         let metadata = target(&sched, "shared", 32);
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(metadata);
-        let batch = optional.submit_batch(builder, Priority::Pioneer);
-        scope.flush(&mut optional);
+        let batch = scope.submit_batch(&mut optional, builder, Priority::Pioneer);
 
         let _busy = budget.try_force_acquire(50).expect("concurrent use");
         let sibling = sched.scope();
@@ -274,8 +272,7 @@ fn optional_metadata_joins_in_flight_without_another_grant() {
     let metadata = target(&sched, "in-flight", 48);
     let mut builder = ReadBatchBuilder::with_capacity(1);
     builder.add_fetch(metadata);
-    let batch = builder.submit_into(&mut session, Priority::Pioneer);
-    scope.flush(&mut session);
+    let batch = scope.submit_batch(&mut session, builder, Priority::Pioneer);
     let mut reads = Vec::new();
     assert_eq!(sched.take_reads(1, &mut reads), 1);
     assert_eq!(reads[0].priority, Priority::Prefetch);

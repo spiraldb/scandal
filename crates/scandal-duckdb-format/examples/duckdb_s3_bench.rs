@@ -371,32 +371,26 @@ where
             let mut acc = Acc::default();
             let mut ctx = DuckDbSession::new().create_execution_ctx();
             let mut worker = s.worker();
-            poll_fn(|cx| {
-                loop {
-                    match worker.step() {
-                        Ok(Progress::Batch(arr)) => {
-                            if let Err(e) = fold_c(&mut acc, arr, &mut ctx) {
-                                s.cancel();
-                                return Poll::Ready(Err(e));
-                            }
-                        }
-                        Ok(Progress::Yield) => continue,
-                        Ok(Progress::Blocked(waiter)) => {
-                            p.kick();
-                            if waiter.register(cx.waker().clone()) {
-                                continue;
-                            }
-                            return Poll::Pending;
-                        }
-                        Ok(Progress::Done) => return Poll::Ready(Ok(())),
-                        Err(e) => {
+            loop {
+                match worker.step() {
+                    Ok(Progress::Batch(arr)) => {
+                        if let Err(e) = fold_c(&mut acc, arr, &mut ctx) {
                             s.cancel();
-                            return Poll::Ready(Err(e));
+                            return Err(e);
                         }
                     }
+                    Ok(Progress::Yield) => continue,
+                    Ok(Progress::Blocked(waiter)) => {
+                        p.kick();
+                        waiter.wait().await;
+                    }
+                    Ok(Progress::Done) => break,
+                    Err(e) => {
+                        s.cancel();
+                        return Err(e);
+                    }
                 }
-            })
-            .await?;
+            }
             VortexResult::Ok(acc)
         }));
     }

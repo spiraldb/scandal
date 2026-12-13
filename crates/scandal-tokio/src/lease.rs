@@ -423,7 +423,7 @@ mod tests {
         let mut completions = Vec::new();
         timeout(Duration::from_secs(2), async {
             loop {
-                let waiter = next.waiter();
+                let waiter = next_scope.inbox_waiter(&mut next);
                 if next.poll_completions(&mut completions) != 0 {
                     break;
                 }

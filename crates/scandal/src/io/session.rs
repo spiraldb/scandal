@@ -9,16 +9,14 @@ use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{SharedVortexResult, vortex_err};
 
-use crate::sync::{WaitQueue, Waiter};
+use crate::sync::WaitQueue;
 
-use super::read_batch::{BatchSink, BatchSlotId, ReadBatch, ReadBatchBuilder};
+use super::read_batch::{BatchSink, BatchSlotId};
 use super::scheduler::{InterestSink, IoScheduler};
 use super::scope::ScopeId;
-use super::types::{
-    Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, Priority, ReadTarget,
-};
+use super::types::{Completion, IoIntent, IoRequest, IoRequestId, MemoryPlacement, ReadTarget};
 
-/// Direct target for a `Fetch` request: either a standalone session inbox or a slot in a [`ReadBatch`].
+/// Direct target for a `Fetch` request: either a standalone session inbox or a slot in a [`super::ReadBatch`].
 #[derive(Clone, Debug)]
 pub(super) enum CompletionSink {
     Inbox(Arc<SessionInbox>),
@@ -56,8 +54,8 @@ impl Destination {
 
 /// Shared completion inbox populated in batched `deliver()` calls by `IoScheduler::complete`.
 pub(crate) struct SessionInbox {
-    arrived: Mutex<Vec<Completion>>,
-    queue: WaitQueue,
+    pub(super) arrived: Mutex<Vec<Completion>>,
+    pub(super) queue: WaitQueue,
 }
 
 impl fmt::Debug for SessionInbox {
@@ -228,12 +226,6 @@ impl IoSession {
         request_id
     }
 
-    /// Stage required reads and sibling hints as one independently cancellable
-    /// consumer. Flush this session before handing the batch to another worker.
-    pub fn submit_batch(&mut self, builder: ReadBatchBuilder, priority: Priority) -> ReadBatch {
-        builder.submit_into(self, priority)
-    }
-
     /// Withdraw published interest in this host target for the whole scope on
     /// the next flush. Outstanding fetches receive a cancellation error.
     /// Releases are processed before new submissions in the same flush.
@@ -261,12 +253,6 @@ impl IoSession {
             self.direct.remove(&completion.request_id);
         }
         out.len() - before
-    }
-
-    /// Returns an epoch-checked [`Waiter`] notified when new completions arrive in this session.
-    #[must_use]
-    pub fn waiter(&self) -> Waiter {
-        self.inbox.queue.waiter()
     }
 
     pub(super) fn deliver_immediate(

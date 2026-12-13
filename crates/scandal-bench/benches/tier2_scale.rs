@@ -1685,13 +1685,7 @@ async fn run_single_scandal_parquet(
                 }
 
                 if !in_flight.is_empty() {
-                    let waiter_fut = poll_fn(|cx| {
-                        if drv_waiter.register(cx.waker().clone()) {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
-                    });
+                    let waiter_fut = drv_waiter.wait();
                     futures::pin_mut!(waiter_fut);
                     match select(in_flight.next(), waiter_fut).await {
                         Either::Left((Some((id, res)), _)) => {
@@ -1796,7 +1790,7 @@ fn run_pq_worker_blocking(
                     }
                 }
                 let _ = (local_fd, &mut inline_reads);
-                if !waiter.register(waker.clone()) {
+                if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                     std::thread::park();
                 }
                 wait_ns = wait_ns.saturating_add(
@@ -2101,14 +2095,7 @@ async fn run_single_scandal_vortex(
                 .drive_async(&scheduler, io_concurrency)
                 .await;
             if pumped == 0 {
-                poll_fn(|cx| {
-                    if drv_waiter.register(cx.waker().clone()) {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
-                })
-                .await;
+                drv_waiter.wait().await;
             }
         };
         (footer.layout().dtype().clone(), plan)
@@ -2370,7 +2357,7 @@ fn run_vx_worker_blocking(
                     );
                     continue;
                 }
-                if !waiter.register(waker.clone()) {
+                if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                     std::thread::park();
                 }
                 wait_ns = wait_ns.saturating_add(
@@ -2424,7 +2411,7 @@ async fn run_vx_cloud_scan(
                         Progress::Yield => {}
                         Progress::Blocked(waiter) => {
                             let block_t0 = Instant::now();
-                            if !waiter.register(waker.clone()) {
+                            if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                 std::thread::park();
                             }
                             wait_ns = wait_ns.saturating_add(
@@ -2460,13 +2447,7 @@ async fn run_vx_cloud_scan(
             }
         }
         if !in_flight.is_empty() {
-            let waiter_fut = poll_fn(|cx| {
-                if drv_waiter.register(cx.waker().clone()) {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            });
+            let waiter_fut = drv_waiter.wait();
             futures::pin_mut!(waiter_fut);
             match select(in_flight.next(), waiter_fut).await {
                 Either::Left((Some((id, res)), _)) => {
