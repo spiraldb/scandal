@@ -112,7 +112,7 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
     );
     let mut owner = scan.worker();
     assert!(matches!(owner.poll()?, Step::Blocked(_)));
-    assert!(!owner.deque.is_empty());
+    assert!(!owner.shared.deque.is_empty());
     let mut peer = scan.worker();
     let Step::Blocked(wait) = peer.poll()? else {
         panic!("peer must park")

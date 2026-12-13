@@ -1,9 +1,8 @@
 //! Lightweight per-partition [`ScanArrayStream`] (`futures::Stream<Item = VortexResult<ArrayRef>>`
 //! + [`vortex_array::stream::ArrayStream`]) for multi-partition host query engines.
 //!
-//! Zero per-poll `Vec<Waiter>` or `Box::pin(drive_async)` allocations: each [`ScanArrayStream`] owns
-//! exactly one `Worker` bound to the shared `Arc<Scan>` + `Arc<SharedIoPump>` and releases its
-//! `PartitionLease` cleanly on completion or early `Drop` without disturbing sibling partitions.
+//! A stream owns a worker and one physical pump activity until completion
+//! or drop. Unstarted siblings can reserve participation without a worker.
 
 use std::fmt;
 use std::pin::Pin;
@@ -11,10 +10,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use crate::lease::StreamLease;
 use futures::Stream;
 use scandal::host::HostScanTelemetry;
-use scandal::scan::{DriveStep, OrderMode, Scan, ScanAdmission, Worker, WorkerExecutor};
+use scandal::scan::{
+    DriveStep, OrderMode, Scan, ScanAdmission, ScanParticipant, Worker, WorkerExecutor,
+};
 use scandal::sync::WaitRegistration;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::DType;
@@ -22,7 +22,7 @@ use vortex_array::stream::ArrayStream;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
-use crate::shared_pump::{IoPumpMetrics, PartitionLease, SharedIoPump};
+use crate::shared_pump::{IoPumpMetrics, PumpActivity, SharedIoPump};
 
 /// Default [`ScanArrayStream::with_yield_interval`]: the longest a poll keeps running batches
 /// before yielding to the executor.
@@ -36,7 +36,10 @@ const DEFAULT_TARGET_BATCH_ROWS: usize = 8_192;
 
 #[derive(Debug)]
 enum StreamState {
-    Active(Box<Worker>),
+    Active {
+        worker: Box<Worker>,
+        _activity: PumpActivity,
+    },
     Finished,
 }
 
@@ -44,13 +47,10 @@ enum StreamState {
 pub struct ScanArrayStream {
     scan: Arc<Scan>,
     pump: Arc<SharedIoPump>,
-    lease: PartitionLease,
-    stream_lease: Option<StreamLease>,
     parked_registration: Option<WaitRegistration>,
     state: StreamState,
     exec_ctx: ExecutionCtx,
     dtype: DType,
-    cancel_on_drop: bool,
     /// Yield to the executor (wake ourselves, return `Pending`) on the next poll before doing
     /// more work.
     yield_next: bool,
@@ -76,8 +76,22 @@ impl ScanArrayStream {
     /// Spawns one partition stream (`1` `Worker`) attached to `scan` and `pump`.
     #[must_use]
     pub fn new(scan: Arc<Scan>, pump: Arc<SharedIoPump>, dtype: DType) -> Self {
-        let worker = scan.worker();
-        let lease = pump.acquire_lease(Arc::clone(&scan));
+        Self::from_participant(scan.participate(), pump, dtype)
+    }
+
+    /// Transfer a pre-enrolled consumer to a worker without an idle interval.
+    #[must_use]
+    pub fn from_participant(
+        participant: ScanParticipant,
+        pump: Arc<SharedIoPump>,
+        dtype: DType,
+    ) -> Self {
+        let scan = Arc::clone(participant.scan());
+        let worker = Box::new(scan.worker());
+        let state = StreamState::Active {
+            worker,
+            _activity: pump.acquire_activity(),
+        };
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
         let target_batch_rows = if scan.order_mode() != OrderMode::Unordered
             || scan.requested_limit().is_some()
@@ -92,13 +106,10 @@ impl ScanArrayStream {
         Self {
             scan,
             pump,
-            lease,
-            stream_lease: None,
             parked_registration: None,
-            state: StreamState::Active(Box::new(worker)),
+            state,
             exec_ctx,
             dtype,
-            cancel_on_drop: false,
             yield_next,
             last_yield: None,
             yield_interval: DEFAULT_YIELD_INTERVAL,
@@ -107,20 +118,6 @@ impl ScanArrayStream {
             pending_batches: Vec::new(),
             pending_rows: 0,
         }
-    }
-
-    /// Attaches a [`StreamLease`] that cancels the shared `Scan` only if all streams drop early.
-    #[must_use]
-    pub fn with_stream_lease(mut self, lease: StreamLease) -> Self {
-        self.stream_lease = Some(lease);
-        self
-    }
-
-    /// Cancels `scan` immediately when this stream is dropped (useful for single-stream scans).
-    #[must_use]
-    pub fn with_cancel_on_drop(mut self, cancel_on_drop: bool) -> Self {
-        self.cancel_on_drop = cancel_on_drop;
-        self
     }
 
     /// Overrides the batch yield interval (default `1ms`; zero yields after each batch).
@@ -209,20 +206,6 @@ impl ScanArrayStream {
     }
 }
 
-impl Drop for ScanArrayStream {
-    fn drop(&mut self) {
-        if self.cancel_on_drop && !matches!(self.state, StreamState::Finished) {
-            self.scan.cancel();
-        }
-        self.parked_registration = None;
-        self.state = StreamState::Finished;
-        self.lease.release();
-        if let Some(sl) = self.stream_lease.take() {
-            drop(sl);
-        }
-    }
-}
-
 impl Unpin for ScanArrayStream {}
 
 /// A turn may span multiple drive calls when small batches are coalesced
@@ -295,7 +278,7 @@ impl Stream for ScanArrayStream {
         let mut remaining = COMPUTE_PER_TURN;
         loop {
             this.parked_registration = None;
-            let StreamState::Active(worker) = &mut this.state else {
+            let StreamState::Active { worker, .. } = &mut this.state else {
                 if let Some(batch) = this.flush_pending() {
                     return Poll::Ready(Some(Ok(batch)));
                 }
@@ -361,11 +344,6 @@ impl Stream for ScanArrayStream {
                 }
                 Ok(DriveStep::Done) => {
                     this.state = StreamState::Finished;
-                    this.lease.mark_completed_cleanly();
-                    this.lease.release();
-                    if let Some(mut lease) = this.stream_lease.take() {
-                        lease.mark_completed_cleanly();
-                    }
                     if let Some(batch) = this.flush_pending() {
                         return Poll::Ready(Some(Ok(batch)));
                     }
@@ -375,10 +353,6 @@ impl Stream for ScanArrayStream {
                     this.pending_batches.clear();
                     this.pending_rows = 0;
                     this.state = StreamState::Finished;
-                    this.lease.release();
-                    if let Some(sl) = this.stream_lease.take() {
-                        drop(sl);
-                    }
                     return Poll::Ready(Some(Err(err)));
                 }
             }

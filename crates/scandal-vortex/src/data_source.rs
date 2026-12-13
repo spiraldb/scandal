@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Shared async [`SharedIoPoller`], [`ScanV3ArrayStream`], and [`VortexV3DataSource`]
-//! (`vortex_scan::DataSource`) bridge for single-file and multi-file Scan v3 tables.
-//!
-//! Requires **zero** runtime `Handle`, background tasks, or task spawning: 1..N concurrent
-//! [`ScanV3ArrayStream`] workers sharing one [`Scan`] cooperatively drive all in-flight
-//! `PhysicalRead` futures inside a shared [`SharedIoPoller`] coordinated by a [`WaitQueue`]-backed
-//! waker, and dropping the last stream automatically cancels all in-flight reads.
+//! Vortex DataSource bridge for single-file and multi-file scans.
+//! Each unordered partition reserves participation before publication.
+//! Execution transfers that right to a worker. The shared Tokio pump
+//! drives physical reads independently of dormant partitions.
 
 use std::any::Any;
 use std::fmt;
@@ -23,7 +20,7 @@ use scandal::compile::Blueprint;
 use scandal::host::VortexReadAtDriver;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::plan::Emit;
-use scandal::scan::{OrderMode, Scan};
+use scandal::scan::{OrderMode, Scan, ScanParticipant};
 use vortex_array::dtype::{DType, FieldPath};
 use vortex_array::stats::{Precision, StatsSet};
 use vortex_array::stream::SendableArrayStream;
@@ -81,10 +78,8 @@ impl fmt::Debug for VortexV3FileEntry {
 
 /// Single-file or multi-file [`vortex_scan::DataSource`] executed on `scandal`.
 ///
-/// Unordered scans build ONE shared `scandal::Scan` + [`SharedIoPoller`] over a
-/// `Plan::RowSequence` of [`VortexLazyTableFile`] nodes so every partition cooperatively work-steals
-/// across files with zero runtime `Handle` or background tasks; ordered scans execute one
-/// `OrderMode::RowOrdered` partition per file in table order.
+/// Unordered partitions share a [`Scan`] over lazy file nodes and steal work
+/// across files. Ordered scans execute one partition per file in table order.
 #[derive(Clone)]
 pub struct VortexV3DataSource {
     dtype: DType,
@@ -247,15 +242,13 @@ impl VortexV3DataSource {
                 .max(1);
             let total_rows = self.row_count();
             let total_bytes = self.byte_size();
-            let cancel_on_drop = worker_count == 1;
             let partitions: Vec<PartitionRef> = (0..worker_count)
                 .map(|index| {
                     let p: PartitionRef = Box::new(VortexV3SharedPartition {
                         index,
-                        scan: Arc::clone(&scan),
+                        participant: scan.participate(),
                         io_poller: Arc::clone(&io_poller),
                         dtype: output_dtype.clone(),
-                        cancel_on_drop,
                         row_count: if index == 0 {
                             total_rows
                         } else {
@@ -364,10 +357,9 @@ impl DataSourceScan for VortexV3DataSourceScan {
 
 struct VortexV3SharedPartition {
     index: usize,
-    scan: Arc<Scan>,
+    participant: ScanParticipant,
     io_poller: Arc<SharedIoPump>,
     dtype: DType,
-    cancel_on_drop: bool,
     row_count: Precision<u64>,
     byte_size: Precision<u64>,
 }
@@ -390,10 +382,11 @@ impl Partition for VortexV3SharedPartition {
     }
 
     fn execute(self: Box<Self>) -> VortexResult<SendableArrayStream> {
-        Ok(Box::pin(
-            ScanArrayStream::new(self.scan, self.io_poller, self.dtype)
-                .with_cancel_on_drop(self.cancel_on_drop),
-        ))
+        Ok(Box::pin(ScanArrayStream::from_participant(
+            self.participant,
+            self.io_poller,
+            self.dtype,
+        )))
     }
 }
 
@@ -468,8 +461,10 @@ impl Partition for VortexV3OrderedFilePartition {
         }
         let scan = Arc::new(builder.start());
         let io_poller = SharedIoPump::new(Arc::clone(scan.scheduler()), io_driver);
-        Ok(Box::pin(
-            ScanArrayStream::new(scan, io_poller, self.output_dtype).with_cancel_on_drop(true),
-        ))
+        Ok(Box::pin(ScanArrayStream::new(
+            scan,
+            io_poller,
+            self.output_dtype,
+        )))
     }
 }

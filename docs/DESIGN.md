@@ -96,6 +96,24 @@ Configure shared metadata caches when constructing the scheduler. Use
 schema. Both `into_plan` and `into_layout` check opened files immediately.
 Deferred files undergo the same check when their metadata arrives.
 
+**Run membership.** A host that will start workers lazily reserves a
+`ScanParticipant` with `scan.participate()` before publishing a partition.
+The participant can span a gap with no workers. A worker registers its deque
+on entry and returns capacity only after handing off unfinished work. Use
+`scan.try_worker(cap)` for bounded admission. When the final worker and
+participant leave, core cancels any backlog. A bare scan supports manual
+replacement workers until the caller cancels or drops it. An empty frontier
+alone says nothing about work held by a worker or a host computation.
+Merge each scalar partial before retiring its worker. Use `scan.is_drained()?`
+to check for successful completion after all workers retire. A worker reaching
+EOF can still have peers with outstanding computations.
+
+Tokio pump activity keeps the transport available during a pull. A dormant
+partition needs no pump task. When a host suspends a worker after a cooperative
+yield, `pause()` withdraws its promise to resume. Input closure revokes pending
+compute promises across the run. Each physical buffer remains charged until
+its final owner releases it.
+
 **Storage snapshots.** In DataFusion, build a `ScandalStorage` with
 `local_files`, `object_store` or `in_namespace`. Build custom layouts from
 `storage.object_specs()` so lazy discovery and physical reads refer to the

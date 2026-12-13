@@ -16,8 +16,8 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{Stream, TryStreamExt, stream};
 use parking_lot::Mutex;
 use scandal::host::HostScanTelemetry;
-use scandal::scan::{Scan, ScanAdmission};
-use scandal_tokio::{IoPumpMetrics, ScanArrayStream, SharedScanLease, StreamLease};
+use scandal::scan::{Scan, ScanAdmission, ScanParticipant};
+use scandal_tokio::{IoPumpMetrics, ScanArrayStream};
 use vortex_array::{ExecutionCtx, dtype::DType};
 
 use super::arrow_stream::ScandalArrowStream;
@@ -95,24 +95,24 @@ impl Metrics {
 }
 
 pub(crate) struct SharedScanState {
-    pub(super) scan: Arc<Scan>,
-    _lease: StreamLease,
-    // Release routes only after cancelling interests and dropping the lease.
-    io: TableIo,
+    // Keep the run resumable across poll gaps and release interests before routes.
+    participant: ScanParticipant,
+    pub(crate) io: TableIo,
 }
 
 impl SharedScanState {
+    pub(crate) fn scan(&self) -> &Arc<Scan> {
+        self.participant.scan()
+    }
+
+    pub(crate) fn arrays(&self, dtype: DType) -> ScanArrayStream {
+        ScanArrayStream::new(Arc::clone(self.scan()), Arc::clone(&self.io.pump), dtype)
+    }
+
     pub(crate) fn new(scan: Arc<Scan>, io: TableIo) -> Self {
-        // Keep the pump alive across a gap between the last polled worker
-        // dropping and an already claimed sibling first being polled.
-        let mut lease = SharedScanLease::new(Arc::clone(&scan))
-            .with_pump(Arc::clone(&io.pump))
-            .acquire();
-        lease.mark_completed_cleanly();
         Self {
-            scan,
+            participant: scan.participate(),
             io,
-            _lease: lease,
         }
     }
 }
@@ -127,7 +127,7 @@ impl ActiveScan {
     fn snapshot(&self) -> ScandalExecTelemetry {
         let mut previous = self.previous.lock();
         let next = ScandalExecTelemetry {
-            scan: self.state.scan.telemetry(),
+            scan: self.scan().telemetry(),
             pump: self.state.io.metrics(),
         };
         self.metrics.record(&previous, &next);
@@ -137,12 +137,8 @@ impl ActiveScan {
 }
 
 impl RunState for ActiveScan {
-    fn is_exhausted(&self) -> bool {
-        self.state.scan.is_exhausted()
-    }
-
-    fn cancel(&self) {
-        self.state.scan.cancel();
+    fn scan(&self) -> &Scan {
+        self.state.scan()
     }
 
     fn finish(&self) {
@@ -171,7 +167,7 @@ impl ScanStreams {
     }
 
     pub(super) fn admission(&self) -> Option<ScanAdmission> {
-        Some(self.execution.current()?.state.scan.admission())
+        Some(self.execution.current()?.scan().admission())
     }
 
     pub(crate) fn telemetry(&self) -> ScandalExecTelemetry {
@@ -210,9 +206,8 @@ impl ScanStreams {
         let output = Arc::clone(&schema);
         let open = async move {
             let run = ticket.start().await?;
-            let scan = Arc::clone(&run.state.scan);
-            let ctx = ExecutionCtx::new(scan.session().clone());
-            let arrays = ScanArrayStream::new(scan, Arc::clone(&run.state.io.pump), DType::Null);
+            let ctx = ExecutionCtx::new(run.scan().session().clone());
+            let arrays = run.state.arrays(DType::Null);
             let inner = ScandalArrowStream::new(arrays, schema, ctx);
             Ok::<_, DataFusionError>(Converted {
                 active: Some((inner, ticket)),

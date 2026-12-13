@@ -811,12 +811,6 @@ impl ReadBuffers {
         self.entries.into_iter().map(|((t, _), b)| (t, b)).collect()
     }
 
-    pub(crate) fn has_host_input(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|(_, buffer)| !buffer.is_on_device() && !buffer.is_empty())
-    }
-
     /// Total byte length across all buffered entries.
     #[must_use]
     pub fn total_bytes(&self) -> usize {

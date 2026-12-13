@@ -17,7 +17,7 @@ pub(super) const PLANNING_QUANTUM: usize = 128;
 impl Worker {
     pub(super) fn pipeline(&self) -> Pipeline {
         let mut pipeline = Pipeline {
-            work: self.deque.summary(),
+            work: self.shared.deque.summary(),
             ..Pipeline::default()
         };
         let work = &mut pipeline.work;
@@ -196,6 +196,7 @@ impl Worker {
                         purpose,
                         run.next_step(index),
                         Some(run.visit_count),
+                        self.shared.peers(),
                     ) {
                         *stop = reason;
                         continue;

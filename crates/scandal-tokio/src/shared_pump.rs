@@ -1,8 +1,7 @@
-//! Shared host-side driver for one I/O scheduler. Leases track scans and
-//! metadata users independently. A background generation drains issued reads
+//! Shared host-side driver for one I/O scheduler. Activity guards keep
+//! transport available independently of run membership. A background generation drains issued reads
 //! until idle, including reads joined by a new scan during a partition handoff.
 
-use std::collections::hash_map::Entry;
 use std::fmt;
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -11,7 +10,6 @@ use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
 use tokio::runtime::{Builder as TokioBuilder, Handle as TokioHandle, RuntimeFlavor};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
@@ -181,13 +179,12 @@ impl Drop for GenerationGuard {
         };
         let mut bg = pump.bg.lock();
         if !bg
-            .active
             .as_ref()
             .is_some_and(|active| Arc::ptr_eq(&active.stop, &self.stop))
         {
             return;
         }
-        let retired = bg.active.take();
+        let retired = bg.take();
         pump.has_active_bg.store(false, Ordering::Release);
         drop(bg);
         drop(retired);
@@ -201,14 +198,7 @@ impl Drop for GenerationGuard {
     }
 }
 
-#[derive(Default)]
-struct BgState {
-    active: Option<ActiveBgWorker>,
-    // The leases keep each Scan allocation live for as long as its address is in the map.
-    scan_leases: FxHashMap<usize, usize>,
-}
-
-/// Multi-partition shared `IoScheduler` -> [`HostIoDriver`] pump with RAII partition-lease lifecycle.
+/// A shared physical I/O driver. Execution participation belongs to the scan.
 pub struct SharedIoPump {
     scheduler: Arc<IoScheduler>,
     io_driver: Arc<dyn HostIoDriver>,
@@ -218,7 +208,7 @@ pub struct SharedIoPump {
     active_notify: ArcSwap<Notify>,
     has_active_bg: AtomicBool,
     permanently_closed: AtomicBool,
-    bg: Mutex<BgState>,
+    bg: Mutex<Option<ActiveBgWorker>>,
 }
 
 impl fmt::Debug for SharedIoPump {
@@ -257,7 +247,7 @@ impl SharedIoPump {
             active_notify: ArcSwap::from_pointee(Notify::new()),
             has_active_bg: AtomicBool::new(false),
             permanently_closed: AtomicBool::new(false),
-            bg: Mutex::new(BgState::default()),
+            bg: Mutex::new(None),
         })
     }
 
@@ -279,7 +269,7 @@ impl SharedIoPump {
         self.telemetry.snapshot()
     }
 
-    /// Number of currently active partition leases attached to this pump.
+    /// Number of currently active transport users attached to this pump.
     #[must_use]
     pub fn active_partitions(&self) -> usize {
         self.telemetry.active_partitions.load(Ordering::Acquire)
@@ -291,45 +281,36 @@ impl SharedIoPump {
         self.has_active_bg.load(Ordering::Acquire)
     }
 
-    /// Acquires an RAII [`PartitionLease`] for one sibling partition stream.
-    #[must_use]
-    pub(crate) fn acquire_lease(self: &Arc<Self>, scan: Arc<Scan>) -> PartitionLease {
-        self.acquire_activity(Some(scan))
-    }
-
-    /// Metadata discovery keeps the pump alive without claiming a scan.
-    pub(crate) fn acquire_activity(self: &Arc<Self>, scan: Option<Arc<Scan>>) -> PartitionLease {
-        let mut bg = self.bg.lock();
-        if let Some(owner) = &scan {
-            *bg.scan_leases.entry(Arc::as_ptr(owner).addr()).or_default() += 1;
-        }
+    /// Serialize new transport activity with the generation's idle check.
+    pub(crate) fn acquire_activity(self: &Arc<Self>) -> PumpActivity {
+        let _guard = self.bg.lock();
         self.telemetry
             .active_partitions
             .fetch_add(1, Ordering::AcqRel);
-        PartitionLease {
-            pump: Arc::clone(self),
-            scan,
-            completed_cleanly: false,
-            released: false,
-        }
+        PumpActivity(Arc::clone(self))
     }
 
     /// Drives one `Worker` over `scan` (`Emit::Aggregate`) to completion on this shared pump,
     /// returning its accumulated [`ScanAggState`] with zero Arrow `RecordBatch` materialization.
-    pub async fn drive_aggregate(self: &Arc<Self>, scan: Arc<Scan>) -> VortexResult<ScanAggState> {
-        let mut lease = self.acquire_lease(Arc::clone(&scan));
-        let result = self.drive_partial(&scan).await;
-        if result.is_ok() {
-            lease.mark_completed_cleanly();
-        } else {
-            scan.cancel();
+    /// Reserve the run when constructing the future so a sibling may be
+    /// polled and retired before this future first acquires transport.
+    pub fn drive_aggregate(
+        self: &Arc<Self>,
+        scan: Arc<Scan>,
+    ) -> impl Future<Output = VortexResult<ScanAggState>> + Send + 'static {
+        let participant = scan.participate();
+        let pump = Arc::clone(self);
+        async move {
+            let _activity = pump.acquire_activity();
+            let result = pump.drive_partial(participant.scan()).await;
+            if result.is_err() {
+                participant.scan().cancel();
+            }
+            result
         }
-        result
     }
 
-    /// The worker records the first reduction failure before waking peers.
-    /// The caller holds the pump lease and propagates adapter failures.
-    pub(crate) async fn drive_partial(self: &Arc<Self>, scan: &Scan) -> VortexResult<ScanAggState> {
+    async fn drive_partial(self: &Arc<Self>, scan: &Scan) -> VortexResult<ScanAggState> {
         let mut worker = scan.worker();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
         let mut remaining = COMPUTE_PER_TURN;
@@ -385,7 +366,7 @@ impl SharedIoPump {
 
         self.telemetry.mark_kick();
         // Fast path: a generation is running, so wake it through a lock-free `ArcSwap` load with
-        // no `Arc` refcount traffic. Unleased kicks synchronize with idle retirement.
+        // no `Arc` refcount traffic. One-shot kicks synchronize with idle retirement.
         if self.active_partitions() != 0 && self.is_background_active() {
             self.active_notify.load().notify_one();
             return;
@@ -441,11 +422,7 @@ impl SharedIoPump {
     fn handoff(&self, generation: &Arc<Notify>, mut reads: Vec<(PhysicalRead, PumpRead)>) {
         {
             let mut bg = self.bg.lock();
-            let Some(active) = bg
-                .active
-                .as_mut()
-                .filter(|a| Arc::ptr_eq(&a.notify, generation))
-            else {
+            let Some(active) = bg.as_mut().filter(|a| Arc::ptr_eq(&a.notify, generation)) else {
                 // Stop won the race. Drop acknowledgements after unlocking.
                 return;
             };
@@ -480,13 +457,13 @@ impl SharedIoPump {
         if self.permanently_closed.load(Ordering::Acquire) {
             return self.active_notify.load_full();
         }
-        if let Some(existing) = &bg.active {
+        if let Some(existing) = &*bg {
             return Arc::clone(&existing.notify);
         }
         let stop = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
         self.active_notify.store(Arc::clone(&notify));
-        bg.active = Some(ActiveBgWorker {
+        *bg = Some(ActiveBgWorker {
             pending: Vec::new(),
             stop: Arc::clone(&stop),
             notify: Arc::clone(&notify),
@@ -508,7 +485,7 @@ impl SharedIoPump {
             Arc::clone(&notify),
         ));
         let mut bg = self.bg.lock();
-        if let Some(active) = &mut bg.active
+        if let Some(active) = &mut *bg
             && Arc::ptr_eq(&active.stop, &stop)
         {
             active.abort = Some(task.abort_handle());
@@ -519,8 +496,8 @@ impl SharedIoPump {
         notify
     }
 
-    // Only the pump loop can retire itself. Serialize the idle check with lease
-    // acquisition and unleased kicks so a new caller always has a live generation.
+    // Only the pump loop can retire itself. Serialize the idle check with activity
+    // acquisition and one-shot kicks so a new caller always has a live generation.
     fn retire_if_idle(&self, stop: &AtomicBool) -> bool {
         let mut bg = self.bg.lock();
         if stop.load(Ordering::Acquire) {
@@ -533,7 +510,7 @@ impl SharedIoPump {
             return false;
         }
         self.has_active_bg.store(false, Ordering::Release);
-        bg.active = None;
+        *bg = None;
         true
     }
 
@@ -555,7 +532,7 @@ impl SharedIoPump {
             self.permanently_closed.store(true, Ordering::Release);
         }
         self.has_active_bg.store(false, Ordering::Release);
-        let active = bg.active.take();
+        let active = bg.take();
         if let Some(worker) = &active {
             worker.stop.store(true, Ordering::Release);
         }
@@ -718,8 +695,7 @@ async fn run_pump_loop(
         let budget_waiter = sched.budget().map(SegmentBudget::waiter);
         let pending = pump.upgrade().and_then(|owner| {
             let mut bg = owner.bg.lock();
-            bg.active
-                .as_mut()
+            bg.as_mut()
                 .filter(|active| Arc::ptr_eq(stop, &active.stop))
                 .map(|active| mem::take(&mut active.pending))
         });
@@ -809,60 +785,21 @@ async fn run_pump_loop(
     }
 }
 
-/// One partition's interest in a scan. Other scans and metadata guards can
-/// share this pump without participating in this scan's cancellation decision.
-pub(crate) struct PartitionLease {
-    pump: Arc<SharedIoPump>,
-    scan: Option<Arc<Scan>>,
-    completed_cleanly: bool,
-    released: bool,
-}
+/// Holds the transport alive independently of any one scan.
+#[derive(Debug)]
+pub(crate) struct PumpActivity(Arc<SharedIoPump>);
 
-impl PartitionLease {
-    pub(crate) fn mark_completed_cleanly(&mut self) {
-        self.completed_cleanly = true;
-    }
-
-    pub(crate) fn release(&mut self) {
-        if self.released {
-            return;
-        }
-        self.released = true;
-        let mut bg = self.pump.bg.lock();
-        let last_for_scan = self.scan.as_ref().is_some_and(|scan| {
-            match bg.scan_leases.entry(Arc::as_ptr(scan).addr()) {
-                Entry::Occupied(mut entry) if *entry.get() > 1 => {
-                    *entry.get_mut() -= 1;
-                    false
-                }
-                Entry::Occupied(entry) => {
-                    entry.remove();
-                    true
-                }
-                Entry::Vacant(_) => unreachable!("released an unregistered lease"),
-            }
-        });
+impl Drop for PumpActivity {
+    fn drop(&mut self) {
         let prev = self
-            .pump
+            .0
             .telemetry
             .active_partitions
             .fetch_sub(1, Ordering::AcqRel);
-        drop(bg);
-        if last_for_scan
-            && !self.completed_cleanly
-            && let Some(scan) = &self.scan
-        {
-            scan.cancel();
-        }
+        debug_assert_ne!(prev, 0);
         if prev == 1 {
-            self.pump.active_notify.load().notify_one();
+            self.0.active_notify.load().notify_one();
         }
-    }
-}
-
-impl Drop for PartitionLease {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -1085,7 +1022,7 @@ mod tests {
                 let scope = scheduler.scope();
                 let mut session = scope.session();
                 first.block_on(async {
-                    let _lease = pump.acquire_lease(scan_on(&scheduler)?);
+                    let _activity = pump.acquire_activity();
                     let _ = session.submit(
                         ReadTarget::new(object, ByteRead::range(0, 64)),
                         IoIntent::Fetch(Priority::Demand),
@@ -1102,7 +1039,7 @@ mod tests {
                 // The first runtime will never be driven again. Keep the live
                 // demand and finish its read from an independent runtime.
                 runtime()?.block_on(async {
-                    let _lease = pump.acquire_lease(scan_on(&scheduler)?);
+                    let _activity = pump.acquire_activity();
                     pump.kick();
                     driver.finish.notify_one();
                     let mut completions = Vec::new();
@@ -1131,7 +1068,7 @@ mod tests {
     fn cancelled_generation_before_first_poll_does_not_absorb_the_next_kick() -> VortexResult<()> {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let pump = SharedIoPump::new(Arc::clone(&scheduler), Arc::new(GatedDriver::default()));
-        let _lease = pump.acquire_lease(scan_on(&scheduler)?);
+        let _activity = pump.acquire_activity();
         let rt = TokioBuilder::new_current_thread()
             .build()
             .map_err(|e| vortex_err!("tokio runtime: {e}"))?;
@@ -1145,7 +1082,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn last_lease_can_hand_an_issued_read_to_a_new_scan() -> VortexResult<()> {
+    async fn last_participant_can_hand_an_issued_read_to_a_new_scan() -> VortexResult<()> {
         for fallback in [false, true] {
             let scheduler = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
             let object = scheduler.register(ObjectSpec::nvme("handoff", Some(64)));
@@ -1166,7 +1103,7 @@ mod tests {
                 session
             };
 
-            let first = pump.acquire_lease(scan_on(&scheduler)?);
+            let first = pump.acquire_activity();
             // Run the orphan sweep on the test thread for a deterministic
             // release + rejoin sequence before the sweep gets another turn.
             pump.start_on(&tokio::runtime::Handle::current());
@@ -1180,7 +1117,7 @@ mod tests {
             drop(first_session);
             drop(first_scope);
             drop(first);
-            let second = pump.acquire_lease(scan_on(&scheduler)?);
+            let second = pump.acquire_activity();
             let second_scope = scheduler.scope();
             let mut session = issue(&second_scope);
             driver.finish.notify_one();
@@ -1203,18 +1140,18 @@ mod tests {
             drop(second_scope);
 
             // Start another read, then release its final scope after both
-            // leases have departed. The driver will never complete it itself.
+            // participants have departed. The driver will never complete it itself.
             let scan = scan_on(&scheduler)?;
-            let lease = pump.acquire_lease(Arc::clone(&scan));
-            let sibling = pump.acquire_lease(Arc::clone(&scan));
-            let unrelated = pump.acquire_lease(scan_on(&scheduler)?);
-            let metadata = pump.acquire_activity(None);
+            let participant = scan.participate();
+            let sibling = scan.participate();
+            let unrelated = pump.acquire_activity();
+            let metadata = pump.acquire_activity();
             let scope = scheduler.scope();
             let _session = issue(&scope);
             timeout(Duration::from_secs(2), driver.started.notified())
                 .await
                 .map_err(|e| vortex_err!("next read did not start: {e}"))?;
-            drop(lease);
+            drop(participant);
             assert!(!scan.is_cancelled());
             drop(sibling);
             assert!(scan.is_cancelled());

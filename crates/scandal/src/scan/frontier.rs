@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
@@ -660,14 +660,6 @@ impl Frontier {
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
         self.state.lock().is_exhausted()
-    }
-
-    /// A replacement worker may already have claimed a retiring worker's
-    /// pending I/O. Check the worker count under the same lock as the handoff
-    /// queue so that an empty queue alone never revokes those reads.
-    pub(super) fn is_drained(&self, active_workers: &AtomicUsize) -> bool {
-        let state = self.state.lock();
-        active_workers.load(Ordering::Acquire) == 0 && state.is_exhausted()
     }
 }
 

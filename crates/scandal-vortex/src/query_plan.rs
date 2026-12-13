@@ -926,15 +926,25 @@ mod tests {
                         ordered,
                         filter: Some(eq(col("key"), lit(key))),
                         projection: col(column),
-                        split_concurrency: std::num::NonZeroUsize::new(1),
+                        split_concurrency: std::num::NonZeroUsize::new(2),
                         ..ScanRequest::default()
                     };
                     let scan = source.scan(request).await?;
                     let dtype = scan.dtype().clone();
                     let mut partitions = scan.partitions();
                     let mut values = Vec::new();
+                    let mut first = true;
+                    let multi = !ordered
+                        && vortex_utils::parallelism::get_available_parallelism().unwrap_or(1) > 1;
                     while let Some(partition) = partitions.try_next().await? {
                         let mut batches = partition.execute()?;
+                        // An unpolled sibling still in the partition stream owns
+                        // a right to consume the entire shared projection.
+                        if first && multi {
+                            first = false;
+                            drop(batches);
+                            continue;
+                        }
                         while let Some(batch) = batches.try_next().await? {
                             assert_eq!(batch.dtype(), &dtype);
                             let array = batch.execute::<PrimitiveArray>(&mut ctx)?;

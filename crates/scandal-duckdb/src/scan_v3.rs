@@ -16,6 +16,7 @@ use scandal::budget::SegmentBudget;
 use scandal::io::IoLimits;
 use scandal::scan::Scan;
 use scandal::scan::ScanAggState;
+use scandal::scan::ScanParticipant;
 use scandal::scan::Worker;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
@@ -31,42 +32,39 @@ use crate::native_io::WorkerWaitState;
 /// A joined V3 worker handle that releases its one-shot pending-claimer token on first step or
 /// drop so extra DuckDB threads stop joining as soon as all frontier units are covered.
 pub struct V3WorkerHandle {
+    // Unsubscribe the host task before worker retirement wakes peers.
+    wait_state: WorkerWaitState,
     worker: Worker,
     exec_ctx: ExecutionCtx,
-    wait_state: WorkerWaitState,
-    pending_claim: Option<Arc<AtomicUsize>>,
-}
-
-/// A per-thread worker handle for [`V3TableScan`] with reusable waker state.
-pub(crate) struct V3TableWorker {
-    worker: Worker,
-    exec_ctx: ExecutionCtx,
-    wait_state: WorkerWaitState,
-}
-
-impl V3TableWorker {
-    /// Takes this worker's accumulated `Emit::Aggregate` state when the scan finishes.
-    pub(crate) fn take_agg_state(&mut self) -> VortexResult<ScanAggState> {
-        self.worker.take_agg_state()
-    }
+    pending_claim: Option<PendingClaim>,
 }
 
 impl V3WorkerHandle {
-    fn mark_claimed(&mut self) {
-        if let Some(pending) = self.pending_claim.take() {
-            pending.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
     /// Takes this worker's accumulated `Emit::Aggregate` state when the scan finishes.
     pub(crate) fn take_agg_state(&mut self) -> VortexResult<ScanAggState> {
         self.worker.take_agg_state()
     }
 }
 
-impl Drop for V3WorkerHandle {
+/// Only the interval between admission and first poll counts against
+/// unclaimed units. The worker registration itself owns the live worker cap.
+struct PendingClaim(Arc<AtomicUsize>);
+
+impl PendingClaim {
+    fn reserve(pending: &Arc<AtomicUsize>, available: usize) -> Option<Self> {
+        pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < available).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Self(Arc::clone(pending)))
+    }
+}
+
+impl Drop for PendingClaim {
     fn drop(&mut self) {
-        self.mark_claimed();
+        let previous = self.0.fetch_sub(1, Ordering::AcqRel);
+        debug_assert_ne!(previous, 0);
     }
 }
 
@@ -104,23 +102,15 @@ pub(crate) fn default_io_limits(is_remote: bool) -> IoLimits {
 /// One file's V3 scan, shared cooperatively across DuckDB worker threads scanning the file and
 /// reading through the query's [`DuckDbIo`] (`FileSystem` + DuckDB async tasks).
 pub(crate) struct V3FileScan {
-    scan: Arc<Scan>,
+    participant: ScanParticipant,
     io: DuckDbIo,
     _registered_object: Option<RegisteredObject>,
     total_rows: u64,
     rows_emitted: AtomicU64,
     initial_unit_hint: usize,
     max_workers: usize,
-    joined_workers: AtomicUsize,
     pending_claimers: Arc<AtomicUsize>,
     scout_expanded: AtomicBool,
-    exhausted: AtomicBool,
-}
-
-impl Drop for V3FileScan {
-    fn drop(&mut self) {
-        self.scan.cancel();
-    }
 }
 
 impl V3FileScan {
@@ -135,31 +125,26 @@ impl V3FileScan {
         let initial_unit_hint = scan.initial_work_units();
         let max_workers = scan.expected_workers();
         Self {
-            scan: Arc::new(scan),
+            participant: Arc::new(scan).participate(),
             io,
             _registered_object: registered_object,
             total_rows,
             rows_emitted: AtomicU64::new(0),
             initial_unit_hint,
             max_workers,
-            joined_workers: AtomicUsize::new(0),
             pending_claimers: Arc::new(AtomicUsize::new(0)),
             scout_expanded: AtomicBool::new(false),
-            exhausted: AtomicBool::new(total_rows == 0),
         }
     }
 
     /// Admit workers against the estimate during discovery, then against
     /// available work less claims that have not yet reached their first poll.
     pub(crate) fn try_join_worker(&self) -> Option<V3WorkerHandle> {
-        if self.exhausted.load(Ordering::Acquire) {
+        let scan = self.participant.scan();
+        if self.total_rows == 0 || scan.is_exhausted() {
             return None;
         }
-        if self.scan.is_exhausted() {
-            self.exhausted.store(true, Ordering::Release);
-            return None;
-        }
-        if self.scan.unclaimed_work() > 1 {
+        if scan.unclaimed_work() > 1 {
             self.scout_expanded.store(true, Ordering::Release);
         }
 
@@ -170,64 +155,30 @@ impl V3FileScan {
             self.initial_unit_hint.min(self.max_workers)
         };
 
-        let mut joined = self.joined_workers.load(Ordering::Acquire);
-        loop {
-            if joined >= worker_cap {
-                return None;
-            }
-            if expanded {
-                let pending = self.pending_claimers.load(Ordering::Acquire);
-                let unclaimed = self.scan.unclaimed_work();
-                if unclaimed <= pending {
-                    if !self.scan.has_unclaimed_work() {
-                        self.exhausted.store(true, Ordering::Release);
-                    }
-                    return None;
-                }
-            }
-            match self.joined_workers.compare_exchange_weak(
-                joined,
-                joined + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(cur) => joined = cur,
-            }
-        }
-
-        self.pending_claimers.fetch_add(1, Ordering::AcqRel);
-        if expanded {
-            let pending = self.pending_claimers.load(Ordering::Acquire);
-            let unclaimed = self.scan.unclaimed_work();
-            if unclaimed < pending {
-                self.pending_claimers.fetch_sub(1, Ordering::AcqRel);
-                self.joined_workers.fetch_sub(1, Ordering::AcqRel);
-                if !self.scan.has_unclaimed_work() {
-                    self.exhausted.store(true, Ordering::Release);
-                }
-                return None;
-            }
-        }
-
+        let available = if expanded {
+            scan.unclaimed_work()
+        } else {
+            worker_cap
+        };
+        let pending = PendingClaim::reserve(&self.pending_claimers, available)?;
         Some(V3WorkerHandle {
-            worker: self.scan.worker(),
-            exec_ctx: ExecutionCtx::new(self.scan.session().clone()),
+            worker: scan.try_worker(worker_cap)?,
+            exec_ctx: ExecutionCtx::new(scan.session().clone()),
             wait_state: WorkerWaitState::default(),
-            pending_claim: Some(Arc::clone(&self.pending_claimers)),
+            pending_claim: Some(pending),
         })
     }
 
     /// Approximate progress percentage for DuckDB's progress bar.
     pub(crate) fn progress(&self) -> f64 {
-        if self.total_rows == 0 || self.exhausted.load(Ordering::Relaxed) {
+        if self.total_rows == 0 || self.participant.scan().is_drained().unwrap_or(false) {
             return 100.0;
         }
         let emitted = self
             .rows_emitted
             .load(Ordering::Relaxed)
             .min(self.total_rows);
-        100.0 * (emitted as f64) / (self.total_rows as f64)
+        (100.0 * (emitted as f64) / (self.total_rows as f64)).min(99.99)
     }
 
     /// Steps `handle`'s worker synchronously until it produces the next Vortex [`ArrayRef`] batch,
@@ -243,7 +194,7 @@ impl V3FileScan {
             &mut handle.wait_state,
             waiting,
         );
-        handle.mark_claimed();
+        handle.pending_claim = None;
         match &polled {
             Polled::Ready(Some(Ok(array))) => {
                 self.scout_expanded.store(true, Ordering::Release);
@@ -251,7 +202,6 @@ impl V3FileScan {
                     .fetch_add(array.len() as u64, Ordering::Relaxed);
             }
             Polled::Ready(None) => {
-                self.exhausted.store(true, Ordering::Release);
                 release_thread_caches();
             }
             Polled::Ready(Some(Err(_))) | Polled::Blocked(_) => {}
@@ -263,20 +213,12 @@ impl V3FileScan {
 /// One multi-file table scan backed by a single `scandal` [`Scan`] over `Plan::RowSequence` of
 /// lazy per-file nodes, reading metadata and data through DuckDB's [`DuckDbIo`].
 pub(crate) struct V3TableScan {
-    scan: Arc<Scan>,
+    participant: ScanParticipant,
     io: DuckDbIo,
     _registered_objects: Vec<RegisteredObject>,
     initial_units: usize,
-    peak_units: AtomicUsize,
     completed_batches: AtomicUsize,
     max_progress_bps: AtomicUsize,
-    exhausted: AtomicBool,
-}
-
-impl Drop for V3TableScan {
-    fn drop(&mut self) {
-        self.scan.cancel();
-    }
 }
 
 impl V3TableScan {
@@ -284,22 +226,21 @@ impl V3TableScan {
     pub(crate) fn new(scan: Scan, registered_objects: Vec<RegisteredObject>, io: DuckDbIo) -> Self {
         let initial_units = scan.initial_work_units().max(1);
         Self {
-            scan: Arc::new(scan),
+            participant: Arc::new(scan).participate(),
             io,
             _registered_objects: registered_objects,
             initial_units,
-            peak_units: AtomicUsize::new(initial_units),
             completed_batches: AtomicUsize::new(0),
             max_progress_bps: AtomicUsize::new(0),
-            exhausted: AtomicBool::new(false),
         }
     }
 
-    /// Creates a new work-stealing [`V3TableWorker`] attached to this table-wide scan.
-    pub(crate) fn worker(&self) -> V3TableWorker {
-        V3TableWorker {
-            worker: self.scan.worker(),
-            exec_ctx: ExecutionCtx::new(self.scan.session().clone()),
+    /// Creates a new work-stealing [`V3WorkerHandle`] attached to this table-wide scan.
+    pub(crate) fn worker(&self) -> V3WorkerHandle {
+        V3WorkerHandle {
+            worker: self.participant.scan().worker(),
+            pending_claim: None,
+            exec_ctx: ExecutionCtx::new(self.participant.scan().session().clone()),
             wait_state: WorkerWaitState::default(),
         }
     }
@@ -308,7 +249,7 @@ impl V3TableScan {
     /// errors, or blocks on DuckDB async I/O tasks / task parking.
     pub(crate) fn next_array(
         &self,
-        worker: &mut V3TableWorker,
+        worker: &mut V3WorkerHandle,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
         let polled = self.io.step_worker(
@@ -317,30 +258,29 @@ impl V3TableScan {
             &mut worker.wait_state,
             waiting,
         );
-        match &polled {
-            Polled::Ready(Some(Ok(_))) => {
-                self.completed_batches.fetch_add(1, Ordering::Relaxed);
-            }
-            Polled::Ready(None) => {
-                self.exhausted.store(true, Ordering::Relaxed);
-            }
-            _ => {}
+        if matches!(&polled, Polled::Ready(Some(Ok(_)))) {
+            self.completed_batches.fetch_add(1, Ordering::Relaxed);
         }
         polled
     }
 
-    /// Lock-free monotonic approximate progress percentage (`0.0..=100.0`).
+    pub(crate) fn is_drained(&self) -> VortexResult<bool> {
+        self.participant.scan().is_drained()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.participant.scan().cancel();
+    }
+
+    /// Only a fully drained run can publish 100%. An idle peer can
+    /// reach EOF while another worker still owns private computation.
     pub(crate) fn progress(&self) -> f64 {
-        if self.exhausted.load(Ordering::Relaxed) {
+        if self.is_drained().unwrap_or(false) {
+            self.max_progress_bps.store(10_000, Ordering::Relaxed);
             return 100.0;
         }
         let completed = self.completed_batches.load(Ordering::Relaxed);
-        let total = self
-            .peak_units
-            .fetch_max(completed.saturating_add(1), Ordering::Relaxed)
-            .max(self.initial_units)
-            .max(completed.saturating_add(1))
-            .max(1);
+        let total = self.initial_units.max(completed.saturating_add(1));
         let bps_u128 = ((completed as u128).saturating_mul(10_000) / (total as u128)).min(9_999);
         let bps = usize::try_from(bps_u128).unwrap_or(9_999);
         let high_water = self
@@ -363,6 +303,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::thread;
 
     use scandal::compile::Blueprint;
@@ -375,8 +316,10 @@ mod tests {
     use scandal::io::ReadResult;
     use scandal::plan::Emit;
     use scandal::plan::Plan;
+    use scandal::plan::RowIdLeaf;
     use scandal::scan::OrderMode;
     use scandal::scan::Scan;
+    use scandal::scan::Step;
     use tempfile::NamedTempFile;
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::PrimitiveArray;
@@ -406,8 +349,10 @@ mod tests {
     use crate::native_io::DuckDbIo;
     use crate::native_io::IoWait;
     use crate::native_io::ObjectReader;
+    use crate::native_io::ParkableTask;
     use crate::native_io::Polled;
     use crate::native_io::RegisteredObject;
+    use crate::native_io::Rescheduler;
     use crate::native_io::Waiting;
     use crate::native_io::read_with;
     use crate::scan_request::FileRows;
@@ -484,6 +429,90 @@ mod tests {
         })
     }
 
+    struct ParkCounter(Arc<AtomicUsize>);
+
+    impl ParkableTask for ParkCounter {
+        fn rescheduler(&self) -> Rescheduler {
+            let calls = Arc::clone(&self.0);
+            Box::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    #[test]
+    fn retiring_a_parked_worker_withdraws_the_duckdb_task_before_waking_peers() -> VortexResult<()>
+    {
+        let io = test_duckdb_io(2);
+        let root = RowIdLeaf::new(0, 1).into_plan();
+        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
+        let scan = Scan::open_with_scheduler(
+            root,
+            spec,
+            Arc::clone(io.scheduler()),
+            OrderMode::RowOrdered,
+        )?;
+        let table = V3TableScan::new(scan, Vec::new(), io);
+        let mut owner = table.worker();
+        let Step::Compute(held) = owner.worker.poll()? else {
+            panic!("expected first lease")
+        };
+        // Private compute can leave all queues empty before any output.
+        assert!(table.progress() < 100.0);
+        let counter = ParkCounter(Arc::default());
+        let mut peer = table.worker();
+        assert!(matches!(
+            table.next_array(&mut peer, Waiting::Park(&counter)),
+            Polled::Blocked(IoWait::Parked)
+        ));
+        drop(peer);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+        let mut replacement = table.worker();
+        assert!(matches!(
+            table.next_array(&mut replacement, Waiting::Park(&counter)),
+            Polled::Blocked(IoWait::Parked)
+        ));
+        assert_eq!(owner.worker.complete(held.execute()?)?.unwrap().len(), 1);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            table.next_array(&mut replacement, Waiting::Block),
+            Polled::Ready(None)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unordered_local_eof_does_not_finish_another_workers_private_batch() -> VortexResult<()> {
+        let io = test_duckdb_io(2);
+        let root = RowIdLeaf::new(0, 1).into_plan();
+        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
+        let scan = Scan::open_with_scheduler(
+            root,
+            spec,
+            Arc::clone(io.scheduler()),
+            OrderMode::Unordered,
+        )?;
+        let table = V3TableScan::new(scan, Vec::new(), io);
+        let mut owner = table.worker();
+        let Step::Compute(held) = owner.worker.poll()? else {
+            panic!("first lease")
+        };
+        let mut peer = table.worker();
+        assert!(matches!(
+            table.next_array(&mut peer, Waiting::Block),
+            Polled::Ready(None)
+        ));
+        drop(peer);
+        assert!(!table.is_drained()?);
+        assert!(table.progress() < 100.0);
+        assert_eq!(owner.worker.complete(held.execute()?)?.unwrap().len(), 1);
+        drop(owner);
+        assert!(table.is_drained()?);
+        assert!((table.progress() - 100.0).abs() < f64::EPSILON);
+        Ok(())
+    }
+
     #[test]
     fn test_filtered_single_file_allows_parallel_worker_joins_and_caps_tiny_file() {
         let (_multi_tmp, multi_file) = write_test_file(700_000);
@@ -514,15 +543,20 @@ mod tests {
         {
             let limited = multi_scan(2);
             assert!(limited.initial_unit_hint > 2);
-            let _first = limited.try_join_worker().unwrap();
+            let first = limited.try_join_worker().unwrap();
             let _second = limited.try_join_worker().unwrap();
+            assert!(limited.try_join_worker().is_none());
+            drop(first);
+            let _replacement = limited
+                .try_join_worker()
+                .expect("unpolled worker returned its slot");
             assert!(limited.try_join_worker().is_none());
         }
 
         let v3_scan = multi_scan(4);
         // Simulate DuckDB's `reader_try_initialize_scan` burst under the global lock before
         // Thread 0 steps its root `Plan::Indexed` zone-map scout (`unclaimed_work() == 1`).
-        let mut handles: Vec<_> = (0..4)
+        let handles: Vec<_> = (0..4)
             .map(|idx| {
                 v3_scan.try_join_worker().unwrap_or_else(|| {
                     panic!("worker {idx} should join filtered multi-morsel file")
@@ -534,15 +568,15 @@ mod tests {
         let barrier = Barrier::new(handles.len());
         let per_worker_rows: Vec<usize> = thread::scope(|s| {
             handles
-                .iter_mut()
-                .map(|handle| {
+                .into_iter()
+                .map(|mut handle| {
                     let scan_ref = &v3_scan;
                     let barrier_ref = &barrier;
                     s.spawn(move || {
                         barrier_ref.wait();
                         let mut rows = 0usize;
                         loop {
-                            match scan_ref.next_array(handle, Waiting::Block) {
+                            match scan_ref.next_array(&mut handle, Waiting::Block) {
                                 Polled::Ready(Some(batch)) => rows += batch.unwrap().len(),
                                 Polled::Ready(None) => break,
                                 Polled::Blocked(IoWait::Reads(mut tasks)) => {
@@ -684,6 +718,7 @@ mod tests {
             saw_positive_mid_scan,
             "progress must advance above 0% after lazy files expand into Plan::RowSequence"
         );
+        drop(worker);
         assert!((table_scan.progress() - 100.0).abs() < f64::EPSILON);
         // Only the next snapshot sees the file opened by this execution.
         assert!(!layout.root().has_exact_row_count());
@@ -787,17 +822,15 @@ mod tests {
             .start(),
         );
         let lazy_v3 = V3FileScan {
-            scan,
+            participant: scan.participate(),
             io: lazy_io,
             _registered_object: Some(registered),
             total_rows: 700_000,
             rows_emitted: AtomicU64::new(0),
             initial_unit_hint: 1,
             max_workers: 4,
-            joined_workers: AtomicUsize::new(0),
             pending_claimers: Arc::new(AtomicUsize::new(0)),
             scout_expanded: AtomicBool::new(false),
-            exhausted: AtomicBool::new(false),
         };
 
         let mut w0 = lazy_v3

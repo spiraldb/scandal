@@ -18,6 +18,7 @@ impl Worker {
         purpose: Purpose,
         step: RegionStep,
         visits: Option<usize>,
+        peers: usize,
     ) -> Result<(), AdmissionStop> {
         admission.admits(step)?;
         if purpose == Purpose::Overlap
@@ -25,7 +26,7 @@ impl Worker {
             && !self.shared.frontier.has_discovery()
             && turn.local_share_used(
                 visits,
-                self.shared.peers(),
+                peers,
                 self.scheduling.rtt_ns > 0
                     && self.scheduling.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion,
             )
@@ -45,12 +46,16 @@ impl Worker {
         let Some(buffer) = self.shared.output.order_buffer() else {
             return Ok(false);
         };
+        // The frontier invokes the admission check under its own lock.
+        // Snapshot advisory membership before entering that transaction.
+        let peers = self.shared.peers();
         let Some((work, permit, hold)) = self.shared.frontier.take_prefix(|start, step, visits| {
             let expected = buffer.admit_child(start)?;
             if start == expected {
                 purpose = Purpose::Demand;
             } else {
-                if let Err(reason) = self.admit_step(admission, turn, purpose, step, visits) {
+                if let Err(reason) = self.admit_step(admission, turn, purpose, step, visits, peers)
+                {
                     *stop = reason;
                     return None;
                 }

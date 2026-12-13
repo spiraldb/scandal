@@ -3,40 +3,26 @@
 use std::fmt;
 use std::sync::{Arc, Weak};
 
-use parking_lot::Mutex;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
-use super::{ComputeTask, Computed, ReadyCompute};
+use super::{Computed, ReadyCompute};
 use crate::budget::segment_budget::ConsumerTurn;
-use crate::scan::driver::Work;
+use crate::scan::driver::{DeferredTurn, Work};
 use crate::sync::Callbacks;
 
 // The worker and its outstanding tickets are the only strong references.
 // Keep this private. Workers can be retired and their host IDs reused.
 struct Origin {
     run: Weak<Work>,
-    // Only externally issued tasks carrying host input keep this turn
-    // alive. The origin can revoke it on retirement or lost work.
-    input: Mutex<Weak<Offloaded>>,
 }
 
-pub(in crate::scan) struct Offloaded(Mutex<Option<ConsumerTurn>>);
-
 impl Origin {
-    fn end_turn(&self) {
-        let input = self.input.lock().upgrade();
-        if let Some(input) = input {
-            let turn = input.0.lock().take();
-            drop(turn);
-        }
-    }
     fn abandon(&self) {
         let _callbacks = Callbacks::enter();
         if let Some(run) = self.run.upgrade() {
             run.fail_input(vortex_err!("worker lost an outstanding computation"));
         }
-        self.end_turn();
     }
 }
 
@@ -46,7 +32,6 @@ impl Issuer {
     pub(in crate::scan) fn new(run: &Arc<Work>) -> Self {
         Self(Arc::new(Origin {
             run: Arc::downgrade(run),
-            input: Mutex::default(),
         }))
     }
 
@@ -70,28 +55,7 @@ impl Issuer {
         }
     }
 
-    pub(in crate::scan) fn handoff(&self, work: &mut ComputeWork, turn: Option<ConsumerTurn>) {
-        if let Some(turn) = turn
-            && match &work.task.inner {
-                ComputeTask::Lease(lease) => lease.bufs.has_host_input(),
-                ComputeTask::Partial(partial) => partial.input_bytes != 0,
-            }
-        {
-            let mut current = self.0.input.lock();
-            work.ticket.input = Some(if let Some(input) = current.upgrade() {
-                input
-            } else {
-                let input = Arc::new(Offloaded(Mutex::new(Some(turn))));
-                *current = Arc::downgrade(&input);
-                input
-            });
-        }
-    }
-
-    pub(in crate::scan) fn accept(
-        &self,
-        mut result: ComputeResult,
-    ) -> VortexResult<(Computed, Option<Arc<Offloaded>>)> {
+    pub(in crate::scan) fn accept(&self, mut result: ComputeResult) -> VortexResult<Computed> {
         if !result
             .ticket
             .origin
@@ -104,17 +68,13 @@ impl Issuer {
                 .fail(vortex_err!("compute result belongs to a different worker")));
         }
         result.ticket.origin.take();
-        Ok((result.value, result.ticket.input.take()))
-    }
-
-    pub(in crate::scan) fn stop(&self) {
-        self.0.end_turn();
+        Ok(result.value)
     }
 }
 
 struct Ticket {
     origin: Option<Arc<Origin>>,
-    input: Option<Arc<Offloaded>>,
+    input: Option<Arc<DeferredTurn>>,
 }
 
 impl Ticket {
@@ -124,9 +84,7 @@ impl Ticket {
             Some(run) => run.fail_input(error),
             None => error,
         };
-        if let Some(origin) = self.origin.take() {
-            origin.end_turn();
-        }
+        self.origin.take();
         cause
     }
 
@@ -168,6 +126,12 @@ impl fmt::Debug for ComputeWork {
 }
 
 impl ComputeWork {
+    pub(in crate::scan) fn handoff(&mut self, run: &Work, turn: Option<ConsumerTurn>) {
+        // Nested projections and aggregates may retain host memory through
+        // encoded arrays even when they have no raw buffers.
+        self.ticket.input = turn.and_then(|turn| run.defer(turn));
+    }
+
     /// Whether execution can unlock another I/O wave.
     pub const fn unlocks_io(&self) -> bool {
         self.task.unlocks_io()

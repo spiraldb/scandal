@@ -13,7 +13,7 @@ use parking_lot::{Mutex, RwLock};
 use crate::sync::{WaitQueue, WaitRegistration, Waiter};
 
 use super::compute::ReadyCompute;
-use super::driver::DeliveryBatch;
+use super::driver::{DeferredTurn, DeliveryBatch};
 use super::scheduling::turn::MIN_PENDING_BYTES;
 use super::worker::PendingIo;
 use crate::budget::segment_budget::InputWait;
@@ -122,11 +122,18 @@ impl Totals {
 
 #[derive(Debug)]
 struct DequeState {
+    // Held only across a cooperative yield whose last runnable task
+    // can be stolen. The last thief takes it before releasing the queue.
+    deferred: Option<Arc<DeferredTurn>>,
     slots: VecDeque<StealableSlot>,
     totals: Totals,
 }
 
 impl DequeState {
+    fn has_compute(&self) -> bool {
+        self.totals.emit != 0 || self.totals.unlock != 0
+    }
+
     fn remove(&mut self, index: usize) -> Option<StealableSlot> {
         let slot = self.slots.remove(index)?;
         self.totals.remove(slot.charge());
@@ -143,6 +150,21 @@ pub(crate) struct WorkerDeque {
 }
 
 impl WorkerDeque {
+    pub(super) fn defer_queued(&self, input: Arc<DeferredTurn>) -> bool {
+        let mut state = self.state.lock();
+        if !state.has_compute() {
+            return false;
+        }
+        debug_assert!(state.deferred.is_none());
+        state.deferred = Some(input);
+        true
+    }
+
+    pub(super) fn pause_queued(&self) {
+        let input = self.state.lock().deferred.take();
+        drop(input);
+    }
+
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.len.load(Ordering::Acquire)
@@ -312,7 +334,7 @@ impl WorkerDeque {
     /// 3. Completed `PendingIo` (`batch.is_ready() == true`) — bytes already in RAM
     ///
     /// Never steals an in-flight `PendingIo` that is still waiting for I/O.
-    fn try_steal_ready(&self) -> Option<StealableSlot> {
+    fn try_steal_ready(&self) -> Option<(StealableSlot, Option<Arc<DeferredTurn>>)> {
         if self.len.load(Ordering::Relaxed) == 0 {
             return None;
         }
@@ -337,8 +359,12 @@ impl WorkerDeque {
         let idx = best_idx?;
         let slot = guard.remove(idx)?;
         self.len.fetch_sub(1, Ordering::Release);
-        drop(guard);
-        Some(slot)
+        let released = if guard.deferred.is_some() && !guard.has_compute() {
+            guard.deferred.take()
+        } else {
+            None
+        };
+        Some((slot, released))
     }
 
     /// A completed read is runnable even before the owner drains it.
@@ -381,11 +407,29 @@ impl WorkerDeque {
 }
 
 /// Scan-wide registry of per-worker stealable [`WorkerDeque`]s.
+#[derive(Debug, Default)]
+pub(super) struct Members {
+    pub(super) deques: Vec<Arc<WorkerDeque>>,
+    /// None preserves replacement workers on a self-managed Scan.
+    pub(super) reservations: Option<usize>,
+}
+
+impl Members {
+    pub(super) fn remove(&mut self, deque: &Arc<WorkerDeque>) {
+        let pos = self
+            .deques
+            .iter()
+            .position(|d| Arc::ptr_eq(d, deque))
+            .unwrap_or_else(|| unreachable!("worker must be registered until retirement"));
+        self.deques.swap_remove(pos);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct StealPool {
     pub(super) metered: bool,
     order: Option<Arc<OrderBuffer<DeliveryBatch>>>,
-    deques: RwLock<Vec<Arc<WorkerDeque>>>,
+    pub(super) members: RwLock<Members>,
     total_len: AtomicUsize,
     wake_queue: Arc<WaitQueue>,
 }
@@ -397,34 +441,41 @@ impl StealPool {
         Arc::new(Self {
             metered,
             order: order.filter(|_| metered),
-            deques: RwLock::new(Vec::new()),
+            members: RwLock::default(),
             total_len: AtomicUsize::new(0),
             wake_queue,
         })
     }
 
-    /// Registers a new per-worker [`WorkerDeque`] with this pool.
-    #[must_use]
-    pub(crate) fn register(self: &Arc<Self>) -> Arc<WorkerDeque> {
+    /// Publish the deque and check admission in one registry transaction.
+    pub(super) fn try_register(self: &Arc<Self>, cap: usize) -> Option<(usize, Arc<WorkerDeque>)> {
         let deque = Arc::new(WorkerDeque {
             state: Mutex::new(DequeState {
+                deferred: None,
                 slots: VecDeque::with_capacity(4),
                 totals: Totals::default(),
             }),
             len: AtomicUsize::new(0),
             pool: Arc::clone(self),
         });
-        self.deques.write().push(Arc::clone(&deque));
-        deque
+        let mut members = self.members.write();
+        let index = members.deques.len();
+        if index >= cap {
+            return None;
+        }
+        members.deques.push(Arc::clone(&deque));
+        Some((index, deque))
     }
 
-    /// Deregisters `deque` on `Worker::drop()` and drains any leftover slots cleanly.
-    pub(crate) fn unregister(&self, deque: &Arc<WorkerDeque>) {
+    fn register(self: &Arc<Self>) -> Arc<WorkerDeque> {
+        self.try_register(usize::MAX)
+            .unwrap_or_else(|| unreachable!("unbounded registration"))
+            .1
+    }
+
+    fn unregister(&self, deque: &Arc<WorkerDeque>) {
         deque.clear();
-        let mut guard = self.deques.write();
-        if let Some(pos) = guard.iter().position(|d| Arc::ptr_eq(d, deque)) {
-            guard.swap_remove(pos);
-        }
+        self.members.write().remove(deque);
     }
 
     /// Total number of stealable slots across all active workers (lock-free).
@@ -476,7 +527,8 @@ impl StealPool {
         if self.total_len() == 0 {
             return false;
         }
-        let deques = self.deques.read();
+        let members = self.members.read();
+        let deques = &members.deques;
         for (idx, peer) in deques.iter().enumerate() {
             if !Arc::ptr_eq(peer, my_deque) && peer.has_any_ready() {
                 *victim_hint = idx;
@@ -504,7 +556,7 @@ impl StealPool {
             return false;
         }
         let mut armed = false;
-        for deque in self.deques.read().iter().filter(|d| !d.is_empty()) {
+        for deque in self.members.read().deques.iter().filter(|d| !d.is_empty()) {
             let state = deque.state.lock();
             for slot in &state.slots {
                 if let StealableSlot::PendingIo { pending, .. } = slot
@@ -530,8 +582,8 @@ impl StealPool {
         if self.total_len.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let guard = self.deques.read();
-        let n = guard.len();
+        let members = self.members.read();
+        let n = members.deques.len();
         if n <= 1 {
             return None;
         }
@@ -540,15 +592,16 @@ impl StealPool {
         let probes = n.min(MAX_STEAL_PROBES);
         for offset in 0..probes {
             let idx = (start + offset) % n;
-            let peer = &guard[idx];
+            let peer = &members.deques[idx];
             if Arc::ptr_eq(peer, my_deque) || peer.len.load(Ordering::Relaxed) == 0 {
                 continue;
             }
-            if let Some(stolen) = peer.try_steal_ready() {
+            if let Some((stolen, released)) = peer.try_steal_ready() {
                 *victim_hint = (idx + 1) % n;
                 // The final removal may synchronously retire a worker.
-                drop(guard);
+                drop(members);
                 self.dec_total(1);
+                drop(released);
                 return Some(stolen);
             }
         }
