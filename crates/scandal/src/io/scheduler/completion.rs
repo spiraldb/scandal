@@ -248,12 +248,7 @@ impl IoScheduler {
             // while the same batch waits for a stronger late subscriber.
             let retry = publication.is_some()
                 && result.as_ref().is_ok_and(|read| {
-                    Deliveries::needs_aligned_read(
-                        &demand,
-                        group.physical_read,
-                        &group.members,
-                        read,
-                    )
+                    Deliveries::needs_reissue(&demand, group.physical_read, &group.members, read)
                 });
             for (index, key) in group.members.into_iter().enumerate() {
                 let Some(mut entry) = demand.entries.remove(&key) else {
@@ -263,7 +258,7 @@ impl IoScheduler {
                 // Keep the original sinks and acquire fresh credit through
                 // ordinary dispatch. Without a range index entry this seed
                 // must run alone, so its next result is terminal.
-                let reopen = if retry {
+                let reopen = if retry && group.physical_read.covers(key.0, len) {
                     let Some(priority) = entry.live_priority().filter(|p| *p != Priority::Prefetch)
                     else {
                         deliveries.decline(entry.fetches);
@@ -272,13 +267,12 @@ impl IoScheduler {
                     Some(priority)
                 } else if !conflict
                     && (group.speculative_span
-                        || (publication.is_some()
-                            && group.physical_read.len() > key.0.len()
-                            && self.budget().is_some_and(|b| b.accountant().is_some())))
+                        || (entry.has_retry()
+                            && result.is_ok()
+                            && group.physical_read.covers(key.0, len)))
                 {
                     deliveries.isolate_required(
                         group.physical_read,
-                        group.speculative_span,
                         result.is_ok().then_some(len),
                         key,
                         &mut entry,

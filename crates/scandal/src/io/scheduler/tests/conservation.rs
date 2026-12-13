@@ -426,6 +426,7 @@ fn alignment_reissue_needs_a_live_join_and_an_honored_physical_contract() {
 }
 
 mod cache;
+mod extent;
 mod faults;
 mod format;
 mod pressure;

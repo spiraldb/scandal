@@ -1,0 +1,154 @@
+//! Compare backing lifetimes against an independent external ceiling.
+use super::retirement::key;
+use super::*;
+use crate::io::session::Destination;
+use crate::plan::IoCx;
+
+#[test]
+fn peer_waits_for_the_filled_slot_while_sibling_withdrawal_is_blocked() {
+    let ledger = Ledger::new(8);
+    let budget = SegmentBudget::new(32).with_accountant(ledger.clone());
+    let scheduler = || Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget.clone())));
+    let io = scheduler();
+    let peer = scheduler();
+    let scope = io.scope();
+    let mut session = scope.session();
+    let a = key(&io, "a", 8);
+    let b = key(&io, "b", 8);
+    let mut builder = ReadBatchBuilder::default();
+    builder.add_fetch(a);
+    builder.add_fetch(b);
+    let batch = builder.submit_into(&mut session, Priority::Demand);
+    let Destination::Batch(sink, _) = &session.submits[0].1 else {
+        unreachable!()
+    };
+    let sink = sink.clone();
+    scope.flush(&mut session);
+    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+    ack.complete(Ok(ledger.read(8)));
+    let other = if read.object == a.object { b } else { a };
+    let shard = io.shard(other.object).unwrap();
+    let mut waiting = ReadBatchBuilder::default();
+    waiting.add_fetch(key(&peer, "c", 8));
+    let next_scope = peer.scope();
+    let next = next_scope.submit_batch(&mut next_scope.session(), waiting, Priority::Demand);
+    thread::scope(|threads| {
+        let blocked = shard.sub_shards[shard.sub_shard_for_read(other.read)]
+            .demand
+            .lock();
+        let retire = threads.spawn(move || drop(batch));
+        while sink.is_live() {
+            assert!(!retire.is_finished());
+            thread::yield_now();
+        }
+        assert_eq!(ledger.charged(), 8);
+        assert_eq!(peer.issue_reads(None, 1).len(), 0);
+        assert!(!next.is_ready());
+        drop(blocked);
+    });
+    assert_eq!(ledger.charged(), 0);
+    let (_, ack) = peer.issue_reads(None, 1).next().unwrap();
+    ack.complete(Ok(ledger.read(8)));
+    assert!(matches!(next.poll(), ReadBatchStep::Ready(Ok(_))));
+    assert_eq!(ledger.charged(), 0);
+}
+
+#[test]
+fn short_prefix_still_serves_a_covered_late_join_through_aligned_admission() {
+    let ledger = Ledger::new(8);
+    let budget = SegmentBudget::new(32).with_accountant(ledger.clone());
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+    let scope = io.scope();
+    let mut session = scope.session();
+    let mut cx = IoCx::new(&scope, &mut session);
+    let file = io.register(ObjectSpec::object_storage("prefix", Some(8)));
+    let target = ReadTarget::new(file, ByteRead::range(0, 4));
+    let mut b = ReadBatchBuilder::default();
+    b.add_fetch(target);
+    b.add_announce(ReadTarget::new(file, ByteRead::range(4, 4)));
+    let mut original = cx.submit_batch(b, Priority::Demand);
+    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+    assert_eq!(read.read.len(), 8);
+    let align = Alignment::new(16);
+    let mut late = cx.submit_fetch([target.with_alignment(align)], Priority::Demand);
+    let bytes = ByteBuffer::copy_from_aligned([4; 5], align).slice_unaligned(1..);
+    ack.complete(Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
+    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+    assert_eq!(read.read.len(), 4);
+    assert_eq!(read.read.alignment(), align);
+    ack.complete(Ok(ReadResult::new(
+        BufferHandle::new_host(ByteBuffer::copy_from_aligned([4; 4], align)),
+        None,
+    )));
+    for batch in [&mut original, &mut late] {
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(v)) if v[0].is_aligned_to(align)));
+    }
+    assert_eq!(ledger.charged(), 0);
+}
+
+#[test]
+fn an_inbox_cannot_inherit_inflated_backing_from_a_cache_hit() {
+    for slab in [false, true] {
+        let ledger = Ledger::new(8);
+        let budget = SegmentBudget::new(64).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget)));
+        let scope = io.scope();
+        let obj = io.register(ObjectSpec::nvme("cache", Some(8)));
+        let first = ReadTarget::new(obj, ByteRead::range(0, 4));
+        let second = ReadTarget::new(obj, ByteRead::range(4, 4));
+        let mut session = scope.session();
+        let _ = session.submit(second, IoIntent::Announce);
+        let mut b = ReadBatchBuilder::default();
+        b.add_fetch_retained(first, slab);
+        let mut warm = IoCx::new(&scope, &mut session).submit_batch(b, Priority::Demand);
+        let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+        assert_eq!(read.read.len(), 8);
+        ack.complete(Ok(ledger.read(8)));
+        assert!(matches!(warm.poll(), ReadBatchStep::Ready(Ok(_))));
+        drop(warm);
+        assert_eq!(ledger.charged(), 8);
+        let client = io.scope();
+        let mut inbox = client.session();
+        for target in [second, key(&io, "other", 4)] {
+            let _ = inbox.submit(target, IoIntent::Fetch(Priority::Demand));
+        }
+        client.flush(&mut inbox);
+        let mut out = Vec::new();
+        assert_eq!(inbox.poll_completions(&mut out), 0);
+        for _ in 0..2 {
+            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            assert_eq!(read.read.len(), 4);
+            ack.complete(Ok(ledger.read(4)));
+        }
+        assert_eq!(inbox.poll_completions(&mut out), 2);
+        assert!(out.iter().all(|done| done.result.is_ok()));
+        drop((out, scope, client));
+        assert_eq!(ledger.charged(), 0);
+    }
+}
+
+#[test]
+fn a_direct_batch_pays_for_coverage_even_with_duplicates_and_overlaps() {
+    for gap in [false, true] {
+        let ledger = Ledger::new(12);
+        let budget = SegmentBudget::new(32).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
+        let scope = io.scope();
+        let file = io.register(ObjectSpec::object_storage("dense", Some(8)));
+        let mut reads = ReadBatchBuilder::default();
+        for at in [0, 0, if gap { 2 } else { 4 }] {
+            reads.add_fetch(ReadTarget::new(file, ByteRead::range(at, 4)));
+        }
+        reads.add_announce(ReadTarget::new(file, ByteRead::range(6, 2)));
+        let batch = scope.submit_batch(&mut scope.session(), reads, Priority::Demand);
+        let issued = io.issue_reads(None, 2);
+        assert_eq!(issued.len(), if gap { 2 } else { 1 });
+        for (read, ack) in issued {
+            assert_eq!(read.read.len(), if gap { 4 } else { 8 });
+            ack.complete(Ok(ledger.read(read.read.len())));
+        }
+        assert!(matches!(batch.poll(),ReadBatchStep::Ready(Ok(v)) if v.len()==3));
+        drop(scope);
+        assert_eq!(ledger.charged(), 0);
+    }
+}

@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use vortex_error::vortex_err;
 
+use crate::budget::SegmentBudget;
 use crate::sync::WaitQueue;
 
 use super::read_batch::{BatchSink, BatchSlotId};
@@ -121,6 +122,7 @@ pub(super) struct SessionRoute {
 /// capacities are recycled across morsels (~0 steady-state allocations!).
 pub struct IoSession {
     pub(super) scheduler: Weak<IoScheduler>,
+    pub(super) budget: Option<SegmentBudget>,
     pub(super) route: SessionRoute,
     scope_id: ScopeId,
     next_req_seq: u64,
@@ -143,6 +145,9 @@ impl Drop for IoSession {
         let io = self.scheduler.upgrade();
         let mut settlement = Settlement::default();
         if !self.direct.is_empty() {
+            if let Some(budget) = &self.budget {
+                settlement.protect(budget);
+            }
             if let Some(io) = &io {
                 io.withdraw_inbox(
                     &self.route.inbox,
@@ -183,14 +188,18 @@ impl fmt::Debug for IoSession {
 
 impl IoSession {
     pub(crate) fn new(
-        scheduler: Weak<IoScheduler>,
+        scheduler: &Arc<IoScheduler>,
         id: SessionId,
         scope_id: ScopeId,
         active_sessions: Arc<AtomicUsize>,
     ) -> Self {
         active_sessions.fetch_add(1, Ordering::AcqRel);
         Self {
-            scheduler,
+            scheduler: Arc::downgrade(scheduler),
+            budget: scheduler
+                .budget()
+                .filter(|b| b.accountant().is_some())
+                .cloned(),
             route: SessionRoute {
                 id,
                 inbox: Arc::new(SessionInbox::new()),

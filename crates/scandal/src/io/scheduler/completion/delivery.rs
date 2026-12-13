@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use vortex_error::{SharedVortexResult, vortex_err};
 
 use super::super::Settlement;
-use crate::io::session::CompletionSink;
+use crate::io::read_batch::unclaimed::Extent;
 use crate::io::types::{ByteRead, Priority, ReadResult};
 use crate::sync::Callbacks;
 
@@ -33,7 +33,7 @@ impl Deliveries {
 
     /// Only a new requirement can justify another transfer. A driver
     /// violating the issued alignment receives a terminal delivery error.
-    pub(super) fn needs_aligned_read(
+    pub(super) fn needs_reissue(
         demand: &Demand,
         physical: ByteRead,
         members: &[DemandKey],
@@ -43,30 +43,34 @@ impl Deliveries {
             return false;
         };
         let host = read.bytes.as_host();
-        if host.len() != physical.len() || !physical.alignment().is_ptr_aligned(host.as_ptr()) {
+        if !physical.alignment().is_ptr_aligned(host.as_ptr()) {
             return false;
         }
-        members.iter().any(|key| {
-            let Some(entry) = demand.entries.get(key) else {
-                return false;
-            };
-            let ByteRead::Range { offset, len, .. } = key.0 else {
-                return false;
-            };
-            let Some(alignment) = entry.required_alignment() else {
-                return false;
-            };
-            if len == 0 || physical.preserves_alignment(key.0.with_alignment(alignment)) {
-                return false;
-            }
-            // Weakly labelled bytes may already satisfy the new request.
-            // An uncovered member belongs to the short-read error path.
-            offset
-                .checked_sub(start)
-                .and_then(|at| usize::try_from(at).ok())
-                .and_then(|at| host.as_slice().get(at..))
-                .is_some_and(|bytes| !alignment.is_ptr_aligned(bytes.as_ptr()))
-        })
+        !demand.accepts_backing(physical, members)
+            || members.iter().any(|key| {
+                let Some(entry) = demand.entries.get(key) else {
+                    return false;
+                };
+                let ByteRead::Range { offset, len, .. } = key.0 else {
+                    return false;
+                };
+                if !physical.covers(key.0, host.len()) {
+                    return false;
+                }
+                let Some(alignment) = entry.required_alignment() else {
+                    return false;
+                };
+                if len == 0 || physical.preserves_alignment(key.0.with_alignment(alignment)) {
+                    return false;
+                }
+                // Weakly labelled bytes may already satisfy the new request.
+                // An uncovered member belongs to the short-read error path.
+                offset
+                    .checked_sub(start)
+                    .and_then(|at| usize::try_from(at).ok())
+                    .and_then(|at| host.as_slice().get(at..))
+                    .is_some_and(|bytes| !alignment.is_ptr_aligned(bytes.as_ptr()))
+            })
     }
 
     pub(super) fn decline(&mut self, waiters: Waiters) {
@@ -84,30 +88,18 @@ impl Deliveries {
     pub(super) fn isolate_required(
         &mut self,
         physical: ByteRead,
-        speculative: bool,
         returned: Option<usize>,
         key: DemandKey,
         entry: &mut DemandEntry,
     ) -> Option<Priority> {
-        let covered = returned.is_some_and(|bytes| match (physical, key.0) {
-            (ByteRead::Range { offset: start, .. }, ByteRead::Range { offset, len, .. }) => {
-                offset.saturating_sub(start).saturating_add(u64::from(len)) <= bytes as u64
-            }
-            _ => true,
-        });
+        let covered = returned.is_some_and(|bytes| physical.covers(key.0, bytes));
         // Joining the exact requested transfer makes its error terminal.
         // A device subscriber requiring a stronger alignment never joined
         // a usable transfer, even if the byte ranges happen to be identical.
-        if !covered && !speculative {
-            return None;
-        }
         if covered || key.0 == physical {
             let compatible = |fetch: &FetchWaiter| {
                 if key.1.is_host() {
-                    // A retry joining an older slab must not pin more
-                    // than its own key. Ordinary subscribers can use it.
-                    physical.len() <= key.0.len()
-                        || !matches!(&fetch.sink,CompletionSink::Batch{batch,..} if batch.recovery())
+                    physical.len() <= key.0.len() || fetch.extent != Extent::Retry
                 } else {
                     physical.preserves_alignment(key.0.with_alignment(fetch.alignment))
                 }

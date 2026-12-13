@@ -591,7 +591,7 @@ impl IoScheduler {
     pub(super) fn session(&self, scope: &IoScope) -> IoSession {
         let id = SessionId(self.allocate_owner());
         IoSession::new(
-            Arc::downgrade(scope.scheduler()),
+            scope.scheduler(),
             id,
             scope.id(),
             Arc::clone(&self.active_sessions),

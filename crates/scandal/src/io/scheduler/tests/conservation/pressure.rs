@@ -4,13 +4,13 @@ use super::*;
 use crate::io::read_batch::unclaimed::Claim;
 use crate::io::{IoSession, ReadBatch};
 
-fn worker_wave(session: &mut IoSession, budget: &SegmentBudget, keys: &[ReadTarget]) -> ReadBatch {
+fn worker_wave(session: &mut IoSession, keys: &[ReadTarget]) -> ReadBatch {
     let batch = ReadBatch::stage(
         session,
         Priority::Demand,
         keys.iter().map(|key| (*key, MemoryPlacement::Host, false)),
     );
-    batch.track(budget);
+    batch.track();
     batch
 }
 
@@ -51,8 +51,8 @@ fn two_active_partial_waves_cannot_deadlock_each_other() {
         };
         let ka = [key("a1"), key("a2")];
         let kb = [key("b1"), key("b2")];
-        let wa = worker_wave(&mut one, &budget, &ka);
-        let wb = worker_wave(&mut two, &budget, &kb);
+        let wa = worker_wave(&mut one, &ka);
+        let wb = worker_wave(&mut two, &kb);
         scope.flush(&mut one);
         scope.flush(&mut two);
         wa.sponsor(&a);
@@ -113,6 +113,46 @@ fn two_active_partial_waves_cannot_deadlock_each_other() {
 }
 
 #[test]
+fn a_direct_batch_never_spends_its_second_slots_credit_on_an_announcement() {
+    for late in [false, true] {
+        let ledger = Ledger::new(8);
+        let budget = SegmentBudget::new(32).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget.clone())));
+        let scope = io.scope();
+        let a = io.register(ObjectSpec::object_storage("a", Some(8)));
+        let b = io.register(ObjectSpec::nvme("b", Some(4)));
+        let first = ReadTarget::new(a, ByteRead::range(0, 4));
+        let neighbor = ReadTarget::new(a, ByteRead::range(4, 4));
+        let other = ReadTarget::new(b, ByteRead::range(0, 4));
+        let mut session = scope.session();
+        let earlier = late.then(|| {
+            let wave = worker_wave(&mut session, &[first, neighbor]);
+            scope.flush(&mut session);
+            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            assert_eq!(read.read.len(), 8);
+            (wave, ack)
+        });
+        let mut direct = ReadBatchBuilder::default();
+        direct.add_fetch(first);
+        direct.add_fetch(other);
+        direct.add_announce(neighbor);
+        let batch = scope.submit_batch(&mut session, direct, Priority::Demand);
+        if let Some((wave, ack)) = earlier {
+            ack.complete(Ok(ledger.read(8)));
+            drop(wave);
+        }
+        for _ in 0..2 {
+            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            assert_eq!(read.read.len(), 4);
+            ack.complete(Ok(ledger.read(4)));
+        }
+        assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
+        drop(scope);
+        assert_eq!(ledger.charged(), 0);
+    }
+}
+
+#[test]
 fn a_shared_slab_does_not_inflate_the_minimum_working_set() {
     for size in [4, 8] {
         let ledger = Ledger::new(8);
@@ -125,8 +165,8 @@ fn a_shared_slab_does_not_inflate_the_minimum_working_set() {
         let first = ReadTarget::new(owner, ByteRead::range(4, 4));
         let other = io.register(ObjectSpec::nvme("other", Some(8)));
         let last = ReadTarget::new(other, ByteRead::range(0, size));
-        let _paused = worker_wave(&mut session, &budget, &[neighbor]);
-        let batch = worker_wave(&mut session, &budget, &[first, last]);
+        let _paused = worker_wave(&mut session, &[neighbor]);
+        let batch = worker_wave(&mut session, &[first, last]);
         scope.flush(&mut session);
         let wake = Arc::new(WaitQueue::new());
         let pull = budget.input_wait(&wake);
@@ -196,7 +236,7 @@ fn overlapping_retries_only_pay_for_the_transfers_they_issue() {
         };
         let [x, y, z] = [key("X"), key("Y"), key("Z")];
         let restage = |session: &mut IoSession, keys: &[ReadTarget]| {
-            let wave = worker_wave(session, &budget, keys);
+            let wave = worker_wave(session, keys);
             scope.flush(session);
             for (_, ack) in io.issue_reads(Some(session.id()), 2) {
                 ack.complete(Ok(ledger.read(4)));
@@ -274,7 +314,7 @@ fn recovery_uses_the_resolved_key_and_never_pins_a_late_slab() {
         io.register(ObjectSpec::nvme("suffix", Some(4))),
         ByteRead::suffix(64),
     );
-    let wave = worker_wave(&mut session, &budget, &[x, y]);
+    let wave = worker_wave(&mut session, &[x, y]);
     scope.flush(&mut session);
     for _ in 0..2 {
         let (read, ack) = io.issue_reads(None, 1).next().unwrap();

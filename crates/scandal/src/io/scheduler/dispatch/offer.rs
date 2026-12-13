@@ -158,9 +158,10 @@ impl ReadOffer {
                 let (physical, members) =
                     demand.plan_coalesced_range(placement, offset, len, alignment, config, session);
                 if scheduler.requires_in_place(placement)
-                    && members
-                        .iter()
-                        .any(|(r, _)| !physical.preserves_alignment(*r))
+                    && (!demand.accepts_backing(physical, &members)
+                        || members.iter().any(|key| {
+                            !physical.preserves_alignment(key.0) || demand.entries[key].has_retry()
+                        }))
                 {
                     (read.with_alignment(alignment), vec![members[0]])
                 } else {
@@ -186,13 +187,6 @@ impl ReadOffer {
             members,
             needs_speculative_credit,
         })
-    }
-
-    pub fn needs_recovery(&self, demand: &Demand) -> bool {
-        demand.entries[&self.seed.key]
-            .fetches
-            .iter()
-            .any(|f| matches!(&f.sink,CompletionSink::Batch{batch,..} if batch.recovery()))
     }
 
     pub fn required_by(
@@ -294,6 +288,7 @@ impl ReadOffer {
     pub fn valid(&self, demand: &Demand, session: Option<SessionId>) -> bool {
         !demand.retired
             && self.seed.is_current(demand)
+            && demand.accepts_backing(self.read, &self.members)
             && self.members.iter().all(|key| {
                 demand.entries.get(key).is_some_and(|entry| {
                     matches!(entry.state, EntryState::Wanted { .. })

@@ -124,6 +124,7 @@ impl Interest {
                 retention.held.push((
                     index,
                     Some(EntryState::Held {
+                        backing: physical.len(),
                         buffer: parent.clone(),
                         alignment,
                         _permit: None,
@@ -138,6 +139,7 @@ impl Interest {
         {
             retention.shared_only = self.shared_only;
             retention.slab = Some(CoalescedSlab {
+                backing: physical.len(),
                 placement: MemoryPlacement::Host,
                 offset,
                 end,
@@ -188,6 +190,7 @@ impl Interest {
                 retention.held.push((
                     index,
                     Some(EntryState::Held {
+                        backing: if shared { physical.len() } else { len },
                         alignment: buffer.alignment(),
                         buffer,
                         _permit: grant.0,

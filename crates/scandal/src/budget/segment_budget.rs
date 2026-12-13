@@ -231,7 +231,7 @@ impl InputWait {
     // Publish interest first. Even if the worker never resumes, either
     // we see the advanced epoch or the wake releases this protection.
     pub(crate) fn protect_progress(&self) -> bool {
-        self.protected.store(true, Ordering::SeqCst);
+        self.protected.swap(true, Ordering::AcqRel);
         self.pending()
     }
 

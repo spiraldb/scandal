@@ -96,8 +96,10 @@ fn reclaiming_partial_input_keeps_the_original_failure_and_wait_epoch() {
         let obj = io.register(ObjectSpec::nvme(name, Some(64)));
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
     }
-    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
-    batch.track(&budget);
+    let mut session = scope.session();
+    let batch = b.submit_into(&mut session, Priority::Demand);
+    batch.track();
+    scope.flush(&mut session);
     let mut reads = io.issue_reads(None, 2);
     let (_, a) = reads.next().unwrap();
     let (_, b) = reads.next().unwrap();
@@ -154,8 +156,10 @@ fn denial_from_an_earlier_pull_cannot_reject_a_new_wait() {
         IoIntent::Fetch(Priority::Demand),
     );
     scope.flush(&mut direct);
-    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
-    batch.track(&budget);
+    let mut session = scope.session();
+    let batch = b.submit_into(&mut session, Priority::Demand);
+    batch.track();
+    scope.flush(&mut session);
     let earlier = budget.input_wait(&Arc::new(WaitQueue::new()));
     let next = budget.input_wait(&Arc::new(WaitQueue::new()));
     batch.sponsor(&earlier);

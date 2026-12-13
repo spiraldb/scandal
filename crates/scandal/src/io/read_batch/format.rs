@@ -80,13 +80,9 @@ impl<'scope> FormatBatch<'scope> {
         let replay = scope
             .scheduler()
             .budget()
-            .filter(|b| {
-                b.accountant().is_some()
-                    && scope.admission == FetchAdmission::Normal
-                    && priority != Priority::Prefetch
-            })
+            .filter(|b| b.accountant().is_some() && scope.admission == FetchAdmission::Normal)
             .map(|budget| {
-                batch.track(budget);
+                batch.track();
                 let mut replay = Box::new(Replay {
                     scope,
                     budget,

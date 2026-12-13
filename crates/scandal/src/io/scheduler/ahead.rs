@@ -117,7 +117,7 @@ impl IoScheduler {
             drop(demand);
             return self.aligned_handle(&buffer, req.alignment()).ok();
         }
-        let (index, range) = CoalescedSlab::lookup(self, &demand.gap_slabs, key)?;
+        let (index, range) = CoalescedSlab::lookup(self, &demand.gap_slabs, key, false)?;
         let buffer = demand.gap_slabs[index].buffer.clone();
         drop(demand);
         self.delivery_slice(&buffer, range, req.alignment(), true)

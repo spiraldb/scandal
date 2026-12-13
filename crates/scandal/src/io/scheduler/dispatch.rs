@@ -150,10 +150,10 @@ impl IoScheduler {
                     } else {
                         None
                     };
-                    let recovery = metered && offer.needs_recovery(&demand);
+                    let retry = metered && demand.entries[&offer.seed.key].has_retry();
                     self.reconcile(&shard, sub_idx, &demand);
                     drop(demand);
-                    let mut decision = if recovery && required.is_none() {
+                    let mut decision = if retry && required.is_none() {
                         Admission::Wait
                     } else {
                         offer.fund(budget)

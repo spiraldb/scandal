@@ -218,6 +218,16 @@ impl ByteRead {
         }
     }
 
+    /// A successful short prefix can still supply an entire member.
+    pub(super) fn covers(self, member: Self, bytes: usize) -> bool {
+        match (self, member) {
+            (Self::Range { offset: start, .. }, Self::Range { offset, len, .. }) => offset
+                .checked_sub(start)
+                .is_some_and(|at| at.saturating_add(u64::from(len)) <= bytes as u64),
+            _ => self == member,
+        }
+    }
+
     /// Can the delivered buffer supply this member as a zero-copy slice?
     /// A device may have no fallback for a misaligned interior address.
     pub(super) fn preserves_alignment(self, member: Self) -> bool {

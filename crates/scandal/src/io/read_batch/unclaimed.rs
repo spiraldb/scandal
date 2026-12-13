@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{BatchSink, BatchState, Outcome, PlacedBuffer, ReadBatch, Slot};
+use super::{BatchSink, BatchState, Consumer, Outcome, PlacedBuffer, ReadBatch, Slot};
 use crate::budget::SegmentBudget;
 use crate::budget::segment_budget::InputWait;
 use crate::io::scheduler::IoScheduler;
@@ -148,7 +148,7 @@ impl BatchSink {
     // Never hold a second wave lock when recording a denial.
     fn yield_to(&self, cutoff: u64) {
         if let Some(batch) = self.0.upgrade()
-            && let Some(owner) = batch.wave.lock().worker.as_mut()
+            && let Consumer::Replay(owner) = &mut batch.wave.lock().consumer
         {
             owner.yielded = owner.yielded.max(cutoff);
         }
@@ -174,7 +174,7 @@ impl SegmentBudget {
             };
             let mut wave = batch.wave.lock();
             let super::Wave {
-                worker: Some(owner),
+                consumer: Consumer::Replay(owner),
                 output: Outcome::Slots(slots),
                 ..
             } = &mut *wave
@@ -239,7 +239,7 @@ pub(crate) enum Claim {
 impl ReadBatch {
     pub(crate) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
         let mut wave = self.0.wave.lock();
-        let Some(owner) = wave.worker.as_mut() else {
+        let Consumer::Replay(owner) = &mut wave.consumer else {
             return false;
         };
         if self.is_ready() || !wait.pending() {
@@ -255,24 +255,25 @@ impl ReadBatch {
         true
     }
 
-    pub(crate) fn track(&self, budget: &SegmentBudget) {
-        self.bind(budget, None);
+    pub(crate) fn track(&self) {
+        self.bind(None);
     }
 
-    fn bind(&self, budget: &SegmentBudget, retry: Option<Retry>) {
+    fn bind(&self, retry: Option<Retry>) {
+        let mut wave = self.0.wave.lock();
+        let Consumer::Direct(Some(budget)) =
+            std::mem::replace(&mut wave.consumer, Consumer::Direct(None))
+        else {
+            unreachable!("only a new metered batch may register for replay")
+        };
         let key = {
             let mut waves = budget.unclaimed().waves.lock();
             let key = waves.last_key_value().map_or(0, |(&k, _)| k + 1);
             waves.insert(key, Arc::downgrade(&self.0));
             key
         };
-        let registration = Registration {
-            budget: budget.clone(),
-            key,
-        };
-        let mut wave = self.0.wave.lock();
-        debug_assert!(wave.worker.is_none());
-        wave.worker = Some(Binding {
+        let registration = Registration { budget, key };
+        wave.consumer = Consumer::Replay(Binding {
             waits: SmallVec::new(),
             registration,
             retry,
@@ -296,7 +297,7 @@ impl ReadBatch {
         let mut wave = self.0.wave.lock();
         let mut slots = wave.take_slots().map_err(|e| vortex_err!("{e}"))?;
         let hints = wave.hints.take();
-        let binding = wave.worker.take();
+        let consumer = std::mem::replace(&mut wave.consumer, Consumer::Direct(None));
         drop(wave);
         if !slots.iter().any(|s| matches!(s, Slot::Reclaimed(_))) {
             let delivered = slots
@@ -310,7 +311,9 @@ impl ReadBatch {
                 .collect();
             return Ok(Claim::Ready(delivered, hints));
         }
-        let binding = binding.ok_or_else(|| vortex_err!("reclaimed public batch"))?;
+        let Consumer::Replay(binding) = consumer else {
+            return Err(vortex_err!("reclaimed public batch"));
+        };
         let retry = Retry::next(binding.retry, id)?;
         let mut bytes = 0u64;
         let mut retained = 0usize;
@@ -328,9 +331,14 @@ impl ReadBatch {
             bytes = bytes.saturating_add(req.target.read.len() as u64);
             *slot = Slot::Fetch(req);
         }
-        let batch =
-            Self::stage_ordered(&self.0.scheduler, submits, slots.into_iter()).with_hints(hints);
-        batch.bind(&binding.registration.budget, Some(retry));
+        let batch = Self::stage_ordered(
+            &self.0.scheduler,
+            Some(&binding.registration.budget),
+            submits,
+            slots.into_iter(),
+        )
+        .with_hints(hints);
+        batch.bind(Some(retry));
         Ok(Claim::Restaged {
             batch,
             retained,
@@ -339,15 +347,26 @@ impl ReadBatch {
     }
 }
 
+/// How much backing can leave the scheduler with this consumer?
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::io) enum Extent {
+    Flexible,
+    Direct,
+    Retry,
+}
+
 impl BatchSink {
-    pub(in crate::io) fn recovery(&self) -> bool {
-        self.0.upgrade().is_some_and(|batch| {
-            batch
-                .wave
-                .lock()
-                .worker
-                .as_ref()
-                .is_some_and(|b| b.retry.is_some())
-        })
+    pub(in crate::io) fn extent(&self, slot: super::BatchSlotId) -> Extent {
+        let Some(batch) = self.0.upgrade() else {
+            return Extent::Flexible;
+        };
+        let wave = batch.wave.lock();
+        match &wave.consumer {
+            Consumer::Direct(_) if matches!(&wave.output, Outcome::Slots(slots) if matches!(slots[slot.0],Slot::Fetch(_))) => {
+                Extent::Direct
+            }
+            Consumer::Replay(b) if b.retry.is_some() => Extent::Retry,
+            _ => Extent::Flexible,
+        }
     }
 }

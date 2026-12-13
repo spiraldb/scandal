@@ -1,5 +1,6 @@
 //! Swap-buffer `IoSession` flush, `EntryState::Held` & `gap_slabs` zero-I/O hits, and seed promotion.
 
+use crate::io::read_batch::unclaimed::Extent;
 use crate::sync::Callbacks;
 use std::mem;
 use std::sync::Arc;
@@ -161,8 +162,6 @@ impl IoScheduler {
                             continue;
                         }
                         let norm_read = req.target.read.resolve_suffix(object_len);
-                        let recovery = self.budget().is_some_and(|b| b.accountant().is_some())
-                            && matches!(&destination,Destination::Batch(batch,_) if batch.recovery());
                         if req.intent == IoIntent::Prefetch
                             && self.budget.as_ref().is_some_and(|budget| {
                                 !budget.allows_prefetch_for(norm_read.len(), placement)
@@ -189,8 +188,24 @@ impl IoScheduler {
                         };
                         let fetch_priority =
                             seed_priority.filter(|_| req.intent.delivers_completion());
+                        let extent = if placement.is_host()
+                            && !norm_read.is_empty()
+                            && may_seed
+                            && matches!(fetch_priority, Some(Priority::Demand | Priority::Pioneer))
+                            && self.budget().is_some_and(|b| b.accountant().is_some())
+                        {
+                            match &destination {
+                                Destination::Batch(batch, slot) => batch.extent(*slot),
+                                Destination::Session(_) => Extent::Direct,
+                                Destination::Ahead(_) => Extent::Flexible,
+                            }
+                        } else {
+                            Extent::Flexible
+                        };
+                        let exact = extent != Extent::Flexible;
                         let subscriber = |priority, sink| FetchWaiter {
                             priority: may_seed.then_some(priority),
+                            extent,
                             live: super::LiveFetch::acquire(&self.pending_fetches),
                             alignment: req_align,
                             session_id,
@@ -228,13 +243,10 @@ impl IoScheduler {
                                 Err(Arc::new(vortex_err!("optional I/O declined"))),
                             )
                         };
-                        if recovery && let ByteRead::Range { offset, len, .. } = norm_read {
-                            wanted_ranges.remove(&(placement, offset, len));
-                        }
                         if let Some(entry) = entries.get_mut(&d_key) {
                             // Reopen inadequate hits without losing live retainers.
                             if let Some(priority) = fetch_priority
-                                && matches!(&entry.state, EntryState::Held { alignment, .. } if recovery || !self.usable_cache_alignment(d_key,*alignment,0))
+                                && matches!(&entry.state, EntryState::Held { alignment, backing, .. } if (exact && *backing > norm_read.len()) || !self.usable_cache_alignment(d_key,*alignment,0))
                             {
                                 if !may_seed || priority == Priority::Prefetch {
                                     immediate_hits.push(refused(destination));
@@ -325,9 +337,8 @@ impl IoScheduler {
                         } else {
                             // Recheck under the lock even for hints. A slab may have arrived
                             // since admission, and a new entry would shadow it on a later fetch.
-                            if !recovery
-                                && let Some((index, range)) =
-                                    CoalescedSlab::lookup(self, gap_slabs, d_key)
+                            if let Some((index, range)) =
+                                CoalescedSlab::lookup(self, gap_slabs, d_key, exact)
                             {
                                 let slab = &mut gap_slabs[index];
                                 // A retaining consumer can outlive the scope that fetched
@@ -367,10 +378,7 @@ impl IoScheduler {
                                 retainers.push(hint);
                             }
 
-                            if has_coalesce
-                                && !recovery
-                                && let ByteRead::Range { offset, len, .. } = norm_read
-                            {
+                            if has_coalesce && let ByteRead::Range { offset, len, .. } = norm_read {
                                 wanted_ranges.insert((placement, offset, len));
                             }
 

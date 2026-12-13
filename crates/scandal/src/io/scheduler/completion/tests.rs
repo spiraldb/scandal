@@ -60,12 +60,25 @@ fn cache_grant_rechecks_registration_and_new_waiters() {
         scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
         assert!(host.on_grant.lock().is_none());
         assert!(matches!(original.poll(), ReadBatchStep::Ready(Err(_))));
-        assert_eq!(scheduler.take_reads(1, &mut Vec::new()), 0);
+        assert_eq!(budget.total_bytes(), 0);
+        let mut replacements = Vec::new();
+        assert_eq!(
+            scheduler.take_reads(1, &mut replacements),
+            usize::from(!unregister)
+        );
         assert_eq!(scheduler.admission().retained_bytes, 0);
         assert!(scheduler.retained.is_empty());
         if !unregister {
-            assert_eq!(budget.resident_bytes(), 64);
-            assert_eq!(host.charged.load(Ordering::Relaxed), 64);
+            assert_eq!(replacements[0].read, target.read);
+            scheduler.complete(
+                replacements[0].id,
+                Ok(ReadResult::new(
+                    BufferHandle::new_host(ByteBuffer::full(7, 8)),
+                    None,
+                )),
+            );
+            assert_eq!(budget.resident_bytes(), 8);
+            assert_eq!(host.charged.load(Ordering::Relaxed), 8);
             let mut done = Vec::new();
             assert_eq!(late.lock().poll_completions(&mut done), 1);
             assert!(done[0].result.is_ok());

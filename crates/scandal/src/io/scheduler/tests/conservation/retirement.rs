@@ -25,7 +25,7 @@ fn equal_priority_direct_join_reactivates_a_dormant_ticket() {
         Priority::Demand,
         std::iter::once((target, MemoryPlacement::Host, false)),
     );
-    wave.track(&budget);
+    wave.track();
     scope.flush(&mut session);
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
     ack.complete(Ok(ledger.read(8)));
@@ -234,7 +234,7 @@ fn a_worker_claim_during_eviction_invalidates_the_previous_refusal() {
         Priority::Demand,
         std::iter::once((key(&io, "producer", 8), MemoryPlacement::Host, false)),
     );
-    input.track(&budget);
+    input.track();
     scope.flush(&mut session);
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
     ack.complete(Ok(ledger.read(8)));
@@ -284,7 +284,7 @@ fn alternating_completions_allow_claim_without_pinning_an_abandoned_pull() {
                 Priority::Demand,
                 std::iter::once((key(&io, name, 8), MemoryPlacement::Host, false)),
             );
-            wave.track(&budget);
+            wave.track();
             scope.flush(&mut session);
             wave
         };

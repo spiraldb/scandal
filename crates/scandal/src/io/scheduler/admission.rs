@@ -52,9 +52,8 @@ impl IoScheduler {
                 .usable_cache_alignment(key, *alignment, 0)
                 .then_some(Commitment::Resident),
             Some(_) => Some(Commitment::Pending),
-            None => {
-                CoalescedSlab::lookup(self, &demand.gap_slabs, key).map(|_| Commitment::Resident)
-            }
+            None => CoalescedSlab::lookup(self, &demand.gap_slabs, key, false)
+                .map(|_| Commitment::Resident),
         }
     }
 

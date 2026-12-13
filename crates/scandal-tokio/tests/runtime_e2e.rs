@@ -50,8 +50,8 @@ mod runtime_suite {
         ReadResult, ReadTarget,
     };
     use scandal::plan::{
-        ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
-        RowSet, col, lit, lt,
+        ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
+        ReadBuffers, RowSet, col, lit, lt,
     };
     use scandal::scan::{OrderMode, Progress, Scan};
     use scandal::{HostMemoryAccountant, SegmentBudget};
@@ -746,21 +746,17 @@ mod runtime_suite {
         // and `take_reads` MUST fall back to uncoalesced `0..16 KiB` WITHOUT orphaning `16..32 KiB` or `32..48 KiB`!
         let scope = sched.scope();
         let mut sess = scope.session();
-        let r0 = sess.submit(
-            ReadTarget::new(obj, ByteRead::range(0, 16 * 1024)),
-            IoIntent::Fetch(Priority::Demand),
-        );
-        let r1 = sess.submit(
-            ReadTarget::new(obj, ByteRead::range(16 * 1024, 16 * 1024)),
-            IoIntent::Fetch(Priority::Demand),
-        );
-        let r2 = sess.submit(
-            ReadTarget::new(obj, ByteRead::range(32 * 1024, 16 * 1024)),
-            IoIntent::Fetch(Priority::Demand),
-        );
-        scope.flush(&mut sess);
-
-        let mut completed_ids = Vec::new();
+        let mut format_session = scope.session();
+        let mut cx = IoCx::new(&scope, &mut format_session);
+        let mut waves = [0, 1, 2].map(|i| {
+            Some(cx.submit_fetch(
+                [ReadTarget::new(
+                    obj,
+                    ByteRead::range(i * 16 * 1024, 16 * 1024),
+                )],
+                Priority::Demand,
+            ))
+        });
         let mut phys = Vec::new();
         for _ in 0..8 {
             phys.clear();
@@ -780,20 +776,17 @@ mod runtime_suite {
                     Ok(ReadResult::new(BufferHandle::new_host(payload), None)),
                 );
             }
-            let mut comps = Vec::new();
-            sess.poll_completions(&mut comps);
-            for c in comps {
-                drop(c.result?);
-                completed_ids.push(c.request_id);
+            for wave in &mut waves {
+                if let Some(batch) = wave
+                    && let ReadBatchStep::Ready(result) = batch.poll()
+                {
+                    assert_eq!(result?[0].len(), 16 * 1024);
+                    *wave = None;
+                }
             }
         }
-        completed_ids.sort_by_key(|id| id.0);
-        let mut expected_ids = vec![r0, r1, r2];
-        expected_ids.sort_by_key(|id| id.0);
-        vortex_ensure!(
-            completed_ids == expected_ids,
-            "Non-seed neighbor reads were orphaned after coalesce fallback: got {completed_ids:?}, expected {expected_ids:?}"
-        );
+        assert!(waves.iter().all(Option::is_none));
+        drop(waves);
         vortex_ensure!(
             accountant.reserved_bytes() == 0,
             "expected 0 B after Part A"
@@ -803,16 +796,14 @@ mod runtime_suite {
         // then submit a 24 KiB `Fetch(Demand)` read -> `take_reads` MUST evict `EntryState::Held` instead of OOMing!
         let hold_scope = sched.scope();
         let mut hold_sess = hold_scope.session();
-        let f_seed = hold_sess.submit(
-            ReadTarget::new(obj, ByteRead::range(64 * 1024, 1024)),
-            IoIntent::Fetch(Priority::Demand),
-        );
         let _ = hold_sess.submit(
             ReadTarget::new(obj, ByteRead::range(65 * 1024, 31 * 1024)),
             IoIntent::Announce,
         );
-        hold_scope.flush(&mut hold_sess);
-
+        let mut seed = IoCx::new(&hold_scope, &mut hold_sess).submit_fetch(
+            [ReadTarget::new(obj, ByteRead::range(64 * 1024, 1024))],
+            Priority::Demand,
+        );
         phys.clear();
         vortex_ensure!(
             sched.take_reads(2, &mut phys) == 1,
@@ -825,13 +816,8 @@ mod runtime_suite {
                 None,
             )),
         );
-        let mut seed_done = Vec::new();
-        let _ = hold_sess.poll_completions(&mut seed_done);
-        vortex_ensure!(
-            seed_done.len() == 1 && seed_done[0].request_id == f_seed,
-            "seed done"
-        );
-        drop(seed_done);
+        assert!(matches!(seed.poll(), ReadBatchStep::Ready(Ok(_))));
+        drop(seed);
         vortex_ensure!(
             sched.admission().retained_bytes == 31 * 1024
                 && accountant.reserved_bytes() == 32 * 1024,

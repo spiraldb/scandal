@@ -1,5 +1,6 @@
 //! Per-object `Demand` state machine, ordered seed index, and bidirectional range coalescing.
 
+use crate::io::read_batch::unclaimed::Extent;
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -96,6 +97,7 @@ pub(super) enum EntryState {
     Held {
         // Capture declared alignment outside the lock, including for devices.
         alignment: Alignment,
+        backing: usize,
         buffer: BufferHandle,
         _permit: Option<CachedPermit>,
     },
@@ -106,6 +108,8 @@ pub(super) struct FetchWaiter {
     /// available to a queued transfer.
     /// A passive join has no authority to start a transfer.
     pub(super) priority: Option<Priority>,
+    /// This consumer cannot shed a wider allocation under hard pressure.
+    pub(super) extent: Extent,
     pub(super) live: super::LiveFetch,
     /// A device might be unable to satisfy a stronger sibling or hint.
     pub(super) alignment: Alignment,
@@ -150,6 +154,12 @@ pub(super) struct DemandEntry {
 }
 
 impl DemandEntry {
+    pub(super) fn has_retry(&self) -> bool {
+        self.fetches
+            .iter()
+            .any(|fetch| fetch.extent == Extent::Retry)
+    }
+
     pub(super) fn required_alignment(&self) -> Option<Alignment> {
         self.fetches
             .iter()
@@ -292,6 +302,7 @@ pub(super) struct InFlightGroup {
 }
 
 pub(super) struct CoalescedSlab {
+    pub(super) backing: usize,
     pub(super) placement: MemoryPlacement,
     pub(super) offset: u64,
     pub(super) end: u64,
@@ -329,13 +340,15 @@ impl CoalescedSlab {
         scheduler: &IoScheduler,
         slabs: &VecDeque<Self>,
         (read, placement): DemandKey,
+        exact: bool,
     ) -> Option<(usize, Range<usize>)> {
         let ByteRead::Range { offset, len, .. } = read else {
             return None;
         };
         let end = offset.checked_add(u64::from(len))?;
         slabs.iter().enumerate().rev().find_map(|(index, slab)| {
-            if slab.placement != placement || end > slab.end {
+            if slab.placement != placement || end > slab.end || (exact && slab.backing > read.len())
+            {
                 return None;
             }
             let start = usize::try_from(offset.checked_sub(slab.offset)?).ok()?;
@@ -392,7 +405,72 @@ impl Demand {
         }
     }
 
+    /// An irrevocable alias cannot pin a neighbor's bytes. A dense
+    /// transfer for a single batch is already covered by its slots.
+    /// Check the live members again after unlocked admission callbacks.
+    pub(super) fn accepts_backing(&self, physical: ByteRead, members: &[DemandKey]) -> bool {
+        if members.len() <= 1 {
+            return true;
+        }
+        let ByteRead::Range {
+            offset: start, len, ..
+        } = physical
+        else {
+            return false;
+        };
+        let mut owner = None;
+        let mut spans = SmallVec::<[(u64, u64); 4]>::new();
+        for key in members {
+            let Some(entry) = self.entries.get(key) else {
+                continue;
+            };
+            let ByteRead::Range { offset, len, .. } = key.0 else {
+                return false;
+            };
+            let mut direct = false;
+            for fetch in &entry.fetches {
+                match fetch.extent {
+                    Extent::Flexible | Extent::Retry => continue,
+                    Extent::Direct => {}
+                }
+                let CompletionSink::Batch { batch, .. } = &fetch.sink else {
+                    if key.0.len() < physical.len() {
+                        return false;
+                    }
+                    continue;
+                };
+                if *owner.get_or_insert(batch.ptr_addr()) != batch.ptr_addr() {
+                    return false;
+                }
+                direct = true;
+            }
+            if direct {
+                spans.push((offset, offset.saturating_add(u64::from(len))));
+            }
+        }
+        if spans.is_empty() {
+            return true;
+        }
+        spans.sort_unstable();
+        let mut end = start;
+        for (lo, hi) in spans {
+            if lo > end {
+                return false;
+            }
+            end = end.max(hi);
+        }
+        end >= start.saturating_add(u64::from(len))
+    }
+
     pub(super) fn can_coalesce(&self, (read, placement): DemandKey) -> bool {
+        if self
+            .entries
+            .get(&(read, placement))
+            .is_some_and(DemandEntry::has_retry)
+        {
+            return false;
+        }
+
         matches!(read, ByteRead::Range { offset, len, .. }
             if self.wanted_ranges.contains(&(placement, offset, len)))
     }
