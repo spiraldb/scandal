@@ -67,14 +67,11 @@ impl Worker {
                                 visit.selection.is_some(),
                                 &plan,
                             )?;
-                            // A directory releases capacity before publishing
-                            // its children, even a singleton behind a mask.
-                            if matches!(
+                            let directory = matches!(
                                 visit.plan.lazy_layout(),
                                 Some(crate::plan::LazyLayout::Directory)
-                            ) {
-                                visit.context.resources.file = None;
-                            }
+                            );
+                            visit.opened(directory);
                             Ok(plan)
                         });
                         visit.plan = match result {

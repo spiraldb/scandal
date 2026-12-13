@@ -248,3 +248,63 @@ fn host_completion_wakes_a_worker_parked_on_unrelated_io() -> VortexResult<()> {
     assert!(matches!(worker.poll()?, Step::Done));
     Ok(())
 }
+
+#[test]
+fn a_late_failure_cannot_reopen_terminal_input() -> VortexResult<()> {
+    for cancel in [false, true] {
+        let first = TrackingLeaf::new(PrimitiveArray::from_iter([11_i64]).into_array()).0;
+        let dtype = first.dtype().clone();
+        let last = Arc::new(Plan::Leaf(Arc::new(RejectDecode(dtype.clone()))));
+        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        let scan = Scan::builder(
+            Plan::from_partitions(dtype, vec![first, last]),
+            spec,
+            OrderMode::Unordered,
+        )?
+        .with_row_limit(1)
+        .start();
+        let mut worker = scan.worker();
+        let prefix = issue(&mut worker)?;
+        let suffix = issue(&mut worker)?;
+        if cancel {
+            scan.cancel();
+            drop(prefix);
+        } else {
+            assert_eq!(worker.complete(prefix.execute()?)?.unwrap().len(), 1);
+        }
+        assert!(matches!(worker.poll()?, Step::Done));
+        assert!(
+            suffix
+                .execute()
+                .unwrap_err()
+                .to_string()
+                .contains("injected prefix decode failure")
+        );
+        assert!(matches!(worker.poll()?, Step::Done));
+        assert_eq!(scan.is_cancelled(), cancel);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_queued_projection_gets_its_issuer_only_after_handoff() -> VortexResult<()> {
+    let scan = projection(OrderMode::Unordered, &[17, 29])?.start();
+    let mut planner = scan.worker();
+    let mut fuel = 128;
+    planner.advance_regions(&mut fuel)?;
+    assert!(planner.dependencies().ready_compute_count > 0);
+    drop(planner);
+    let mut receiver = scan.worker();
+    let mut values = Vec::new();
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    for _ in 0..2 {
+        let work = issue(&mut receiver)?;
+        let batch = receiver.complete(work.execute()?)?.unwrap();
+        values.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>());
+    }
+    values.sort_unstable();
+    assert_eq!(values, [17, 29]);
+    assert!(matches!(receiver.poll()?, Step::Done));
+    assert!(!scan.is_cancelled());
+    Ok(())
+}

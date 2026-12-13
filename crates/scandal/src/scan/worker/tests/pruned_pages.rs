@@ -61,3 +61,117 @@ fn unnest_resumes_many_fully_pruned_pages_of_one_view() -> VortexResult<()> {
     assert_eq!(decodes.load(Ordering::Relaxed), 0);
     Ok(())
 }
+
+#[test]
+fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<()> {
+    const ELEMENTS: i64 = 4097;
+    let item = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let list = DType::List(Arc::new(item), Nullability::NonNullable);
+    let dtype = DType::Struct(
+        StructFields::new(FieldNames::from(["items"]), vec![list.clone()]),
+        Nullability::NonNullable,
+    );
+    let path = FieldPath::from_name("items");
+    let virtual_dt = UnnestSpec::virtual_row_dtype(&dtype, &path, UnnestNullHandling::Drop)?;
+    let projection = pack([("item", col("items"))], Nullability::NonNullable).bind(&virtual_dt)?;
+    let bp = Arc::new(Blueprint::compile_emit(
+        None,
+        Emit::unnest(UnnestSpec::new(path, projection)),
+    ));
+    let parent = |first: i64, count: i64| {
+        let (elements, _, _, decoded) =
+            TrackingLeaf::new(PrimitiveArray::from_iter(first..first + count).into_array());
+        let data = Arc::new(Plan::List {
+            row_count: 1,
+            dtype: list.clone(),
+            mapping: ListMapping::Views {
+                offsets: TrackingLeaf::new(PrimitiveArray::from_iter([0_u64]).into_array()).0,
+                sizes: TrackingLeaf::new(PrimitiveArray::from_iter([count as u64]).into_array()).0,
+            },
+            elements,
+            validity: None,
+        });
+        (
+            Arc::new(Plan::Struct {
+                row_count: 1,
+                fields: Arc::new(VecFieldTable {
+                    dtype: dtype.clone(),
+                    cols: vec![data],
+                }),
+            }),
+            decoded,
+        )
+    };
+    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        for limit in [None, Some(17)] {
+            let (early, _) = parent(0, 1);
+            let (late, decoded) = parent(1, ELEMENTS);
+            let children = if mode == OrderMode::Reverse {
+                vec![late, early]
+            } else {
+                vec![early, late]
+            };
+            let input = Plan::from_partitions(dtype.clone(), children);
+            let builder = Scan::builder(input, ScanSpec::new(bp.clone()), mode)?
+                .with_chunking(Chunking::Aligned { max_rows: 8 });
+            let scan = if let Some(n) = limit {
+                builder.with_row_limit(n)
+            } else {
+                builder
+            }
+            .start();
+            let mut owner = scan.worker();
+            let Step::Compute(head) = owner.poll()? else {
+                panic!("expected first parent")
+            };
+            let mut peer = scan.worker();
+            for _ in 0..64 {
+                match peer.step()? {
+                    Progress::Blocked(_) => break,
+                    Progress::Yield => {}
+                    other => panic!("suffix escaped before head: {other:?}"),
+                }
+            }
+            assert_eq!(
+                decoded.load(Ordering::Relaxed),
+                0,
+                "split parent decoded off head"
+            );
+            drop(peer);
+            let mut actual = Vec::new();
+            let mut ctx = ExecutionCtx::new(scan.session().clone());
+            let mut collect = |batch: ArrayRef| -> VortexResult<()> {
+                let fields = batch.execute::<StructArray>(&mut ctx)?;
+                let items = fields
+                    .unmasked_field(0)
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut ctx)?;
+                actual.extend_from_slice(items.as_slice::<i64>());
+                Ok(())
+            };
+            if let Some(batch) = owner.complete(head.execute()?)? {
+                collect(batch)?;
+            }
+            for _ in 0..4096 {
+                match owner.step()? {
+                    Progress::Done => break,
+                    Progress::Batch(batch) => collect(batch)?,
+                    Progress::Blocked(_) | Progress::Yield => {}
+                }
+            }
+            let mut expected: Vec<_> = (1..=ELEMENTS).collect();
+            if mode == OrderMode::Reverse {
+                expected.reverse();
+            }
+            expected.insert(0, 0);
+            if let Some(n) = limit {
+                expected.truncate(n as usize);
+                assert_eq!(decoded.load(Ordering::Relaxed), 16);
+            }
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual, expected);
+            assert!(matches!(owner.step()?, Progress::Done));
+        }
+    }
+    Ok(())
+}

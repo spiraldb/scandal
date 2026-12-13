@@ -39,7 +39,6 @@ use super::unnest;
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::mem;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
@@ -279,7 +278,7 @@ pub(crate) struct PendingIo {
     carried_bufs: ReadBuffers,
 }
 
-/// Transfer live operations intact, including read batches, span guards,
+/// Transfer live operations intact, including read batches, delivery cursors,
 /// proofs and grants. Their next poll registers the receiving worker's waker.
 #[derive(Debug)]
 pub(super) struct Handoff {
@@ -290,6 +289,8 @@ pub(super) struct Handoff {
 /// One active in-flight pipeline slot on a [`Worker`].
 #[derive(Debug)]
 enum PipelineSlot {
+    /// A multi-page interval must reach the ordered head before reading elements.
+    AwaitHead(Box<unnest_offsets::PagedLease>),
     PendingIo {
         pending: PendingIo,
         est_bytes: usize,
@@ -316,6 +317,7 @@ impl PipelineSlot {
     #[inline]
     fn est_bytes(&self) -> usize {
         match self {
+            Self::AwaitHead(page) => page.bufs.total_bytes(),
             Self::PendingIo { est_bytes, .. }
             | Self::PendingEvidence { est_bytes, .. }
             | Self::PendingNode { est_bytes, .. }
@@ -453,7 +455,6 @@ impl Worker {
                 ewma: Arc::clone(&work.ewma),
                 dict_filter_cache: Arc::clone(&work.dict_filter_cache),
                 row_idx_offset: work.options.row_idx_offset,
-                reverse_row_count: work.output.reverse_row_count(),
                 segment_ends: work.output.segments().map(|s| Arc::clone(s.ends())),
                 session: session.clone(),
             }),
@@ -517,7 +518,7 @@ impl Worker {
                         self.bindings
                             .ewma
                             .record_dynamic_selectivity(c_idx, cached.dyn_gen, 0);
-                        self.shared.output.mark_pruned(state.remaining_delivery());
+                        self.shared.output.mark_pruned(state.lease.row_range());
                         return false;
                     }
                 }
@@ -682,9 +683,9 @@ impl Worker {
     /// retirement transfers the contribution inside the scan. Collecting
     /// an unfinished prefix could split a checked sum across an overflow.
     pub fn take_agg_state(&mut self) -> VortexResult<ScanAggState> {
-        if self.shared.cancelled.load(Ordering::Acquire) {
-            if let Some(err) = self.shared.failure.get() {
-                return Err(err.clone());
+        if self.shared.cancelled() {
+            if let Some(err) = self.shared.failure() {
+                return Err(err);
             }
             vortex_error::vortex_bail!("cannot collect an incomplete reduction after cancellation");
         }
@@ -728,9 +729,14 @@ impl Worker {
     }
 
     fn release_all_slots(&mut self) {
+        self.release_inputs();
+        self.ready_batches.clear();
+    }
+
+    fn release_inputs(&mut self) {
+        self.local_runs.clear();
         self.slots.clear();
         self.deque.clear();
-        self.ready_batches.clear();
         self.io_dirty = false;
         self.scheduling = RunScheduler::default();
     }
@@ -778,18 +784,11 @@ impl Worker {
             || self.local_runs.iter().any(|r| r.cursor.remaining() > 0)
             || !self.slots.is_empty()
             || !self.deque.is_empty();
-        if self.shared.cancelled.load(Ordering::Acquire)
-            || (self.shared.output.is_done() && self.shared.output.order_buffer().is_none())
-        {
-            self.shared.frontier.cancel();
-        } else if self.shared.output.is_done() {
-            self.shared.frontier.close();
-        }
+        self.shared.needs_input();
         if had_remaining {
             self.shared.telemetry.mark_cancelled_early();
         }
         self.release_all_slots();
-        self.local_runs.clear();
     }
 
     /// Non-blocking planning step: advances metadata, `Plan::Lazy` footers, `EvidenceSource`
@@ -832,8 +831,8 @@ impl Worker {
             }
             Some(Step::Done) => {
                 self.flush_telemetry();
-                if let Some(err) = self.shared.failure.get() {
-                    return Err(err.clone());
+                if let Some(err) = self.shared.failure() {
+                    return Err(err);
                 }
             }
             _ => {}
@@ -847,7 +846,7 @@ impl Worker {
         let waiter = self.wake_queue.waiter();
         let frontier = &self.shared.frontier;
         let shared = frontier.waiter_at(frontier.epoch());
-        if self.shared.cancelled.load(Ordering::Acquire) || self.shared.output.is_done() {
+        if !self.shared.needs_input() {
             return Some(Step::Done);
         }
         if shared.register(Waker::from(Arc::clone(&self.wake_bridge))) {
@@ -871,13 +870,9 @@ impl Worker {
     /// `IoScheduler` before returning so downstream operators overlap CPU with next-wave I/O!
     pub fn complete(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>> {
         let result = self.issuer.accept(result)?;
-        if self.shared.cancelled.load(Ordering::Acquire) {
-            self.abort_early();
-            return self
-                .shared
-                .failure
-                .get()
-                .map_or(Ok(None), |err| Err(err.clone()));
+        if !self.shared.needs_input() {
+            self.release_inputs();
+            return self.shared.failure().map_or(Ok(None), Err);
         }
         let out = self
             .complete_inner(result)
@@ -899,7 +894,7 @@ impl Worker {
     /// zero-I/O mocks), overlapping next-chunk reads with downstream CPU even on dynamic-filter scans.
     fn stage_pre_batch_lookahead(&mut self) -> VortexResult<()> {
         if self.reduction.window().is_some()
-            || self.shared.cancelled.load(Ordering::Acquire)
+            || self.shared.cancelled()
             || self.shared.output.is_done()
             || self.shared.output.has_row_limit()
             || (self.scheduling.coalesce_bytes.is_none()
@@ -947,11 +942,14 @@ impl Worker {
                     if self.shared.scheduler.has_formable_io() {
                         exec.kick_io();
                     }
-                    exec.before_compute()
-                        .map_err(|err| self.fail_operation(err))?;
+                    exec.before_compute().map_err(|err| {
+                        let cause = self.shared.fail_input(err);
+                        self.release_inputs();
+                        cause
+                    })?;
                     let res = work
                         .execute_with(exec_ctx)
-                        .map_err(|err| self.fail_operation(err))?;
+                        .inspect_err(|_| self.release_inputs())?;
                     if let Some(arr) = self.complete(res)? {
                         if self.shared.scheduler.has_formable_io() {
                             exec.kick_io();
@@ -982,7 +980,7 @@ impl Worker {
                 let mut ctx = ExecutionCtx::new(self.shared.request.session().clone());
                 let res = work
                     .execute_with(&mut ctx)
-                    .map_err(|err| self.fail_operation(err))?;
+                    .inspect_err(|_| self.release_inputs())?;
                 match self.complete(res)? {
                     Some(arr) => Ok(Progress::Batch(arr)),
                     None => {
@@ -1000,7 +998,7 @@ impl Worker {
         let mut fuel = dispatch::PLANNING_QUANTUM;
         self.agg_state.check_valid()?;
 
-        if self.shared.cancelled.load(Ordering::Acquire) {
+        if self.shared.cancelled() {
             self.shared.telemetry.mark_cancelled_early();
             self.abort_early();
             return Ok(Some(Step::Done));
@@ -1015,7 +1013,7 @@ impl Worker {
         }
 
         loop {
-            if self.shared.cancelled.load(Ordering::Acquire) {
+            if self.shared.cancelled() {
                 self.abort_early();
                 return Ok(Some(Step::Done));
             }
@@ -1033,7 +1031,23 @@ impl Worker {
             //    is guaranteed to advance them, then poll all active slots + own deque.
             let wake_epoch = self.wake_queue.epoch();
             let steal_epoch = self.shared.steal_pool.epoch();
-            let polled_progress = self.poll_slots()?;
+            // A peer can complete the current prefix with a tombstone.
+            // Observe its epoch before polling parked pages and inspecting output.
+            let prefix_waiter = self
+                .shared
+                .output
+                .order_buffer()
+                .filter(|_| self.shared.frontier.uses_prefix())
+                .map(|ob| ob.progress_waiter());
+
+            let polled_progress = match self.poll_slots() {
+                Ok(progress) => progress,
+                Err(err) => {
+                    self.shared.fail_input(err);
+                    self.release_inputs();
+                    continue;
+                }
+            };
             if self.scheduling.background() {
                 self.scheduling.completed(
                     self.pipeline(),
@@ -1041,15 +1055,6 @@ impl Worker {
                     self.shared.output.has_row_limit(),
                 );
             }
-
-            // A peer can complete the current prefix with a tombstone.
-            // Observe its epoch before inspecting ready ordered output.
-            let prefix_waiter = self
-                .shared
-                .output
-                .order_buffer()
-                .filter(|_| self.shared.frontier.uses_prefix())
-                .map(|ob| ob.progress_waiter());
 
             // 2. Drain any zero-I/O folded batches or ready contiguous `OrderBuffer` batches before extra planning.
             if let Some(batch) = self.pop_ready_batch()? {
@@ -1205,7 +1210,7 @@ impl Worker {
                 }
             }
 
-            if self.shared.cancelled.load(Ordering::Acquire) || self.shared.output.is_done() {
+            if !self.shared.needs_input() {
                 self.abort_early();
                 return Ok(Some(Step::Done));
             }
@@ -1507,14 +1512,11 @@ impl Worker {
                     }
                 };
                 if claimed == 0 {
-                    self.shared.frontier.notify_waiters();
-                    self.shared.steal_pool.notify_all();
                     self.abort_early();
                     return Ok(None);
                 }
                 if rem.load(Ordering::Acquire) == 0 {
-                    self.shared.frontier.notify_waiters();
-                    self.shared.steal_pool.notify_all();
+                    self.shared.needs_input();
                 }
                 if claimed < n {
                     if !self.shared.frontier.is_exhausted()
@@ -1545,7 +1547,7 @@ impl Worker {
         &self,
         buffer: &OrderBuffer<DeliveryBatch>,
     ) -> VortexResult<OrderedStep<ArrayRef>> {
-        match self.shared.output.segments() {
+        let step = match self.shared.output.segments() {
             Some(segments) => segments.pop_next(buffer),
             None => match buffer.pop_next() {
                 OrderedStep::Batch {
@@ -1562,7 +1564,11 @@ impl Worker {
                 OrderedStep::Blocked(waiter) => Ok(OrderedStep::Blocked(waiter)),
                 OrderedStep::Done => Ok(OrderedStep::Done),
             },
+        };
+        if buffer.is_done() {
+            self.shared.needs_input();
         }
+        step
     }
 
     fn try_pop_ordered_batch(&mut self) -> VortexResult<Option<ArrayRef>> {
@@ -1637,7 +1643,7 @@ impl Worker {
         }
         // Register before sleeping even for a single pending read. The host
         // may cancel without completing that read until the scan has drained.
-        if self.shared.cancelled.load(Ordering::Acquire) {
+        if self.shared.cancelled() {
             return None;
         }
         if worker_waiter.has_advanced() {
@@ -1721,6 +1727,19 @@ impl Worker {
         let mut iter = slots.into_iter();
         while let Some(slot) = iter.next() {
             match slot {
+                PipelineSlot::AwaitHead(page) => {
+                    if !self
+                        .shared
+                        .output
+                        .order_buffer()
+                        .is_some_and(|buffer| buffer.await_head(page.state.lease.row_range().start))
+                    {
+                        self.resume_paged_lease(*page)?;
+                        progressed = true;
+                    } else {
+                        self.slots.push(PipelineSlot::AwaitHead(page));
+                    }
+                }
                 ready @ PipelineSlot::ReadyCompute { .. } => {
                     self.slots.push(ready);
                 }
@@ -2019,23 +2038,16 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.issuer.retire();
         self.flush_telemetry();
-        let preserve_work =
-            !self.shared.cancelled.load(Ordering::Acquire) && !self.shared.output.is_done();
+        let preserve_work = self.shared.needs_input();
         // An ordered span is committed before chunking. LIMIT may already
         // be exhausted while its final slices still await delivery.
         if !self.ready_batches.is_empty()
-            && !self.shared.cancelled.load(Ordering::Acquire)
+            && !self.shared.cancelled()
             && (preserve_work || self.shared.output.order_buffer().is_some())
         {
             self.shared.frontier.return_output(&mut self.ready_batches);
         }
-        if !preserve_work {
-            if self.shared.output.order_buffer().is_none() {
-                self.shared.frontier.cancel();
-            } else {
-                self.shared.frontier.close();
-            }
-        } else {
+        if preserve_work {
             // Staged demand belongs to the retiring IoSession. A transferred
             // ReadBatch must not wait on a request only that session can flush.
             let _ = self.flush_io_if_dirty();

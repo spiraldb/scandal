@@ -473,8 +473,79 @@ fn checked_sum_handoff_preserves_prior_prefix() -> VortexResult<()> {
     panic!("replacement worker failed to finish")
 }
 
+#[derive(Debug)]
+struct Manifest(Arc<Plan>, bool);
+impl LazyNode for Manifest {
+    fn layout(&self) -> LazyLayout<'_> {
+        if self.1 {
+            LazyLayout::ResidentDirectory(&self.0)
+        } else {
+            LazyLayout::Directory
+        }
+    }
+    fn dtype(&self) -> &DType {
+        self.0.dtype()
+    }
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+    fn row_count(&self) -> u64 {
+        self.0.row_count()
+    }
+    fn expand<'a>(
+        &'a self,
+        _: &'a ScanRequest,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        ready(Ok(self.0.clone())).boxed()
+    }
+}
+
 #[test]
-fn checked_sum_releases_manifest_grant_before_nested_files() -> VortexResult<()> {
+fn nested_directory_cannot_revoke_an_opaque_parent_grant() -> VortexResult<()> {
+    for resident in [true, false] {
+        let opaque = |inner: Arc<Plan>| {
+            Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
+                dtype: inner.dtype().clone(),
+                inner,
+                recorded_filters: Arc::default(),
+            })))
+        };
+        let dtype = singleton(7).dtype().clone();
+        let prefix = Plan::from_partitions(
+            dtype.clone(),
+            vec![opaque(singleton(11)), opaque(singleton(22))],
+        );
+        let directory = Arc::new(Plan::Lazy(Arc::new(Manifest(prefix, resident))));
+        let input = opaque(Plan::from_partitions(
+            dtype.clone(),
+            vec![directory, singleton(33)],
+        ));
+        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        let scan = Scan::builder(input, spec, OrderMode::RowOrdered)?
+            .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+            .start();
+        let mut worker = scan.worker();
+        let mut values = Vec::new();
+        let mut ctx = ExecutionCtx::new(scan.session().clone());
+        for _ in 0..32 {
+            match worker.step()? {
+                Progress::Done => break,
+                Progress::Batch(batch) => values.extend_from_slice(
+                    batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
+                ),
+                Progress::Yield | Progress::Blocked(_) => {}
+            }
+        }
+        assert_eq!(values, [11, 22, 33]);
+        assert_eq!(scan.admission().active_file_count, 0);
+        assert_eq!(scan.admission().peak_file_count, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn checked_sum_inherits_one_grant_through_nested_files() -> VortexResult<()> {
     let lazy = |inner: Arc<Plan>| {
         Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
             dtype: inner.dtype().clone(),
@@ -488,8 +559,8 @@ fn checked_sum_releases_manifest_grant_before_nested_files() -> VortexResult<()>
         dtype.clone(),
         vec![lazy(singleton(i64::MAX)), lazy(singleton(1))],
     );
-    // Neither direct child needs a grant. Retaining the manifest grant until
-    // the suffix is claimed would prevent the prefix from ever opening a file.
+    // An intermediate directory cannot release the opaque parent's grant.
+    let prefix = Arc::new(Plan::Lazy(Arc::new(Manifest(prefix, false))));
     let manifest = lazy(Plan::from_partitions(dtype.clone(), vec![prefix, suffix]));
     let sum = AggRequest::root(dtype, SumV2.bind(NumericalAggregateOpts::default()));
     let query = Blueprint::compile_aggregates(None, vec![sum]);

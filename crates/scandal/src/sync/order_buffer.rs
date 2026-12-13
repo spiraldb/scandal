@@ -231,7 +231,7 @@ struct OrderBufferState<T> {
     next_expected_row: u64,
     total_rows: u64,
     remaining_limit: Option<u64>,
-    // A partial segment can become deliverable solely through empty spans.
+    // Earliest segment boundary or paged lease waiting for empty spans.
     wake_at: Option<u64>,
     ready: BTreeMap<u64, OrderedSpan<T>>,
     buffered_bytes: usize,
@@ -239,6 +239,36 @@ struct OrderBufferState<T> {
 }
 
 impl<T> OrderBufferState<T> {
+    fn watch(&mut self, row: u64) {
+        self.wake_at = Some(
+            self.wake_at
+                .filter(|&old| old > self.next_expected_row)
+                .map_or(row, |old| row.min(old)),
+        );
+    }
+
+    /// The head owns LIMIT, including when a single physical interval
+    /// produces several pages. Drop any displaced buffers after unlocking.
+    fn take_rows(
+        &mut self,
+        rows: u64,
+        limit: &RowLimit,
+        tail: &mut BTreeMap<u64, OrderedSpan<T>>,
+    ) -> u64 {
+        let Some(remaining) = &mut self.remaining_limit else {
+            return rows;
+        };
+        let take = (*remaining).min(rows);
+        *remaining -= take;
+        if *remaining == 0 {
+            self.exhausted = true;
+            *tail = mem::take(&mut self.ready);
+            self.buffered_bytes = 0;
+            limit.tighten_cutoff(self.next_expected_row);
+        }
+        take
+    }
+
     /// A stalled pioneer can be followed by arbitrarily many pruned
     /// children. Store one interval per gap between actual payloads.
     fn queue(&mut self, span: OrderedSpan<T>) {
@@ -502,7 +532,6 @@ impl<T: ByteWeighted> OrderBuffer<T> {
 
             let out = loop {
                 if end.is_some_and(|end| guard.next_expected_row >= end) {
-                    guard.wake_at = None;
                     break None;
                 }
 
@@ -524,7 +553,9 @@ impl<T: ByteWeighted> OrderBuffer<T> {
 
                 let expected = guard.next_expected_row;
                 let Some(entry) = guard.ready.first_entry().filter(|e| *e.key() <= expected) else {
-                    guard.wake_at = end;
+                    if let Some(boundary) = end {
+                        guard.watch(boundary);
+                    }
                     break Some(OrderedStep::Blocked(self.inner.queue.waiter()));
                 };
 
@@ -550,20 +581,8 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                             continue;
                         }
 
-                        let take = match &mut guard.remaining_limit {
-                            Some(rem) => {
-                                let n = (*rem).min(emitted_rows);
-                                *rem -= n;
-                                if *rem == 0 {
-                                    guard.exhausted = true;
-                                    dropped_tail = mem::take(&mut guard.ready);
-                                    guard.buffered_bytes = 0;
-                                    self.inner.limit.tighten_cutoff(range.end);
-                                }
-                                n
-                            }
-                            None => emitted_rows,
-                        };
+                        let take =
+                            guard.take_rows(emitted_rows, &self.inner.limit, &mut dropped_tail);
 
                         break Some(OrderedStep::Batch {
                             range,
@@ -586,6 +605,38 @@ impl<T: ByteWeighted> OrderBuffer<T> {
 
         drop(dropped_tail);
         step
+    }
+
+    /// Check and arm under the same lock. Callers sample progress before
+    /// polling all their dependencies and re-arm after every wake.
+    pub(crate) fn await_head(&self, row: u64) -> bool {
+        let mut state = Self::lock_state(&self.inner.state);
+        if state.exhausted || row <= state.next_expected_row {
+            return false;
+        }
+        state.watch(row);
+        true
+    }
+
+    /// Stream a page of the current interval without publishing its end.
+    /// Only the terminal page advances the input position.
+    pub(crate) fn take_head_page(&self, start: u64, rows: u64) -> Option<u64> {
+        let mut tail = BTreeMap::new();
+        let mut state = Self::lock_state(&self.inner.state);
+        if state.exhausted {
+            return Some(0);
+        }
+        if state.next_expected_row != start {
+            return None;
+        }
+        let take = state.take_rows(rows, &self.inner.limit, &mut tail);
+        let exhausted = state.exhausted;
+        drop(state);
+        drop(tail);
+        if exhausted {
+            self.notify_progress();
+        }
+        Some(take)
     }
 
     pub(crate) fn notify_progress(&self) {
@@ -629,7 +680,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                         && (guard.remaining_limit.is_some() || guard.buffered_bytes >= ceiling);
                     let reached_boundary = guard
                         .wake_at
-                        .is_some_and(|end| prev_expected < end && guard.next_expected_row >= end);
+                        .is_some_and(|row| prev_expected < row && guard.next_expected_row >= row);
                     admission_changed
                         || reached_boundary
                         || guard.next_expected_row >= guard.total_rows
@@ -846,6 +897,24 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
 
     use super::{OrderBuffer, OrderedStep};
+
+    #[test]
+    fn paged_waiters_rearm_at_the_next_empty_boundary() {
+        let buf: OrderBuffer<&'static str> = OrderBuffer::new(12, None);
+        let first = buf.progress_waiter();
+        assert!(buf.await_head(8));
+        assert!(buf.await_head(4));
+        buf.guard(0..2).emit_empty();
+        assert!(!first.has_advanced());
+        buf.guard(2..4).emit_empty();
+        assert!(first.has_advanced());
+        let next = buf.progress_waiter();
+        assert!(!buf.await_head(4));
+        assert!(buf.await_head(8));
+        buf.guard(4..8).emit_empty();
+        assert!(next.has_advanced());
+        assert!(!buf.await_head(8));
+    }
 
     #[test]
     fn empty_suffixes_cost_one_gap_and_preserve_limit_and_wakeup() {

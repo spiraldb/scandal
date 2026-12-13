@@ -118,20 +118,6 @@ impl UnnestOffsetsPlan {
         }
     }
 
-    /// Parent offset in delivery order. An unfinished parent remains owned by
-    /// the guard until its final page, even if some earlier pages were empty.
-    pub(crate) fn next_parent_offset(&self, reverse: bool, parent_count: u64) -> Option<u64> {
-        if self.is_exhausted() {
-            return None;
-        }
-        let parent = self.parent_ordinals[self.next_index(reverse)];
-        if reverse {
-            parent_count.checked_sub(parent)?.checked_sub(1)
-        } else {
-            Some(parent)
-        }
-    }
-
     /// Consume a bounded page in traversal order. Decoding always requires
     /// ascending parent ordinals. Each view retains its own element order.
     pub(crate) fn take_next_page(&mut self, max_rows: usize, reverse: bool) -> Option<Self> {

@@ -1,7 +1,6 @@
 //! Only the handoff to a host creates a completion obligation. Its owner
 //! is the issuing worker, even when another worker originally planned it.
 use std::fmt;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use vortex_array::ExecutionCtx;
@@ -16,11 +15,8 @@ struct Origin(Weak<Work>);
 
 impl Origin {
     fn abandon(&self) {
-        if let Some(run) = self.0.upgrade()
-            && !run.cancelled.load(Ordering::Acquire)
-            && !run.output.is_done()
-        {
-            run.fail(vortex_err!("worker lost an outstanding computation"));
+        if let Some(run) = self.0.upgrade() {
+            run.fail_input(vortex_err!("worker lost an outstanding computation"));
         }
     }
 }
@@ -70,7 +66,7 @@ struct Ticket(Option<Arc<Origin>>);
 impl Ticket {
     fn fail(&mut self, error: VortexError) -> VortexError {
         let cause = match self.0.as_ref().and_then(|origin| origin.0.upgrade()) {
-            Some(run) => run.fail(error),
+            Some(run) => run.fail_input(error),
             None => error,
         };
         self.0.take();

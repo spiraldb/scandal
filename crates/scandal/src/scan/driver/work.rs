@@ -3,7 +3,8 @@
 //! futures until completion, handoff or drop. The scheduler accounts for I/O
 //! grants and retained bytes through the execution's scope.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use parking_lot::Mutex;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock};
 use vortex_error::VortexError;
 
@@ -32,6 +33,14 @@ pub(super) struct WorkConfig {
     pub(super) ewma: Option<Arc<ConjunctEwmaTable>>,
 }
 
+// Input closure still permits delivery of committed ordered slices.
+// Cancellation and failure end both lifetimes.
+enum Stop {
+    InputClosed,
+    Cancelled,
+    Failed(VortexError),
+}
+
 pub(in crate::scan) struct Work {
     pub(in crate::scan) observer: Option<Arc<Observer>>,
     pub(in crate::scan) partials: Option<Arc<PartialWindow>>,
@@ -43,8 +52,7 @@ pub(in crate::scan) struct Work {
     pub(in crate::scan) dict_filter_cache: SharedDictFilterCache,
     pub(in crate::scan) ewma: Arc<ConjunctEwmaTable>,
     pub(in crate::scan) telemetry: Arc<SharedScanTelemetry>,
-    pub(in crate::scan) cancelled: AtomicBool,
-    pub(in crate::scan) failure: OnceLock<VortexError>,
+    stop: OnceLock<Mutex<Stop>>,
     pub(in crate::scan) active_workers: AtomicUsize,
     pub(in crate::scan) options: ScanOptions,
     pub(in crate::scan) output: OutputControl,
@@ -52,15 +60,74 @@ pub(in crate::scan) struct Work {
 }
 
 impl Work {
-    /// Latch the first cause before closing admission and waking peers.
+    pub(in crate::scan) fn cancelled(&self) -> bool {
+        self.stop
+            .get()
+            .is_some_and(|s| !matches!(*s.lock(), Stop::InputClosed))
+    }
+
+    pub(in crate::scan) fn failure(&self) -> Option<VortexError> {
+        match &*self.stop.get()?.lock() {
+            Stop::Failed(err) => Some(err.clone()),
+            _ => None,
+        }
+    }
+
+    /// Winning the last output row ends discovery and input demand. Release
+    /// these resources before exposing that batch, even if the host never
+    /// polls again. Ordered slices already committed are still deliverable.
+    pub(in crate::scan) fn needs_input(&self) -> bool {
+        if self.stop.get().is_some() {
+            return false;
+        }
+        if !self.output.is_done() {
+            return true;
+        }
+        if self.stop.set(Mutex::new(Stop::InputClosed)).is_ok() {
+            if self.output.order_buffer().is_some() {
+                self.frontier.close();
+            } else {
+                self.frontier.cancel();
+            }
+            self.io_scope.cancel_group();
+            self.steal_pool.notify_all();
+        }
+        false
+    }
+
+    /// Offloaded computations and pending reads cannot invalidate an
+    /// already committed LIMIT. Their local caller can still inspect errors.
+    pub(in crate::scan) fn fail_input(&self, err: VortexError) -> VortexError {
+        if self.needs_input() && self.stop.set(Mutex::new(Stop::Failed(err.clone()))).is_ok() {
+            self.discard();
+        }
+        self.failure().unwrap_or(err)
+    }
+
     pub(in crate::scan) fn fail(&self, err: VortexError) -> VortexError {
-        let cause = self.failure.get_or_init(|| err).clone();
-        self.cancel();
-        cause
+        self.stop_delivery(Stop::Failed(err.clone()));
+        self.failure().unwrap_or(err)
     }
 
     pub(in crate::scan) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.stop_delivery(Stop::Cancelled);
+    }
+
+    fn stop_delivery(&self, reason: Stop) {
+        if let Err(reason) = self.stop.set(Mutex::new(reason))
+            && let Some(stop) = self.stop.get()
+        {
+            let mut current = stop.lock();
+            if !matches!(*current, Stop::InputClosed) {
+                return;
+            }
+            *current = reason.into_inner();
+        }
+        self.discard();
+    }
+
+    // No lock is held when cleanup calls reentrant wakers or destructors.
+    fn discard(&self) {
         self.telemetry.mark_cancelled_early();
         self.io_scope.cancel_group();
         if let Some(segments) = self.output.segments() {
@@ -99,8 +166,7 @@ impl Work {
             dict_filter_cache: Arc::new(crate::scan::compute::ShardedDictFilterCache::new()),
             ewma: config.ewma.unwrap_or_default(),
             telemetry: Arc::new(SharedScanTelemetry::new()),
-            cancelled: AtomicBool::new(false),
-            failure: OnceLock::new(),
+            stop: OnceLock::new(),
             active_workers: AtomicUsize::new(0),
             options,
             output,

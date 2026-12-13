@@ -1,8 +1,7 @@
-use std::mem;
 use std::sync::Arc;
 
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, ChunkedArray, StructArray};
+use vortex_array::arrays::{BoolArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::Field;
 use vortex_array::scalar_fn::builtin::literal::Literal;
@@ -85,7 +84,7 @@ impl ReadyCompute {
                         .is_some_and(|b| b.value() != Some(true))
                     {
                         runtime.record_conjunct_ewma(c_idx, 100, 0);
-                        let row_range = state.remaining_delivery();
+                        let row_range = state.lease.row_range();
                         drop(bufs);
                         drop(state);
                         return Ok(Computed {
@@ -176,7 +175,7 @@ impl ReadyCompute {
                             kv_filter_bitmap,
                         }
                     } else {
-                        let row_range = state.remaining_delivery();
+                        let row_range = state.lease.row_range();
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
                         drop(state);
@@ -187,7 +186,7 @@ impl ReadyCompute {
                         }
                     }
                 } else {
-                    let row_range = state.remaining_delivery();
+                    let row_range = state.lease.row_range();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
@@ -343,7 +342,7 @@ impl ReadyCompute {
                                 });
                             }
                         }
-                        let row_range = state.remaining_delivery();
+                        let row_range = state.lease.row_range();
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
                         drop(state);
@@ -459,7 +458,7 @@ impl ReadyCompute {
                             kv_filter_bitmap,
                         }
                     } else {
-                        let row_range = state.remaining_delivery();
+                        let row_range = state.lease.row_range();
                         let result_cache = state.pending_result_cache.take();
                         drop(bufs);
                         drop(state);
@@ -470,7 +469,7 @@ impl ReadyCompute {
                         }
                     }
                 } else {
-                    let row_range = state.remaining_delivery();
+                    let row_range = state.lease.row_range();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
@@ -572,7 +571,7 @@ impl ReadyCompute {
                     .into_array();
                     DecodedOutput::Project(st)
                 };
-                let row_range = state.remaining_delivery();
+                let row_range = state.lease.row_range();
                 let result_cache = state.pending_result_cache.take();
                 drop(bufs);
                 drop(state);
@@ -584,7 +583,7 @@ impl ReadyCompute {
             }
             ComputeKind::DecodeLease => {
                 let decoded = execute_decode_lease(&mut state, &runtime, &bufs, exec_ctx)?;
-                let row_range = state.remaining_delivery();
+                let row_range = state.lease.row_range();
                 let result_cache = state.pending_result_cache.take();
                 // Drop `bufs` and per-lease caches immediately so `SegmentBudget` permits return
                 // right when CPU decode completes!
@@ -603,7 +602,7 @@ impl ReadyCompute {
                 let offsets_plan =
                     resolve_unnest_offsets(&mut state, &runtime, &target, &spec, &bufs, exec_ctx)?;
                 if offsets_plan.raw_elem_rows.is_empty() && !offsets_plan.has_any_synth_null {
-                    let row_range = state.remaining_delivery();
+                    let row_range = state.lease.row_range();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
@@ -676,6 +675,7 @@ impl ReadyCompute {
                         bufs,
                     }
                 } else if let Some(next_offsets) = rem_offsets {
+                    state.pending_result_cache = None;
                     state.finish_unnest_page();
                     drop(bufs);
                     ComputeOutcome::UnnestPage {
@@ -685,12 +685,8 @@ impl ReadyCompute {
                         next_offsets: *next_offsets,
                     }
                 } else {
-                    let output = flush_terminal_unnest_output(
-                        &mut state,
-                        None,
-                        runtime.bindings.reverse_row_count.is_some(),
-                    )?;
-                    let row_range = state.remaining_delivery();
+                    let output = DecodedOutput::Empty;
+                    let row_range = state.lease.row_range();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
@@ -759,12 +755,8 @@ impl ReadyCompute {
                         output: decoded,
                     }
                 } else {
-                    let output = flush_terminal_unnest_output(
-                        &mut state,
-                        decoded,
-                        runtime.bindings.reverse_row_count.is_some(),
-                    )?;
-                    let row_range = state.remaining_delivery();
+                    let output = decoded.map_or(DecodedOutput::Empty, DecodedOutput::Project);
+                    let row_range = state.lease.row_range();
                     let result_cache = state.pending_result_cache.take();
                     drop(bufs);
                     drop(state);
@@ -781,43 +773,6 @@ impl ReadyCompute {
             grant,
             outcome: Box::new(outcome),
         })
-    }
-}
-
-fn flush_terminal_unnest_output(
-    state: &mut LeaseState,
-    tail: Option<ArrayRef>,
-    reverse: bool,
-) -> VortexResult<DecodedOutput> {
-    if state.pending_unnest_subpages.is_empty() {
-        return Ok(tail.map_or(DecodedOutput::Empty, DecodedOutput::Project));
-    }
-    let mut chunks = mem::take(&mut state.pending_unnest_subpages);
-    if let Some(arr) = tail
-        && !arr.is_empty()
-    {
-        chunks.push(arr);
-    }
-    Ok(DecodedOutput::Project(LeaseState::combine_unnest_pages(
-        chunks, reverse,
-    )?))
-}
-
-impl LeaseState {
-    /// Pages arrive in delivery order, each decoded in physical order. Restore
-    /// physical page order before the normal ordered emitter reverses rows.
-    pub(crate) fn combine_unnest_pages(
-        mut chunks: Vec<ArrayRef>,
-        reverse: bool,
-    ) -> VortexResult<ArrayRef> {
-        if chunks.len() == 1 {
-            return Ok(chunks.remove(0));
-        }
-        if reverse {
-            chunks.reverse();
-        }
-        let dtype = chunks[0].dtype().clone();
-        Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
     }
 }
 
@@ -1505,7 +1460,7 @@ fn try_chain_decode_lease(
     }
     state.lease.live_rows = active_rows.clone();
     let decoded = execute_decode_lease(state, runtime, bufs, exec_ctx)?;
-    let row_range = state.remaining_delivery();
+    let row_range = state.lease.row_range();
     let result_cache = state.pending_result_cache.take();
     Ok(Some(ComputeOutcome::Decoded {
         row_range,

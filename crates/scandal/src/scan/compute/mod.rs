@@ -216,7 +216,6 @@ pub(crate) struct LeaseBindings {
     pub(crate) ewma: Arc<ConjunctEwmaTable>,
     pub(crate) dict_filter_cache: SharedDictFilterCache,
     pub(crate) row_idx_offset: u64,
-    pub(crate) reverse_row_count: Option<u64>,
     pub(crate) segment_ends: Option<Arc<[u64]>>,
     pub(crate) session: VortexSession,
 }

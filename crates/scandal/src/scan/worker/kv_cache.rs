@@ -548,7 +548,7 @@ impl Worker {
             KvLookupContinuation::LeaseResult { mut state, meta } => {
                 if let Some(bytes) = hit_opt
                     && self.try_apply_cached_visit(
-                        state.remaining_delivery(),
+                        state.lease.row_range(),
                         &state.lease.lease_evidence.position,
                         bytes,
                     )?
@@ -578,7 +578,7 @@ impl Worker {
                         .unwrap_or(0);
                     self.bindings.ewma.record(c_idx, 0, 100, sel_ppm);
                     if next_rows.is_empty() {
-                        let row_range = state.remaining_delivery();
+                        let row_range = state.lease.row_range();
                         let result_cache = state.pending_result_cache.take();
                         drop(carried_bufs);
                         drop(state);

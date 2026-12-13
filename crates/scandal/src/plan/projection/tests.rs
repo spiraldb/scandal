@@ -104,7 +104,6 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
             ewma: Arc::new(ConjunctEwmaTable::new()),
             dict_filter_cache: Arc::new(ShardedDictFilterCache::new()),
             row_idx_offset: 0,
-            reverse_row_count: None,
             segment_ends: None,
             session: WORKER_SESSION.clone(),
         }),

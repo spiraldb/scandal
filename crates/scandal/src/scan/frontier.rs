@@ -116,6 +116,8 @@ pub(crate) struct Selection {
 
 #[derive(Debug)]
 pub(crate) struct Visit {
+    /// Provisional capacity for this open. Never inherited by children.
+    pub opening: Option<LazyScoutPermit>,
     pub plan: Arc<Plan>,
     pub context: RegionContext,
     pub satisfaction: SatisfactionVec,
@@ -133,13 +135,30 @@ impl Visit {
             plan,
             context,
             satisfaction,
+            opening: None,
             selection: None,
             cache: None,
         }
     }
 
     fn needs_grant(&self) -> bool {
-        self.context.resources.file.is_none() && self.plan.requires_file_grant()
+        !self.admitted() && self.plan.requires_file_grant()
+    }
+
+    fn admitted(&self) -> bool {
+        self.opening.is_some() || self.context.resources.file.is_some()
+    }
+
+    /// A directory ends its own open. Only a self-contained operation
+    /// transfers a new reservation to its descendants. Either may be
+    /// nested inside an already admitted file.
+    pub(super) fn opened(&mut self, directory: bool) {
+        if let Some(grant) = self.opening.take()
+            && !directory
+        {
+            debug_assert!(self.context.resources.file.is_none());
+            self.context.resources.file = Some(grant);
+        }
     }
 
     pub(crate) fn rows(&self) -> Cow<'_, RowSet> {
@@ -169,6 +188,7 @@ impl Visit {
     }
 
     pub(crate) fn into_lease(self) -> (Lease, SatisfactionVec) {
+        debug_assert!(self.opening.is_none());
         let Selection { rows, opaque } = self.selection.unwrap_or_else(|| Selection {
             rows: RowSet::from_range(0..self.plan.row_count()),
             opaque: false,
@@ -323,7 +343,7 @@ impl Frontier {
     }
 
     pub(crate) fn retry_open(&self, mut work: Visit) {
-        work.context.resources.file = None;
+        work.opening = None;
         self.queue(work, RegionStep::RetryOpen, None);
     }
 
@@ -338,7 +358,7 @@ impl Frontier {
         }
         // A live grant must never wait behind a visit needing that grant.
         // When multiple grants exist, prefer completed opens to retries.
-        let admitted = work.context.resources.file.is_some();
+        let admitted = work.admitted();
         let selected =
             work.selection.is_some() && (self.lazy_scout_limit() == usize::MAX || !needs_grant);
         let entry = ReadyVisit {
@@ -377,7 +397,7 @@ impl Frontier {
                         .rev()
                         .take(PriorityOrder::WINDOW)
                         .take_while(|other| {
-                            other.work.context.resources.file.is_none()
+                            !other.work.admitted()
                                 && other
                                     .rank
                                     .as_ref()
@@ -459,7 +479,7 @@ impl Frontier {
         let permit = self.reserve(visit.needs_grant, false)?;
         let mut work = queue.pop_front()?.work;
         if let Some(grant) = permit {
-            work.context.resources.file = Some(grant);
+            work.opening = Some(grant);
         }
         Some((work, self.hold(&mut state)))
     }
@@ -725,6 +745,7 @@ mod tests {
                     },
                     satisfaction: Default::default(),
                     cache: None,
+                    opening: None,
                     selection: Some(Selection {
                         rows: RowSet::from_range(0..1),
                         opaque: false,

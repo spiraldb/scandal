@@ -377,7 +377,7 @@ impl Scan {
     /// Returns `true` if [`Self::cancel`] has been called.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.work.cancelled.load(Ordering::Acquire)
+        self.work.cancelled()
     }
 
     fn queued_delivery(&self) -> usize {

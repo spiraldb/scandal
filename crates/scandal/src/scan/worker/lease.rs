@@ -6,7 +6,7 @@ use crate::scan::planner::fields::FieldDemand;
 
 impl Worker {
     pub(super) fn prune_lease(&self, state: LeaseState) {
-        self.shared.output.mark_pruned(state.remaining_delivery());
+        self.shared.output.mark_pruned(state.lease.row_range());
     }
 
     pub(super) fn start_payload(

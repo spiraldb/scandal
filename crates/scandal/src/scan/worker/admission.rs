@@ -103,14 +103,14 @@ impl Worker {
             };
             self.advance_window(&claim.run);
             let task = self.open_metadata(Arc::clone(&claim.node), true);
-            let mut context = claim.run.child_context(claim.physical, claim.placement);
+            let context = claim.run.child_context(claim.physical, claim.placement);
             debug_assert!(context.resources.file.is_none());
-            context.resources.file = claim.grant;
-            let visit = Visit::whole(
+            let mut visit = Visit::whole(
                 Arc::new(Plan::Lazy(claim.node)),
                 claim.run.satisfaction.clone(),
                 context,
             );
+            visit.opening = claim.grant;
             self.poll_pending_node_slot(
                 PendingNode::Lazy {
                     task,
@@ -196,14 +196,11 @@ impl Worker {
         });
         let plan = child.materialize(query.as_deref())?;
         self.bind_placement(&mut context, selection.is_some(), &plan)?;
-        if let Some(grant) = permit
-            && plan.requires_file_grant()
-        {
-            debug_assert!(context.resources.file.is_none());
-            context.resources.file = Some(grant);
-        }
+        let opening = permit.filter(|_| plan.requires_file_grant());
+        debug_assert!(opening.is_none() || context.resources.file.is_none());
         self.advance_visit(
             Visit {
+                opening,
                 plan,
                 context,
                 satisfaction,

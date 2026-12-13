@@ -258,13 +258,9 @@ pub(crate) struct LeaseState {
     pub(crate) lease: Lease,
     pub(crate) aggregate_inputs: Option<Box<super::AggregateInputs>>,
     pub(crate) satisfaction: SatisfactionVec,
-    /// Only paged UNNEST can publish a prefix before the lease finishes.
-    /// Delivery order can be the reverse of physical parent order.
-    delivered_parents: u64,
     pub(crate) selection: SelectionState,
     pub(crate) evaluated_col_evidence: FxHashSet<(usize, FieldPath, u64)>,
     pub(crate) unnest_resume: Option<UnnestResume>,
-    pub(crate) pending_unnest_subpages: Vec<ArrayRef>,
     /// Tracks whether this lease has already been credited in `fused_single_rtt_morsels` or
     /// `late_mat_morsels` once it reached row-level filter I/O scheduling.
     pub(crate) late_mat_recorded: bool,
@@ -272,7 +268,7 @@ pub(crate) struct LeaseState {
     pub(crate) read_ahead: Option<ReadAhead>,
     pub(crate) wave1_fused_filters: bool,
     pub(crate) wave1_fused_payload: bool,
-    /// Optional Tier-2 result cache write metadata established at `start_lease` on a cache miss.
+    /// Optional Tier-2 result cache write metadata established at `start_payload` on a cache miss.
     pub(crate) pending_result_cache: Option<PendingResultCacheMeta>,
     /// Static conjunct ordinals already probed against Tier-1 (`PredicateBitmap`) on this lease.
     pub(crate) kv_probed_conjuncts: SmallVec<[usize; 4]>,
@@ -281,28 +277,14 @@ pub(crate) struct LeaseState {
 }
 
 impl LeaseState {
-    pub(crate) fn remaining_delivery(&self) -> std::ops::Range<u64> {
-        let rows = self.lease.row_range();
-        debug_assert!(self.delivered_parents <= rows.end - rows.start);
-        rows.start + self.delivered_parents..rows.end
-    }
-
-    pub(crate) fn commit_parents(&mut self, end: u64) {
-        let remaining = self.remaining_delivery();
-        debug_assert!(end > remaining.start && end < remaining.end);
-        self.delivered_parents = end - self.lease.row_range().start;
-    }
-
     #[must_use]
     pub(crate) fn new(lease: Lease, satisfaction: SatisfactionVec) -> Self {
         Self {
             lease,
             satisfaction,
-            delivered_parents: 0,
             selection: SelectionState::default(),
             evaluated_col_evidence: FxHashSet::default(),
             unnest_resume: None,
-            pending_unnest_subpages: Vec::new(),
             late_mat_recorded: false,
             read_ahead: None,
             wave1_fused_filters: false,

@@ -79,7 +79,7 @@ impl Worker {
         );
         let mut progressed = false;
         loop {
-            if *fuel == 0 || self.shared.cancelled.load(Ordering::Acquire) {
+            if *fuel == 0 || self.shared.cancelled() {
                 self.scheduling.stopped = Some(AdmissionStop::PublishReads);
                 break;
             }

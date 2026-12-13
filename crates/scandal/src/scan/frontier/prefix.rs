@@ -131,7 +131,7 @@ impl Frontier {
             if let PrefixWork::Ready(item) = &mut head.work
                 && let Some(grant) = permit.take()
             {
-                item.work.context.resources.file = Some(grant);
+                item.work.opening = Some(grant);
             }
             state.prefix.unclaimed -= 1;
             (head.work, permit, self.hold(&mut state))

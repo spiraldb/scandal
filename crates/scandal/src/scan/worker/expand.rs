@@ -207,7 +207,10 @@ impl Worker {
         if !pending_deletes && matches!(lazy.layout(), crate::plan::LazyLayout::Descriptor(_)) {
             // A descriptor can reject the region before a required open.
             // Speculation does not bind the query or commit a proof.
-            let speculative = whole && ahead && self.shared.output.order_buffer().is_none();
+            let speculative = whole
+                && ahead
+                && visit.context.resources.file.is_none()
+                && self.shared.output.order_buffer().is_none();
             if !speculative {
                 let query = self.planner.lazy_scan_query(
                     lazy.dtype(),
@@ -314,7 +317,7 @@ impl Worker {
                 .context
                 .placement
                 .check_discovery(&visit.plan, files)?;
-            visit.context.resources.file = None;
+            visit.opened(true);
             visit.plan = files.clone();
             self.bind_placement(&mut visit.context, visit.selection.is_some(), &visit.plan)?;
             self.shared.frontier.publish(visit, None);
