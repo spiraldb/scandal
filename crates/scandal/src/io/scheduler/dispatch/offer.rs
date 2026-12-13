@@ -14,7 +14,7 @@ use crate::io::types::{
     ByteRead, CoalesceConfig, MemoryPlacement, PhysicalRead, PhysicalReadId, Priority,
 };
 
-use super::super::demand::{Demand, DemandKey, EntryState, InFlightGroup};
+use super::super::demand::{Demand, DemandKey, EntryState, InFlightGroup, Members};
 use super::super::reservation::{ReadCharge, ReadReservation};
 use super::super::seeds::{Pass, Ticket};
 use super::super::{IoScheduler, ObjectShard};
@@ -91,7 +91,7 @@ pub(super) enum Admission {
 pub(super) struct ReadOffer {
     pub seed: Seed,
     read: ByteRead,
-    members: Vec<DemandKey>,
+    members: Members,
     needs_speculative_credit: bool,
 }
 
@@ -129,7 +129,7 @@ impl ReadOffer {
         demand.seeds.remove((priority, sequence));
 
         let (read, members) = match read {
-            ByteRead::Suffix { .. } => (read, vec![key]),
+            ByteRead::Suffix { .. } => (read, smallvec::smallvec![key]),
             ByteRead::Range { offset, len, .. } => {
                 let config = coalesce.filter(|_| demand.can_coalesce(key)).map(|mut c| {
                     // Only the first indispensable request can exceed a byte
@@ -163,7 +163,10 @@ impl ReadOffer {
                             !physical.preserves_alignment(key.0) || demand.entries[key].has_retry()
                         }))
                 {
-                    (read.with_alignment(alignment), vec![members[0]])
+                    (
+                        read.with_alignment(alignment),
+                        smallvec::smallvec![members[0]],
+                    )
                 } else {
                     (physical, members)
                 }

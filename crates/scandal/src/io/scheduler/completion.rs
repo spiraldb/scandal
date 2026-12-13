@@ -316,7 +316,7 @@ impl IoScheduler {
                 cache.publish_slab(self, &mut demand, &mut superseded);
             }
 
-            self.reconcile(&shard, sub_idx, &demand);
+            self.reconcile(&shard, sub_idx, &mut demand);
         }
         // No provisional cache grant may compete with required fan-out.
         drop(retention);
@@ -375,7 +375,7 @@ impl IoScheduler {
                     settlement.orphaned |= lost_consumers;
                     settlement.driver_changed |= changed;
                 }
-                self.reconcile(&shard, index, &demand);
+                self.reconcile(&shard, index, &mut demand);
                 settlement.driver_changed |=
                     self.withdraw_slabs(&mut demand, scope_id, None, &mut settlement.deferred);
             }

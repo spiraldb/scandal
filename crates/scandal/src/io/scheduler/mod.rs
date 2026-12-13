@@ -549,7 +549,7 @@ impl IoScheduler {
                     retired.insert(PhysicalReadId::pack(id, seq), group.reservation);
                 }
             }
-            self.reconcile(&shard, sub_idx, &demand);
+            self.reconcile(&shard, sub_idx, &mut demand);
             drop(demand);
             // Cached permits can wake a host that reenters complete(). Settle
             // them only after the ID handoff and outside every demand lock.

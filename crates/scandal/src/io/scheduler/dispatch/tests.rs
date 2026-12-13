@@ -16,6 +16,7 @@ use crate::io::{ReadBatchBuilder, ReadBatchStep};
 use std::sync::atomic::Ordering;
 
 mod isolation;
+mod membership;
 mod pressure;
 mod rounds;
 mod subscribers;
