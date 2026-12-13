@@ -157,8 +157,7 @@ impl ReadOffer {
                 });
                 let (physical, members) =
                     demand.plan_coalesced_range(placement, offset, len, alignment, config, session);
-                if placement.is_host()
-                    && scheduler.budget().is_some_and(|b| b.accountant().is_some())
+                if scheduler.requires_in_place(placement)
                     && members
                         .iter()
                         .any(|(r, _)| !physical.preserves_alignment(*r))

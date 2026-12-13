@@ -404,7 +404,7 @@ impl IoScheduler {
                 // releasing the shard lock.
                 let res = res.and_then(|(buffer, alignment, range)| match range {
                     Some(range) => self.delivery_slice(&buffer, range, alignment, true),
-                    None => self.aligned_handle(&buffer, alignment, None),
+                    None => self.aligned_handle(&buffer, alignment),
                 });
                 settlement.queue(session_id, sink, res);
             }

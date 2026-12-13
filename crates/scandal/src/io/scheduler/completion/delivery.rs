@@ -4,20 +4,21 @@
 use std::sync::Arc;
 
 use smallvec::SmallVec;
-use vortex_error::SharedVortexResult;
+use vortex_error::{SharedVortexResult, vortex_err};
 
 use super::super::Settlement;
 use crate::io::session::CompletionSink;
 use crate::io::types::{ByteRead, Priority, ReadResult};
 use crate::sync::Callbacks;
 
-use super::super::demand::{DemandEntry, DemandKey, EntryState, FetchWaiter};
+use super::super::demand::{Demand, DemandEntry, DemandKey, EntryState, FetchWaiter};
 use super::{IoScheduler, SliceUse};
 
 type Waiters = SmallVec<[FetchWaiter; 2]>;
 
 pub(super) struct Deliveries {
     hard_limit: bool,
+    settlement: Settlement,
     members: SmallVec<[(ByteRead, SliceUse, Waiters); 2]>,
 }
 
@@ -25,7 +26,55 @@ impl Deliveries {
     pub(super) fn new(scheduler: &IoScheduler) -> Self {
         Self {
             hard_limit: scheduler.budget().is_some_and(|b| b.accountant().is_some()),
+            settlement: Settlement::default(),
             members: SmallVec::new(),
+        }
+    }
+
+    /// Only a new requirement can justify another transfer. A driver
+    /// violating the issued alignment receives a terminal delivery error.
+    pub(super) fn needs_aligned_read(
+        demand: &Demand,
+        physical: ByteRead,
+        members: &[DemandKey],
+        read: &ReadResult,
+    ) -> bool {
+        let ByteRead::Range { offset: start, .. } = physical else {
+            return false;
+        };
+        let host = read.bytes.as_host();
+        if host.len() != physical.len() || !physical.alignment().is_ptr_aligned(host.as_ptr()) {
+            return false;
+        }
+        members.iter().any(|key| {
+            let Some(entry) = demand.entries.get(key) else {
+                return false;
+            };
+            let ByteRead::Range { offset, len, .. } = key.0 else {
+                return false;
+            };
+            let Some(alignment) = entry.required_alignment() else {
+                return false;
+            };
+            if len == 0 || physical.preserves_alignment(key.0.with_alignment(alignment)) {
+                return false;
+            }
+            // Weakly labelled bytes may already satisfy the new request.
+            // An uncovered member belongs to the short-read error path.
+            offset
+                .checked_sub(start)
+                .and_then(|at| usize::try_from(at).ok())
+                .and_then(|at| host.as_slice().get(at..))
+                .is_some_and(|bytes| !alignment.is_ptr_aligned(bytes.as_ptr()))
+        })
+    }
+
+    pub(super) fn decline(&mut self, waiters: Waiters) {
+        if !waiters.is_empty() {
+            self.settlement.reject(
+                waiters,
+                Arc::new(vortex_err!("speculative read superseded")),
+            );
         }
     }
 
@@ -55,14 +104,6 @@ impl Deliveries {
         if covered || key.0 == physical {
             let compatible = |fetch: &FetchWaiter| {
                 if key.1.is_host() {
-                    // An unusable speculative input cannot require
-                    // the consumer to pay for two simultaneous buffers.
-                    if speculative
-                        && self.hard_limit
-                        && !physical.preserves_alignment(key.0.with_alignment(fetch.alignment))
-                    {
-                        return false;
-                    }
                     // A retry joining an older slab must not pin more
                     // than its own key. Ordinary subscribers can use it.
                     physical.len() <= key.0.len()
@@ -91,8 +132,8 @@ impl Deliveries {
     }
 
     pub(super) fn push(&mut self, read: ByteRead, entry: &DemandEntry, fetches: Waiters) {
-        // A cache grant is independently reclaimable. Deliver from the
-        // transfer so a later required copy can evict any optional member.
+        // Keep optional grants revocable under a hard limit. An exported
+        // alias can outlive both the subscriber and the cache index.
         let usage = if !self.hard_limit
             && let EntryState::Held { buffer, .. } = &entry.state
         {
@@ -112,7 +153,7 @@ impl Deliveries {
         len: usize,
         result: SharedVortexResult<ReadResult>,
     ) -> Settlement {
-        let mut settlement = Settlement::default();
+        let mut settlement = self.settlement;
         for (read, usage, waiters) in self.members {
             let member = match &result {
                 Err(err) => Err(Arc::clone(err)),
@@ -132,7 +173,7 @@ impl Deliveries {
             {
                 Some((
                     sponsor.alignment,
-                    scheduler.aligned_handle(buffer, sponsor.alignment, sponsor.priority),
+                    scheduler.aligned_handle(buffer, sponsor.alignment),
                 ))
             } else {
                 None
@@ -147,7 +188,7 @@ impl Deliveries {
                         Some((alignment, upgraded)) if *alignment >= fetch.alignment => {
                             upgraded.clone()
                         }
-                        _ => scheduler.aligned_handle(buf, fetch.alignment, fetch.priority),
+                        _ => scheduler.aligned_handle(buf, fetch.alignment),
                     },
                 };
                 settlement.push(fetch, delivery);

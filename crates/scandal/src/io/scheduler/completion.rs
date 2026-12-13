@@ -243,6 +243,18 @@ impl IoScheduler {
                 return;
             }
 
+            // Recheck the complete set after unlocked cache admission.
+            // Publishing even a compatible sibling can pin the full slab
+            // while the same batch waits for a stronger late subscriber.
+            let retry = publication.is_some()
+                && result.as_ref().is_ok_and(|read| {
+                    Deliveries::needs_aligned_read(
+                        &demand,
+                        group.physical_read,
+                        &group.members,
+                        read,
+                    )
+                });
             for (index, key) in group.members.into_iter().enumerate() {
                 let Some(mut entry) = demand.entries.remove(&key) else {
                     continue;
@@ -251,19 +263,30 @@ impl IoScheduler {
                 // Keep the original sinks and acquire fresh credit through
                 // ordinary dispatch. Without a range index entry this seed
                 // must run alone, so its next result is terminal.
-                if !conflict
+                let reopen = if retry {
+                    let Some(priority) = entry.live_priority().filter(|p| *p != Priority::Prefetch)
+                    else {
+                        deliveries.decline(entry.fetches);
+                        continue;
+                    };
+                    Some(priority)
+                } else if !conflict
                     && (group.speculative_span
                         || (publication.is_some()
                             && group.physical_read.len() > key.0.len()
                             && self.budget().is_some_and(|b| b.accountant().is_some())))
-                    && let Some(priority) = deliveries.isolate_required(
+                {
+                    deliveries.isolate_required(
                         group.physical_read,
                         group.speculative_span,
                         result.is_ok().then_some(len),
                         key,
                         &mut entry,
                     )
-                {
+                } else {
+                    None
+                };
+                if let Some(priority) = reopen {
                     let previous = entry.reopen(Some(demand.seeds.insert(key, priority)));
                     debug_assert!(matches!(previous, EntryState::InFlight));
                     demand.entries.insert(key, entry);
@@ -294,7 +317,7 @@ impl IoScheduler {
                     demand.entries.insert(key, entry);
                 }
             }
-            if let Some(cache) = &mut retention {
+            if !retry && let Some(cache) = &mut retention {
                 cache.publish_slab(self, &mut demand, &mut superseded);
             }
 
@@ -363,24 +386,25 @@ impl IoScheduler {
         }
     }
 
-    /// Only an outstanding required fetch may displace other consumers'
-    /// optional data. Cached hits and speculative joins use spare credit.
+    /// Required metered reads are admitted for their final alignment.
+    /// A compatible pointer needs only a stronger view, never a new grant.
     pub(super) fn aligned_handle(
         &self,
         buffer: &BufferHandle,
         alignment: Alignment,
-        priority: Option<Priority>,
     ) -> SharedVortexResult<BufferHandle> {
         if let Some(host) = buffer.as_host_opt() {
             if host.alignment() >= alignment {
                 return Ok(buffer.clone());
             }
-            if priority.is_some_and(|p| p != Priority::Prefetch)
-                && let Some(budget) = self.budget().filter(|b| b.reserves_host_io())
-            {
-                let permit = budget.reserve_copy(host.len()).map_err(Arc::new)?;
-                return Ok(BufferHandle::new_host(permit.attach(
-                    ByteBuffer::copy_from_aligned(host.as_slice(), alignment),
+            if alignment.is_ptr_aligned(host.as_ptr()) {
+                return Ok(BufferHandle::new_host(
+                    host.clone().ensure_aligned(alignment),
+                ));
+            }
+            if self.budget().is_some_and(|b| b.accountant().is_some()) {
+                return Err(Arc::new(vortex_err!(
+                    "host read does not satisfy requested alignment"
                 )));
             }
             return self.delivery_slice(buffer, 0..host.len(), alignment, false);

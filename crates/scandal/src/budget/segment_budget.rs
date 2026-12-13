@@ -749,21 +749,6 @@ impl SegmentBudget {
         Ok(self.permit(bytes, placement))
     }
 
-    /// A required realignment cannot wait on the allocation it is copying.
-    /// Hold both grants simultaneously and surface a hard refusal.
-    pub(crate) fn reserve_copy(&self, bytes: usize) -> VortexResult<CachedPermit> {
-        let _callbacks = self.accountant().map(|_| Callbacks::enter());
-        match self.reserve_required(bytes, MemoryPlacement::Host, Claim::Copy) {
-            Ok(true) => Ok(CachedPermit {
-                inner: Arc::clone(&self.inner),
-                bytes,
-                placement: MemoryPlacement::Host,
-            }),
-            Ok(false) => Err(vortex_err!("copy reservation overflow")),
-            Err(denied) => Err(denied.error),
-        }
-    }
-
     /// Account external `cached_bytes` retained outside `SegmentCache` (e.g., `IoScheduler` `EntryState::Held`),
     /// returning `Some(CachedPermit)` if within budget or `None` if full.
     pub fn try_reserve_cached_external(&self, bytes: usize) -> Option<CachedPermit> {

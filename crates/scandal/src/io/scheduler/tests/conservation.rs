@@ -317,7 +317,7 @@ fn failed_fanout_discards_dead_aliases_before_waking_another_driver() {
 }
 
 #[test]
-fn late_subscribers_share_one_upgrade_and_cannot_reject_the_original() {
+fn late_subscribers_share_one_funded_read_without_evicting_a_neighbor() {
     for limit in [64, 128] {
         let ledger = Ledger::new(limit);
         let budget = SegmentBudget::new(256).with_accountant(ledger.clone());
@@ -353,27 +353,75 @@ fn late_subscribers_share_one_upgrade_and_cannot_reject_the_original() {
                 .into_bytes()
                 .slice(1..65),
         );
-        let original = raw.as_ptr();
         ack.complete(Ok(ReadResult::new(BufferHandle::new_host(raw), None)));
-        let ReadBatchStep::Ready(Ok(plain)) = initial.poll() else {
-            panic!("original delivery lost")
-        };
-        assert_eq!(plain[0].as_host().as_ptr(), original);
-        assert_eq!(io.admission().retained_bytes, 0);
+        assert!(matches!(initial.poll(), ReadBatchStep::Blocked(_)));
+        assert_eq!(ledger.charged(), limit - 64);
+        let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+        assert_eq!(read.read.alignment(), Alignment::new(16));
+        let aligned = ByteBuffer::copy_from_aligned([3; 64], read.read.alignment());
+        let original = aligned.as_ptr();
+        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(aligned), None)));
+        assert_eq!(io.admission().retained_bytes, limit - 64);
         assert_eq!(ledger.charged(), limit);
-        let [a, b] = late.map(|batch| batch.poll());
-        if limit == 128 {
-            let (ReadBatchStep::Ready(Ok(x)), ReadBatchStep::Ready(Ok(y))) = (a, b) else {
-                panic!("missing alignment upgrade")
+        for batch in std::iter::once(initial).chain(late) {
+            let ReadBatchStep::Ready(Ok(output)) = batch.poll() else {
+                panic!("missing compatible delivery")
             };
-            assert_eq!(x[0].as_host().as_ptr(), y[0].as_host().as_ptr());
-            assert!(y[0].is_aligned_to(Alignment::new(16)));
-        } else {
-            assert!(matches!(a, ReadBatchStep::Ready(Err(_))));
-            assert!(matches!(b, ReadBatchStep::Ready(Err(_))));
+            assert_eq!(output[0].as_host().as_ptr(), original);
+            assert!(output[0].is_aligned_to(Alignment::new(16)));
         }
-        drop(plain);
+        drop(scope);
         assert_eq!(ledger.charged(), 0);
+    }
+}
+
+#[test]
+fn alignment_reissue_needs_a_live_join_and_an_honored_physical_contract() {
+    for (late, withdrawn, compatible) in [
+        (true, true, false),
+        (true, false, true),
+        (false, false, false),
+    ] {
+        let ledger = Ledger::new(8);
+        let io = Arc::new(IoScheduler::new(
+            IoLimits::unlimited(),
+            Some(SegmentBudget::new(8).with_accountant(ledger.clone())),
+        ));
+        let scope = io.scope();
+        let object = io.register(ObjectSpec::nvme("alignment", Some(8)));
+        let align = Alignment::new(16);
+        let request = |strong| {
+            let mut b = ReadBatchBuilder::default();
+            b.add_fetch(ReadTarget::new(
+                object,
+                ByteRead::range_aligned(0, 8, if strong { align } else { Alignment::new(1) }),
+            ));
+            scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+        };
+        let original = request(!late);
+        let (_, ack) = io.issue_reads(None, 1).next().unwrap();
+        let mut join = late.then(|| request(true));
+        if withdrawn {
+            drop(join.take());
+        }
+        let start = usize::from(!compatible);
+        let raw = ByteBuffer::copy_from_aligned([3; 9], align).slice_unaligned(start..start + 8);
+        let address = raw.as_ptr();
+        ack.complete(Ok(ReadResult::new(BufferHandle::new_host(raw), None)));
+        if let Some(join) = join {
+            let ReadBatchStep::Ready(Ok(out)) = join.poll() else {
+                panic!("lost compatible join")
+            };
+            assert_eq!(out[0].as_host().as_ptr(), address);
+            assert!(out[0].is_aligned_to(align));
+        }
+        if late {
+            assert!(matches!(original.poll(), ReadBatchStep::Ready(Ok(_))));
+        } else {
+            assert!(matches!(original.poll(), ReadBatchStep::Ready(Err(_))));
+        }
+        assert_eq!(ledger.charged(), 0);
+        assert!(!io.has_pending_io());
     }
 }
 

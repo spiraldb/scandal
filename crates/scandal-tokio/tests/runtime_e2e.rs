@@ -1420,6 +1420,77 @@ mod runtime_suite {
     }
 
     #[test]
+    fn a_late_join_never_needs_copy_credit_while_another_block_is_expanded() {
+        block_on_rt(async {
+            for (cache, cancel) in [(false, false), (true, false), (true, true)] {
+                let accountant = StrictHostAccountant::new(17);
+                let builder = ScanRuntime::builder()
+                    .with_memory_budget_bytes(32)
+                    .with_accountant(accountant.clone())
+                    .with_io_limits(IoLimits::new(16, 2));
+                let rt = if cache {
+                    builder.with_block_cache_tiered(32, 32, 8)
+                } else {
+                    builder
+                }
+                .build();
+                let io = rt.scheduler();
+                let gate = Arc::new(Gate {
+                    driver: YieldingAsyncDriver::new(0),
+                    resume: Notify::new(),
+                });
+                let block =
+                    rt.register_custom_object(ObjectSpec::nvme("block", Some(8)), gate.clone());
+                gate.driver.insert(block, Bytes::from_static(b"abcdefgh"));
+                let file = io.register(ObjectSpec::nvme("join", Some(8)));
+                let scope = io.scope();
+                let fetch = |id, read| {
+                    let mut b = ReadBatchBuilder::default();
+                    b.add_fetch(ReadTarget::new(id, read));
+                    scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+                };
+                let original = fetch(file, ByteRead::range(0, 8));
+                let (_, weak) = io.issue_reads(None, 1).next().unwrap();
+                let neighbor = fetch(block, ByteRead::range(1, 1));
+                let (request, ack) = io.issue_reads(None, 1).next().unwrap();
+                let mut task = rt
+                    .io_router()
+                    .execute_read_with_scheduler(request, Some(io));
+                assert!(futures::poll!(&mut task).is_pending());
+                assert_eq!(accountant.reserved_bytes(), if cache { 17 } else { 9 });
+                let align = Alignment::new(16);
+                let late = fetch(file, ByteRead::range_aligned(0, 8, align));
+                let raw = ByteBuffer::copy_from_aligned([7; 9], align).slice_unaligned(1..);
+                weak.complete(Ok(ReadResult::new(BufferHandle::new_host(raw), None)));
+                assert!(!original.is_ready() && !late.is_ready());
+                let (read, retry) = io.issue_reads(None, 1).next().unwrap();
+                assert_eq!(read.read.alignment(), align);
+                let bytes = ByteBuffer::copy_from_aligned([7; 8], align);
+                retry.complete(Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
+                for b in [original, late] {
+                    let ReadBatchStep::Ready(Ok(out)) = b.poll() else {
+                        panic!("missing funded join")
+                    };
+                    assert!(out[0].is_aligned_to(align));
+                    assert_eq!(out[0].as_host().as_slice(), &[7; 8]);
+                }
+                if cancel {
+                    drop(task);
+                    drop(ack);
+                    assert!(matches!(neighbor.poll(), ReadBatchStep::Ready(Err(_))));
+                } else {
+                    gate.resume.notify_one();
+                    ack.complete(task.await);
+                    assert!(matches!(neighbor.poll(), ReadBatchStep::Ready(Ok(_))));
+                }
+                let _ = rt.clear_caches();
+                assert_eq!(accountant.reserved_bytes(), 0);
+                assert!(!io.has_pending_io());
+            }
+        })
+    }
+
+    #[test]
     fn block_expansion_charges_one_slot_and_only_the_live_extents() -> VortexResult<()> {
         block_on_rt(async {
             for (limit, window, cancel, expanded) in [

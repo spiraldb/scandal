@@ -210,10 +210,10 @@ fn optional_alignment_cannot_displace_another_schedulers_cache() {
 }
 
 #[test]
-fn optional_copies_cannot_spend_a_sibling_members_required_credit() {
+fn late_alignment_reopens_all_siblings_before_a_direct_batch_can_pin_the_slab() {
     for (same_member, reverse) in [(false, false), (false, true), (true, false)] {
         let len = if same_member { 8 } else { 16 };
-        let ledger = Ledger::new(len + 8);
+        let ledger = Ledger::new(len);
         let budget = SegmentBudget::new(32).with_accountant(ledger.clone());
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
         let owner = io.scope();
@@ -249,8 +249,22 @@ fn optional_copies_cannot_spend_a_sibling_members_required_credit() {
         let required = owner.submit_batch(&mut owner.session(), required, Priority::Demand);
         let host = ByteBuffer::copy_from_aligned(vec![3; len + 1], align).slice_unaligned(1..);
         ack.complete(Ok(ReadResult::new(BufferHandle::new_host(host), None)));
+        assert_eq!(ledger.charged(), 0);
+        assert!(!wave.is_ready());
+        let reads = io.issue_reads(None, 2);
+        assert_eq!(reads.len(), len / 8);
+        for (read, ack) in reads {
+            assert_eq!(read.read.len(), 8);
+            let bytes = if read.read == last.read {
+                assert_eq!(read.read.alignment(), align);
+                ByteBuffer::copy_from_aligned([3; 8], align)
+            } else {
+                ByteBuffer::copy_from_aligned([3; 9], align).slice_unaligned(1..)
+            };
+            ack.complete(Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
+        }
         let ReadBatchStep::Ready(Ok(out)) = required.poll() else {
-            panic!("required copy lost to optional listener")
+            panic!("required read lost to optional listener")
         };
         assert!(out[0].is_aligned_to(align));
         assert!(matches!(wave.poll(), ReadBatchStep::Ready(Ok(_))));

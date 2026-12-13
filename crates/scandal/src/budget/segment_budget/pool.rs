@@ -18,8 +18,6 @@ pub(super) enum Claim {
     Demand,
     Prefetch,
     Cache,
-    /// A required alignment copy is already on the delivery path.
-    Copy,
     /// Allow one transfer past the soft limit when no transfer owns bytes.
     Progress,
     /// Explicit force or the registered global pioneer.
@@ -97,7 +95,7 @@ impl Pool {
     fn limit(&self, claim: Claim, bytes: usize) -> usize {
         match claim {
             Claim::Prefetch => self.prefetch_ceiling(),
-            Claim::Pioneer | Claim::Copy => usize::MAX,
+            Claim::Pioneer => usize::MAX,
             Claim::Progress => self.capacity().max(self.cached().saturating_add(bytes)),
             Claim::Demand | Claim::Cache => self.capacity(),
         }
@@ -127,8 +125,8 @@ impl Pool {
             return Ok(false);
         }
         let Some(host) = accountant else {
-            let _guard = matches!(claim, Claim::Cache | Claim::Copy | Claim::Progress)
-                .then(|| self.balance.lock());
+            let _guard =
+                matches!(claim, Claim::Cache | Claim::Progress).then(|| self.balance.lock());
             let cap = self.limit(claim, bytes);
             let granted = self
                 .total
@@ -136,7 +134,7 @@ impl Pool {
                     used.checked_add(bytes).filter(|&next| next <= cap)
                 })
                 .is_ok();
-            if granted && matches!(claim, Claim::Cache | Claim::Copy) {
+            if granted && claim == Claim::Cache {
                 self.cached.fetch_add(bytes, Ordering::Release);
             }
             return Ok(granted);
@@ -248,7 +246,7 @@ impl Pool {
     /// Accounted mutations always hold the spare-credit lock.
     fn commit(&self, next: usize, bytes: usize, claim: Claim) {
         self.total.store(next, Ordering::Release);
-        if matches!(claim, Claim::Cache | Claim::Copy) {
+        if claim == Claim::Cache {
             self.cached.fetch_add(bytes, Ordering::Release);
         }
     }

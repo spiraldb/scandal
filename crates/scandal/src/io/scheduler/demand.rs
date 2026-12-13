@@ -150,14 +150,18 @@ pub(super) struct DemandEntry {
 }
 
 impl DemandEntry {
-    /// The range index describes membership only. Price a transfer using
-    /// live sponsors. A speculative join cannot expand a required span.
-    pub(super) fn alignment(&self) -> Alignment {
+    pub(super) fn required_alignment(&self) -> Option<Alignment> {
         self.fetches
             .iter()
             .filter(|f| f.priority.is_some_and(|p| p != Priority::Prefetch))
             .map(|f| f.alignment)
             .max()
+    }
+
+    /// The range index describes membership only. Price a transfer using
+    /// live sponsors. A speculative join cannot expand a required span.
+    pub(super) fn alignment(&self) -> Alignment {
+        self.required_alignment()
             .or_else(|| {
                 self.fetches
                     .iter()
@@ -299,6 +303,10 @@ pub(super) struct CoalescedSlab {
 }
 
 impl IoScheduler {
+    pub(super) fn requires_in_place(&self, placement: MemoryPlacement) -> bool {
+        !placement.is_host() || self.budget().is_some_and(|b| b.reserves_host_io())
+    }
+
     /// A metered host can always choose a correctly aligned transfer over
     /// holding an optional allocation while trying to fund a second copy.
     /// Devices cannot rely on the core to copy the cached bytes.
@@ -308,7 +316,7 @@ impl IoScheduler {
         alignment: Alignment,
         start: usize,
     ) -> bool {
-        (placement.is_host() && self.budget().is_none_or(|b| !b.reserves_host_io()))
+        !self.requires_in_place(placement)
             || (alignment >= read.alignment()
                 && start.is_multiple_of(usize::from(read.alignment())))
     }
@@ -543,15 +551,6 @@ impl Demand {
 
         let phys_len = u32::try_from(end - start).unwrap_or(u32::MAX);
         let physical = ByteRead::range_aligned(start, phys_len, max_align);
-        if !seed_placement.is_host()
-            && members.len() > 1
-            && members
-                .iter()
-                .any(|(read, _)| !physical.preserves_alignment(*read))
-        {
-            members.truncate(1);
-            return (members[0].0, members);
-        }
         (physical, members)
     }
 
