@@ -70,9 +70,28 @@ jobs:
           unzip -q "$RUNNER_TEMP/duckdb.zip" -d "$RUNNER_TEMP/duckdb"
           echo "DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
       - name: Tests (all features)
+        timeout-minutes: 25
+        env:
+          SCANDAL_CASE_DIR: ${{ runner.temp }}/execution/all
         run: cargo nextest run --profile ci --cargo-profile ci --locked --workspace --all-features
       - name: Tests (scandal, no default features)
+        timeout-minutes: 10
+        env:
+          SCANDAL_CASE_DIR: ${{ runner.temp }}/execution/minimal
         run: cargo nextest run --profile ci --cargo-profile ci --locked -p scandal --no-default-features
+      - name: Verify saved cases in fresh processes
+        timeout-minutes: 10
+        env:
+          SCANDAL_CASE_DIR: ${{ runner.temp }}/execution
+        run: scripts/scan-campaign.sh controls
+      - name: Preserve execution records
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: execution-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/execution
+          retention-days: 14
+          if-no-files-found: warn
       # nextest does not run doctests.
       - name: Doctests
         run: cargo test --profile ci --locked --workspace --all-features --doc

@@ -539,7 +539,7 @@ fn positive_probe_reprices_and_races_only_the_remaining_key() -> VortexResult<()
 /// still has published requests. Keep the scan and its scope alive.
 #[test]
 fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
-    for dispatched in [false, true] {
+    for (dispatched, shared) in [(false, false), (false, true), (true, false), (true, true)] {
         let io = Arc::new(IoScheduler::default());
         let target = |name| {
             ReadTarget::new(
@@ -553,10 +553,12 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
         );
         let filter = and(gt(col("x"), lit(0_u64)), gt(col("y"), lit(0_u64))).bind(&dtype)?;
         let bp = Blueprint::project_all(&dtype, Some(filter));
-        let keys = ["left-index", "right-index"].map(|name| {
+        let indexes = ["left-index", "right-index"].map(target);
+        let keys = std::array::from_fn(|i| {
+            let payload = target(["left-page", "right-page"][i]);
             Arc::new(Plan::Indexed {
-                data: Arc::new(Plan::Leaf(Arc::new(DataPage(target("payload"))))),
-                evidence: Arc::new(PositiveIndex(target(name))),
+                data: Arc::new(Plan::Leaf(Arc::new(DataPage(payload)))),
+                evidence: Arc::new(PositiveIndex(indexes[i])),
             })
         });
         let plan = Arc::new(Plan::Struct {
@@ -578,18 +580,47 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
         let mut worker = scan.worker();
         assert!(matches!(worker.poll()?, Step::Blocked(_)));
         let mut reads = Vec::new();
+        assert_eq!(io.admission().queued_reads, 2);
         let n = if dispatched { 2 } else { 1 };
         assert_eq!(io.take_reads(n, &mut reads), n);
+        // Either index may win. Attach to the other one before the
+        // rejecting completion can revoke the worker's demand.
+        let winner = reads.remove(0);
+        let index = indexes
+            .iter()
+            .position(|t| t.object == winner.object)
+            .expect("index");
+        let sibling = indexes[1 - index];
+        let scope = io.scope();
+        let mut peer = scope.session();
+        let subscription = shared.then(|| {
+            let id = peer.submit(sibling, IoIntent::Fetch(Priority::Demand));
+            scope.flush(&mut peer);
+            id
+        });
         drop(worker);
         let mut worker = scan.worker();
-        respond(&io, reads.remove(0), 0);
+        respond(&io, winner, 0);
         assert!(matches!(worker.poll()?, Step::Done));
-        assert_eq!(io.take_reads(2, &mut Vec::new()), 0);
+        assert_eq!(
+            io.take_reads(2, &mut reads),
+            usize::from(shared && !dispatched)
+        );
+        assert_eq!(reads.len(), usize::from(shared || dispatched));
         if let Some(read) = reads.pop() {
-            assert!(io.retire_if_unused(read.id));
+            assert_eq!((read.object, read.read), (sibling.object, sibling.read));
+            assert_eq!(io.retire_if_unused(read.id), !shared);
             assert_eq!(io.in_flight_bytes(), 1);
             respond(&io, read, 1);
         }
+        if let Some(id) = subscription {
+            let mut done = Vec::new();
+            assert_eq!(peer.poll_completions(&mut done), 1);
+            assert_eq!(done[0].request_id, id);
+            let bytes = done[0].result.as_ref().expect("surviving subscriber");
+            assert_eq!(bytes.as_host().as_slice(), &[1]);
+        }
+        assert_eq!(io.take_reads(2, &mut reads), 0);
         assert_eq!(io.in_flight_bytes(), 0);
     }
     Ok(())

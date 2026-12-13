@@ -1,5 +1,10 @@
 //! Ordered discovery must leave a path to the earliest outstanding row.
+use std::sync::atomic::AtomicBool;
+use std::task::{Wake, Waker};
+
 use super::*;
+use crate::scan::Worker;
+use crate::sync::Waiter;
 
 fn groups(scheduler: &IoScheduler, i: usize) -> Arc<Plan> {
     let dtype = DType::Struct(
@@ -10,11 +15,15 @@ fn groups(scheduler: &IoScheduler, i: usize) -> Arc<Plan> {
         Nullability::NonNullable,
     );
     let object = scheduler.register(ObjectSpec::nvme(format!("mem://groups/{i}"), Some(16)));
-    Arc::new(Plan::Lazy(Arc::new(SelectedGroups(IoBlockingLazy {
-        split: true,
-        object,
-        dtype,
-    }))))
+    let base = 2 * i as i64;
+    Arc::new(Plan::Lazy(Arc::new(SelectedGroups(
+        IoBlockingLazy {
+            split: true,
+            object,
+            dtype,
+        },
+        [base, base + 1],
+    ))))
 }
 
 fn complete(scheduler: &IoScheduler, read: PhysicalRead) {
@@ -27,12 +36,45 @@ fn complete(scheduler: &IoScheduler, read: PhysicalRead) {
     );
 }
 
-fn drain(scan: &Scan, worker: &mut crate::scan::Worker) -> VortexResult<Vec<i64>> {
+#[derive(Default)]
+struct Notice(AtomicBool);
+
+impl Wake for Notice {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+// A new registration per park keeps a previous turn's wake from allowing a repoll.
+fn resume_after(wait: Waiter, event: impl FnOnce()) {
+    let notice = Arc::new(Notice::default());
+    let parked = wait.register_scoped(Waker::from(notice.clone()));
+    event();
+    assert!(
+        parked.is_none() || notice.0.load(Ordering::Acquire),
+        "no wake after servicing outstanding work: {wait:?}"
+    );
+}
+
+fn service_reads(scan: &Scan) {
+    let mut reads = Vec::new();
+    scan.scheduler().take_reads(16, &mut reads);
+    for read in reads {
+        complete(scan.scheduler(), read);
+    }
+}
+
+fn drain(scan: &Scan, mut worker: Worker, retire_at: Option<usize>) -> VortexResult<Vec<i64>> {
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     let mut actual = Vec::new();
     for _ in 0..100 {
         match worker.step()? {
             Progress::Batch(batch) => {
+                if Some(actual.len() + batch.len()) == retire_at {
+                    // The host owns this committed batch even after the winner retires.
+                    drop(worker);
+                    worker = scan.worker();
+                }
                 let fields = batch.execute::<StructArray>(&mut ctx)?;
                 let x = fields
                     .unmasked_field(0)
@@ -41,17 +83,19 @@ fn drain(scan: &Scan, worker: &mut crate::scan::Worker) -> VortexResult<Vec<i64>
                 actual.extend_from_slice(x.as_slice::<i64>());
             }
             Progress::Done => {
+                drop(worker);
+                assert!(scan.is_drained()?);
                 assert_eq!(scan.admission().active_file_count, 0);
                 assert_eq!(scan.admission().scheduler.submitted_bytes, 0);
                 return Ok(actual);
             }
-            Progress::Blocked(_) | Progress::Yield => {}
+            Progress::Blocked(wait) => {
+                resume_after(wait, || service_reads(scan));
+                continue;
+            }
+            Progress::Yield => {}
         }
-        let mut reads = Vec::new();
-        scan.scheduler().take_reads(16, &mut reads);
-        for read in reads {
-            complete(scan.scheduler(), read);
-        }
+        service_reads(scan);
     }
     panic!("no path to the next row")
 }
@@ -59,45 +103,96 @@ fn drain(scan: &Scan, worker: &mut crate::scan::Worker) -> VortexResult<Vec<i64>
 #[test]
 fn retiring_the_first_reader_with_a_full_reorder_buffer() -> VortexResult<()> {
     for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let children: Vec<_> = (0..8).map(|i| groups(&scheduler, i)).collect();
-        let input = Plan::from_partitions(children[0].dtype().clone(), children);
-        let scan =
-            Scan::builder_with_scheduler(input.clone(), request(&input), scheduler.clone(), mode)?
-                .with_options(ScanOptions::new().with_max_concurrent_lazy_scouts(1))
-                .start();
-        let mut owner = scan.worker();
-        let mut peer = scan.worker();
-        let buffer = owner.shared.output.order_buffer().unwrap().clone();
-        buffer.set_reorder_ceiling_bytes(1);
-        let mut reads = Vec::new();
-        assert!(matches!(owner.step()?, Progress::Blocked(_)));
-        assert_eq!(scheduler.take_reads(8, &mut reads), 1);
-        let first = reads.pop().unwrap();
-        assert!(matches!(peer.step()?, Progress::Blocked(_)));
-        assert_eq!(scheduler.take_reads(8, &mut reads), 1);
-        complete(&scheduler, reads.pop().unwrap());
-        for _ in 0..8 {
-            assert!(matches!(
-                peer.step()?,
-                Progress::Yield | Progress::Blocked(_)
-            ));
-            if buffer.buffered_bytes() > 0 {
-                break;
+        for limit in [None, Some(3)] {
+            for replace_peer in [false, true] {
+                ordered_handoff(mode, limit, replace_peer)?;
             }
         }
-        assert!(buffer.buffered_bytes() >= buffer.reorder_ceiling_bytes());
-        assert_eq!(buffer.next_expected_row(), 0);
-        drop(owner);
-        complete(&scheduler, first);
-        let expected = if mode == OrderMode::Reverse {
-            [20, 10]
-        } else {
-            [10, 20]
-        };
-        assert_eq!(drain(&scan, &mut peer)?, expected.repeat(8));
     }
     Ok(())
+}
+
+fn ordered_handoff(mode: OrderMode, limit: Option<usize>, replace_peer: bool) -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let children: Vec<_> = (0..8).map(|i| groups(&scheduler, i)).collect();
+    let input = Plan::from_partitions(children[0].dtype().clone(), children);
+    let builder =
+        Scan::builder_with_scheduler(input.clone(), request(&input), scheduler.clone(), mode)?
+            .with_options(ScanOptions::new().with_max_concurrent_lazy_scouts(1));
+    let scan = match limit {
+        Some(n) => builder.with_row_limit(n as u64),
+        None => builder,
+    }
+    .start();
+    let mut owner = scan.worker();
+    let mut peer = scan.worker();
+    let buffer = owner.shared.output.order_buffer().unwrap().clone();
+    buffer.set_reorder_ceiling_bytes(1);
+    let mut reads = Vec::new();
+    assert!(matches!(owner.step()?, Progress::Blocked(_)));
+    assert_eq!(scheduler.take_reads(8, &mut reads), 1);
+    let first = reads.pop().unwrap();
+    let Progress::Blocked(wait) = peer.step()? else {
+        panic!("expected a second outstanding read");
+    };
+    resume_after(wait, || {
+        assert_eq!(scheduler.take_reads(8, &mut reads), 1);
+        complete(&scheduler, reads.pop().unwrap());
+    });
+    let mut parked_peer = None;
+    for _ in 0..16 {
+        match peer.step()? {
+            Progress::Yield => {}
+            Progress::Blocked(wait) if buffer.buffered_bytes() > 0 && !wait.has_advanced() => {
+                parked_peer = Some(wait);
+                break;
+            }
+            Progress::Blocked(wait) => resume_after(wait, || service_reads(&scan)),
+            other => panic!("head still outstanding: {other:?}"),
+        }
+    }
+    assert!(buffer.buffered_bytes() >= buffer.reorder_ceiling_bytes());
+    assert_eq!(buffer.next_expected_row(), 0);
+    let wait = parked_peer.expect("peer blocked behind the missing head");
+    let mut replacement = if replace_peer {
+        drop(owner);
+        drop(peer);
+        scan.worker()
+    } else {
+        resume_after(wait, || drop(owner));
+        peer
+    };
+    for _ in 0..8 {
+        match replacement.step()? {
+            Progress::Yield => continue,
+            Progress::Blocked(wait) => {
+                assert!(buffer.buffered_bytes() >= buffer.reorder_ceiling_bytes());
+                assert_eq!(buffer.next_expected_row(), 0);
+                let notice = Arc::new(Notice::default());
+                let Some(registration) = wait.register_scoped(Waker::from(notice.clone())) else {
+                    continue;
+                };
+                complete(&scheduler, first);
+                assert!(
+                    notice.0.load(Ordering::Acquire),
+                    "head did not wake its successor"
+                );
+                drop(registration);
+                let mut expected: Vec<i64> = (0..16).collect();
+                if mode == OrderMode::Reverse {
+                    expected.reverse();
+                }
+                if let Some(n) = limit {
+                    expected.truncate(n);
+                }
+                let actual = drain(&scan, replacement, limit)?;
+                assert_eq!(actual, expected, "{mode:?} {limit:?}");
+                return Ok(());
+            }
+            other => panic!("missing head still outstanding: {other:?}"),
+        }
+    }
+    panic!("replacement never parked on outstanding input")
 }
 
 /// A manifest can know its single physical seam more precisely than
@@ -182,6 +277,18 @@ impl LazyNode for Chunk {
     }
 }
 
+fn check_four_rows(mode: OrderMode, mut rows: Vec<i64>) {
+    if mode == OrderMode::Unordered {
+        rows.sort_unstable();
+    }
+    let expected = if mode == OrderMode::Reverse {
+        [3, 2, 1, 0]
+    } else {
+        [0, 1, 2, 3]
+    };
+    assert_eq!(rows, expected);
+}
+
 #[test]
 fn nested_chunk_cannot_wait_for_its_own_file_grant() -> VortexResult<()> {
     for mode in [
@@ -208,11 +315,12 @@ fn nested_chunk_cannot_wait_for_its_own_file_grant() -> VortexResult<()> {
                 .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
                 .start();
         let mut worker = scan.worker();
-        assert!(matches!(worker.step()?, Progress::Blocked(_)));
+        let Progress::Blocked(wait) = worker.step()? else {
+            panic!("expected pending nested discovery");
+        };
         assert_eq!(scan.admission().active_file_count, 1);
-        let mut actual = drain(&scan, &mut worker)?;
-        actual.sort_unstable();
-        assert_eq!(actual, [10, 10, 20, 20]);
+        resume_after(wait, || service_reads(&scan));
+        check_four_rows(mode, drain(&scan, worker, None)?);
         assert_eq!(scan.admission().peak_file_count, 1);
     }
     Ok(())
@@ -290,7 +398,9 @@ fn file_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
             let mut first = scan.worker();
             let mut peer = scan.worker();
             assert!(matches!(first.step()?, Progress::Blocked(_)));
-            assert!(matches!(peer.step()?, Progress::Blocked(_)));
+            let Progress::Blocked(wait) = peer.step()? else {
+                panic!("expected peer to wait for file capacity");
+            };
             let mut reads = Vec::new();
             let count = scheduler.take_reads(8, &mut reads);
             assert_eq!(
@@ -298,11 +408,11 @@ fn file_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
                 (1, 1),
                 "{mode:?} wrapped={wrapped}"
             );
-            drop(first);
-            complete(&scheduler, reads.pop().unwrap());
-            let mut actual = drain(&scan, &mut peer)?;
-            actual.sort_unstable();
-            assert_eq!(actual, [10, 10, 20, 20]);
+            resume_after(wait, || {
+                drop(first);
+                complete(&scheduler, reads.pop().unwrap());
+            });
+            check_four_rows(mode, drain(&scan, peer, None)?);
         }
     }
     Ok(())
@@ -333,7 +443,9 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
                 .unwrap()
                 .set_reorder_ceiling_bytes(1);
             let mut reads = Vec::new();
-            assert!(matches!(first.step()?, Progress::Blocked(_)));
+            let Progress::Blocked(wait) = first.step()? else {
+                panic!("expected pending discovery");
+            };
             if handoff {
                 assert_eq!(scheduler.take_reads(4, &mut reads), 1);
                 let mut peer = scan.worker();
@@ -347,16 +459,24 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
                     reads.reverse();
                 }
             }
-            complete(&scheduler, reads.remove(0));
+            resume_after(wait, || complete(&scheduler, reads.remove(0)));
             let mut published = false;
             for _ in 0..12 {
                 match first.step()? {
                     Progress::Batch(batch) => {
-                        assert_eq!(batch.len(), 1);
+                        let mut ctx = ExecutionCtx::new(scan.session().clone());
+                        let fields = batch.execute::<StructArray>(&mut ctx)?;
+                        let x = fields
+                            .unmasked_field(0)
+                            .clone()
+                            .execute::<PrimitiveArray>(&mut ctx)?;
+                        let head = if mode == OrderMode::Reverse { 7 } else { 0 };
+                        assert_eq!(x.as_slice::<i64>(), &[head]);
                         published = true;
                         break;
                     }
-                    Progress::Yield | Progress::Blocked(_) => {}
+                    Progress::Yield => {}
+                    Progress::Blocked(wait) => resume_after(wait, || {}),
                     Progress::Done => panic!("later reads are still outstanding"),
                 }
             }
