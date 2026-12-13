@@ -1,5 +1,5 @@
 //! One transition loop for campaigns, replay and reduction. Strict replay
-//! consumes observations too. Only reduction may append a fresh fair drain.
+//! consumes observations too. Only scripted prefixes permit a fresh fair drain.
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde::{Deserialize, Serialize};

@@ -169,6 +169,14 @@ fn each_scope_owns_retention_independently_of_its_batch() {
     }
 }
 
+struct CreditWake(AtomicUsize);
+
+impl Wake for CreditWake {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 struct ReleaseOnWake(Mutex<Option<ByteBuffer>>, SegmentBudget);
 
 impl Wake for ReleaseOnWake {
@@ -197,6 +205,10 @@ fn synchronous_last_alias_release_unblocks_a_peer() {
     let available = run.pool.waiter();
     assert_eq!(run.io[1].issue_owned_reads(None, 1).len(), 0);
     run.check();
+    let credit = Arc::new(CreditWake(AtomicUsize::new(0)));
+    let _blocked = available
+        .register_scoped(Waker::from(credit.clone()))
+        .expect("pressure must park the peer");
     let listener = Arc::new(ReleaseOnWake(
         Mutex::new(run.views.remove(&0)),
         run.pool.clone(),
@@ -209,6 +221,7 @@ fn synchronous_last_alias_release_unblocks_a_peer() {
     run.model.views.remove(&0).unwrap();
     run.settle(RIGHT, true);
     assert!(listener.0.lock().is_none());
+    assert!(credit.0.load(Ordering::SeqCst) > 0);
     assert!(
         available.has_advanced(),
         "blocked scheduler received no credit notification"
