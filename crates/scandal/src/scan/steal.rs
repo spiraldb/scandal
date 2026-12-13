@@ -4,8 +4,8 @@
 //! parked peers can sponsor a read while its producer is paused.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::Waker;
 
 use parking_lot::{Mutex, RwLock};
@@ -17,6 +17,7 @@ use super::driver::{DeferredTurn, DeliveryBatch};
 use super::scheduling::turn::MIN_PENDING_BYTES;
 use super::worker::PendingIo;
 use crate::budget::segment_budget::InputWait;
+use crate::io::read_batch::unclaimed::ParkedPulls;
 use crate::sync::OrderBuffer;
 
 #[cfg(test)]
@@ -182,11 +183,17 @@ impl WorkerDeque {
     pub(crate) fn push_back(&self, slot: StealableSlot) {
         let shared_input = self.pool.metered && matches!(slot, StealableSlot::PendingIo { .. });
         let notify_now = {
+            let cache = (shared_input && self.pool.order.is_none()).then(|| self.pool.pulls.lock());
             let mut guard = self.state.lock();
             guard.totals.add(slot.charge());
             guard.slots.push_back(slot);
             self.len.fetch_add(1, Ordering::Release);
             self.pool.total_len.fetch_add(1, Ordering::AcqRel);
+            // A new registration pass can skip empty deques, so publish
+            // both lengths before releasing the cache lock.
+            if let Some(mut cache) = cache {
+                *cache = Weak::new();
+            }
             // Publish both counts before arming the queue. A racing thief
             // must see the slot or an already completed batch. Only a parked
             // deque entry needs a subscription to the pool wakeup.
@@ -368,10 +375,12 @@ impl WorkerDeque {
     }
 
     /// A completed read is runnable even before the owner drains it.
+    #[inline]
     pub(crate) fn has_any_ready(&self) -> bool {
-        if self.len.load(Ordering::Acquire) == 0 {
-            return false;
-        }
+        !self.is_empty() && self.contains_ready_slot()
+    }
+
+    fn contains_ready_slot(&self) -> bool {
         let guard = self.state.lock();
         if guard.totals.unlock > 0 || guard.totals.emit > 0 {
             return true;
@@ -388,7 +397,12 @@ impl WorkerDeque {
             return Vec::new();
         }
         let drained: Vec<StealableSlot> = {
+            let cache =
+                (self.pool.metered && self.pool.order.is_none()).then(|| self.pool.pulls.lock());
             let mut guard = self.state.lock();
+            if let Some(mut cache) = cache {
+                *cache = Weak::new();
+            }
             let items: Vec<StealableSlot> = guard.slots.drain(..).collect();
             guard.totals = Totals::default();
             self.len.store(0, Ordering::Release);
@@ -430,6 +444,10 @@ pub(crate) struct StealPool {
     pub(super) metered: bool,
     order: Option<Arc<OrderBuffer<DeliveryBatch>>>,
     pub(super) members: RwLock<Members>,
+    // A single pass registers an unordered pull group until publication,
+    // handoff or denial changes its scope. Lock order is cache, membership,
+    // deque, wave, group. No callbacks or notifications under these locks.
+    pulls: Mutex<Weak<ParkedPulls>>,
     total_len: AtomicUsize,
     wake_queue: Arc<WaitQueue>,
 }
@@ -442,6 +460,7 @@ impl StealPool {
             metered,
             order: order.filter(|_| metered),
             members: RwLock::default(),
+            pulls: Mutex::default(),
             total_len: AtomicUsize::new(0),
             wake_queue,
         })
@@ -555,6 +574,16 @@ impl StealPool {
         if self.total_len() == 0 || !wait.pending() {
             return false;
         }
+        let cache = self.order.is_none().then(|| self.pulls.lock());
+        if !wait.pending() {
+            return false;
+        }
+        if let Some(group) = cache.as_deref().and_then(Weak::upgrade)
+            && group.join(wait)
+        {
+            return true;
+        }
+        let group = cache.as_ref().map(|_| ParkedPulls::new(wait));
         let mut armed = false;
         for deque in self.members.read().deques.iter().filter(|d| !d.is_empty()) {
             let state = deque.state.lock();
@@ -562,9 +591,18 @@ impl StealPool {
                 if let StealableSlot::PendingIo { pending, .. } = slot
                     && self.eligible(pending)
                 {
-                    armed |= pending.batch.sponsor(wait);
+                    armed |= pending.batch.sponsor_payload(wait, group.as_ref());
                 }
             }
+        }
+        // A wake during the walk may have skipped outstanding batches.
+        // Only a complete pass can serve later consumers.
+        if let (Some(mut cache), Some(group)) = (cache, group)
+            && armed
+            && wait.pending()
+        {
+            // Only the covered batches keep the group alive.
+            *cache = Arc::downgrade(&group);
         }
         armed
     }

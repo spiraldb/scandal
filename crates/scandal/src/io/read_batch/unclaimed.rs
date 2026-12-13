@@ -18,6 +18,10 @@ use crate::io::session::Destination;
 use crate::io::session::SessionId;
 use crate::io::{IoRequest, IoSession};
 
+mod pulls;
+pub(crate) use pulls::ParkedPulls;
+use pulls::Sponsors;
+
 /// A host refusal belongs only to the pull which encountered it.
 /// Holding this witness cannot prolong the wait or keep a consumer alive.
 #[derive(Clone)]
@@ -66,7 +70,7 @@ impl Drop for Registration {
 pub(super) struct Binding {
     // Only a consumer actually parked on this operation can justify
     // refusing it. No waiter or worker is kept alive by a dependency.
-    waits: SmallVec<[Pull; 1]>,
+    waits: SmallVec<[Sponsors; 1]>,
     registration: Registration,
     retry: Option<Retry>,
     // Last completed-input denial observed by this batch. Older
@@ -131,16 +135,9 @@ impl Binding {
         .then_some(self.registration.key)
     }
 
-    fn pending(&self) -> impl Iterator<Item = (&Pull, Arc<InputWait>)> + '_ {
-        self.waits.iter().filter_map(|pull| {
-            let w = pull.wait.upgrade()?;
-            w.pending().then_some((pull, w))
-        })
-    }
-
     pub(super) fn required_by(&self, slots: &[Slot]) -> Option<RequiredBy> {
-        let (pull, _) = self.pending().next()?;
-        Some(RequiredBy::Pull(pull.clone(), self.partial(slots)))
+        let pull = self.waits.iter().find_map(Sponsors::first_pending)?;
+        Some(RequiredBy::Pull(pull, self.partial(slots)))
     }
 }
 
@@ -149,8 +146,13 @@ impl BatchSink {
     fn yield_to(&self, cutoff: u64) {
         if let Some(batch) = self.0.upgrade()
             && let Consumer::Replay(owner) = &mut batch.wave.lock().consumer
+            && cutoff > owner.yielded
         {
-            owner.yielded = owner.yielded.max(cutoff);
+            // Later registrations must snapshot the new watermark.
+            for sponsors in &owner.waits {
+                sponsors.seal();
+            }
+            owner.yielded = cutoff;
         }
     }
 }
@@ -200,7 +202,7 @@ impl SegmentBudget {
                     if protected.is_none()
                         && std::ptr::eq(batch.scheduler.as_ptr(), io)
                         && session.is_none_or(|s| s == retry.session)
-                        && owner.pending().any(|(_, w)| w.protect_progress())
+                        && owner.waits.iter().any(Sponsors::protect_progress)
                     {
                         protected = Some(BatchSink(weak));
                         continue;
@@ -254,6 +256,10 @@ pub(crate) enum Claim {
 
 impl BatchState {
     pub(super) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
+        self.register(wait, None)
+    }
+
+    fn register(&self, wait: &Arc<InputWait>, group: Option<&Arc<ParkedPulls>>) -> bool {
         let mut wave = self.wave.lock();
         let Consumer::Replay(owner) = &mut wave.consumer else {
             return false;
@@ -261,18 +267,21 @@ impl BatchState {
         if self.remaining.load(Ordering::Acquire) == 0 || !wait.pending() {
             return false;
         }
-        owner
-            .waits
-            .retain(|p| p.wait.upgrade().is_some_and(|old| old.pending()));
-        owner.waits.push(Pull {
-            wait: Arc::downgrade(wait),
-            yielded: owner.yielded,
-        });
+        owner.waits.retain(|p| p.retain_active());
+        owner.waits.push(Sponsors::new(wait, group, owner.yielded));
         true
     }
 }
 
 impl ReadBatch {
+    pub(crate) fn sponsor_payload(
+        &self,
+        wait: &Arc<InputWait>,
+        group: Option<&Arc<ParkedPulls>>,
+    ) -> bool {
+        self.0.register(wait, group)
+    }
+
     pub(crate) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
         self.0.sponsor(wait)
     }

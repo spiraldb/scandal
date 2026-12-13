@@ -3,6 +3,7 @@ mod faults;
 mod progress;
 use super::*;
 use crate::scan::{DriveStep, WorkerExecutor};
+use crate::sync::WaitQueue;
 use crate::{HostMemoryAccountant, SegmentBudget};
 use std::task::{Wake, Waker};
 use vortex_mask::Mask;
@@ -349,5 +350,47 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
             assert_eq!(scan.is_cancelled(), !resume);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_pull_cannot_refuse_detached_payload_until_republished() -> VortexResult<()> {
+    let budget = SegmentBudget::new(4).with_accountant(Arc::new(Ceiling::default()));
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(budget.clone()),
+    ));
+    let pages = vec![
+        progress::payload(&io, "left"),
+        progress::payload(&io, "right"),
+    ];
+    let root = Plan::from_partitions(pages[0].dtype().clone(), pages);
+    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
+    let scan = Scan::builder_with_scheduler(root, spec, io.clone(), OrderMode::Unordered)?.start();
+    let mut left = scan.worker();
+    let mut right = scan.worker();
+    assert!(matches!(left.poll()?, Step::Blocked(_)));
+    assert!(matches!(right.poll()?, Step::Blocked(_)));
+    assert_eq!(left.shared.deque.len(), 1);
+    assert_eq!(right.shared.deque.len(), 1);
+    left.pause();
+    right.pause();
+    let sponsor = || {
+        let wait = budget.input_wait(&Arc::new(WaitQueue::new()));
+        assert!(left.shared.steal_pool.sponsor(&wait));
+        wait
+    };
+    sponsor().invalidate();
+    let mut detached = left.shared.deque.drain_all();
+    let peer = sponsor();
+    assert_eq!(io.issue_reads(Some(left.session_id()), 1).len(), 0);
+    assert_eq!(io.admission().queued_reads, 2);
+    peer.invalidate();
+    right.shared.deque.push_back(detached.pop().unwrap());
+    let _live = sponsor();
+    assert_eq!(io.issue_reads(Some(left.session_id()), 1).len(), 0);
+    assert_eq!(io.admission().queued_reads, 1);
+    drop((left, right, scan));
+    assert_eq!(io.admission().queued_reads, 0);
     Ok(())
 }
