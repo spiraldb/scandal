@@ -61,9 +61,9 @@ use vortex_session::VortexSession;
 
 use crate::budget::segment_budget::{ConsumerTurn, InputWait, SegmentBudget};
 use crate::cache::ScanKvCache;
-use crate::compile::dict_pushdown::DictPathPushdownEligibility;
 use crate::compile::{
-    Blueprint, CompiledConjunct, DictPushdownCompiler, EvidenceEvaluator, IneligibleReason,
+    Blueprint, CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator,
+    IneligibleReason,
 };
 use crate::host::HostScanTelemetry;
 use crate::io::read_batch::unclaimed::Claim;

@@ -382,22 +382,18 @@ impl Worker {
                     let effective_nullable = WindowedPlan::dtype(codes_plan).is_nullable()
                         || resolved_path.any_ancestor_nullable;
                     let elig = match conjunct.dict_pushdown_path() {
-                        DictPathPushdownEligibility::Eligible(p) => {
-                            DictPathPushdownEligibility::Eligible(p.clone())
-                        }
-                        DictPathPushdownEligibility::Ineligible(
-                            IneligibleReason::NotNullStrict,
-                        ) if !effective_nullable => {
+                        DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
+                            if !effective_nullable =>
+                        {
                             DictPushdownCompiler::check_path_with_nullability(&conjunct.eval, false)
                         }
-                        DictPathPushdownEligibility::Ineligible(
-                            IneligibleReason::NotNullStrict,
-                        ) if self
-                            .planner
-                            .updates
-                            .get(c_idx)
-                            .and_then(Option::as_ref)
-                            .is_some() =>
+                        DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
+                            if self
+                                .planner
+                                .updates
+                                .get(c_idx)
+                                .and_then(Option::as_ref)
+                                .is_some() =>
                         {
                             DictPushdownCompiler::check_path_with_nullability(
                                 &Blueprint::snapshot_dynamic_expr(&conjunct.eval),
@@ -415,7 +411,7 @@ impl Worker {
                     let path_cached = bp
                         .slot_for_path(cand_path)
                         .is_some_and(|s| state.selection.col_cache.has(s, &active_rows));
-                    if let DictPathPushdownEligibility::Eligible(target_path) = elig
+                    if let DictPushdownEligibility::Eligible(target_path) = elig
                         && &target_path == cand_path
                         && filter_fields[0].0 == top_col
                         && !top_cached
