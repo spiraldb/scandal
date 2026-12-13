@@ -11,6 +11,8 @@ pub mod random;
 mod reads;
 mod search;
 pub mod sorted;
+#[cfg(test)]
+mod tests;
 
 pub use cache::ProbeCache;
 pub use random::{

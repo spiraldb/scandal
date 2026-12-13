@@ -23,6 +23,8 @@ mod preload_deletes;
 mod projection;
 mod runs;
 mod sequence;
+#[cfg(all(test, feature = "probe"))]
+pub(crate) mod test_rows;
 mod value_bound;
 mod work_units;
 mod zone_selection;

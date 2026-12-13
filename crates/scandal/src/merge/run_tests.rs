@@ -13,9 +13,9 @@ use vortex_error::VortexResult;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{CompositeKeySpec, MergePolicy, SortKeyColumn, SortOrder, ZoneKeySpan};
 use crate::plan::combinators::ConstantLeaf;
+use crate::plan::test_rows::TestRow;
 use crate::plan::{
-    ColMask, DeleteSource, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, PartitionIndex,
-    PartitionSource, Plan, RowSet, ScanQuery,
+    ColMask, DeleteSource, FieldId, IoCx, PartitionIndex, PartitionSource, Plan, RowSet, ScanQuery,
 };
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
@@ -221,37 +221,6 @@ fn sparse_merge_preserves_physical_deletes_across_pruned_partitions() -> VortexR
     );
     assert!(matches!(merge.step_io()?, MergeProgress::Done));
     Ok(())
-}
-
-#[derive(Debug)]
-struct TestRow {
-    dtype: DType,
-    values: Vec<Scalar>,
-    valid: Option<bool>,
-}
-
-impl FieldTable for TestRow {
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
-        Ok(self
-            .valid
-            .map(|valid| ConstantLeaf::new(Scalar::from(valid), 1).into_plan()))
-    }
-
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
-            .into_iter()
-            .map(|idx| {
-                (
-                    idx,
-                    ConstantLeaf::new(self.values[idx].clone(), 1).into_plan(),
-                )
-            })
-            .collect())
-    }
 }
 
 fn point<K: Clone>(key: K) -> ZoneKeySpan<K> {
