@@ -3,6 +3,7 @@
 
 use std::ops::Deref;
 use std::sync::Arc;
+use vortex_error::{VortexResult, vortex_err};
 
 use super::{Scan, Work};
 use crate::budget::segment_budget::ConsumerTurn;
@@ -19,13 +20,21 @@ impl Scan {
     /// Successful completion after all workers have handed back their work.
     /// Dormant participants may still attach a worker to observe EOF.
     /// Unlike [`Self::is_exhausted`], private work rules out completion.
-    #[must_use]
-    pub fn is_drained(&self) -> bool {
+    /// Returns the execution error on failure or cancellation, so a host
+    /// cannot confuse discarded queues with successful completion.
+    pub fn is_drained(&self) -> VortexResult<bool> {
         let members = self.work.steal_pool.members.read();
-        members.deques.is_empty()
+        let drained = members.deques.is_empty()
             && self.work.frontier.is_exhausted()
-            && self.work.queued_delivery() == 0
-            && !self.is_cancelled()
+            && self.work.queued_delivery() == 0;
+        // Cancellation publishes its error before discarding queues.
+        if self.is_cancelled() {
+            return Err(self
+                .work
+                .failure()
+                .unwrap_or_else(|| vortex_err!("scan cancelled")));
+        }
+        Ok(drained)
     }
 
     /// Reserve participation before publishing a lazy partition or a shared run.

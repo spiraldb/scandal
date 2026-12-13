@@ -171,7 +171,7 @@ impl V3FileScan {
 
     /// Approximate progress percentage for DuckDB's progress bar.
     pub(crate) fn progress(&self) -> f64 {
-        if self.total_rows == 0 || self.participant.scan().is_drained() {
+        if self.total_rows == 0 || self.participant.scan().is_drained().unwrap_or(false) {
             return 100.0;
         }
         let emitted = self
@@ -264,7 +264,7 @@ impl V3TableScan {
         polled
     }
 
-    pub(crate) fn is_drained(&self) -> bool {
+    pub(crate) fn is_drained(&self) -> VortexResult<bool> {
         self.participant.scan().is_drained()
     }
 
@@ -275,7 +275,7 @@ impl V3TableScan {
     /// Only a fully drained run can publish 100%. An idle peer can
     /// reach EOF while another worker still owns private computation.
     pub(crate) fn progress(&self) -> f64 {
-        if self.is_drained() {
+        if self.is_drained().unwrap_or(false) {
             self.max_progress_bps.store(10_000, Ordering::Relaxed);
             return 100.0;
         }
@@ -496,11 +496,11 @@ mod tests {
             Polled::Ready(None)
         ));
         drop(peer);
-        assert!(!table.is_drained());
+        assert!(!table.is_drained()?);
         assert!(table.progress() < 100.0);
         assert_eq!(owner.worker.complete(held.execute()?)?.unwrap().len(), 1);
         drop(owner);
-        assert!(table.is_drained());
+        assert!(table.is_drained()?);
         assert!((table.progress() - 100.0).abs() < f64::EPSILON);
         Ok(())
     }

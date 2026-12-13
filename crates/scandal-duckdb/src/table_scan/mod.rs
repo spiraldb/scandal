@@ -260,7 +260,7 @@ pub(crate) fn table_scan_scan(
                     return Err(err);
                 }
                 local.worker = None;
-                if global.scan.is_drained() && finalize_scan(&global.global, chunk)? {
+                if global.scan.is_drained()? && finalize_scan(&global.global, chunk)? {
                     Ok(ReaderScan::HaveMoreOutput)
                 } else {
                     Ok(ReaderScan::Finished)
