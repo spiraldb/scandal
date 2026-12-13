@@ -1,0 +1,93 @@
+name: Scan campaigns
+
+on:
+  push:
+    branches: [develop]
+  schedule:
+    - cron: '23 2 * * *'
+    - cron: '17 5 * * 0'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+
+jobs:
+  execution:
+    if: github.event.schedule != '17 5 * * 0'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'push' && '[0]' || '[0,1,2,3]') }}
+    runs-on: runs-on=${{ github.run_id }}-${{ github.run_attempt }}-scan-${{ matrix.shard }}/family=c8a+m8a/cpu=8/image=ubuntu24-full-x64/spot=false/extras=s3-cache/volume=80gb
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: workspace
+      - name: Run bounded shard
+        timeout-minutes: 40
+        env:
+          SCANDAL_CASE_DIR: ${{ runner.temp }}/execution
+          SHARD: ${{ matrix.shard }}
+          MODE: ${{ github.event_name == 'push' && 'develop' || 'nightly' }}
+        run: scripts/scan-campaign.sh "$MODE"
+      - name: Retain ranges, counters and replay files
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: execution-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/execution
+          retention-days: 30
+          if-no-files-found: error
+
+  weekly:
+    if: github.event.schedule == '17 5 * * 0'
+    runs-on: runs-on=${{ github.run_id }}-${{ github.run_attempt }}-formats/family=c8a+m8a/cpu=16/image=ubuntu24-full-x64/spot=false/extras=s3-cache/volume=120gb
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: workspace
+      - name: Real adapters, worker hosts and pressure
+        timeout-minutes: 80
+        shell: bash
+        env:
+          SCANDAL_CASE_DIR: ${{ runner.temp }}/execution
+          SCANDAL_LARGE_FORMATS: "1"
+        run: |
+          mkdir -p "$SCANDAL_CASE_DIR"
+          cargo test --profile ci --locked --features scandal/tokio,scandal-datafusion/probe,scandal-datafusion/iceberg --tests --no-fail-fast \
+            -p scandal -p scandal-vortex -p scandal-parquet -p scandal-datafusion \
+            -p scandal-iceberg -p scandal-tokio \
+            -- --nocapture 2>&1 | tee "$SCANDAL_CASE_DIR/hosts.log"
+          for format in Parquet Vortex; do
+            grep -q "rows=1021, format=$format," "$SCANDAL_CASE_DIR/hosts.log"
+          done
+      - name: Concurrency models
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg loom"
+        run: |
+          cargo test --profile ci --locked -p scandal --no-default-features --features loom --lib loom \
+            2>&1 | tee "${{ runner.temp }}/execution/loom.log"
+          grep -q '^test .*::loom_.* \.\.\. ok$' "${{ runner.temp }}/execution/loom.log"
+      - name: Retain host and concurrency results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hosts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/execution
+          retention-days: 30
+          if-no-files-found: error
