@@ -5,6 +5,8 @@ pub mod dict_pushdown;
 pub mod evidence;
 pub mod mask;
 pub mod membership;
+#[cfg(test)]
+mod properties;
 pub mod stats_expr;
 
 pub use blueprint::{Blueprint, CompiledUnnest, EqSet};
