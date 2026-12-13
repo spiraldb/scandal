@@ -107,8 +107,7 @@ impl IoScheduler {
         let key = (read, req.placement());
         let stripe = shard.sub_shard_for_read(read);
         let demand = shard.sub_shards[stripe].demand.lock();
-        let exact =
-            req.placement().is_host() && self.budget().is_some_and(|b| b.accountant().is_some());
+        let exact = self.hard_host(req.placement());
         if let Some(entry) = demand.entries.get(&key)
             && let EntryState::Held {
                 buffer,
@@ -116,8 +115,7 @@ impl IoScheduler {
                 backing,
                 ..
             } = &entry.state
-            && (!exact || *backing <= read.len())
-            && self.usable_cache_alignment(key, *alignment, 0)
+            && self.cache_fits(key, *alignment, 0, *backing, exact)
         {
             let buffer = buffer.clone();
             drop(demand);

@@ -214,12 +214,17 @@ fn a_late_optional_alias_cannot_force_reissue_or_export_a_larger_slab() {
     let optional = scope.speculative_child();
     let mut inbox = optional.session();
     let _ = inbox.submit(first, IoIntent::Fetch(Priority::Demand));
+    let mut listener = ReadBatchBuilder::default();
+    listener.add_fetch_retained(first, true);
+    let retained = optional.submit_batch(&mut optional.session(), listener, Priority::Demand);
     optional.flush(&mut inbox);
     ack.complete(Ok(ledger.read(8)));
     assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
     let mut out = Vec::new();
     assert_eq!(inbox.poll_completions(&mut out), 1);
     assert!(out[0].result.is_err());
+    assert!(matches!(retained.poll(), ReadBatchStep::Ready(Err(_))));
+    assert_eq!(io.admission().retained_bytes, 0);
     assert!(!io.has_pending_io());
     assert_eq!(ledger.charged(), 0);
 }
@@ -268,4 +273,66 @@ fn a_queued_cache_write_cannot_pin_the_input_of_another_read() {
         assert_eq!(sink.pending_jobs(), 1);
         assert_eq!(ledger.charged(), 0);
     }
+}
+
+#[test]
+fn a_late_batch_cannot_spend_an_uncovered_slot_twice() {
+    let ledger = Ledger::new(8);
+    let pool = SegmentBudget::new(32).with_accountant(ledger.clone());
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool)));
+    let obj = io.register(ObjectSpec::object_storage("late", Some(8)));
+    let scope = io.scope();
+    let mut hints = scope.session();
+    let mut b = ReadBatchBuilder::default();
+    for at in [0, 4] {
+        let target = ReadTarget::new(obj, ByteRead::range(at, 4));
+        let _ = hints.submit(target, IoIntent::Prefetch);
+        b.add_fetch(target);
+    }
+    scope.flush(&mut hints);
+    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+    assert_eq!(read.read.len(), 8);
+    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    ack.complete(Ok(ledger.read(4)));
+    assert_eq!(ledger.charged(), 0);
+    let reads = io.issue_reads(None, 2);
+    assert_eq!(reads.len(), 2);
+    for (read, ack) in reads {
+        assert_eq!(read.read.len(), 4);
+        ack.complete(Ok(ledger.read(4)));
+    }
+    assert!(matches!(batch.poll(),ReadBatchStep::Ready(Ok(v)) if v.len()==2));
+    drop(scope);
+    assert_eq!(ledger.charged(), 0);
+}
+
+#[test]
+fn a_malformed_transfer_cannot_export_its_backing_to_a_weaker_late_join() {
+    let ledger = Ledger::new(8);
+    let pool = SegmentBudget::new(32).with_accountant(ledger.clone());
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool)));
+    let obj = io.register(ObjectSpec::object_storage("malformed", Some(8)));
+    let scope = io.scope();
+    let align = Alignment::new(4);
+    let mut b = ReadBatchBuilder::default();
+    for at in [0, 4] {
+        b.add_fetch(ReadTarget::new(obj, ByteRead::range_aligned(at, 4, align)));
+    }
+    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+    assert_eq!(read.read.len(), 8);
+    let mut late = scope.session();
+    let _ = late.submit(
+        ReadTarget::new(obj, ByteRead::range(0, 4)),
+        IoIntent::Fetch(Priority::Demand),
+    );
+    scope.flush(&mut late);
+    let host = ByteBuffer::copy_from_aligned([0; 9], align).slice_unaligned(1..);
+    ack.complete(Ok(ReadResult::new(BufferHandle::new_host(host), None)));
+    assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
+    let mut out = Vec::new();
+    assert_eq!(late.poll_completions(&mut out), 1);
+    assert!(out[0].result.is_err());
+    assert_eq!(ledger.charged(), 0);
+    assert!(!io.has_pending_io());
 }

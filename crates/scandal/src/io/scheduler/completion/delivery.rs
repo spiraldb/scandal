@@ -43,10 +43,8 @@ impl Deliveries {
             return false;
         };
         let host = read.bytes.as_host();
-        if !physical.alignment().is_ptr_aligned(host.as_ptr()) {
-            return false;
-        }
-        !demand.accepts_backing(physical, members)
+        debug_assert!(host.is_empty() || physical.alignment().is_ptr_aligned(host.as_ptr()));
+        !demand.accepts_backing(physical, members, host.len())
             || members.iter().any(|key| {
                 let Some(entry) = demand.entries.get(key) else {
                     return false;
@@ -73,7 +71,44 @@ impl Deliveries {
             })
     }
 
-    pub(super) fn decline(&mut self, waiters: Waiters) {
+    /// Decide the recipients before committing any scope or cache interest.
+    /// An optional subscriber can neither enlarge an export nor keep rejected
+    /// bytes resident. A reopened key runs alone without a range index entry.
+    pub(super) fn select(
+        &mut self,
+        physical: ByteRead,
+        key: DemandKey,
+        entry: &mut DemandEntry,
+        returned: Option<usize>,
+        retry: bool,
+        mixed: bool,
+    ) -> Option<Priority> {
+        let covered = returned.is_some_and(|n| physical.covers(key.0, n));
+        if retry && covered {
+            let required = entry.live_priority().filter(|p| *p != Priority::Prefetch);
+            if required.is_none() {
+                self.decline(std::mem::take(&mut entry.fetches));
+            }
+            return required;
+        }
+        if covered && physical.len() > key.0.len() && self.hard_limit {
+            let (declined, live) = std::mem::take(&mut entry.fetches)
+                .into_iter()
+                .partition(|f| {
+                    f.extent != Extent::Flexible
+                        && f.priority.is_none_or(|p| p == Priority::Prefetch)
+                });
+            entry.fetches = live;
+            self.decline(declined);
+        }
+        if mixed || (covered && entry.has_retry()) {
+            self.isolate_required(physical, covered, key, entry)
+        } else {
+            None
+        }
+    }
+
+    fn decline(&mut self, waiters: Waiters) {
         if !waiters.is_empty() {
             self.settlement.reject(
                 waiters,
@@ -85,14 +120,13 @@ impl Deliveries {
     /// A speculative neighbor can extend a physical read past the available
     /// bytes, or shift its base relative to a late device subscriber. Only
     /// retry the required waiters that cannot consume the original result.
-    pub(super) fn isolate_required(
+    fn isolate_required(
         &mut self,
         physical: ByteRead,
-        returned: Option<usize>,
+        covered: bool,
         key: DemandKey,
         entry: &mut DemandEntry,
     ) -> Option<Priority> {
-        let covered = returned.is_some_and(|bytes| physical.covers(key.0, bytes));
         // Joining the exact requested transfer makes its error terminal.
         // A device subscriber requiring a stronger alignment never joined
         // a usable transfer, even if the byte ranges happen to be identical.
@@ -171,18 +205,6 @@ impl Deliveries {
                 None
             };
             for fetch in waiters {
-                if fetch.extent != Extent::Flexible
-                    && physical.len() > read.len()
-                    && fetch.priority.is_none_or(|p| p == Priority::Prefetch)
-                {
-                    settlement.push(
-                        fetch,
-                        Err(Arc::new(vortex_err!(
-                            "optional I/O exceeds requested backing"
-                        ))),
-                    );
-                    continue;
-                }
                 let delivery = match &member {
                     Err(err) => Err(Arc::clone(err)),
                     Ok(buf) if !buf.is_on_device() && buf.is_aligned_to(fetch.alignment) => {

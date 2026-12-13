@@ -13,7 +13,7 @@ use vortex_error::{SharedVortexResult, vortex_err};
 use crate::budget::DetachPolicy;
 use crate::io::object::ObjectId;
 use crate::io::scope::ScopeId;
-use crate::io::types::{ByteRead, PhysicalReadId, Priority, ReadResult};
+use crate::io::types::{ByteRead, PhysicalReadId, ReadResult};
 
 mod delivery;
 mod retention;
@@ -168,6 +168,17 @@ impl IoScheduler {
                 Some(vortex_err!(
                     "host returned a buffer on the wrong memory placement"
                 ))
+            } else if len != 0
+                && self.requires_in_place(group.placement)
+                && group.placement.is_host()
+                && result.as_ref().is_ok_and(|read| {
+                    !group
+                        .physical_read
+                        .alignment()
+                        .is_ptr_aligned(read.bytes.as_host().as_ptr())
+                })
+            {
+                Some(vortex_err!("host violated the issued read alignment"))
             } else if !valid(supplied) {
                 Some(vortex_err!("invalid response extent for {:?}", object_id))
             } else if supplied.is_some_and(|size| !shard.accept_length(size)) {
@@ -250,43 +261,25 @@ impl IoScheduler {
                 && result.as_ref().is_ok_and(|read| {
                     Deliveries::needs_reissue(&demand, group.physical_read, &group.members, read)
                 });
-            for (index, key) in group.members.into_iter().enumerate() {
+            let mut cache = retention.as_mut().filter(|_| !retry);
+            for (index, &key) in group.members.iter().enumerate() {
                 let Some(mut entry) = demand.entries.remove(&key) else {
                     continue;
                 };
-                // A failure in extra bytes must not fail required work.
-                // Keep the original sinks and acquire fresh credit through
-                // ordinary dispatch. Without a range index entry this seed
-                // must run alone, so its next result is terminal.
-                let reopen = if retry && group.physical_read.covers(key.0, len) {
-                    let Some(priority) = entry.live_priority().filter(|p| *p != Priority::Prefetch)
-                    else {
-                        deliveries.decline(entry.fetches);
-                        continue;
-                    };
-                    Some(priority)
-                } else if !conflict
-                    && (group.speculative_span
-                        || (entry.has_retry()
-                            && result.is_ok()
-                            && group.physical_read.covers(key.0, len)))
-                {
-                    deliveries.isolate_required(
-                        group.physical_read,
-                        result.is_ok().then_some(len),
-                        key,
-                        &mut entry,
-                    )
-                } else {
-                    None
-                };
-                if let Some(priority) = reopen {
+                if let Some(priority) = deliveries.select(
+                    group.physical_read,
+                    key,
+                    &mut entry,
+                    result.is_ok().then_some(len),
+                    retry,
+                    group.speculative_span && !conflict,
+                ) {
                     let previous = entry.reopen(Some(demand.seeds.insert(key, priority)));
                     debug_assert!(matches!(previous, EntryState::InFlight));
                     demand.entries.insert(key, entry);
                     continue;
                 }
-                if let Some(cache) = &mut retention {
+                if let Some(cache) = &mut cache {
                     entry.commit_retention();
                     cache.observe(key.0, &entry);
                 }
@@ -296,7 +289,7 @@ impl IoScheduler {
                         .retainers
                         .retain(|r| !fetches.iter().any(|fetch| r.consumed_by(fetch.scope_id)));
                 }
-                let held = retention
+                let held = cache
                     .as_mut()
                     .is_some_and(|cache| cache.publish_member(index, &mut entry, &mut ack));
                 if !fetches.is_empty() {
@@ -311,7 +304,7 @@ impl IoScheduler {
                     demand.entries.insert(key, entry);
                 }
             }
-            if !retry && let Some(cache) = &mut retention {
+            if let Some(cache) = cache {
                 cache.publish_slab(self, &mut demand, &mut superseded);
             }
 

@@ -158,7 +158,7 @@ impl ReadOffer {
                 let (physical, members) =
                     demand.plan_coalesced_range(placement, offset, len, alignment, config, session);
                 if scheduler.requires_in_place(placement)
-                    && (!demand.accepts_backing(physical, &members)
+                    && (!demand.accepts_backing(physical, &members, physical.len())
                         || members.iter().any(|key| {
                             !physical.preserves_alignment(key.0) || demand.entries[key].has_retry()
                         }))
@@ -288,7 +288,7 @@ impl ReadOffer {
     pub fn valid(&self, demand: &Demand, session: Option<SessionId>) -> bool {
         !demand.retired
             && self.seed.is_current(demand)
-            && demand.accepts_backing(self.read, &self.members)
+            && demand.accepts_backing(self.read, &self.members, self.read.len())
             && self.members.iter().all(|key| {
                 demand.entries.get(key).is_some_and(|entry| {
                     matches!(entry.state, EntryState::Wanted { .. })

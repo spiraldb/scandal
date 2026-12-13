@@ -188,10 +188,9 @@ impl IoScheduler {
                         };
                         let fetch_priority =
                             seed_priority.filter(|_| req.intent.delivers_completion());
-                        let extent = if placement.is_host()
+                        let extent = if self.hard_host(placement)
                             && !norm_read.is_empty()
                             && fetch_priority.is_some()
-                            && self.budget().is_some_and(|b| b.accountant().is_some())
                         {
                             match &destination {
                                 Destination::Batch(batch, slot) => batch.extent(*slot),
@@ -245,7 +244,7 @@ impl IoScheduler {
                         if let Some(entry) = entries.get_mut(&d_key) {
                             // Reopen inadequate hits without losing live retainers.
                             if let Some(priority) = fetch_priority
-                                && matches!(&entry.state, EntryState::Held { alignment, backing, .. } if (exact && *backing > norm_read.len()) || !self.usable_cache_alignment(d_key,*alignment,0))
+                                && matches!(&entry.state, EntryState::Held { alignment, backing, .. } if !self.cache_fits(d_key,*alignment,0,*backing,exact))
                             {
                                 if !may_seed || priority == Priority::Prefetch {
                                     immediate_hits.push(refused(destination));

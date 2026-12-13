@@ -46,13 +46,16 @@ impl IoScheduler {
         let index = shard.sub_shard_for_read(read);
         let demand = shard.sub_shards[index].demand.lock();
         let key = (read, request.placement());
+        let exact = self.hard_host(request.placement());
         match demand.entries.get(&key).map(|entry| &entry.state) {
             Some(EntryState::Wanted { seed_key: None }) => None,
-            Some(EntryState::Held { alignment, .. }) => self
-                .usable_cache_alignment(key, *alignment, 0)
+            Some(EntryState::Held {
+                alignment, backing, ..
+            }) => self
+                .cache_fits(key, *alignment, 0, *backing, exact)
                 .then_some(Commitment::Resident),
             Some(_) => Some(Commitment::Pending),
-            None => CoalescedSlab::lookup(self, &demand.gap_slabs, key, false)
+            None => CoalescedSlab::lookup(self, &demand.gap_slabs, key, exact)
                 .map(|_| Commitment::Resident),
         }
     }

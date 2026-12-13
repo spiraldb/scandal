@@ -318,18 +318,25 @@ impl IoScheduler {
         !placement.is_host() || self.budget().is_some_and(|b| b.reserves_host_io())
     }
 
+    pub(super) fn hard_host(&self, placement: MemoryPlacement) -> bool {
+        placement.is_host() && self.budget().is_some_and(|b| b.accountant().is_some())
+    }
+
     /// A metered host can always choose a correctly aligned transfer over
     /// holding an optional allocation while trying to fund a second copy.
     /// Devices cannot rely on the core to copy the cached bytes.
-    pub(super) fn usable_cache_alignment(
+    pub(super) fn cache_fits(
         &self,
         (read, placement): DemandKey,
         alignment: Alignment,
         start: usize,
+        backing: usize,
+        exact: bool,
     ) -> bool {
-        !self.requires_in_place(placement)
-            || (alignment >= read.alignment()
-                && start.is_multiple_of(usize::from(read.alignment())))
+        (!exact || backing <= read.len())
+            && (!self.requires_in_place(placement)
+                || (alignment >= read.alignment()
+                    && start.is_multiple_of(usize::from(read.alignment()))))
     }
 }
 
@@ -347,17 +354,18 @@ impl CoalescedSlab {
         };
         let end = offset.checked_add(u64::from(len))?;
         slabs.iter().enumerate().rev().find_map(|(index, slab)| {
-            if slab.placement != placement || end > slab.end || (exact && slab.backing > read.len())
-            {
+            if slab.placement != placement || end > slab.end {
                 return None;
             }
             let start = usize::try_from(offset.checked_sub(slab.offset)?).ok()?;
             let stop = start.checked_add(len as usize)?;
             (stop <= slab.buffer.len()
-                && scheduler.usable_cache_alignment(
+                && scheduler.cache_fits(
                     (read, placement),
                     slab.buffer.alignment(),
                     start,
+                    slab.backing,
+                    exact,
                 ))
             .then_some((index, start..stop))
         })
@@ -408,7 +416,12 @@ impl Demand {
     /// An irrevocable alias cannot pin a neighbor's bytes. A dense
     /// transfer for a single batch is already covered by its slots.
     /// Check the live members again after unlocked admission callbacks.
-    pub(super) fn accepts_backing(&self, physical: ByteRead, members: &[DemandKey]) -> bool {
+    pub(super) fn accepts_backing(
+        &self,
+        physical: ByteRead,
+        members: &[DemandKey],
+        available: usize,
+    ) -> bool {
         if members.len() <= 1 {
             return true;
         }
@@ -421,6 +434,11 @@ impl Demand {
         let mut owner = None;
         let mut spans = SmallVec::<[(u64, u64); 4]>::new();
         for key in members {
+            // Coverage comes only from slots which can take this result.
+            // An uncovered suffix may be reissued under a separate grant.
+            if !physical.covers(key.0, available) {
+                continue;
+            }
             let Some(entry) = self.entries.get(key) else {
                 continue;
             };
