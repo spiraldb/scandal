@@ -40,6 +40,12 @@ pub struct SortedChunkPlan<K> {
     pub candidates: Option<RowSet>,
 }
 
+impl<K> SortedChunkPlan<K> {
+    pub(super) fn row_count(&self) -> u64 {
+        self.file_row_range.end - self.file_row_range.start
+    }
+}
+
 /// Persistent per-run state combining `ZoneGallop`, `FileCursor`, and chunk plans (`R9`).
 #[derive(Debug)]
 pub struct SortedFileState<K> {
@@ -62,7 +68,7 @@ impl<K: ProbeKey> SortedFileState<K> {
     ) -> VortexResult<Self> {
         let file = plan
             .row_domain()
-            .span()
+            .exact_row_span()
             .ok_or_else(|| vortex_err!("sorted probes require exact physical row counts"))?;
         let mut chunks = Vec::new();
         flatten_sorted_chunks(plan, file, None, None, &mut chunks)?;
@@ -259,14 +265,14 @@ fn flatten_sorted_chunks<K>(
             let all = RowSet::from_range(0..file_span.row_count());
             for part in seq.selected(candidates.as_ref().unwrap_or(&all)) {
                 let part = part?;
-                let span = part.span;
+                let span = part.parent_row_span;
                 let child = part.materialize(None)?;
                 if child.is_proven_empty() {
                     continue;
                 }
-                let child_file_span = RowSpan::new(file_span.to_parent(span.rows()));
+                let child_file_span = RowSpan::new(file_span.to_parent(span.parent_row_range()));
                 let child_visible = visible.as_ref().map(|rows| span.local_selection(rows));
-                let local = candidates.as_ref().map(|_| part.rows);
+                let local = candidates.as_ref().map(|_| part.local_rows);
                 flatten_sorted_chunks(&child, child_file_span, child_visible, local, out)?;
             }
         }
@@ -275,7 +281,7 @@ fn flatten_sorted_chunks<K>(
                 RowSet::from_range(0..file_span.row_count()).difference(&rows)
             });
             out.push(SortedChunkPlan {
-                file_row_range: file_span.rows(),
+                file_row_range: file_span.parent_row_range(),
                 plan: Arc::clone(plan),
                 span: None,
                 preloaded_deleted,

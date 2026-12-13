@@ -184,7 +184,7 @@ impl ScanWorker {
         // boundary is known. The run can only supply an inherited file permit.
         let mut subtree_context = run.child_context(child.physical_index, child.row_placement);
         if self.registration.output.order_buffer().is_some() {
-            let mut next = child.row_placement.delivery().end;
+            let mut next = child.row_placement.require_delivery_row_range()?.end;
             if let Some(gap) = run.gap_after(ordinal) {
                 debug_assert_eq!(gap.start, next);
                 next = gap.end;
@@ -194,7 +194,7 @@ impl ScanWorker {
         }
         // Exact empty seams retire the ordinal. An estimate of zero
         // remains discoverable, including below a known nonempty seam.
-        if child.row_placement.count() == Some(0) {
+        if child.row_placement.exact_physical_rows() == Some(0) {
             return Ok(true);
         }
         let mut satisfaction_by_slot = run.satisfaction_by_slot.clone();
@@ -202,7 +202,7 @@ impl ScanWorker {
         if !self.recheck_subtree(&mut subtree_context, &mut selection)? {
             self.registration
                 .output
-                .mark_pruned(child.row_placement.delivery());
+                .retire_if_placed(child.row_placement.delivery_row_range());
             return Ok(true);
         }
         self.revalidate_satisfaction(&mut satisfaction_by_slot);

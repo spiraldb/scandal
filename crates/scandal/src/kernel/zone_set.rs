@@ -26,12 +26,15 @@ impl ZoneSet {
             let mut zones = bounds.overlapping(run.clone());
             if !zones.is_empty() {
                 if bounds
-                    .range(zones.start)
+                    .zone_row_range(zones.start)
                     .is_some_and(|z| z.start < run.start)
                 {
                     zones.start += 1;
                 }
-                if bounds.range(zones.end - 1).is_some_and(|z| z.end > run.end) {
+                if bounds
+                    .zone_row_range(zones.end - 1)
+                    .is_some_and(|z| z.end > run.end)
+                {
                     zones.end -= 1;
                 }
             }
@@ -51,7 +54,7 @@ impl ZoneSet {
             }
             let start = usize::try_from(run.start).unwrap_or(usize::MAX);
             let last = usize::try_from(end - 1).unwrap_or(usize::MAX);
-            match (bounds.range(start), bounds.range(last)) {
+            match (bounds.zone_row_range(start), bounds.zone_row_range(last)) {
                 (Some(first), Some(last)) => first.start..last.end,
                 _ => 0..0,
             }
@@ -125,7 +128,7 @@ fn project(bounds: &ZoneBounds, input: &RowSet, map: impl Fn(Range<u64>) -> Rang
     // The map is the identity in both directions. Keep even a large
     // checkerboard packed without enumerating its runs.
     if let ZoneBounds::Fixed {
-        zone_len: 1,
+        rows_per_zone: 1,
         row_count,
     } = bounds
         && matches!(input, RowSet::Bitmap { .. })
@@ -210,7 +213,7 @@ mod tests {
         let mut any = Vec::new();
         let mut all = Vec::new();
         for z in 0..bounds.len() {
-            let Some(zone) = bounds.range(z) else {
+            let Some(zone) = bounds.zone_row_range(z) else {
                 unreachable!()
             };
             let hit = zone.clone().any(|r| rows.contains(r));
@@ -244,11 +247,11 @@ mod tests {
         for bounds in [
             ZoneBounds::Ragged(ranges.into()),
             ZoneBounds::Fixed {
-                zone_len: 7,
+                rows_per_zone: 7,
                 row_count: n,
             },
             ZoneBounds::Fixed {
-                zone_len: 1,
+                rows_per_zone: 1,
                 row_count: n,
             },
         ] {
@@ -277,7 +280,7 @@ mod tests {
     fn long_runs_and_sparse_cross_word_zones() {
         let middle = 1_u64 << 32;
         let bounds = ZoneBounds::Fixed {
-            zone_len: 3,
+            rows_per_zone: 3,
             row_count: middle * 3 + 2,
         };
         let points = [middle - 1, middle, middle + 1, middle * 3 + 1];

@@ -16,7 +16,7 @@ struct UpdatingPartitions {
     update_at: usize,
 }
 
-impl PartitionIndex for UpdatingPartitions {
+impl PartitionRowIndex for UpdatingPartitions {
     fn row_count(&self) -> u64 {
         KEYS.len() as u64 * 4
     }
@@ -27,7 +27,7 @@ impl PartitionIndex for UpdatingPartitions {
 }
 
 impl PartitionSource for UpdatingPartitions {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         KEYS.len()
     }
 
@@ -35,7 +35,7 @@ impl PartitionSource for UpdatingPartitions {
         &self.dtype
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 

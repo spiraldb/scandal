@@ -25,7 +25,7 @@ type RunZones<K> = Vec<(Range<u64>, Option<ZoneKeySpan<K>>)>;
 impl MergePlanIo {
     fn physical_count(plan: &Plan) -> VortexResult<u64> {
         plan.row_domain()
-            .exact_count()
+            .exact_rows()
             .ok_or_else(|| vortex_err!("Merge requires exact physical row counts"))
     }
 
@@ -120,14 +120,14 @@ impl MergePlanIo {
                 // filtering winners. Its buffers must cover that same domain.
                 let all = ColMask::all();
                 for column in mapping.columns() {
-                    let rows = RowSet::from_range(0..column.row_count());
+                    let rows = RowSet::from_range(0..Self::physical_count(column)?);
                     Self::collect_plan_reads(column, &rows, &all, true, out)?;
                 }
                 if let Some(val_plan) = validity {
                     let full_rows = RowSet::from_range(0..*row_count);
                     Self::collect_plan_reads(val_plan, &full_rows, &all, true, out)?;
                 }
-                let elem_rows = RowSet::from_range(0..elements.row_count());
+                let elem_rows = RowSet::from_range(0..Self::physical_count(elements)?);
                 Self::collect_plan_reads(elements, &elem_rows, &all, true, out)?;
             }
             Plan::RowSequence(seq) => {
@@ -136,7 +136,7 @@ impl MergePlanIo {
                     let child = part.materialize(None)?;
                     Self::collect_plan_reads(
                         &child,
-                        &part.rows,
+                        &part.local_rows,
                         cols,
                         include_struct_validity,
                         out,
@@ -218,7 +218,7 @@ impl MergePlanIo {
                     let child = part.materialize(None)?;
                     Self::decode_projected_col_chunks(
                         &child,
-                        &part.rows,
+                        &part.local_rows,
                         proj_fids,
                         col_mask,
                         bufs,
@@ -398,12 +398,12 @@ impl MergePlanIo {
                 ..
             } => {
                 let full_rows = RowSet::from_range(0..*row_count);
-                let full_elem_rows = RowSet::from_range(0..elements.row_count());
+                let full_elem_rows = RowSet::from_range(0..Self::physical_count(elements)?);
                 let decoded = mapping.try_map(|column| {
                     let mut chunks = Vec::new();
                     Self::decode_scalar_col_chunks(
                         column,
-                        &RowSet::from_range(0..column.row_count()),
+                        &RowSet::from_range(0..Self::physical_count(column)?),
                         bufs,
                         canonical_slots,
                         col_cache,
@@ -472,7 +472,7 @@ impl MergePlanIo {
                     let child = part.materialize(None)?;
                     Self::decode_scalar_col_chunks(
                         &child,
-                        &part.rows,
+                        &part.local_rows,
                         bufs,
                         canonical_slots,
                         col_cache,
@@ -538,7 +538,7 @@ impl MergePlanIo {
                     let child = part.materialize(None)?;
                     if let Some(b) = Self::decode_struct_validity(
                         &child,
-                        &part.rows,
+                        &part.local_rows,
                         bufs,
                         canonical_slots,
                         col_cache,
@@ -547,7 +547,7 @@ impl MergePlanIo {
                         saw_validity = true;
                         parts.push(b.into_array());
                     } else {
-                        let n = usize::try_from(part.rows.len())
+                        let n = usize::try_from(part.local_rows.len())
                             .map_err(|_| vortex_err!("merge validity exceeds addressable rows"))?;
                         parts.push(
                             BoolArray::new(BitBuffer::new_set(n), Validity::NonNullable)

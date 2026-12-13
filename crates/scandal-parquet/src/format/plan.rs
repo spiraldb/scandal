@@ -250,9 +250,9 @@ impl ParquetFile {
         };
         if has_open_dyn
             && request.static_conjuncts().is_empty()
-            && surviving_rows > plan.row_count()
+            && surviving_rows > plan.estimated_physical_rows()
         {
-            let page_pruned_rows = surviving_rows - plan.row_count();
+            let page_pruned_rows = surviving_rows - plan.estimated_physical_rows();
             dynamic_zones_pruned = dynamic_zones_pruned
                 .saturating_add((page_pruned_rows / ROWS_PER_PRUNED_ZONE).max(1));
         }

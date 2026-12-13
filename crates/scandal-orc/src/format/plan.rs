@@ -178,7 +178,7 @@ impl StrideEvidence {
 impl ZoneSource for StrideEvidence {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.rows.max(1),
+            rows_per_zone: self.rows.max(1),
             row_count: self.rows,
         }
     }

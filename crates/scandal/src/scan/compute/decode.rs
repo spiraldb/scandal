@@ -360,7 +360,7 @@ pub(super) fn decode_selection(
             exec_ctx,
         ),
         Plan::RowSequence(seq) => {
-            let single = seq.region_count() == 1;
+            let single = seq.partition_count() == 1;
             // Root slots are keyed by local rows, which can coincide in adjacent partitions.
             let isolate_slots = (is_root || bindings.program.is_none()) && !single;
             let mut chunks = Vec::new();
@@ -380,7 +380,7 @@ pub(super) fn decode_selection(
                     decode_cache,
                     bindings,
                     &child,
-                    &part.rows,
+                    &part.local_rows,
                     buffers,
                     masks,
                     &plan_path.push(PlanStep::Child(part.index)),
@@ -388,12 +388,12 @@ pub(super) fn decode_selection(
                     allow_canonicalize,
                     exec_ctx,
                 )?;
-                if chunk.len() as u64 != part.rows.len() {
+                if chunk.len() as u64 != part.local_rows.len() {
                     vortex_bail!(
                         "partition {} decoded {} rows for {} selected positions",
                         part.index,
                         chunk.len(),
-                        part.rows.len()
+                        part.local_rows.len()
                     );
                 }
                 if single {
@@ -493,7 +493,7 @@ pub(super) fn decode_selection(
             }
             let mut dict_arr = DictArray::try_new(codes_arr, values_arr)?;
             if *all_values_referenced
-                && codes.row_domain().exact_count() == Some(dict_arr.len() as u64)
+                && codes.row_domain().exact_rows() == Some(dict_arr.len() as u64)
             {
                 // SAFETY: `Plan::Dict` guarantees all values are referenced on an unfiltered full read.
                 dict_arr = unsafe { dict_arr.set_all_values_referenced(true) };

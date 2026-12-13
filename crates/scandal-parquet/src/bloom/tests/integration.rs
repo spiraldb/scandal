@@ -190,7 +190,7 @@ fn indexed_zones(plan: &Arc<Plan>) -> VortexResult<Vec<Zone>> {
                 }
             }
             Plan::RowSequence(RowSequence::OnDemand(seq)) => {
-                for idx in 0..seq.region_count() {
+                for idx in 0..seq.partition_count() {
                     walk(&seq.materialize(idx, None)?, next_row, out)?;
                 }
             }
@@ -200,10 +200,10 @@ fn indexed_zones(plan: &Arc<Plan>) -> VortexResult<Vec<Zone>> {
                 index: evidence,
             } => {
                 let start = *next_row;
-                *next_row += data.row_count();
+                *next_row += data.estimated_physical_rows();
                 out.push((start..*next_row, Arc::clone(evidence)));
             }
-            _ => *next_row += plan.row_count(),
+            _ => *next_row += plan.estimated_physical_rows(),
         }
         Ok(())
     }
@@ -237,7 +237,7 @@ fn planned_zones_probe_their_own_row_group_bloom_filter() -> VortexResult<()> {
         }
         covered += n;
     }
-    assert_eq!(covered, file.file.row_count());
+    assert_eq!(covered, file.file.estimated_physical_rows());
     let probes = u64::try_from(zones.len()).unwrap_or(0);
     assert_eq!(
         counters.snapshot(),
@@ -374,7 +374,7 @@ fn selective_lazy_open_preserves_reordered_physical_schema() -> VortexResult<()>
         request.expand_table_file(&table, &node, &mut io),
     )?;
     assert_eq!(plan.dtype(), &table);
-    assert_eq!(plan.row_count(), 12);
+    assert_eq!(plan.estimated_physical_rows(), 12);
     Ok(())
 }
 
@@ -443,7 +443,7 @@ fn pruned_file_still_probes_the_original_row_groups() -> VortexResult<()> {
     let counters = Arc::new(IndexProbeCounters::default());
     let plan = file.plan(Some(filter), &counters)?;
     let zones = indexed_zones(&plan)?;
-    assert_eq!(plan.row_count(), 8);
+    assert_eq!(plan.estimated_physical_rows(), 8);
     assert_eq!(counters.snapshot().probes, 0);
 
     // Physical groups 1 and 2 now start at compacted rows 0 and 4.
@@ -462,7 +462,7 @@ fn pruned_file_still_probes_the_original_row_groups() -> VortexResult<()> {
         )?));
         covered += count;
     }
-    assert_eq!(covered, plan.row_count());
+    assert_eq!(covered, plan.estimated_physical_rows());
     Ok(())
 }
 

@@ -157,14 +157,14 @@ impl ProjectionBatch {
         col: FieldId,
     ) -> VortexResult<Option<Search<'_>>> {
         let selection = &self.selections[id.0];
-        let n = selection.plan.row_count();
+        let n = selection.plan.estimated_physical_rows();
         if selection.rows.len() != n || !selection.rows.covers_range(0..n) {
             return Ok(None);
         }
         let Some(plan) = DecodeCache::direct_column(&selection.plan, &selection.masks, col)? else {
             return Ok(None);
         };
-        if plan.row_domain().exact_count() != Some(n) {
+        if plan.row_domain().exact_rows() != Some(n) {
             return Ok(None);
         }
         Ok(Some(Search {

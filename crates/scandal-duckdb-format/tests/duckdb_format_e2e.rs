@@ -1069,7 +1069,7 @@ fn duckdb_v152_empty_table_all_deleted_custom_schema_hugeint_uuid_and_checksum_f
 
     // 1. `empty_tbl` (`0` rows, `0` RowGroups)
     let empty_plan = db.table_plan("empty_tbl")?;
-    assert_eq!(empty_plan.row_count(), 0);
+    assert_eq!(empty_plan.estimated_physical_rows(), 0);
     let empty_program = Arc::new(ScanProgram::project_all(empty_plan.dtype(), None));
     let empty_batches = execute_scan_parallel(
         empty_plan,

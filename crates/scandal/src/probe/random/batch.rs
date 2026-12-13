@@ -6,7 +6,10 @@ use vortex_mask::Mask;
 
 use crate::sync::Waiter;
 
-/// Physical row address (`(file_idx, local_row)` or global Iceberg v3 `_row_id` / ANN vector hit).
+/// Encoded physical row address for a random probe.
+///
+/// The pair `(file_idx, local_row)` determines ordering and hashing. A file
+/// index of `u32::MAX` encodes a table-wide ordinal, including in struct literals.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RowAddress {
     /// Target file / run index inside a multi-file table (`0` for single-file plans).
@@ -16,7 +19,7 @@ pub struct RowAddress {
 }
 
 impl RowAddress {
-    /// Creates an explicit `(file_idx, local_row)` physical address.
+    /// Creates a file-relative address, or a global address if `file_idx == u32::MAX`.
     #[must_use]
     pub const fn new(file_idx: u32, local_row: u64) -> Self {
         Self {
@@ -38,6 +41,28 @@ impl RowAddress {
     #[must_use]
     pub const fn is_global(&self) -> bool {
         self.file_idx == u32::MAX
+    }
+}
+
+/// Coordinates used for routing after decoding the public request pair.
+#[derive(Debug)]
+pub(super) enum RowCoordinates {
+    File { file_index: u32, row_in_file: u64 },
+    Global { row_in_table: u64 },
+}
+
+impl From<RowAddress> for RowCoordinates {
+    fn from(address: RowAddress) -> Self {
+        if address.is_global() {
+            Self::Global {
+                row_in_table: address.local_row,
+            }
+        } else {
+            Self::File {
+                file_index: address.file_idx,
+                row_in_file: address.local_row,
+            }
+        }
     }
 }
 

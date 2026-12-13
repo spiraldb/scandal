@@ -128,7 +128,7 @@ impl ZoneSource for ColZoneEvidence {
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let mut out = Vec::with_capacity(live_zones.selected_count());
         for z in live_zones.ordinals() {
-            let zr = self.bounds.range(z).unwrap();
+            let zr = self.bounds.zone_row_range(z).unwrap();
             out.push(req.try_satisfy_from_zone_stats(
                 self.zones.get(z),
                 zr.end - zr.start,
@@ -225,7 +225,7 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
     );
 
     let bounds = ZoneBounds::Fixed {
-        zone_len: 100,
+        rows_per_zone: 100,
         row_count: 200,
     };
     let k_zones = vec![
@@ -516,7 +516,7 @@ fn nullable_struct_does_not_fold_from_unmasked_child_zone_stats() -> VortexResul
         Nullability::Nullable,
     );
     let bounds = ZoneBounds::Fixed {
-        zone_len: 4,
+        rows_per_zone: 4,
         row_count: 4,
     };
     let k_zones = vec![ZoneStats {

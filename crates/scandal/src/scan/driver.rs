@@ -124,29 +124,36 @@ impl OutputControl {
     }
 
     #[inline]
-    pub(crate) fn is_past_limit_cutoff(&self, row_start: u64) -> bool {
+    pub(crate) fn is_past_limit_cutoff(&self, delivery_row_start: u64) -> bool {
         match self {
             Self::RowOrdered { buffer, .. } => {
-                row_start >= buffer.row_limit().speculative_cutoff_row()
+                delivery_row_start >= buffer.row_limit().delivery_cutoff_row_hint()
             }
             Self::Unordered { limit, .. } => limit
                 .as_ref()
-                .is_some_and(|rl| row_start >= rl.speculative_cutoff_row()),
+                .is_some_and(|rl| delivery_row_start >= rl.delivery_cutoff_row_hint()),
         }
     }
 
     #[inline]
-    pub(crate) fn is_pioneer(&self, row_start: u64) -> bool {
+    pub(crate) fn is_pioneer(&self, delivery_row_start: u64) -> bool {
         match self {
-            Self::RowOrdered { buffer, .. } => row_start <= buffer.next_expected_row(),
-            Self::Unordered { limit, .. } => limit.is_some() && row_start == 0,
+            Self::RowOrdered { buffer, .. } => delivery_row_start <= buffer.next_delivery_row(),
+            Self::Unordered { limit, .. } => limit.is_some() && delivery_row_start == 0,
+        }
+    }
+
+    /// A deferred directory may be rejected before it has any positions.
+    pub(crate) fn retire_if_placed(&self, delivery_row_range: Option<Range<u64>>) {
+        if let Some(range) = delivery_row_range {
+            self.mark_pruned(range);
         }
     }
 
     #[inline]
-    pub(crate) fn mark_pruned(&self, row_range: Range<u64>) {
+    pub(crate) fn mark_pruned(&self, delivery_row_range: Range<u64>) {
         if let Self::RowOrdered { buffer, .. } = self {
-            buffer.guard(row_range).emit_empty();
+            buffer.guard(delivery_row_range).emit_empty();
         }
     }
 }
@@ -262,12 +269,12 @@ impl Scan {
     /// An unopened root with an exact extent can estimate batches without
     /// expanding any children. This estimate is never a correctness bound.
     #[must_use]
-    pub fn initial_work_units(&self) -> usize {
+    pub fn initial_work_units_hint(&self) -> usize {
         let root = &self.traversal.root;
         let units = root.work_units();
         if units == 1
             && root.has_lazy_nodes()
-            && let Some(rows) = root.row_domain().exact_count()
+            && let Some(rows) = root.row_domain().exact_rows()
         {
             return usize::try_from(rows)
                 .unwrap_or(usize::MAX)

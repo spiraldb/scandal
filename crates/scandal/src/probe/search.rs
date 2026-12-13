@@ -41,11 +41,11 @@ impl Search<'_> {
             | Plan::Indexed { data, .. } => self.probe_plan(data, keys, order),
             Plan::RowSequence(seq) => {
                 let mut runs = Vec::new();
-                let rows = RowSet::from_range(0..seq.row_count());
+                let rows = RowSet::from_range(0..seq.estimated_physical_rows());
                 for part in seq.selected(&rows) {
                     let part = part?;
                     let child = part.materialize(None)?;
-                    if child.row_domain().exact_count() != Some(part.span.row_count())
+                    if child.row_domain().exact_rows() != Some(part.parent_row_span.row_count())
                         || child.dtype() != seq.dtype()
                     {
                         return Ok(None);
@@ -53,7 +53,7 @@ impl Search<'_> {
                     let Some(hits) = self.probe_plan(&child, keys, order)? else {
                         return Ok(None);
                     };
-                    hits.visit_runs(|run| runs.push(part.span.to_parent(run)));
+                    hits.visit_runs(|run| runs.push(part.parent_row_span.to_parent(run)));
                 }
                 Ok(Some(RowSet::from_ranges(runs)))
             }

@@ -244,7 +244,7 @@ pub(crate) fn resolve_unnest_offsets(
         combined_valid.as_ref(),
         target
             .elements
-            .require_row_count("UNNEST element coordinates")?,
+            .require_exact_physical_rows("UNNEST element coordinates")?,
         exec_ctx,
         |parent, span| {
             parent_ords.push(parent);

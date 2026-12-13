@@ -28,12 +28,12 @@ impl LazyNode for File {
         LazyLayout::Opaque
     }
 
-    fn row_count(&self) -> u64 {
-        self.0.estimate()
+    fn estimated_physical_rows(&self) -> u64 {
+        self.0.estimated_rows()
     }
 
-    fn has_exact_row_count(&self) -> bool {
-        self.0.exact_count().is_some()
+    fn has_exact_physical_rows(&self) -> bool {
+        self.0.exact_rows().is_some()
     }
 
     fn dtype(&self) -> &DType {
@@ -114,7 +114,7 @@ struct Resident(Arc<ZoneFacts>);
 impl ZoneSource for Resident {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 2,
+            rows_per_zone: 2,
             row_count: 2,
         }
     }
@@ -154,7 +154,7 @@ fn restricted_partitions_preserve_bounds_but_invalidate_exact_extrema() -> Vorte
         };
         let facts = ZoneFacts::column(
             ZoneBounds::Fixed {
-                zone_len: 2,
+                rows_per_zone: 2,
                 row_count: 2,
             },
             input.clone(),

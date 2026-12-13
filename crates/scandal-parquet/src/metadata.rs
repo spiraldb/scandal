@@ -1064,11 +1064,11 @@ impl LazyNode for ParquetLazyFileNode {
         LazyLayout::Opaque
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         self.exact_rows
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.row_count
     }
 

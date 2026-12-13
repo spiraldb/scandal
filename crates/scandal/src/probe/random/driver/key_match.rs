@@ -106,11 +106,8 @@ pub(super) fn prune_chunk_zones_for_keys(
     keys: &[CompositeKey],
 ) -> (Vec<(u32, CompositeKey)>, RowSet, u64, u64) {
     let Some((z_src, z_delta)) = chunk.zones.last() else {
-        let all_cands: Vec<(u32, CompositeKey)> = keys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| (u32::try_from(i).unwrap_or(u32::MAX), k.clone()))
-            .collect();
+        let all_cands: Vec<(u32, CompositeKey)> =
+            (0..=u32::MAX).zip(keys.iter().cloned()).collect();
         return (all_cands, RowSet::from_range(0..chunk_rows), 0, 1);
     };
 
@@ -126,10 +123,10 @@ pub(super) fn prune_chunk_zones_for_keys(
     let mut zone_has_match = vec![false; nzones];
     let mut surviving_cands: Vec<(u32, CompositeKey)> = Vec::new();
 
-    for (req_i, key) in keys.iter().enumerate() {
+    for (req_i, key) in (0..=u32::MAX).zip(keys) {
         let mut any_zone_for_key = false;
         for (z, z_matched) in zone_has_match.iter_mut().enumerate() {
-            if let Some(zr) = bounds.range(z)
+            if let Some(zr) = bounds.zone_row_range(z)
                 && (zr.end <= chunk_in_src_start || zr.start >= chunk_in_src_end)
             {
                 continue;
@@ -140,7 +137,7 @@ pub(super) fn prune_chunk_zones_for_keys(
             }
         }
         if any_zone_for_key {
-            surviving_cands.push((u32::try_from(req_i).unwrap_or(u32::MAX), key.clone()));
+            surviving_cands.push((req_i, key.clone()));
         }
     }
 
@@ -148,7 +145,7 @@ pub(super) fn prune_chunk_zones_for_keys(
     let mut pruned = 0_u64;
     let mut touched = 0_u64;
     for (z, &hit) in zone_has_match.iter().enumerate() {
-        let Some(zr) = bounds.range(z) else {
+        let Some(zr) = bounds.zone_row_range(z) else {
             continue;
         };
         if zr.end <= chunk_in_src_start || zr.start >= chunk_in_src_end {

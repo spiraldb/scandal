@@ -12,7 +12,7 @@ use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::{LayoutId, LayoutRef};
 
 use scandal::format::LayoutDemand;
-use scandal::plan::{PartitionIndex, PartitionSource, Plan};
+use scandal::plan::{PartitionRowIndex, PartitionSource, Plan};
 
 use crate::field_table::{SharedFieldDemands, VortexFieldTable};
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
@@ -41,7 +41,7 @@ struct VortexStructSequence {
 impl fmt::Debug for VortexStructSequence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VortexStructSequence")
-            .field("windows", &self.region_count())
+            .field("windows", &self.partition_count())
             .field("row_count", &self.row_count())
             .finish_non_exhaustive()
     }
@@ -58,11 +58,11 @@ impl PartitionSource for VortexStructSequence {
         false
     }
 
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         self.indices.len()
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -78,7 +78,7 @@ impl PartitionSource for VortexStructSequence {
         let Some(win) = self.windows[self.indices.clone()].get(idx) else {
             vortex_bail!(
                 "VortexStructSequence index {idx} out of bounds (len={})",
-                self.region_count()
+                self.partition_count()
             );
         };
         if runtime_demand.is_some_and(LayoutDemand::is_empty) {
@@ -127,7 +127,7 @@ impl PartitionSource for VortexStructSequence {
     }
 }
 
-impl PartitionIndex for VortexStructSequence {
+impl PartitionRowIndex for VortexStructSequence {
     fn row_count(&self) -> u64 {
         self.rows.end - self.rows.start
     }

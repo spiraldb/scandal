@@ -31,9 +31,9 @@ impl ScanWorker {
                     };
                     selection.live_rows = selection.live_rows.difference(&deleted);
                     if selection.live_rows.is_empty() {
-                        self.registration
-                            .output
-                            .mark_pruned(subtree.subtree_context.row_placement.delivery());
+                        self.registration.output.retire_if_placed(
+                            subtree.subtree_context.row_placement.delivery_row_range(),
+                        );
                     } else {
                         self.registration.frontier.publish(subtree, None);
                     }
@@ -82,9 +82,9 @@ impl ScanWorker {
                         if let LazyStep::Expand(Some(meta)) = step {
                             self.maybe_enqueue_empty_result_cache(meta);
                         }
-                        self.registration
-                            .output
-                            .mark_pruned(subtree.subtree_context.row_placement.delivery());
+                        self.registration.output.retire_if_placed(
+                            subtree.subtree_context.row_placement.delivery_row_range(),
+                        );
                     } else {
                         if let LazyStep::Expand(meta) = step
                             && subtree.plan.cache_identity().is_none()

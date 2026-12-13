@@ -92,7 +92,7 @@ impl ZoneFacts {
         // A ragged partition may have millions of cuts. Check only requested
         // coordinates, since these hints can never certify coverage.
         req.zone_ranking_hints(bounds, zones, |z| {
-            if self.bounds.range(z) != bounds.range(z) {
+            if self.bounds.zone_row_range(z) != bounds.zone_row_range(z) {
                 return None;
             }
             stats.get(z)?.as_ref()
@@ -139,7 +139,7 @@ impl ZoneFacts {
         whole
             .ordinals()
             .map(|z| {
-                let range = self.bounds.range(z)?;
+                let range = self.bounds.zone_row_range(z)?;
                 let rows = range.end.checked_sub(range.start)?;
                 answer(stats.and_then(|s| s[z].as_ref()), rows)
             })

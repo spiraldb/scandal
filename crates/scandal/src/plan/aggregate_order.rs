@@ -20,8 +20,8 @@ impl SumBounds {
     /// Even an exact partial can hide an intermediate overflow when
     /// appended to an earlier input. A row-count estimate cannot bound it.
     pub(crate) fn permits_summary(&self, node: &dyn LazyNode) -> bool {
-        let rows = if node.has_exact_row_count() {
-            node.row_count()
+        let rows = if node.has_exact_physical_rows() {
+            node.estimated_physical_rows()
         } else if let Some(rows) = node
             .exact_summary(&AggRequest::row_count())
             .and_then(|count| count.as_primitive_opt()?.as_::<u64>())
@@ -126,7 +126,7 @@ impl SumBounds {
             return false;
         }
         selected.ordinals().enumerate().all(|(offset, zone)| {
-            let Some(span) = bounds.range(zone).filter(|span| !span.is_empty()) else {
+            let Some(span) = bounds.zone_row_range(zone).filter(|span| !span.is_empty()) else {
                 return false;
             };
             Self::extrema(minima[offset].as_ref(), maxima[offset].as_ref())
@@ -171,7 +171,7 @@ mod tests {
         let proof = proof();
         let selected = ZoneSelection::from_iter([true, false, true]);
         let bounds = ZoneBounds::Fixed {
-            zone_len: 2,
+            rows_per_zone: 2,
             row_count: 5,
         };
         let mut columns = [

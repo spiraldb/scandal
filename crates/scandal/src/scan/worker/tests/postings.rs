@@ -226,7 +226,7 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
         panic!("resident lookup requested I/O")
     };
     assert_eq!(splitter.stats().zones_evaluated, 0);
-    assert_eq!(parts.iter().map(|p| p.estimated_rows).sum::<u64>(), 4);
+    assert_eq!(parts.iter().map(|p| p.estimated_live_rows).sum::<u64>(), 4);
     let mut actual = Vec::new();
     for part in parts {
         actual.extend(scan_rows(

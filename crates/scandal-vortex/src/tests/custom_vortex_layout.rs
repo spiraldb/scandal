@@ -115,7 +115,7 @@ struct TenantEpochLeaf {
 
 impl LeafNode for TenantEpochLeaf {
     fn row_count(&self) -> u64 {
-        self.inner.row_count()
+        self.inner.estimated_physical_rows()
     }
 
     fn dtype(&self) -> &DType {
@@ -285,7 +285,7 @@ struct CustomTenantZoneSource {
 impl ZoneSource for CustomTenantZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.rows.max(1),
+            rows_per_zone: self.rows.max(1),
             row_count: self.rows,
         }
     }
@@ -595,7 +595,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
             .with_cached_footer(vxf.footer().clone())
             .with_registry(registry),
     )));
-    assert_eq!(custom_plan.row_count(), TOTAL_ROWS as u64);
+    assert_eq!(custom_plan.estimated_physical_rows(), TOTAL_ROWS as u64);
     assert_eq!(metrics.struct_lowers.load(Ordering::Relaxed), 0);
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -628,7 +628,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     };
     assert!(metrics.struct_lowers.load(Ordering::Relaxed) >= 11);
     assert_eq!(splits.len(), 4);
-    let total_est_rows: u64 = splits.iter().map(|s| s.estimated_rows).sum();
+    let total_est_rows: u64 = splits.iter().map(|s| s.estimated_live_rows).sum();
     assert_eq!(
         total_est_rows, 1_024,
         "Splitter must prune 6/10 zones via CustomTenantZoneSource, leaving 4 * 256 = 1,024 rows!"

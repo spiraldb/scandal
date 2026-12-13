@@ -75,7 +75,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         let Plan::Deleted { data, deletes } = expanded.as_ref() else {
             vortex_bail!("expected a snapshot-wide delete");
         };
-        assert_eq!(data.row_count(), 8);
+        assert_eq!(data.estimated_physical_rows(), 8);
         let PreloadedDeletes::Excluded(rows) = deletes.preloaded() else {
             vortex_bail!("expected preloaded positional deletes");
         };
@@ -83,7 +83,13 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
     }
     let all = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype))
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-    assert_eq!(snapshot.expand(&all, &mut io).await?.row_count(), 8);
+    assert_eq!(
+        snapshot
+            .expand(&all, &mut io)
+            .await?
+            .estimated_physical_rows(),
+        8
+    );
     Ok(())
 }
 

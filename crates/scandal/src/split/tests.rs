@@ -20,7 +20,7 @@ use crate::format::ExpansionRequest;
 use crate::format::LayoutDemand;
 use crate::kernel::RowSet;
 use crate::plan::{
-    DeleteSource, IoCx, LazyLayout, LazyNode, PartitionIndex, PartitionSource, Plan,
+    DeleteSource, IoCx, LazyLayout, LazyNode, PartitionRowIndex, PartitionSource, Plan,
     PreloadedDeletes, PruneDecision, RowIdLeaf,
 };
 
@@ -31,10 +31,10 @@ static DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
 struct Groups;
 
 impl PartitionSource for Groups {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         2
     }
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -52,7 +52,7 @@ impl PartitionSource for Groups {
     }
 }
 
-impl PartitionIndex for Groups {
+impl PartitionRowIndex for Groups {
     fn row_count(&self) -> u64 {
         5
     }
@@ -76,10 +76,10 @@ impl LazyNode for File {
         LazyLayout::Opaque
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         5
     }
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         !matches!(self, Self::Estimated)
     }
     fn dtype(&self) -> &DType {
@@ -136,7 +136,7 @@ fn split_pruning_and_expansion_use_one_binding() -> VortexResult<()> {
         vortex_bail!("unexpected I/O");
     };
     assert_eq!(splits.len(), 1);
-    assert_eq!(splits[0].row_range, 0..5);
+    assert_eq!(splits[0].root_row_range, 0..5);
     assert_eq!(splitter.stats().lazy_expansions, 1);
 
     let mut splitter = Splitter::new(file, 1).with_request(request);
@@ -175,11 +175,11 @@ impl PartitionSource for SparseGroups {
         false
     }
 
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         1024
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -196,7 +196,7 @@ impl PartitionSource for SparseGroups {
     }
 }
 
-impl PartitionIndex for SparseGroups {
+impl PartitionRowIndex for SparseGroups {
     fn row_count(&self) -> u64 {
         2048
     }
@@ -219,8 +219,8 @@ fn balancing_virtual_runs_does_not_open_children() -> VortexResult<()> {
         let width = 2048 / target as u64;
         for (i, part) in parts.iter().enumerate() {
             let start = i as u64 * width;
-            assert_eq!(part.row_range, start..start + width);
-            assert_eq!(part.plan.row_count(), width);
+            assert_eq!(part.root_row_range, start..start + width);
+            assert_eq!(part.plan.estimated_physical_rows(), width);
         }
         assert_eq!(groups.0.load(Ordering::Relaxed), 0);
     }
@@ -236,8 +236,8 @@ fn split_opens_only_live_partitions_and_propagates_required_errors() -> VortexRe
         vortex_bail!("unexpected I/O");
     };
     assert_eq!(groups.0.load(Ordering::Relaxed), 1);
-    assert_eq!(parts.first().map(|p| p.row_range.start), Some(2046));
-    assert_eq!(parts.last().map(|p| p.row_range.end), Some(2048));
+    assert_eq!(parts.first().map(|p| p.root_row_range.start), Some(2046));
+    assert_eq!(parts.last().map(|p| p.root_row_range.end), Some(2048));
 
     let data = Plan::from_partition_source(groups);
     let Err(err) = split(data, preloaded()) else {
@@ -266,8 +266,8 @@ fn pruned_group_preserves_physical_offsets_for_positional_deletes() -> VortexRes
         let [live] = splits.as_slice() else {
             vortex_bail!("expected only row 3 to survive, got {splits:?}");
         };
-        assert_eq!(live.row_range, 3..5);
-        assert_eq!(live.estimated_rows, 1);
+        assert_eq!(live.root_row_range, 3..5);
+        assert_eq!(live.estimated_live_rows, 1);
         let Plan::Deleted { deletes, .. } = live.plan.as_ref() else {
             vortex_bail!("lost positional delete");
         };
@@ -295,8 +295,8 @@ fn distributed_ranges_require_stable_file_positions_even_without_deletes() -> Vo
         let SplitterProgress::Done(parts) = split(File::QueryAware)? else {
             vortex_bail!("unexpected I/O");
         };
-        assert_eq!(parts.first().map(|p| p.row_range.start), Some(3));
-        assert_eq!(parts.last().map(|p| p.row_range.end), Some(5));
+        assert_eq!(parts.first().map(|p| p.root_row_range.start), Some(3));
+        assert_eq!(parts.last().map(|p| p.root_row_range.end), Some(5));
         assert!(split(File::Compacted).is_err());
         assert!(matches!(split(File::Pruned)?, SplitterProgress::Done(parts) if parts.is_empty()));
     }
@@ -380,7 +380,7 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     let Plan::Deleted { data, deletes } = expanded.as_ref() else {
         vortex_bail!("lost mask")
     };
-    assert_eq!(data.row_count(), 2);
+    assert_eq!(data.estimated_physical_rows(), 2);
     let PreloadedDeletes::Excluded(mask) = deletes.preloaded() else {
         vortex_bail!("expected delete")
     };
@@ -414,7 +414,7 @@ fn incomplete_evidence_cannot_drop_rows_at_split_time() -> VortexResult<()> {
             vortex_bail!("unexpected I/O")
         };
         assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].row_range, 0..4);
+        assert_eq!(parts[0].root_row_range, 0..4);
         assert_eq!(splitter.stats().zones_evaluated, 0);
     }
     Ok(())

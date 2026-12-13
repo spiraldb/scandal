@@ -82,7 +82,7 @@ Price      [0 1 2 3][4 5 6 7]</code></pre>
     <p>A directly addressed directory can locate a child without visiting its predecessors. A linked directory may need to traverse every preceding page. Either representation can bound the number of descriptors in memory.</p>
     <p>The simplified interface separates information already in the directory from operations that can require I/O.</p>
     <pre><code>trait PartitionSource {
-    fn region_count(&amp;self) -&gt; usize;
+    fn partition_count(&amp;self) -&gt; usize;
     fn extent(&amp;self, i: usize) -&gt; Extent;
     fn child(&amp;self, i: usize) -&gt; Access&lt;Layout&gt;;
 }
@@ -90,7 +90,7 @@ enum Access&lt;T&gt; {
     Resident(T),
     Discover(Recipe),
 }</code></pre>
-    <p>It’s quite reasonable for <code>region_count()</code> to return a billion while <code>extent(i)</code> returns <code>Unknown</code>. We know how many files the directory lists. We may have to open a file to find out how many rows it contains.</p>
+    <p>It’s quite reasonable for <code>partition_count()</code> to return a billion while <code>extent(i)</code> returns <code>Unknown</code>. We know how many files the directory lists. We may have to open a file to find out how many rows it contains.</p>
     <p><code>child(i)</code> returns either a description the caller can use immediately or a recipe naming the versioned object, required ranges and decode work. Returning the recipe gives the scheduler a choice about when to spend a request slot on discovery.</p>
     <p>An unordered request for one row can open a bounded set of children and use the first match. For a complete aggregate the cursor keeps advancing until every child contributes or is ruled out. If the manifest has no country facts, even H’s footer may be necessary.</p>
 

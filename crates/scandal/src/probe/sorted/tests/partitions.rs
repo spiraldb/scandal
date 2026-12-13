@@ -17,7 +17,7 @@ use crate::host::MemoryObjectDriver;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{SortOrder, ZoneKeySpan};
 use crate::plan::{
-    ColMask, ConstantLeaf, DeleteSource, FieldId, IoCx, PartitionIndex, PartitionSource, Plan,
+    ColMask, ConstantLeaf, DeleteSource, FieldId, IoCx, PartitionRowIndex, PartitionSource, Plan,
     RowSet, ShareId,
 };
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
@@ -46,11 +46,11 @@ impl Pairs {
 }
 
 impl PartitionSource for Pairs {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         self.0.len()
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -66,9 +66,9 @@ impl PartitionSource for Pairs {
     }
 }
 
-impl PartitionIndex for Pairs {
+impl PartitionRowIndex for Pairs {
     fn row_count(&self) -> u64 {
-        self.region_count() as u64 * 2
+        self.partition_count() as u64 * 2
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {

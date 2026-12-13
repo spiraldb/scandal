@@ -20,7 +20,7 @@ use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use scandal::plan::{
-    ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan,
+    ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionRowIndex, PartitionSource, Plan,
     ReadBuffers, RowIdLeaf, RowSet, gt_eq, lit, root,
 };
 use tokio::runtime::{Builder, Runtime};
@@ -43,11 +43,11 @@ const TOTAL: u64 = GROUPS as u64 * ROWS;
 struct Groups(AtomicUsize);
 
 impl PartitionSource for Groups {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         GROUPS
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -61,7 +61,7 @@ impl PartitionSource for Groups {
     }
 }
 
-impl PartitionIndex for Groups {
+impl PartitionRowIndex for Groups {
     fn row_count(&self) -> u64 {
         TOTAL
     }

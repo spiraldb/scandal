@@ -32,7 +32,7 @@ struct Metadata(ObjectSpec);
 impl ZoneSource for Metadata {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 1,
+            rows_per_zone: 1,
             row_count: 2,
         }
     }
@@ -122,7 +122,7 @@ struct ShortBounds;
 impl ZoneSource for ShortBounds {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 1,
+            rows_per_zone: 1,
             row_count: 2,
         }
     }

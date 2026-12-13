@@ -518,17 +518,13 @@ async fn hydrate_deferred_columns_via_random_probe(
     );
     // Keep winner order and duplicates when translating physical rows into probe addresses.
     let parts = plan_for_row_addresses(probe_source, &rows, proj_mask.clone(), &io).await?;
-    let starts: Vec<u64> = parts.iter().map(|part| part.rows.start).collect();
     let addrs = rows
         .into_iter()
         .map(|row| {
-            let part = starts.partition_point(|&start| start <= row).checked_sub(1);
-            part.filter(|&part| parts[part].rows.contains(&row))
-                .and_then(|part| {
-                    Some(RowAddress::new(
-                        u32::try_from(part).ok()?,
-                        row - starts[part],
-                    ))
+            PlanPart::locate(&parts, row)
+                .and_then(|(index, row_in_file)| {
+                    let index = u32::try_from(index).ok()?;
+                    (index != u32::MAX).then(|| RowAddress::new(index, row_in_file))
                 })
                 .ok_or_else(|| {
                     DataFusionError::Internal(format!("row address {row} is outside the table"))
@@ -615,7 +611,7 @@ fn try_rewrite_topk_probe(
     }
 
     if scandal.has_row_address()
-        || !scandal.table().plan().has_exact_row_count()
+        || !scandal.table().plan().has_exact_physical_rows()
         || scandal.output_ordering().is_some()
         || scandal.is_lazy_files()
         || scandal.nested_field_masks().is_some()

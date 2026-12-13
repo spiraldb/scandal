@@ -250,7 +250,7 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
             .clone();
         let metadata =
             vortex_file_node(&state.path, state.file.footer(), &*state.scan_file.segments)?;
-        let rows = global.filter.file_rows(metadata.row_count());
+        let rows = global.filter.file_rows(state.file.footer().row_count());
         let request = global.scan_request(global.max_threads, is_remote_path(&state.path));
         let scan = bind_reader_scan(metadata, &state.path, io, request, rows, global.max_threads)?;
         if state.v3.set(scan).is_err() {
@@ -307,7 +307,11 @@ pub(crate) fn bind_reader_scan(
     rows: FileRows,
     max_threads: usize,
 ) -> VortexResult<ScandalFileScan> {
-    let extent = metadata.row_count();
+    vortex_ensure!(
+        metadata.has_exact_physical_rows(),
+        "DuckDB file selections require an exact extent"
+    );
+    let extent = metadata.estimated_physical_rows();
     let (plan, count) = match rows {
         FileRows::All => (Plan::Lazy(metadata), extent),
         FileRows::Some(rows) => {

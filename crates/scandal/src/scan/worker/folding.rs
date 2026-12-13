@@ -92,8 +92,11 @@ impl ScanWorker {
         if (group.is_none() && !program.is_aggregate()) || !data.preserves_physical_rows() {
             return Ok(None);
         }
-        let Some(fold) = ZoneFold::selected(bounds, data.row_count(), &decision.candidate_rows)
-        else {
+        let Some(fold) = ZoneFold::selected(
+            bounds,
+            data.estimated_physical_rows(),
+            &decision.candidate_rows,
+        ) else {
             return Ok(None);
         };
         let fold = fold.require_proofs(self.planner.residuals(&subtree.satisfaction_by_slot));
@@ -132,7 +135,7 @@ impl ScanWorker {
             // siblings. Include every live zone for a whole-domain proof.
             let whole_domain = self
                 .reduction_row_count
-                .filter(|&rows| data.row_domain().exact_count() == Some(rows))
+                .filter(|&rows| data.row_domain().exact_rows() == Some(rows))
                 .map(|_| ZoneSelection::new(bounds.len(), decision.live_zones.clone()));
             let mut inputs = AggregateInputs::new(requests.len(), demand, &decision.candidate_rows);
             for (slot, column) in measures.slots().zip(columns) {
@@ -148,10 +151,13 @@ impl ScanWorker {
                 }
             }
             if inputs.changed() && (inputs.complete() || !self.planner.has_any_dynamic_conjunct()) {
-                let position = subtree
-                    .subtree_context
-                    .position
-                    .at_row(subtree.subtree_context.row_placement.physical().start);
+                let position = subtree.subtree_context.position.at_row(
+                    subtree
+                        .subtree_context
+                        .row_placement
+                        .require_physical_row_range()?
+                        .start,
+                );
                 self.reduce_ready(&position, None, |state, _| state.fold_partials(&inputs))?;
                 let residual = inputs.split(&decision.candidate_rows, demand);
                 folded_count = live_count
@@ -185,7 +191,7 @@ impl ScanWorker {
             if !*complete {
                 continue;
             }
-            let Some(span) = fold.bounds().range(ordinal) else {
+            let Some(span) = fold.bounds().zone_row_range(ordinal) else {
                 return Ok(None);
             };
             let Some(key) = group.constant_key(
@@ -276,10 +282,12 @@ impl ScanWorker {
                 {
                     continue;
                 }
-                let Some(fold) =
-                    ZoneFold::selected(&field.bounds, morsel.plan.row_count(), &morsel.live_rows)
-                        .filter(|fold| fold.possible(false))
-                else {
+                let Some(fold) = ZoneFold::selected(
+                    &field.bounds,
+                    morsel.plan.estimated_physical_rows(),
+                    &morsel.live_rows,
+                )
+                .filter(|fold| fold.possible(false)) else {
                     continue;
                 };
                 let Some(columns) = self.resident_partials(
@@ -301,7 +309,7 @@ impl ScanWorker {
                             &fold,
                             self.reduction_row_count
                                 .filter(|&rows| {
-                                    morsel.plan.row_domain().exact_count() == Some(rows)
+                                    morsel.plan.row_domain().exact_rows() == Some(rows)
                                         && morsel.live_rows.len() == rows
                                 })
                                 .map(|_| fold.selection()),
@@ -366,8 +374,11 @@ impl ScanWorker {
         let Some(bounds) = fields.common_bounds(group.requests.len()) else {
             return Ok(false);
         };
-        let Some(fold) = ZoneFold::selected(bounds, morsel.plan.row_count(), &morsel.live_rows)
-        else {
+        let Some(fold) = ZoneFold::selected(
+            bounds,
+            morsel.plan.estimated_physical_rows(),
+            &morsel.live_rows,
+        ) else {
             return Ok(false);
         };
         let require_all = !self.planner.request.can_reorder_all();
@@ -399,7 +410,7 @@ impl ScanWorker {
             if let Some(rc) = execution.pending_result_cache.take() {
                 self.maybe_enqueue_array_result_cache(rc, &batch);
             }
-            self.stage_folded_batch(morsel.delivery_row_range(), batch)?;
+            self.stage_folded_batch(Some(morsel.delivery_row_range()), batch)?;
             return Ok(true);
         }
         execution.pending_result_cache = None;

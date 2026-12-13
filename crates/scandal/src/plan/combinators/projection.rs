@@ -14,7 +14,7 @@ use crate::compile::mask::rebind_bound_expr_to_dtype;
 use crate::format::LayoutDemand;
 use crate::plan::{
     BoundExpression, EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence, IoCx,
-    MetadataRequest, PartitionIndex, PartitionSource, Plan, RowSequence, SecondaryIndex,
+    MetadataRequest, PartitionRowIndex, PartitionSource, Plan, RowSequence, SecondaryIndex,
 };
 
 use super::{CastLeaf, FieldMapping, RemapFieldTable};
@@ -289,12 +289,12 @@ impl PartitionSource for ProjectedPartitions {
         self.source.may_open_files()
     }
 
-    fn region_count(&self) -> usize {
-        self.source.region_count()
+    fn partition_count(&self) -> usize {
+        self.source.partition_count()
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
-        self.source.positions()
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
+        self.source.row_index()
     }
 
     fn dtype(&self) -> &DType {

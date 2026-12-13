@@ -72,8 +72,8 @@ impl ExpandedFile {
             return self;
         }
         let provider = file();
-        if !provider.has_exact_row_count()
-            || self.plan.row_domain().exact_count() != Some(provider.row_count())
+        if !provider.has_exact_physical_rows()
+            || self.plan.row_domain().exact_rows() != Some(provider.estimated_physical_rows())
             || provider.dtype() != self.plan.dtype()
         {
             return self;
@@ -159,7 +159,7 @@ pub struct FileZoneMetadata {
 
 impl FileZoneMetadata {
     fn attach(data: Arc<Plan>, provider: Arc<dyn FileZoneSource>) -> Arc<Plan> {
-        if !data.has_exact_row_count() {
+        if !data.has_exact_physical_rows() {
             return data;
         }
         Arc::new(Plan::WithFileMetadata {

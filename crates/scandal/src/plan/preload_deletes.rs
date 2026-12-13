@@ -64,7 +64,7 @@ impl Plan {
                     restriction: restriction.clone(),
                 }),
                 Self::Deleted { data, deletes } => {
-                    let count = data.require_row_count("positional deletes")?;
+                    let count = data.require_exact_physical_rows("positional deletes")?;
                     let data = data.preload_deletes(io).await?;
                     let deletes = deletes.preload(count, io).await?;
                     Arc::new(Self::Deleted { data, deletes })
@@ -143,7 +143,7 @@ mod tests {
                 .now_or_never()
                 .unwrap_or_else(|| unreachable!("in-memory source"))?;
             for (start, local) in [(0, 1), (3, 2)] {
-                let plan = Arc::clone(&chunk).with_file_deletes(bound.deletes(), start);
+                let plan = Arc::clone(&chunk).with_file_deletes(bound.deletes(), start)?;
                 let Plan::Deleted { deletes, .. } = plan.as_ref() else {
                     unreachable!("both chunks contain a delete")
                 };

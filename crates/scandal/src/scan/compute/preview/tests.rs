@@ -9,8 +9,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::format::LayoutDemand;
 use crate::io::{ByteRead, IoIntent, IoRequest, ObjectId, Priority, ReadTarget};
 use crate::plan::{
-    EvalCx, FieldMask, LeafNode, ListMapping, PartitionIndex, PartitionSource, Plan, ReadBuffers,
-    RowSet,
+    EvalCx, FieldMask, LeafNode, ListMapping, PartitionRowIndex, PartitionSource, Plan,
+    ReadBuffers, RowSet,
 };
 
 use super::{MAX_NODES, MAX_REQUESTS, preview_elements};
@@ -68,11 +68,11 @@ impl PartitionSource for Virtual {
         &UINT
     }
 
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         1_000_000
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -91,9 +91,9 @@ impl PartitionSource for Virtual {
     }
 }
 
-impl PartitionIndex for Virtual {
+impl PartitionRowIndex for Virtual {
     fn row_count(&self) -> u64 {
-        self.region_count() as u64
+        self.partition_count() as u64
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {

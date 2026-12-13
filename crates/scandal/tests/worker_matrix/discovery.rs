@@ -106,8 +106,8 @@ impl LazyNode for File {
         LazyLayout::Opaque
     }
 
-    fn row_count(&self) -> u64 {
-        self.plan.row_count()
+    fn estimated_physical_rows(&self) -> u64 {
+        self.plan.estimated_physical_rows()
     }
 
     fn dtype(&self) -> &DType {

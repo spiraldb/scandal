@@ -16,7 +16,7 @@ use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, SortKeyColumn, SortOrd
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::test_rows::TestRow;
 use crate::plan::{
-    ColMask, DeleteSource, FieldId, IoCx, PartitionIndex, PartitionSource, Plan, RowSet,
+    ColMask, DeleteSource, FieldId, IoCx, PartitionRowIndex, PartitionSource, Plan, RowSet,
 };
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
@@ -159,11 +159,11 @@ fn disjoint_prefixes_pass_through_before_overlapping_keys_merge() -> VortexResul
 struct PrunedRun;
 
 impl PartitionSource for PrunedRun {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         3
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -186,7 +186,7 @@ impl PartitionSource for PrunedRun {
     }
 }
 
-impl PartitionIndex for PrunedRun {
+impl PartitionRowIndex for PrunedRun {
     fn row_count(&self) -> u64 {
         6
     }

@@ -209,7 +209,7 @@ impl<'a> Host<'a> {
                             }
                             let ticket = self.next_ticket;
                             self.next_ticket += 1;
-                            let row = work.row_start();
+                            let row = work.delivery_row_start();
                             self.tasks.insert(ticket, (id, Task::Issued(work)));
                             return Ok(Observed::Compute { ticket, row });
                         }

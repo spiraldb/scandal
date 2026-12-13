@@ -651,7 +651,7 @@ struct VortexOrderkeyZoneSource {
 impl ZoneSource for VortexOrderkeyZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.rows.max(1),
+            rows_per_zone: self.rows.max(1),
             row_count: self.rows,
         }
     }
@@ -1261,7 +1261,7 @@ async fn open_vortex_zoned_plan_sans_io(
         let mut zoned_children = Vec::with_capacity(children.len());
         let mut row_pos = 0u64;
         for child in children {
-            let c_len = child.row_count();
+            let c_len = child.estimated_physical_rows();
             let c_end = row_pos + c_len;
             let mut lo_opt: Option<i64> = None;
             let mut hi_opt: Option<i64> = None;
@@ -2542,7 +2542,7 @@ fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
         let mut out_children = Vec::with_capacity(children.len());
         let mut offset = 0u64;
         for child in children {
-            let len = child.row_count();
+            let len = child.estimated_physical_rows();
             let win = offset..(offset + len);
             offset += len;
             let local_del = match dv.slice_to_mask(win) {
@@ -2668,9 +2668,9 @@ fn collect_leaf_requests(
             }
         }
         Plan::Dict { codes, values, .. } => {
-            let c_rows = RowSet::from_range(0..codes.row_count());
+            let c_rows = RowSet::from_range(0..codes.estimated_physical_rows());
             collect_inner_leaf(codes, &c_rows, out);
-            let v_rows = RowSet::from_range(0..values.row_count());
+            let v_rows = RowSet::from_range(0..values.estimated_physical_rows());
             collect_inner_leaf(values, &v_rows, out);
         }
         _ => {}
@@ -2683,7 +2683,7 @@ fn collect_inner_leaf(plan: &Plan, rows: &RowSet, out: &mut Vec<IoRequest>) {
         Plan::Leaf(leaf) => leaf.reads(rows, out),
         Plan::Dict { codes, values, .. } => {
             collect_inner_leaf(codes, rows, out);
-            let v_rows = RowSet::from_range(0..values.row_count());
+            let v_rows = RowSet::from_range(0..values.estimated_physical_rows());
             collect_inner_leaf(values, &v_rows, out);
         }
         _ => {}

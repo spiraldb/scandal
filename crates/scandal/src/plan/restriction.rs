@@ -13,7 +13,7 @@ pub enum RowRestriction {
 
 impl RowRestriction {
     pub(crate) fn validate(&self, data: &Plan) -> VortexResult<u64> {
-        let count = data.require_row_count("query row restriction")?;
+        let count = data.require_exact_physical_rows("query row restriction")?;
         let (Self::Include(rows) | Self::Exclude(rows)) = self;
         if rows.bounds().is_some_and(|bounds| bounds.end > count) {
             vortex_bail!("query restriction outside physical extent of {count} rows");

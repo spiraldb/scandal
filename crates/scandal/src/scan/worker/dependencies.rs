@@ -15,7 +15,7 @@ pub struct WorkerDependencies {
     pub cache_count: usize,
     pub ready_compute_count: usize,
     pub waiting_for_file_grant: bool,
-    pub ordered_head: Option<u64>,
+    pub next_delivery_row: Option<u64>,
     pub runahead_capped: bool,
     /// Most recent successful claim and latest reason for ending admission.
     pub last_source: Option<WorkSource>,
@@ -31,11 +31,11 @@ impl ScanWorker {
             read_batch_count: deque.pending_count,
             ready_compute_count: deque.ready_count,
             waiting_for_file_grant: self.scheduling.stopped == Some(AdmissionStop::FileGrant),
-            ordered_head: self
+            next_delivery_row: self
                 .registration
                 .output
                 .order_buffer()
-                .map(|buffer| buffer.next_expected_row()),
+                .map(|buffer| buffer.next_delivery_row()),
             runahead_capped: self.scheduling.stopped == Some(AdmissionStop::Window),
             last_source: self.scheduling.last_source,
             admission_stop: self.scheduling.stopped,

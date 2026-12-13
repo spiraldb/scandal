@@ -46,7 +46,7 @@ impl ScandalTable {
     /// when every operation binds its descriptors via [`scandal::plan::IoCx::bind_object`].
     #[must_use]
     pub fn new(plan: Arc<Plan>) -> Self {
-        let may_have_deletes = plan.live_row_count() != Some(plan.row_count());
+        let may_have_deletes = plan.may_have_deletes(plan.live_row_count());
         Self {
             root: TableRoot::Prebound(plan),
             formats: Arc::from("scandal"),
@@ -58,7 +58,7 @@ impl ScandalTable {
     /// context before reading, including when metadata is already cached.
     #[must_use]
     pub fn from_metadata(plan: Arc<Plan>) -> Self {
-        let may_have_deletes = plan.live_row_count() != Some(plan.row_count());
+        let may_have_deletes = plan.may_have_deletes(plan.live_row_count());
         Self {
             root: TableRoot::Metadata(plan),
             formats: Arc::from("scandal"),
@@ -144,9 +144,20 @@ impl ScandalTable {
 pub(crate) trait LiveRows {
     /// The live rows, when the plan's metadata knows them exactly.
     fn live_row_count(&self) -> Option<u64>;
+    fn exact_physical_rows(&self) -> Option<u64>;
+
+    /// Absence of deletes needs two exact counts. An equal estimate is insufficient.
+    fn may_have_deletes(&self, live: Option<u64>) -> bool {
+        !matches!(live.zip(self.exact_physical_rows()), Some((a, b)) if a == b)
+    }
 }
 
 impl LiveRows for dyn LazyNode {
+    fn exact_physical_rows(&self) -> Option<u64> {
+        self.has_exact_physical_rows()
+            .then(|| self.estimated_physical_rows())
+    }
+
     fn live_row_count(&self) -> Option<u64> {
         self.exact_summary(&AggRequest::row_count())
             .as_ref()
@@ -155,6 +166,10 @@ impl LiveRows for dyn LazyNode {
 }
 
 impl LiveRows for Plan {
+    fn exact_physical_rows(&self) -> Option<u64> {
+        self.row_domain().exact_rows()
+    }
+
     fn live_row_count(&self) -> Option<u64> {
         self.exact_summary(&AggRequest::row_count())
             .as_ref()

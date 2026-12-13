@@ -69,7 +69,12 @@ impl PrefixQueue {
         self.serial = self.serial.wrapping_add(1);
     }
     pub(super) fn offer_ready(&mut self, item: QueuedSubtree) {
-        let delivery_row_start = item.subtree.subtree_context.row_placement.delivery().start;
+        let delivery_row_start = item
+            .subtree
+            .subtree_context
+            .row_placement
+            .delivery_row_range()
+            .map_or(0, |range| range.start);
         self.unclaimed += 1;
         self.push(delivery_row_start, PrefixWork::Ready(Box::new(item)));
     }
@@ -181,7 +186,8 @@ mod tests {
     use super::{Frontier, PartitionRun, PrefixWork};
     use crate::format::LayoutDemand;
     use crate::plan::{
-        ConstantLeaf, PartitionIndex, PartitionSource, Plan, RowSequence, RowSet, SeekGranularity,
+        ConstantLeaf, PartitionRowIndex, PartitionSource, Plan, RowSequence, RowSet,
+        SeekGranularity,
     };
 
     #[derive(Debug)]
@@ -192,11 +198,11 @@ mod tests {
             false
         }
 
-        fn region_count(&self) -> usize {
+        fn partition_count(&self) -> usize {
             (1usize << 32) + 2
         }
 
-        fn positions(&self) -> Option<&dyn PartitionIndex> {
+        fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
             Some(self)
         }
 
@@ -205,14 +211,14 @@ mod tests {
         }
 
         fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
-            assert!(index < self.region_count());
+            assert!(index < self.partition_count());
             Ok(ConstantLeaf::new(Scalar::null(DType::Null), 1).into_plan())
         }
     }
 
-    impl PartitionIndex for VirtualChunks {
+    impl PartitionRowIndex for VirtualChunks {
         fn row_count(&self) -> u64 {
-            self.region_count() as u64
+            self.partition_count() as u64
         }
 
         fn child_row_range(&self, index: usize) -> Range<u64> {
@@ -237,7 +243,7 @@ mod tests {
             .unwrap();
             assert_eq!(run.cursor.remaining(), points.len());
             for (ordinal, &point) in points.iter().enumerate() {
-                assert_eq!(run.row_range(ordinal), Some(point..point + 1));
+                assert_eq!(run.delivery_range_hint(ordinal), Some(point..point + 1));
             }
         }
     }
@@ -267,7 +273,10 @@ mod tests {
             let boundary = width as usize;
             assert_eq!(run.gap_after(boundary - 2), None);
             assert_eq!(run.gap_after(boundary - 1), Some(width..end - width));
-            assert_eq!(tail.row_range(boundary), Some(end - width..end - width + 1));
+            assert_eq!(
+                tail.delivery_range_hint(boundary),
+                Some(end - width..end - width + 1)
+            );
             assert_eq!(tail.physical_index(boundary), boundary - 1);
         }
     }
@@ -275,7 +284,7 @@ mod tests {
     #[test]
     fn bisect_and_ordered_prefix_reach_the_last_virtual_chunks() {
         let first = u32::MAX as usize;
-        let end = VirtualChunks.region_count();
+        let end = VirtualChunks.partition_count();
         let run = || {
             Arc::new(PartitionRun::from_sequence(
                 0,
@@ -295,7 +304,7 @@ mod tests {
             assert_eq!(tail.cursor.claim_next(), Some(index));
             assert_eq!(
                 tail.materialize_child(index, None).unwrap().unwrap().0,
-                VirtualChunks.child_row_range(index)
+                Some(VirtualChunks.child_row_range(index))
             );
         }
         assert!(frontier.is_exhausted());
@@ -323,7 +332,15 @@ mod tests {
                 panic!("missing ordered child {index}")
             };
             assert_eq!(ordinal, index);
-            frontier.advance_prefix(&run, run.child(index).unwrap().row_placement.delivery().end);
+            frontier.advance_prefix(
+                &run,
+                run.child(index)
+                    .unwrap()
+                    .row_placement
+                    .delivery_row_range()
+                    .unwrap()
+                    .end,
+            );
             assert_eq!(run.cursor.snapshot(), (index + 1, end));
         }
         assert!(frontier.is_exhausted());

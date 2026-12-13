@@ -15,7 +15,7 @@ fn differential_whole_and_residual_across_representations() -> Result<(), &'stat
     }
     let partitions = [
         ZoneBounds::Fixed {
-            zone_len: 4,
+            rows_per_zone: 4,
             row_count: count,
         },
         ZoneBounds::Ragged(ragged.into()),
@@ -39,7 +39,7 @@ fn differential_whole_and_residual_across_representations() -> Result<(), &'stat
             let mut partial = false;
             for idx in 0..bounds.len() {
                 let done = idx % 3 != 1;
-                let zone = bounds.range(idx).ok_or("missing zone")?;
+                let zone = bounds.zone_row_range(idx).ok_or("missing zone")?;
                 let full = zone.clone().all(selected);
                 if full {
                     expected.push(idx);
@@ -97,7 +97,7 @@ fn rejects_invalid_domains_and_selections_before_folding() {
     let rows = RowSet::from_range(0..6);
     for bounds in [
         ZoneBounds::Fixed {
-            zone_len: 0,
+            rows_per_zone: 0,
             row_count: 6,
         },
         ZoneBounds::Ragged([0..2, 3..6].into()),
@@ -120,7 +120,7 @@ fn rejects_invalid_domains_and_selections_before_folding() {
         assert!(ZoneFold::selected(&bounds, 6, &invalid).is_none());
     }
     let high = ZoneBounds::Fixed {
-        zone_len: u64::MAX,
+        rows_per_zone: u64::MAX,
         row_count: u64::MAX,
     };
     let overflow = RowSet::Indices([u64::MAX].into());

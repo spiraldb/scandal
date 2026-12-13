@@ -140,7 +140,7 @@ pub(super) fn resolve_lists(
                     decode_cache,
                     bindings,
                     &child,
-                    &part.rows,
+                    &part.local_rows,
                     masks,
                     &plan_path.push(PlanStep::Child(part.index)),
                     is_root,
@@ -236,7 +236,7 @@ pub(super) fn resolve_lists(
                 &selected,
                 indices,
                 validity,
-                elements.require_row_count("List element coordinates")?,
+                elements.require_exact_physical_rows("List element coordinates")?,
                 exec_ctx,
             )?;
             decode_cache.insert_resolved_list(plan_path.clone(), rows.clone(), resolved);

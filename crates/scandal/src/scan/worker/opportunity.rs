@@ -113,8 +113,8 @@ impl ScanWorker {
                             fields.preview_reads(field, *row_count, live)
                         }
                     }
-                    Plan::Lazy(node) if node.has_exact_row_count() => {
-                        node.preview_reads(field, node.row_count(), live)
+                    Plan::Lazy(node) if node.has_exact_physical_rows() => {
+                        node.preview_reads(field, node.estimated_physical_rows(), live)
                     }
                     _ => None,
                 };

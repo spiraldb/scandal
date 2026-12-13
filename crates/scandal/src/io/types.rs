@@ -57,7 +57,7 @@ impl MemoryPlacement {
 /// starve `Pioneer` or `Demand`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Priority {
-    /// Global Pioneer (`lowest (row_start, depth)`) — highest scheduling priority.
+    /// Global Pioneer (`lowest (delivery_row_start, depth)`) — highest scheduling priority.
     Pioneer = 0,
     /// Standard active demand read.
     Demand = 1,

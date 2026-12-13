@@ -56,13 +56,13 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
         order: SortOrder,
         ctx: &mut ExecutionCtx,
     ) -> Option<ZoneKeySpans<K>> {
-        if !node.has_exact_row_count() {
+        if !node.has_exact_physical_rows() {
             return None;
         }
         let request = KeySpanRequest::new(node.dtype(), key)?;
         let answers = node.zone_aggregates(request.questions(), ZoneGrain::Finest)?;
         request
-            .resolve(&answers, node.row_count(), order, ctx)
+            .resolve(&answers, node.estimated_physical_rows(), order, ctx)
             .ok()
             .flatten()
     }

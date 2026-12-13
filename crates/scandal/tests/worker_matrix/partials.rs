@@ -226,11 +226,11 @@ impl LazyNode for WindowedFile {
         LazyLayout::Opaque
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         3
     }
 
@@ -240,7 +240,7 @@ impl LazyNode for WindowedFile {
 
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
         if self.sum.is_some() && request.is_row_count() {
-            Some(Scalar::from(self.row_count()))
+            Some(Scalar::from(self.estimated_physical_rows()))
         } else if request.func.is::<SumV2>() {
             self.sum.clone()
         } else {
@@ -254,7 +254,9 @@ impl LazyNode for WindowedFile {
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.opens.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async move { Ok(RowIdLeaf::new(self.base, self.row_count()).into_plan()) })
+        Box::pin(async move {
+            Ok(RowIdLeaf::new(self.base, self.estimated_physical_rows()).into_plan())
+        })
     }
 }
 

@@ -11,7 +11,7 @@ impl Plan {
     #[must_use]
     pub fn work_units(&self) -> usize {
         match self {
-            Self::RowSequence(seq) => seq.region_count(),
+            Self::RowSequence(seq) => seq.partition_count(),
             Self::WithFileMetadata { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
@@ -23,7 +23,7 @@ impl Plan {
             | Self::List { .. }
             | Self::Dict { .. }
             | Self::Nested(_)
-            | Self::Leaf(_) => usize::from(self.row_count() > 0),
+            | Self::Leaf(_) => usize::from(self.estimated_physical_rows() > 0),
         }
     }
 

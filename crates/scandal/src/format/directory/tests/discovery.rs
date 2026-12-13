@@ -51,11 +51,11 @@ impl LazyNode for Footer {
         true
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         17
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
@@ -144,7 +144,7 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
             .expand_parts(view, &mut io)
             .now_or_never()
             .expect("resident file")?;
-        assert_eq!(parts[0].rows, 0..17);
+        assert_eq!(parts[0].parent_row_range, 0..17);
         assert_eq!(parts[0].plan.dtype(), &table);
     }
     assert_eq!(footer.expansions.load(Ordering::Relaxed), 3);

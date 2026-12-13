@@ -154,7 +154,7 @@ impl ScandalExec {
 
         // The external index addresses absolute table rows and field ordinals.
         if let Some(index) = &config.vortex_bloom_index
-            && (!table.plan().has_exact_row_count()
+            && (!table.plan().has_exact_physical_rows()
                 || !index.compatible_with(table.plan(), &table_schema))
         {
             config.vortex_bloom_index = None;

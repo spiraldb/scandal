@@ -122,7 +122,7 @@ impl ScandalFileScan {
         registered_object: Option<RegisteredObject>,
         total_rows: u64,
     ) -> Self {
-        let initial_unit_hint = scan.initial_work_units();
+        let initial_unit_hint = scan.initial_work_units_hint();
         let max_workers = scan.expected_workers();
         Self {
             participant: Arc::new(scan).participate(),
@@ -224,7 +224,7 @@ pub(crate) struct ScandalTableScan {
 impl ScandalTableScan {
     /// Hold the resources that must outlive all worker handles.
     pub(crate) fn new(scan: Scan, registered_objects: Vec<RegisteredObject>, io: DuckDbIo) -> Self {
-        let initial_units = scan.initial_work_units().max(1);
+        let initial_units = scan.initial_work_units_hint().max(1);
         Self {
             participant: Arc::new(scan).participate(),
             io,
@@ -668,7 +668,7 @@ mod tests {
             .collect();
         let layout = table.layout(&paths).unwrap();
         assert_eq!(layout.dtype(), &dtype);
-        assert!(!layout.root().has_exact_row_count());
+        assert!(!layout.root().has_exact_physical_rows());
         let table_scan = ScandalTableScan::new(
             layout
                 .prepare(request, OrderMode::Unordered)
@@ -720,8 +720,14 @@ mod tests {
         drop(worker);
         assert!((table_scan.progress() - 100.0).abs() < f64::EPSILON);
         // Only the next snapshot sees the file opened by this execution.
-        assert!(!layout.root().has_exact_row_count());
-        assert!(table.layout(&paths).unwrap().root().has_exact_row_count());
+        assert!(!layout.root().has_exact_physical_rows());
+        assert!(
+            table
+                .layout(&paths)
+                .unwrap()
+                .root()
+                .has_exact_physical_rows()
+        );
     }
 
     #[test]

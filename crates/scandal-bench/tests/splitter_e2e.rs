@@ -3,11 +3,11 @@
 //!    `Split` independently via `Scan` and proving bit-identical union with an unsplit `Scan`.
 //! 2. `ScanRequest`-guided file & zone pruning during split expansion (0 splits wasted on dead files,
 //!    0 data GETs on pruned files).
-//! 3. Wire roundtrip of `SplitDescriptor { source_id, row_range, prefetched_meta }` + remote worker
+//! 3. Wire roundtrip of `SplitDescriptor { source_id, root_row_range, prefetched_meta }` + remote worker
 //!    execution on fresh `IoScheduler`s with **0 redundant metadata/footer GETs**.
 //! 4. `Plan::Deleted` integration: data min/max pruning runs *before* `DeleteSource::fetch_deleted`
 //!    (`0` delete GETs on pruned files, `R7`), 100%-deleted files are skipped, and surviving splits
-//!    balance by exact post-delete `estimated_rows` with 0 worker delete I/O.
+//!    balance by exact post-delete `estimated_live_rows` with 0 worker delete I/O.
 //! 5. `ExpansionDepth::MinimalHierarchy` stops after expanding a top-level manifest `LazyNode`
 //!    without expanding child shard/file `LazyNode`s once `target_splits` can already balance.
 
@@ -462,8 +462,14 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
     // Despite 5.8x input file size skew (600..3,500), every split gets an exact 2,000-row share!
     let expected_ranges = [0..2_000_u64, 2_000..4_000, 4_000..6_000, 6_000..8_000];
     for (i, sp) in splits.iter().enumerate() {
-        assert_eq!(sp.row_range, expected_ranges[i], "split {i} global range");
-        assert_eq!(sp.estimated_rows, 2_000, "split {i} estimated_rows");
+        assert_eq!(
+            sp.root_row_range, expected_ranges[i],
+            "split {i} global range"
+        );
+        assert_eq!(
+            sp.estimated_live_rows, 2_000,
+            "split {i} estimated_live_rows"
+        );
     }
 
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&table_dtype()));
@@ -617,7 +623,7 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
 
     let mut split_union = Vec::new();
     for sp in &splits {
-        assert_eq!(sp.estimated_rows, 500);
+        assert_eq!(sp.estimated_live_rows, 500);
         let rows = execute_scan_rows(
             &session,
             Arc::clone(&sp.plan),
@@ -793,7 +799,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     assert_eq!(splits.len(), 3);
     let mut split_ids = Vec::new();
     for sp in &splits {
-        assert_eq!(sp.estimated_rows, 500);
+        assert_eq!(sp.estimated_live_rows, 500);
         let rows = execute_scan_rows(
             &session,
             Arc::clone(&sp.plan),
@@ -830,11 +836,11 @@ impl LazyNode for CountingManifestNode {
         LazyLayout::Directory
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.row_count
     }
 
@@ -898,8 +904,8 @@ fn splitter_minimal_hierarchy_stops_at_manifest_level_without_file_footer_io() -
     assert_eq!(splits.len(), 4);
     for (idx, sp) in splits.iter().enumerate() {
         let start = (idx as u64) * 2_000;
-        assert_eq!(sp.row_range, start..(start + 2_000));
-        assert_eq!(sp.estimated_rows, 2_000);
+        assert_eq!(sp.root_row_range, start..(start + 2_000));
+        assert_eq!(sp.estimated_live_rows, 2_000);
     }
     Ok(())
 }
@@ -915,7 +921,7 @@ struct MultiZoneSource {
 impl ZoneSource for MultiZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.zone_len,
+            rows_per_zone: self.zone_len,
             row_count: self.row_count,
         }
     }
@@ -997,7 +1003,7 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
     assert_eq!(splits.len(), 4);
     let mut ids_got = Vec::new();
     for sp in &splits {
-        assert_eq!(sp.estimated_rows, 250);
+        assert_eq!(sp.estimated_live_rows, 250);
         let part = execute_scan_rows(
             &session,
             Arc::clone(&sp.plan),
@@ -1057,8 +1063,8 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
         2,
         "Non-indexed RowGroup-granularity Parquet chunks must stay RowGroup-aligned!"
     );
-    assert_eq!(rg_splits[0].estimated_rows, 500);
-    assert_eq!(rg_splits[1].estimated_rows, 500);
+    assert_eq!(rg_splits[0].estimated_live_rows, 500);
+    assert_eq!(rg_splits[1].estimated_live_rows, 500);
 
     // 3. Sans-IO error propagation when backing storage fails during `LazyNode::expand`:
     let err_sched = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
@@ -1106,12 +1112,12 @@ impl LazyNode for TwoRttLazyNode {
         LazyLayout::Opaque
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
-    fn row_count(&self) -> u64 {
-        self.resolved_plan.row_count()
+    fn estimated_physical_rows(&self) -> u64 {
+        self.resolved_plan.estimated_physical_rows()
     }
 
     fn dtype(&self) -> &DType {
@@ -1165,7 +1171,7 @@ struct FloatZeroZoneSource {
 impl ZoneSource for FloatZeroZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.row_count,
+            rows_per_zone: self.row_count,
             row_count: self.row_count,
         }
     }
@@ -1262,7 +1268,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     };
     assert_eq!(splits.len(), 4);
     for sp in &splits {
-        assert_eq!(sp.estimated_rows, 500);
+        assert_eq!(sp.estimated_live_rows, 500);
     }
 
     // R6 float signed-zero + unknown-NaN soundness checks on `EvidenceEvaluator`:

@@ -117,8 +117,8 @@ impl SubtreeContext {
             _ => {}
         }
         if let Some(index) = self.root_index.take()
-            && let RowPlacement::Root { span, .. } = self.row_placement
-            && let Some(evidence) = index.bind_physical_rows(span.rows())
+            && let RowPlacement::Root { physical_span, .. } = self.row_placement
+            && let Some(evidence) = index.bind_physical_rows(physical_span.parent_row_range())
         {
             *plan = Arc::new(Plan::Indexed {
                 data: Arc::clone(plan),

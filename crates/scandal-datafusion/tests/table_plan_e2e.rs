@@ -22,7 +22,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use scandal::format::{Directory, ExpansionRequest};
-use scandal::plan::{IoCx, LazyLayout, LazyNode, Plan};
+use scandal::plan::{AggRequest, IoCx, LazyLayout, LazyNode, Plan};
 use scandal_datafusion::{
     ScandalFormat, ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig,
     ScandalTableProvider, register_scandal_rules,
@@ -114,7 +114,11 @@ impl LazyNode for EstimatedTable {
         LazyLayout::Opaque
     }
 
-    fn row_count(&self) -> u64 {
+    fn exact_summary(&self, request: &AggRequest) -> Option<vortex_array::scalar::Scalar> {
+        self.0.exact_summary(request)
+    }
+
+    fn estimated_physical_rows(&self) -> u64 {
         0
     }
 
@@ -129,6 +133,21 @@ impl LazyNode for EstimatedTable {
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(self.0.expand_files(request, io, 2))
     }
+}
+
+#[test]
+fn exact_live_count_equal_to_an_estimate_cannot_rule_out_deletes() {
+    let dtype = VortexSession::default()
+        .arrow()
+        .from_arrow_schema(&schema(false))
+        .unwrap();
+    let empty = Arc::new(Plan::Empty {
+        dtype: dtype.clone(),
+    });
+    assert!(!ScandalTable::new(Arc::clone(&empty)).may_have_deletes());
+    let unknown = Arc::new(Plan::Lazy(Arc::new(EstimatedTable(empty, dtype))));
+    assert!(ScandalTable::new(Arc::clone(&unknown)).may_have_deletes());
+    assert!(ScandalTable::from_metadata(unknown).may_have_deletes());
 }
 
 #[tokio::test]

@@ -261,7 +261,7 @@ fn resolve_struct_path(
             return Ok(None);
         };
         if matches.next().is_some()
-            || (child.has_exact_row_count() && child.row_count() != *row_count)
+            || (child.has_exact_physical_rows() && child.estimated_physical_rows() != *row_count)
             || (!dtype.is_nullable() && child.dtype().is_nullable())
             || !dtype.eq_ignore_nullability(child.dtype())
         {
@@ -269,7 +269,9 @@ fn resolve_struct_path(
         }
         any_ancestor_nullable |= fields.dtype().is_nullable();
         if let Some(validity) = fields.validity()? {
-            if validity.has_exact_row_count() && validity.row_count() != *row_count {
+            if validity.has_exact_physical_rows()
+                && validity.estimated_physical_rows() != *row_count
+            {
                 return Ok(None);
             }
             any_ancestor_nullable = true;

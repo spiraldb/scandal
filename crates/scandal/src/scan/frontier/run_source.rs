@@ -27,7 +27,7 @@ impl RunSource {
         match self {
             Self::Partitions(seq) => seq.partition_span(i),
             Self::ZoneSpans { bounds, .. } => bounds
-                .range(i)
+                .zone_row_range(i)
                 .map(RowSpan::new)
                 .ok_or_else(|| vortex_err!("No row span for ordinal {i}")),
         }
@@ -46,10 +46,10 @@ impl RunSource {
         }
     }
 
-    pub(super) fn scheduling_range(&self, i: usize) -> Range<u64> {
+    pub(super) fn estimated_parent_row_range(&self, i: usize) -> Range<u64> {
         match self {
-            Self::Partitions(seq) => seq.scheduling_range(i),
-            Self::ZoneSpans { bounds, .. } => bounds.range(i).unwrap_or_default(),
+            Self::Partitions(seq) => seq.estimated_parent_row_range(i),
+            Self::ZoneSpans { bounds, .. } => bounds.zone_row_range(i).unwrap_or_default(),
         }
     }
 
@@ -92,7 +92,7 @@ impl SubtreeContext {
 impl ZoneRankingSource {
     pub(super) fn describes(&self, rows: u64) -> bool {
         self.bounds
-            .range(self.bounds.len() - 1)
+            .zone_row_range(self.bounds.len() - 1)
             .is_some_and(|r| r.end == rows)
     }
 
@@ -108,13 +108,13 @@ impl ZoneRankingSource {
         let mut zones = Vec::with_capacity(indices.len());
         let mut spans = Vec::with_capacity(indices.len());
         for &i in indices {
-            let rows = source.scheduling_range(i);
+            let rows = source.estimated_parent_row_range(i);
             let overlap = self.bounds.overlapping(rows.clone());
             let mut start = zones.len();
             if overlap.len() <= (2 * PriorityOrder::WINDOW - start) {
                 for z in overlap {
                     if let Some(live) = selected {
-                        let zone = self.bounds.range(z)?;
+                        let zone = self.bounds.zone_row_range(z)?;
                         if !live.overlaps_range(rows.start.max(zone.start)..rows.end.min(zone.end))
                         {
                             continue;

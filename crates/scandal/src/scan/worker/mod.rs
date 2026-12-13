@@ -267,7 +267,7 @@ pub(crate) struct PendingMorselReads {
 }
 
 impl PendingMorselReads {
-    pub(super) fn row_start(&self) -> u64 {
+    pub(super) fn delivery_row_start(&self) -> u64 {
         self.execution.morsel.delivery_row_range().start
     }
 }
@@ -443,7 +443,7 @@ impl ScanWorker {
                 _ => None,
             },
             reduction_row_count: if planner.ordered_reduction {
-                root.row_domain().exact_count()
+                root.row_domain().exact_rows()
             } else {
                 None
             },
@@ -582,13 +582,15 @@ impl ScanWorker {
     }
 
     #[inline]
-    fn is_past_limit_cutoff(&self, row_start: u64) -> bool {
+    fn is_past_limit_cutoff(&self, delivery_row_start: u64) -> bool {
         if self.planner.request.program().is_unnest() {
             // Under `Emit::Unnest`, parent row ordinals do not 1:1 bound unnested output rows
             // (early parent rows can unnest to 0 rows), so disable speculative parent cutoff.
             return self.registration.output.is_done();
         }
-        self.registration.output.is_past_limit_cutoff(row_start)
+        self.registration
+            .output
+            .is_past_limit_cutoff(delivery_row_start)
     }
 
     #[inline]
@@ -623,8 +625,8 @@ impl ScanWorker {
     }
 
     #[inline]
-    fn is_pioneer(&self, row_start: u64) -> bool {
-        self.registration.output.is_pioneer(row_start)
+    fn is_pioneer(&self, delivery_row_start: u64) -> bool {
+        self.registration.output.is_pioneer(delivery_row_start)
     }
 
     #[inline]
@@ -742,15 +744,20 @@ impl ScanWorker {
 
     pub(super) fn stage_folded_batch(
         &mut self,
-        row_range: Range<u64>,
+        delivery_row_range: Option<Range<u64>>,
         arr: ArrayRef,
     ) -> VortexResult<()> {
         if arr.is_empty() {
-            self.registration.output.mark_pruned(row_range);
+            self.registration
+                .output
+                .retire_if_placed(delivery_row_range);
             return Ok(());
         }
         if let Some(buffer) = self.registration.output.order_buffer() {
-            self.publish_ordered(buffer, row_range, arr, true)
+            let range = delivery_row_range.ok_or_else(|| {
+                vortex_error::vortex_err!("ordered batch lacks a delivery interval")
+            })?;
+            self.publish_ordered(buffer, range, arr, true)
         } else {
             self.stage_unordered(arr)
         }
@@ -1434,7 +1441,7 @@ impl ScanWorker {
                 Ok(Some(batch))
             }
             ComputeOutcome::Pruned {
-                row_range,
+                delivery_row_range,
                 kv_empty_filter,
                 result_cache,
             } => {
@@ -1444,7 +1451,7 @@ impl ScanWorker {
                 if let Some(rc) = result_cache {
                     self.maybe_enqueue_empty_result_cache(rc);
                 }
-                self.registration.output.mark_pruned(row_range);
+                self.registration.output.mark_pruned(delivery_row_range);
                 Ok(None)
             }
             ComputeOutcome::FilterStep {
@@ -1566,7 +1573,7 @@ impl ScanWorker {
                 output,
             } => self.complete_unnest_page(execution, target, next_offsets, output),
             ComputeOutcome::Decoded {
-                row_range,
+                delivery_row_range,
                 output,
                 result_cache,
             } => match output {
@@ -1574,7 +1581,7 @@ impl ScanWorker {
                     if let Some(rc) = result_cache {
                         self.maybe_enqueue_empty_result_cache(rc);
                     }
-                    self.registration.output.mark_pruned(row_range);
+                    self.registration.output.mark_pruned(delivery_row_range);
                     Ok(None)
                 }
                 DecodedOutput::AggregateRows(count) => {
@@ -1590,7 +1597,7 @@ impl ScanWorker {
                         && (result_cache.is_none() || agg_arr.row_count() > window.max_rows as u64)
                     {
                         let (work, est_bytes) = ReadyCompute::aggregate_partial(
-                            row_range.start,
+                            delivery_row_range.start,
                             Arc::clone(&self.registration.bindings),
                             Arc::clone(window),
                             agg_arr,
@@ -1615,7 +1622,7 @@ impl ScanWorker {
                         .output
                         .order_buffer()
                         .ok_or_else(|| vortex_error::vortex_err!("missing ordered output"))?;
-                    ob.guard(row_range)
+                    ob.guard(delivery_row_range)
                         .emit(arr.len() as u64, OrderedBatch::Selected(arr, rows));
                     self.try_pop_ordered_batch()
                 }
@@ -1624,7 +1631,7 @@ impl ScanWorker {
                         self.maybe_enqueue_array_result_cache(rc, &arr);
                     }
                     if let Some(buffer) = self.registration.output.order_buffer() {
-                        self.publish_ordered(buffer, row_range, arr, true)?;
+                        self.publish_ordered(buffer, delivery_row_range, arr, true)?;
                         self.try_pop_ordered_batch()
                     } else if !self.registration.output.has_row_limit()
                         && self.ready_batches.is_empty()
@@ -1718,14 +1725,14 @@ impl ScanWorker {
             let max_rows = self.unnest_chunk_max_rows();
             match buffer.pop_with(|payload, n| payload.claim(n, max_rows)) {
                 OrderedStep::Batch {
-                    range,
+                    delivery_row_range: range,
                     emitted_rows,
                     row_limit_take,
                     payload,
                 } => self
                     .delivery_slice(payload, row_limit_take as usize)
                     .map(|payload| OrderedStep::Batch {
-                        range,
+                        delivery_row_range: range,
                         emitted_rows,
                         row_limit_take,
                         payload,
@@ -1764,15 +1771,15 @@ impl ScanWorker {
     }
 
     /// Picks the highest-priority [`ReadyCompute`] across `self.slots` and `self.registration.deque`:
-    /// 1. `unlocks_io == true` first (lowest `row_start`) so dependent I/O waves launch before
+    /// 1. `unlocks_io == true` first (lowest `delivery_row_start`) so dependent I/O waves launch before
     ///    entering a terminal `Project` decode.
-    /// 2. Earliest `EmitBatch` (lowest `row_start`) so `OrderBuffer` / `Pioneer` advances first.
+    /// 2. Earliest `EmitBatch` (lowest `delivery_row_start`) so `OrderBuffer` / `Pioneer` advances first.
     fn pick_ready_compute(&mut self) -> Option<ReadyCompute> {
         let mut best_idx: Option<usize> = None;
         let mut best_key: (u8, u64) = (u8::MAX, u64::MAX);
         for (idx, slot) in self.slots.iter().enumerate() {
             if let WorkerTask::ReadyCompute { work, .. } = slot {
-                let key = (u8::from(!work.unlocks_io()), work.row_start());
+                let key = (u8::from(!work.unlocks_io()), work.delivery_row_start());
                 if best_idx.is_none() || key < best_key {
                     best_idx = Some(idx);
                     best_key = key;
@@ -2041,7 +2048,7 @@ impl ScanWorker {
                 self.registration.output.is_reverse_rows(),
             );
         }
-        let physical_row_range = execution.morsel.subtree_context.row_placement.physical();
+        let physical_row_range = execution.morsel.physical_row_range();
         if !self.prune_live_rows_with_retained_evidence(
             &physical_row_range,
             &mut execution.morsel.live_rows,

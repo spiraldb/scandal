@@ -40,7 +40,7 @@ fn sparse_selection_rebases_bitmap_and_runs_after_skipped_partition() -> VortexR
         let mut selected = seq.selected(&rows);
         let part = selected.next().expect("one selected partition")?;
         assert_eq!(part.index, 1);
-        assert_eq!(part.rows.to_runs_vec(), expected);
+        assert_eq!(part.local_rows.to_runs_vec(), expected);
         assert!(selected.next().is_none());
     }
     Ok(())

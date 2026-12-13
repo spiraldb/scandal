@@ -26,7 +26,7 @@ impl Deferred {
 }
 
 impl PartitionSource for Deferred {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         self.visits
     }
 
@@ -90,6 +90,34 @@ fn deferred_subtrees_use_child_local_extents_and_delete_positions() -> VortexRes
 }
 
 #[test]
+fn identical_scheduling_hints_can_hide_unknown_empty_and_productive_children() -> VortexResult<()> {
+    let payload = leaf(&[7, 11]);
+    let unknown =
+        Plan::from_partition_source(Arc::new(Deferred::new(vec![Arc::clone(&payload)], false)));
+    let empty = Arc::new(Plan::Empty {
+        dtype: payload.dtype().clone(),
+    });
+    let children = vec![unknown, empty, payload];
+    let sequence = RowSequence::OnDemand(Arc::new(Deferred::new(children, false)));
+    for reverse in [false, true] {
+        let run = PartitionRun::from_sequence(40, &sequence, reverse, SeekGranularity::Row);
+        for (index, expected) in [None, Some(0..0), Some(0..2)].into_iter().enumerate() {
+            let ordinal = if reverse { 2 - index } else { index };
+            assert_eq!(run.delivery_range_hint(ordinal), Some(0..0));
+            let (delivery, _) = run.materialize_child(ordinal, None)?.unwrap();
+            assert_eq!(delivery, expected);
+        }
+        assert!(run.materialize_child(3, None)?.is_none());
+    }
+
+    let plan = Arc::new(Plan::RowSequence(sequence));
+    assert!(Scan::open(plan.clone(), request(&plan), OrderMode::RowOrdered).is_err());
+    let scan = Scan::open(plan.clone(), request(&plan), OrderMode::Unordered)?;
+    assert_eq!(values(&scan)?, [7, 7, 11, 11]);
+    Ok(())
+}
+
+#[test]
 fn reverse_directory_subtrees_do_not_require_root_row_addresses() -> VortexResult<()> {
     let children = vec![leaf(&[1]), leaf(&[2, 3])];
     let sequence = RowSequence::OnDemand(Arc::new(Deferred::new(children.clone(), true)));
@@ -97,7 +125,7 @@ fn reverse_directory_subtrees_do_not_require_root_row_addresses() -> VortexResul
     for (i, expected) in children.iter().rev().enumerate() {
         let (local, plan) = run.materialize_child(i, None)?.unwrap();
         assert!(Arc::ptr_eq(&plan, expected));
-        assert_eq!(local, 0..expected.row_count());
+        assert_eq!(local, Some(0..expected.estimated_physical_rows()));
     }
     Ok(())
 }
@@ -229,7 +257,7 @@ fn delete_preload_rejects_unplaced_positions_before_fetch() {
 struct EmptyManifest(AtomicUsize);
 
 impl PartitionSource for EmptyManifest {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         1_000_000
     }
 
@@ -278,10 +306,10 @@ struct EmptySeams {
 }
 
 impl PartitionSource for EmptySeams {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         513
     }
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
     fn dtype(&self) -> &DType {
@@ -297,7 +325,7 @@ impl PartitionSource for EmptySeams {
     }
 }
 
-impl PartitionIndex for EmptySeams {
+impl PartitionRowIndex for EmptySeams {
     fn row_count(&self) -> u64 {
         1
     }
@@ -334,10 +362,10 @@ fn empty_seams_share_no_opening_rights_with_the_pioneer() -> VortexResult<()> {
 #[derive(Debug)]
 struct SparseSplit(Arc<Plan>);
 impl PartitionSource for SparseSplit {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         3
     }
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
     fn dtype(&self) -> &DType {
@@ -348,7 +376,7 @@ impl PartitionSource for SparseSplit {
         Ok(Arc::clone(&self.0))
     }
 }
-impl PartitionIndex for SparseSplit {
+impl PartitionRowIndex for SparseSplit {
     fn row_count(&self) -> u64 {
         12
     }
@@ -372,8 +400,8 @@ fn split_preserves_row_addresses_across_omitted_children() -> VortexResult<()> {
     };
     assert_eq!(splits.len(), 1);
     let split = splits.remove(0);
-    assert_eq!(split.row_range, 0..12);
-    assert_eq!(split.estimated_rows, 2);
+    assert_eq!(split.root_row_range, 0..12);
+    assert_eq!(split.estimated_live_rows, 2);
     let request = ScanRequest::from(Arc::new(program));
     for (order, expected) in [
         (OrderMode::RowOrdered, [0, 8]),

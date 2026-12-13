@@ -127,14 +127,14 @@ fn unknown_length_resolves_in_the_footer_read() -> VortexResult<()> {
     let (sched, id) = scheduler_with(None);
     let unknown = ParquetLazyFileNode::with_unknown_len(id, dtype, ParquetSession::new());
     assert_eq!(
-        unknown.row_count(),
+        unknown.estimated_physical_rows(),
         0,
         "row count is unknown before expansion"
     );
     let (plan, reads) = expand(&unknown, &sched, &file)?;
 
     assert_eq!(sched.object_len(id), Some(len));
-    assert_eq!(plan.row_count(), ROWS as u64);
+    assert_eq!(plan.estimated_physical_rows(), ROWS as u64);
     assert_eq!(plan.dtype(), known_plan.dtype());
     assert_eq!(
         reads, known_reads,
@@ -172,7 +172,7 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
     )?
     .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, _) = expand_query(&node, query, &sched, &file)?;
-    assert_eq!(plan.row_count(), ROWS as u64);
+    assert_eq!(plan.estimated_physical_rows(), ROWS as u64);
 
     // The projection doesn't hide a type mismatch in a column the scan decodes.
     let (sched, id) = scheduler_with(None);
@@ -210,7 +210,7 @@ fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()>
         &sched,
         &file,
     )?;
-    assert_eq!(pruned.row_count(), ROWS as u64 / 2);
+    assert_eq!(pruned.estimated_physical_rows(), ROWS as u64 / 2);
     let (aligned, _) = expand_query(
         &node,
         query
@@ -222,7 +222,7 @@ fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()>
         &sched,
         &file,
     )?;
-    assert_eq!(aligned.row_count(), ROWS as u64);
+    assert_eq!(aligned.estimated_physical_rows(), ROWS as u64);
     Ok(())
 }
 
@@ -259,7 +259,7 @@ fn preloaded_footer_defers_bloom_and_page_reads() -> VortexResult<()> {
     let (plan, reads) = expand_query(&node, query, &sched, &file)?;
     // The footer eliminates group 1. Group 0 still has a legal Bloom probe,
     // so neither its page indexes nor its Bloom filter are needed at open.
-    assert_eq!(plan.row_count(), ROWS as u64 / 2);
+    assert_eq!(plan.estimated_physical_rows(), ROWS as u64 / 2);
     assert_eq!(reads, 0);
     Ok(())
 }

@@ -23,6 +23,48 @@ use crate::split::{ResolvedDeleteSource, WindowedPlan};
 
 use super::{MemLeaf, SingleColTable};
 
+#[test]
+fn global_rows_cross_empty_files_without_shifting_file_indices() -> VortexResult<()> {
+    let files = [vec![], vec![10, 11], vec![], vec![20, 21], vec![]]
+        .into_iter()
+        .map(|values| {
+            Arc::new(Plan::Leaf(Arc::new(MemLeaf {
+                dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
+                values,
+            })))
+        })
+        .collect();
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let mut probe = RandomProbe::open_files_with_cache(
+        files,
+        ColMask::all(),
+        None,
+        Arc::clone(&io),
+        ProbeCache::for_scheduler(&io),
+    );
+    probe.push_input(RandomProbeWave::from_row_ids(vec![
+        RowAddress {
+            file_idx: u32::MAX,
+            local_row: 2,
+        },
+        RowAddress::global(1),
+        RowAddress::new(2, 0), // Empty file.
+        RowAddress::new(3, 0), // Same row as request 0.
+        RowAddress::global(4), // Exclusive table end.
+        RowAddress::new(u32::MAX, 0),
+        RowAddress::new(1, 2), // File-relative rows cannot spill into the next file.
+        RowAddress::global(2),
+    ]))?;
+    let RandomProbeProgress::Batch(batch) = probe.step()? else {
+        panic!("expected a point batch");
+    };
+    assert_eq!(batch.request_indices, [0, 1, 3, 5, 7]);
+    let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
+    let values = batch.batch.execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(values.as_slice::<i64>(), &[20, 11, 20, 10, 20]);
+    Ok(())
+}
+
 #[derive(Debug)]
 struct PagedKey {
     values: MemLeaf,

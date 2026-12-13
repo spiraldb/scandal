@@ -29,7 +29,7 @@ use scandal::operator::scan::{
 };
 use scandal::plan::{
     BoundExpression, EvalCx, EvidenceCost, FieldId, FieldMask, FieldTable, IndexEvidence, IoCx,
-    LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowIdLeaf, RowSet,
+    LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowIdLeaf, RowSet,
     SecondaryIndex, col, gt, lit, root,
 };
 use scandal::split::ResolvedDeleteSource;
@@ -110,11 +110,11 @@ impl SecondaryIndex for PositiveIndex {
 struct Manifest(Arc<Plan>);
 
 impl PartitionSource for Manifest {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         1_000_000
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -131,9 +131,9 @@ impl PartitionSource for Manifest {
     }
 }
 
-impl PartitionIndex for Manifest {
+impl PartitionRowIndex for Manifest {
     fn row_count(&self) -> u64 {
-        self.region_count() as u64
+        self.partition_count() as u64
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {

@@ -54,7 +54,7 @@ fn unnest_resumes_many_fully_pruned_pages_of_one_view() -> VortexResult<()> {
     // final page and use one resident zone so every proof completes inline.
     const ELEMENTS: u64 = 4 * 512 + 1;
     let evidence = Arc::new(FixedElemZoneSource {
-        zone_len: ELEMENTS,
+        rows_per_zone: ELEMENTS,
         total_rows: ELEMENTS,
         col_dtype: DType::Primitive(PType::I32, Nullability::NonNullable),
         zones: vec![Some(ZoneStats {
@@ -141,14 +141,14 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             let WorkerStep::Compute(work) = worker.poll()? else {
                 break;
             };
-            match work.row_start() {
+            match work.delivery_row_start() {
                 0 | 3 => held.push(work),
                 _ => assert!(worker.complete(work.execute()?)?.is_none()),
             }
         }
         assert_eq!(held.len(), 2);
         let first = held.remove(0);
-        assert_eq!(first.row_start(), 0);
+        assert_eq!(first.delivery_row_start(), 0);
         assert!(worker.complete(first.execute()?)?.is_none());
         let first = loop {
             match worker.step()? {
@@ -201,7 +201,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 let WorkerStep::Compute(second) = workers[1].poll()? else {
                     panic!("missing suffix")
                 };
-                assert!(first.row_start() < second.row_start());
+                assert!(first.delivery_row_start() < second.delivery_row_start());
                 assert!(workers[0].complete(first.execute()?)?.is_none());
                 Some(second)
             } else {

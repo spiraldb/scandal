@@ -330,7 +330,10 @@ impl ExecutionInputs {
             self.traversal.order_mode.requires_order_buffer(),
             "output segments require ordered delivery"
         );
-        let total = self.traversal.root.require_row_count("output segments")?;
+        let total = self
+            .traversal
+            .root
+            .require_exact_physical_rows("output segments")?;
         let mut end = 0u64;
         let mut add = |rows: u64| {
             vortex_ensure!(rows != 0, "empty physical output segment");
@@ -393,7 +396,10 @@ impl ExecutionInputs {
         let mut shared_scan =
             SharedScan::configured(frontier, request, scheduler, output, execution_config);
         shared_scan.partials = partials;
-        if !reduction && traversal.requested_limit == Some(0) && traversal.root.row_count() > 0 {
+        if !reduction
+            && traversal.requested_limit == Some(0)
+            && traversal.root.estimated_physical_rows() > 0
+        {
             shared_scan.telemetry.mark_cancelled_early();
         }
         Scan {
@@ -410,7 +416,7 @@ impl OutputControl {
         scheduler: &IoScheduler,
         delivery_row_ends: Option<Arc<[u64]>>,
     ) -> Self {
-        let total_rows = traversal.root.row_count();
+        let total_rows = traversal.root.estimated_physical_rows();
         let order_mode = traversal.order_mode;
         let requested_limit = traversal.requested_limit;
         if is_reduction {

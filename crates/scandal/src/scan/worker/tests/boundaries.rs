@@ -53,7 +53,7 @@ impl ZoneSource for Unranked {
 
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 1,
+            rows_per_zone: 1,
             row_count: 8,
         }
     }
@@ -93,7 +93,7 @@ struct Children {
     visits: Mutex<Vec<usize>>,
 }
 
-impl PartitionIndex for Children {
+impl PartitionRowIndex for Children {
     fn row_count(&self) -> u64 {
         VALUES.len() as u64
     }
@@ -105,7 +105,7 @@ impl PartitionIndex for Children {
 }
 
 impl PartitionSource for Children {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         VALUES.len() / 4
     }
 
@@ -113,7 +113,7 @@ impl PartitionSource for Children {
         &self.dtype
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -245,7 +245,7 @@ struct LeadingHint;
 impl ZoneSource for LeadingHint {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 1,
+            rows_per_zone: 1,
             row_count: 1,
         }
     }
@@ -269,7 +269,7 @@ struct GappedRanks;
 impl ZoneSource for GappedRanks {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 1,
+            rows_per_zone: 1,
             row_count: 3 * PriorityOrder::WINDOW as u64,
         }
     }

@@ -59,7 +59,7 @@ impl VortexWindowZoneStats {
         let sum = req.stored_sum_options().is_some();
         let mut out = Vec::with_capacity(live.selected_count());
         out.extend(live.ordinals().map(|z| {
-            let range = self.bounds.range(z)?;
+            let range = self.bounds.zone_row_range(z)?;
             let rows = range.end.checked_sub(range.start)?;
             let entry = entries.map(|column| &column[z]);
             // Stored sums can be more precise than products of extrema.

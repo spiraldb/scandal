@@ -57,7 +57,7 @@ impl Layout {
 }
 
 impl PartitionSource for CatalogPartitions {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         self.catalog.file_count()
     }
 

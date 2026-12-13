@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn completing_a_probe_never_restores_a_siblings_rows() {
     let bounds = ZoneBounds::Fixed {
-        zone_len: 3,
+        rows_per_zone: 3,
         row_count: 9,
     };
     for strength in [
@@ -35,7 +35,7 @@ fn completing_a_probe_never_restores_a_siblings_rows() {
 #[test]
 fn stop_when_only_selected_zone_is_falsified() {
     let bounds = ZoneBounds::Fixed {
-        zone_len: 5,
+        rows_per_zone: 5,
         row_count: 10,
     };
     let mut progress = PruningEvidence::new(2, 2);
@@ -66,7 +66,7 @@ fn disjoint_indexes_finish_before_the_next_acquisition() {
 const BILLION: usize = 1_000_000_000;
 const ROWS: u64 = 2_999_999_999;
 const LARGE: ZoneBounds = ZoneBounds::Fixed {
-    zone_len: 3,
+    rows_per_zone: 3,
     row_count: ROWS,
 };
 
@@ -172,7 +172,7 @@ fn pending_probes_match_row_oracle_after_sibling_selection() {
     ];
     for bounds in [
         ZoneBounds::Fixed {
-            zone_len: 3,
+            rows_per_zone: 3,
             row_count: 20,
         },
         ZoneBounds::Ragged([0..2, 2..8, 8..9, 9..10, 10..14, 14..17, 17..20].into()),
@@ -229,7 +229,7 @@ fn check_pending(
     for z in zones {
         let mut selected = false;
         let mut kept = false;
-        for r in bounds.range(z).unwrap() {
+        for r in bounds.zone_row_range(z).unwrap() {
             let survives = active(r) && hit(r) && !first(z) && !second(z);
             selected |= active(r);
             kept |= survives;
@@ -261,7 +261,7 @@ fn check_pending(
 fn dense_rejections_stay_packed_across_the_sparse_conversion_threshold() {
     let n = (1_usize << 20) + 16;
     let bounds = ZoneBounds::Fixed {
-        zone_len: 1,
+        rows_per_zone: 1,
         row_count: n as u64,
     };
     let mut progress = PruningEvidence::new(n, 1);
@@ -280,7 +280,7 @@ fn dense_rejections_stay_packed_across_the_sparse_conversion_threshold() {
 fn sparse_row_ids_never_expand_a_rejected_physical_span() {
     let half = 1_u64 << 50;
     let bounds = ZoneBounds::Fixed {
-        zone_len: half,
+        rows_per_zone: half,
         row_count: 2 * half,
     };
     let rows = RowSet::from_roaring([1, half].into_iter().collect());

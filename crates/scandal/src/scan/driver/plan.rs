@@ -64,7 +64,7 @@ impl ScanRequest {
             || matches!(order, OrderMode::RowOrdered | OrderMode::Reverse)
             || self.program.emit.depends_on_row_idx()
         {
-            if !root.has_exact_row_count() {
+            if !root.has_exact_physical_rows() {
                 vortex_bail!(
                     "positional scans require exact physical row counts; open file metadata first"
                 );
@@ -148,7 +148,7 @@ impl ScanTraversal {
             return frontier;
         }
         if let Plan::RowSequence(sequence) = plan.as_ref()
-            && sequence.region_count() != 0
+            && sequence.partition_count() != 0
         {
             let priority = self.priority_order.as_ref();
             let run = PartitionRun::from_subtree(sequence, subtree_context).bind_subtree(priority);

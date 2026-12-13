@@ -24,7 +24,7 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep};
 use scandal::plan::{
-    EvalCx, IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan,
+    EvalCx, IoCx, LazyLayout, LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan,
     ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource, eq, lit, root,
 };
 use tokio::runtime::Builder;
@@ -46,11 +46,11 @@ struct MillionChildren {
 }
 
 impl PartitionSource for MillionChildren {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         1_000_000
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -75,9 +75,9 @@ impl PartitionSource for MillionChildren {
     }
 }
 
-impl PartitionIndex for MillionChildren {
+impl PartitionRowIndex for MillionChildren {
     fn row_count(&self) -> u64 {
-        self.region_count() as u64 * CHILD_ROWS
+        self.partition_count() as u64 * CHILD_ROWS
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {
@@ -232,7 +232,7 @@ impl Host {
     }
 
     fn check(self, plan: Arc<Plan>, limit: Option<u64>) {
-        let expected = limit.unwrap_or_else(|| plan.row_count());
+        let expected = limit.unwrap_or_else(|| plan.estimated_physical_rows());
         let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
         let builder = Scan::builder(plan, request, OrderMode::RowOrdered).expect("valid scan");
         let (builder, roles) = if let Some(limit) = limit {
@@ -382,11 +382,11 @@ impl LazyNode for File {
         LazyLayout::Opaque
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         1
     }
 
@@ -608,7 +608,7 @@ impl LazyNode for Unopened {
         LazyLayout::Opaque
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         0
     }
     fn dtype(&self) -> &DType {

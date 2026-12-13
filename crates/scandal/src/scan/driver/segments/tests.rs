@@ -29,7 +29,7 @@ fn filtered_fragments_survive_a_gap_and_an_empty_span_through_eof() {
     assert!(waiter.has_advanced());
 
     let OrderedStep::Batch {
-        range,
+        delivery_row_range: range,
         emitted_rows,
         row_limit_take,
         payload,
@@ -62,13 +62,22 @@ fn empty_tail_wakes_at_the_boundary_without_a_following_batch() {
     };
     drop(buffer.guard(3..13));
     assert!(waiter.has_advanced());
-    let OrderedStep::Batch { range, payload, .. } = delivery.pop_next(&buffer).unwrap() else {
+    let OrderedStep::Batch {
+        delivery_row_range: range,
+        payload,
+        ..
+    } = delivery.pop_next(&buffer).unwrap()
+    else {
         panic!("empty spans should have completed the segment");
     };
     assert_eq!(range, 0..4);
     assert!(ArrayRef::ptr_eq(&payload, &only));
     buffer.guard(13..16).emit(1, only.into());
-    let OrderedStep::Batch { range, .. } = delivery.pop_next(&buffer).unwrap() else {
+    let OrderedStep::Batch {
+        delivery_row_range: range,
+        ..
+    } = delivery.pop_next(&buffer).unwrap()
+    else {
         panic!("missing the segment after the empty prefix");
     };
     assert_eq!(range, 12..16);
@@ -140,7 +149,11 @@ fn workers_cannot_steal_fragments_from_each_others_segments() {
                     let mut starts = Vec::new();
                     loop {
                         match delivery.pop_next(&buffer).unwrap() {
-                            OrderedStep::Batch { range, payload, .. } => {
+                            OrderedStep::Batch {
+                                delivery_row_range: range,
+                                payload,
+                                ..
+                            } => {
                                 assert_eq!(payload.len(), 2);
                                 starts.push(range.start);
                             }

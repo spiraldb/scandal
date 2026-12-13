@@ -25,14 +25,14 @@ impl DeleteSource for Positions {
 fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexResult<()> {
     let plan = Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 10))));
     let seg = PlanSegment {
-        global_range: 20..30,
-        source_range: 0..10,
+        root_row_range: 20..30,
+        source_row_range: 0..10,
         source_id: None,
         plan: Arc::clone(&plan),
         pending_deletes: Some(Arc::new(Positions(RowSet::from_ranges([4..5, 9..10])))),
         deleted: None,
         restriction: None,
-        estimated_rows: 10,
+        estimated_live_rows: 10,
     };
     let mut candidates = Vec::new();
     Splitter::finish_zoned_segment(
@@ -47,7 +47,7 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
         let FrontierSlot::Unresolved(seg) = candidate else {
             vortex_bail!("expected a surviving zone")
         };
-        assert_eq!(seg.global_range, expected);
+        assert_eq!(seg.root_row_range, expected);
         let data = Arc::new(Plan::Deleted {
             data: seg.plan,
             deletes: Arc::new(Positions(RowSet::from_range(0..1))),
@@ -62,7 +62,10 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
             vortex_bail!("unexpected I/O")
         };
         assert_eq!(
-            splits.iter().map(|split| split.estimated_rows).sum::<u64>(),
+            splits
+                .iter()
+                .map(|split| split.estimated_live_rows)
+                .sum::<u64>(),
             1
         );
     }
@@ -93,8 +96,8 @@ fn query_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> Vo
         assert_eq!(splitter.stats().pruned_rows, 4);
         assert_eq!(parts.len(), 2);
         for (part, range) in parts.iter().zip([0..2, 2..10]) {
-            assert_eq!(part.row_range, range);
-            assert_eq!(part.estimated_rows, 2);
+            assert_eq!(part.root_row_range, range);
+            assert_eq!(part.estimated_live_rows, 2);
             let Plan::Selected {
                 data,
                 restriction: local,
@@ -106,7 +109,7 @@ fn query_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> Vo
                 local,
                 &restriction.local(crate::RowSpan::new(range.clone()))
             );
-            assert_eq!(data.row_count(), range.end - range.start);
+            assert_eq!(data.estimated_physical_rows(), range.end - range.start);
             if range.start != 0 {
                 let Plan::Deleted { deletes, .. } = data.as_ref() else {
                     vortex_bail!("lost stored deletes")

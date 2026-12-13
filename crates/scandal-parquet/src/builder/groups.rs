@@ -12,7 +12,7 @@ use scandal::format::ExpansionRequest;
 use scandal::format::LayoutDemand;
 use scandal::io::{IoIntent, IoRequest, Priority};
 use scandal::plan::{
-    FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, PartitionIndex, PartitionSource, Plan,
+    FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, PartitionRowIndex, PartitionSource, Plan,
     ReadPreview, RowRestriction, RowSet,
 };
 use vortex_array::dtype::DType;
@@ -48,10 +48,10 @@ impl PartitionSource for GroupSequence {
     fn may_open_files(&self) -> bool {
         false
     }
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         self.0.positions.len()
     }
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
     fn dtype(&self) -> &DType {
@@ -111,7 +111,7 @@ impl PartitionSource for GroupSequence {
     }
 }
 
-impl PartitionIndex for GroupSequence {
+impl PartitionRowIndex for GroupSequence {
     fn row_count(&self) -> u64 {
         self.0.total_rows
     }
@@ -279,7 +279,7 @@ impl RowGroups {
                 row_count: win_len,
                 fields: Arc::new(table),
             })
-            .with_file_deletes(self.builder.file_deletes.as_ref(), first_row);
+            .with_file_deletes(self.builder.file_deletes.as_ref(), first_row)?;
 
             let data_plan = match zones {
                 Some(source) if runtime_stats => source.attach(data_plan, membership),
@@ -329,10 +329,10 @@ impl LazyNode for PendingPages {
         LazyLayout::InFile
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.row_count
     }
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
     fn dtype(&self) -> &DType {
@@ -340,7 +340,7 @@ impl LazyNode for PendingPages {
     }
     fn preview_reads(&self, field: FieldId, row_count: u64, _rows: &RowSet) -> Option<ReadPreview> {
         let leaves = self.layout.schema_map.leaf_range(field)?;
-        if leaves.len() != 1 || row_count != self.row_count() {
+        if leaves.len() != 1 || row_count != self.estimated_physical_rows() {
             return None;
         }
         let chunk = self

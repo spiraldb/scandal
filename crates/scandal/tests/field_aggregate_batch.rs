@@ -72,7 +72,7 @@ impl LeafNode for Column {
 impl ZoneSource for Column {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 3,
+            rows_per_zone: 3,
             row_count: 3,
         }
     }

@@ -31,12 +31,12 @@ impl LazyNode for File {
         LazyLayout::Opaque
     }
 
-    fn row_count(&self) -> u64 {
-        self.extent.estimate()
+    fn estimated_physical_rows(&self) -> u64 {
+        self.extent.estimated_rows()
     }
 
-    fn has_exact_row_count(&self) -> bool {
-        self.extent.exact_count().is_some()
+    fn has_exact_physical_rows(&self) -> bool {
+        self.extent.exact_rows().is_some()
     }
 
     fn dtype(&self) -> &DType {
@@ -105,7 +105,7 @@ fn a_new_root_rechecks_both_the_extent_and_the_value_domain() -> VortexResult<()
         );
         let mut other = expansion.clone();
         other.bind_reduction(&plan);
-        assert_eq!(other.can_reorder_slot(0), plan.has_exact_row_count());
+        assert_eq!(other.can_reorder_slot(0), plan.has_exact_physical_rows());
         assert!(!other.can_reorder_slot(1));
         assert!(other.requires_ordered_reduction());
     }

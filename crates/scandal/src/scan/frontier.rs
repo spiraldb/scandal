@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
+use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use super::driver::{PriorityOrder, Rank};
@@ -86,14 +87,14 @@ impl Morsel {
     /// Creates a new [`Morsel`] with no retained outer evidence.
     #[inline]
     #[must_use]
-    pub fn new(row_range: Range<u64>, live_rows: RowSet, plan: Arc<Plan>) -> Self {
+    pub fn new(physical_row_range: Range<u64>, live_rows: RowSet, plan: Arc<Plan>) -> Self {
         Self {
             live_rows,
             plan,
             subtree_context: SubtreeContext {
                 row_placement: RowPlacement::Root {
-                    span: crate::plan::RowSpan::new(row_range),
-                    reverse: None,
+                    physical_span: crate::plan::RowSpan::new(physical_row_range),
+                    reverse_root_span: None,
                 },
                 ..Default::default()
             },
@@ -103,8 +104,20 @@ impl Morsel {
 
     /// Positions in delivery order. Live rows are always physical ordinals.
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn delivery_row_range(&self) -> Range<u64> {
-        self.subtree_context.row_placement.delivery()
+        self.subtree_context
+            .row_placement
+            .delivery_row_range()
+            .expect("terminal morsels have a verified placement")
+    }
+
+    #[allow(clippy::expect_used)]
+    pub(crate) fn physical_row_range(&self) -> Range<u64> {
+        self.subtree_context
+            .row_placement
+            .physical_row_range()
+            .expect("terminal morsels have a verified placement")
     }
 }
 
@@ -166,7 +179,7 @@ impl PendingSubtree {
     pub(crate) fn rows(&self) -> Cow<'_, RowSet> {
         match &self.selection {
             Some(selected) => Cow::Borrowed(&selected.live_rows),
-            None => Cow::Owned(RowSet::from_range(0..self.plan.row_count())),
+            None => Cow::Owned(RowSet::from_range(0..self.plan.estimated_physical_rows())),
         }
     }
 
@@ -175,7 +188,7 @@ impl PendingSubtree {
     pub(crate) fn restrict(&mut self, rows: RowSet) {
         if let Some(selection) = &mut self.selection {
             selection.live_rows = rows;
-        } else if rows.len() != self.plan.row_count()
+        } else if rows.len() != self.plan.estimated_physical_rows()
             || !self.subtree_context.aggregates.shared()
             || self
                 .satisfaction_by_slot
@@ -189,16 +202,25 @@ impl PendingSubtree {
         }
     }
 
-    pub(crate) fn into_morsel(self) -> (Morsel, SatisfactionBySlot) {
+    pub(crate) fn into_morsel(self) -> VortexResult<(Morsel, SatisfactionBySlot)> {
+        // Only terminal, addressable work can create a physical mask. Keep
+        // the dictionary-specific diagnostic even when placement is pending.
+        if let Plan::Dict { codes, .. } = self.plan.as_ref() {
+            codes.require_exact_physical_rows("dictionary codes")?;
+        }
+        self.subtree_context
+            .row_placement
+            .require_physical_row_range()?;
+        let count = self.plan.require_exact_physical_rows("terminal morsel")?;
         debug_assert!(self.pending_file_permit.is_none());
         let SubtreeSelection {
             live_rows: rows,
             has_opaque_deletes,
         } = self.selection.unwrap_or_else(|| SubtreeSelection {
-            live_rows: RowSet::from_range(0..self.plan.row_count()),
+            live_rows: RowSet::from_range(0..count),
             has_opaque_deletes: false,
         });
-        (
+        Ok((
             Morsel {
                 live_rows: rows,
                 plan: self.plan,
@@ -206,7 +228,7 @@ impl PendingSubtree {
                 has_opaque_deletes,
             },
             self.satisfaction_by_slot,
-        )
+        ))
     }
 }
 
@@ -469,7 +491,7 @@ impl Frontier {
         let _ = self.waiters.notify_all();
     }
 
-    /// Atomically checks `predicate(row_start, step)` on the front item of `queue`
+    /// Atomically checks `predicate(delivery_row_start, step)` on the front item of `queue`
     /// under a single mutex acquisition and pops it if `predicate` returns `true`.
     pub(super) fn pop_front_if(
         self: &Arc<Self>,
@@ -492,8 +514,8 @@ impl Frontier {
                 .subtree
                 .subtree_context
                 .row_placement
-                .delivery()
-                .start,
+                .delivery_row_range()
+                .map_or(0, |range| range.start),
             queued_subtree.step,
         ) {
             return None;
@@ -741,7 +763,7 @@ mod tests {
             self.score.clone()
         }
 
-        fn row_count(&self) -> u64 {
+        fn estimated_physical_rows(&self) -> u64 {
             16
         }
 
@@ -834,7 +856,12 @@ mod tests {
             for start in [48, 16, 0, 32, 64] {
                 let (subtree, _discovery_guard) = frontier.pop_front_if(|_, _| true).unwrap();
                 assert_eq!(
-                    subtree.subtree_context.row_placement.delivery().start,
+                    subtree
+                        .subtree_context
+                        .row_placement
+                        .delivery_row_range()
+                        .unwrap()
+                        .start,
                     start
                 );
             }
@@ -859,10 +886,10 @@ mod tests {
             panic!("expected stored partitions")
         };
         assert_eq!(Arc::strong_count(&children[2]), 1);
-        assert_eq!(forward.row_range(2), Some(13..18));
+        assert_eq!(forward.delivery_range_hint(2), Some(13..18));
         for (index, expected) in [11..16, 16..16, 16..18].into_iter().enumerate() {
             let (range, child) = reverse.materialize_child(index, None).unwrap().unwrap();
-            assert_eq!(range, expected);
+            assert_eq!(range, Some(expected));
             assert!(Arc::ptr_eq(&child, &children[2 - index]));
         }
     }
@@ -885,15 +912,15 @@ mod tests {
         let tail = run.with_cursor(run.cursor.try_bisect().unwrap());
         let first = run.cursor.claim_next().unwrap();
         let last = tail.cursor.claim_next().unwrap();
-        assert_eq!(run.row_range(first), Some(107..112));
+        assert_eq!(run.delivery_range_hint(first), Some(107..112));
         assert_eq!(run.gap_after(first), Some(112..162));
-        assert_eq!(tail.row_range(last), Some(162..172));
+        assert_eq!(tail.delivery_range_hint(last), Some(162..172));
         assert_eq!(tail.gap_after(last), None);
         for (child, span, rows) in [
             (run.child(first).unwrap(), 63..68, 3..4),
             (tail.child(last).unwrap(), 3..13, 1..2),
         ] {
-            assert_eq!(child.parent_row_span.unwrap().rows(), span);
+            assert_eq!(child.parent_row_span.unwrap().parent_row_range(), span);
             let selection = child
                 .selection(&mut Default::default(), &mut Default::default())
                 .unwrap()

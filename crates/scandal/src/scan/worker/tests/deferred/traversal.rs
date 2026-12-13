@@ -14,10 +14,10 @@ impl LazyNode for SelectedGroups {
         crate::plan::LazyLayout::InFile
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         2
     }
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
     fn dtype(&self) -> &DType {
@@ -127,10 +127,10 @@ impl LazyNode for Descriptor {
         crate::plan::LazyLayout::Descriptor(self)
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         if self.exact { 4 } else { 0 }
     }
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         self.exact
     }
     fn dtype(&self) -> &DType {
@@ -207,7 +207,7 @@ struct InvalidTail {
     wrong_lookup: bool,
 }
 
-impl PartitionIndex for InvalidTail {
+impl PartitionRowIndex for InvalidTail {
     fn row_count(&self) -> u64 {
         2
     }
@@ -226,10 +226,10 @@ impl PartitionIndex for InvalidTail {
 }
 
 impl PartitionSource for InvalidTail {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         2
     }
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
     fn dtype(&self) -> &DType {

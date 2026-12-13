@@ -118,7 +118,7 @@ mod tests {
         let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&dtype))
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let expanded = rt.block_on(snap.expand(&request, &mut io))?;
-        assert_eq!(expanded.row_count(), 0);
+        assert_eq!(expanded.estimated_physical_rows(), 0);
         assert_eq!(pruned_calls.load(Ordering::Relaxed), 0);
 
         // Equality-delete manifest must be rejected cleanly
@@ -212,7 +212,7 @@ mod tests {
                 LazyLayout::Opaque
             }
 
-            fn row_count(&self) -> u64 {
+            fn estimated_physical_rows(&self) -> u64 {
                 self.rows
             }
 
@@ -333,7 +333,7 @@ mod tests {
         );
 
         let expanded = rt.block_on(snap.expand(&request, &mut io))?;
-        assert_eq!(expanded.row_count(), 200);
+        assert_eq!(expanded.estimated_physical_rows(), 200);
         assert_eq!(probes.snapshot().probes, 2);
         assert_eq!(pruned.dynamic_zones(), 2);
         assert_eq!(pruned_del_calls.load(Ordering::Relaxed), 0);

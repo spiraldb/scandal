@@ -30,7 +30,7 @@ impl OrderedWindow {
         domain: Range<u64>,
         max_partitions: usize,
     ) -> VortexResult<Self> {
-        let count = plan.require_row_count("ordered windows")?;
+        let count = plan.require_exact_physical_rows("ordered windows")?;
         if domain.start > domain.end || domain.end > count {
             vortex_bail!("invalid ordered window {domain:?} for {count} rows");
         }
@@ -58,7 +58,7 @@ impl OrderedWindow {
         let mut runs = Vec::new();
         let mut children = Vec::with_capacity(prefix.parts.len());
         for (child, rows) in prefix.parts {
-            let end = offset + child.row_count();
+            let end = offset + child.estimated_physical_rows();
             let span = RowSpan::new(offset..end);
             runs.extend(rows.to_runs_vec().into_iter().map(|r| span.to_parent(r)));
             children.push(child);
@@ -115,11 +115,13 @@ impl Prefix {
                     if child.dtype() != seq.dtype() {
                         vortex_bail!("inconsistent ordered schema in partition {}", part.index);
                     }
-                    if let Some(stop) = self.visit(&child, part.rows)? {
-                        return Ok(Some(part.span.to_parent(0..stop).end));
+                    if let Some(stop) = self.visit(&child, part.local_rows)? {
+                        return Ok(Some(part.parent_row_span.to_parent(0..stop).end));
                     }
                     if self.remaining_opens == 0 || self.terminals == self.limit {
-                        return Ok(rows.first_at_or_after(part.span.rows().end));
+                        return Ok(
+                            rows.first_at_or_after(part.parent_row_span.parent_row_range().end)
+                        );
                     }
                 }
                 Ok(None)

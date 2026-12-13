@@ -225,7 +225,11 @@ impl OutputSegmentBuffer {
                     None => return Ok(SegmentPoll::Complete(mem::take(current))),
                     Some(OrderedStep::Blocked(waiter)) => return Ok(SegmentPoll::Blocked(waiter)),
                     Some(OrderedStep::Done) => return Ok(SegmentPoll::Done),
-                    Some(OrderedStep::Batch { range, payload, .. }) => match payload {
+                    Some(OrderedStep::Batch {
+                        delivery_row_range: range,
+                        payload,
+                        ..
+                    }) => match payload {
                         OrderedBatch::Page { .. } => {
                             vortex_bail!("UNNEST cannot deliver physical segments")
                         }
@@ -302,7 +306,7 @@ impl OutputSegment {
         };
         let emitted_rows = payload.len() as u64;
         Ok(OrderedStep::Batch {
-            range: self.range,
+            delivery_row_range: self.range,
             emitted_rows,
             row_limit_take: emitted_rows,
             payload,

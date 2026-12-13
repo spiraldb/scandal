@@ -239,16 +239,16 @@ mod tests {
     use super::{DiscoveryResult, Frontier, PartitionRun, RowSequence};
     use crate::format::LayoutDemand;
     use crate::io::{IoLimits, IoScheduler};
-    use crate::plan::{PartitionIndex, PartitionSource, Plan, RowSet, SeekGranularity};
+    use crate::plan::{PartitionRowIndex, PartitionSource, Plan, RowSet, SeekGranularity};
 
     #[derive(Debug)]
     struct SparseDirectory;
 
     impl PartitionSource for SparseDirectory {
-        fn region_count(&self) -> usize {
+        fn partition_count(&self) -> usize {
             (1usize << 32) + 1
         }
-        fn positions(&self) -> Option<&dyn PartitionIndex> {
+        fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
             Some(self)
         }
 
@@ -260,9 +260,9 @@ mod tests {
         }
     }
 
-    impl PartitionIndex for SparseDirectory {
+    impl PartitionRowIndex for SparseDirectory {
         fn row_count(&self) -> u64 {
-            self.region_count() as u64
+            self.partition_count() as u64
         }
 
         fn child_row_range(&self, idx: usize) -> Range<u64> {
@@ -355,7 +355,10 @@ mod tests {
                 panic!("missing selected file")
             };
             assert_eq!(run.physical_index(ordinal), expected);
-            assert_eq!(run.row_range(ordinal).unwrap().start, expected as u64);
+            assert_eq!(
+                run.delivery_range_hint(ordinal).unwrap().start,
+                expected as u64
+            );
         }
         assert!(frontier.is_exhausted());
     }

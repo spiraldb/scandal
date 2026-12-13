@@ -775,8 +775,8 @@ mod kv_cache_e2e_suite {
             LazyLayout::Opaque
         }
 
-        fn row_count(&self) -> u64 {
-            self.inner.row_count()
+        fn estimated_physical_rows(&self) -> u64 {
+            self.inner.estimated_physical_rows()
         }
 
         fn dtype(&self) -> &DType {

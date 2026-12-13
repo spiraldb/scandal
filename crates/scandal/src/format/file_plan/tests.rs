@@ -34,11 +34,11 @@ impl LazyNode for Footer {
         LazyLayout::Opaque
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         4
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
@@ -123,7 +123,7 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
     assert_eq!(
         splits
             .into_iter()
-            .map(|part| part.row_range)
+            .map(|part| part.root_row_range)
             .collect::<Vec<_>>(),
         [0..2, 2..4]
     );

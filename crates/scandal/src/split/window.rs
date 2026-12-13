@@ -21,7 +21,7 @@ use crate::plan::{
     DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
     PreloadedDeletes, ReadBuffers, RowSequence, RowSpan, SeekGranularity, SortOrder,
 };
-use crate::plan::{ListMapping, PartitionIndex, PartitionSource};
+use crate::plan::{ListMapping, PartitionRowIndex, PartitionSource};
 
 /// A hole in the physical domain of a distributed split. It must keep its
 /// extent for row addresses without retaining or opening the skipped child.
@@ -35,13 +35,13 @@ impl PartitionSource for SkippedRows {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         1
     }
     fn may_open_files(&self) -> bool {
         false
     }
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
     fn materialize(&self, _: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
@@ -51,7 +51,7 @@ impl PartitionSource for SkippedRows {
     }
 }
 
-impl PartitionIndex for SkippedRows {
+impl PartitionRowIndex for SkippedRows {
     fn row_count(&self) -> u64 {
         self.count
     }
@@ -297,10 +297,10 @@ pub struct WindowedPlan;
 impl WindowedPlan {
     /// Returns a self-contained `Arc<Plan>` restricted to `[window.start .. window.end)`.
     ///
-    /// Fast path: returns `Arc::clone(plan)` with zero wrapper allocation when `window` covers `0..plan.row_count()`.
+    /// Fast path: returns `Arc::clone(plan)` with zero wrapper allocation when `window` covers `0..plan.estimated_physical_rows()`.
     /// Estimated extents cannot locate a window, even if the estimate matches its end.
     pub fn slice(plan: &Arc<Plan>, window: Range<u64>) -> VortexResult<Arc<Plan>> {
-        let Some(total) = plan.row_domain().exact_count() else {
+        let Some(total) = plan.row_domain().exact_rows() else {
             vortex_bail!("windowing requires exact physical row counts");
         };
         let start = window.start.min(total);
@@ -382,7 +382,7 @@ impl WindowedPlan {
                 let first = children.locate(clamped.start).map_or(0, |(i, _)| i);
                 for (index, child) in children.iter().enumerate().skip(first) {
                     let span = seq.partition_span(index)?;
-                    if span.rows().start >= clamped.end {
+                    if span.parent_row_range().start >= clamped.end {
                         break;
                     }
                     let local = span.to_local(clamped.clone());
@@ -479,7 +479,7 @@ impl WindowedPlan {
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::seek_granularity(data),
             Plan::RowSequence(seq @ RowSequence::OnDemand(_)) => {
-                if seq.region_count() > 0
+                if seq.partition_count() > 0
                     && let Ok(first) = seq.materialize(0, None)
                 {
                     Self::seek_granularity(&first)

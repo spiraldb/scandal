@@ -9,10 +9,10 @@ struct VirtualManifest {
 }
 
 impl PartitionSource for VirtualManifest {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         self.directories
     }
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -30,7 +30,7 @@ impl PartitionSource for VirtualManifest {
     }
 }
 
-impl PartitionIndex for VirtualManifest {
+impl PartitionRowIndex for VirtualManifest {
     fn row_count(&self) -> u64 {
         self.directories as u64
     }
@@ -130,11 +130,11 @@ impl PartitionSource for SparseTail {
         self.files
     }
 
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         (1_usize << 32) + 1
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -157,9 +157,9 @@ impl PartitionSource for SparseTail {
 }
 
 #[cfg(target_pointer_width = "64")]
-impl PartitionIndex for SparseTail {
+impl PartitionRowIndex for SparseTail {
     fn row_count(&self) -> u64 {
-        self.region_count() as u64
+        self.partition_count() as u64
     }
 
     fn child_row_range(&self, index: usize) -> Range<u64> {
@@ -219,10 +219,10 @@ fn singleton_survivor_seeks_directly_to_virtual_tail() -> VortexResult<()> {
 struct NestedPartitions(ArrayRef, bool);
 
 impl PartitionSource for NestedPartitions {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         2
     }
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -240,7 +240,7 @@ impl PartitionSource for NestedPartitions {
     }
 }
 
-impl PartitionIndex for NestedPartitions {
+impl PartitionRowIndex for NestedPartitions {
     fn row_count(&self) -> u64 {
         4
     }
@@ -410,8 +410,8 @@ impl LazyNode for Manifest {
         crate::plan::LazyLayout::Directory
     }
 
-    fn row_count(&self) -> u64 {
-        self.0.row_count()
+    fn estimated_physical_rows(&self) -> u64 {
+        self.0.estimated_physical_rows()
     }
     fn dtype(&self) -> &DType {
         self.0.dtype()

@@ -52,12 +52,12 @@ impl LazyNode for Window<dyn LazyNode> {
         self.inner.dtype()
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.rows.end - self.rows.start
     }
 
-    fn has_exact_row_count(&self) -> bool {
-        self.inner.has_exact_row_count()
+    fn has_exact_physical_rows(&self) -> bool {
+        self.inner.has_exact_physical_rows()
     }
 
     fn expand<'a>(
@@ -66,15 +66,17 @@ impl LazyNode for Window<dyn LazyNode> {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
-            if !self.has_exact_row_count() {
+            if !self.has_exact_physical_rows() {
                 vortex_bail!("cannot address a lazy window with an estimated extent");
             }
             let parent = request.for_window(self.dtype());
             let expanded = self.inner.expand(&parent, io).await?;
-            if expanded.row_count() == 0 && expanded.has_exact_row_count() {
+            if expanded.estimated_physical_rows() == 0 && expanded.has_exact_physical_rows() {
                 return Ok(expanded);
             }
-            if !expanded.has_exact_row_count() || expanded.row_count() != self.inner.row_count() {
+            if !expanded.has_exact_physical_rows()
+                || expanded.estimated_physical_rows() != self.inner.estimated_physical_rows()
+            {
                 vortex_bail!("lazy window lost its physical row coordinates");
             }
             let data = WindowedPlan::slice(&expanded, self.rows.clone())?;

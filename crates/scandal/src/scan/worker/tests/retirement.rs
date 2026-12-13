@@ -155,10 +155,10 @@ impl LazyNode for BusyFile {
     fn layout(&self) -> LazyLayout<'_> {
         LazyLayout::Opaque
     }
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         1
     }
     fn dtype(&self) -> &DType {

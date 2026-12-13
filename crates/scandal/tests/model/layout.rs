@@ -345,7 +345,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
                 zones: Arc::new(Scores::new(c, span.clone(), &dtype)?),
             });
         }
-        regions.push(data.with_file_deletes(Some(&file_deletes), span.start as u64));
+        regions.push(data.with_file_deletes(Some(&file_deletes), span.start as u64)?);
     }
     let predicate = c.predicate.expression().bind(&dtype)?;
     let fields = if c.ordinal {

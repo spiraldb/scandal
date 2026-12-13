@@ -24,7 +24,7 @@ pub(in crate::scan) struct AggregatePartialTask {
 
 impl ReadyCompute {
     pub(in crate::scan) fn aggregate_partial(
-        row_start: u64,
+        delivery_row_start: u64,
         bindings: Arc<ComputeBindings>,
         window: Arc<PartialWindow>,
         batch: AggregateBatch,
@@ -39,7 +39,7 @@ impl ReadyCompute {
         let input_bytes = usize::try_from(input_bytes).unwrap_or(usize::MAX);
         let state = ScanAggState::try_new(bindings.program.aggregates())?;
         Ok(Self::resume(
-            row_start,
+            delivery_row_start,
             Box::new(AggregatePartialTask {
                 bindings,
                 window,
@@ -51,12 +51,12 @@ impl ReadyCompute {
         ))
     }
 
-    fn resume(row_start: u64, partial: Box<AggregatePartialTask>) -> (Self, usize) {
+    fn resume(delivery_row_start: u64, partial: Box<AggregatePartialTask>) -> (Self, usize) {
         let bytes = partial.input_bytes;
         (
             Self {
                 unlocks_io: false,
-                row_start,
+                delivery_row_start,
                 task: ComputeTask::AggregatePartial(partial),
             },
             bytes,
@@ -67,7 +67,7 @@ impl ReadyCompute {
 impl AggregatePartialTask {
     pub(super) fn execute(
         mut self: Box<Self>,
-        row_start: u64,
+        delivery_row_start: u64,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ComputeOutput> {
         let more = self.cursor.advance(
@@ -78,7 +78,7 @@ impl AggregatePartialTask {
         )?;
         let batch = self.window.flush(&mut self.state)?;
         let (file_permit, next) = if more {
-            (None, Some(ReadyCompute::resume(row_start, self)))
+            (None, Some(ReadyCompute::resume(delivery_row_start, self)))
         } else {
             (self.file_permit, None)
         };

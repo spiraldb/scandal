@@ -7,7 +7,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{PartitionIndex, PartitionSource, Plan, RowSequence, RowSpan};
+use super::{PartitionRowIndex, PartitionSource, Plan, RowSequence, RowSpan};
 use crate::format::LayoutDemand;
 use crate::kernel::partitions::balanced_groups;
 
@@ -56,7 +56,7 @@ impl Plan {
     ) -> VortexResult<Vec<PlanRun>> {
         let total = self
             .row_domain()
-            .exact_count()
+            .exact_rows()
             .ok_or_else(|| vortex_err!("splitting runs requires exact physical positions"))?;
         let whole = || Ok(vec![(Arc::clone(self), 0..total)]);
         let mut data = self;
@@ -69,18 +69,24 @@ impl Plan {
         let Self::RowSequence(sequence) = data.as_ref() else {
             return whole();
         };
-        let children = sequence.region_count();
+        let children = sequence.partition_count();
         if parts <= 1 || children <= 1 {
             return whole();
         }
         let groups = balanced_groups(children, parts, total, candidates, |i| {
-            sequence.scheduling_range(i).end
+            sequence.estimated_parent_row_range(i).end
         });
         groups
             .into_iter()
             .map(|group| {
-                let rows = sequence.partition_span(group.start)?.rows().start
-                    ..sequence.partition_span(group.end - 1)?.rows().end;
+                let rows = sequence
+                    .partition_span(group.start)?
+                    .parent_row_range()
+                    .start
+                    ..sequence
+                        .partition_span(group.end - 1)?
+                        .parent_row_range()
+                        .end;
                 let run = match sequence {
                     RowSequence::Stored(children) => match &children[group.clone()] {
                         [only] => Arc::clone(only),
@@ -113,15 +119,15 @@ impl PartitionSource for SequenceSlice {
         self.inner.may_open_files()
     }
 
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         self.children.len()
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         self.inner
             .domain()
-            .exact_count()
-            .map(|_| self as &dyn PartitionIndex)
+            .exact_rows()
+            .map(|_| self as &dyn PartitionRowIndex)
     }
 
     fn dtype(&self) -> &DType {
@@ -132,7 +138,7 @@ impl PartitionSource for SequenceSlice {
         let index = self.children.start + idx;
         let span = self.inner.partition_span(index)?;
         let child = self.inner.materialize(index, demand)?;
-        let local = span.to_local(self.span.rows());
+        let local = span.to_local(self.span.parent_row_range());
         if local == (0..span.row_count()) {
             return Ok(child);
         }
@@ -140,13 +146,15 @@ impl PartitionSource for SequenceSlice {
     }
 }
 
-impl PartitionIndex for SequenceSlice {
+impl PartitionRowIndex for SequenceSlice {
     fn row_count(&self) -> u64 {
         self.span.row_count()
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {
-        let range = self.inner.scheduling_range(self.children.start + idx);
+        let range = self
+            .inner
+            .estimated_parent_row_range(self.children.start + idx);
         self.span.to_local(range)
     }
 }

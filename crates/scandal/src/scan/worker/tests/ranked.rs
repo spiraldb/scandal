@@ -9,7 +9,7 @@ struct RankedZones;
 impl ZoneSource for RankedZones {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 1,
+            rows_per_zone: 1,
             row_count: 3,
         }
     }
@@ -40,10 +40,10 @@ impl LazyNode for RankedFile {
         crate::plan::LazyLayout::Opaque
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.declared
     }
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
     fn dtype(&self) -> &DType {
@@ -157,7 +157,7 @@ struct RankedSource {
     files: bool,
 }
 
-impl PartitionIndex for RankedSource {
+impl PartitionRowIndex for RankedSource {
     fn row_count(&self) -> u64 {
         self.count as u64
     }
@@ -168,13 +168,13 @@ impl PartitionIndex for RankedSource {
 }
 
 impl PartitionSource for RankedSource {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         self.count
     }
     fn dtype(&self) -> &DType {
         &self.dtype
     }
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
     fn may_open_files(&self) -> bool {
@@ -407,7 +407,7 @@ fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexR
                 source.clone(),
             )));
             let bounds = ZoneBounds::Fixed {
-                zone_len: 1,
+                rows_per_zone: 1,
                 row_count: count as u64,
             };
             let key = col("x").bind(&dtype)?;
@@ -552,7 +552,7 @@ struct VirtualZones(AtomicUsize);
 impl ZoneSource for VirtualZones {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 1,
+            rows_per_zone: 1,
             row_count: 1_000_000_000,
         }
     }

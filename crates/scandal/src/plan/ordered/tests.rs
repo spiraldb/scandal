@@ -8,7 +8,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::OrderedWindow;
 use crate::format::LayoutDemand;
-use crate::plan::{ConstantLeaf, PartitionIndex, PartitionSource, Plan, RowSet};
+use crate::plan::{ConstantLeaf, PartitionRowIndex, PartitionSource, Plan, RowSet};
 use crate::split::ResolvedDeleteSource;
 use crate::split::window::ResolvedKeepDeleteSource;
 
@@ -21,7 +21,7 @@ struct Pages {
 }
 
 impl PartitionSource for Pages {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         1_000_000_000
     }
 
@@ -29,7 +29,7 @@ impl PartitionSource for Pages {
         &DTYPE
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -44,7 +44,7 @@ impl PartitionSource for Pages {
     }
 }
 
-impl PartitionIndex for Pages {
+impl PartitionRowIndex for Pages {
     fn row_count(&self) -> u64 {
         4_000_000_000
     }
@@ -125,8 +125,8 @@ fn nested_masks_skip_deleted_pages_and_pin_original_leaf_ordinals() -> VortexRes
         assert_eq!(parts.len(), 2);
         assert!(Arc::ptr_eq(&parts[0].materialize(None)?, &left));
         assert!(Arc::ptr_eq(&parts[1].materialize(None)?, &right));
-        assert_eq!(parts[0].rows, RowSet::from_range(1..2));
-        assert_eq!(parts[1].rows, RowSet::from_indices(vec![0, 2]));
+        assert_eq!(parts[0].local_rows, RowSet::from_range(1..2));
+        assert_eq!(parts[1].local_rows, RowSet::from_indices(vec![0, 2]));
     }
     assert_eq!(opens.load(Ordering::Relaxed), 2);
     Ok(())

@@ -62,16 +62,16 @@ pub use traits::{
     FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable,
     FileDiscovery, FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda, LazyLayout,
     LazyNode, LeafNode, LowerBound, NestedNode, NumericOperator, NumericalAggregateOpts,
-    PartitionIndex, PartitionSource, PreloadedDeletes, PreparedIndex, PruneDecision, ReadBuffers,
-    ReadPreview, RootIndex, RowSet, ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult,
-    ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt, SecondaryIndex,
-    SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison, TotalOrderFloatExtremum,
-    TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneSelection, ZoneSource,
-    ZoneStatRequest, and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
-    compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list,
-    in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit, lt, lt_eq,
-    mask, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root, select,
-    select_exclude, var,
+    PartitionRowIndex, PartitionSource, PreloadedDeletes, PreparedIndex, PruneDecision,
+    ReadBuffers, ReadPreview, RootIndex, RowSet, ScalarCompareMode, ScalarEmptyOptions,
+    ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt,
+    SecondaryIndex, SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison,
+    TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds,
+    ZoneSelection, ZoneSource, ZoneStatRequest, and, and_collect, between, bound, case_when, cast,
+    checked_add, col, compare, compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt,
+    gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null, is_null, like, list_contains,
+    list_transform, lit, lt, lt_eq, mask, not, not_eq, not_ilike, not_like, numeric, or,
+    or_collect, pack, root, select, select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use value_bound::{MetadataRequest, ValueBound};
@@ -330,22 +330,22 @@ impl Plan {
     /// An unopened file estimating zero rows still requires discovery.
     #[must_use]
     pub fn is_proven_empty(&self) -> bool {
-        self.row_count() == 0 && self.has_exact_row_count()
+        self.estimated_physical_rows() == 0 && self.has_exact_physical_rows()
     }
 
     /// Whether the physical row counts used to assign ordinal ranges are exact.
     /// A concatenation needs every boundary, even when its total is zero.
     #[must_use]
-    pub fn has_exact_row_count(&self) -> bool {
+    pub fn has_exact_physical_rows(&self) -> bool {
         match self {
-            Self::Lazy(node) => node.has_exact_row_count(),
-            Self::RowSequence(seq) => seq.domain().exact_count().is_some(),
+            Self::Lazy(node) => node.has_exact_physical_rows(),
+            Self::RowSequence(seq) => seq.domain().exact_rows().is_some(),
             Self::WithFileMetadata { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
-            | Self::Deleted { data, .. } => data.has_exact_row_count(),
-            Self::Dict { codes, .. } => codes.has_exact_row_count(),
+            | Self::Deleted { data, .. } => data.has_exact_physical_rows(),
+            Self::Dict { codes, .. } => codes.has_exact_physical_rows(),
             Self::Struct { .. }
             | Self::List { .. }
             | Self::Nested(_)
@@ -355,32 +355,32 @@ impl Plan {
     }
 
     /// Positional masks cannot use an estimate, even when it is zero.
-    pub(crate) fn require_row_count(&self, operation: &str) -> VortexResult<u64> {
+    pub(crate) fn require_exact_physical_rows(&self, operation: &str) -> VortexResult<u64> {
         self.row_domain()
-            .exact_count()
+            .exact_rows()
             .ok_or_else(|| vortex_err!("{operation} require exact physical row counts"))
     }
 
     /// Dictionary codes address the entire values domain in its own coordinates.
     pub fn dictionary_value_rows(&self) -> VortexResult<RowSet> {
-        let count = self.require_row_count("dictionary values")?;
+        let count = self.require_exact_physical_rows("dictionary values")?;
         Ok(RowSet::from_range(0..count))
     }
 
     /// Physical rows before deletes, possibly estimated for lazy plans.
     #[must_use]
-    pub fn row_count(&self) -> u64 {
+    pub fn estimated_physical_rows(&self) -> u64 {
         match self {
             Self::Struct { row_count, .. } | Self::List { row_count, .. } => *row_count,
-            Self::RowSequence(seq) => seq.row_count(),
+            Self::RowSequence(seq) => seq.estimated_physical_rows(),
             Self::WithFileMetadata { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
-            | Self::Deleted { data, .. } => data.row_count(),
-            Self::Dict { codes, .. } => codes.row_count(),
+            | Self::Deleted { data, .. } => data.estimated_physical_rows(),
+            Self::Dict { codes, .. } => codes.estimated_physical_rows(),
             Self::Nested(node) => node.row_count(),
-            Self::Lazy(node) => node.row_count(),
+            Self::Lazy(node) => node.estimated_physical_rows(),
             Self::Leaf(node) => node.row_count(),
             Self::Empty { .. } => 0,
         }

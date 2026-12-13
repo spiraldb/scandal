@@ -107,8 +107,9 @@ impl ScandalTableProvider {
             let metadata = directory.resolve_file(metadata).map_err(vortex_to_df_err)?;
             let live = metadata.live_row_count();
             rows_exact &= live.is_some();
-            total_rows = total_rows.saturating_add(live.unwrap_or_else(|| metadata.row_count()));
-            may_have_deletes |= file.has_deletes || live != Some(metadata.row_count());
+            total_rows = total_rows
+                .saturating_add(live.unwrap_or_else(|| metadata.estimated_physical_rows()));
+            may_have_deletes |= file.has_deletes || metadata.may_have_deletes(live);
             // Metadata with scheduler-local IDs cannot survive registration.
             // Reopen just that descriptor in the consuming execution.
             if config.cache_metadata {

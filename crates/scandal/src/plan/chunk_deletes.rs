@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_err};
 
 use super::{DeleteSource, IoCx, Plan, PreloadedDeletes, RowSet};
 
@@ -102,42 +102,109 @@ impl Plan {
     ///
     /// Zone evidence stays outermost, so an [`Plan::Zoned`] chunk keeps pruning by its zones
     /// before its deletes are read. A chunk whose preloaded deletes miss it is returned as is.
-    #[must_use]
+    /// File deletes require an exact chunk extent that fits in file coordinates.
     pub fn with_file_deletes(
         self: Arc<Self>,
         deletes: Option<&Arc<dyn DeleteSource>>,
         first_row: u64,
-    ) -> Arc<Self> {
+    ) -> VortexResult<Arc<Self>> {
         let Some(deletes) = deletes else {
-            return self;
+            return Ok(self);
         };
         if let Self::Indexed { data, index } = self.as_ref() {
-            return Arc::new(Self::Indexed {
-                data: Arc::clone(data).with_file_deletes(Some(deletes), first_row),
+            return Ok(Arc::new(Self::Indexed {
+                data: Arc::clone(data).with_file_deletes(Some(deletes), first_row)?,
                 index: Arc::clone(index),
-            });
+            }));
         }
         if let Self::Zoned {
             data,
             zones: evidence,
         } = self.as_ref()
         {
-            return Arc::new(Self::Zoned {
-                data: Arc::clone(data).with_file_deletes(Some(deletes), first_row),
+            return Ok(Arc::new(Self::Zoned {
+                data: Arc::clone(data).with_file_deletes(Some(deletes), first_row)?,
                 zones: Arc::clone(evidence),
-            });
+            }));
         }
-        let rows = self.row_count();
+        let rows = self.require_exact_physical_rows("file deletes")?;
         if rows == 0 {
-            return self;
+            return Ok(self);
         }
-        let chunk = ChunkDeletes::new(Arc::clone(deletes), first_row..first_row + rows);
+        let end = first_row
+            .checked_add(rows)
+            .ok_or_else(|| vortex_err!("file delete range overflows at {first_row} + {rows}"))?;
+        let chunk = ChunkDeletes::new(Arc::clone(deletes), first_row..end);
         if chunk.deletes_nothing() {
-            return self;
+            return Ok(self);
         }
-        Arc::new(Self::Deleted {
+        Ok(Arc::new(Self::Deleted {
             data: self,
             deletes: Arc::new(chunk),
-        })
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures::future::BoxFuture;
+    use vortex_array::dtype::DType;
+    use vortex_array::scalar::Scalar;
+    use vortex_error::VortexResult;
+
+    use crate::format::ExpansionRequest;
+    use crate::plan::{ConstantLeaf, DeleteSource, IoCx, LazyLayout, LazyNode, Plan, RowSet};
+    use crate::split::ResolvedDeleteSource;
+
+    #[derive(Debug)]
+    struct DeferredChunk(u64);
+
+    impl LazyNode for DeferredChunk {
+        fn layout(&self) -> LazyLayout<'_> {
+            LazyLayout::Opaque
+        }
+
+        fn estimated_physical_rows(&self) -> u64 {
+            self.0
+        }
+
+        fn dtype(&self) -> &DType {
+            &DType::Null
+        }
+
+        fn expand<'a>(
+            &'a self,
+            _: &'a ExpansionRequest,
+            _: &'a mut IoCx<'_>,
+        ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+            unreachable!("binding file deletes cannot expand a chunk")
+        }
+    }
+
+    #[test]
+    fn file_deletes_reject_estimated_and_overflowing_chunk_extents() -> VortexResult<()> {
+        let deletes: Arc<dyn DeleteSource> =
+            Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![5])));
+        for estimate in [0, 3] {
+            let chunk = Arc::new(Plan::Lazy(Arc::new(DeferredChunk(estimate))));
+            assert!(
+                Arc::clone(&chunk)
+                    .with_file_deletes(Some(&deletes), 4)
+                    .is_err()
+            );
+            assert!(Arc::ptr_eq(
+                &chunk,
+                &Arc::clone(&chunk).with_file_deletes(None, 4)?
+            ));
+        }
+        let chunk = ConstantLeaf::new(Scalar::from(0_i64), 2).into_plan();
+        assert!(
+            chunk
+                .with_file_deletes(Some(&deletes), u64::MAX - 1)
+                .is_err()
+        );
+        Ok(())
     }
 }

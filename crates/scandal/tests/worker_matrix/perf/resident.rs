@@ -13,7 +13,7 @@ use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{OrderMode, Scan};
 use scandal::plan::{
-    ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan,
+    ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionRowIndex, PartitionSource, Plan,
     ReadBuffers, RowSet, col, gt_eq, lit,
 };
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -110,11 +110,11 @@ impl PartitionSource for Input {
         false
     }
 
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         self.0.len()
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -127,9 +127,9 @@ impl PartitionSource for Input {
     }
 }
 
-impl PartitionIndex for Input {
+impl PartitionRowIndex for Input {
     fn row_count(&self) -> u64 {
-        self.region_count() as u64 * ROWS
+        self.partition_count() as u64 * ROWS
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {
@@ -163,7 +163,9 @@ impl Path {
             Self::Direct => None,
             Self::Flat => Some(Plan::try_from_partitions(
                 input.dtype().clone(),
-                (0..input.region_count()).map(|i| input.leaf(i)).collect(),
+                (0..input.partition_count())
+                    .map(|i| input.leaf(i))
+                    .collect(),
             )?),
             Self::Lazy => Some(Plan::from_partition_source(Arc::<Input>::clone(input))),
         };
@@ -237,7 +239,7 @@ impl Path {
             };
             println!(
                 "resident,{host},{workers},{self:?},{},{filtered},{round},{},{},{},{rows},{batches},{active},{computes},{blocked}",
-                input.region_count(),
+                input.partition_count(),
                 setup.as_nanos(),
                 first.as_nanos(),
                 total.as_nanos(),
