@@ -4,7 +4,7 @@
 use std::future::pending;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Barrier};
-use std::task::{Context, Waker};
+use std::task::{Context, Wake, Waker};
 use std::thread;
 
 use crate::budget::SegmentBudget;
@@ -149,4 +149,48 @@ fn cancellation_stops_the_driver_before_the_acknowledgement() {
     let mut received = Vec::new();
     assert_eq!(session.poll_completions(&mut received), 1);
     assert!(received[0].result.is_err());
+}
+
+#[test]
+fn cancellation_keeps_retiring_the_tail_when_a_wake_panics() {
+    struct Fault;
+    impl Wake for Fault {
+        fn wake(self: Arc<Self>) {
+            panic!("injected wake failure");
+        }
+    }
+
+    let budget = SegmentBudget::new(128);
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::new(128, 4),
+        Some(budget.clone()),
+    ));
+    let scope = io.scope();
+    let mut session = scope.session();
+    let obj = io.register(ObjectSpec::new(
+        ObjectIdentity::named("wake"),
+        4,
+        None,
+        None,
+    ));
+    for i in 0..4 {
+        let _ = session.submit(
+            ReadTarget::new(obj, ByteRead::range(i * 32, 32)),
+            IoIntent::Fetch(Priority::Demand),
+        );
+    }
+    scope.flush(&mut session);
+    let batch = io.issue_owned_reads(None, 4);
+    assert_eq!(batch.len(), 4);
+    let _registration = scope
+        .inbox_waiter(&mut session)
+        .register_scoped(Waker::from(Arc::new(Fault)))
+        .unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| drop(batch))).is_err());
+    assert_eq!(io.in_flight_reads(), 0);
+    assert_eq!(io.in_flight_bytes(), 0);
+    assert_eq!(budget.total_bytes(), 0);
+    let mut results = Vec::new();
+    assert_eq!(session.poll_completions(&mut results), 4);
+    assert!(results.iter().all(|r| r.result.is_err()));
 }

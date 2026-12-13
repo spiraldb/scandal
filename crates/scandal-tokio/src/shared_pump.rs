@@ -401,19 +401,24 @@ impl SharedIoPump {
             if reads.len() == 0 {
                 break;
             }
-            let mut saw_async = false;
+            // Keep fallback operations in this scope until all inline calls
+            // survive. A panic then retires the whole unsubmitted tail.
+            let mut fallback = Vec::new();
             for (pr, ack) in reads {
                 executed += 1;
                 let guard = PumpRead::new(ack, &self.telemetry);
                 if let Some(res) = self.io_driver.execute_read_sync(pr.clone()) {
                     guard.complete(res);
                 } else {
-                    saw_async = true;
-                    self.dispatch_async_fallback(pr, guard);
+                    fallback.push((pr, guard));
                 }
             }
-            if saw_async {
+            if !fallback.is_empty() {
+                // The pending PumpTasks keep this generation active through handoff.
                 let notify = self.ensure_background_started();
+                for (pr, guard) in fallback {
+                    self.dispatch_async_fallback(pr, guard);
+                }
                 notify.notify_one();
                 break;
             }
@@ -915,7 +920,9 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct FaultingSync;
+    struct FaultingSync {
+        fallback_first: bool,
+    }
 
     impl HostIoDriver for FaultingSync {
         fn is_synchronous(&self) -> bool {
@@ -923,6 +930,9 @@ mod tests {
         }
 
         fn execute_read_sync(&self, read: PhysicalRead) -> Option<SharedVortexResult<ReadResult>> {
+            if self.fallback_first && read.read == ByteRead::range(0, 32) {
+                return None;
+            }
             assert_ne!(read.read, ByteRead::range(32, 32), "injected storage panic");
             Some(Ok(ReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(0, 32)),
@@ -937,12 +947,21 @@ mod tests {
 
     #[test]
     fn inline_panic_retires_current_and_unstarted_reads_before_restart() {
+        for fallback_first in [false, true] {
+            inline_panic(fallback_first);
+        }
+    }
+
+    fn inline_panic(fallback_first: bool) {
         let budget = SegmentBudget::new(256);
         let scheduler = Arc::new(IoScheduler::new(
             IoLimits::unlimited(),
             Some(budget.clone()),
         ));
-        let pump = SharedIoPump::new(Arc::clone(&scheduler), Arc::new(FaultingSync));
+        let pump = SharedIoPump::new(
+            Arc::clone(&scheduler),
+            Arc::new(FaultingSync { fallback_first }),
+        );
         let obj = scheduler.register(ObjectSpec::new(
             ObjectIdentity::named("panic"),
             4,
@@ -964,7 +983,10 @@ mod tests {
         assert!(!scheduler.has_pending_io());
         let mut results = Vec::new();
         assert_eq!(session.poll_completions(&mut results), 4);
-        assert_eq!(results.iter().filter(|r| r.result.is_ok()).count(), 1);
+        assert_eq!(
+            results.iter().filter(|r| r.result.is_ok()).count(),
+            usize::from(!fallback_first)
+        );
         drop(results);
         assert_eq!(budget.total_bytes(), 0);
         let _ = session.submit(

@@ -511,8 +511,9 @@ impl DuckDbIo {
             return DrainOutcome::Empty;
         }
         if reads
-            .descriptors()
-            .all(|r| is_local_location(&r.identity.location))
+            .as_slice()
+            .iter()
+            .all(|(r, _)| is_local_location(&r.identity.location))
         {
             if cfg!(test) {
                 NATIVE_IO_STATS

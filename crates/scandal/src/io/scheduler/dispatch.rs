@@ -27,7 +27,7 @@ impl IoScheduler {
     /// concurrency, global `IoLimits::concurrency`, and `IoLimits::in_flight_bytes` (with Pioneer
     /// priority ordering `(Priority::{Pioneer, Demand, Prefetch}, seq)`).
     pub fn take_reads(&self, max: usize, out: &mut Vec<PhysicalRead>) -> usize {
-        self.take_reads_inner(None, max, out)
+        self.take_reads_inner(None, max, out, std::convert::identity)
     }
 
     /// Pulls up to `max` coalesced [`PhysicalRead`]s whose seed belongs to `session_id`.
@@ -41,14 +41,17 @@ impl IoScheduler {
         max: usize,
         out: &mut Vec<PhysicalRead>,
     ) -> usize {
-        self.take_reads_inner(Some(session_id), max, out)
+        self.take_reads_inner(Some(session_id), max, out, std::convert::identity)
     }
 
-    fn take_reads_inner(
+    // The mapper runs under the demand lock. It only binds an internal
+    // acknowledgement or passes through the descriptor for raw drivers.
+    pub(crate) fn take_reads_inner<T>(
         &self,
         session_filter: Option<SessionId>,
         max: usize,
-        out: &mut Vec<PhysicalRead>,
+        out: &mut Vec<T>,
+        bind: impl Fn(PhysicalRead) -> T,
     ) -> usize {
         if max == 0 || self.ready.len() == 0 {
             return 0;
@@ -177,9 +180,12 @@ impl IoScheduler {
                     }
                 };
                 match self.try_admit_read(&shard, charge, offer.can_borrow_bytes()) {
-                    Ok(reservation) => {
-                        out.push(offer.commit(&mut demand, &shard, sub_idx, reservation))
-                    }
+                    Ok(reservation) => out.push(bind(offer.commit(
+                        &mut demand,
+                        &shard,
+                        sub_idx,
+                        reservation,
+                    ))),
                     Err(charge) => {
                         restored |= offer.seed.restore(&mut demand);
                         refund = Some(charge);
