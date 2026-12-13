@@ -384,7 +384,7 @@ fn check_file_relative_deletes(reordered: bool) -> VortexResult<()> {
     let cases = [(500, 2), (251, 3), (999, 1), (0, 4)];
     for (pass, (min_id, groups)) in cases.into_iter().enumerate() {
         let mut store = Store::new();
-        // Occupy the previous scheduler's data ID on warm opens.
+        // Occupy the cold scheduler's data ID on warm opens.
         let decoy = (pass != 0).then(|| {
             store.put(
                 ObjectSpec::nvme("decoy", Some(bytes.len() as u64)),

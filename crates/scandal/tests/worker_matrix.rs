@@ -526,9 +526,10 @@ fn ordered_handoff(host: Host, mode: OrderMode, local: bool) -> VortexResult<()>
         Box::new(driver)
     };
     let page = ReadTarget::new(object, ByteRead::range(OFFSET as u64, 1));
+    let opens = Arc::new(AtomicUsize::new(0));
     let file = Arc::new(Plan::Lazy(Arc::new(File {
         pages: [page; 2],
-        opens: Arc::new(AtomicUsize::new(0)),
+        opens: Arc::clone(&opens),
     })));
     let query = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None)));
     let scan = Scan::open_with_scheduler(file, query, Arc::clone(&scheduler), mode)?;
@@ -553,6 +554,7 @@ fn ordered_handoff(host: Host, mode: OrderMode, local: bool) -> VortexResult<()>
         collect(peer, Rendezvous::Solo).await
     }));
     let mut ctx = ExecutionCtx::new(scan.session().clone());
+    assert_eq!(opens.load(Ordering::Relaxed), 1);
     assert_eq!(batches.len(), 1);
     assert_eq!(
         batches[0]
