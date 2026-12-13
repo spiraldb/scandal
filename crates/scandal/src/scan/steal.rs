@@ -1,14 +1,7 @@
-//! Per-worker work-stealing deques (`WorkerDeque`) and scan-wide [`StealPool`] for low-contention
-//! lookahead slot sharing (`PendingIo` + `ReadyCompute`).
-//!
-//! - **Hot path (owner)**: slot 0 remains thread-local inside `Worker`; lookahead slots go into
-//!   the worker's own `WorkerDeque` behind an uncontended per-worker lock.
-//! - **Steal path (idle peer)**: only probed when `StealPool::total_len() > 0`, scanning peers in
-//!   round-robin from `hint % n` with a lock-free `deque.len == 0` skip, stealing the
-//!   highest-priority ready item (`UnlockIo` > earliest `EmitBatch` > completed `PendingIo`) from
-//!   the FIFO (oldest) end so in-RAM buffers drain `SegmentBudget` immediately.
-//! - **Zero lost wakeups**: any `PendingIo` pushed into a `WorkerDeque` registers `StealPool`'s
-//!   wake bridge on `ReadBatch::waiter()`, and draining `total_len` to `0` notifies `wake_queue`.
+//! Each worker publishes unclaimed inputs and ready compute in one deque.
+//! The owner and thieves use the same eligibility checks. Only executable
+//! work becomes private. A waiter bridge announces completed inputs, and
+//! parked peers can sponsor a read while its producer is paused.
 
 use std::collections::VecDeque;
 use std::sync::Arc;

@@ -163,7 +163,9 @@ impl IoScheduler {
                         && let Some((_, sponsor)) = &required
                         && offer.seed.key.1.is_host()
                     {
-                        let driver = sponsor.pull().map(|wait| (self, session_filter, wait));
+                        let driver = sponsor
+                            .pull()
+                            .map(|(batch, wait)| (self, session_filter, batch, wait));
                         let (released, owner) = budget.unclaimed().reclaim(budget, driver);
                         protected = owner;
                         if released {

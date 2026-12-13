@@ -196,3 +196,55 @@ fn retiring_a_format_wait_between_delivery_and_notification_never_loses_the_wake
         assert_eq!(ledger.charged(), 0);
     }
 }
+
+#[test]
+fn round_robin_pulls_claim_every_retry_before_other_consumers_can_displace_it() {
+    for consumers in [3, 4, 8, 16] {
+        let ledger = Ledger::new(8);
+        let budget = SegmentBudget::new(8).with_accountant(ledger.clone());
+        let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget)));
+        let scope = io.scope();
+        let mut session = scope.session();
+        let mut cx = IoCx::new(&scope, &mut session);
+        let drain = || {
+            if let Some((_, ack)) = io.issue_reads(None, 1).next() {
+                ack.complete(Ok(ledger.read(8)));
+                true
+            } else {
+                false
+            }
+        };
+        let mut waves = (0..consumers)
+            .map(|i| {
+                let batch = cx.submit_fetch([key(&io, &format!("wave-{i}"), 8)], Priority::Demand);
+                assert!(drain());
+                batch
+            })
+            .collect::<Vec<_>>();
+        let mut reissues = 0;
+        for _ in 0..=consumers * 2 {
+            waves.retain_mut(|batch| {
+                let pending = match batch.poll() {
+                    ReadBatchStep::Blocked(_) => true,
+                    ReadBatchStep::Ready(result) => {
+                        assert_eq!(result.unwrap()[0].len(), 8);
+                        false
+                    }
+                };
+                reissues += usize::from(drain());
+                pending
+            });
+            if waves.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            waves.is_empty(),
+            "{} stalled after {reissues} reissues",
+            waves.len()
+        );
+        assert!(reissues <= consumers);
+        assert_eq!(ledger.charged(), 0);
+        assert!(!io.has_pending_io());
+    }
+}

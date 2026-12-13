@@ -23,14 +23,22 @@ use crate::io::{IoRequest, IoSession};
 #[derive(Clone)]
 pub(in crate::io) enum RequiredBy {
     Direct,
-    Pull(Weak<InputWait>, Option<u64>),
+    Pull(Pull, Option<u64>),
+}
+
+/// Registration snapshots only the denials this particular batch has
+/// seen before the worker parked. Concurrent drains cannot advance it.
+#[derive(Clone)]
+pub(in crate::io) struct Pull {
+    wait: Weak<InputWait>,
+    yielded: u64,
 }
 
 impl RequiredBy {
     pub(in crate::io) fn same_pull(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Direct, Self::Direct) => true,
-            (Self::Pull(a, x), Self::Pull(b, y)) => a.ptr_eq(b) && x == y,
+            (Self::Pull(a, x), Self::Pull(b, y)) => a.wait.ptr_eq(&b.wait) && x == y,
             _ => false,
         }
     }
@@ -58,9 +66,12 @@ impl Drop for Registration {
 pub(super) struct Binding {
     // Only a consumer actually parked on this operation can justify
     // refusing it. No waiter or worker is kept alive by a dependency.
-    waits: SmallVec<[Weak<InputWait>; 1]>,
+    waits: SmallVec<[Pull; 1]>,
     registration: Registration,
     retry: Option<SessionId>,
+    // Last completed-input denial observed by this batch. Older
+    // parked workers cannot spend the next pull's right to proceed.
+    yielded: u64,
     cutoff: Option<u64>,
 }
 
@@ -76,36 +87,43 @@ impl Binding {
         .then_some(self.registration.key)
     }
 
-    fn pending(&self) -> impl Iterator<Item = Arc<InputWait>> + '_ {
-        self.waits
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|w| w.pending())
+    fn pending(&self) -> impl Iterator<Item = (&Pull, Arc<InputWait>)> + '_ {
+        self.waits.iter().filter_map(|pull| {
+            let w = pull.wait.upgrade()?;
+            w.pending().then_some((pull, w))
+        })
     }
 
     pub(super) fn required_by(&self, slots: &[Slot]) -> Option<RequiredBy> {
-        let wait = self.pending().next()?;
-        Some(RequiredBy::Pull(Arc::downgrade(&wait), self.partial(slots)))
+        let (pull, _) = self.pending().next()?;
+        Some(RequiredBy::Pull(pull.clone(), self.partial(slots)))
+    }
+}
+
+impl BatchSink {
+    // Never hold a second wave lock when recording a denial.
+    fn yield_to(&self, cutoff: u64) {
+        if let Some(batch) = self.0.upgrade()
+            && let Some(owner) = batch.wave.lock().worker.as_mut()
+        {
+            owner.yielded = owner.yielded.max(cutoff);
+        }
     }
 }
 
 impl Unclaimed {
-    pub(crate) fn round(&self) -> u64 {
-        self.round.load(Ordering::Acquire)
-    }
-
     /// Preserve the oldest intact partial retry that this driver can
     /// finish. A non-replayable consumer can displace even that wave.
     /// No balance is held for unfinished requests.
     pub(in crate::io) fn reclaim(
         &self,
         budget: &SegmentBudget,
-        driver: Option<(&IoScheduler, Option<SessionId>, &Weak<InputWait>)>,
+        driver: Option<(&IoScheduler, Option<SessionId>, &BatchSink, &Pull)>,
     ) -> (bool, Option<BatchSink>) {
         let candidates: Vec<_> = self.waves.lock().values().cloned().collect();
         let mut retired = Vec::new();
         let mut protected = None;
-        let mut repoll = None;
+        let mut repoll = 0;
         for weak in candidates {
             let Some(batch) = weak.upgrade() else {
                 continue;
@@ -119,7 +137,7 @@ impl Unclaimed {
             else {
                 continue;
             };
-            if let Some((io, session, contender)) = driver
+            if let Some((io, session, _, contender)) = driver
                 && owner.partial(slots).is_some()
             {
                 if batch.remaining.load(Ordering::Acquire) != 0 {
@@ -128,22 +146,20 @@ impl Unclaimed {
                         && owner
                             .retry
                             .is_some_and(|id| session.is_none_or(|s| s == id))
-                        && owner.pending().any(|w| w.protect_progress())
+                        && owner.pending().any(|(_, w)| w.protect_progress())
                     {
                         protected = Some(BatchSink(weak));
                         continue;
                     }
-                } else if !owner.waits.is_empty()
-                    && let Some(wait) = contender.upgrade()
-                {
-                    // Every contender parked before this first denial
-                    // must repoll. A single bit would let a different
-                    // stripe evict the winner during the very same drain.
+                } else if !owner.waits.is_empty() {
+                    // Each competing batch must itself yield and return
+                    // with a fresh pull. Otherwise C can use B's denial
+                    // to take A's result, indefinitely, in round-robin.
                     let cutoff = *owner.cutoff.get_or_insert_with(|| {
                         self.round.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
                     });
-                    if wait.round < cutoff {
-                        repoll = Some(wait);
+                    if contender.yielded < cutoff {
+                        repoll = repoll.max(cutoff);
                         continue;
                     }
                 }
@@ -157,7 +173,11 @@ impl Unclaimed {
                 }
             }
         }
-        if let Some(wait) = repoll {
+        if repoll != 0
+            && let Some((_, _, batch, contender)) = driver
+            && let Some(wait) = contender.wait.upgrade()
+        {
+            batch.yield_to(repoll);
             wait.invalidate();
         }
         let released = !retired.is_empty();
@@ -189,8 +209,11 @@ impl ReadBatch {
         }
         owner
             .waits
-            .retain(|w| w.upgrade().is_some_and(|old| old.pending()));
-        owner.waits.push(Arc::downgrade(wait));
+            .retain(|p| p.wait.upgrade().is_some_and(|old| old.pending()));
+        owner.waits.push(Pull {
+            wait: Arc::downgrade(wait),
+            yielded: owner.yielded,
+        });
         true
     }
 
@@ -215,6 +238,7 @@ impl ReadBatch {
             waits: SmallVec::new(),
             registration,
             retry,
+            yielded: 0,
             cutoff: None,
         });
     }

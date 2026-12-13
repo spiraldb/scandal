@@ -285,10 +285,15 @@ fn alternating_completions_allow_claim_without_pinning_an_abandoned_pull() {
         complete();
         let second = retry(second, &mut session);
         let (signal, _b) = arm(&second);
+        let (peer, _peer) = arm(&second);
         // A fair driver alternates A, drain, B, drain. B's first
         // drain must not take A's just-completed retry away again.
         assert_eq!(io.issue_reads(None, 1).len(), 0);
         assert!(signal.has_advanced());
+        // A peer parked on the same batch before this denial cannot
+        // take the completed result on a second drain either.
+        assert_eq!(io.issue_reads(None, 1).len(), 0);
+        assert!(peer.has_advanced());
         let mut first = Some(first);
         if !abandon {
             assert!(matches!(

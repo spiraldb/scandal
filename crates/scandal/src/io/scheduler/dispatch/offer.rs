@@ -2,8 +2,7 @@
 //! single seed off its queue. Its demand entry stays visible to subscribers
 //! until the offer commits, becomes stale, or returns its place in the queue.
 
-use crate::budget::segment_budget::InputWait;
-use std::sync::Weak;
+use crate::io::read_batch::unclaimed::Pull;
 use vortex_error::VortexError;
 
 use crate::budget::segment_budget::Transfer;
@@ -28,9 +27,9 @@ pub(super) enum Sponsor {
 }
 
 impl Sponsor {
-    pub fn pull(&self) -> Option<&Weak<InputWait>> {
+    pub fn pull(&self) -> Option<(&BatchSink, &Pull)> {
         match self {
-            Self::Batch(_, _, RequiredBy::Pull(wait, _)) => Some(wait),
+            Self::Batch(batch, _, RequiredBy::Pull(wait, _)) => Some((batch, wait)),
             _ => None,
         }
     }
