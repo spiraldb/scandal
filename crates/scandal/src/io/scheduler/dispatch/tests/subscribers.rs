@@ -8,7 +8,7 @@ use crate::budget::SegmentBudget;
 use crate::io::scheduler::IoScheduler;
 use crate::io::scheduler::tests::Host;
 use crate::io::types::{ByteRead, IoIntent, IoLimits, Priority, ReadTarget};
-use crate::plan::IoCx;
+use crate::io::{MemoryPlacement, ReadBatch};
 
 #[test]
 fn only_live_subscribers_can_seed_and_borrow_credit() {
@@ -58,9 +58,17 @@ fn neighbor_losing_its_required_subscriber_invalidates_the_grant() {
     let mut primary = scope.session();
     let mut required = sibling.session();
     let mut optional = speculative.session();
-    let _primary = IoCx::new(&scope, &mut primary).submit_fetch([seed], Priority::Pioneer);
+    let _primary =
+        ReadBatch::subscribe_at(&mut primary, seed, MemoryPlacement::Host, Priority::Pioneer);
+    scope.flush(&mut primary);
 
-    let _required = IoCx::new(&sibling, &mut required).submit_fetch([neighbor], Priority::Demand);
+    let _required = ReadBatch::subscribe_at(
+        &mut required,
+        neighbor,
+        MemoryPlacement::Host,
+        Priority::Demand,
+    );
+    sibling.flush(&mut required);
     let _ = optional.submit(neighbor, IoIntent::Fetch(Priority::Demand));
     speculative.flush(&mut optional);
 
@@ -89,12 +97,17 @@ fn racing_pioneers_cannot_both_reserve_their_optional_neighbors() {
     let speculative = scope.speculative_child();
     let mut primary = scope.session();
     let mut optional = speculative.session();
-    let mut cx = IoCx::new(&scope, &mut primary);
     let mut waves = Vec::new();
     for name in ["first", "second"] {
         let seed = target(&sched, name, 4);
         let neighbor = ReadTarget::new(seed.object, ByteRead::range(4, 4));
-        waves.push(cx.submit_fetch([seed], Priority::Pioneer));
+        waves.push(ReadBatch::subscribe_at(
+            &mut primary,
+            seed,
+            MemoryPlacement::Host,
+            Priority::Pioneer,
+        ));
+        scope.flush(&mut primary);
         let _ = optional.submit(neighbor, IoIntent::Fetch(Priority::Demand));
     }
     speculative.flush(&mut optional);

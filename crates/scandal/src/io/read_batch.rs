@@ -285,9 +285,18 @@ impl ReadBatch {
         target: ReadTarget,
         placement: MemoryPlacement,
     ) -> Self {
+        Self::subscribe_at(session, target, placement, Priority::Prefetch)
+    }
+
+    pub(in crate::io) fn subscribe_at(
+        session: &mut IoSession,
+        target: ReadTarget,
+        placement: MemoryPlacement,
+        priority: Priority,
+    ) -> Self {
         Self::stage_slots(
             session,
-            Priority::Prefetch,
+            priority,
             std::iter::once((target, placement, true)),
             Slot::Notify,
         )

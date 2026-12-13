@@ -157,7 +157,7 @@ fn a_direct_batch_never_spends_its_second_slots_credit_on_an_announcement() {
 }
 
 #[test]
-fn a_shared_slab_does_not_inflate_the_minimum_working_set() {
+fn independent_waves_do_not_inflate_the_minimum_working_set() {
     for size in [4, 8] {
         let ledger = Ledger::new(8);
         let budget = SegmentBudget::new(8).with_accountant(ledger.clone());
@@ -169,40 +169,31 @@ fn a_shared_slab_does_not_inflate_the_minimum_working_set() {
         let first = ReadTarget::new(owner, ByteRead::range(4, 4));
         let other = io.register(ObjectSpec::nvme("other", Some(8)));
         let last = ReadTarget::new(other, ByteRead::range(0, size));
-        let _paused = worker_wave(&mut session, &[neighbor]);
         let batch = worker_wave(&mut session, &[first, last]);
+        let paused = worker_wave(&mut session, &[neighbor]);
         scope.flush(&mut session);
         let wake = Arc::new(WaitQueue::new());
         let pull = budget.input_wait(&wake);
         batch.sponsor(&pull);
         let (read, ack) = io.issue_reads(None, 1).next().unwrap();
-        assert_eq!(read.read.len(), 8);
-        ack.complete(Ok(ledger.read(8)));
+        assert_eq!(read.read, first.read);
+        ack.complete(Ok(ledger.read(4)));
+        drop(paused);
         let (next, ack) = io.issue_reads(None, 1).next().unwrap();
         assert_eq!(next.object, other);
         ack.complete(Ok(ledger.read(size as usize)));
         pull.invalidate();
-        let Claim::Restaged { batch, bytes, .. } = batch.claim(&mut session).unwrap() else {
-            panic!("larger alias must go")
-        };
-        assert_eq!(bytes, 4 + u64::from(size));
-        assert_eq!(ledger.charged(), 0);
-        scope.flush(&mut session);
-        let pull = budget.input_wait(&wake);
-        batch.sponsor(&pull);
         if size == 4 {
-            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
-            assert_eq!(read.read.len(), 4);
-            assert_eq!(ledger.charged(), 4);
-            pull.invalidate();
-            assert_eq!(ledger.charged(), 4);
-            ack.complete(Ok(ledger.read(4)));
-            let pull = budget.input_wait(&wake);
-            batch.sponsor(&pull);
-            let (_, ack) = io.issue_reads(None, 1).next().unwrap();
-            ack.complete(Ok(ledger.read(4)));
             assert!(matches!(batch.claim(&mut session), Ok(Claim::Ready(..))));
         } else {
+            let Claim::Restaged { batch, bytes, .. } = batch.claim(&mut session).unwrap() else {
+                panic!("partial claim must yield")
+            };
+            assert_eq!(bytes, 4 + u64::from(size));
+            assert_eq!(ledger.charged(), 0);
+            scope.flush(&mut session);
+            let pull = budget.input_wait(&wake);
+            batch.sponsor(&pull);
             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
             ack.complete(Ok(ledger.read(read.read.len())));
             assert_eq!(io.issue_reads(None, 1).len(), 0);

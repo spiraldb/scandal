@@ -429,9 +429,11 @@ impl Demand {
             };
             let mut direct = false;
             for fetch in &entry.fetches {
-                match fetch.extent {
-                    Extent::Flexible | Extent::Retry => continue,
-                    Extent::Direct => {}
+                // Optional waiters cannot expand or veto a required transfer.
+                if fetch.extent != Extent::Covered
+                    || fetch.priority.is_none_or(|p| p == Priority::Prefetch)
+                {
+                    continue;
                 }
                 let CompletionSink::Batch { batch, .. } = &fetch.sink else {
                     if key.0.len() < physical.len() {

@@ -399,10 +399,13 @@ fn announcement_cannot_inherit_the_last_fetch_credit() {
         assert_eq!(sched.take_reads(1, &mut reads), 0);
         assert_eq!(host.charged.load(Ordering::Relaxed), 0);
         assert!(!sched.has_pending_io());
-        let _wave = crate::plan::IoCx::new(&scope, &mut session).submit_fetch(
-            [ReadTarget::new(object, ByteRead::range(64, 64))],
+        let _wave = crate::io::ReadBatch::subscribe_at(
+            &mut session,
+            ReadTarget::new(object, ByteRead::range(64, 64)),
+            crate::io::MemoryPlacement::Host,
             Priority::Demand,
         );
+        scope.flush(&mut session);
         assert_eq!(sched.take_reads(1, &mut reads), 1);
         assert_eq!(reads[0].read, ByteRead::range(0, 128));
         sched.complete(

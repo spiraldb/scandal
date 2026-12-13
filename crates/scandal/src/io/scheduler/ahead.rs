@@ -107,17 +107,23 @@ impl IoScheduler {
         let key = (read, req.placement());
         let stripe = shard.sub_shard_for_read(read);
         let demand = shard.sub_shards[stripe].demand.lock();
+        let exact =
+            req.placement().is_host() && self.budget().is_some_and(|b| b.accountant().is_some());
         if let Some(entry) = demand.entries.get(&key)
             && let EntryState::Held {
-                buffer, alignment, ..
+                buffer,
+                alignment,
+                backing,
+                ..
             } = &entry.state
+            && (!exact || *backing <= read.len())
             && self.usable_cache_alignment(key, *alignment, 0)
         {
             let buffer = buffer.clone();
             drop(demand);
             return self.aligned_handle(&buffer, req.alignment()).ok();
         }
-        let (index, range) = CoalescedSlab::lookup(self, &demand.gap_slabs, key, false)?;
+        let (index, range) = CoalescedSlab::lookup(self, &demand.gap_slabs, key, exact)?;
         let buffer = demand.gap_slabs[index].buffer.clone();
         drop(demand);
         self.delivery_slice(&buffer, range, req.alignment(), true)

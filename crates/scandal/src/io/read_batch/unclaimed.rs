@@ -366,8 +366,11 @@ impl ReadBatch {
 /// How much backing can leave the scheduler with this consumer?
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::io) enum Extent {
+    /// No hard ceiling or no exported payload.
     Flexible,
-    Direct,
+    /// Only slots in the same batch can cover a shared allocation.
+    Covered,
+    /// A damaged wave needs independent backing for each reissued key.
     Retry,
 }
 
@@ -378,10 +381,10 @@ impl BatchSink {
         };
         let wave = batch.wave.lock();
         match &wave.consumer {
-            Consumer::Direct(_) if matches!(&wave.output, Outcome::Slots(slots) if matches!(slots[slot.0],Slot::Fetch(_))) => {
-                Extent::Direct
-            }
             Consumer::Replay(b) if b.retry.is_some() => Extent::Retry,
+            _ if matches!(&wave.output, Outcome::Slots(slots) if matches!(slots[slot.0],Slot::Fetch(_))) => {
+                Extent::Covered
+            }
             _ => Extent::Flexible,
         }
     }

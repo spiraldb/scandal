@@ -171,6 +171,18 @@ impl Deliveries {
                 None
             };
             for fetch in waiters {
+                if fetch.extent != Extent::Flexible
+                    && physical.len() > read.len()
+                    && fetch.priority.is_none_or(|p| p == Priority::Prefetch)
+                {
+                    settlement.push(
+                        fetch,
+                        Err(Arc::new(vortex_err!(
+                            "optional I/O exceeds requested backing"
+                        ))),
+                    );
+                    continue;
+                }
                 let delivery = match &member {
                     Err(err) => Err(Arc::clone(err)),
                     Ok(buf) if !buf.is_on_device() && buf.is_aligned_to(fetch.alignment) => {

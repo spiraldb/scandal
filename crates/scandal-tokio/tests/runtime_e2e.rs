@@ -729,8 +729,9 @@ mod runtime_suite {
     fn coalesce_fallback_and_held_eviction_never_orphan_entries_or_spurious_oom() -> VortexResult<()>
     {
         // Regression test for #588 (1) & (3):
-        // Soft budget = 128 KiB, external StrictHostAccountant hard cap = 32 KiB!
-        let accountant = StrictHostAccountant::new(32 * 1024);
+        // Keep 16 KiB externally occupied through the first admission.
+        let accountant = StrictHostAccountant::new(48 * 1024);
+        accountant.try_grow(16 * 1024)?;
         let budget = SegmentBudget::new(128 * 1024)
             .with_accountant(Arc::clone(&accountant) as Arc<dyn HostMemoryAccountant>);
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
@@ -741,69 +742,53 @@ mod runtime_suite {
             Some(256 * 1024),
         ));
 
-        // Part A (#1): Submit three adjacent 16 KiB `Fetch(Demand)` reads (total coalesced = 48 KiB > 32 KiB accountant!).
-        // `plan_coalesced_range` plans 0..48 KiB, `try_reserve_host_checked(48 KiB)` fails on the 32 KiB accountant,
-        // and `take_reads` MUST fall back to uncoalesced `0..16 KiB` WITHOUT orphaning `16..32 KiB` or `32..48 KiB`!
+        // Part A. A dense 48 KiB batch owns all three slices. With only
+        // 32 KiB free, fall back to the seed and preserve both siblings.
         let scope = sched.scope();
         let mut sess = scope.session();
         let mut format_session = scope.session();
         let mut cx = IoCx::new(&scope, &mut format_session);
-        let mut waves = [0, 1, 2].map(|i| {
-            Some(cx.submit_fetch(
-                [ReadTarget::new(
-                    obj,
-                    ByteRead::range(i * 16 * 1024, 16 * 1024),
-                )],
-                Priority::Demand,
-            ))
-        });
-        let mut phys = Vec::new();
-        for _ in 0..8 {
-            phys.clear();
-            sched.take_reads(4, &mut phys);
-            if phys.is_empty() {
-                break;
-            }
-            for pr in &phys {
-                vortex_ensure!(
-                    pr.read.len() <= 32 * 1024,
-                    "Dispatched read {} B exceeded 32 KiB accountant",
-                    pr.read.len()
-                );
-                let payload = ByteBuffer::full(0x33, pr.read.len());
-                sched.complete(
-                    pr.id,
-                    Ok(ReadResult::new(BufferHandle::new_host(payload), None)),
-                );
-            }
-            for wave in &mut waves {
-                if let Some(batch) = wave
-                    && let ReadBatchStep::Ready(result) = batch.poll()
-                {
-                    assert_eq!(result?[0].len(), 16 * 1024);
-                    *wave = None;
-                }
-            }
-        }
-        assert!(waves.iter().all(Option::is_none));
-        drop(waves);
-        vortex_ensure!(
-            accountant.reserved_bytes() == 0,
-            "expected 0 B after Part A"
+        let mut wave = cx.submit_fetch(
+            [0, 1, 2].map(|i| ReadTarget::new(obj, ByteRead::range(i * 16 * 1024, 16 * 1024))),
+            Priority::Demand,
         );
+        let mut phys = Vec::new();
+        while phys.len() < 3 {
+            let Some((read, ack)) = sched.issue_reads(None, 1).next() else {
+                break;
+            };
+            if phys.is_empty() {
+                assert_eq!(read.read.len(), 16 * 1024);
+                assert!(accountant.rejections() > 0);
+                accountant.shrink(16 * 1024);
+            }
+            ack.complete(Ok(ReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(0x33, read.read.len())),
+                None,
+            )));
+            phys.push(read);
+        }
+        let ReadBatchStep::Ready(buffers) = wave.poll() else {
+            panic!("orphaned sibling")
+        };
+        assert_eq!(
+            buffers?.iter().map(|buf| buf.len()).collect::<Vec<_>>(),
+            [16 * 1024; 3]
+        );
+        drop(wave);
+        assert_eq!(accountant.reserved_bytes(), 0);
 
-        // Part B (#3): Retain 32 KiB in `EntryState::Held` (100% of StrictHostAccountant while `in_use == 0`!),
+        // Part B (#3): Retain 32 KiB backing through `EntryState::Held` (while `in_use == 0`!),
         // then submit a 24 KiB `Fetch(Demand)` read -> `take_reads` MUST evict `EntryState::Held` instead of OOMing!
         let hold_scope = sched.scope();
         let mut hold_sess = hold_scope.session();
+        let seed = ReadTarget::new(obj, ByteRead::range(64 * 1024, 1024));
         let _ = hold_sess.submit(
             ReadTarget::new(obj, ByteRead::range(65 * 1024, 31 * 1024)),
             IoIntent::Announce,
         );
-        let mut seed = IoCx::new(&hold_scope, &mut hold_sess).submit_fetch(
-            [ReadTarget::new(obj, ByteRead::range(64 * 1024, 1024))],
-            Priority::Demand,
-        );
+        let _ = hold_sess.submit(seed, IoIntent::Prefetch);
+        hold_scope.flush(&mut hold_sess);
         phys.clear();
         vortex_ensure!(
             sched.take_reads(2, &mut phys) == 1,
@@ -816,8 +801,8 @@ mod runtime_suite {
                 None,
             )),
         );
-        assert!(matches!(seed.poll(), ReadBatchStep::Ready(Ok(_))));
-        drop(seed);
+        hold_sess.release(seed);
+        hold_scope.flush(&mut hold_sess);
         vortex_ensure!(
             sched.admission().retained_bytes == 31 * 1024
                 && accountant.reserved_bytes() == 32 * 1024,
@@ -825,7 +810,7 @@ mod runtime_suite {
             accountant.reserved_bytes()
         );
 
-        // Now request 24 KiB while `in_use_bytes == 0` and `Held == 31 KiB` (31 + 24 = 55 KiB > 32 KiB cap!).
+        // Now request 24 KiB while `in_use_bytes == 0` and `Held == 31 KiB` (31 + 24 = 55 KiB > 48 KiB cap!).
         let r_after = sess.submit(
             ReadTarget::new(obj, ByteRead::range(128 * 1024, 24 * 1024)),
             IoIntent::Fetch(Priority::Demand),
@@ -905,8 +890,11 @@ mod runtime_suite {
         assert!(matches!(first.step()?, Progress::Blocked(_)));
         let mut peer = scan.worker();
         let io = rt.scheduler();
-        let (read, ack) = io.issue_reads(None, 1).next().unwrap();
-        assert_eq!(read.read.len(), CAP);
+        let mut pair = io.issue_reads(None, 2);
+        let (first_read, first_ack) = pair.next().unwrap();
+        let (read, ack) = pair.next().unwrap();
+        assert_eq!(first_read.read.len(), CAP / 2);
+        assert_eq!(read.read.len(), CAP / 2);
         let Progress::Blocked(parked) = peer.step()? else {
             panic!("expected a second demand")
         };
@@ -914,6 +902,7 @@ mod runtime_suite {
         if paused {
             first.pause();
         }
+        first_ack.complete(rt.io_router().execute_read_sync(first_read).unwrap());
         let retry = Arc::new(Retry(Arc::clone(io), AtomicUsize::new(0)));
         let reg = rt
             .budget()
@@ -927,6 +916,10 @@ mod runtime_suite {
             panic!("missing first batch")
         };
         assert!(parked.has_advanced());
+        // The first batch released its half. An independent allocation
+        // consumes it, leaving the ready sibling as the only local credit.
+        assert_eq!(accountant.reserved_bytes(), CAP / 2);
+        accountant.try_grow(CAP / 2)?;
         // Stop polling the owner. A host rejection here must not fail the
         // peer. It has a runnable sibling in the owner's stealable queue.
         assert_eq!(accountant.reserved_bytes(), CAP);
@@ -938,6 +931,7 @@ mod runtime_suite {
         let mut out = Vec::new();
         extract_struct_i64(a, &mut ctx, &mut out)?;
         extract_struct_i64(b, &mut ctx, &mut out)?;
+        accountant.shrink(CAP / 2);
         assert_eq!(out, (0..4096).collect::<Vec<i64>>());
         assert_eq!(accountant.reserved_bytes(), 0);
         assert_eq!(io.issue_reads(None, 1).len(), 1);
@@ -947,7 +941,8 @@ mod runtime_suite {
     }
 
     #[test]
-    fn paused_lookahead_releases_a_shared_slab_and_replays_only_when_claimed() -> VortexResult<()> {
+    fn paused_lookahead_releases_its_own_backing_and_replays_only_when_claimed() -> VortexResult<()>
+    {
         const CAP: usize = 32 * 1024;
         for (handoff, cancel) in [(false, false), (true, false), (true, true)] {
             let accountant = StrictHostAccountant::new(CAP);
@@ -970,16 +965,19 @@ mod runtime_suite {
             let mut owner = scan.worker();
             let io = rt.scheduler();
             assert!(matches!(owner.step()?, Progress::Blocked(_)));
-            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
-            assert_eq!(read.read.len(), CAP);
-            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            let reads = io.issue_reads(None, 2);
+            assert_eq!(reads.len(), 2);
+            for (read, ack) in reads {
+                assert_eq!(read.read.len(), CAP / 2);
+                ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            }
             let Progress::Batch(first) = owner.step()? else {
                 panic!("missing first batch")
             };
             let mut ctx = scan.session().create_execution_ctx();
             let mut out = Vec::new();
             extract_struct_i64(first, &mut ctx, &mut out)?;
-            assert_eq!(accountant.reserved_bytes(), CAP);
+            assert_eq!(accountant.reserved_bytes(), CAP / 2);
             let peer = rt.register_memory_object(
                 ObjectSpec::nvme("independent", Some(CAP as u64)),
                 encode_i64_payload(10, 4096),

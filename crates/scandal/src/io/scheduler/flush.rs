@@ -190,13 +190,12 @@ impl IoScheduler {
                             seed_priority.filter(|_| req.intent.delivers_completion());
                         let extent = if placement.is_host()
                             && !norm_read.is_empty()
-                            && may_seed
-                            && matches!(fetch_priority, Some(Priority::Demand | Priority::Pioneer))
+                            && fetch_priority.is_some()
                             && self.budget().is_some_and(|b| b.accountant().is_some())
                         {
                             match &destination {
                                 Destination::Batch(batch, slot) => batch.extent(*slot),
-                                Destination::Session(_) => Extent::Direct,
+                                Destination::Session(_) => Extent::Covered,
                                 Destination::Ahead(_) => Extent::Flexible,
                             }
                         } else {
