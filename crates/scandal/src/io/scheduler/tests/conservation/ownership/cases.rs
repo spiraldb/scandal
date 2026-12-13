@@ -183,9 +183,19 @@ impl Wake for ReleaseOnWake {
     fn wake(self: Arc<Self>) {
         let view = self.0.lock().take();
         if let Some(view) = view {
-            let released = self.1.waiter();
+            // Publication itself wakes the original peer. Re-arm here to
+            // isolate the release notification from that earlier callback.
+            let release = Arc::new(CreditWake(AtomicUsize::new(0)));
+            let _guard = self
+                .1
+                .waiter()
+                .register_scoped(Waker::from(release.clone()))
+                .unwrap();
             drop(view);
-            assert!(released.has_advanced(), "last alias release must notify");
+            assert!(
+                release.0.load(Ordering::SeqCst) > 0,
+                "last alias release must notify"
+            );
         }
     }
 }
