@@ -116,16 +116,7 @@ impl ScandalGroupByExec {
     }
 
     async fn init_shared_state(&self) -> DFResult<SharedScanState> {
-        let all_aggs_zone_foldable = self.aggs.iter().all(|a| {
-            matches!(
-                a,
-                ScandalAggExpr::CountStar
-                    | ScandalAggExpr::CountCol { .. }
-                    | ScandalAggExpr::Min { .. }
-                    | ScandalAggExpr::Max { .. }
-                    | ScandalAggExpr::Sum { .. }
-            )
-        });
+        let prefer_zone_stats = self.aggs.iter().all(ScandalAggExpr::prefers_zone_stats);
         let key_is_fixed_width = self
             .key_col
             .and_then(|col| {
@@ -138,10 +129,7 @@ impl ScandalGroupByExec {
             })
             .is_some_and(|dt| !matches!(dt, DType::Utf8(_) | DType::Binary(_)));
         let mut zone_cols = Vec::new();
-        if key_is_fixed_width
-            && all_aggs_zone_foldable
-            && self.source.pushed_predicates().is_empty()
-        {
+        if key_is_fixed_width && prefer_zone_stats && self.source.pushed_predicates().is_empty() {
             zone_cols.extend_from_slice(&self.key_referenced_cols);
             for agg in self.aggs.iter() {
                 agg.collect_referenced_cols(&mut zone_cols);

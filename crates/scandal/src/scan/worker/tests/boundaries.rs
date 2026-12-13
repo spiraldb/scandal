@@ -64,17 +64,17 @@ fn deleting_first_row_does_not_fragment_unranked_terminal_decode() -> VortexResu
     let values = [0, 1, 2, 3, 4, 5, 6, 7];
     for (skip, equal) in [(0, false), (1, false), (0, true), (1, true)] {
         let (data, decodes) = tracked(&values);
-        let indexed = Arc::new(Plan::Zoned {
+        let zoned = Arc::new(Plan::Zoned {
             data,
             zones: Arc::new(Unranked { equal }),
         });
         let input = if skip == 1 {
             Arc::new(Plan::Deleted {
-                data: indexed,
+                data: zoned,
                 deletes: Arc::new(StaticDeleteSource(RowSet::from_indices(vec![0]))),
             })
         } else {
-            indexed
+            zoned
         };
         let order = SubtreeRanking::descending(col("x").bind(input.dtype())?);
         assert_eq!(drain(input, order)?, values[skip..]);
@@ -90,7 +90,7 @@ const VALUES: [i64; 16] = [0, 1, 2, 3, 4, -5, -6, -7, -8, 9, 10, 11, 12, 13, 14,
 #[derive(Debug)]
 struct Children {
     dtype: DType,
-    visits: Mutex<Vec<usize>>,
+    materialized: Mutex<Vec<usize>>,
 }
 
 impl PartitionRowIndex for Children {
@@ -122,7 +122,7 @@ impl PartitionSource for Children {
     }
 
     fn materialize(&self, i: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
-        self.visits.lock().push(i);
+        self.materialized.lock().push(i);
         Ok(tracked(&VALUES[i * 4..i * 4 + 4]).0)
     }
 }
@@ -160,17 +160,17 @@ impl ZoneSource for RaggedHints {
 
 #[test]
 fn ragged_hints_rank_selected_children_without_splitting_them() -> VortexResult<()> {
-    for (descending, index_first) in [(false, false), (false, true), (true, false), (true, true)] {
+    for (descending, zones_first) in [(false, false), (false, true), (true, false), (true, true)] {
         let source = Arc::new(Children {
             dtype: schema(),
-            visits: Mutex::default(),
+            materialized: Mutex::default(),
         });
         let hints = Arc::new(RaggedHints {
             descending,
             requested: Mutex::default(),
         });
         let data = Arc::new(Plan::RowSequence(RowSequence::OnDemand(source.clone())));
-        let index = |data| {
+        let zone = |data| {
             Arc::new(Plan::Zoned {
                 data,
                 zones: hints.clone(),
@@ -184,10 +184,10 @@ fn ragged_hints_rank_selected_children_without_splitting_them() -> VortexResult<
                 ]))),
             })
         };
-        let input = if index_first {
-            index(delete(data))
+        let input = if zones_first {
+            zone(delete(data))
         } else {
-            delete(index(data))
+            delete(zone(data))
         };
         let key = col("x").bind(input.dtype())?;
         let order = if descending {
@@ -196,10 +196,10 @@ fn ragged_hints_rank_selected_children_without_splitting_them() -> VortexResult<
             SubtreeRanking::ascending(key)
         };
         let mut rows = drain(input, order)?;
-        let mut visits = source.visits.lock();
-        assert_eq!(visits[0], if descending { 3 } else { 1 });
-        visits.sort_unstable();
-        assert_eq!(*visits, [0, 1, 3]);
+        let mut materialized = source.materialized.lock();
+        assert_eq!(materialized[0], if descending { 3 } else { 1 });
+        materialized.sort_unstable();
+        assert_eq!(*materialized, [0, 1, 3]);
         assert_eq!(*hints.requested.lock(), [0, 1, 2, 4, 5]);
         rows.sort_unstable();
         assert_eq!(rows, [-7, -5, 0, 2, 3, 4, 12, 14]);
@@ -208,18 +208,18 @@ fn ragged_hints_rank_selected_children_without_splitting_them() -> VortexResult<
 }
 
 #[derive(Debug)]
-struct ColdIndex;
-impl ZoneSource for ColdIndex {
+struct ColdZones;
+impl ZoneSource for ColdZones {
     fn zone_bounds(&self) -> ZoneBounds {
         panic!("scoring a sibling forced zone discovery")
     }
 }
 
 #[test]
-fn cold_indexed_child_remains_unopened_when_a_known_sibling_satisfies_limit() -> VortexResult<()> {
+fn cold_zoned_child_remains_unopened_when_a_known_sibling_satisfies_limit() -> VortexResult<()> {
     let cold = Arc::new(Plan::Zoned {
         data: tracked(&[0]).0,
-        zones: Arc::new(ColdIndex),
+        zones: Arc::new(ColdZones),
     });
     let hot = Arc::new(Plan::Zoned {
         data: tracked(&[1]).0,

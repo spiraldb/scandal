@@ -1,4 +1,4 @@
-//! File-open proofs are valid only for the filters offered to this region.
+//! File-open proofs are valid only for the filters offered to this subtree.
 use std::sync::Arc;
 
 use vortex_array::ExecutionCtx;
@@ -44,7 +44,7 @@ impl OpenPredicates {
         }
     }
 
-    /// A snapshot or schema-local rewrite can refute a region. Neither
+    /// A snapshot or schema-local rewrite can refute a subtree. Neither
     /// can discharge a table predicate for a subsequent generation.
     fn pruning_only(mut bound: CompiledConjunct) -> CompiledConjunct {
         bound.satisfy_proof = None;

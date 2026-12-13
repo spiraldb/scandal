@@ -62,7 +62,7 @@ struct Timeline {
     peak_credit: usize,
     peak_reads: usize,
     read_ns: u64,
-    visit_ns: u64,
+    morsel_ns: u64,
     first_output_ns: Option<u64>,
 }
 
@@ -159,16 +159,16 @@ impl Trial {
         assert_eq!(t.pending.len(), reads);
         assert!(reads <= LIMITS.concurrency && credit <= LIMITS.in_flight_bytes);
         // No gap can be merged in this fixture. Adjacent physical extents
-        // can span several visits, each with a separate decode.
-        let visits = credit as u64 / PAGE;
+        // can span several morsels, each with a separate decode.
+        let morsels = credit as u64 / PAGE;
         let elapsed = end - t.now_ns;
         t.read_ns += elapsed * reads as u64;
-        t.visit_ns += elapsed * visits;
+        t.morsel_ns += elapsed * morsels;
         t.peak_reads = t.peak_reads.max(reads);
         t.peak_credit = t.peak_credit.max(credit);
         let finishes = t.pending.iter().filter(|x| x.end_ns == end).count();
         println!(
-            "interval,{},{},{end},{parked},{},{starts},{reads},{visits},{credit},{finishes}",
+            "interval,{},{},{end},{parked},{},{starts},{reads},{morsels},{credit},{finishes}",
             self.label, t.now_ns, io.queued_logical_reads
         );
         t.now_ns = end;
@@ -320,7 +320,7 @@ impl Trial {
             t.peak_credit,
             t.peak_reads,
             t.read_ns as f64 / duration,
-            t.visit_ns as f64 / duration,
+            t.morsel_ns as f64 / duration,
             useful as f64 * 1e9 / duration,
         );
         Ok((t.first_wave, t.waves))
@@ -339,7 +339,7 @@ fn completing_tiny_reads_at_each_yield_cannot_delay_compute_until_eof() -> Vorte
                 let mut reads = Vec::new();
                 io.take_reads(512, &mut reads);
                 issued += reads.len();
-                assert!(issued <= 128, "admitted {issued} visits without computing");
+                assert!(issued <= 128, "admitted {issued} morsels without computing");
                 for read in reads {
                     io.complete(
                         read.id,
@@ -362,7 +362,7 @@ fn completing_tiny_reads_at_each_yield_cannot_delay_compute_until_eof() -> Vorte
 }
 
 #[test]
-fn the_byte_share_can_cover_multiple_large_visits() -> VortexResult<()> {
+fn the_byte_share_can_cover_multiple_large_morsels() -> VortexResult<()> {
     for max in [0, 16 << 20] {
         let io = Arc::new(IoScheduler::new(LIMITS, None));
         let (scan, _) = Trial::scan::<VISITS>(&io, 1, 32 << 20, max, None, false, 2 << 20)?;
@@ -378,7 +378,7 @@ fn the_byte_share_can_cover_multiple_large_visits() -> VortexResult<()> {
 }
 
 #[test]
-fn one_physical_slot_can_merge_multiple_visits() -> VortexResult<()> {
+fn one_physical_slot_can_merge_multiple_morsels() -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::new(8 << 20, 1), None));
     let (scan, _) = Trial::scan::<VISITS>(&io, 1, PAGE, 4 * PAGE, None, false, PAGE)?;
     let mut worker = scan.worker();
@@ -412,7 +412,7 @@ fn repolling_a_limited_scan_cannot_stage_a_second_payload() -> VortexResult<()> 
 // first completion, even if the first visit has no coalescing policy.
 // Swap the policies without changing which object has the shorter RTT.
 #[test]
-fn separated_visits_overlap_independently_of_merge_policy() -> VortexResult<()> {
+fn separated_morsels_overlap_independently_of_merge_policy() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
         let run = |max, peer| Trial::run(host, 1, 32 << 20, max, peer);
         let single = run(0, None)?;

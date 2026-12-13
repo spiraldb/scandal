@@ -49,6 +49,7 @@ use vortex_buffer::{Alignment, Buffer, ByteBuffer};
 use vortex_error::{SharedVortexResult, VortexResult, vortex_bail, vortex_err};
 
 use scandal::budget::{HostMemoryAccountant, SegmentBudget};
+#[cfg(feature = "vortex-io")]
 use scandal::compile::ScanProgram;
 use scandal::host::HostIoDriver;
 use scandal::io::{

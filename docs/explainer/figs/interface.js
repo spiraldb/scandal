@@ -14,10 +14,10 @@
 
   // ------------------------------------------------------------------ F2.1 fig-plan-tree
   function leaf(label) { return { k: "Leaf", label: label }; }
-  function fields(index) {
+  function fields(bounds) {
     return { k: "Struct", label: "fields", c: [
       { k: "Dict", label: "country", c: [leaf("codes"), leaf("values")] },
-      { k: "Indexed", label: index, c: [leaf("quantity")] },
+      { k: "Zoned", label: bounds, c: [leaf("quantity")] },
       leaf("price")
     ] };
   }
@@ -26,17 +26,17 @@
       fields("zones")
     ] } },
     { title: "Parquet", root: { k: "RowSequence", label: "row groups", c: [
-      { k: "Indexed", label: "row group", c: [fields("pages")] }
+      { k: "Zoned", label: "row group", c: [fields("pages")] }
     ] } }
   ];
   var SERVED = {
-    Indexed: "Prune by bounds",
+    Zoned: "Prune by bounds",
     Dict: "Filter distinct values",
     Leaf: "Read selected rows"
   };
 
   Fig.mount("fig-plan-tree", function (ctx) {
-    var cur = "Indexed";
+    var cur = "Zoned";
     var seg = Fig.seg(ctx.controls, function (v) { cur = v; draw(); });
     cur = seg.value() || cur;
     Fig.legend(ctx.root, [
@@ -53,7 +53,7 @@
       }
       Fig.readout(ctx.readout, [
         { label: d.fmt, value: d.k, claim: d.k === cur },
-        { label: d.k === "Indexed" ? "Bounds" : "Data", value: d.label }
+        { label: d.k === "Zoned" ? "Bounds" : "Data", value: d.label }
       ]);
     }
     onSelect(ctx.root, show);

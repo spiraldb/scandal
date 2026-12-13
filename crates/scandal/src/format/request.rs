@@ -27,7 +27,7 @@ use crate::plan::{AggRequest, DeleteSource, FieldId, LazyNode, NodeIo};
 pub use host::ScanRequest;
 
 /// A snapshot for format expansion. A child can carry proofs and physical
-/// ordinals that hold only inside that region. It cannot start a scan.
+/// ordinals that hold only inside that subtree. It cannot start a scan.
 ///
 /// ```compile_fail,E0308
 /// use scandal::format::{Layout, ExpansionRequest};
@@ -74,7 +74,7 @@ impl ExpansionRequest {
         self.index_probes.as_ref()
     }
 
-    /// Requirements in this region's physical coordinates.
+    /// Requirements in this subtree's physical coordinates.
     #[must_use]
     pub fn requirements(&self) -> &LayoutRequirements {
         &self.request.requirements
@@ -86,7 +86,7 @@ impl ExpansionRequest {
         &self.request.hints
     }
 
-    /// File-relative deletes still owned by this region.
+    /// File-relative deletes still owned by this subtree.
     #[must_use]
     pub fn deletes(&self) -> Option<&Arc<dyn DeleteSource>> {
         self.request.deletes.as_ref()
@@ -123,7 +123,7 @@ impl ExpansionRequest {
             || !self.request.requirements.finest_zones.is_empty()
     }
 
-    /// Predicates for opening this region, derived solely from the compiled query.
+    /// Predicates for opening this subtree, derived solely from the compiled query.
     #[must_use]
     pub fn open_conjuncts(&self) -> &[CompiledConjunct] {
         self.open
@@ -131,7 +131,7 @@ impl ExpansionRequest {
             .map_or(&self.request.program.conjuncts, |open| &open.all)
     }
 
-    /// Static predicates in this region for attributing zone pruning.
+    /// Static predicates in this subtree for attributing zone pruning.
     #[must_use]
     pub fn static_conjuncts(&self) -> &[CompiledConjunct] {
         self.open
@@ -140,7 +140,7 @@ impl ExpansionRequest {
             .unwrap_or_else(|| self.open_conjuncts())
     }
 
-    /// Whether this region includes predicates derived from live inputs.
+    /// Whether this subtree includes predicates derived from live inputs.
     #[must_use]
     pub fn has_open_dynamic_conjuncts(&self) -> bool {
         self.open
@@ -362,7 +362,7 @@ impl LayoutRequirements {
 /// is slower at worst.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayoutHints {
-    /// Advisory preference for visiting promising regions first. This alone
+    /// Advisory preference for visiting promising subtrees first. This alone
     /// never requires finer partitioning or reading a zone map.
     pub zone_order: Option<ZoneRankingHint>,
     /// Workers that will scan the plan concurrently; formats size morsels to keep them busy.

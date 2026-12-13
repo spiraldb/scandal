@@ -60,7 +60,6 @@ use vortex_expr::bound::lit as bound_lit;
 use vortex_session::VortexSession;
 
 use crate::budget::segment_budget::{InputProgressGuard, InputWait, SegmentBudget};
-use crate::cache::ScanKvCache;
 use crate::compile::{
     CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator,
     IneligibleReason, ScanProgram,
@@ -68,7 +67,7 @@ use crate::compile::{
 use crate::host::HostScanTelemetry;
 use crate::io::read_batch::unclaimed::BatchClaimResult;
 use crate::io::{FetchPriority, IoIntent, IoRequest, IoSession, ReadBatch, ReadHint};
-use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
+use crate::kernel::ObjectLatencyProfile;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
     AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost, Field,
@@ -142,7 +141,7 @@ struct PreFilterEvidenceTask {
 enum PendingEvidence {
     Subtree {
         subtree: PendingSubtree,
-        evidence: evidence::SubtreeEvidence,
+        subtree_evidence: evidence::SubtreeEvidence,
         discovery_guard: DiscoveryGuard,
         task: evidence::EvidenceTask,
     },
@@ -411,11 +410,6 @@ pub struct ScanWorker {
     accumulators: AccumulatorSet,
     exec_ctx: ExecutionCtx,
     subtree_ranking: Option<SubtreeRanking>,
-    chunking: Chunking,
-    evidence_policy: super::EvidencePolicy,
-    late_mat_gate: LateMatCostGate,
-    kv_cache: Option<Arc<ScanKvCache>>,
-    target_pending_opens_per_worker: usize,
     // Retire after the handoff and every private worker field.
     registration: WorkerRegistration,
 }
@@ -485,11 +479,6 @@ impl ScanWorker {
             accumulators: AccumulatorSet::new(program.aggregates()),
             exec_ctx,
             subtree_ranking,
-            chunking: shared_scan.options.chunking,
-            late_mat_gate: shared_scan.options.late_mat_gate,
-            evidence_policy: shared_scan.options.evidence_policy,
-            kv_cache: shared_scan.options.kv_cache.clone(),
-            target_pending_opens_per_worker: shared_scan.options.target_pending_opens_per_worker,
             registration,
         }
     }
@@ -611,7 +600,7 @@ impl ScanWorker {
 
     #[inline]
     fn unnest_chunk_max_rows(&self) -> usize {
-        match self.chunking {
+        match self.registration.options.chunking {
             Chunking::Aligned { max_rows } => max_rows.max(1),
             Chunking::Unaligned { target_rows } => target_rows.max(1),
         }

@@ -8,10 +8,10 @@ impl ScanWorker {
     pub(super) fn apply_subtree_evidence(
         &mut self,
         subtree: &mut PendingSubtree,
-        scope: &SubtreeEvidence,
+        subtree_evidence: &SubtreeEvidence,
         progress: Option<PruningEvidence>,
     ) -> VortexResult<bool> {
-        let zones = scope.zones.as_ref();
+        let zones = subtree_evidence.zones.as_ref();
         let bounds = zones.map(|(_, bounds)| bounds);
         let total_rows = subtree.plan.estimated_physical_rows();
         if let Some(progress) = progress
@@ -64,7 +64,7 @@ impl ScanWorker {
         let Some((evidence, bounds)) = zones else {
             return Ok(true);
         };
-        if let Some(gens) = &scope.generations
+        if let Some(gens) = &subtree_evidence.generations
             && evidence.zone_stat_cost() == Some(EvidenceCost::InMemory)
         {
             subtree.subtree_context.zone_rechecks.push(ZoneRecheck::new(

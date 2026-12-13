@@ -17,7 +17,8 @@ impl ScanWorker {
         reads: &mut ReadDependencies,
     ) {
         if self.planner.request.program().is_unnest()
-            || self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::AlwaysLate
+            || self.registration.options.late_mat_gate.mode
+                == crate::kernel::LateMaterializationMode::AlwaysLate
         {
             return;
         }
@@ -58,15 +59,19 @@ impl ScanWorker {
                 .latency_profile(obj_id)
                 .unwrap_or_else(crate::kernel::ObjectLatencyProfile::in_memory);
             let rem_headroom = headroom_bytes.saturating_sub(used_headroom);
-            let decision = self.late_mat_gate.evaluate_list_elements_prefetch(
-                profile,
-                elem_bytes,
-                cand.live_rows_len,
-                cand.list_row_count,
-                cand.single_segment_elements,
-                rem_headroom,
-                pipelined_morsels,
-            );
+            let decision = self
+                .registration
+                .options
+                .late_mat_gate
+                .evaluate_list_elements_prefetch(
+                    profile,
+                    elem_bytes,
+                    cand.live_rows_len,
+                    cand.list_row_count,
+                    cand.single_segment_elements,
+                    rem_headroom,
+                    pipelined_morsels,
+                );
             if decision.should_fuse() {
                 used_headroom = used_headroom.saturating_add(elem_bytes);
             } else {

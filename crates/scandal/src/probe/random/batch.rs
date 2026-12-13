@@ -1,4 +1,4 @@
-//! Request wave descriptors, progress enum, and scatter-gather batch types for Driver 4 (`RandomProbe`).
+//! Request wave descriptors, progress enum, and scatter-gather batch types for `RandomProbe`.
 
 use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
@@ -93,7 +93,7 @@ impl CompositeKey {
         &self.fields
     }
 
-    /// Deterministic 64-bit hash across all key components for cluster routing (`ProbeRouter`).
+    /// Deterministic 64-bit hash across all key components for cluster routing.
     #[must_use]
     pub fn routing_hash(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
@@ -228,7 +228,7 @@ pub struct RandomProbeBatch {
     pub wave_len: usize,
 }
 
-/// Explicit state machine for Driver 4 (`RandomProbe`).
+/// Explicit state machine for `RandomProbe`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RandomProbeState {
     /// Waiting for the caller to push a [`RandomProbeWave`] via `push_input` (or call `finish_input`).
@@ -254,7 +254,7 @@ pub enum RandomProbeProgress {
     Done,
 }
 
-/// Telemetry counters for Driver 4 (`RandomProbe`).
+/// Telemetry counters for `RandomProbe`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RandomProbeStats {
     pub waves_completed: u64,

@@ -392,7 +392,7 @@ fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexR
     let window = SubtreeRanking::WINDOW;
     for limited in [true, false] {
         let count = if limited { 4096 } else { 3 * window + 5 };
-        for indexed in [false, true] {
+        for zoned in [false, true] {
             let source = Arc::new_cyclic(|owner| RankedSource {
                 owner: owner.clone(),
                 count,
@@ -427,7 +427,7 @@ fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexR
                 bounds,
                 probes: AtomicUsize::default(),
             });
-            let input = if indexed {
+            let input = if zoned {
                 Arc::new(Plan::Zoned {
                     data,
                     zones: evidence.clone(),
@@ -456,11 +456,11 @@ fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexR
             let probes = evidence.probes.load(Ordering::Relaxed);
             if limited {
                 eprintln!(
-                    "indexed={indexed} first={rows:?} positions={positions} built={built} scored={scored} probes={probes}"
+                    "zoned={zoned} first={rows:?} positions={positions} built={built} scored={scored} probes={probes}"
                 );
                 assert!(positions < 128, "{positions} positional lookups");
                 assert!(built <= window);
-                if indexed {
+                if zoned {
                     assert_eq!(scored, 0);
                     assert_eq!(probes, window);
                 } else {
@@ -472,7 +472,7 @@ fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexR
                 for chunk in expected.chunks_mut(window) {
                     chunk.reverse();
                 }
-                assert_eq!(rows, expected, "indexed={indexed}");
+                assert_eq!(rows, expected, "zoned={zoned}");
             }
         }
     }
@@ -514,7 +514,7 @@ fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexR
             cols: vec![column],
         }),
     });
-    let indexed = Arc::new(Plan::Zoned {
+    let zoned = Arc::new(Plan::Zoned {
         data,
         zones: Arc::new(ResidentRanks {
             facts: Arc::new(ZoneFacts::column(bounds.clone(), key.clone(), zones)?),
@@ -527,7 +527,7 @@ fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexR
     let visible = |i: &u64| i % 9 < 2 || *i == count - 1;
     let deleted = (0..count).filter(|i| !visible(i)).collect();
     let input = Arc::new(Plan::Deleted {
-        data: indexed,
+        data: zoned,
         deletes: Arc::new(StaticDeleteSource(RowSet::from_indices(deleted))),
     });
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));

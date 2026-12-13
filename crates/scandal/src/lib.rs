@@ -5,7 +5,7 @@
 //!
 //! Pure sans-IO scheduling, range coalescing, segment memory budgeting, monotone 3-valued
 //! evidence pruning, and morsel-driven execution built directly on Vortex v3's
-//! [`BoundExpression`], [`ScalarFnVTable`], [`AggregateFnRef`], [`FieldMask`], and
+//! [`BoundExpression`], [`ScalarFnExprExt`], [`AggregateFnRef`], [`FieldMask`], and
 //! [`BufferHandle`](vortex_array::buffer::BufferHandle).
 //!
 //! Hosts choose concrete [operator] APIs for scans, random and sorted

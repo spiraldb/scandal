@@ -51,10 +51,10 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
             batches.iter().map(|batch| batch.len() as u64).sum::<u64>(),
             LIMIT
         );
-        let mut visits = std::mem::take(&mut *index.0.lock());
-        visits.sort_by_key(|span| span.start);
+        let mut bound_ranges = std::mem::take(&mut *index.0.lock());
+        bound_ranges.sort_by_key(|span| span.start);
         assert_eq!(
-            visits,
+            bound_ranges,
             [
                 0..CHILD_ROWS,
                 CHILD_ROWS..2 * CHILD_ROWS,
@@ -79,9 +79,9 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
             actual.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>());
         }
         assert!(actual.into_iter().eq((0..8).rev()));
-        let mut visits = std::mem::take(&mut *index.0.lock());
-        visits.sort_by_key(|span| span.start);
-        assert_eq!(visits, [0..2, 2..7, 7..8]);
+        let mut bound_ranges = std::mem::take(&mut *index.0.lock());
+        bound_ranges.sort_by_key(|span| span.start);
+        assert_eq!(bound_ranges, [0..2, 2..7, 7..8]);
 
         // A discovered child's exact length cannot prove its table offset.
         let plan = Arc::new(Plan::Lazy(Arc::new(Unopened)));
@@ -190,12 +190,12 @@ fn an_exact_directory_cannot_place_unpositioned_children() -> VortexResult<()> {
                     .as_slice::<u64>(),
                 &[3]
             );
-            let mut visits = index.0.lock();
-            visits.sort_by_key(|rows| rows.start);
+            let mut bound_ranges = index.0.lock();
+            bound_ranges.sort_by_key(|rows| rows.start);
             if placed {
-                assert_eq!(*visits, [0..2, 2..4]);
+                assert_eq!(*bound_ranges, [0..2, 2..4]);
             } else {
-                assert!(visits.is_empty());
+                assert!(bound_ranges.is_empty());
             }
         }
     }

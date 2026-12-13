@@ -82,7 +82,7 @@ impl SkippedPageDecoder {
     /// Decodes `rows` (`0..window_len` inside `window_range` of `0..rg_rows`) from `slices`.
     ///
     /// Materialized flat columns and `eager_dict = true` columns delegate directly to
-    /// [`super::array_reader::try_decode_flat_column_via_array_reader`]; this path handles
+    /// `try_decode_flat_column_via_array_reader`; this path handles
     /// deferred-UTF8 `DictArray` columns (`eager_dict = false` with a dictionary page) and empty windows.
     #[allow(deprecated)]
     #[expect(clippy::too_many_arguments)]

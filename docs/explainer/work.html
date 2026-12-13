@@ -37,6 +37,7 @@ WHERE country = 'US' AND quantity &gt; 10</code></pre>
     <p>The format groups rows into regions for statistics, the scheduler groups regions into assignments, and the host issues reads that can span several assignments. Computation can have a fourth granularity. A worker can collect surviving pairs from several regions into one vector for multiplication.</p>
 
     <h2 id="morsels">Morsels</h2>
+    <p>Before the terminal plan is known, a <code>PendingSubtree</code> carries the local demand, selection and proofs. Discovery can expose more subtrees or settle an aggregate without decoding data. A queued subtree need never become a morsel.</p>
     <p>A <a class="term" data-term="morsel" href="glossary.html#g-morsel">morsel</a> pairs a terminal plan with the live physical rows a worker will decode. One morsel can produce zero or more output batches.</p>
     <p>During a 15 ms wait for the price, the worker can process other rows. To resume C it saves the destination of the result, position 5, the value 20 from <code>quantity</code> and a reference to the outstanding read. Copying that value lets it release its reference to the 17-byte buffer.</p>
     <pre><code>Discovered           The file directory identifies C.
@@ -52,6 +53,8 @@ Retired              C has no more work or buffers to release.</code></pre>
     <h2 id="frontier">The frontier</h2>
     <p>The <a class="term" data-term="frontier" href="glossary.html#g-frontier">frontier</a> is the work available to claim. It includes both unexplored parts of the layout and computations that can resume. While C waits, its saved state belongs to the pending read. When that read completes, C becomes available again.</p>
     <p>A worker can split off unclaimed regions for another worker without transferring its outstanding reads. Keeping regions that share a resident dictionary together can reduce the cost of the split.</p>
+
+    <p>A worker has a soft target for pending opens. A scan can also cap active files. A shared <code>FilePermit</code> stays with dependent work through handoffs, even after the metadata open has finished. A host can hold a <code>ScanLease</code> across a gap between workers.</p>
 
     <h3 id="dependencies">A lost wakeup</h3>
     <p>A completion can arrive between the worker’s check for a result and registration of its waiter.</p>

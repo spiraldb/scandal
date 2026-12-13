@@ -6,7 +6,9 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "tokio")]
+use std::time::Instant;
 
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
@@ -33,11 +35,12 @@ use crate::plan::{
 
 use super::{
     AlwaysStorePolicy, CacheKey, CacheLookupCandidate, CacheNamespace, CachePolicy,
-    CacheStoreCandidate, CacheWritePayload, CanonicalFingerprint, CostBenefitPolicy, KvCache,
-    MemoryKvCache, NullKvCache, PlanCacheIdentity, ReadOnlyPolicy, ScanKvCache, SecondHitPolicy,
-    StoreDecision, decode_aggregate_partials, decode_array, decode_row_set,
-    encode_aggregate_partials, encode_array, encode_row_set,
+    CacheStoreCandidate, CanonicalFingerprint, CostBenefitPolicy, KvCache, PlanCacheIdentity,
+    ReadOnlyPolicy, SecondHitPolicy, StoreDecision, decode_aggregate_partials, decode_array,
+    decode_row_set, encode_aggregate_partials, encode_array, encode_row_set,
 };
+#[cfg(feature = "tokio")]
+use super::{CacheWritePayload, MemoryKvCache, NullKvCache, ScanKvCache};
 use crate::compile::ScanProgram;
 
 fn test_session() -> VortexSession {

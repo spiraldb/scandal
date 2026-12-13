@@ -74,6 +74,7 @@ const VORTEX_MORSEL_ROWS: u64 = 256;
 /// Opens the registered object `obj_id` through `format` and plans every row of every column
 /// for `needs` and `tuning`, driving its reads through `driver`.
 fn open_plan_sync(
+    session: &VortexSession,
     format: &dyn FileFormat,
     scheduler: &Arc<IoScheduler>,
     driver: &dyn HostIoDriver,
@@ -88,6 +89,7 @@ fn open_plan_sync(
     let mut io_session = scope.session();
     let mut node_io = scandal::plan::NodeIo::new(&scope, &mut io_session);
     let mut fut = Box::pin(open_planned(
+        session,
         format,
         &spec,
         |dtype| {
@@ -101,7 +103,7 @@ fn open_plan_sync(
     let mut cx = std::task::Context::from_waker(waker);
     loop {
         match fut.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(res) => return res.map(|(_, plan)| plan),
+            std::task::Poll::Ready(res) => return res.map(|(_, plan, _)| plan),
             std::task::Poll::Pending => {
                 let _ = driver.drive_sync(scheduler, 64);
             }
@@ -111,6 +113,7 @@ fn open_plan_sync(
 
 /// [`open_plan_sync`], driving reads through an async `driver`.
 async fn open_plan_async(
+    session: &VortexSession,
     format: &dyn FileFormat,
     scheduler: &Arc<IoScheduler>,
     driver: &dyn HostIoDriver,
@@ -123,7 +126,7 @@ async fn open_plan_async(
     let scope = scheduler.scope();
     let mut io_session = scope.session();
     let mut node_io = scandal::plan::NodeIo::new(&scope, &mut io_session);
-    let mut fut = Box::pin(open_full(format, &spec, hints, &mut node_io));
+    let mut fut = Box::pin(open_full(session, format, &spec, hints, &mut node_io));
     loop {
         let polled = {
             let waker = std::task::Waker::noop();
@@ -153,6 +156,7 @@ fn open_vortex_plan_sync(
     obj_id: scandal::io::ObjectId,
 ) -> VortexResult<Arc<Plan>> {
     open_plan_sync(
+        session,
         &VortexFormat::new(session.clone()),
         scheduler,
         driver,
@@ -169,6 +173,7 @@ async fn open_vortex_plan_async(
     obj_id: scandal::io::ObjectId,
 ) -> VortexResult<Arc<Plan>> {
     open_plan_async(
+        session,
         &VortexFormat::new(session.clone()),
         scheduler,
         driver,
@@ -354,6 +359,7 @@ fn open_parquet_plan_sync(
     obj_id: scandal::io::ObjectId,
 ) -> VortexResult<Arc<Plan>> {
     open_plan_sync(
+        session,
         &ParquetFormat::new(session.clone()),
         scheduler,
         driver,
@@ -813,6 +819,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             open_vortex_plan_async(&session, &async_sched, obj_driver.as_ref(), async_vx_id)
                 .await?;
         let async_pq_plan = open_plan_async(
+            &session,
             &ParquetFormat::new(session.clone()),
             &async_sched,
             obj_driver.as_ref(),

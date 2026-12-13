@@ -34,7 +34,7 @@ struct Column {
 }
 
 impl Column {
-    fn indexed(self: &Arc<Self>) -> Arc<Plan> {
+    fn zoned(self: &Arc<Self>) -> Arc<Plan> {
         let leaf = Arc::clone(self);
         let evidence = Arc::clone(self);
         Arc::new(Plan::Zoned {
@@ -127,8 +127,8 @@ impl FieldTable for Fields {
 }
 
 #[test]
-fn missing_or_unindexed_sibling_does_not_force_a_covered_column_read() -> VortexResult<()> {
-    for (indexed, max_b) in [(true, Some(90)), (true, None), (false, None)] {
+fn missing_or_unzoned_sibling_does_not_force_a_covered_column_read() -> VortexResult<()> {
+    for (zoned, max_b) in [(true, Some(90)), (true, None), (false, None)] {
         let a = Arc::new(Column {
             values: PrimitiveArray::from_iter([7_i64, 2, 5]).into_array(),
             min: Some(2),
@@ -175,9 +175,9 @@ fn missing_or_unindexed_sibling_does_not_force_a_covered_column_read() -> Vortex
             fields: Arc::new(Fields {
                 dtype,
                 columns: [
-                    a.indexed(),
-                    if indexed {
-                        b.indexed()
+                    a.zoned(),
+                    if zoned {
+                        b.zoned()
                     } else {
                         Arc::new(Plan::Leaf(Arc::<Column>::clone(&b)))
                     },
@@ -211,7 +211,7 @@ fn missing_or_unindexed_sibling_does_not_force_a_covered_column_read() -> Vortex
         );
         let expected: &[u64] = if max_b.is_some() { &[] } else { &[0, 1, 2] };
         assert_eq!(a.batches.load(Ordering::Relaxed), 1);
-        assert_eq!(b.batches.load(Ordering::Relaxed), usize::from(indexed));
+        assert_eq!(b.batches.load(Ordering::Relaxed), usize::from(zoned));
         let mut decoded = b.decoded.lock();
         decoded.sort_unstable();
         assert_eq!(decoded.as_slice(), expected);

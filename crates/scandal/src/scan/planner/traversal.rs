@@ -8,7 +8,7 @@ use crate::scan::SubtreeRanking;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::scan) enum Feedback {
     None,
-    /// An updated predicate can recheck queued regions, but the next
+    /// An updated predicate can recheck queued subtrees, but the next
     /// partition has no retained evidence with which to eliminate it.
     Predicate,
     /// A pending result can also change which local partition to visit.

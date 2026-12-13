@@ -244,7 +244,7 @@ impl ScanBuilder {
     /// are no batches. Never sum finalized distinct counts.
     ///
     /// Each accumulator sees at most `max_input_rows` decoded values per
-    /// pull. Fixed-width states may also cover whole regions from metadata.
+    /// pull. Fixed-width states may also cover whole subtrees from metadata.
     /// This bounds cardinality growth for sets of fixed-width keys. It is
     /// not a byte quota for arbitrary functions, source batches or the
     /// consumer's final merge.

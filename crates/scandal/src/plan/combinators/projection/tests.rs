@@ -129,7 +129,7 @@ fn subfield() -> FieldMask {
 }
 
 #[test]
-fn adapts_only_requested_regions_and_preserves_projected_subfields() -> VortexResult<()> {
+fn adapts_only_requested_partitions_and_preserves_projected_subfields() -> VortexResult<()> {
     let pair = schema([("x", DType::Bool(Nullable)), ("y", DType::Bool(Nullable))]).as_nullable();
     let physical = schema([
         ("flag", DType::Bool(NonNullable)),
@@ -167,10 +167,10 @@ fn adapts_only_requested_regions_and_preserves_projected_subfields() -> VortexRe
         .for_expansion(crate::compile::EvidenceEvaluator::default_session())
         .for_window(&table)
         .demand_for(&table);
-    let region = sequence.materialize(1, Some(&demand))?;
+    let partition = sequence.materialize(1, Some(&demand))?;
     assert_eq!(file.opened.load(Ordering::Relaxed), 1);
-    assert_eq!(region.dtype(), &table);
-    let Plan::Struct { fields, .. } = region.as_ref() else {
+    assert_eq!(partition.dtype(), &table);
+    let Plan::Struct { fields, .. } = partition.as_ref() else {
         panic!()
     };
     let rows = RowSet::from_range(1..3);

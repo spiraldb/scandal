@@ -29,8 +29,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::ScanProgram;
-use scandal::format::LayoutHints;
-use scandal::operator::scan::ScanRequest;
+use scandal::format::{FileFormat, LayoutHints};
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
@@ -40,7 +39,7 @@ use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoIntent, IoLimits, IoRequest, IoScheduler, NodeIo,
     ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
-use scandal_bench::open::open_planned;
+use scandal_bench::open::expand_program;
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use vortex::VortexSessionDefault;
@@ -901,7 +900,7 @@ async fn run_single_scandal_parquet(
     let is_agg = spec.filter_kind == FilterKind::LineitemAgg;
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
-    let plan = {
+    let (request, plan) = {
         let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
         let morsel_target = if is_agg {
             None
@@ -916,20 +915,16 @@ async fn run_single_scandal_parquet(
             ..LayoutHints::default()
         };
         let open_fut = async {
-            let (_, plan) = open_planned(
-                &format,
-                &obj_spec,
-                |dtype| {
-                    let program = match &pre_program {
-                        Some(program) => Arc::clone(program),
-                        None => Arc::new(ScanProgram::compile(dtype, None, proj_mask.clone())?),
-                    };
-                    Ok(ScanRequest::from(program).with_hints(hints))
-                },
+            let node = format.open(&obj_spec, &mut node_io).await?;
+            expand_program(
+                node.as_ref(),
+                session,
+                pre_program,
+                proj_mask,
+                hints,
                 &mut node_io,
             )
-            .await?;
-            Ok(plan)
+            .await
         };
         drive_open_future(
             open_fut,
@@ -942,18 +937,18 @@ async fn run_single_scandal_parquet(
         )
         .await?
     };
-    let program = match pre_program {
-        Some(program) => program,
-        None => Arc::new(ScanProgram::compile(plan.dtype(), None, proj_mask)?),
-    };
 
     if is_agg {
-        let scan = Arc::new(Scan::open_with_scheduler(
-            plan,
-            ScanRequest::from(program),
-            Arc::clone(&scheduler),
-            ScanOrder::Unordered,
-        )?);
+        let scan = Arc::new(
+            Scan::builder_with_scheduler(
+                plan,
+                request,
+                Arc::clone(&scheduler),
+                ScanOrder::Unordered,
+            )?
+            .with_session(session.clone())
+            .start(),
+        );
         let mut w = scan.worker();
         loop {
             match w.step()? {
@@ -1006,7 +1001,7 @@ async fn run_single_scandal_parquet(
     let mut retain_sess = retain_scope.session();
     if !is_local {
         let mut reqs = Vec::new();
-        collect_announce_reads(&plan, &program.masks().total_cols, &mut reqs)?;
+        collect_announce_reads(&plan, &request.input_masks().total_cols, &mut reqs)?;
         if !reqs.is_empty() {
             for r in reqs {
                 let _ = retain_sess.submit(r.target, IoIntent::Hint(ReadHint::Announce));
@@ -1015,11 +1010,11 @@ async fn run_single_scandal_parquet(
         }
     } else {
         let unioned_flt: ColMask;
-        let pf_cols = if !program.conjuncts().is_empty() && file_len >= (4 << 20) {
-            unioned_flt = union_col_masks(&program.masks().filter_cols);
+        let pf_cols = if !request.input_masks().filter_cols.is_empty() && file_len >= (4 << 20) {
+            unioned_flt = union_col_masks(&request.input_masks().filter_cols);
             &unioned_flt
         } else {
-            &program.masks().total_cols
+            &request.input_masks().total_cols
         };
         let mut reqs = Vec::new();
         collect_announce_reads(&plan, pf_cols, &mut reqs)?;
@@ -1031,12 +1026,11 @@ async fn run_single_scandal_parquet(
         }
     }
 
-    let scan = Arc::new(Scan::open_with_scheduler(
-        plan,
-        ScanRequest::from(program),
-        Arc::clone(&scheduler),
-        ScanOrder::Unordered,
-    )?);
+    let scan = Arc::new(
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
+            .with_session(session.clone())
+            .start(),
+    );
 
     let max_io = io_concurrency.max(1);
     let mut total_rows = 0_u64;
@@ -1299,16 +1293,16 @@ fn union_col_masks(masks: &[ColMask]) -> ColMask {
     ColMask::from_indices(ids)
 }
 
-async fn drive_open_future<F>(
+async fn drive_open_future<F, T>(
     fut: F,
     scheduler: &Arc<IoScheduler>,
     store: &Arc<dyn ObjectStore>,
     location: &ObjPath,
     #[cfg(unix)] local_fd: Option<&(Arc<File>, u64)>,
     max_io: usize,
-) -> vortex::error::VortexResult<Arc<Plan>>
+) -> vortex::error::VortexResult<T>
 where
-    F: std::future::Future<Output = vortex::error::VortexResult<Arc<Plan>>>,
+    F: std::future::Future<Output = vortex::error::VortexResult<T>>,
 {
     futures::pin_mut!(fut);
     let mut in_flight = FuturesUnordered::new();

@@ -2306,13 +2306,13 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
                 cols: vec![col_plan],
             }),
         });
-        let indexed = Arc::new(Plan::Zoned {
+        let zoned = Arc::new(Plan::Zoned {
             data: st_plan,
             zones: Arc::new(FixedI64ZoneSource { zones }),
         });
         Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
             dtype: st_dt.clone(),
-            inner: indexed,
+            inner: zoned,
             recorded_filters: Arc::clone(&recorded_filters),
         })))
     };
@@ -2476,7 +2476,7 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
 
     let budget = crate::budget::SegmentBudget::new(64 * 1024);
     let sched = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget)));
-    // The cold filter starts with two 8 KiB visits. The 16 KiB merge
+    // The cold filter starts with two 8 KiB reads. The 16 KiB merge
     // ceiling affects only the extent sent to the host.
     let obj = sched.register(ObjectSpec::new(
         ObjectIdentity::named("mem://dyn_lookahead.vortex"),
@@ -3083,7 +3083,7 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
             is_exact: true,
         }),
     ];
-    let disc_indexed = Arc::new(Plan::Zoned {
+    let disc_zoned = Arc::new(Plan::Zoned {
         data: disc_leaf,
         zones: Arc::new(FixedElemZoneSource {
             rows_per_zone: 2,
@@ -3102,7 +3102,7 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
         row_count: 8,
         fields: Arc::new(VecFieldTable {
             dtype: elem_struct_dt.clone(),
-            cols: vec![disc_indexed, price_leaf, unused_leaf],
+            cols: vec![disc_zoned, price_leaf, unused_leaf],
         }),
     });
     let (offsets_plan, _, _, _) =
@@ -4542,7 +4542,7 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
 }
 
 #[test]
-fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> VortexResult<()> {
+fn nested_struct_zone_pruning_and_nullable_ancestor_soundness() -> VortexResult<()> {
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
     let zones = vec![
@@ -4576,7 +4576,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         }),
     ];
 
-    let build_indexed_plan = |a_validity: Option<Vec<bool>>| {
+    let build_zoned_plan = |a_validity: Option<Vec<bool>>| {
         let a_nullability = if a_validity.is_some() {
             Nullability::Nullable
         } else {
@@ -4597,7 +4597,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         let (b_leaf, b_reads, b_decodes, b_rows) = TrackingLeaf::new(
             PrimitiveArray::from_iter([10_i64, 20, 50, 150, 200, 300, 5, 15]).into_array(),
         );
-        let b_indexed = Arc::new(Plan::Zoned {
+        let b_zoned = Arc::new(Plan::Zoned {
             data: b_leaf,
             zones: Arc::new(FixedElemZoneSource {
                 rows_per_zone: 2,
@@ -4612,7 +4612,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
             row_count: 8,
             fields: Arc::new(NullableVecFieldTable {
                 dtype: a_dt,
-                cols: vec![b_indexed],
+                cols: vec![b_zoned],
                 validity: val_plan,
             }),
         });
@@ -4628,7 +4628,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
 
     // Case A: Non-nullable `a`, `WHERE a.b > 100` -> prunes Zones 0 & 3 AND satisfies Zone 2,
     // so `b` leaf is decoded ONLY for Zone 1 (`2` rows out of `8`!)!
-    let (dt_a, plan_a, _, b_decodes_a, b_rows_a) = build_indexed_plan(None);
+    let (dt_a, plan_a, _, b_decodes_a, b_rows_a) = build_zoned_plan(None);
     let pred_gt = gt(get_item("b", col("a")), lit(100_i64)).bind(&dt_a)?;
     let proj_id = pack([("id", col("id"))], Nullability::NonNullable).bind(&dt_a)?;
     let program_a = Arc::new(ScanProgram::compile_emit(
@@ -4661,7 +4661,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
     // - `falsify` STILL prunes dead Zones 0 & 3 (`static_zones_pruned == 2`),
     // - `satisfy` is SUPPRESSED so row 5 (`a == NULL`) is excluded (`id = [3, 4]`)!
     let (dt_b, plan_b, _, _, _) =
-        build_indexed_plan(Some(vec![true, true, true, true, true, false, true, true]));
+        build_zoned_plan(Some(vec![true, true, true, true, true, false, true, true]));
     let pred_gt_b = gt(get_item("b", col("a")), lit(100_i64)).bind(&dt_b)?;
     let proj_id_b = pack([("id", col("id"))], Nullability::NonNullable).bind(&dt_b)?;
     let program_b = Arc::new(ScanProgram::compile_emit(
@@ -4689,7 +4689,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
     // Unmasked `b` has `null_count == 0` in all 4 zones, yet `single_path_null_can_satisfy == true`
     // MUST suppress `falsify` so rows 1 and 7 survive!
     let (dt_c, plan_c, _, _, _) =
-        build_indexed_plan(Some(vec![true, false, true, true, true, true, true, false]));
+        build_zoned_plan(Some(vec![true, false, true, true, true, true, true, false]));
     let pred_null_c = is_null(get_item("b", col("a"))).bind(&dt_c)?;
     let proj_id_c = pack([("id", col("id"))], Nullability::NonNullable).bind(&dt_c)?;
     let program_c = Arc::new(ScanProgram::compile_emit(
@@ -5191,14 +5191,14 @@ fn reverse_row_idx_preserves_physical_positions_across_uneven_files() -> VortexR
     };
     let file = |children: Vec<Arc<Plan>>| Plan::from_partitions(dtype.clone(), children);
     // Zone-local delivery spans must not shift the plan-relative survivors.
-    let indexed = Arc::new(Plan::Zoned {
+    let zoned = Arc::new(Plan::Zoned {
         data: chunk(vec![1, 0, 0, 0, 0, 1, 0, 0]),
         zones: Arc::new(FixedI64ZoneSource {
             zones: vec![None, None],
         }),
     });
     let files = file(vec![
-        indexed,
+        zoned,
         file(vec![chunk(vec![1, 0, 1]), chunk(vec![1])]),
     ]);
     let request = ScanRequest::new(
@@ -5872,7 +5872,7 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
 }
 
 #[test]
-fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance() -> VortexResult<()>
+fn wave1_outer_zoned_plan_prunes_remaining_chunks_on_mid_scan_dynamic_advance() -> VortexResult<()>
 {
     let dt = DType::Struct(
         StructFields::new(
@@ -5911,7 +5911,7 @@ fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance(
         }));
     }
     let concat = Plan::from_partitions(dt.clone(), children);
-    let outer_indexed = Arc::new(Plan::Zoned {
+    let outer_zoned = Arc::new(Plan::Zoned {
         data: concat,
         zones: Arc::new(FixedI64ZoneSource { zones }),
     });
@@ -5929,7 +5929,7 @@ fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance(
     let request =
         ScanRequest::project_columns(&dt, Some(dyn_pred), ColMask::from_indices(vec![FieldId(0)]))?
             .with_skip_unselective_dynamic(false);
-    let scan = Scan::open(outer_indexed, request, ScanOrder::RowOrdered)?;
+    let scan = Scan::open(outer_zoned, request, ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
 
     // Emit chunk 0 (`[0, 1, 2, 3]`):

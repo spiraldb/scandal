@@ -34,16 +34,16 @@ WHERE country = &#x27;US&#x27;
       ├─ Lazy H                UK, 96 rows
       └─ Lazy P                Parquet, 8 rows
          └─ RowSequence        row groups
-            └─ Indexed         row group statistics
+            └─ Zoned           row group statistics
                └─ Struct       columns
                   ├─ Dict      country
                   │  ├─ Leaf   codes
                   │  └─ Leaf   values
-                  ├─ Indexed   page index for quantity
+                  ├─ Zoned     page index for quantity
                   │  └─ Leaf   quantity
                   └─ Leaf      price</code></pre>
     <p>The Iceberg reader supplies the outer sequences and a reference to P. The Parquet reader interprets P’s footer and describes each row group as a <code>Struct</code>. Only the three fields used by the query appear here.</p>
-    <p>An <code>Indexed</code> <a class="term" data-term="wrapper-node" href="glossary.html#g-wrapper-node">wrapper</a> associates an <code>EvidenceSource</code> with its child. The outer wrapper exposes statistics for the entire row group. The inner one exposes bounds for individual pages of <code>quantity</code> and the row ranges they cover. A single wrapper can describe many pages.</p>
+    <p>A <code>Zoned</code> <a class="term" data-term="wrapper-node" href="glossary.html#g-wrapper-node">wrapper</a> associates a <code>ZoneSource</code> with its child. The outer wrapper exposes statistics for the entire row group. The inner one exposes bounds for individual pages of <code>quantity</code> and the row ranges they cover. A single wrapper can describe many pages.</p>
     <p>For <code>quantity &gt; 10</code>, the group maximum of 30 leaves the group in contention. The first page’s maximum of 8 rules out positions 0 and 1. ScanDAL can remove those positions from the price selection even though the price pages have <a href="why.html#zones">different boundaries</a>. If the group maximum were 8, the scan could skip the entire group without fetching the page index.</p>
 
     <p>We call the translation from a format’s structures into these common nodes <a class="term" data-term="lowering" href="glossary.html#g-lowering">lowering</a>. Each format supplies its own <a class="term" data-term="lowerer" href="glossary.html#g-lowerer">lowerer</a>. A pleasant consequence is that the code that selects rows from a sequence works equally well on a list of files, a set of Parquet row groups or the chunks of a Vortex array.</p>
@@ -60,19 +60,21 @@ Price      [0 1 2 3][4 5 6 7]</code></pre>
     <p>A <code>Dict</code> stores one code per row, but its values occupy a separate array. If the code at row 5 is 1, the corresponding value is at position 1. A <code>List</code> uses two offsets to map a row to a range of elements. Both are <a href="domains.html">row transformations</a>. A nullable <code>Struct</code> keeps its children aligned but can hide a child value through its own validity bit.</p>
     <h3 id="statistics">The scope of an index</h3>
     <p>A Vortex zone map and a Parquet page index can both supply bounds over ranges of rows in a field. For the same bounds and coverage, ScanDAL derives the same <a href="plan.html#falsify-rules">proofs</a>. The formats can differ in where the ranges start and end, what statistics are available and what it costs to obtain them.</p>
-    <p>Removing an optional <code>Indexed</code> wrapper can change which ranges the scan reads, but it must preserve the query result. A deletion vector has a different contract. Removing it makes deleted rows visible again.</p>
+    <p><code>Plan::Indexed</code> independently attaches a <code>SecondaryIndex</code> such as a Bloom filter. The same child can have both wrappers or either one alone. Removing an optional source may change the reads but must preserve the answer.</p>
+    <p><code>Plan::WithFileMetadata</code> exposes answers already available for the retained rows. Only the data child executes. A whole-file sum can survive lowering only if the same physical rows remain in order and visibility permits it.</p>
+    <p><code>Plan::Selected</code> restricts the query’s candidates. <code>Plan::Deleted</code> enforces stored visibility. Both preserve original physical positions. Selecting fewer rows does not prove a predicate or count as a stored delete.</p>
   </section>
   <figure class="fig" id="fig-plan-tree" data-fig="2.1" data-h="344" data-h-sm="568" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Node kind">
       <div class="seg" role="radiogroup" aria-label="Highlight a node kind">
-        <button type="button" role="radio" aria-checked="true" data-value="Indexed">Indexed</button>
+        <button type="button" role="radio" aria-checked="true" data-value="Zoned">Zoned</button>
         <button type="button" role="radio" aria-checked="false" data-value="Dict">Dict</button>
         <button type="button" role="radio" aria-checked="false" data-value="Leaf">Leaf</button>
       </div>
     </div>
     <div class="fig-stage"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 2.1</span>Both layouts expose bounds for <code>quantity</code>. The Parquet layout also shows the row group statistics from the footer. Each index describes the rows of its child.</figcaption>
+    <figcaption><span class="fig-num">Figure 2.1</span>Both layouts expose bounds for <code>quantity</code>. The Parquet layout also shows the row group statistics from the footer. Each zone source describes the rows of its child.</figcaption>
   </figure>
 
   <section class="prose">
@@ -80,18 +82,12 @@ Price      [0 1 2 3][4 5 6 7]</code></pre>
     <h2 id="discovery">Lazy discovery</h2>
     <p>With two files, a <code>PartitionList</code> can hold a reference to each child. With a billion files, even 16 bytes per reference and its associated state take 16 GB before the first file opens. A <code>PartitionSource</code> can instead expose a directory and construct a child only when the scan requests it.</p>
     <p>A directly addressed directory can locate a child without visiting its predecessors. A linked directory may need to traverse every preceding page. Either representation can bound the number of descriptors in memory.</p>
-    <p>The simplified interface separates information already in the directory from operations that can require I/O.</p>
-    <pre><code>trait PartitionSource {
-    fn partition_count(&amp;self) -&gt; usize;
-    fn extent(&amp;self, i: usize) -&gt; Extent;
-    fn child(&amp;self, i: usize) -&gt; Access&lt;Layout&gt;;
-}
-enum Access&lt;T&gt; {
-    Resident(T),
-    Discover(Recipe),
-}</code></pre>
-    <p>It’s quite reasonable for <code>partition_count()</code> to return a billion while <code>extent(i)</code> returns <code>Unknown</code>. We know how many files the directory lists. We may have to open a file to find out how many rows it contains.</p>
-    <p><code>child(i)</code> returns either a description the caller can use immediately or a recipe naming the versioned object, required ranges and decode work. Returning the recipe gives the scheduler a choice about when to spend a request slot on discovery.</p>
+    <p><code>partition_count()</code> can return a billion even when the directory has no exact <code>row_index()</code>. Knowing how many files it lists tells us little about how many rows each contains. Even a zero estimate leaves discovery outstanding.</p>
+    <pre><code>let child = partitions.materialize(index, Some(&amp;demand))?;
+let decision = node.prune(&amp;demand);</code></pre>
+    <p>These synchronous operations receive only the local <code>LayoutDemand</code>. A child can itself be lazy. Only <code>PruneDecision::CannotMatch</code> rules it out at this boundary. Asynchronous discovery can request bytes and use executable predicates.</p>
+    <pre><code>let plan = node.expand(&amp;expansion, &amp;mut io).await?;</code></pre>
+    <p>The engine supplies a scoped <code>ExpansionRequest</code> and a separate <code>NodeIo</code>. Standalone callers that need one snapshot for several files can call <code>request.for_expansion(&amp;session)</code> once and reuse it.</p>
     <p>An unordered request for one row can open a bounded set of children and use the first match. For a complete aggregate the cursor keeps advancing until every child contributes or is ruled out. If the manifest has no country facts, even H’s footer may be necessary.</p>
 
     <h2 id="request">One layout, multiple queries</h2>

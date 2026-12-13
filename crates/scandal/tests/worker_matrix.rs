@@ -573,8 +573,8 @@ fn ordered_handoff(host: Host, mode: ScanOrder, local: bool) -> VortexResult<()>
     Ok(())
 }
 
-#[path = "worker_matrix/region_index.rs"]
-mod region_index;
+#[path = "worker_matrix/root_index.rs"]
+mod root_index;
 
 #[path = "worker_matrix/discovery.rs"]
 mod discovery;
@@ -634,7 +634,7 @@ impl ZoneSource for Unopened {
 }
 
 #[test]
-fn indexed_zero_estimate_still_discovers_rows_on_both_hosts() -> VortexResult<()> {
+fn zoned_zero_estimate_still_discovers_rows_on_both_hosts() -> VortexResult<()> {
     let plan = Arc::new(Plan::Zoned {
         data: Arc::new(Plan::Lazy(Arc::new(Unopened))),
         zones: Arc::new(Unopened),

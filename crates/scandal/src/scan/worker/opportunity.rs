@@ -48,7 +48,7 @@ impl ScanWorker {
         input: FilterInput<'_>,
     ) -> EvidenceCostInputs {
         let mut cost_inputs = EvidenceCostInputs {
-            policy: self.evidence_policy,
+            policy: self.registration.options.evidence_policy,
             cold_bytes: 0,
             profile: ObjectLatencyProfile::in_memory(),
             independent_work: false,
@@ -56,7 +56,7 @@ impl ScanWorker {
             probe_headroom_bytes: None,
             complete_input: false,
         };
-        if self.evidence_policy != EvidencePolicy::Adaptive {
+        if self.registration.options.evidence_policy != EvidencePolicy::Adaptive {
             return cost_inputs;
         }
         let mut requests = Vec::new();

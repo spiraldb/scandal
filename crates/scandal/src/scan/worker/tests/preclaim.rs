@@ -63,13 +63,13 @@ impl PartitionSource for UpdatingPartitions {
 
 /// Count full-vector proofs, falling through to the real stats evaluator.
 #[derive(Debug)]
-struct CountedIndex {
+struct CountedZones {
     stats: FixedI64ZoneSource,
     filter: Arc<EvolvingDynamicSource>,
     evaluations: AtomicUsize,
 }
 
-impl CountedIndex {
+impl CountedZones {
     fn new(filter: &Arc<EvolvingDynamicSource>, unknown: usize) -> Arc<Self> {
         let zones = KEYS
             .into_iter()
@@ -92,7 +92,7 @@ impl CountedIndex {
     }
 }
 
-impl ZoneSource for CountedIndex {
+impl ZoneSource for CountedZones {
     fn zone_bounds(&self) -> ZoneBounds {
         assert_eq!(self.filter.generation(), 0, "reloaded retained bounds");
         self.stats.zone_bounds()
@@ -141,10 +141,10 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
             ],
             update_at: 0,
         });
-        // Only the outer index can eliminate child 1 and only the inner
-        // index can eliminate child 3. Both are revisited for child 2.
-        let outer = CountedIndex::new(&source.filter, 3);
-        let inner = CountedIndex::new(&source.filter, 1);
+        // Only the outer zone source can eliminate child 1 and only the inner
+        // zone source can eliminate child 3. Both are revisited for child 2.
+        let outer = CountedZones::new(&source.filter, 3);
+        let inner = CountedZones::new(&source.filter, 1);
         let plan = Arc::new(Plan::Zoned {
             data: Arc::new(Plan::Zoned {
                 data: Plan::from_partition_source(source.clone()),
@@ -221,10 +221,10 @@ fn reverse_update_rechecks_physical_spans_before_opening_uneven_children() -> Vo
     });
     // The tail shares an unknown zone with child 2. Tightening there must
     // skip physical rows 4..8, even though delivery runs backwards.
-    let index = CountedIndex::new(&source.filter, 3);
+    let zones = CountedZones::new(&source.filter, 3);
     let plan = Arc::new(Plan::Zoned {
         data: Plan::from_partition_source(source.clone()),
-        zones: index.clone(),
+        zones: zones.clone(),
     });
     let predicate = DynamicExpression.try_new_bound_expr(
         DynamicExpressionOptions::new(source.filter.clone()),
@@ -247,7 +247,7 @@ fn reverse_update_rechecks_physical_spans_before_opening_uneven_children() -> Vo
     let (batches, stats) = collect_all_batches(&scan)?;
     assert_eq!(*source.opened.lock(), [3, 2, 0]);
     assert_eq!(stats.dynamic_zones_pruned, 1);
-    assert_eq!(index.evaluations.load(Ordering::Relaxed), 1);
+    assert_eq!(zones.evaluations.load(Ordering::Relaxed), 1);
     assert_eq!(scan.resource_snapshot().active_file_permits, 0);
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let mut ids = Vec::new();

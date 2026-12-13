@@ -5,11 +5,11 @@ use crate::scan::{InlineExecutor, PartitionRun, WorkerProgress};
 
 mod traversal;
 
-/// A directory knows the number of visits but no physical offsets.
+/// A directory knows the number of partitions but no physical offsets.
 #[derive(Debug)]
 struct Deferred {
     children: Vec<Arc<Plan>>,
-    visits: usize,
+    partition_count: usize,
     opened: AtomicUsize,
     files: bool,
 }
@@ -17,7 +17,7 @@ struct Deferred {
 impl Deferred {
     fn new(children: Vec<Arc<Plan>>, files: bool) -> Self {
         Self {
-            visits: children.len(),
+            partition_count: children.len(),
             children,
             opened: AtomicUsize::new(0),
             files,
@@ -27,7 +27,7 @@ impl Deferred {
 
 impl PartitionSource for Deferred {
     fn partition_count(&self) -> usize {
-        self.visits
+        self.partition_count
     }
 
     fn may_open_files(&self) -> bool {
@@ -166,7 +166,7 @@ fn limit_stops_virtual_directory_after_nested_lazy_discovery() -> VortexResult<(
         recorded_filters: Arc::default(),
     })));
     let source = Arc::new(Deferred {
-        visits: (1_usize << 32) + 1,
+        partition_count: (1_usize << 32) + 1,
         ..Deferred::new(vec![file], true)
     });
     let input = Plan::from_partition_source(source.clone());

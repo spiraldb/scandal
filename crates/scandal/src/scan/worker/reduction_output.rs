@@ -62,7 +62,7 @@ impl ScanWorker {
         cache: CacheWrite,
         accumulate: impl FnOnce(&mut AccumulatorSet, &mut ExecutionCtx) -> VortexResult<()>,
     ) -> VortexResult<Option<ArrayRef>> {
-        // Start the positional selectors empty for this region. Other
+        // Start the positional selectors empty for this subtree. Other
         // measures keep their running state even when a selector is present.
         if let ReductionOutput::Positioned(scratch) = &mut self.reduction {
             self.accumulators.swap_selectors(scratch);

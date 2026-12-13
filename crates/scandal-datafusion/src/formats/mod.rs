@@ -27,7 +27,7 @@ pub use iceberg::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocatio
 
 /// A file format this workspace implements, by name.
 ///
-/// Non-exhaustive because the ORC and DuckDB variants exist only with their cargo features.
+/// Cargo features gate the private stripe fixture and DuckDB variants.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ScandalFormat {
@@ -35,7 +35,7 @@ pub enum ScandalFormat {
     Vortex,
     /// Apache Parquet files.
     Parquet,
-    /// Single-stripe ORC files.
+    /// Private single-stripe `SCORC001` fixtures. Apache ORC files are unsupported.
     #[cfg(feature = "orc")]
     Orc,
     /// One table of each `.duckdb` (v1.5.2) database file, named by
@@ -200,7 +200,7 @@ pub enum ScandalPartition {
     Vortex(ScandalObjectEntry),
     /// An Apache Parquet file.
     Parquet(ScandalObjectEntry),
-    /// An ORC file.
+    /// A private `SCORC001` fixture.
     #[cfg(feature = "orc")]
     Orc(ScandalObjectEntry),
     /// A table of a `.duckdb` file.

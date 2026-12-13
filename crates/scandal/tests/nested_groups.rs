@@ -677,7 +677,7 @@ fn configurable_target_pending_opens_per_worker_overlaps_lazy_opens() -> VortexR
         let children: Vec<Arc<Plan>> = (0..4u64)
             .map(|i| {
                 let obj = sched.register(ObjectSpec::object_storage(
-                    format!("test://lazy-scout-{i}"),
+                    format!("test://lazy-open-{i}"),
                     Some(8192),
                 ));
                 Arc::new(Plan::Lazy(Arc::new(AsyncLazyFile {

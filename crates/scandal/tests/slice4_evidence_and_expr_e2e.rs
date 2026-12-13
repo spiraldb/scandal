@@ -1147,7 +1147,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
         Some(4_096),
     ));
     let obj_dv1 = sched1.register(ObjectSpec::new(
-        ObjectIdentity::named("mem://puffin_dv_scout"),
+        ObjectIdentity::named("mem://puffin_dv_subtree"),
         4_096,
         None,
         Some(4_096),

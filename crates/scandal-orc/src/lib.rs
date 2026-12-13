@@ -1,6 +1,8 @@
-//! ORC for scandal: [`OrcFormat`], the declarative [`scandal::format::FileFormat`] over single-stripe
-//! ORC files, and its building blocks (`OrcStripeLayout`, `OrcBlockCache`, `OrcRowIndexZoneSource`,
-//! `OrcGroup`).
+//! [`OrcFormat`] implements [`scandal::format::FileFormat`] for the private single-stripe
+//! `SCORC001` fixture. It cannot read Apache ORC files.
+//!
+//! Its building blocks are `OrcStripeLayout`, `OrcBlockCache`, `OrcRowIndexZoneSource` and
+//! `OrcGroup`.
 
 pub mod block_cache;
 pub mod footer;

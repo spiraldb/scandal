@@ -260,6 +260,7 @@ fn build_parquet_table_bytes() -> VortexResult<Bytes> {
 /// Opens `obj_id` (`file_bytes`) through `format` and plans every row for `needs` and `tuning`,
 /// serving its reads from memory.
 fn open_plan(
+    session: &VortexSession,
     format: &dyn FileFormat,
     scheduler: &Arc<IoScheduler>,
     obj_id: ObjectId,
@@ -272,12 +273,13 @@ fn open_plan(
     let spec = scheduler
         .object_spec(obj_id)
         .ok_or_else(|| vortex_err!("object {obj_id:?} is not registered"))?;
-    let (_, plan) = futures::executor::block_on(async {
+    let (_, plan, _) = futures::executor::block_on(async {
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let mut fut = Box::pin(async {
             let mut node_io = NodeIo::new(&scope, &mut io_sess);
             open_planned(
+                session,
                 format,
                 &spec,
                 |dtype| {
@@ -314,6 +316,7 @@ fn open_vortex_zoned_plan(
     indexed_cols: &[FieldId],
 ) -> VortexResult<Arc<Plan>> {
     open_plan(
+        session,
         &VortexFormat::new(session.clone()),
         scheduler,
         obj_id,
@@ -335,6 +338,7 @@ fn open_parquet_plan(
     file_bytes: &Bytes,
 ) -> VortexResult<Arc<Plan>> {
     open_plan(
+        pq_session,
         &ParquetFormat::new(pq_session.clone()).with_eager_page_indexes(true),
         scheduler,
         obj_id,

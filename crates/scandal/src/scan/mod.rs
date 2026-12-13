@@ -263,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn indexed_pruning_issues_zero_leaf_io_requests() {
+    fn zoned_pruning_issues_zero_leaf_io_requests() {
         #[derive(Debug)]
         struct BoundedZoneEvidence;
 
@@ -313,13 +313,13 @@ mod tests {
             rows: 100,
             dtype: i32_dtype.clone(),
         })));
-        let indexed = Arc::new(Plan::Zoned {
+        let zoned = Arc::new(Plan::Zoned {
             data: leaf,
             zones: Arc::new(BoundedZoneEvidence),
         });
         let filter = eq(root(), lit(999_i32)).bind(&i32_dtype).expect("bind");
         let request = ScanRequest::new(Some(filter), crate::plan::Emit::project_all(&i32_dtype));
-        let scan = Scan::open(indexed, request, ScanOrder::Unordered).expect("valid scan");
+        let scan = Scan::open(zoned, request, ScanOrder::Unordered).expect("valid scan");
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         loop {
@@ -938,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn indexed_wrapping_multi_child_concat_projects_chunked_dtype() {
+    fn zoned_wrapping_multi_child_concat_projects_chunked_dtype() {
         #[derive(Debug)]
         struct KeepAllZones {
             len: u64,

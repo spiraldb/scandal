@@ -539,7 +539,7 @@ mod tests {
             .unwrap()
         };
 
-        // A wide plan must respect DuckDB's worker limit even before the first subtree opens.
+        // A wide plan must respect DuckDB's worker limit even before discovery starts.
         {
             let limited = multi_scan(2);
             assert!(limited.initial_unit_hint > 2);
@@ -555,7 +555,7 @@ mod tests {
 
         let v3_scan = multi_scan(4);
         // Simulate DuckDB's `reader_try_initialize_scan` burst under the global lock before
-        // Thread 0 steps its root `Plan::Zoned` zone-map check (`unclaimed_work() == 1`).
+        // thread 0 checks the root zone map.
         let handles: Vec<_> = (0..4)
             .map(|idx| {
                 v3_scan.try_join_worker().unwrap_or_else(|| {

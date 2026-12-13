@@ -432,7 +432,7 @@ async fn open_vortex_probe_plan(
             target_morsel_rows: Some(BLOCK_ROWS),
             ..LayoutHints::default()
         };
-        let (_, plan) = open_full(&format, &spec, hints, &mut node_io).await?;
+        let (_, plan) = open_full(session, &format, &spec, hints, &mut node_io).await?;
         Ok(plan)
     };
     drive_io_future(fut, scheduler, driver).await
@@ -458,7 +458,8 @@ async fn open_parquet_probe_plan(
     let format = ParquetFormat::new(session.clone());
     let fut = async {
         let mut node_io = NodeIo::new(&scope, &mut io_sess);
-        let (_, plan) = open_planned(
+        let (_, plan, _) = open_planned(
+            session,
             &format,
             &spec,
             |dtype| {
@@ -720,7 +721,7 @@ async fn bench_full_scan_single_pass(
 
     let t0 = Instant::now();
     let keep_scope = scheduler.scope();
-    let plan = if is_vortex {
+    let (plan, request) = if is_vortex {
         let mut io_sess = keep_scope.session();
         let spec = registered_spec(&scheduler, obj_id)?;
         let format = VortexFormat::new(session.clone());
@@ -730,8 +731,9 @@ async fn bench_full_scan_single_pass(
                 target_morsel_rows: if is_cloud { None } else { Some(16_384) },
                 ..LayoutHints::default()
             };
-            let (_, plan) = open_full(&format, &spec, hints, &mut node_io).await?;
-            Ok(plan)
+            let (_, plan) = open_full(session, &format, &spec, hints, &mut node_io).await?;
+            let request = ScanRequest::project_columns(plan.dtype(), None, proj_mask)?;
+            Ok((plan, request))
         };
         drive_io_future(fut, &scheduler, driver.as_ref()).await?
     } else {
@@ -740,19 +742,19 @@ async fn bench_full_scan_single_pass(
         let format = ParquetFormat::new(session.clone());
         let fut = async {
             let mut node_io = NodeIo::new(&keep_scope, &mut io_sess);
-            let (_, plan) = open_planned(
+            let (_, plan, request) = open_planned(
+                session,
                 &format,
                 &spec,
-                |dtype| ScanRequest::project_columns(dtype, None, proj_mask.clone()),
+                |dtype| ScanRequest::project_columns(dtype, None, proj_mask),
                 &mut node_io,
             )
             .await?;
-            Ok(plan)
+            Ok((plan, request))
         };
         drive_io_future(fut, &scheduler, driver.as_ref()).await?
     };
 
-    let request = ScanRequest::project_columns(plan.dtype(), None, proj_mask)?;
     let scan = Arc::new(
         Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
             .with_session(session.clone())
@@ -827,7 +829,7 @@ async fn run_suite1_random_probe(
         "\n================================================================================================"
     );
     println!(
-        "SUITE 1: Probe::Random Streaming Zipf(1.15) + Cold Scan-Pollution Waves (10 Waves × 1,000 Rows)"
+        "SUITE 1: RandomProbe Streaming Zipf(1.15) + Cold Scan-Pollution Waves (10 Waves × 1,000 Rows)"
     );
     println!(
         "Dataset: 6,000,000-row lineitem_sf1_orderkey (733 × 8,192-row blocks; Cache = 6 MiB S3-FIFO + 2 MiB Pinned)"
@@ -1181,7 +1183,7 @@ async fn bench_sorted_probe_mode(
                             target_morsel_rows: Some(BLOCK_ROWS),
                             ..LayoutHints::default()
                         })
-                        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+                        .for_expansion(session);
                     let plan = node.expand(&request, &mut node_io).await?;
                     Ok((node.footer().clone(), plan))
                 },
@@ -1243,7 +1245,7 @@ async fn bench_sorted_probe_mode(
                                 }),
                                 ..LayoutRequirements::default()
                             })
-                            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+                            .for_expansion(session);
                     let plan = file.expand(&expansion, &mut node_io).await?;
                     Ok((plan, spans))
                 },
@@ -1415,7 +1417,7 @@ async fn run_suite3_sorted_include_vs_exclude(
         "\n================================================================================================"
     );
     println!(
-        "SUITE 3: Probe::Sorted MatchMode::Include (Semi-Join) vs MatchMode::Exclude (Anti-Join) — 6M Rows"
+        "SUITE 3: SortedProbe MatchMode::Include (Semi-Join) vs MatchMode::Exclude (Anti-Join) — 6M Rows"
     );
     println!(
         "Key: FieldId(0) l_orderkey | Projected Payload: [l_shipdate, l_discount] | up to 8 shards"

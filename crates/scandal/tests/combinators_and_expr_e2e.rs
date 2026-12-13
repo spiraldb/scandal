@@ -77,11 +77,8 @@ fn plan_struct(fields: Arc<dyn FieldTable>, row_count: u64) -> Arc<Plan> {
     Arc::new(Plan::Struct { row_count, fields })
 }
 
-fn plan_indexed(data: Arc<Plan>, evidence: Arc<dyn ZoneSource>) -> Arc<Plan> {
-    Arc::new(Plan::Zoned {
-        data,
-        zones: evidence,
-    })
+fn plan_zoned(data: Arc<Plan>, zones: Arc<dyn ZoneSource>) -> Arc<Plan> {
+    Arc::new(Plan::Zoned { data, zones })
 }
 
 fn plan_deleted(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> Arc<Plan> {
@@ -692,8 +689,8 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
             )],
         ],
     });
-    // Nesting order 1: `Indexed(Deleted(Struct))` — deletes local rows `{0, 7}` -> surviving File 1 rows `{1, 2, 6, 8}`.
-    let f1_plan = plan_indexed(
+    // Nesting order 1: `Zoned(Deleted(Struct))` — deletes local rows `{0, 7}` -> surviving File 1 rows `{1, 2, 6, 8}`.
+    let f1_plan = plan_zoned(
         plan_deleted(
             f1_struct,
             Arc::new(StaticDeleteMask(RowSet::from_indices(vec![0, 7]))),
@@ -774,9 +771,9 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
             )],
         ],
     });
-    // Nesting order 2: `Deleted(Indexed(Struct))` — deletes local rows `{1, 4}` -> surviving File 2 rows `{3, 5}`.
+    // Nesting order 2: `Deleted(Zoned(Struct))` — deletes local rows `{1, 4}` -> surviving File 2 rows `{3, 5}`.
     let f2_plan = plan_deleted(
-        plan_indexed(f2_struct, f2_zones),
+        plan_zoned(f2_struct, f2_zones),
         Arc::new(StaticDeleteMask(RowSet::from_indices(vec![1, 4]))),
     );
 
@@ -1002,7 +999,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         DictPushdownEligibility::Ineligible(IneligibleReason::MultiColumn)
     );
 
-    let m0 = plan_indexed(
+    let m0 = plan_zoned(
         plan_struct(m0_ft, 4),
         Arc::new(MultiZoneStatsSource {
             bounds: ZoneBounds::Fixed {
@@ -1051,7 +1048,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         obj_m1,
         128..192,
     );
-    let m1 = plan_indexed(
+    let m1 = plan_zoned(
         plan_struct(
             VecFieldTable::new(
                 &["receipt", "commit", "payload"],
@@ -1132,7 +1129,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         obj_m3,
         128..192,
     );
-    let m3 = plan_indexed(
+    let m3 = plan_zoned(
         plan_struct(
             VecFieldTable::new(
                 &["receipt", "commit", "payload"],

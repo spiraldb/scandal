@@ -30,7 +30,12 @@ impl ScanWorker {
                 ordinal_count,
                 peers,
                 self.scheduling.rtt_ns > 0
-                    && self.scheduling.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion,
+                    && self.scheduling.rtt_ns
+                        < self
+                            .registration
+                            .options
+                            .late_mat_gate
+                            .min_rtt_ns_for_fusion,
             )
         {
             return Err(SchedulingStopReason::FairShare);

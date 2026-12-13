@@ -90,7 +90,8 @@ keep          0   0   1   1   0   1   1   0</code></pre>
     <h2 id="dict">When the codes are unnecessary</h2>
     <p>With <code>quantity &gt; 30</code> no entry passes. A null code can’t pass either, so this block is finished without reading codes if the values are separately available. For <code>quantity IS NULL</code>, row 7 qualifies even though every dictionary entry is non-null. The planner needs code validity.</p>
     <p>The opposite shortcut also needs care. A dictionary containing 30 does not prove any selected row references it. Deleting row 3 reduces the live maximum to 20 without changing the dictionary.</p>
-    <p><code>Layout::Dict</code> can report that every entry has a reference. The planner checks which rows that promise covers before using it. A promise for the full dictionary’s original rows expires as soon as a selection can remove the last reference.</p>
+    <p><code>DictPushdownEligibility</code> identifies a top-level <code>FieldId</code> or a nested <code>FieldPath</code>. An eligible test must be safe on unreferenced values. When codes or ancestors can be null the test must also preserve nulls.</p>
+    <p><code>Plan::Dict</code> can report that every entry has a reference. The planner checks which rows that promise covers before using it. A promise for the full dictionary’s original rows expires as soon as a selection can remove the last reference.</p>
     <p>In Figure 5.2, <a class="term" data-term="compressed-domain" href="glossary.html#g-compressed-domain">encoded evaluation</a> tests eleven distinct discount rates. A range above 0.10 excludes every entry, so the code array stays unread.</p>
   </section>
 

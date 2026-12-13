@@ -1,8 +1,8 @@
 //! Zero-syscall `parquet::arrow::array_reader` (`ArrayReaderBuilder` / `RowGroups`) adapter for
 //! flat materialized Parquet column decoding.
 //!
-//! Backed by [`SparseChunkReader`], [`FastPageDecompressor`] (`ThreadCodecPool` + `PageBufferPool`),
-//! and [`DecompressedPageCache`], so `parquet-rs` `ArrayReader`s reuse 1 `ZSTD_DCtx` per worker
+//! Backed by [`SparseChunkReader`], `FastPageDecompressor` (`ThreadCodecPool` + `PageBufferPool`),
+//! and `DecompressedPageCache`, so `parquet-rs` `ArrayReader`s reuse 1 `ZSTD_DCtx` per worker
 //! thread, skip untouched pages without decompression (`supports_deferred_dictionary`), share
 //! RowGroup dictionary pages across intra-RowGroup page windows, and zero-copy convert Arrow
 //! `StringViewArray` / `BinaryViewArray` / `PrimitiveArray` / `Decimal*Array` / `BooleanArray` into
@@ -47,8 +47,8 @@ use super::decompress::{
     row_set_overlaps_range,
 };
 
-/// Single-column `PageReader` backed by [`SparseChunkReader`], [`FastPageDecompressor`]
-/// (`ThreadCodecPool` + `PageBufferPool`), and [`DecompressedPageCache`].
+/// Single-column `PageReader` backed by [`SparseChunkReader`], `FastPageDecompressor`
+/// (`ThreadCodecPool` + `PageBufferPool`), and `DecompressedPageCache`.
 ///
 /// Shared by both flat [`SingleColumnRowGroup`] and nested `shredded_pack::SparseRowGroup`.
 pub(crate) enum PooledColumnPageReader {

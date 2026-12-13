@@ -1,4 +1,4 @@
-//! Driver 4 (`RandomProbe`): Sans-IO random / streaming point-lookup driver over `Plan` (`_row_id` &
+//! `RandomProbe`: Sans-IO random / streaming point-lookup driver over `Plan` (`_row_id` &
 //! composite/scalar keys), backed by [`ProbeCache`] and tight `CoalesceConfig::point_probe()` I/O.
 
 mod chunks;
@@ -210,7 +210,7 @@ enum RandomProbePhase {
     },
 }
 
-/// Driver 4: Sans-IO random / streaming point-lookup driver (`_row_id` & composite/scalar keys).
+/// Sans-IO random / streaming point-lookup driver (`_row_id` & composite/scalar keys).
 #[derive(Debug)]
 pub struct RandomProbe {
     files: Vec<FileEntry>,

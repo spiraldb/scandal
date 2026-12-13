@@ -67,7 +67,7 @@ impl ScanWorker {
                     .registration
                     .peers()
                     .max(self.registration.scheduler.active_sessions()),
-            file_slots: self.target_pending_opens_per_worker,
+            file_slots: self.registration.options.target_pending_opens_per_worker,
         }
     }
 
@@ -101,7 +101,8 @@ impl ScanWorker {
                     let conjuncts = &self.planner.request.program().conjuncts;
                     self.stats.morsels_with_deferred_reads > 0
                         && self.stats.morsels_offered_fused_reads == 0
-                        && self.late_mat_gate.mode == LateMaterializationMode::Adaptive
+                        && self.registration.options.late_mat_gate.mode
+                            == LateMaterializationMode::Adaptive
                         && !conjuncts.is_empty()
                         && (0..conjuncts.len()).all(|idx| {
                             self.registration

@@ -190,13 +190,17 @@ impl ScanWorker {
                         .has_any_dynamic_conjunct()
                         .then(|| self.current_dyn_gens());
                     let acquisition = self.acquire_subtree_evidence(&subtree, &sources, demand)?;
-                    let evidence = SubtreeEvidence {
+                    let subtree_evidence = SubtreeEvidence {
                         zones: sources.zones,
                         generations,
                     };
                     match acquisition {
                         EvidencePoll::Ready(progress) => {
-                            if !self.apply_subtree_evidence(&mut subtree, &evidence, progress)? {
+                            if !self.apply_subtree_evidence(
+                                &mut subtree,
+                                &subtree_evidence,
+                                progress,
+                            )? {
                                 return Ok(());
                             }
                             if !self.ready_batches.is_empty() {
@@ -208,7 +212,7 @@ impl ScanWorker {
                             self.poll_pending_evidence_slot(
                                 PendingEvidence::Subtree {
                                     subtree,
-                                    evidence,
+                                    subtree_evidence,
                                     discovery_guard,
                                     task,
                                 },
@@ -246,7 +250,7 @@ impl ScanWorker {
         let range = subtree.subtree_context.row_placement.delivery_row_range();
         let whole = subtree.selection.is_none();
         if !pending_deletes && matches!(lazy.layout(), crate::plan::LazyLayout::Descriptor(_)) {
-            // A descriptor can reject the region before a required open.
+            // A descriptor can reject the subtree before a required open.
             // Speculation does not bind the subtree request or commit a proof.
             let speculative = whole
                 && ahead

@@ -1,6 +1,6 @@
 # ScanDAL Capabilities & Technical Reference
 
-Technical guide to every execution, I/O, pruning, pushdown, and format-integration capability in **ScanDAL** (**Scanning Data Access Layer**), linked from the [README feature matrices](../README.md#feature--completeness-matrices).
+Technical guide to every execution, I/O, pruning, pushdown, and format-integration capability in **ScanDAL** (**Scanning Data Access Layer**), linked from the [README feature matrices](../README.md#feature-coverage-in-this-harness).
 
 ---
 
@@ -9,25 +9,27 @@ The [executable host loops](../crates/scandal/tests/operators.rs) use `scandal::
 ## Execution, Scheduling & Memory
 
 ### Sans-IO Execution Core & Work-Stealing
-The scan core in [`crates/scandal`](../crates/scandal) is strictly **sans-IO**: it performs zero syscalls, spawns no background tasks, holds no blocking locks across waits, and does not force a Tokio or async runtime on the host engine. Every format lowers into a concrete `enum Plan` (no manual vtables). `N` host worker threads call `ScanWorker::step()` against a single shared `Scan` frontier, stealing morsels and lookahead work dynamically (`crates/scandal/src/scan/`).
+The scan core in [`crates/scandal`](../crates/scandal) is strictly **sans-IO**: it performs zero syscalls, spawns no background tasks, holds no blocking locks across waits, and does not force a Tokio or async runtime on the host engine. Every format lowers into a concrete `enum Plan` (no manual vtables). `N` host worker threads call `ScanWorker::step()` against a single shared `Scan` frontier, sharing pending subtrees and stealing ready work (`crates/scandal/src/scan/`).
 
 ### Bounded Memory Budgets & Host Pool Accounting
-Rather than unbounded prefetch queues that cause OOMs on wide scans or multi-tenant clusters, every in-flight I/O range and decoded segment is capped by an explicit byte budget (`SegmentBudget`, `crates/scandal/src/budget/`):
-- **Pioneer deadlock-freedom**: the oldest active frontier morsel is guaranteed forward progress even when the budget is saturated.
+`SegmentBudget` accounts for raw payloads by placement. Host payload bytes equal `active_bytes() + resident_bytes()` at a fixed instant. The device pool has `device_active_bytes()` and `device_resident_bytes()`. Concurrent samples can straddle a transition. Decoded arrays, executor scratch and transport overhead require separate accounting.
+- **Progress**. Ranked demand can get priority under pressure. An isolated required transfer may exceed soft capacity. A hard host reservation can still fail. Speculation must yield to demand.
 - **Host memory-pool accounting**: DataFusion can reserve scan memory in its `MemoryPool` (e.g. `FairSpillPool`) through `DataFusionMemoryAccountant` (`crates/scandal-datafusion/src/runtime.rs`); this is opt-in, via `DataFusionMemoryAccountant::build_runtime` and `ScandalTableConfig::with_runtime`. On DuckDB, `DuckDbAllocator` (`crates/scandal-duckdb/src/allocator.rs`) routes Vortex buffer allocations through DuckDB's C allocator (`duckdb_malloc`), not its buffer manager. The scan's `SegmentBudget` is its own, per query (`32 MiB` per DuckDB thread, at least `128 MiB`; `crates/scandal-duckdb/src/scan_v3.rs`), and is not tied to DuckDB's `memory_limit`.
 
 ### Shared ScanRuntime, S3-FIFO Block Cache & Detach-on-Retain
-`ScanRuntime` (`crates/scandal/src/runtime/mod.rs`) lets concurrent queries share a single `IoScheduler`, cross-query in-flight range deduplication, and an in-memory block cache (`S3FifoCache`, `crates/scandal/src/budget/s3_fifo.rs`):
+`ScanRuntime` (`crates/scandal-tokio/src/runtime/mod.rs`) lets concurrent queries share a single `IoScheduler`, cross-query in-flight range deduplication, and an in-memory block cache (`S3FifoCache`, `crates/scandal/src/budget/s3_fifo.rs`):
 - **S3-FIFO eviction** *(Yang et al., SOSP ’23 — 3 static FIFO queues: Small, Main, and Ghost — **not** AWS S3-specific)*: storage-agnostic and scan-resistant, so bulk sequential table scans do not evict hot footer, index, or point-lookup blocks.
 - **Pinned tier**: small metadata/footer/index blocks stay pinned in a dedicated sub-budget.
-- **Hosts**: DataFusion uses a shared runtime only when the host passes one (`ScandalTableConfig::with_runtime`). `scandal-duckdb` does not use `ScanRuntime`: each query gets its own `IoScheduler` and budget, and nothing but Vortex footers (the session's multi-file footer cache, `crates/scandal-duckdb/src/table_scan/vortex.rs`) is reused across queries.
-- **Detach-on-Retain**: when a small slice is cached out of a larger 16 MiB coalesced read buffer, ScanDAL detaches it into a right-sized allocation (`Buffer::detach()`) instead of keeping the entire 16 MiB parent buffer alive.
+- **Hosts**: DataFusion uses a shared runtime only when the host passes one (`ScandalTableConfig::with_runtime`). `scandal-duckdb` does not use `ScanRuntime`: each query gets its own `IoScheduler` and budget. The [table scan metadata cache](../crates/scandal-duckdb/src/table_scan/cache.rs) reuses local metadata across queries while file length and modification time match. Remote metadata lives only as long as the bound table.
+- **Detach-on-Retain**. A small view into a large read can be copied into separately funded storage. Any remaining alias of the original allocation keeps its charge, even after eviction.
 
-### Bidirectional Range Coalescing, Waste Guard & AIMD Concurrency
+### Bidirectional Range Coalescing, Waste Guard & Concurrency Limits
+Only a fetch subscribes to a response. A prefetch hint can initiate a speculative read. An announcement can join another read without initiating one. [Scope policy and transfer admission](DESIGN.md#consumer-and-transfer-lifetimes) govern dispatch and funding independently.
+
 `IoScheduler` (`crates/scandal/src/io/`) batches and coalesces byte-range reads before handing them to the host storage driver:
 - **Storage-aware presets** (`CoalesceConfig`): separate gap/max-size profiles for NVMe, object storage (`1 MiB` gap / `16 MiB` max), in-memory, and point probes.
 - **Narrow-projection waste guard**: refuses to bridge large gaps between sparse columns when doing so would waste excessive bandwidth (cutting TPC-H SF=10 Q18 Parquet S3 transfer by `5.93×`).
-- **Shared I/O pump & AIMD concurrency**: `SharedIoPump` runs on the host's Tokio runtime (local reads run inline on the polling thread) and recovers cleanly from mid-stream TCP resets (`82/82` injected resets recovered, `10.7×–16×` fewer retries than `parquet-rs`).
+- **Shared I/O pump and concurrency limits**: `SharedIoPump` uses a process-wide I/O pool by default or a long-lived multithreaded Tokio handle supplied by the host. Synchronous reads can run inline. The pump recovers from mid-stream TCP resets (`82/82` injected resets recovered, `10.7×–16×` fewer retries than `parquet-rs`).
 
 ### Host VFS & Object-Store Interop
 Because I/O execution sits behind the `HostIoDriver` trait (`crates/scandal/src/host/io_driver.rs`), each host brings its own storage stack, credentials, and VFS:
@@ -46,9 +48,9 @@ Because I/O execution sits behind the `HostIoDriver` trait (`crates/scandal/src/
 By default filter columns are fetched and evaluated before payload columns are requested. `LateMatCostGate` (`crates/scandal/src/kernel/late_mat.rs`) decides per morsel whether that second, dependent I/O wave pays off: it weighs the payload bytes the filter is expected to save (at the storage profile's bandwidth) against one more round trip, and fuses filter and payload reads into a single wave when the round trip costs more. It acts only when the object's latency profile has a round trip of at least `1 ms` (in practice object storage); on NVMe and in memory, filter-first is unchanged. When it defers the payload, it still fuses the remaining filter columns into the first wave if they pass the same cost test, so a `K`-conjunct morsel can finish in 2 round trips rather than `K + 1`. `ConjunctEwmaTable` (`crates/scandal/src/morsel/runner.rs`) tracks per-conjunct selectivity and decode cost via exponentially weighted moving averages, dynamically reordering filter evaluation most-selective / cheapest first per scan.
 
 ### 3VL Zone Pruning & Partial Satisfaction
-Before reading leaf data, ScanDAL evaluates predicates against zone/row-group statistics using three-valued logic (3VL) with exact vs. truncated stat tracking and full IEEE-754 floating-point semantics (`±0.0`, `NaN`, `±Inf`, `NULL`):
-- **Falsify**: drops zones provably containing zero matching rows before I/O.
-- **Partial satisfaction (`ConjunctSatisfaction::All`)**: proves when an interior zone is *wholly* inside a predicate range (e.g., 82 interior `l_shipdate` zones in TPC-H Q6) so that conjunct is eliminated for that zone — skipping both leaf I/O and CPU filter evaluation (`1.27×` NVMe speedup on interior-heavy scans).
+Scandal evaluates predicates against zone and row-group statistics using three-valued logic (3VL) with exact vs. truncated stat tracking and full IEEE-754 floating-point semantics (`±0.0`, `NaN`, `±Inf`, `NULL`):
+- **Falsify**: eliminates payload evaluation for zones proven to contain no matching rows. Acquiring evidence may itself require I/O, and a bounded filter read can already be in flight.
+- **Partial satisfaction (`ConjunctSatisfaction::All`)**: proves when an interior zone is *wholly* inside a predicate range (e.g., 82 interior `l_shipdate` zones in TPC-H Q6) so that the residual evaluator can omit that conjunct. The scan can skip an unissued read if nothing else needs the column (`1.27×` NVMe speedup on interior-heavy scans).
 
 ### OR Common-Conjunct Factoring
 The compiler (`crates/scandal/src/compile/`) normalizes complex boolean predicates before pruning:
@@ -63,19 +65,22 @@ The compiler (`crates/scandal/src/compile/`) normalizes complex boolean predicat
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/opt-probe-dynfilter-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/opt-probe-dynfilter-light.svg">
-  <img alt="ScanDAL join optimizer rules: Panel A shows SortedProbeRule replacing a semi/anti HashJoin full probe with SortedProbe(Include/Exclude) galloping over zone min/max (99.2% blocks skipped, 9.9× less NVMe I/O, 65× fewer S3 bytes); Panel B shows DynamicExpression broadcasting live min/max, InSet, and Bloom bounds into the active Scan frontier to prune remaining zones before I/O (4,194 Vortex zones and 664 Parquet row groups pruned on TPC-H SF=1 S3)." src="assets/opt-probe-dynfilter-light.svg" width="100%">
+  <img alt="ScanDAL join optimizer rules: Panel A shows SortedProbeJoinRule replacing a semi/anti HashJoin full probe with SortedProbe(Include/Exclude) galloping over zone min/max (99.2% blocks skipped, 9.9× less NVMe I/O, 65× fewer S3 bytes); Panel B shows DynamicExpression broadcasting live min/max, InSet, and Bloom bounds into the active Scan frontier to prune remaining zones before I/O (4,194 Vortex zones and 664 Parquet row groups pruned on TPC-H SF=1 S3)." src="assets/opt-probe-dynfilter-light.svg" width="100%">
 </picture>
 
 ### Dictionary-Values Filter Pushdown & Cross-Chunk Sharing
-`Plan::Dict` models dictionary-encoded columns explicitly (`values_plan` + `codes_plan` + `ShareId`):
-- Evaluates single-column predicates **once on the compact dictionary values** before touching codes.
+`Plan::Dict` models dictionary-encoded columns explicitly (`values` + `codes` + `ShareId`):
+- `DictPushdownEligibility<FieldId>` and `DictPushdownEligibility<FieldPath>` describe the same decision at different depths. A predicate must be safe even on unreferenced values and preserve null semantics for nullable codes and ancestors.
+- Evaluates eligible single-column predicates **once on the compact dictionary values** before touching codes.
 - If zero dictionary entries match, skips fetching and decoding the codes column entirely (**0-codes skip**).
 - Preserves stable `ShareId` / `Arc` identity across chunks so host engines (like DuckDB `ArrayExporter` / Arrow dictionary caches) avoid re-hashing identical dictionaries.
 
 ### Secondary Index & Bloom Filter Cost-Gated ROI Gate
-Fetching cold Bloom filters or secondary indexes on cloud storage can *hurt* latency if the index costs nearly as much to fetch as the data itself. The scan worker applies a two-part ROI gate before calling `EvidenceSource::eval_index` (`crates/scandal/src/scan/worker/evidence.rs`); a source reports its cost through `EvidenceSource::index_cost`. No format crate implements `eval_index` yet: the only producers are the Parquet SBBF and Vortex per-zone Bloom sources of the experimental `RuntimeBloomFilterPushdown` rule (`crates/scandal-datafusion/src/rules/runtime_bloom.rs`). Separately, `scandal-parquet` probes row-group Bloom filters at open time (`crates/scandal-parquet/src/bloom.rs`) before fetching page indexes. The gate:
-1. Skips fetching an index when `index_bytes > 20%` of the target leaf column bytes (`2.71×` faster on heavy cold indexes).
-2. On object storage, enforces a `1 MiB` expected savings floor, preventing `+48%` S3 GET amplification on tiny uncoalesced indexes.
+`Plan::Zoned` supplies statistics through `ZoneSource`. `Plan::Indexed` supplies predicate lookups through `SecondaryIndex`. A child can carry either, both or neither. The worker can evaluate the predicate directly when the optional lookup is unavailable or too costly.
+
+[ParquetZoneSource](../crates/scandal-parquet/src/stats.rs) implements both traits. Page bounds and row-group Bloom probes have separate contracts. A negative split-block Bloom test can exclude the group. A possible hit leaves the predicate to check. The provider avoids re-offering predicates already considered at open. DataFusion’s [Vortex Bloom sidecar](../crates/scandal-datafusion/src/rules/runtime_bloom/sidecar.rs) uses a `RootIndex` bound to verified physical ranges.
+
+A provider can implement `index_cost` and `eval_index`, or return a cost and a `PreparedIndex` from `prepare_index`. Scheduling weighs the offer against filter reads, outstanding work and the storage profile. Earlier experiments reported `2.71×` faster execution on heavy cold indexes with a 20% cost gate and avoided `+48%` GET amplification with a 1 MiB savings floor. These measurements describe those experiments.
 
 ---
 
@@ -89,16 +94,16 @@ Fetching cold Bloom filters or secondary indexes on cloud storage can *hurt* lat
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/opt-nested-unnest-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/opt-nested-unnest-light.svg">
-  <img alt="ScanDAL nested-data optimizer rules: Panel A shows NestedFieldProjectionRule pushing GetField(user, 'address', 'zip') into Plan::Struct and shredded Variant leaves (0 B sibling I/O, 27.8× less S3 MiB, 393 to 2 S3 GETs on a 38-leaf Variant); Panel B shows UNNEST pushdown (DataFusion VortexUnnestOptimizeRule and DuckDB unnest_pushdown) replacing UnnestExec over materialized ListArrays with Scan(Emit::Unnest) performing offsets-before-elements compaction and streaming flat vectors zero-copy." src="assets/opt-nested-unnest-light.svg" width="100%">
+  <img alt="ScanDAL nested-data optimizer rules: Panel A shows NestedFieldProjectionRule pushing GetField(user, 'address', 'zip') into Plan::Struct and shredded Variant leaves (0 B sibling I/O, 27.8× less S3 MiB, 393 to 2 S3 GETs on a 38-leaf Variant); Panel B shows UNNEST pushdown (DataFusion ScandalUnnestRule and DuckDB unnest_pushdown) replacing UnnestExec over materialized ListArrays with Scan(Emit::Unnest) performing offsets-before-elements compaction and streaming flat vectors zero-copy." src="assets/opt-nested-unnest-light.svg" width="100%">
 </picture>
 
 ### Narrowed LayoutDemand Pushdown & Two-Phase List Assembly
-`LayoutDemand` narrows filters, projections, and aggregates into nested or custom sub-layouts (`NestedNode`). For nested lists, two-phase assembly fetches and compacts the list offsets wave *before* fetching the elements wave so pruned parent rows never trigger element I/O.
+The planner passes a scoped `format::LayoutDemand` to synchronous pruning and optionally to partition materialization. Asynchronous expansion takes an `ExpansionRequest` and a separate `NodeIo`. Narrowing retains original predicate identities. A hint that can exclude a parent list cannot remove individual elements from a surviving list. Offsets map selected parent rows into the element domain before assembly.
 
 ### Zero-Copy Encoding-Preserving Export & Virtual row_idx
 - **DataFusion**: exports Vortex batches to Arrow `RecordBatch` zero-copy with `+0.7%–+4.6%` stream overhead.
 - **DuckDB**: exports Vortex `StructArray` batches directly into DuckDB `DataChunk`s via C++ `ArrayExporter` (`crates/scandal-duckdb/src/exporter/`), preserving `Dictionary`, `Constant`, `RunEnd`, `Sequence`, and zero-copy `StringView` encodings with **zero Arrow detour**.
-- **Virtual `row_idx`**: emits file-relative row IDs on demand without decoding unused payload columns, powering late-materialized Top-K and point probes.
+- **Virtual `row_idx`**: emits forward physical positions in the scan root plus `row_idx_offset`. Positions continue across files in the same root. The Vortex DataSource bridge binds partition-local positions. Position deletes use file-local coordinates.
 
 ### Zero-Eager-IO Lazy Open & O(K) Struct Pruning
 `Plan::Lazy` defers footer/metadata fetches until a file actually survives partition/manifest pruning and is visited by a worker (`ByteRead::Suffix` tail read):
@@ -119,19 +124,21 @@ For `ORDER BY col [ASC|DESC] LIMIT K`, the opt-in `TopKZoneOrderRule` (`crates/s
   <img alt="TopKZoneOrderRule before and after: before, TopKExec reads all zones from ScanExec in file order; after, SubtreeRanking sorts zones by descending max statistic, fills the top-K heap from the top zones, and feeds back a DynamicExpression (col >= kth_val) to prune remaining zones before I/O (95%+ zones pruned, 12.6× faster NVMe, 6.3× S3)." src="assets/opt-topk-zone-order-light.svg" width="100%">
 </picture>
 
-### Zero-IO Metadata & Compressed Aggregate Pushdown
+### Metadata & Compressed Aggregate Pushdown
+An aggregate can combine exact metadata for one measure with decoded values for another over the same rows. Evidence acquisition can require I/O. The [diagnostics](DESIGN.md#43-interpreting-live-diagnostics) distinguish pruned zones, whole nodes answered by metadata and live zones answered by metadata.
+
 `AggregatePushdownRule` (DataFusion, opt-in via `register_scandal_rules`; `crates/scandal-datafusion/src/agg_pushdown.rs`) and `aggregate_fn_pushdown` (DuckDB `read_vortex` in `scandal-duckdb`, only when `VORTEX_SCAN` selects `v3` or `v3+opt`; the `scandal_*` table functions have no aggregate pushdown) push `COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`, `SUM`, and `AVG`, over columns or expressions, directly into the scan:
-- Fully satisfied zones fold directly from exact metadata (`0` data GETs, `0.56 ms` ClickBench `Q0` on 10M-row S3).
+- Fully selected zones with sufficient proofs and compatible exact partials can avoid payload decoding (`0` data GETs, `0.56 ms` ClickBench `Q0` on 10M-row S3).
 - Partial zones aggregate over compressed buffers without full materialization (`4.5×` NVMe Parquet / `3.3×` NVMe Vortex, `66×` less S3 MiB).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/opt-aggregate-pushdown-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/opt-aggregate-pushdown-light.svg">
-  <img alt="AggregatePushdownRule before and after: before, HashAggregate pulls every decoded row from ScanExec; after, ScanAgg classifies each zone via 3VL statistics into falsified zones (skipped with 0 I/O and 0 CPU), fully satisfied zones (ConjunctSatisfaction::All folded directly from exact metadata with 0 data GETs), and fringe zones (compressed-domain partial aggregate), merging into the final result (66× less S3 MiB, 4.5× NVMe Parquet, 3.3× NVMe Vortex)." src="assets/opt-aggregate-pushdown-light.svg" width="100%">
+  <img alt="Without pushdown the aggregate reads every decoded row. ScandalAggExec skips falsified zones. For fully selected zones it folds a measure only with sufficient coverage and compatible exact metadata. It computes remaining contributions from data and merges the results." src="assets/opt-aggregate-pushdown-light.svg" width="100%">
 </picture>
 
 ### Compressed-Domain DISTINCT & Dictionary GROUP BY
-Constant zones fold to a single group in `0` I/O; dictionary-encoded columns compute `DISTINCT` from dictionary values alone (**0-codes distinct**) and build code-indexed partial group aggregates without decoding strings. In DataFusion the opt-in `AggregatePushdownRule` rewrites single-key `GROUP BY` and `SELECT DISTINCT` onto `ScandalGroupByExec` (`crates/scandal-datafusion/src/group_by_exec.rs`, `Emit::GroupBy`) for any format; it declines grouping sets, `DISTINCT`/ordered aggregates, `FILTER` clauses, deletes, dynamic filters and inexact pushed filters.
+Constant zones can yield a single group from metadata. When every dictionary entry is known to occur in the surviving input, dictionary-encoded columns can compute `DISTINCT` from dictionary values alone (**0-codes distinct**) and build code-indexed partial group aggregates without decoding strings. In DataFusion the opt-in `AggregatePushdownRule` rewrites single-key `GROUP BY` and `SELECT DISTINCT` onto `ScandalGroupByExec` (`crates/scandal-datafusion/src/group_by_exec.rs`, `Emit::GroupBy`) for any format; it declines grouping sets, `DISTINCT`/ordered aggregates, `FILTER` clauses, deletes, dynamic filters and inexact pushed filters.
 
 ### UNNEST Pushdown
 `Emit::Unnest` pushes list/array unnesting directly into scan workers — wired in DataFusion via the opt-in `ScandalUnnestRule` → `ScandalUnnestExec` (`crates/scandal-datafusion/src/unnest/`, any format) and in DuckDB via `unnest_pushdown.cpp` (`crates/scandal-duckdb/cpp/unnest_pushdown.cpp`) on `read_vortex` with `VORTEX_SCAN=v3+opt` only. See Panel B of the diagram under [Arbitrary-Depth FieldMask, Dremel Levels & Shredded Variant Pruning](#arbitrary-depth-fieldmask-dremel-levels--shredded-variant-pruning).
@@ -150,11 +157,13 @@ Formats expose exact row counts, column byte sizes, and min/max/null statistics 
 
 ### Schema Evolution, Default Columns & Distributed Splits
 - **`RemapFieldTable`** (`crates/scandal/src/plan/combinators.rs`): maps physical columns by field ID, handles renames and reordering, and synthesizes constant null/default values for newly added columns with zero I/O. Only core tests exercise it today; no format or host wires it in yet.
-- **`Splitter`** (`crates/scandal/src/split/`, `Scan::splitter`): deterministically partitions skewed multi-format tables into balanced remote work splits with **`0` remote footer GETs**. Its one host today is the C ABI (`scandal_table_split` in `scandal-ffi`), whose splits are scanned with `scandal_scan_open_split`.
+- **`Splitter`** (`scandal::split`). With `ExpansionDepth::MinimalHierarchy`, balanced file splits can require **`0` remote footer GETs**. Deeper discovery may read metadata. The C ABI exposes `scandal_table_split` and `scandal_scan_open_split`.
 
 ---
 
 ## Specialized Access Patterns
+
+The [driving protocol](DESIGN.md#23-driving-the-operators) covers input, cancellation and output for each operation.
 
 ### RandomProbe (Point Lookups and Vector Hydration)
 `crates/scandal/src/probe/random/` executes batched random row-ID and composite-key point lookups directly into compressed blocks/pages (used for vector hydration, Top-K late payload fetch, and key-value serving). Hosts: the C ABI in `crates/scandal-ffi` (`scandal_probe_open`), and in DataFusion the experimental `TopKLateMaterializeProbeRule`, which reads only sort, filter and row-address columns for `ORDER BY … LIMIT k` and then probes the payload for the `k` winners (installed only by `register_scandal_new_rules`, tests only):
@@ -166,6 +175,6 @@ Formats expose exact row counts, column byte sizes, and min/max/null statistics 
 - **`Include` (semi-join)** and **`Exclude` (anti-join)** gallop across zone maps without decoding skipped blocks (`99.2%` of blocks skipped at `0.01%` key selectivity; `19.0×` faster NVMe / `65.0×` fewer S3 bytes on 6M-row Vortex). See Panel A of the diagram under [Fused Native Dynamic Runtime Filters](#fused-native-dynamic-runtime-filters).
 
 ### Merge (Zero-Recompression K-Way LSM Compaction)
-`crates/scandal/src/merge/` runs a k-way loser-tree merge (`DuplicateKeyPolicy::KeepAll`, `LastWriteWins`, or `Combine` with `SumNumeric` / `LatestNonNull` folding) over sorted runs. Keys are primitive numbers, strings, byte strings, or composite multi-column `RowKey`s row-encoded with `vortex-row` (`crates/scandal/src/kernel/row_key.rs`). No query-engine host calls `Merge` yet; it is driven from Rust (tests and `scandal-bench`):
+`crates/scandal/src/merge/` runs a k-way loser-tree merge (`DuplicateKeyPolicy::KeepAll`, `LastWriteWins`, or `Combine` with `SumNumeric` / `LatestNonNull` folding) over sorted runs. Keys are primitive numbers, strings, byte strings, or composite multi-column `RowKey`s row-encoded with `vortex-row` (`crates/scandal/src/kernel/row_key.rs`). The Vortex passthrough writer verifies the source, schema and projection before copying `source_row_range` in original physical coordinates.
 - Automatically detects non-overlapping key zones and emits them as **`PassthroughZone`s** — copying compressed segments byte-for-byte into the output file with zero decode and zero re-compression (`3.21×–4.08×` faster, `746.3 MiB/s`).
 - Works even across **heterogeneous formats** (e.g., 4-way `.duckdb` + `.vortex` compaction in a single `Merge` stream).

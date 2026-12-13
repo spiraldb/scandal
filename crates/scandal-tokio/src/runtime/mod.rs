@@ -1,5 +1,6 @@
 //! Process-wide shareable [`ScanRuntime`] coordinating [`SegmentBudget`], [`IoScheduler`],
-//! [`S3FifoCache`], and multi-table [`RuntimeIoRouter`] / [`SharedIoPump`] across concurrent scans.
+//! [`S3FifoCache`](scandal::budget::S3FifoCache), and multi-table
+//! [`RuntimeIoRouter`] / [`SharedIoPump`] across concurrent scans.
 
 mod block_cache;
 mod blocks;
@@ -55,7 +56,7 @@ pub const DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES: usize = 256 * 1024;
 /// RAII activity guard keeping [`ScanRuntime`]'s shared [`SharedIoPump`] active across
 /// concurrent metadata/footer inspections while sibling scan partitions start and finish.
 pub struct RuntimePumpGuard {
-    _lease: PumpActivityGuard,
+    _activity: PumpActivityGuard,
 }
 
 impl fmt::Debug for RuntimePumpGuard {
@@ -177,7 +178,7 @@ impl Drop for ObjectLease {
 }
 
 /// Process-wide shareable `scandal` runtime coordinating a single [`SegmentBudget`], [`IoScheduler`],
-/// optional [`S3FifoCache`] page & block caches, and [`SharedIoPump`] across multiple concurrent `Scan`s.
+/// an optional [`RuntimeBlockCache`], and [`SharedIoPump`] across concurrent scans.
 pub struct ScanRuntime {
     budget: Arc<SegmentBudget>,
     scheduler: Arc<IoScheduler>,
@@ -239,7 +240,7 @@ impl ScanRuntime {
         &self.scheduler
     }
 
-    /// Optional native block-aligned [`S3FifoCache`] serving [`RuntimeIoRouter`] reads.
+    /// Optional native block-aligned [`RuntimeBlockCache`] serving [`RuntimeIoRouter`] reads.
     #[must_use]
     pub const fn block_cache(&self) -> Option<&Arc<RuntimeBlockCache>> {
         self.block_cache.as_ref()
@@ -251,20 +252,20 @@ impl ScanRuntime {
         self.block_size_bytes
     }
 
-    /// Total block-level cache hits observed by [`RuntimeIoRouter`]'s native [`S3FifoCache`].
+    /// Total block-level cache hits observed by [`RuntimeIoRouter`]'s [`RuntimeBlockCache`].
     #[must_use]
     pub fn block_cache_hits(&self) -> u64 {
         self.block_cache.as_ref().map_or(0, |bc| bc.stats().hits)
     }
 
-    /// Total block-level cache misses observed by [`RuntimeIoRouter`]'s native [`S3FifoCache`].
+    /// Total block-level cache misses observed by [`RuntimeIoRouter`]'s [`RuntimeBlockCache`].
     #[must_use]
     pub fn block_cache_misses(&self) -> u64 {
         self.block_cache.as_ref().map_or(0, |bc| bc.stats().misses)
     }
 
     /// Total resident bytes (`pinned + small + main`) currently held in [`RuntimeIoRouter`]'s
-    /// native [`S3FifoCache`] (and accounted in [`HostMemoryAccountant`](crate::budget::HostMemoryAccountant)).
+    /// [`RuntimeBlockCache`] and charged to the [`HostMemoryAccountant`](scandal::budget::HostMemoryAccountant).
     #[must_use]
     pub fn block_cache_resident_bytes(&self) -> usize {
         self.block_cache
@@ -308,7 +309,7 @@ impl ScanRuntime {
     #[must_use]
     pub fn acquire_io_guard(&self) -> RuntimePumpGuard {
         RuntimePumpGuard {
-            _lease: self.pump.acquire_activity(),
+            _activity: self.pump.acquire_activity(),
         }
     }
 

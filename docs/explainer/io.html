@@ -41,6 +41,7 @@ One        [0,--------------------------------29)</code></pre>
   </section>
   <section class="prose">
     <h2 id="intents">Prefetching</h2>
+    <p>A caller requests a response with <code>IoIntent::Fetch</code> and a <code>FetchPriority</code>. It expresses an optional interest with <code>IoIntent::Hint</code> and a <code>ReadHint</code>. A scope can restrict a fetch to joining an existing read. Dispatch ranks pioneer work first, then ordinary demand, then speculation. The scheduler accounts for logical requests separately from in-flight physical transfers.</p>
     <p>A filter needs bytes [0, 16). The projected field occupies [32, 64), but the positions to read depend on the filter. If only [40, 56) survives, two successive reads transfer 32 bytes.</p>
     <p id="prefetch-gate">An <a class="term" data-term="io-intent" href="glossary.html#g-io-intent">I/O intent</a> distinguishes a fetch, which receives a response, from two kinds of hint. A speculative scope can lower a fetch’s priority while preserving its response. A worker can <a class="term" data-term="announce" href="glossary.html#g-announce">announce</a> the projected range [32, 64) so a nearby read can absorb it. Announcement alone starts nothing. A prefetch can start a separate speculative read if capacity permits. If the scheduler bridges the gap and reads [0, 64) up front, it spends 32 extra bytes to avoid a dependent wait.</p>
 

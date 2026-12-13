@@ -23,7 +23,7 @@
 
     <h2 id="ledger">Allocations and reservations</h2>
     <p>For delivery in file order, the first missing batch is the <strong>ordered head</strong>. In this example it still needs decoding. Later batches occupy 24 MiB, and the consumer cannot release them until that first batch arrives.</p>
-    <p>A <a class="term" data-term="grant" href="glossary.html#g-grant">grant</a> is a capacity limit shared by every worker and descendant of one run. It covers physical allocations still owned by the scan and capacity promised to operations that can finish without further permission. The rows below represent separate charges.</p>
+    <p>A <a class="term" data-term="grant" href="glossary.html#g-grant">grant</a> is a capacity limit shared by every worker and descendant of one run. It covers physical allocations still owned by the scan and capacity promised to operations that can finish without further permission. This illustrative host ledger includes scratch, decoded output and metadata in addition to compressed inputs. The rows below represent separate charges.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
         <thead><tr><th>Charge</th><th>MiB</th><th>What releases it</th></tr></thead>
@@ -42,12 +42,13 @@
     <p>Even completing every outstanding read doesn’t help. A completion turns a reservation into a buffer of the same size, leaving exactly as much space for the decoder as we had before.</p>
 
     <h3 id="reserve">Space for progress</h3>
-    <p>ScanDAL can prevent this cycle by limiting transfer reservations to 48 MiB and reserving the remaining 16 MiB for the head’s decoder. The output already has space in the 48 MiB of arrays. When the decoder finishes, it releases the scratch and the last reference to the 80 MiB input. The charge falls to 256 − 16 − 80 = 160 MiB.</p>
+    <p>The host can prevent this cycle by limiting transfer reservations to 48 MiB and reserving the remaining 16 MiB for the head’s decoder. The output already has space in the 48 MiB of arrays. When the decoder finishes, it releases the scratch and the last reference to the 80 MiB input. The charge falls to 256 − 16 − 80 = 160 MiB.</p>
     <p>If the decoder must also allocate an 8 MiB result before releasing its input, the reserve rises to <strong>24 MiB</strong>. The scheduler needs to cover the peak additional space up to the first release. Reserving just the scratch in that case lets the worker start but leaves it unable to finish.</p>
 
     <h2 id="budget">Shared buffers</h2>
     <p>An eight-byte slice of a one-MiB buffer keeps the entire allocation alive. Taking another 4 KiB slice costs us a reference but no more buffer space. Once only the eight-byte slice remains, a small copy can free nearly a MiB. We do, of course, have to find eight bytes for the copy first.</p>
-    <p>A zero-copy batch can outlive its run. If the receiving operator accepts ownership, the charge moves to its account. Otherwise the run remains responsible until the operator releases the batch. The same rule applies when a cache retains a buffer after the worker finishes.</p>
+    <p>The core’s <code>SegmentBudget</code> counts raw payload bytes. At one instant the host total is <code>active_bytes() + resident_bytes()</code>. The two calls can sample different instants. Device bytes use a separate pool. Ordered output, scratch and private driver memory require their own accounting.</p>
+    <p>A zero-copy batch can keep resident backing bytes charged after its run ends or its cache entry disappears. Adding <code>reclaimable_host_bytes</code> would double count shared storage. Only the last alias releases the charge.</p>
 
     <h3 id="buffer">The cost of retaining a slice</h3>
     <p>The <a href="trace.html#join">customer join</a> reads a 32-byte key vector and the preceding 88 bytes of file P. Both fit under a 128-byte input limit. A single physical read of [0, 120) changes how much memory the worker can release while it still needs the keys.</p>
