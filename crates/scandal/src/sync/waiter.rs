@@ -21,6 +21,8 @@ use std::pin::Pin;
 use std::sync::PoisonError;
 use std::task::{Context, Poll, Waker};
 
+use super::Callbacks;
+
 struct WakerSlot {
     generation: u64,
     waker: Option<Waker>,
@@ -213,8 +215,9 @@ impl WaitQueue {
             self.inner.waiters_len.store(0, Ordering::Release);
             guard.drain_all()
         };
+        let _callbacks = Callbacks::enter();
         for waker in drained {
-            waker.wake();
+            let _ = Callbacks::invoke(|| waker.wake());
         }
         next_epoch
     }
@@ -237,7 +240,8 @@ impl WaitQueue {
             popped
         };
         if let Some(waker) = one {
-            waker.wake();
+            let _callbacks = Callbacks::enter();
+            let _ = Callbacks::invoke(|| waker.wake());
         }
         next_epoch
     }

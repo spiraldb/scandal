@@ -149,8 +149,8 @@ impl Drop for Acknowledging<'_> {
             .0
             .fetch_sub(1, Ordering::AcqRel);
         let owner = self.slots.release(self.scheduler);
-        drop(self.charge.permit.take());
         self.scheduler.wake_after_release(owner, self.live);
+        drop(self.charge.permit.take());
     }
 }
 

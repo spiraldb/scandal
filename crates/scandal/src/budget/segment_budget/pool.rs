@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use vortex_error::vortex_err;
 
-use crate::sync::WaitQueue;
+use crate::sync::{Callbacks, WaitQueue};
 
 use super::{Denied, HostMemoryAccountant};
 
@@ -168,11 +168,12 @@ impl Pool {
         drop(balance);
         let exact = bytes - credit;
         let rounded = exact + (self.rounded(next) - next);
-        let growth = match host.try_grow(rounded) {
+        let growth = Callbacks::invoke(|| match host.try_grow(rounded) {
             Ok(()) => Ok(rounded),
             Err(_) if rounded > exact => host.try_grow(exact).map(|()| exact),
             Err(error) => Err(error),
-        };
+        })
+        .unwrap_or_else(|| Err(vortex_err!("host memory accountant panicked")));
 
         // Capacity or pioneer eligibility may have changed during try_grow.
         // Return any surplus, including credit restored on rejection.
@@ -223,7 +224,7 @@ impl Pool {
         let surplus = self.trim(&mut balance.spare);
         if surplus > 0 {
             drop(balance);
-            host.shrink(surplus);
+            let _ = Callbacks::invoke(|| host.shrink(surplus));
             balance = self.balance.lock();
             // A rolled-back grant also frees host capacity. Publish it
             // before waking even if other callbacks are still in flight.
@@ -276,6 +277,7 @@ impl Pool {
         accountant: Option<&dyn HostMemoryAccountant>,
     ) {
         if let Some(host) = accountant {
+            let _callbacks = Callbacks::enter();
             let mut balance = self.balance.lock();
             if cached {
                 self.cached.fetch_sub(bytes, Ordering::Release);
@@ -286,7 +288,7 @@ impl Pool {
             if surplus > 0 {
                 balance.callbacks += 1;
                 drop(balance);
-                host.shrink(surplus);
+                let _ = Callbacks::invoke(|| host.shrink(surplus));
                 // The caller always wakes the queue on release.
                 balance = self.balance.lock();
                 let _ = balance.finish();

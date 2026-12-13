@@ -1,5 +1,6 @@
 //! Physical read completion (`IoScheduler::complete`), Detach-on-Retain slicing, and scope cleanup.
 
+use crate::sync::Callbacks;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -130,6 +131,7 @@ impl IoScheduler {
 
         // Keep `has_pending_io()` true across slicing + completion delivery so no concurrent
         // worker observes `in_flight_reads == 0` before its batch/inbox waiter has been woken.
+        let _callbacks = Callbacks::enter();
         let _activity = self.activity();
 
         let Some(shard) = self.shard(object_id) else {
@@ -139,7 +141,8 @@ impl IoScheduler {
 
         let stripe = &shard.sub_shards[sub_idx];
         let len = result.as_ref().map_or(0, |read| read.bytes.len());
-        let (group, interest, conflict, short_suffix) = {
+        let device_result = result.as_ref().ok().map(|read| read.bytes.is_on_device());
+        let (group, interest, conflict, short_suffix, mismatch) = {
             let mut demand = stripe.demand.lock();
             let Some(group) = demand.in_flight.remove(&read_seq) else {
                 if demand.retired {
@@ -148,9 +151,11 @@ impl IoScheduler {
                 }
                 return;
             };
+            let mismatch = device_result == Some(group.placement.is_host());
             let conflict = result
                 .as_ref()
                 .ok()
+                .filter(|_| !mismatch)
                 .and_then(|r| r.object_len)
                 .is_some_and(|len| !shard.accept_length(len));
             let extent = shard.object_len();
@@ -161,7 +166,8 @@ impl IoScheduler {
             let interest = result.as_ref().ok().and_then(|_| {
                 // A short range can fail a required member. No cache transaction
                 // may refund the grant before settlement of such failures.
-                if conflict
+                if mismatch
+                    || conflict
                     || short_suffix
                     || (matches!(group.physical_read, ByteRead::Range { .. })
                         && len < group.physical_read.len())
@@ -178,16 +184,13 @@ impl IoScheduler {
                 // identity even if a sibling publishes a length concurrently.
                 Interest::snapshot(&group, &demand, len, extent)
             });
-            (group, interest, conflict, short_suffix)
+            (group, interest, conflict, short_suffix, mismatch)
         };
         let mut ack = group.reservation.acknowledge(self, Some(&shard));
         let mut result = result.and_then(|read| {
-            if !group.placement.is_host()
-                && !read.bytes.is_on_device()
-                && self.budget().is_some_and(|b| b.accountant().is_some())
-            {
+            if mismatch && self.budget().is_some_and(|b| b.accountant().is_some()) {
                 Err(Arc::new(vortex_err!(
-                    "device read returned host memory without a host grant"
+                    "host returned a buffer on the wrong memory placement"
                 )))
             } else if len > group.physical_read.len() {
                 Err(Arc::new(vortex_err!(
@@ -383,10 +386,13 @@ impl IoScheduler {
         let Some(host) = parent.as_host_opt() else {
             return Ok(parent.slice(range));
         };
-        let Some(budget) = self
-            .budget()
-            .filter(|b| b.reserves_host_io() && !range.is_empty())
-        else {
+        if range.is_empty() {
+            return Ok(BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                [],
+                alignment,
+            )));
+        }
+        let Some(budget) = self.budget().filter(|b| b.reserves_host_io()) else {
             return Ok(BufferHandle::new_host(DetachPolicy::slice_host(
                 host, range, alignment, retain,
             )));
@@ -395,7 +401,10 @@ impl IoScheduler {
         let grant = if host.alignment() < alignment || !alignment.is_ptr_aligned(bytes.as_ptr()) {
             self.with_reclaim(bytes.len(), || budget.reserve_copy(bytes.len()).map(Some))
                 .map_err(Arc::new)?
-        } else if retain && DetachPolicy::should_detach(bytes.len(), host.len()) {
+        } else if retain
+            && budget.accountant().is_none()
+            && DetachPolicy::should_detach(bytes.len(), host.len())
+        {
             budget.try_reserve_cached_external(bytes.len())
         } else {
             None

@@ -119,6 +119,9 @@ impl Interest {
         for (index, alignment) in self.slices {
             let (read, placement) = members[index];
             let len = read.len().min(parent.len());
+            if len == 0 {
+                continue;
+            }
             // A device slice keeps its parent alive and cannot be copied by
             // the sans-IO core. Decline partial retention in that case.
             if parent.is_on_device() && len < parent.len() {

@@ -67,6 +67,10 @@ impl<S: Deref<Target = IoScheduler>> ReadAck<S> {
         &self.scheduler
     }
 
+    pub(crate) fn into_raw(mut self) {
+        self.id = None;
+    }
+
     /// Deliver exactly one result to the original scheduler and physical ID.
     pub fn complete(mut self, result: SharedVortexResult<ReadResult>) {
         // A wake may reenter the scheduler or unwind.

@@ -6,7 +6,8 @@ use vortex_error::VortexError;
 
 use crate::budget::segment_budget::Transfer;
 use crate::budget::{SegmentBudget, SegmentPermit};
-use crate::io::read_batch::RequiredBy;
+use crate::io::IoRequestId;
+use crate::io::read_batch::{BatchSink, BatchSlotId, RequiredBy};
 use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::{
     ByteRead, CoalesceConfig, MemoryPlacement, PhysicalRead, PhysicalReadId, Priority,
@@ -16,6 +17,25 @@ use super::super::demand::{Demand, DemandKey, EntryState, InFlightGroup};
 use super::super::reservation::{ReadCharge, ReadReservation};
 use super::super::seeds::{Pass, Ticket};
 use super::super::{IoScheduler, ObjectShard};
+
+/// A refusal belongs to the requesting subscriber. Physical errors,
+/// in contrast, belong to everyone who joined the issued transfer.
+pub(super) enum Sponsor {
+    Inbox(SessionId, IoRequestId),
+    Batch(BatchSink, BatchSlotId, RequiredBy),
+}
+
+impl Sponsor {
+    pub fn same_pull(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Inbox(a, x), Self::Inbox(b, y)) => a == b && x == y,
+            (Self::Batch(a, x, l), Self::Batch(b, y, r)) => {
+                a.ptr_addr() == b.ptr_addr() && x == y && l.same_pull(r)
+            }
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Seed {
@@ -123,7 +143,18 @@ impl ReadOffer {
                     }
                     c
                 });
-                demand.plan_coalesced_range(placement, offset, len, alignment, config, session)
+                let (physical, members) =
+                    demand.plan_coalesced_range(placement, offset, len, alignment, config, session);
+                if placement.is_host()
+                    && scheduler.budget().is_some_and(|b| b.accountant().is_some())
+                    && members
+                        .iter()
+                        .any(|(r, _)| !physical.preserves_alignment(*r))
+                {
+                    (read.with_alignment(alignment), vec![members[0]])
+                } else {
+                    (physical, members)
+                }
             }
         };
         // A prefetch joining a required range costs nothing extra. If a
@@ -146,15 +177,22 @@ impl ReadOffer {
         })
     }
 
-    pub fn required_by(&self, demand: &Demand) -> Option<RequiredBy> {
+    pub fn required_by(&self, demand: &Demand) -> Option<(usize, Sponsor)> {
         demand
             .entries
             .get(&self.seed.key)?
             .fetches
             .iter()
-            .find_map(|f| match &f.sink {
-                CompletionSink::Inbox(..) => Some(RequiredBy::Direct),
-                CompletionSink::Batch { batch, .. } => batch.required_by(),
+            .enumerate()
+            .filter(|(_, f)| matches!(f.priority, Some(Priority::Pioneer | Priority::Demand)))
+            .find_map(|(index, f)| {
+                let sponsor = match &f.sink {
+                    CompletionSink::Inbox(_, id) => Sponsor::Inbox(f.session_id, *id),
+                    CompletionSink::Batch { batch, slot } => {
+                        Sponsor::Batch(batch.clone(), *slot, batch.required_by()?)
+                    }
+                };
+                Some((index, sponsor))
             })
     }
 

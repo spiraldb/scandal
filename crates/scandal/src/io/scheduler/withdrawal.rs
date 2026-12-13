@@ -27,7 +27,7 @@ impl DemandEntry {
 
     /// Existing-only waiters can use a transfer already sent to the host,
     /// but a queued read needs at least one surviving sponsor.
-    fn reject_unfunded(&mut self, withdrawn: &mut Vec<FetchWaiter>) {
+    pub(super) fn reject_unfunded(&mut self, withdrawn: &mut Vec<FetchWaiter>) {
         if matches!(self.state, EntryState::Wanted { .. })
             && !self.fetches.is_empty()
             && self.live_priority().is_none()

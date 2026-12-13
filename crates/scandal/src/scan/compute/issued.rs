@@ -15,16 +15,20 @@ use crate::scan::driver::Work;
 // Keep this private. Workers can be retired and their host IDs reused.
 struct Origin {
     run: Weak<Work>,
-    // Only issued work carrying host input can release a grant. One
-    // outstanding consumer is sufficient until the host returns its last
-    // task. Retirement revokes this right even if a host keeps a ticket.
-    turn: Mutex<Option<ConsumerTurn>>,
+    // Only externally issued tasks carrying host input keep this turn
+    // alive. The origin can revoke it on retirement or lost work.
+    input: Mutex<Weak<Offloaded>>,
 }
+
+pub(in crate::scan) struct Offloaded(Mutex<Option<ConsumerTurn>>);
 
 impl Origin {
     fn end_turn(&self) {
-        let turn = self.turn.lock().take();
-        drop(turn);
+        let input = self.input.lock().upgrade();
+        if let Some(input) = input {
+            let turn = input.0.lock().take();
+            drop(turn);
+        }
     }
     fn abandon(&self) {
         self.end_turn();
@@ -40,7 +44,7 @@ impl Issuer {
     pub(in crate::scan) fn new(run: &Arc<Work>) -> Self {
         Self(Arc::new(Origin {
             run: Arc::downgrade(run),
-            turn: Mutex::new(None),
+            input: Mutex::default(),
         }))
     }
 
@@ -56,30 +60,39 @@ impl Issuer {
 
     pub(in crate::scan) fn issue(&self, task: ReadyCompute) -> ComputeWork {
         ComputeWork {
-            ticket: Ticket(Some(Arc::clone(&self.0))),
+            ticket: Ticket {
+                origin: Some(Arc::clone(&self.0)),
+                input: None,
+            },
             task,
         }
     }
 
-    pub(in crate::scan) fn handoff(&self, work: &ComputeWork, turn: Option<ConsumerTurn>) {
+    pub(in crate::scan) fn handoff(&self, work: &mut ComputeWork, turn: Option<ConsumerTurn>) {
         if let Some(turn) = turn
             && match &work.task.inner {
                 ComputeTask::Lease(lease) => lease.bufs.has_host_input(),
-                ComputeTask::Partial(_) => true,
+                ComputeTask::Partial(partial) => partial.input_bytes != 0,
             }
         {
-            let old = self.0.turn.lock().replace(turn);
-            drop(old);
+            let mut current = self.0.input.lock();
+            work.ticket.input = Some(if let Some(input) = current.upgrade() {
+                input
+            } else {
+                let input = Arc::new(Offloaded(Mutex::new(Some(turn))));
+                *current = Arc::downgrade(&input);
+                input
+            });
         }
     }
 
     pub(in crate::scan) fn accept(
         &self,
         mut result: ComputeResult,
-    ) -> VortexResult<(Computed, Option<ConsumerTurn>)> {
+    ) -> VortexResult<(Computed, Option<Arc<Offloaded>>)> {
         if !result
             .ticket
-            .0
+            .origin
             .as_ref()
             .is_some_and(|origin| Arc::ptr_eq(origin, &self.0))
         {
@@ -87,25 +100,27 @@ impl Issuer {
                 .ticket
                 .fail(vortex_err!("compute result belongs to a different worker")));
         }
-        result.ticket.0.take();
-        let turn = if !self.pending() {
-            self.0.turn.lock().take()
-        } else {
-            None
-        };
-        Ok((result.value, turn))
+        result.ticket.origin.take();
+        Ok((result.value, result.ticket.input.take()))
+    }
+
+    pub(in crate::scan) fn stop(&self) {
+        self.0.end_turn();
     }
 }
 
-struct Ticket(Option<Arc<Origin>>);
+struct Ticket {
+    origin: Option<Arc<Origin>>,
+    input: Option<Arc<Offloaded>>,
+}
 
 impl Ticket {
     fn fail(&mut self, error: VortexError) -> VortexError {
-        let cause = match self.0.as_ref().and_then(|origin| origin.run.upgrade()) {
+        let cause = match self.origin.as_ref().and_then(|origin| origin.run.upgrade()) {
             Some(run) => run.fail_input(error),
             None => error,
         };
-        if let Some(origin) = self.0.take() {
+        if let Some(origin) = self.origin.take() {
             origin.end_turn();
         }
         cause
@@ -124,7 +139,7 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        if let Some(origin) = &self.0 {
+        if let Some(origin) = &self.origin {
             origin.abandon();
         }
     }

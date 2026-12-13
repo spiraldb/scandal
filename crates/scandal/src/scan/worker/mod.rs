@@ -57,7 +57,7 @@ use vortex_error::VortexResult;
 use vortex_expr::bound::lit as bound_lit;
 use vortex_session::VortexSession;
 
-use crate::budget::segment_budget::{ConsumerTurn, SegmentBudget};
+use crate::budget::segment_budget::{ConsumerTurn, InputWait, SegmentBudget};
 use crate::cache::ScanKvCache;
 use crate::compile::dict_pushdown::DictPathPushdownEligibility;
 use crate::compile::{
@@ -342,6 +342,11 @@ impl PipelineSlot {
 pub(crate) static WORKER_SESSION: LazyLock<VortexSession> =
     LazyLock::new(|| EvidenceEvaluator::default_session().clone());
 
+struct Park {
+    _registrations: SmallVec<[WaitRegistration; 4]>,
+    wait: Option<Arc<InputWait>>,
+}
+
 /// Multi-slot sans-IO scan worker with deterministic RAII `Drop`.
 pub struct Worker {
     shared: Arc<Work>,
@@ -359,7 +364,7 @@ pub struct Worker {
     flushed_telemetry: HostScanTelemetry,
     slots: Vec<PipelineSlot>,
     wake_queue: Arc<WaitQueue>,
-    park: SmallVec<[WaitRegistration; 4]>,
+    park: Option<Park>,
     input_pull: Option<Arc<InputPull>>,
     /// LIFO stack of claimed `PartitionRun`s: top is the deepest active run (e.g. current file's
     /// chunks for DFS low-memory execution); bottom is the outer run (e.g. multi-file `Lazy`
@@ -433,7 +438,7 @@ impl Worker {
             flushed_telemetry: HostScanTelemetry::default(),
             slots: Vec::with_capacity(4),
             wake_queue,
-            park: SmallVec::new(),
+            park: None,
             input_pull: work
                 .scheduler
                 .budget()
@@ -752,6 +757,8 @@ impl Worker {
     }
 
     fn abort_early(&mut self) {
+        self.end_park();
+        self.issuer.stop();
         let had_remaining = !self.shared.frontier.is_exhausted()
             || self.local_runs.iter().any(|r| r.cursor.remaining() > 0)
             || !self.slots.is_empty()
@@ -771,10 +778,10 @@ impl Worker {
     /// Hosts using `drive` receive an explicit `DriveStep::Yield`.
     pub fn poll(&mut self) -> VortexResult<Step> {
         let turn = self.begin_turn();
-        let step = self
-            .poll_turn()?
+        let mut step = self
+            .poll_turn(true)?
             .unwrap_or_else(|| Step::Blocked(Waiter::ready()));
-        if let Step::Compute(work) = &step {
+        if let Step::Compute(work) = &mut step {
             self.issuer.handoff(work, turn);
         }
         Ok(step)
@@ -789,7 +796,7 @@ impl Worker {
             .and_then(SegmentBudget::consumer_turn)
     }
 
-    fn poll_turn(&mut self) -> VortexResult<Option<Step>> {
+    fn poll_turn(&mut self, await_input: bool) -> VortexResult<Option<Step>> {
         self.end_park();
         let mut step = if !self.shared.needs_input() {
             None
@@ -817,6 +824,20 @@ impl Worker {
             }
             step
         };
+        if await_input && matches!(step, Some(Step::Blocked(_))) {
+            let wait = self.park.as_mut().and_then(|p| p.wait.take());
+            if let (Some(pull), Some(wait)) = (&self.input_pull, wait) {
+                pull.park(wait);
+                if self.deque.flags().2
+                    || self
+                        .slots
+                        .iter()
+                        .any(|s| matches!(s, PipelineSlot::PendingIo { .. }))
+                {
+                    self.shared.scheduler.notify_driver();
+                }
+            }
+        }
         if !matches!(step, Some(Step::Batch(_))) && !self.shared.needs_input() {
             drop(step);
             step = Some(self.drain_committed()?);
@@ -887,19 +908,11 @@ impl Worker {
         if local.has_advanced() {
             return None;
         }
-        debug_assert!(self.park.is_empty());
-        self.park = pending;
-        if let (Some(pull), Some(wait)) = (&self.input_pull, wait) {
-            pull.park(wait);
-            if self.deque.flags().2
-                || self
-                    .slots
-                    .iter()
-                    .any(|s| matches!(s, PipelineSlot::PendingIo { .. }))
-            {
-                self.shared.scheduler.notify_driver();
-            }
-        }
+        debug_assert!(self.park.is_none());
+        self.park = Some(Park {
+            _registrations: pending,
+            wait,
+        });
         Some(local)
     }
 
@@ -910,11 +923,11 @@ impl Worker {
     }
 
     fn end_park(&mut self) {
-        if !self.park.is_empty() {
+        if let Some(park) = self.park.take() {
             if let Some(pull) = &self.input_pull {
                 pull.pause();
             }
-            self.park.clear();
+            drop(park);
             self.wake_queue.notify_all();
         }
     }
@@ -1019,7 +1032,7 @@ impl Worker {
         let _turn = self.begin_turn();
         let mut remaining = exec.compute_budget().max(1);
         loop {
-            let Some(step) = self.poll_turn()? else {
+            let Some(step) = self.poll_turn(!exec.has_buffered_output())? else {
                 return Ok(DriveStep::Yield);
             };
             match step {
@@ -1063,7 +1076,7 @@ impl Worker {
     /// step for simple synchronous callers and tests.
     pub fn step(&mut self) -> VortexResult<Progress> {
         let _turn = self.begin_turn();
-        let Some(step) = self.poll_turn()? else {
+        let Some(step) = self.poll_turn(true)? else {
             return Ok(Progress::Yield);
         };
         match step {

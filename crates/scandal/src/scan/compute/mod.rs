@@ -109,6 +109,13 @@ pub enum DriveStep {
 /// Hosts can bound a turn or submit I/O. Use [`super::Worker::poll`] and
 /// [`super::Worker::complete`] directly to offload work to a compute pool.
 pub trait WorkerExecutor {
+    /// The host can publish already committed rows if the next step
+    /// would wait. Lookahead is still allowed, but a refusal to fund it
+    /// cannot terminate this pull.
+    fn has_buffered_output(&self) -> bool {
+        false
+    }
+
     /// Maximum compute units in one drive call. Dedicated threads can run until
     /// output or a dependency returns control. Cooperative hosts use a finite budget.
     fn compute_budget(&self) -> usize {

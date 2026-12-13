@@ -1,5 +1,6 @@
 //! Physical read formation (`IoScheduler::take_reads`), budget reservation, and coalescing fallback.
 
+use crate::sync::Callbacks;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -26,7 +27,7 @@ impl IoScheduler {
     /// concurrency, global `IoLimits::concurrency`, and `IoLimits::in_flight_bytes` (with Pioneer
     /// priority ordering `(Priority::{Pioneer, Demand, Prefetch}, seq)`).
     pub fn take_reads(&self, max: usize, out: &mut Vec<PhysicalRead>) -> usize {
-        self.take_reads_inner(None, max, out, std::convert::identity)
+        self.take_raw(None, max, out)
     }
 
     /// Pulls up to `max` coalesced [`PhysicalRead`]s whose seed belongs to `session_id`.
@@ -40,7 +41,25 @@ impl IoScheduler {
         max: usize,
         out: &mut Vec<PhysicalRead>,
     ) -> usize {
-        self.take_reads_inner(Some(session_id), max, out, std::convert::identity)
+        self.take_raw(Some(session_id), max, out)
+    }
+
+    // Even a raw caller cannot accept ownership until dispatch returns
+    // successfully. Retain the same guards as structured drivers until then.
+    fn take_raw(
+        &self,
+        session: Option<SessionId>,
+        max: usize,
+        out: &mut Vec<PhysicalRead>,
+    ) -> usize {
+        let issued = self.issue_reads(session, max);
+        let count = issued.len();
+        out.reserve(count);
+        for (read, ack) in issued {
+            out.push(read);
+            ack.into_raw();
+        }
+        count
     }
 
     // The mapper runs under the demand lock. It only binds an internal
@@ -55,6 +74,7 @@ impl IoScheduler {
         if max == 0 || self.ready.len() == 0 {
             return 0;
         }
+        let _callbacks = Callbacks::enter();
         let _activity = self.activity();
 
         let start_len = out.len();
@@ -115,6 +135,7 @@ impl IoScheduler {
                 // Idle progress credit exists only to unblock a consumer.
                 // No future completion can make this hint fit the window.
                 let limit = self.limits.in_flight_bytes;
+                let mut refusing = None;
                 let admission = if offer.seed.priority == Priority::Prefetch
                     && limit != 0
                     && offer.seed.key.0.len() > limit
@@ -158,7 +179,10 @@ impl IoScheduler {
                     if metered && matches!(decision, Admission::Denied(_)) {
                         match offer.required_by(&demand) {
                             None => Admission::Wait,
-                            Some(now) if required.is_some_and(|was| was.same_pull(&now)) => {
+                            Some((index, now))
+                                if required.is_some_and(|(_, was)| was.same_pull(&now)) =>
+                            {
+                                refusing = Some(index);
                                 decision
                             }
                             Some(_) => {
@@ -190,7 +214,18 @@ impl IoScheduler {
                     Admission::DeclineHint | Admission::Denied(_) => {
                         let key = offer.seed.key;
                         if let Admission::Denied(error) = admission {
-                            if let Some(entry) = demand.entries.remove(&key) {
+                            if let Some(index) = refusing {
+                                // Reuse withdrawal to reprice every surviving
+                                // sponsor and retire unsupported passive joins.
+                                offer.seed.restore(&mut demand);
+                                let mut failed = Vec::new();
+                                Self::withdraw(&mut demand, key, &mut rejected.deferred, |entry| {
+                                    failed.push(entry.fetches.remove(index));
+                                    entry.reject_unfunded(&mut failed);
+                                });
+                                rejected.reject(failed, Arc::new(error));
+                                restored |= !demand.seeds.is_empty();
+                            } else if let Some(entry) = demand.entries.remove(&key) {
                                 demand.remove_wanted(key);
                                 rejected.reject(entry.fetches, Arc::new(error));
                             }

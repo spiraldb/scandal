@@ -2,6 +2,7 @@ use super::IoScheduler;
 use super::demand::{BatchDeliveries, DeferredCacheDrops, FetchWaiter, SessionDeliveries};
 use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::Completion;
+use crate::sync::Callbacks;
 use crate::sync::WaitQueue;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -92,12 +93,18 @@ impl Settlement {
                 }
             }
         }
+        self.session_index.clear();
+        for (_, inbox, mut completions) in std::mem::take(&mut self.sessions) {
+            inbox.deliver_batch(&mut completions);
+            self.wakes.push(inbox.queue.clone());
+        }
         // Disposal-only aliases leave before the publishing producer
         // retires. They cannot justify rejecting an unrelated hard claim.
         drop(std::mem::take(&mut self.deferred));
     }
 
     pub(in crate::io) fn finish(mut self, scheduler: Option<&IoScheduler>) {
+        let _callbacks = Callbacks::enter();
         self.drain();
         self.notify(scheduler);
     }
@@ -107,9 +114,6 @@ impl Settlement {
 
         for queue in self.wakes {
             let _ = queue.notify_all();
-        }
-        for (_, inbox, mut completions) in self.sessions {
-            inbox.deliver_batch(&mut completions);
         }
         if let Some(io) = scheduler {
             if self.orphaned {

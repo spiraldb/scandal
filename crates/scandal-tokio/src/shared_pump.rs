@@ -333,6 +333,7 @@ impl SharedIoPump {
             let executor = PumpExecutor {
                 pump: self,
                 remaining: &mut remaining,
+                buffered: false,
             };
             match executor.drive(&mut worker, &mut ctx)? {
                 DriveStep::Batch(_) => {

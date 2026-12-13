@@ -232,6 +232,7 @@ pub(crate) const COMPUTE_PER_TURN: usize = 16;
 pub(crate) struct PumpExecutor<'a> {
     pub(crate) pump: &'a Arc<SharedIoPump>,
     pub(crate) remaining: &'a mut usize,
+    pub(crate) buffered: bool,
 }
 
 impl PumpExecutor<'_> {
@@ -255,6 +256,9 @@ impl PumpExecutor<'_> {
 }
 
 impl WorkerExecutor for PumpExecutor<'_> {
+    fn has_buffered_output(&self) -> bool {
+        self.buffered
+    }
     fn compute_budget(&self) -> usize {
         *self.remaining
     }
@@ -301,6 +305,7 @@ impl Stream for ScanArrayStream {
             let exec = PumpExecutor {
                 pump: &this.pump,
                 remaining: &mut remaining,
+                buffered: !this.pending_batches.is_empty(),
             };
             match exec.drive(worker, &mut this.exec_ctx) {
                 Ok(DriveStep::Batch(array)) => {

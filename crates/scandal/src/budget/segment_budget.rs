@@ -1,5 +1,6 @@
 //! Relaxed segment-only `SegmentBudget` with Global Pioneer overshoot & 75% Prefetch gate (`R3`, `R4`, `S0`, `S9`).
 
+use crate::sync::Callbacks;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -492,6 +493,7 @@ impl SegmentBudget {
         placement: MemoryPlacement,
         transfer: Transfer,
     ) -> VortexResult<Option<SegmentPermit>> {
+        let _callbacks = self.accountant().map(|_| Callbacks::enter());
         let acquired = match transfer {
             Transfer::Prefetch => self.try_reserve_prefetch(bytes, placement),
             Transfer::Coalesced => self.try_reserve_optional_for_dispatch(bytes, placement)?,
@@ -698,6 +700,7 @@ impl SegmentBudget {
         placement: MemoryPlacement,
         intent: BudgetIntent,
     ) -> VortexResult<BudgetAcquire> {
+        let _callbacks = self.accountant().map(|_| Callbacks::enter());
         if matches!(intent, BudgetIntent::Prefetch) {
             return Ok(if self.try_reserve_prefetch(bytes, placement) {
                 BudgetAcquire::Granted(self.permit(bytes, placement))
@@ -736,6 +739,7 @@ impl SegmentBudget {
         bytes: usize,
         placement: MemoryPlacement,
     ) -> VortexResult<SegmentPermit> {
+        let _callbacks = self.accountant().map(|_| Callbacks::enter());
         self.try_force_reserve_for(bytes, placement)?;
         Ok(self.permit(bytes, placement))
     }
@@ -743,6 +747,7 @@ impl SegmentBudget {
     /// A required realignment cannot wait on the allocation it is copying.
     /// Hold both grants simultaneously and surface a hard refusal.
     pub(crate) fn reserve_copy(&self, bytes: usize) -> VortexResult<CachedPermit> {
+        let _callbacks = self.accountant().map(|_| Callbacks::enter());
         let mut attempt = self.reserve(bytes, MemoryPlacement::Host, Claim::Copy);
         if attempt.is_err() && self.evict_aux_cache(bytes) > 0 {
             attempt = self.reserve(bytes, MemoryPlacement::Host, Claim::Copy);
@@ -771,6 +776,7 @@ impl SegmentBudget {
         bytes: usize,
         placement: MemoryPlacement,
     ) -> Option<CachedPermit> {
+        let _callbacks = self.accountant().map(|_| Callbacks::enter());
         let granted = self.reserve(bytes, placement, Claim::Cache).ok()?;
         granted.then(|| CachedPermit {
             inner: Arc::clone(&self.inner),

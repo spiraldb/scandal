@@ -69,7 +69,7 @@ impl SessionInbox {
         }
     }
 
-    /// Delivers standalone session completions in one lock acquisition and wakes once!
+    /// Commit all results before the settlement releases grants and wakes consumers.
     pub(crate) fn deliver_batch(&self, completions: &mut Vec<Completion>) {
         if completions.is_empty() {
             return;
@@ -78,7 +78,6 @@ impl SessionInbox {
             let mut arrived = self.arrived.lock();
             arrived.append(completions);
         }
-        let _ = self.queue.notify_all();
     }
 }
 
