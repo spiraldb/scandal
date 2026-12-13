@@ -21,6 +21,7 @@ use vortex_layout::segments::{SegmentId, SegmentSource};
 
 use super::zone_table::VortexZoneTable;
 use super::{VortexFileNode, VortexZoneStatEntry};
+use crate::builder::FooterTail;
 
 /// A column's zone length and one statistics entry per zone.
 pub(super) type ZoneStatColumn = (u64, Arc<[VortexZoneStatEntry]>);
@@ -221,33 +222,34 @@ impl VortexFileNode {
     pub(super) async fn prefetch_zone_segments(
         footer: &Footer,
         object: ObjectId,
-        mut tail: FxHashMap<u32, BufferHandle>,
+        tail: Option<FooterTail>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<FxHashMap<u32, BufferHandle>> {
         let mut segments = FxHashMap::default();
-        let wanted: Vec<(u32, ReadTarget)> = Self::zone_segment_ids(footer)?
-            .into_iter()
-            .filter_map(|raw_id| {
-                if let Some(handle) = tail.remove(&raw_id) {
-                    segments.insert(raw_id, handle);
-                    return None;
-                }
-                let spec = usize::try_from(raw_id)
-                    .ok()
-                    .and_then(|i| footer.segment_map().get(i))?;
-                Some((
-                    raw_id,
-                    ReadTarget {
+        let mut wanted = Vec::new();
+        for id in Self::zone_segment_ids(footer)? {
+            let spec = footer
+                .segment_map()
+                .get(id as usize)
+                .ok_or_else(|| vortex_err!("unknown zone map segment {id}"))?;
+            if let Some(tail) = &tail
+                && let Some(handle) = tail.segment(spec)?
+            {
+                segments.insert(id, handle);
+            } else {
+                wanted.push((
+                    id,
+                    ReadTarget::new(
                         object,
-                        read: ByteRead::Range {
+                        ByteRead::Range {
                             offset: spec.offset,
                             len: spec.length,
                             alignment: spec.alignment,
                         },
-                    },
-                ))
-            })
-            .collect();
+                    ),
+                ));
+            }
+        }
         drop(tail);
         if !wanted.is_empty() {
             let targets = wanted.iter().map(|&(_, target)| target);

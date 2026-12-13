@@ -34,7 +34,8 @@ use vortex_session::VortexSession;
 
 pub use self::zone_stats::{CachedVortexZoneBounds, VortexZoneStatEntry};
 pub(crate) use self::zone_table::VortexZoneTable;
-use crate::{DecodedZoneStatsCache, open_footer_sans_io};
+use crate::DecodedZoneStatsCache;
+use crate::builder::read_footer;
 
 /// The Vortex file format.
 #[derive(Clone, Debug)]
@@ -108,7 +109,7 @@ impl VortexFileNode {
     ) -> VortexResult<Self> {
         let id = io.bind_object(object)?;
         let size = io.scheduler().object_len(id);
-        let (footer, tail) = open_footer_sans_io(id, size, None, &session, io).await?;
+        let (footer, tail) = read_footer(id, size, None, &session, io).await?;
         let zone_segments = Self::prefetch_zone_segments(&footer, id, tail, io).await?;
         Ok(Self::new(object.clone(), footer, zone_segments, session))
     }

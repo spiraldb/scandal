@@ -807,16 +807,15 @@ impl LazyNode for VortexLazyTableFile {
                 self.lower_opened_footer(&footer, FxHashMap::default(), query)
             });
         }
-        let object_id = self.object_id;
-        let known_file_size = self.known_file_size;
-        let session = self.session.clone();
-        let scope = io.child_scope();
         Box::pin(async move {
-            let mut owned_sess = scope.session();
-            let mut sub_io = IoCx::new(&scope, &mut owned_sess);
-            let (footer, preloaded) =
-                open_footer_sans_io(object_id, known_file_size, None, &session, &mut sub_io)
-                    .await?;
+            let (footer, preloaded) = open_footer_sans_io(
+                self.object_id,
+                self.known_file_size,
+                None,
+                &self.session,
+                io,
+            )
+            .await?;
             if let Some(hook) = &self.on_footer {
                 hook(&footer);
             }

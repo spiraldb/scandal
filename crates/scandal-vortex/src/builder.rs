@@ -415,8 +415,9 @@ impl VortexPlanBuilder {
     }
 }
 
-/// Opens a Vortex file's [`Footer`] and extracts any tail-covered segments **100% sans-IO**
-/// through `io`.
+/// Open the footer and return optional preloads. With host reservations,
+/// the scheduler owns raw reuse. A reusable plan cannot promise those
+/// bytes will still be resident when a leaf is eventually evaluated.
 pub async fn open_footer_sans_io(
     object_id: ObjectId,
     known_file_size: Option<u64>,
@@ -424,6 +425,39 @@ pub async fn open_footer_sans_io(
     session: &VortexSession,
     io: &mut IoCx<'_>,
 ) -> VortexResult<(Footer, FxHashMap<u32, BufferHandle>)> {
+    let (footer, tail) =
+        read_footer(object_id, known_file_size, initial_read_size, session, io).await?;
+    let mut preloaded = FxHashMap::default();
+    if let Some(tail) = tail {
+        for (idx, spec) in footer.segment_map().iter().enumerate() {
+            if let Ok(id) = u32::try_from(idx)
+                && let Some(handle) = tail.segment(spec)?
+            {
+                preloaded.insert(id, handle);
+            }
+        }
+    }
+    Ok((footer, preloaded))
+}
+
+/// A transient opportunity to reuse bytes from an unmetered open.
+/// Select segments before making any alignment or detachment copies.
+pub(crate) struct FooterTail {
+    start: u64,
+    bytes: ByteBuffer,
+}
+
+pub(crate) async fn read_footer(
+    object_id: ObjectId,
+    known_file_size: Option<u64>,
+    initial_read_size: Option<u32>,
+    session: &VortexSession,
+    io: &mut IoCx<'_>,
+) -> VortexResult<(Footer, Option<FooterTail>)> {
+    let reserved = io
+        .scheduler()
+        .budget()
+        .is_some_and(|b| b.reserves_host_io());
     let default_tail = if let Some(explicit) = initial_read_size {
         explicit.max(u32::try_from(EOF_SIZE).unwrap_or(8))
     } else {
@@ -439,12 +473,7 @@ pub async fn open_footer_sans_io(
         None => ReadTarget::new(object_id, ByteRead::suffix(default_tail)),
     };
 
-    let tail_handle = fetch_single_target(io, initial_target).await?;
-    let tail_host = tail_handle
-        .as_host_opt()
-        .cloned()
-        .ok_or_else(|| vortex_err!("expected host buffer for Vortex footer read"))?;
-
+    let tail_host = fetch_single_target(io, initial_target).await?;
     let file_size = known_file_size
         .or_else(|| io.scheduler().object_len(object_id))
         .ok_or_else(|| {
@@ -455,15 +484,25 @@ pub async fn open_footer_sans_io(
     let footer = loop {
         match deserializer.deserialize()? {
             DeserializeStep::NeedMoreData { offset, len } => {
-                let len_u32 = u32::try_from(len)
-                    .map_err(|e| vortex_err!("footer prefix len overflow: {e}"))?;
-                let more_target = ReadTarget::new(object_id, ByteRead::range(offset, len_u32));
-                let more_handle = fetch_single_target(io, more_target).await?;
-                let more_host = more_handle
-                    .as_host_opt()
-                    .cloned()
-                    .ok_or_else(|| vortex_err!("expected host buffer for footer prefix"))?;
-                deserializer.prefix_data(more_host);
+                if reserved {
+                    // Vortex concatenates a prefix by allocating a second
+                    // complete tail. Release the first grant before asking
+                    // for the contiguous metadata extent instead.
+                    let bytes = file_size
+                        .checked_sub(offset)
+                        .filter(|&n| n > deserializer.buffer().len() as u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| vortex_err!("invalid extended footer range"))?;
+                    drop(deserializer);
+                    let target = ReadTarget::new(object_id, ByteRead::range(offset, bytes));
+                    let full = fetch_single_target(io, target).await?;
+                    deserializer = Footer::deserializer(full, session.clone()).with_size(file_size);
+                } else {
+                    let len = u32::try_from(len)
+                        .map_err(|e| vortex_err!("footer prefix len overflow: {e}"))?;
+                    let target = ReadTarget::new(object_id, ByteRead::range(offset, len));
+                    deserializer.prefix_data(fetch_single_target(io, target).await?);
+                }
             }
             DeserializeStep::NeedFileSize => {
                 vortex_bail!("FooterDeserializer requested file_size after with_size")
@@ -484,54 +523,41 @@ pub async fn open_footer_sans_io(
         }
     }
 
-    let full_tail = deserializer.buffer();
-    let tail_start = file_size.saturating_sub(full_tail.len() as u64);
-    let preloaded = extract_covered_segments(tail_start, full_tail, footer.segment_map())?;
-    Ok((footer, preloaded))
+    let tail = (!reserved).then(|| FooterTail {
+        start: file_size.saturating_sub(deserializer.buffer().len() as u64),
+        bytes: deserializer.buffer().clone(),
+    });
+    Ok((footer, tail))
 }
 
-async fn fetch_single_target(io: &mut IoCx<'_>, target: ReadTarget) -> VortexResult<BufferHandle> {
-    let bufs = io
-        .fetch_with_options([target], Priority::Pioneer, false)
-        .await?;
-    bufs.into_entries()
+async fn fetch_single_target(io: &mut IoCx<'_>, target: ReadTarget) -> VortexResult<ByteBuffer> {
+    io.submit_fetch([target], Priority::Pioneer)
+        .wait()
+        .await?
         .into_iter()
         .next()
-        .map(|(_, h)| h)
-        .ok_or_else(|| vortex_err!("empty ReadBatch result"))
+        .and_then(|handle| handle.as_host_opt().cloned())
+        .ok_or_else(|| vortex_err!("expected host buffer for Vortex footer read"))
 }
 
-fn extract_covered_segments(
-    tail_start: u64,
-    tail_buf: &ByteBuffer,
-    segment_map: &[SegmentSpec],
-) -> VortexResult<FxHashMap<u32, BufferHandle>> {
-    let mut out = FxHashMap::default();
-    if tail_buf.is_empty() {
-        return Ok(out);
-    }
-    let tail_end = tail_start.saturating_add(tail_buf.len() as u64);
-    for (idx, spec) in segment_map.iter().enumerate() {
-        if spec.offset < tail_start {
-            continue;
-        }
-        let seg_end = spec.offset.saturating_add(u64::from(spec.length));
-        if seg_end > tail_end {
-            continue;
-        }
-        let Ok(seg_id) = u32::try_from(idx) else {
-            continue;
+impl FooterTail {
+    pub(crate) fn segment(&self, spec: &SegmentSpec) -> VortexResult<Option<BufferHandle>> {
+        let Some(offset) = spec.offset.checked_sub(self.start) else {
+            return Ok(None);
         };
-        let s = usize::try_from(spec.offset - tail_start)
-            .map_err(|e| vortex_err!("segment start overflow: {e}"))?;
-        let e = s
-            .checked_add(usize::try_from(spec.length).unwrap_or(usize::MAX))
-            .filter(|&end| end <= tail_buf.len())
+        let start =
+            usize::try_from(offset).map_err(|e| vortex_err!("segment start overflow: {e}"))?;
+        let end = start
+            .checked_add(spec.length as usize)
+            .filter(|&end| end <= self.bytes.len())
             .ok_or_else(|| vortex_err!("covered segment slice out of bounds"))?;
-        let sliced = DetachPolicy::slice_host(tail_buf, s..e, spec.alignment, true);
-        out.insert(seg_id, BufferHandle::new_host(sliced));
+        Ok(Some(BufferHandle::new_host(DetachPolicy::slice_host(
+            &self.bytes,
+            start..end,
+            spec.alignment,
+            true,
+        ))))
     }
-    Ok(out)
 }
 
 pub(crate) struct UnreachableSegmentSource;
