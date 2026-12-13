@@ -57,6 +57,7 @@ use vortex_error::VortexResult;
 use vortex_expr::bound::lit as bound_lit;
 use vortex_session::VortexSession;
 
+use crate::budget::segment_budget::{InputWait, SegmentBudget};
 use crate::cache::ScanKvCache;
 use crate::compile::dict_pushdown::DictPathPushdownEligibility;
 use crate::compile::{
@@ -358,6 +359,7 @@ pub struct Worker {
     slots: Vec<PipelineSlot>,
     wake_queue: Arc<WaitQueue>,
     park: SmallVec<[WaitRegistration; 4]>,
+    waiting_input: Option<Arc<InputWait>>,
     /// LIFO stack of claimed `PartitionRun`s: top is the deepest active run (e.g. current file's
     /// chunks for DFS low-memory execution); bottom is the outer run (e.g. multi-file `Lazy`
     /// table list, enabling 1-ahead footer overlap without losing DFS locality).
@@ -431,6 +433,7 @@ impl Worker {
             slots: Vec::with_capacity(4),
             wake_queue,
             park: SmallVec::new(),
+            waiting_input: None,
             local_runs: Vec::with_capacity(2),
             ready_batches: VecDeque::new(),
             stats: WorkerStats::default(),
@@ -768,6 +771,13 @@ impl Worker {
     }
 
     fn poll_turn(&mut self) -> VortexResult<Option<Step>> {
+        // Acquire before releasing a resumed park. A driver can already
+        // be retrying on another thread at this handoff.
+        let _turn = self
+            .shared
+            .scheduler
+            .budget()
+            .and_then(SegmentBudget::consumer_turn);
         self.end_park();
         let mut step = if !self.shared.needs_input() {
             None
@@ -842,7 +852,17 @@ impl Worker {
         local: Waiter,
         dependencies: impl IntoIterator<Item = Waiter>,
     ) -> Option<Waiter> {
-        let bridge = Waker::from(Arc::clone(&self.wake_queue));
+        // A waiting peer can also resume on a stolen continuation.
+        // Register for this turn before exposing the wake to any source.
+        let wait = self
+            .shared
+            .scheduler
+            .budget()
+            .and_then(|b| b.input_wait(&self.wake_queue));
+        let bridge = match &wait {
+            Some(wait) => Waker::from(Arc::clone(wait)),
+            None => Waker::from(Arc::clone(&self.wake_queue)),
+        };
         let mut pending = SmallVec::new();
         for waiter in dependencies {
             pending.push(waiter.register_scoped(bridge.clone())?);
@@ -857,10 +877,34 @@ impl Worker {
         }
         debug_assert!(self.park.is_empty());
         self.park = pending;
+        if (self.deque.flags().2
+            || self
+                .slots
+                .iter()
+                .any(|slot| matches!(slot, PipelineSlot::PendingIo { .. })))
+            && let Some(wait) = &wait
+        {
+            for slot in &self.slots {
+                if let PipelineSlot::PendingIo { pending, .. } = slot {
+                    pending.batch.wait_for_input(wait);
+                }
+            }
+            self.deque.wait_for_input(wait);
+
+            self.shared.scheduler.notify_driver();
+        }
+        self.waiting_input = wait;
         Some(local)
     }
 
+    /// Withdraw a pending wait when the host returns buffered output
+    /// instead of awaiting this worker. The next poll rechecks all inputs.
+    pub fn pause(&mut self) {
+        self.end_park();
+    }
+
     fn end_park(&mut self) {
+        self.waiting_input = None;
         if !self.park.is_empty() {
             self.park.clear();
             self.wake_queue.notify_all();
@@ -905,7 +949,7 @@ impl Worker {
     /// `OrderBuffer`. Any follow-up or pre-batch lookahead I/O wave is staged and flushed into
     /// `IoScheduler` before returning so downstream operators overlap CPU with next-wave I/O!
     pub fn complete(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>> {
-        let result = self.issuer.accept(result)?;
+        let (result, _turn) = self.issuer.accept(result)?;
         if !self.shared.needs_input() {
             self.abort_early();
             return self.shared.failure().map_or(Ok(None), Err);
@@ -1088,8 +1132,7 @@ impl Worker {
             // 3. If idle locally, steal already-ready in-RAM work (`UnlockIo` > `EmitBatch` >
             //    completed `PendingIo`) from peer deques BEFORE bisect-stealing unstarted
             //    `PartitionRun` chunks — draining `SegmentBudget` RAM and eliminating stragglers.
-            if self.slots.is_empty()
-                && self.deque.is_empty()
+            if (self.slots.iter().all(PipelineSlot::is_pending) && !self.deque.has_any_ready())
                 && let Some(stolen) = self
                     .shared
                     .steal_pool
@@ -1621,7 +1664,12 @@ impl Worker {
         if worker_waiter.has_advanced() {
             return None;
         }
-        if has_deque && self.deque.has_any_ready() {
+        if (has_deque && self.deque.has_any_ready())
+            || self
+                .shared
+                .steal_pool
+                .ready_peer(&self.deque, &mut self.steal_victim_hint)
+        {
             return None;
         }
         let frontier = self.shared.frontier.waiter_at(frontier_epoch);
@@ -1629,7 +1677,7 @@ impl Worker {
             worker_waiter,
             std::iter::once(frontier)
                 .chain(prefix_waiter.cloned())
-                .chain(has_deque.then_some(steal_waiter)),
+                .chain([steal_waiter]),
         )
     }
 

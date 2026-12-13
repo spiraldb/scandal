@@ -825,8 +825,9 @@ mod runtime_suite {
         );
         drop(seed_done);
         vortex_ensure!(
-            accountant.reserved_bytes() == 31 * 1024,
-            "expected 31 KiB Held in accountant, got {}",
+            sched.admission().retained_bytes == 31 * 1024
+                && accountant.reserved_bytes() == 32 * 1024,
+            "expected 31 KiB indexed on one 32 KiB backing, got {}",
             accountant.reserved_bytes()
         );
 
@@ -868,6 +869,61 @@ mod runtime_suite {
             accountant.underflows()
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_peer_waiting_for_storage_can_release_a_ready_siblings_grant() -> VortexResult<()> {
+        const CAP: usize = 32 * 1024;
+        let accountant = StrictHostAccountant::new(CAP);
+        let rt = ScanRuntime::builder()
+            .with_memory_budget_bytes(CAP)
+            .with_accountant(accountant.clone())
+            .with_io_limits(IoLimits::new(CAP, 4))
+            .build();
+        let data = encode_i64_payload(0, 16 * 2048);
+        let obj = rt.register_memory_object(
+            ObjectSpec::new(
+                ObjectIdentity::named("shared-backing"),
+                4,
+                Some(CoalesceConfig::new(CAP as u64, CAP as u64)),
+                Some(data.len() as u64),
+            ),
+            data,
+        );
+        let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 16, 2048);
+        let scan = rt.open_scan(plan, bp, OrderMode::Unordered)?;
+        let mut first = scan.worker();
+        assert!(matches!(first.step()?, Progress::Blocked(_)));
+        let mut peer = scan.worker();
+        let io = rt.scheduler();
+        let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+        assert_eq!(read.read.len(), CAP);
+        let Progress::Blocked(parked) = peer.step()? else {
+            panic!("expected a second demand")
+        };
+        assert!(io.admission().queued_reads > 0);
+        ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+        let Progress::Batch(a) = first.step()? else {
+            panic!("missing first batch")
+        };
+        assert!(parked.has_advanced());
+        // Stop polling the owner. A host rejection here must not fail the
+        // peer. It has a runnable sibling in the owner's stealable queue.
+        assert_eq!(accountant.reserved_bytes(), CAP);
+        assert_eq!(io.issue_reads(None, 1).len(), 0);
+        let Progress::Batch(b) = peer.step()? else {
+            panic!("peer did not resume the second batch")
+        };
+        let mut ctx = scan.session().create_execution_ctx();
+        let mut out = Vec::new();
+        extract_struct_i64(a, &mut ctx, &mut out)?;
+        extract_struct_i64(b, &mut ctx, &mut out)?;
+        assert_eq!(out, (0..4096).collect::<Vec<i64>>());
+        assert_eq!(accountant.reserved_bytes(), 0);
+        assert_eq!(io.issue_reads(None, 1).len(), 1);
+        scan.cancel();
+        assert_eq!(accountant.underflows(), 0);
         Ok(())
     }
 
@@ -1388,7 +1444,30 @@ mod runtime_suite {
             );
             driver.insert(obj_1, payload);
             let (p1, b1) = SingleI64Table::build_morsel_plan(obj_1, MORSELS, ROWS_PER_MORSEL);
-            drop(drain_scan_values(&rt_evict, p1, b1, 2).await?);
+            assert_eq!(drain_scan_values(&rt_evict, p1, b1, 2).await?, expected);
+            assert_eq!(
+                shared_acc.reserved_bytes(),
+                rt_evict.block_cache_resident_bytes()
+            );
+            // Concurrent results can still own their 32 KiB when the last
+            // cache copy is offered. Warm the full working set with a
+            // single outstanding read before forcing the 64 KiB eviction.
+            let scope = rt_evict.scheduler().scope();
+            let mut session = scope.session();
+            for i in 0..MORSELS {
+                let target = ReadTarget::new(
+                    obj_1,
+                    ByteRead::range((i * BLOCK_BYTES) as u64, BLOCK_BYTES as u32),
+                );
+                let _ = session.submit(target, IoIntent::Fetch(Priority::Demand));
+                let waiter = scope.inbox_waiter(&mut session);
+                rt_evict.pump().kick();
+                waiter.wait().await;
+                let mut done = Vec::new();
+                assert_eq!(session.poll_completions(&mut done), 1);
+                assert_eq!(done[0].result.as_ref().unwrap().len(), BLOCK_BYTES);
+            }
+            drop((session, scope));
             assert_eq!(rt_evict.block_cache_resident_bytes(), 192 * 1024);
             assert_eq!(shared_acc.reserved_bytes(), 192 * 1024);
 

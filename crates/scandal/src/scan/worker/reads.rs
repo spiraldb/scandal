@@ -111,6 +111,16 @@ impl Worker {
                 .iter()
                 .map(|req| (req.target, req.placement(), req.scope_retain())),
         );
+        let batch = if self
+            .shared
+            .scheduler
+            .budget()
+            .is_some_and(|b| b.accountant().is_some())
+        {
+            batch.for_worker()
+        } else {
+            batch
+        };
         let ahead = (!reads.optional().is_empty()).then(|| {
             ReadAhead::stage_with_hints(
                 &self.shared.scheduler,

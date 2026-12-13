@@ -92,6 +92,9 @@ impl Settlement {
                 }
             }
         }
+        // Disposal-only aliases leave before the publishing producer
+        // retires. They cannot justify rejecting an unrelated hard claim.
+        drop(std::mem::take(&mut self.deferred));
     }
 
     pub(in crate::io) fn finish(mut self, scheduler: Option<&IoScheduler>) {
@@ -101,8 +104,7 @@ impl Settlement {
 
     pub(super) fn notify(self, scheduler: Option<&IoScheduler>) {
         debug_assert!(self.batches.is_empty() && self.cancelled.is_empty());
-        // Cache permits and the final backing owner may reenter too.
-        drop(self.deferred);
+
         for queue in self.wakes {
             let _ = queue.notify_all();
         }

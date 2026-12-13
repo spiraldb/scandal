@@ -335,6 +335,14 @@ impl WorkerDeque {
         Some(slot)
     }
 
+    pub(crate) fn wait_for_input(&self, wait: &Arc<crate::budget::segment_budget::InputWait>) {
+        for slot in &self.state.lock().slots {
+            if let StealableSlot::PendingIo { pending, .. } = slot {
+                pending.batch.wait_for_input(wait);
+            }
+        }
+    }
+
     /// A completed read is runnable even before the owner drains it.
     pub(crate) fn has_any_ready(&self) -> bool {
         if self.len.load(Ordering::Acquire) == 0 {

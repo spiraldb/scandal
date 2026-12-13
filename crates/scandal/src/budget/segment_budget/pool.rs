@@ -29,6 +29,8 @@ pub(super) enum Claim {
 #[derive(Default)]
 struct Balance {
     spare: usize,
+    consumers: usize,
+    consumer_wait: bool,
     callbacks: usize,
     /// A grant can be acquired and returned wholly inside another try_grow.
     refunds: u64,
@@ -203,8 +205,12 @@ impl Pool {
                 // A delivered buffer can be owned by the very batch
                 // awaiting this read. Only ongoing producers, callbacks or
                 // a racing refund give a waiter a reason to retry.
-                let outstanding =
-                    self.active() != 0 || refunds != balance.refunds || balance.spare > credit;
+                let runnable = balance.consumers != 0 && self.cached() != 0;
+                balance.consumer_wait |= runnable;
+                let outstanding = runnable
+                    || self.active() != 0
+                    || refunds != balance.refunds
+                    || balance.spare > credit;
                 if balance.callbacks > 1 {
                     balance.waiting = true;
                 }
@@ -244,6 +250,16 @@ impl Pool {
         let surplus = spare.saturating_sub(self.rounded(total) - total);
         *spare -= surplus;
         surplus
+    }
+
+    pub(super) fn begin_turn(&self) {
+        self.balance.lock().consumers += 1;
+    }
+
+    pub(super) fn end_turn(&self) -> bool {
+        let mut balance = self.balance.lock();
+        balance.consumers -= 1;
+        balance.consumers == 0 && std::mem::take(&mut balance.consumer_wait)
     }
 
     /// Publication changes progress eligibility without refunding credit.

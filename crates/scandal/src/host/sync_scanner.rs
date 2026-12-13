@@ -110,6 +110,12 @@ impl SyncArrayScanner {
                             saw_yield = true;
                             continue;
                         }
+                        for slot in &mut self.workers {
+                            if let WorkerSlot::Active(worker) = slot {
+                                worker.pause();
+                            }
+                        }
+                        self.pending_waiters.clear();
                         return Ok(Some(arr));
                     }
                     Ok(DriveStep::Yield) => saw_yield = true,

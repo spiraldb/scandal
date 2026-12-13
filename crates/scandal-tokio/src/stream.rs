@@ -339,6 +339,9 @@ impl Stream for ScanArrayStream {
                     // worker has already committed. A dropped stream cannot
                     // hand these rows back to another partition.
                     if let Some(batch) = this.flush_pending() {
+                        if let StreamState::Active(worker) = &mut this.state {
+                            worker.pause();
+                        }
                         return Poll::Ready(Some(Ok(batch)));
                     }
                     let Some(reg) = waiter.register_scoped(cx.waker().clone()) else {

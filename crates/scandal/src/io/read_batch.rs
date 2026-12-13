@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{SharedVortexResult, VortexError, VortexResult, vortex_err};
 
+use crate::budget::segment_budget::InputWait;
 use crate::sync::{WaitQueue, Waiter};
 
 use super::scheduler::{IoScheduler, ReadAhead, Settlement};
@@ -32,6 +33,17 @@ impl BatchSink {
         self.0
             .upgrade()
             .is_some_and(|batch| matches!(batch.wave.lock().output, Outcome::Slots(_)))
+    }
+
+    pub(super) fn required_now(&self) -> bool {
+        self.0.upgrade().is_some_and(|batch| {
+            batch
+                .wave
+                .lock()
+                .worker
+                .as_ref()
+                .is_none_or(|worker| worker.strong_count() != 0)
+        })
     }
 
     pub(super) fn ptr_addr(&self) -> usize {
@@ -81,6 +93,9 @@ enum Outcome {
 }
 
 struct Wave {
+    // Public requests are immediately required. A worker can publish its
+    // next wave early, before it is dependent on any of those reads.
+    worker: Option<Weak<InputWait>>,
     output: Outcome,
     hints: Option<ReadAhead>,
 }
@@ -117,6 +132,7 @@ impl BatchState {
                         Wave {
                             output: Outcome::Failed(Arc::clone(err)),
                             hints: None,
+                            worker: None,
                         },
                     );
                     // Failed closes further publication under the wave lock.
@@ -137,6 +153,14 @@ impl BatchState {
                 Slot::Filled(_) => continue,
             };
             remaining -= 1;
+        }
+        let waiting = if remaining == 0 {
+            wave.worker.as_ref().and_then(Weak::upgrade)
+        } else {
+            None
+        };
+        if let Some(consumer) = &waiting {
+            consumer.resume();
         }
         self.remaining.store(remaining, Ordering::Release);
         drop(wave);
@@ -179,6 +203,7 @@ impl Drop for ReadBatch {
             Wave {
                 output: Outcome::Taken,
                 hints: None,
+                worker: None,
             },
         );
         let pending = self.0.remaining.swap(0, Ordering::AcqRel) != 0;
@@ -272,11 +297,27 @@ impl ReadBatch {
                 wave: Mutex::new(Wave {
                     output: Outcome::Slots(slots),
                     hints: None,
+                    worker: None,
                 }),
                 queue: WaitQueue::new(),
             }
         });
         Self(owner)
+    }
+
+    /// Only worker payloads have a scheduler-owned continuation. A public
+    /// batch may remain unconsumed forever, even when it has every input.
+    pub(crate) fn for_worker(self) -> Self {
+        self.0.wave.lock().worker = Some(Weak::new());
+        self
+    }
+
+    pub(crate) fn wait_for_input(&self, consumer: &Arc<InputWait>) {
+        let mut wave = self.0.wave.lock();
+        wave.worker = Some(Arc::downgrade(consumer));
+        if self.is_ready() {
+            consumer.resume();
+        }
     }
 
     /// Install sibling interest while the session still has exclusive

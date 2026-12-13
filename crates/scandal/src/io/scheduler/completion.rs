@@ -31,6 +31,7 @@ enum SliceUse {
     Transient,
     Retained,
     Independent,
+    Shared,
 }
 
 impl IoScheduler {
@@ -446,6 +447,16 @@ impl IoScheduler {
                 )));
             }
         };
+        if matches!(usage, SliceUse::Shared) {
+            let bytes = parent.as_host();
+            let sub = &bytes.as_slice()[range];
+            if !alignment.is_ptr_aligned(sub.as_ptr()) {
+                return Err(Arc::new(vortex_err!("retained slice needs realignment")));
+            }
+            return Ok(BufferHandle::new_host(
+                bytes.slice_ref_with_alignment(sub, alignment),
+            ));
+        }
         if !matches!(usage, SliceUse::Independent) {
             return self.delivery_slice(
                 parent,

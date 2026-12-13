@@ -2,6 +2,7 @@
 //! granted bytes and actual allocation destruction, never scheduler state.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Wake, Waker};
 use std::thread;
 
 use bytes::Bytes;
@@ -270,5 +271,42 @@ fn reclaim_continues_past_an_exported_alias_in_the_same_stripe() {
     drop(a);
     assert_eq!(ledger.charged(), 64);
     drop(ack);
+    assert_eq!(ledger.charged(), 0);
+}
+
+#[test]
+fn failed_fanout_discards_dead_aliases_before_waking_another_driver() {
+    struct Driver(Arc<IoScheduler>, AtomicUsize);
+    impl Wake for Driver {
+        fn wake(self: Arc<Self>) {
+            let batch = self.0.issue_reads(None, 1);
+            self.1.store(batch.len(), Ordering::Release);
+        }
+    }
+    let ledger = Ledger::new(64);
+    let budget = SegmentBudget::new(64).with_accountant(ledger.clone());
+    let io = Arc::new(IoScheduler::new(IoLimits::new(64, 1), Some(budget.clone())));
+    let obj = io.register(ObjectSpec::object_storage("short", Some(64)));
+    let scope = io.scope();
+    let mut b = ReadBatchBuilder::default();
+    for offset in [0, 32] {
+        b.add_fetch(ReadTarget::new(obj, ByteRead::range(offset, 32)));
+    }
+    let failed = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+    assert_eq!(read.read.len(), 64);
+    let other = io.register(ObjectSpec::nvme("next", Some(64)));
+    let mut b = ReadBatchBuilder::default();
+    b.add_fetch(ReadTarget::new(other, ByteRead::range(0, 64)));
+    let next = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let driver = Arc::new(Driver(io.clone(), AtomicUsize::new(0)));
+    let _registration = budget
+        .waiter()
+        .register_scoped(Waker::from(driver.clone()))
+        .unwrap();
+    ack.complete(Ok(ledger.read(32)));
+    assert!(matches!(failed.poll(), ReadBatchStep::Ready(Err(_))));
+    assert_eq!(driver.1.load(Ordering::Acquire), 1);
+    assert!(matches!(next.poll(), ReadBatchStep::Ready(Err(_))));
     assert_eq!(ledger.charged(), 0);
 }

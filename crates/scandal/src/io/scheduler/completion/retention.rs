@@ -124,10 +124,26 @@ impl Interest {
             if parent.is_on_device() && len < parent.len() {
                 continue;
             }
-            let shared = funded && len == parent.len() && parent.is_aligned_to(alignment);
+            // Reuse a paid dense parent when it fits the cache item
+            // policy. A sparse member must qualify for a separate grant.
+            let shared = funded
+                && !DetachPolicy::should_detach(len, parent.len())
+                && parent.is_aligned_to(alignment)
+                && scheduler
+                    .budget()
+                    .is_some_and(|b| b.can_cache_segment(parent.len()));
             if let Some(mut grant) = Grant::acquire(scheduler, len, placement, shared)
-                && let Ok(buffer) =
-                    scheduler.slice_member(parent, physical, read, alignment, SliceUse::Independent)
+                && let Ok(buffer) = scheduler.slice_member(
+                    parent,
+                    physical,
+                    read,
+                    alignment,
+                    if shared {
+                        SliceUse::Shared
+                    } else {
+                        SliceUse::Independent
+                    },
+                )
             {
                 let buffer = if funded
                     && let Some(permit) = grant.0.take()

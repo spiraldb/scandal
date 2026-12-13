@@ -7,6 +7,7 @@ use vortex_array::ExecutionCtx;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
 use super::{Computed, ReadyCompute};
+use crate::budget::segment_budget::{ConsumerTurn, SegmentBudget};
 use crate::scan::driver::Work;
 
 // The worker and its outstanding tickets are the only strong references.
@@ -40,12 +41,22 @@ impl Issuer {
 
     pub(in crate::scan) fn issue(&self, task: ReadyCompute) -> ComputeWork {
         ComputeWork {
-            ticket: Ticket(Some(Arc::clone(&self.0))),
+            ticket: Ticket(
+                Some(Arc::clone(&self.0)),
+                self.0.0.upgrade().and_then(|run| {
+                    run.scheduler
+                        .budget()
+                        .and_then(SegmentBudget::consumer_turn)
+                }),
+            ),
             task,
         }
     }
 
-    pub(in crate::scan) fn accept(&self, mut result: ComputeResult) -> VortexResult<Computed> {
+    pub(in crate::scan) fn accept(
+        &self,
+        mut result: ComputeResult,
+    ) -> VortexResult<(Computed, Option<ConsumerTurn>)> {
         if !result
             .ticket
             .0
@@ -57,11 +68,11 @@ impl Issuer {
                 .fail(vortex_err!("compute result belongs to a different worker")));
         }
         result.ticket.0.take();
-        Ok(result.value)
+        Ok((result.value, result.ticket.1.take()))
     }
 }
 
-struct Ticket(Option<Arc<Origin>>);
+struct Ticket(Option<Arc<Origin>>, Option<ConsumerTurn>);
 
 impl Ticket {
     fn fail(&mut self, error: VortexError) -> VortexError {

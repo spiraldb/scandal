@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use vortex_error::vortex_err;
 
-use crate::io::session::SessionId;
+use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::{PhysicalRead, Priority};
 
 use self::offer::{Admission, ReadOffer};
@@ -140,6 +140,20 @@ impl IoScheduler {
                     decision
                 } else {
                     Admission::Funded(offer.unmetered())
+                };
+                // A host refusal only becomes a query error for an
+                // indispensable input. An early wave can still be useful
+                // when its worker returns and releases another allocation.
+                let admission = if matches!(admission, Admission::Denied(_))
+                    && demand.entries.get(&offer.seed.key).is_some_and(|entry| {
+                        entry.fetches.iter().all(|f| match &f.sink {
+                            CompletionSink::Inbox(..) => false,
+                            CompletionSink::Batch { batch, .. } => !batch.required_now(),
+                        })
+                    }) {
+                    Admission::Wait
+                } else {
+                    admission
                 };
                 let charge = match admission {
                     Admission::Funded(charge) => charge,

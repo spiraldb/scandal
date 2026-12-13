@@ -3,7 +3,8 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::task::Wake;
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
@@ -182,6 +183,60 @@ impl fmt::Debug for SegmentBudget {
             .field("cached_bytes", &self.cached_bytes())
             .field("has_accountant", &self.inner.host.accountant.is_some())
             .finish()
+    }
+}
+
+/// A consumer can release input without waiting for more storage. This
+/// obligation carries no byte charge and ends at the next suspension.
+pub(crate) struct ConsumerTurn(Arc<SegmentBudgetInner>);
+
+impl Drop for ConsumerTurn {
+    fn drop(&mut self) {
+        if self.0.host.pool.end_turn() {
+            let _ = self.0.queue.notify_all();
+        }
+    }
+}
+
+/// A worker parking on several payloads becomes runnable at most once.
+/// Batches hold a weak reference so abandonment cannot pin the pool.
+pub(crate) struct InputWait {
+    wake: Arc<WaitQueue>,
+    budget: SegmentBudget,
+    ready: OnceLock<ConsumerTurn>,
+}
+
+impl Wake for InputWait {
+    fn wake(self: Arc<Self>) {
+        self.resume();
+        self.wake.notify_all();
+    }
+}
+
+impl InputWait {
+    pub(crate) fn resume(&self) {
+        self.ready.get_or_init(|| self.budget.start_turn());
+    }
+}
+
+impl SegmentBudget {
+    fn start_turn(&self) -> ConsumerTurn {
+        self.inner.host.pool.begin_turn();
+        ConsumerTurn(Arc::clone(&self.inner))
+    }
+
+    pub(crate) fn consumer_turn(&self) -> Option<ConsumerTurn> {
+        self.accountant().map(|_| self.start_turn())
+    }
+
+    pub(crate) fn input_wait(&self, wake: &Arc<WaitQueue>) -> Option<Arc<InputWait>> {
+        self.accountant().map(|_| {
+            Arc::new(InputWait {
+                wake: Arc::clone(wake),
+                budget: self.clone(),
+                ready: OnceLock::new(),
+            })
+        })
     }
 }
 
