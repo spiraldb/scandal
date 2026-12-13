@@ -16,7 +16,7 @@ use futures::future::BoxFuture;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator};
 use scandal::format::FilePlan;
 use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
-use scandal::io::{ObjectId, ObjectSpec};
+use scandal::io::ObjectSpec;
 use scandal::plan::{AggRequest, EvidenceSource, IoCx};
 use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::ExecutionCtx;
@@ -173,7 +173,6 @@ impl DuckDbFile {
     /// only the dynamic conjuncts pruned.
     fn surviving_row_groups(
         &self,
-        object: ObjectId,
         request: &ScanRequest,
         io: &mut IoCx<'_>,
     ) -> (Vec<usize>, u64, u64) {
@@ -189,8 +188,7 @@ impl DuckDbFile {
                 Arc::clone(&self.table),
                 Arc::clone(&self.meta_store),
                 rg,
-            )
-            .with_object_id(object);
+            );
             if !falsifies(request.open_conjuncts(), &evidence, io, &mut ctx) {
                 surviving.push(rg);
             } else if request.has_open_dynamic_conjuncts()
@@ -229,7 +227,7 @@ impl LazyNode for DuckDbFile {
     }
 
     fn is_reusable_metadata(&self) -> bool {
-        true
+        self.meta_store.reusable()
     }
 
     fn has_exact_row_count(&self) -> bool {
@@ -297,7 +295,7 @@ impl DuckDbFile {
                     .with_file_zones(request, || Arc::new(self.clone())));
             }
             let (surviving, static_zones_pruned, dynamic_zones_pruned) =
-                self.surviving_row_groups(object, request, io);
+                self.surviving_row_groups(request, io);
             let plan = FilePlan {
                 static_zones_pruned,
                 dynamic_zones_pruned,

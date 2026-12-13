@@ -41,14 +41,13 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::TryStreamExt;
 use rustc_hash::FxHashMap;
-use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
 use scandal::format::{PlanPart, ScanNeeds, ScanSpec, ScanTuning};
-use scandal::io::{CoalesceConfig, ReadTarget};
+use scandal::io::CoalesceConfig;
 use scandal::plan::{ColMask, FieldPath, IoCx};
+use scandal::probe::ProbeCache;
 use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
 use vortex_array::VortexSessionExecute;
-use vortex_array::buffer::BufferHandle;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 
 use super::sorted_input::SortedInput;
@@ -536,10 +535,7 @@ async fn hydrate_deferred_columns_via_random_probe(
         .collect::<DFResult<Vec<_>>>()?;
     let file_plans = parts.into_iter().map(|part| part.plan).collect();
     let pre_open_metrics = pump.metrics();
-    let cache = Arc::new(S3FifoCache::<ReadTarget, BufferHandle>::new(
-        16 * 1024 * 1024,
-        4 * 1024 * 1024,
-    ));
+    let cache = ProbeCache::new(io.scope().scheduler(), 16 << 20, 4 << 20);
     let mut probe: RandomProbe =
         Probe::open_files_in_scope(file_plans, proj_mask, None, io.scope(), cache)
             .with_session(sess.clone());

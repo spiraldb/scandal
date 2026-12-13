@@ -8,11 +8,10 @@ use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::ArrayRef;
-use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use scandal::io::{ByteRead, FormatBatch, IoIntent, IoRequest, ObjectId, Priority, ReadTarget};
+use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, Priority, ReadTarget};
 use scandal::plan::{
     DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
     ReadBuffers, RowSet, SeekGranularity, SortOrder,
@@ -22,11 +21,8 @@ use crate::catalog::{
     DuckDbCatalog, DuckDbColumnDef, DuckDbColumnSegments, DuckDbSegmentDesc, DuckDbTableMeta,
 };
 use crate::codec::{BlockPayloadMap, DuckDbColumnDecoder};
-use crate::deser::{MetaBlockPointer, MetaReadError, MetadataBlockStore};
-use crate::header::{
-    BLOCK_START, DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE, DuckDbChecksum,
-    DuckDbFileHeader,
-};
+use crate::deser::{MetaReadError, MetadataBlockStore};
+use crate::header::{DEFAULT_BLOCK_HEADER_SIZE, DuckDbChecksum, DuckDbFileHeader};
 use crate::lazy::{DuckDbLazyRowGroup, DuckDbLazyTable, DuckDbOpenOptions};
 use crate::stats::DuckDbRowGroupEvidence;
 use crate::types::DuckDbCompression;
@@ -323,7 +319,7 @@ impl DuckDbFieldTable {
             .load_column_segments(&self.meta_store, self.row_group_idx, col_idx)
             .map_err(|e| match e {
                 MetaReadError::NeedBlock(b) => {
-                    vortex_err!("Missing prefetched DuckDB metadata block {b}")
+                    vortex_err!("Missing prefetched DuckDB metadata block {b} for column {col_idx}. Open with eager column discovery for synchronous access")
                 }
                 MetaReadError::Corrupt(err) => err,
             })?;
@@ -359,6 +355,7 @@ impl FieldTable for DuckDbFieldTable {
 /// Opened sans-IO handle to a `.duckdb` database file (`Catalog` + `MetadataBlockStore`).
 #[derive(Clone, Debug)]
 pub struct DuckDbDatabase {
+    pub(crate) registry: Option<std::sync::Weak<scandal::io::IoScheduler>>,
     object_id: ObjectId,
     catalog: Arc<DuckDbCatalog>,
     meta_store: Arc<MetadataBlockStore>,
@@ -366,28 +363,14 @@ pub struct DuckDbDatabase {
 }
 
 impl DuckDbDatabase {
-    /// Opens and parses a `.duckdb` database file asynchronously through `IoScheduler` (`0` syscalls in core!):
-    /// 1. Small files (`<= 512 KiB`) with known object length open in **1 single S3 GET**.
-    /// 2. Otherwise reads the `12,288`-byte header prefix (`MainHeader` + dual `DatabaseHeader`s).
-    /// 3. Reads `free_list` + `meta_block` and fetches all remaining metadata blocks in **1 coalesced batch**.
+    /// Open with eager column discovery and the default read policy.
     pub async fn open(object_id: ObjectId, io: &mut IoCx<'_>) -> VortexResult<Self> {
         Self::open_with_options(object_id, DuckDbOpenOptions::new(), io).await
     }
 
-    /// Opens a `.duckdb` database file with explicit [`DuckDbOpenOptions`] (supporting S3 1-RTT
-    /// pipelined tail metadata open and deferred per-RowGroup `Plan::Lazy` expansion).
-    pub async fn open_with_options(
-        object_id: ObjectId,
-        options: DuckDbOpenOptions,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<Self> {
-        let staged = stage_open_round1_sync(object_id, options, io);
-        finish_open_after_round1(object_id, options, staged, io).await
-    }
-
     /// Opens a `.duckdb` database synchronously from an in-memory [`Bytes`] image (zero I/O, zero syscalls).
     pub fn from_bytes(object_id: ObjectId, file_bytes: &Bytes) -> VortexResult<Self> {
-        Self::from_bytes_with_options(object_id, file_bytes, DuckDbOpenOptions::new())
+        crate::discovery::from_image(object_id, file_bytes, DuckDbOpenOptions::new())
     }
 
     pub(crate) fn from_raw_parts(
@@ -398,80 +381,29 @@ impl DuckDbDatabase {
     ) -> Self {
         Self {
             object_id,
+            registry: None,
             catalog,
             meta_store,
             options,
         }
     }
 
-    pub(crate) fn from_bytes_with_options(
-        object_id: ObjectId,
-        file_bytes: &Bytes,
-        options: DuckDbOpenOptions,
-    ) -> VortexResult<Self> {
-        let header = DuckDbFileHeader::parse_prefix(file_bytes.as_ref())?;
-        let meta_store = MetadataBlockStore::with_header(header.clone());
-        if let Ok(hdr_end) = usize::try_from(BLOCK_START)
-            && file_bytes.len() >= hdr_end
-        {
-            meta_store.set_raw_header(file_bytes.slice(..hdr_end));
-        }
-        let alloc_sz = usize::try_from(header.active_db.block_alloc_size)
-            .map_err(|_| vortex_err!("block_alloc_size overflow"))?;
-
-        let load_from_mem = |bid: i64, store: &MetadataBlockStore| -> VortexResult<()> {
-            if store.contains(bid) {
-                return Ok(());
-            }
-            let off = header.active_db.block_file_offset(bid)?;
-            let off_usize =
-                usize::try_from(off).map_err(|_| vortex_err!("block offset overflow"))?;
-            vortex_ensure!(
-                off_usize + alloc_sz <= file_bytes.len(),
-                "In-memory .duckdb image truncated at block {bid}"
-            );
-            let raw = &file_bytes.as_ref()[off_usize..off_usize + alloc_sz];
-            DuckDbChecksum::verify_block(raw, off)?;
-            store.insert_raw(bid, file_bytes.slice(off_usize..off_usize + alloc_sz));
-            Ok(())
-        };
-
-        // `file_bytes` is already resident in memory (e.g. 1-GET small-file fast path), so load
-        // all registered `free_list` metadata blocks unconditionally in 0 I/O even when
-        // `options.defer_column_metadata == true`!
-        if header.active_db.has_meta_block() {
-            let free_ptr = MetaBlockPointer::new(header.active_db.free_list, 0);
-            if free_ptr.is_valid() {
-                load_from_mem(free_ptr.block_id(), &meta_store)?;
-                loop {
-                    match DuckDbCatalog::read_registered_metadata_blocks(&header, &meta_store) {
-                        Ok(ids) => {
-                            for id in ids {
-                                load_from_mem(id, &meta_store)?;
-                            }
-                            break;
-                        }
-                        Err(MetaReadError::NeedBlock(bid)) => load_from_mem(bid, &meta_store)?,
-                        Err(MetaReadError::Corrupt(e)) => return Err(e),
-                    }
-                }
-            }
-        }
-
-        let catalog = loop {
-            match DuckDbCatalog::parse(header.clone(), &meta_store) {
-                Ok(cat) => break cat,
-                Err(MetaReadError::NeedBlock(bid)) => load_from_mem(bid, &meta_store)?,
-                Err(MetaReadError::Corrupt(e)) => return Err(e),
-            }
-        };
-
-        Ok(Self {
-            object_id,
-            catalog: Arc::new(catalog),
-            meta_store: Arc::new(meta_store),
-            options,
-        })
+    // In-memory images have a caller-supplied object id. An I/O open
+    // already knows the unique registry in which that id was allocated.
+    pub(crate) fn table_on(
+        &self,
+        table_name: &str,
+        scheduler: &Arc<scandal::io::IoScheduler>,
+    ) -> VortexResult<&DuckDbTableMeta> {
+        vortex_ensure!(
+            self.registry
+                .as_ref()
+                .is_none_or(|id| id.ptr_eq(&Arc::downgrade(scheduler))),
+            "DuckDB object belongs to another I/O scheduler"
+        );
+        self.catalog()
+            .table(table_name)
+            .ok_or_else(|| vortex_err!("DuckDB table {table_name:?} not found in catalog"))
     }
 
     /// Returns the parsed [`DuckDbCatalog`].
@@ -658,347 +590,4 @@ pub(crate) fn build_single_row_group_plan(
     } else {
         indexed_plan
     }
-}
-
-pub(crate) enum StagedOpenRound1<'s> {
-    SmallWholeFile {
-        len_usize: usize,
-        batch: FormatBatch<'s>,
-    },
-    HeaderAndTail {
-        spec_tail_info: Option<(i64, usize)>,
-        batch: FormatBatch<'s>,
-    },
-}
-
-/// Synchronously stages Round-Trip 1 of [`DuckDbDatabase::open_with_options`] onto `io` (so
-/// `NodeTask::flushed_fetches()` increments immediately with zero duplicate GETs).
-pub(crate) fn stage_open_round1_sync<'s>(
-    object_id: ObjectId,
-    options: DuckDbOpenOptions,
-    io: &mut IoCx<'s>,
-) -> StagedOpenRound1<'s> {
-    let known_len = io.scheduler().object_len(object_id);
-
-    if let Some(file_len) = known_len
-        && file_len >= BLOCK_START
-        && file_len <= options.small_file_single_get_limit
-        && let Ok(len_u32) = u32::try_from(file_len)
-        && let Ok(len_usize) = usize::try_from(file_len)
-    {
-        let batch = io.submit_fetch(
-            [ReadTarget::new(object_id, ByteRead::range(0, len_u32))],
-            Priority::Pioneer,
-        );
-        return StagedOpenRound1::SmallWholeFile { len_usize, batch };
-    }
-
-    let hdr_len = u32::try_from(BLOCK_START).unwrap_or(12_288);
-    let mut r1_targets = vec![ReadTarget::new(object_id, ByteRead::range(0, hdr_len))];
-    let mut spec_tail_info: Option<(i64, usize)> = None;
-
-    if options.speculative_tail_blocks > 0
-        && let Some(file_len) = known_len
-        && file_len > BLOCK_START
-        && (file_len - BLOCK_START).is_multiple_of(DEFAULT_BLOCK_ALLOC_SIZE)
-    {
-        let total_blocks = (file_len - BLOCK_START) / DEFAULT_BLOCK_ALLOC_SIZE;
-        let tail_cnt = (options.speculative_tail_blocks as u64).min(total_blocks);
-        if tail_cnt > 0
-            && let Ok(tail_len_u32) = u32::try_from(tail_cnt * DEFAULT_BLOCK_ALLOC_SIZE)
-            && let Ok(first_bid) = i64::try_from(total_blocks - tail_cnt)
-            && let Ok(cnt_usize) = usize::try_from(tail_cnt)
-        {
-            let tail_off = BLOCK_START + (total_blocks - tail_cnt) * DEFAULT_BLOCK_ALLOC_SIZE;
-            r1_targets.push(ReadTarget::new(
-                object_id,
-                ByteRead::range(tail_off, tail_len_u32),
-            ));
-            spec_tail_info = Some((first_bid, cnt_usize));
-        }
-    }
-
-    let batch = io.submit_fetch(r1_targets.iter().copied(), Priority::Pioneer);
-    StagedOpenRound1::HeaderAndTail {
-        spec_tail_info,
-        batch,
-    }
-}
-
-pub(crate) async fn finish_open_after_round1(
-    object_id: ObjectId,
-    options: DuckDbOpenOptions,
-    staged: StagedOpenRound1<'_>,
-    io: &mut IoCx<'_>,
-) -> VortexResult<DuckDbDatabase> {
-    match staged {
-        StagedOpenRound1::SmallWholeFile { len_usize, batch } => {
-            let handles = batch.wait().await?;
-            let slice = host_slice(&handles[0])?;
-            vortex_ensure!(
-                slice.len() >= len_usize,
-                "Short whole-file DuckDB read: expected {len_usize}, got {}",
-                slice.len()
-            );
-            let bytes = Bytes::copy_from_slice(&slice[..len_usize]);
-            DuckDbDatabase::from_bytes_with_options(object_id, &bytes, options)
-        }
-        StagedOpenRound1::HeaderAndTail {
-            spec_tail_info,
-            batch,
-        } => {
-            let r1_handles = batch.wait().await?;
-            let hdr_slice = host_slice(&r1_handles[0])?;
-            let header = DuckDbFileHeader::parse_prefix(hdr_slice)?;
-            let meta_store = MetadataBlockStore::with_header(header.clone());
-            if let Ok(hdr_end) = usize::try_from(BLOCK_START)
-                && hdr_slice.len() >= hdr_end
-            {
-                meta_store.set_raw_header(Bytes::copy_from_slice(&hdr_slice[..hdr_end]));
-            }
-
-            let mut speculative_raw: FxHashMap<i64, Bytes> = FxHashMap::default();
-            if let Some((first_bid, cnt)) = spec_tail_info
-                && r1_handles.len() >= 2
-                && header.active_db.block_alloc_size == DEFAULT_BLOCK_ALLOC_SIZE
-                && let Ok(alloc_usize) = usize::try_from(DEFAULT_BLOCK_ALLOC_SIZE)
-            {
-                let tail_slice = host_slice(&r1_handles[1])?;
-                if tail_slice.len() >= cnt * alloc_usize {
-                    for i in 0..cnt {
-                        let bid = first_bid + (i as i64);
-                        let s = i * alloc_usize;
-                        speculative_raw
-                            .insert(bid, Bytes::copy_from_slice(&tail_slice[s..s + alloc_usize]));
-                    }
-                }
-            }
-
-            if !header.active_db.has_meta_block() {
-                let catalog = DuckDbCatalog::parse(header, &meta_store)
-                    .map_err(|e| vortex_err!("Catalog parse error: {e:?}"))?;
-                return Ok(DuckDbDatabase {
-                    object_id,
-                    catalog: Arc::new(catalog),
-                    meta_store: Arc::new(meta_store),
-                    options,
-                });
-            }
-
-            if !options.defer_column_metadata {
-                let mut initial_blocks = Vec::new();
-                let free_ptr = MetaBlockPointer::new(header.active_db.free_list, 0);
-                if free_ptr.is_valid() {
-                    initial_blocks.push(free_ptr.block_id());
-                }
-                let root_ptr = MetaBlockPointer::new(header.active_db.meta_block, 0);
-                if root_ptr.is_valid() && !initial_blocks.contains(&root_ptr.block_id()) {
-                    initial_blocks.push(root_ptr.block_id());
-                }
-                satisfy_from_speculative_or_fetch(
-                    object_id,
-                    &header,
-                    &initial_blocks,
-                    &mut speculative_raw,
-                    &meta_store,
-                    io,
-                )
-                .await?;
-
-                loop {
-                    match DuckDbCatalog::read_registered_metadata_blocks(&header, &meta_store) {
-                        Ok(all_meta_ids) => {
-                            let missing: Vec<i64> = all_meta_ids
-                                .into_iter()
-                                .filter(|&bid| !meta_store.contains(bid))
-                                .collect();
-                            if !missing.is_empty() {
-                                satisfy_from_speculative_or_fetch(
-                                    object_id,
-                                    &header,
-                                    &missing,
-                                    &mut speculative_raw,
-                                    &meta_store,
-                                    io,
-                                )
-                                .await?;
-                            }
-                            break;
-                        }
-                        Err(MetaReadError::NeedBlock(bid)) => {
-                            satisfy_from_speculative_or_fetch(
-                                object_id,
-                                &header,
-                                &[bid],
-                                &mut speculative_raw,
-                                &meta_store,
-                                io,
-                            )
-                            .await?;
-                        }
-                        Err(MetaReadError::Corrupt(err)) => return Err(err),
-                    }
-                }
-            } else {
-                let root_ptr = MetaBlockPointer::new(header.active_db.meta_block, 0);
-                if root_ptr.is_valid() {
-                    satisfy_from_speculative_or_fetch(
-                        object_id,
-                        &header,
-                        &[root_ptr.block_id()],
-                        &mut speculative_raw,
-                        &meta_store,
-                        io,
-                    )
-                    .await?;
-                }
-            }
-
-            let catalog = loop {
-                match DuckDbCatalog::parse(header.clone(), &meta_store) {
-                    Ok(cat) => break cat,
-                    Err(MetaReadError::NeedBlock(bid)) => {
-                        satisfy_from_speculative_or_fetch(
-                            object_id,
-                            &header,
-                            &[bid],
-                            &mut speculative_raw,
-                            &meta_store,
-                            io,
-                        )
-                        .await?;
-                    }
-                    Err(MetaReadError::Corrupt(err)) => return Err(err),
-                }
-            };
-
-            Ok(DuckDbDatabase {
-                object_id,
-                catalog: Arc::new(catalog),
-                meta_store: Arc::new(meta_store),
-                options,
-            })
-        }
-    }
-}
-
-async fn satisfy_from_speculative_or_fetch(
-    object_id: ObjectId,
-    header: &DuckDbFileHeader,
-    block_ids: &[i64],
-    speculative_raw: &mut FxHashMap<i64, Bytes>,
-    store: &MetadataBlockStore,
-    io: &mut IoCx<'_>,
-) -> VortexResult<()> {
-    let mut still_missing = Vec::new();
-    for &bid in block_ids {
-        if bid < 0 || store.contains(bid) {
-            continue;
-        }
-        if let Some(raw) = speculative_raw.remove(&bid) {
-            let off = header.active_db.block_file_offset(bid)?;
-            if DuckDbChecksum::verify_block(raw.as_ref(), off).is_ok() {
-                store.insert_raw(bid, raw);
-                continue;
-            }
-        }
-        if !still_missing.contains(&bid) {
-            still_missing.push(bid);
-        }
-    }
-    if !still_missing.is_empty() {
-        fetch_and_insert_meta_blocks(object_id, header, &still_missing, store, io).await?;
-    }
-    Ok(())
-}
-
-pub(crate) struct PendingMetaBatch<'s> {
-    unique_ids: Vec<i64>,
-    offsets: Vec<u64>,
-    alloc_usize: usize,
-    batch: FormatBatch<'s>,
-}
-
-pub(crate) fn submit_meta_blocks_sync<'s>(
-    object_id: ObjectId,
-    header: &DuckDbFileHeader,
-    block_ids: &[i64],
-    store: &MetadataBlockStore,
-    io: &mut IoCx<'s>,
-) -> VortexResult<Option<PendingMetaBatch<'s>>> {
-    let mut unique_ids = Vec::with_capacity(block_ids.len());
-    for &bid in block_ids {
-        if bid >= 0 && !store.contains(bid) && !unique_ids.contains(&bid) {
-            unique_ids.push(bid);
-        }
-    }
-    if unique_ids.is_empty() {
-        return Ok(None);
-    }
-    unique_ids.sort_unstable();
-
-    let alloc_u32 = u32::try_from(header.active_db.block_alloc_size)
-        .map_err(|e| vortex_err!("block_alloc_size exceeds u32: {e}"))?;
-    let alloc_usize = alloc_u32 as usize;
-
-    let mut targets = Vec::with_capacity(unique_ids.len());
-    let mut offsets = Vec::with_capacity(unique_ids.len());
-    for &bid in &unique_ids {
-        let off = header.active_db.block_file_offset(bid)?;
-        offsets.push(off);
-        targets.push(ReadTarget::new(object_id, ByteRead::range(off, alloc_u32)));
-    }
-
-    let batch = io.submit_fetch(targets.iter().copied(), Priority::Pioneer);
-    Ok(Some(PendingMetaBatch {
-        unique_ids,
-        offsets,
-        alloc_usize,
-        batch,
-    }))
-}
-
-pub(crate) async fn complete_meta_blocks_batch(
-    pending: PendingMetaBatch<'_>,
-    store: &MetadataBlockStore,
-) -> VortexResult<()> {
-    let handles = pending.batch.wait().await?;
-    for ((&bid, &off), handle) in pending
-        .unique_ids
-        .iter()
-        .zip(pending.offsets.iter())
-        .zip(handles.iter())
-    {
-        let slice = host_slice(handle)?;
-        vortex_ensure!(
-            slice.len() >= pending.alloc_usize,
-            "Short DuckDB metadata block {bid}: need {}, got {}",
-            pending.alloc_usize,
-            slice.len()
-        );
-        let raw = &slice[..pending.alloc_usize];
-        DuckDbChecksum::verify_block(raw, off)?;
-        store.insert_raw(bid, Bytes::copy_from_slice(raw));
-    }
-    Ok(())
-}
-
-pub(crate) async fn fetch_and_insert_meta_blocks(
-    object_id: ObjectId,
-    header: &DuckDbFileHeader,
-    block_ids: &[i64],
-    store: &MetadataBlockStore,
-    io: &mut IoCx<'_>,
-) -> VortexResult<()> {
-    if let Some(pending) = submit_meta_blocks_sync(object_id, header, block_ids, store, io)? {
-        complete_meta_blocks_batch(pending, store).await?;
-    }
-    Ok(())
-}
-
-fn host_slice(handle: &BufferHandle) -> VortexResult<&[u8]> {
-    let host = handle
-        .as_host_opt()
-        .ok_or_else(|| vortex_err!("Expected host BufferHandle"))?;
-    Ok(host.as_slice())
 }

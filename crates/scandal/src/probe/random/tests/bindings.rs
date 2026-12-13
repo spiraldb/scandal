@@ -6,12 +6,12 @@ use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use crate::budget::S3FifoCache;
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
 use crate::plan::{
     AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, IoCx, Plan, RowSet, ZoneBounds,
     ZoneSelection,
 };
+use crate::probe::ProbeCache;
 use crate::probe::{KeySchema, PointProbeProgress, Probe, ProbeWave};
 
 use super::{MemLeaf, SingleColTable};
@@ -99,7 +99,7 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
             ColMask::all(),
             Some(KeySchema::single(FieldId(0))),
             scheduler.scope().with_object_binding(routes.clone()),
-            Arc::new(S3FifoCache::new(1024, 1024)),
+            ProbeCache::new(&scheduler, 1024, 1024),
         );
         for _ in 0..2 {
             probe.push_wave(ProbeWave::from_scalar_keys([10_i64, 20_i64]))?;
@@ -164,7 +164,7 @@ fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
         ColMask::all(),
         Some(KeySchema::single(FieldId(0))),
         scheduler.scope(),
-        Arc::new(S3FifoCache::new(1024, 1024)),
+        ProbeCache::new(&scheduler, 1024, 1024),
     );
     probe.push_wave(ProbeWave::from_scalar_keys([10_i64]))?;
     let PointProbeProgress::Batch(batch) = probe.step()? else {

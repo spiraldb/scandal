@@ -33,7 +33,6 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::budget::S3FifoCache;
 use scandal::compile::Blueprint;
 use scandal::format::{OrderedScanHint, ScanNeeds, ScanTuning};
 use scandal::host::{HostIoDriver, LocalFileDriver};
@@ -42,6 +41,7 @@ use scandal::io::{
 };
 use scandal::kernel::{SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, RowSequence};
+use scandal::probe::ProbeCache;
 use scandal::probe::{
     MatchMode, PointProbeProgress, Probe, ProbeBatch, ProbeWave, RowAddress, SortedProbe,
     SortedProbeOrderMode, SortedProbeProgress,
@@ -605,16 +605,16 @@ async fn bench_random_probe_mode(
 
         let cache = if use_cache {
             // 6 MiB Data (Small + Main) + 2 MiB Pinned (DictValues/ZoneMaps) vs 44 MiB file
-            Arc::new(S3FifoCache::new(6 * 1024 * 1024, 2 * 1024 * 1024))
+            ProbeCache::new(&scheduler, 6 * 1024 * 1024, 2 * 1024 * 1024)
         } else {
-            Arc::new(S3FifoCache::new(0, 0))
+            ProbeCache::new(&scheduler, 0, 0)
         };
         let mut probe = Probe::open_files_with_cache(
             vec![plan],
             proj_mask.clone(),
             None,
             Arc::clone(&scheduler),
-            Arc::clone(&cache),
+            cache.clone(),
         )
         .with_session(session.clone());
 

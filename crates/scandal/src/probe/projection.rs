@@ -20,7 +20,8 @@ use crate::scan::compute::{PendingNestedNode, PlanPath, SelectionInputs, Selecti
 use crate::sync::Waiter;
 
 use self::deferred::Deferred;
-use super::reads::{Cache, Reads};
+use super::ProbeCache;
+use super::reads::Reads;
 use super::search::Search;
 
 #[derive(Debug)]
@@ -234,14 +235,14 @@ impl Projections {
 
     pub(super) fn poll(
         &mut self,
-        mut cache: Cache<'_>,
+        cache: &ProbeCache,
         scope: &IoScope,
         session: &mut IoSession,
         submitted: &mut usize,
         slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Waiter>> {
-        let ordinary = self.reads.poll(&mut cache, scope, session, submitted)?;
+        let ordinary = self.reads.poll(cache, scope, session, submitted)?;
         let Some(mut staged) = self.staged.take() else {
             return Ok(ordinary);
         };
@@ -251,7 +252,7 @@ impl Projections {
             if staged.reads.can_reuse() {
                 staged.reads.reuse(&self.reads.buffers);
             }
-            let list = staged.reads.poll(&mut cache, scope, session, submitted)?;
+            let list = staged.reads.poll(cache, scope, session, submitted)?;
             if list.is_none() && !staged.dirty.is_empty() {
                 for index in mem::take(&mut staged.dirty) {
                     let sel = &mut self.selections[index];

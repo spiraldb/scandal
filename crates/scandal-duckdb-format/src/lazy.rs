@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use parking_lot::RwLock;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure};
@@ -12,17 +11,15 @@ use scandal::io::ObjectId;
 use scandal::plan::{AggRequest, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan};
 
 use crate::catalog::DuckDbTableMeta;
-use crate::deser::{MetaReadError, MetadataBlockStore};
-use crate::plan::{
-    build_single_row_group_plan, complete_meta_blocks_batch, fetch_and_insert_meta_blocks,
-    finish_open_after_round1, stage_open_round1_sync, submit_meta_blocks_sync,
-};
+use crate::deser::MetadataBlockStore;
+use crate::plan::DuckDbDatabase;
+use crate::plan::build_single_row_group_plan;
 
 /// Options controlling how [`crate::plan::DuckDbDatabase::open_with_options`] and [`crate::plan::DuckDbPlanBuilder`]
 /// fetch metadata blocks and lower `RowGroup`s on NVMe vs high-TTFB cloud object storage (`S3` / `GCS`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DuckDbOpenOptions {
-    /// When `true`, `open_with_options` skips eager `free_list` prefetch of `PersistentColumnData`
+    /// When `true` with lazy row groups, `open_with_options` skips eager `free_list` prefetch of `PersistentColumnData`
     /// metadata blocks and fetches only the blocks needed to parse `Catalog` + `RowGroup` pointers.
     pub defer_column_metadata: bool,
     /// When `true`, [`crate::plan::DuckDbPlanBuilder::build`] wraps each non-empty `RowGroup` in
@@ -88,7 +85,12 @@ impl DuckDbOpenOptions {
         }
     }
 
-    /// Sets `defer_column_metadata`.
+    // Synchronous fields have no opportunity to fetch a missing block.
+    pub(crate) const fn defers_columns(self) -> bool {
+        self.lazy_row_groups && self.defer_column_metadata
+    }
+
+    /// Sets `defer_column_metadata`. Eager row groups always load their inputs.
     #[must_use]
     pub const fn with_defer_column_metadata(mut self, defer: bool) -> Self {
         self.defer_column_metadata = defer;
@@ -126,7 +128,6 @@ pub struct DuckDbLazyRowGroup {
     row_group_idx: usize,
     rg_rows: u64,
     has_deletes: bool,
-    cached_plan: RwLock<Option<Arc<Plan>>>,
 }
 
 impl std::fmt::Debug for DuckDbLazyRowGroup {
@@ -159,42 +160,7 @@ impl DuckDbLazyRowGroup {
             row_group_idx,
             rg_rows,
             has_deletes,
-            cached_plan: RwLock::new(None),
         }
-    }
-
-    fn get_or_build_concrete(&self) -> Arc<Plan> {
-        if let Some(existing) = self.cached_plan.read().as_ref() {
-            return Arc::clone(existing);
-        }
-        let built = build_single_row_group_plan(
-            self.object_id,
-            &self.table,
-            &self.meta_store,
-            self.row_group_idx,
-        );
-        let mut guard = self.cached_plan.write();
-        let entry = guard.get_or_insert_with(|| Arc::clone(&built));
-        Arc::clone(entry)
-    }
-
-    fn collect_missing_for_columns(&self, col_indices: &[usize]) -> VortexResult<Vec<i64>> {
-        let mut missing = Vec::new();
-        for &col_idx in col_indices {
-            match self
-                .table
-                .load_column_segments(&self.meta_store, self.row_group_idx, col_idx)
-            {
-                Ok(_) => {}
-                Err(MetaReadError::NeedBlock(bid)) => {
-                    if bid >= 0 && !missing.contains(&bid) {
-                        missing.push(bid);
-                    }
-                }
-                Err(MetaReadError::Corrupt(err)) => return Err(err),
-            }
-        }
-        Ok(missing)
     }
 }
 
@@ -237,45 +203,21 @@ impl LazyNode for DuckDbLazyRowGroup {
         let query = &*request.query_for(self.dtype());
         let col_indices =
             FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, query.field_masks());
-        let header = match self.table.header_copy(&self.meta_store) {
-            Ok(h) => h,
-            Err(err) => return Box::pin(async move { Err(err) }),
-        };
-
-        // Loop synchronously in case a concurrent worker inserted `missing` into `meta_store`
-        // between `collect_missing_for_columns` and `submit_meta_blocks_sync`.
-        let first_pending = loop {
-            let missing = match self.collect_missing_for_columns(&col_indices) {
-                Ok(m) => m,
-                Err(err) => return Box::pin(async move { Err(err) }),
-            };
-            if missing.is_empty() {
-                let plan = self.get_or_build_concrete();
-                return Box::pin(async move { Ok(plan) });
-            }
-            match submit_meta_blocks_sync(self.object_id, &header, &missing, &self.meta_store, io) {
-                Ok(Some(pending)) => break pending,
-                Ok(None) => continue,
-                Err(err) => return Box::pin(async move { Err(err) }),
-            }
-        };
-
+        let load = self.table.resolve_columns(
+            &self.meta_store,
+            Some(self.object_id),
+            self.row_group_idx,
+            col_indices,
+            io,
+        );
         Box::pin(async move {
-            complete_meta_blocks_batch(first_pending, &self.meta_store).await?;
-
-            let mut missing = self.collect_missing_for_columns(&col_indices)?;
-            while !missing.is_empty() {
-                fetch_and_insert_meta_blocks(
-                    self.object_id,
-                    &header,
-                    &missing,
-                    &self.meta_store,
-                    io,
-                )
-                .await?;
-                missing = self.collect_missing_for_columns(&col_indices)?;
-            }
-            Ok(self.get_or_build_concrete())
+            load.await?;
+            Ok(build_single_row_group_plan(
+                self.object_id,
+                &self.table,
+                &self.meta_store,
+                self.row_group_idx,
+            ))
         })
     }
 }
@@ -289,7 +231,6 @@ pub struct DuckDbLazyTable {
     row_count: u64,
     has_no_deletes: bool,
     options: DuckDbOpenOptions,
-    cached_plan: RwLock<Option<Arc<Plan>>>,
 }
 
 impl std::fmt::Debug for DuckDbLazyTable {
@@ -320,7 +261,6 @@ impl DuckDbLazyTable {
             row_count,
             has_no_deletes: false,
             options,
-            cached_plan: RwLock::new(None),
         }
     }
 
@@ -374,19 +314,9 @@ impl LazyNode for DuckDbLazyTable {
                 )
             });
         }
-        if let Some(existing) = self.cached_plan.read().as_ref() {
-            let plan = Arc::clone(existing);
-            return Box::pin(async move { Ok(plan) });
-        }
-
-        // Synchronously stage Round-Trip 1 (whole-file 1-GET OR `12 KiB` header + speculative tail)
-        // directly on `io` so `NodeTask::flushed_fetches()` > 0 with zero duplicate GETs!
-        let staged = stage_open_round1_sync(self.object_id, self.options, io);
+        let opening = DuckDbDatabase::open_with_options(self.object_id, self.options, io);
         Box::pin(async move {
-            let db = finish_open_after_round1(self.object_id, self.options, staged, io).await?;
-            if let Some(existing) = self.cached_plan.read().as_ref() {
-                return Ok(Arc::clone(existing));
-            }
+            let db = opening.await?;
             let plan = db.table_plan(&self.table_name)?;
             vortex_ensure!(
                 plan.dtype() == &self.dtype,
@@ -395,9 +325,7 @@ impl LazyNode for DuckDbLazyTable {
                 self.dtype,
                 plan.dtype()
             );
-            let mut guard = self.cached_plan.write();
-            let entry = guard.get_or_insert_with(|| Arc::clone(&plan));
-            Ok(Arc::clone(entry))
+            Ok(plan)
         })
     }
 }

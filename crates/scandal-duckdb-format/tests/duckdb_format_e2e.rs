@@ -1523,6 +1523,62 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         lazy_db.metadata_store().len()
     );
 
+    // Every key descriptor is resident after scanning column zero.
+    // Other columns still have missing blocks and cannot veto either probe.
+    let narrow = ColMask::from_indices(vec![FieldId(0)]);
+    let _ = execute_scan_parallel(
+        lazy_db.table_plan("wide_lazy")?,
+        Arc::new(Blueprint::compile(&dt, None, narrow.clone())?),
+        Arc::clone(&lazy_sched),
+        Arc::clone(&lazy_drv),
+        2,
+        OrderMode::Unordered,
+    )?;
+    assert!(lazy_db.metadata_store().len() < all_meta_ids.len());
+    let before = lazy_drv.object_gets(lazy_oid);
+    let _ = lazy_db.open_sorted_probe::<i64>(
+        "wide_lazy",
+        FieldId(0),
+        narrow.clone(),
+        scandal::kernel::SortOrder::ascending_sql(),
+        scandal::probe::SortedProbeOrderMode::KeyOrdered,
+        Arc::clone(&lazy_sched),
+    )?;
+    let _ = lazy_db.open_random_probe("wide_lazy", narrow, Arc::clone(&lazy_sched))?;
+    assert_eq!(lazy_drv.object_gets(lazy_oid), before);
+
+    // A whole-file shortcut used to hide the missing eager dependency.
+    // The same synchronous plan must work when the budget rules it out.
+    for pool in [None, Some(scandal::SegmentBudget::new(64 << 20))] {
+        let io = Arc::new(IoScheduler::new(IoLimits::nvme(), pool));
+        let id = io.register(ObjectSpec::nvme("wide", Some(file_len)));
+        let driver = Arc::new(MemoryObjectDriver::new());
+        driver.insert(id, raw_bytes.clone());
+        let scope = io.scope();
+        let mut session = scope.session();
+        let mut cx = IoCx::new(&scope, &mut session);
+        let options = DuckDbOpenOptions::new()
+            .with_defer_column_metadata(true)
+            .with_small_file_single_get_limit(u64::MAX);
+        let db = drive_async_with_driver(
+            &io,
+            driver.as_ref(),
+            DuckDbDatabase::open_with_options(id, options, &mut cx),
+        )?;
+        let plan = db.table_plan("wide_lazy")?;
+        let pred = bound::lt(bound::col("id", dt.clone()), bound::lit(500_i64));
+        let bp = Blueprint::compile(&dt, Some(pred), ColMask::from_indices(vec![FieldId(23)]))?;
+        let batches = execute_scan_parallel(
+            plan,
+            Arc::new(bp),
+            Arc::clone(&io),
+            driver,
+            2,
+            OrderMode::Unordered,
+        )?;
+        assert_eq!(batches.iter().map(|b| b.len()).sum::<usize>(), 500);
+    }
+
     // 3. Verify unopened `DuckDbLazyTable` (`0` GETs before `Scan`, `0` GETs for `COUNT(*)` with
     //    `with_guaranteed_no_deletes(true)`, and exact lazy open + scan on S3 `DuckDbOpenOptions::s3()`)!
     let tbl_sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
@@ -2006,8 +2062,8 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
 
 #[test]
 fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -> VortexResult<()> {
-    use scandal::budget::S3FifoCache;
     use scandal::kernel::{CoalesceConfig, SortOrder};
+    use scandal::probe::ProbeCache;
     use scandal::probe::random::{
         KeySchema, PointProbeProgress, ProbeWave, RandomProbe, RowAddress,
     };
@@ -2049,12 +2105,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     // Tight `1.5 MiB` Data tier (holds ~6 `256 KiB` data blocks across ~9-12 blocks in 4 RowGroups,
     // forcing `Data`-tier S3-FIFO evictions while keeping the newest RowGroup's 3 column blocks hot!)
     // + `2 MiB` Pinned tier so `.duckdb` metadata blocks in `CacheTier::Pinned` NEVER get evicted!
-    let cache = Arc::new(S3FifoCache::with_shards(
-        1536 * 1024,
-        2 * 1024 * 1024,
-        1,
-        512,
-    ));
+    let cache = ProbeCache::for_block_size(&sched, 1536 * 1024, 2 * 1024 * 1024, 256 * 1024);
 
     let db = {
         let scope = sched.scope();
@@ -2077,7 +2128,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
         "rand_tbl",
         ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
         Arc::clone(&sched),
-        Arc::clone(&cache),
+        cache.clone(),
     )?;
 
     // Wave 1: Unsorted `_row_id`s across all 4 RowGroups, including:
@@ -2214,7 +2265,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
             "rand_tbl",
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
             Arc::clone(&sched),
-            Arc::clone(&cache),
+            cache,
         )?
         .with_key_schema(KeySchema::sorted_primary(
             FieldId(0),

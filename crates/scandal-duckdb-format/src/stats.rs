@@ -23,10 +23,6 @@ use scandal::plan::{
 use crate::catalog::{DuckDbColumnSegments, DuckDbStatsVecExt, DuckDbTableMeta};
 use crate::deser::{MetaReadError, MetadataBlockStore};
 use crate::header::DEFAULT_BLOCK_ALLOC_SIZE;
-use crate::plan::{
-    PendingMetaBatch, complete_meta_blocks_batch, fetch_and_insert_meta_blocks,
-    submit_meta_blocks_sync,
-};
 use crate::types::DuckDbStats;
 
 /// Per-RowGroup `EvidenceSource` backed by pre-fetched or lazily-loaded DuckDB `MetadataBlockStore` (`0` data-block I/O).
@@ -125,52 +121,26 @@ impl DuckDbRowGroupEvidence {
         })
     }
 
-    fn stage_or_resolve_zone_stats<'s>(
-        &self,
+    fn resolve_stats<'a>(
+        &'a self,
         col: FieldId,
-        io: &mut IoCx<'s>,
-    ) -> VortexResult<Result<Option<ZoneStats>, PendingMetaBatch<'s>>> {
-        loop {
-            match self.try_column_zone_stats_sync(col) {
-                Ok(st) => return Ok(Ok(st)),
-                Err(MetaReadError::Corrupt(err)) => return Err(err),
-                Err(MetaReadError::NeedBlock(bid)) => {
-                    let oid = self.object_id.ok_or_else(|| {
-                        vortex_err!("Missing prefetched DuckDB metadata block {bid}")
-                    })?;
-                    let header = self.table.header_copy(&self.meta_store)?;
-                    if let Some(pending) =
-                        submit_meta_blocks_sync(oid, &header, &[bid], &self.meta_store, io)?
-                    {
-                        return Ok(Err(pending));
-                    }
-                }
-            }
-        }
-    }
-
-    async fn finish_pending_zone_stats(
-        &self,
-        col: FieldId,
-        first_pending: PendingMetaBatch<'_>,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<Option<ZoneStats>> {
-        complete_meta_blocks_batch(first_pending, &self.meta_store).await?;
-        let mut need = match self.try_column_zone_stats_sync(col) {
-            Ok(st) => return Ok(st),
-            Err(MetaReadError::NeedBlock(bid)) => bid,
-            Err(MetaReadError::Corrupt(err)) => return Err(err),
-        };
-        let oid = self
-            .object_id
-            .ok_or_else(|| vortex_err!("Missing prefetched DuckDB metadata block {need}"))?;
-        let header = self.table.header_copy(&self.meta_store)?;
-        loop {
-            fetch_and_insert_meta_blocks(oid, &header, &[need], &self.meta_store, io).await?;
-            match self.try_column_zone_stats_sync(col) {
-                Ok(st) => return Ok(st),
-                Err(MetaReadError::NeedBlock(next_bid)) => need = next_bid,
-                Err(MetaReadError::Corrupt(err)) => return Err(err),
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Option<ZoneStats>>> {
+        match self.try_column_zone_stats_sync(col) {
+            Ok(stats) => Box::pin(async move { Ok(stats) }),
+            Err(MetaReadError::Corrupt(e)) => Box::pin(async move { Err(e) }),
+            Err(MetaReadError::NeedBlock(_)) => {
+                let load = self.table.resolve_columns(
+                    &self.meta_store,
+                    self.object_id,
+                    self.row_group_idx,
+                    vec![col.0],
+                    io,
+                );
+                Box::pin(async move {
+                    load.await?;
+                    self.column_zone_stats(col)
+                })
             }
         }
     }
@@ -227,27 +197,13 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
         let Some(col) = FieldMaskOps::physical_field(input, &self.table.struct_dtype) else {
             return Box::pin(async { Ok(None) });
         };
-        let bounds = self.bounds.clone();
-        let in_dt = input.dtype().clone();
-        let agg = agg.clone();
-        let stat_dt = stat_dtype.clone();
-
-        match self.stage_or_resolve_zone_stats(col, io) {
-            Ok(Ok(st)) => Box::pin(async move {
-                if st.is_none() {
-                    return Ok(None);
-                }
-                ZoneStats::bind_stat_array(&[st], &bounds, &in_dt, &agg, &stat_dt)
-            }),
-            Err(err) => Box::pin(async move { Err(err) }),
-            Ok(Err(pending)) => Box::pin(async move {
-                let st = self.finish_pending_zone_stats(col, pending, io).await?;
-                if st.is_none() {
-                    return Ok(None);
-                }
-                ZoneStats::bind_stat_array(&[st], &bounds, &in_dt, &agg, &stat_dt)
-            }),
-        }
+        let stats = self.resolve_stats(col, io);
+        Box::pin(async move {
+            let Some(st) = stats.await? else {
+                return Ok(None);
+            };
+            ZoneStats::bind_stat_array(&[Some(st)], &self.bounds, input.dtype(), agg, stat_dtype)
+        })
     }
 
     fn eval_aggregate<'a>(
@@ -273,24 +229,14 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
         let Some(col) = req.physical_field(&self.table.struct_dtype) else {
             return Box::pin(async move { Ok(vec![None; n]) });
         };
-        let req_owned = req.clone();
-        let rg_rows = self.rg_rows;
-
-        match self.stage_or_resolve_zone_stats(col, io) {
-            Ok(Ok(Some(st))) => {
-                let partial = req_owned.try_satisfy_from_zone_stats(Some(&st), rg_rows, None);
-                Box::pin(async move { Ok(vec![partial]) })
-            }
-            Ok(Ok(None)) => Box::pin(async move { Ok(vec![None; n]) }),
-            Err(err) => Box::pin(async move { Err(err) }),
-            Ok(Err(pending)) => Box::pin(async move {
-                let Some(st) = self.finish_pending_zone_stats(col, pending, io).await? else {
-                    return Ok(vec![None; n]);
-                };
-                let partial = req_owned.try_satisfy_from_zone_stats(Some(&st), rg_rows, None);
-                Ok(vec![partial])
-            }),
-        }
+        let stats = self.resolve_stats(col, io);
+        Box::pin(async move {
+            let Some(st) = stats.await? else {
+                return Ok(vec![None; n]);
+            };
+            let partial = req.try_satisfy_from_zone_stats(Some(&st), self.rg_rows, None);
+            Ok(vec![partial])
+        })
     }
 }
 

@@ -7,10 +7,7 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use super::header::{
-    DEFAULT_BLOCK_HEADER_SIZE, DuckDbFileHeader, INVALID_BLOCK_ID, INVALID_INDEX,
-    METADATA_BLOCK_COUNT,
-};
+use super::header::{DuckDbFileHeader, INVALID_BLOCK_ID, INVALID_INDEX, METADATA_BLOCK_COUNT};
 
 /// Field tag (`0xFFFF`) terminating every serialized DuckDB TLV object.
 pub const MESSAGE_TERMINATOR_FIELD_ID: u16 = 0xFFFF;
@@ -89,14 +86,23 @@ impl DataBlockPointer {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+enum Retention {
+    #[default]
+    Reusable,
+    Execution,
+    // Deferred reads can populate a shared descriptor cache, but their
+    // backing bytes die with this one evidence or expansion operation.
+    Operation(Arc<MetadataBlockStore>),
+}
+
 /// Pre-fetched or lazily-populated, checksum-verified map of DuckDB metadata blocks (`block_id -> 262,136B payload`).
 #[derive(Clone, Debug, Default)]
 pub struct MetadataBlockStore {
     header: Option<DuckDbFileHeader>,
     sub_block_size: usize,
     blocks: Arc<RwLock<FxHashMap<i64, Bytes>>>,
-    raw_header: Arc<RwLock<Option<Bytes>>>,
-    raw_blocks: Arc<RwLock<FxHashMap<i64, Bytes>>>,
+    retention: Retention,
 }
 
 impl MetadataBlockStore {
@@ -107,8 +113,7 @@ impl MetadataBlockStore {
             header: None,
             sub_block_size,
             blocks: Arc::new(RwLock::new(FxHashMap::default())),
-            raw_header: Arc::new(RwLock::new(None)),
-            raw_blocks: Arc::new(RwLock::new(FxHashMap::default())),
+            retention: Retention::Reusable,
         }
     }
 
@@ -118,10 +123,7 @@ impl MetadataBlockStore {
         let sub_block_size = header.active_db.metadata_sub_block_size();
         Self {
             header: Some(header),
-            sub_block_size,
-            blocks: Arc::new(RwLock::new(FxHashMap::default())),
-            raw_header: Arc::new(RwLock::new(None)),
-            raw_blocks: Arc::new(RwLock::new(FxHashMap::default())),
+            ..Self::new(sub_block_size)
         }
     }
 
@@ -132,47 +134,39 @@ impl MetadataBlockStore {
         self.header.as_ref()
     }
 
-    /// Records the raw `12,288`-byte verified file header prefix for `S3FifoCache` `Pinned` tier seeding.
-    pub fn set_raw_header(&self, raw_hdr: Bytes) {
-        *self.raw_header.write() = Some(raw_hdr);
-    }
-
-    /// Returns the raw `12,288`-byte verified file header prefix if retained.
-    #[must_use]
-    pub fn raw_header(&self) -> Option<Bytes> {
-        self.raw_header.read().clone()
-    }
-
-    /// Returns `true` if `block_id` is already loaded.
-    #[inline]
-    #[must_use]
-    pub fn contains(&self, block_id: i64) -> bool {
-        self.blocks.read().contains_key(&block_id)
-    }
-
-    /// Inserts a checksum-verified block payload (`262,136` B, header already stripped).
-    pub fn insert(&self, block_id: i64, payload: Bytes) {
-        self.blocks.write().insert(block_id, payload);
-    }
-
-    /// Inserts a full checksum-verified on-disk block (`block_alloc_size` B including 8B checksum header),
-    /// retaining both the full raw block (for `S3FifoCache` `Pinned` tier) and zero-copy stripped payload.
-    pub fn insert_raw(&self, block_id: i64, raw_block: Bytes) {
-        if raw_block.len() >= DEFAULT_BLOCK_HEADER_SIZE {
-            let payload = raw_block.slice(DEFAULT_BLOCK_HEADER_SIZE..);
-            self.blocks.write().insert(block_id, payload);
-            self.raw_blocks.write().insert(block_id, raw_block);
+    pub(crate) fn execution(header: DuckDbFileHeader) -> Self {
+        Self {
+            retention: Retention::Execution,
+            ..Self::with_header(header)
         }
     }
 
-    /// Returns a snapshot of `(block_id, raw_block_bytes)` pairs for `S3FifoCache` `Pinned` seeding.
+    pub(crate) fn reusable(&self) -> bool {
+        matches!(self.retention, Retention::Reusable)
+    }
+
+    pub(crate) fn operation(self: &Arc<Self>) -> Self {
+        debug_assert!(!matches!(self.retention, Retention::Operation(_)));
+        Self {
+            retention: Retention::Operation(Arc::clone(self)),
+            header: self.header.clone(),
+            ..Self::new(self.sub_block_size)
+        }
+    }
+
+    /// Returns true if the block is already resident.
     #[must_use]
-    pub fn raw_blocks_snapshot(&self) -> Vec<(i64, Bytes)> {
-        self.raw_blocks
-            .read()
-            .iter()
-            .map(|(&bid, b)| (bid, b.clone()))
-            .collect()
+    pub fn contains(&self, id: i64) -> bool {
+        self.blocks.read().contains_key(&id)
+            || matches!(&self.retention, Retention::Operation(base) if base.contains(id))
+    }
+
+    /// Publish an immutable verified payload. Release racing owners outside the lock.
+    pub fn insert(&self, block_id: i64, payload: Bytes) {
+        let mut blocks = self.blocks.write();
+        if let std::collections::hash_map::Entry::Vacant(entry) = blocks.entry(block_id) {
+            entry.insert(payload);
+        }
     }
 
     /// Returns the number of loaded metadata blocks.
@@ -205,7 +199,11 @@ impl MetadataBlockStore {
         let bid = ptr.block_id();
         let guard = self.blocks.read();
         let Some(block_bytes) = guard.get(&bid) else {
-            return Err(MetaReadError::NeedBlock(bid));
+            drop(guard);
+            return match &self.retention {
+                Retention::Operation(base) => base.sub_block(ptr),
+                _ => Err(MetaReadError::NeedBlock(bid)),
+            };
         };
         let start = idx * self.sub_block_size;
         let end = start + self.sub_block_size;

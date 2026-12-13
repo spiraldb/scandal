@@ -8,13 +8,13 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
-use crate::budget::S3FifoCache;
 use crate::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec, Priority,
     ReadResult, ReadTarget,
 };
 use crate::kernel::SortOrder;
 use crate::plan::{ColMask, EvalCx, FieldId, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::probe::ProbeCache;
 use crate::probe::random::{KeySchema, PointProbeProgress, Probe, ProbeWave, RowAddress};
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::{ResolvedDeleteSource, WindowedPlan};
@@ -165,8 +165,13 @@ fn a_complete_window_can_still_lack_pages_for_the_inner_search() -> VortexResult
 fn only_the_probe_cache_can_keep_bytes_across_waves() -> VortexResult<()> {
     for capacity in [0, 4096] {
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let mut probe = Probe::open(paged_struct(&io), ColMask::all(), Arc::clone(&io))
-            .with_cache(Arc::new(S3FifoCache::new(capacity, 0)));
+        let mut probe = Probe::open_files_with_cache(
+            vec![paged_struct(&io)],
+            ColMask::all(),
+            None,
+            Arc::clone(&io),
+            ProbeCache::new(&io, capacity, 0),
+        );
         for wave in 0..2 {
             probe.push_wave(ProbeWave::from_row_ids(vec![RowAddress::global(1)]))?;
             if wave == 0 || capacity == 0 {

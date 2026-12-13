@@ -1,5 +1,5 @@
 //! Driver 4 (`Probe`): Sans-IO random / streaming point-lookup driver over `Plan` (`_row_id` &
-//! composite/scalar keys), backed by [`S3FifoCache`] and tight `CoalesceConfig::point_probe()` I/O.
+//! composite/scalar keys), backed by [`ProbeCache`] and tight `CoalesceConfig::point_probe()` I/O.
 
 mod chunks;
 mod decode;
@@ -16,7 +16,6 @@ use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
-use vortex_array::buffer::BufferHandle;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BitBufferMut;
@@ -24,16 +23,15 @@ use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use crate::budget::S3FifoCache;
-use crate::io::{IoLimits, IoScheduler, IoScope, IoSession, ReadTarget};
+use crate::io::{IoLimits, IoScheduler, IoScope, IoSession};
 use crate::kernel::SortOrder;
 use crate::morsel::CanonicalSlots;
 use crate::plan::{
     AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, FieldMaskOps, NodeTask, Plan,
     ReadBuffers, RowSet, ZoneSelection,
 };
+use crate::probe::ProbeCache;
 use crate::probe::projection::{Projection, Projections};
-use crate::probe::reads::Cache;
 use crate::scan::worker::WORKER_SESSION;
 use crate::sync::{WaitQueue, Waiter};
 
@@ -43,9 +41,6 @@ use super::batch::{
     CompositeKey, PointProbeProgress, PointProbeState, PointProbeStats, ProbeBatch, ProbeWave,
     RowAddress,
 };
-
-const DEFAULT_DATA_CACHE_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_PINNED_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 type CachedColBoundsMap = FxHashMap<FieldId, Vec<(Option<Scalar>, Option<Scalar>)>>;
 type ZoneBoundsFuture = NodeTask<Vec<Option<Scalar>>>;
@@ -202,32 +197,29 @@ pub struct Probe {
     prereq_wake: Arc<WaitQueue>,
     pub(super) io_scope: IoScope,
     pub(super) io_session: IoSession,
-    cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>,
+    cache: ProbeCache,
     pub(super) canonical_slots: CanonicalSlots,
     pub(super) exec_ctx: ExecutionCtx,
     pub(super) stats: PointProbeStats,
 }
 
 impl Probe {
-    /// Opens a single-file / unified-plan `Probe` driver with a dedicated `S3FifoCache`
+    /// Opens a single-file / unified-plan `Probe` driver with a dedicated `ProbeCache`
     /// (`32 MiB` Small+Main data cache + `8 MiB` pinned metadata/dictionary tier).
     #[must_use]
     pub fn open(plan: Arc<Plan>, proj_cols: ColMask, scheduler: Arc<IoScheduler>) -> Self {
-        let cache = Arc::new(S3FifoCache::new(
-            DEFAULT_DATA_CACHE_BYTES,
-            DEFAULT_PINNED_CACHE_BYTES,
-        ));
+        let cache = ProbeCache::for_scheduler(&scheduler);
         Self::open_files_with_cache(vec![plan], proj_cols, None, scheduler, cache)
     }
 
-    /// Opens a multi-file `Probe` driver sharing an explicit [`S3FifoCache`] across files & waves.
+    /// Opens a multi-file `Probe` driver sharing an explicit [`ProbeCache`] across files & waves.
     #[must_use]
     pub fn open_files_with_cache(
         file_plans: Vec<Arc<Plan>>,
         proj_cols: ColMask,
         key_schema: Option<KeySchema>,
         scheduler: Arc<IoScheduler>,
-        cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>,
+        cache: ProbeCache,
     ) -> Self {
         Self::open_files_in_scope(file_plans, proj_cols, key_schema, scheduler.scope(), cache)
     }
@@ -241,11 +233,14 @@ impl Probe {
         proj_cols: ColMask,
         key_schema: Option<KeySchema>,
         io_scope: IoScope,
-        cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>,
+        cache: ProbeCache,
     ) -> Self {
         let mut files = Vec::with_capacity(file_plans.len());
         let mut global_cursor = 0_u64;
-        let mut exec = WaveExecState::Idle;
+        let mut exec = match cache.check_scheduler(io_scope.scheduler()) {
+            Ok(()) => WaveExecState::Idle,
+            Err(e) => WaveExecState::OpenFailed(e),
+        };
         for plan in file_plans {
             let Some(row_count) = plan.row_domain().exact_count() else {
                 exec = WaveExecState::OpenFailed(vortex_err!(
@@ -324,13 +319,6 @@ impl Probe {
         self
     }
 
-    /// Overrides the [`S3FifoCache`] instance used by this `Probe` driver.
-    #[must_use]
-    pub fn with_cache(mut self, cache: Arc<S3FifoCache<ReadTarget, BufferHandle>>) -> Self {
-        self.cache = cache;
-        self
-    }
-
     /// Enqueues an unsorted [`ProbeWave`] for micro-batched execution.
     pub fn push_wave(&mut self, wave: ProbeWave) -> VortexResult<()> {
         if self.finished_input {
@@ -367,9 +355,9 @@ impl Probe {
         st
     }
 
-    /// Borrowed handle to the underlying [`S3FifoCache`].
+    /// Borrowed handle to the underlying [`ProbeCache`].
     #[must_use]
-    pub fn cache(&self) -> &Arc<S3FifoCache<ReadTarget, BufferHandle>> {
+    pub fn cache(&self) -> &ProbeCache {
         &self.cache
     }
 
@@ -637,7 +625,7 @@ impl Probe {
     fn poll_wave(&mut self, wave: &mut Projections) -> VortexResult<Option<Waiter>> {
         let mut submitted = 0;
         let result = wave.poll(
-            Cache::Random(&self.cache),
+            &self.cache,
             &self.io_scope,
             &mut self.io_session,
             &mut submitted,
