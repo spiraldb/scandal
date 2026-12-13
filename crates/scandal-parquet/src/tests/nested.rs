@@ -39,7 +39,7 @@ use scandal::plan::{
     ColMask, CompareOperator, EvalCx, FieldId, FieldMask, FieldPath, FloatOrder, IoCx, LeafNode,
     NestedNode, ReadBuffers, RowSet, ScalarCompareMode, bound,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 use crate::metadata::pq_err;
 use crate::{
@@ -326,9 +326,9 @@ fn s1_variant_and_canonical_extension_types_uuid_json() -> VortexResult<()> {
     let mut batches = Vec::new();
     for _ in 0..32 {
         match worker.step()? {
-            Progress::Batch(arr) => batches.push(arr),
-            Progress::Done => break,
-            Progress::Blocked(_) | Progress::Yield => {
+            WorkerProgress::Batch(arr) => batches.push(arr),
+            WorkerProgress::Done => break,
+            WorkerProgress::Blocked(_) | WorkerProgress::Yield => {
                 let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
             }
         }
@@ -474,9 +474,9 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
     let mut total = 0usize;
     for _ in 0..256 {
         match worker.step()? {
-            Progress::Batch(arr) => total += arr.len(),
-            Progress::Done => break,
-            Progress::Blocked(_) | Progress::Yield => {
+            WorkerProgress::Batch(arr) => total += arr.len(),
+            WorkerProgress::Done => break,
+            WorkerProgress::Blocked(_) | WorkerProgress::Yield => {
                 let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
             }
         }
@@ -683,9 +683,9 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
 
     for _ in 0..1024_u64 {
         match worker.step()? {
-            Progress::Batch(arr) => batches.push(arr),
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Batch(arr) => batches.push(arr),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 let mut reads = Vec::new();
                 scheduler.take_reads(64, &mut reads);
                 for rd in reads {
@@ -705,7 +705,7 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
                     }
                 }
             }
-            Progress::Done => break,
+            WorkerProgress::Done => break,
         }
     }
 

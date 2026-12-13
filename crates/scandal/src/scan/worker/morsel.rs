@@ -4,7 +4,7 @@ use super::*;
 use crate::scan::compute::PendingResultCacheMeta;
 use crate::scan::planner::fields::FieldDemand;
 
-impl Worker {
+impl ScanWorker {
     pub(super) fn prune_morsel(&self, execution: MorselExecution) {
         self.shared
             .output

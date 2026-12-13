@@ -25,7 +25,7 @@ use scandal::plan::{
     EvalCx, EvidenceSource, IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource,
     Plan, ReadBuffers, RowIdLeaf, RowSet, ScanQuery, ZoneBounds, eq, lit, root,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions, Step, Worker};
+use scandal::scan::{OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep};
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 use vortex_array::arrays::PrimitiveArray;
@@ -142,13 +142,13 @@ async fn wait_for_transition(waiter: Waiter, trigger: impl FnOnce()) {
     .await;
 }
 
-async fn collect(mut worker: Worker, role: Rendezvous) -> Vec<ArrayRef> {
+async fn collect(mut worker: ScanWorker, role: Rendezvous) -> Vec<ArrayRef> {
     let mut batches = Vec::new();
     // Hold the sole flat morsel until the other worker has actually registered a
     // waker on the order buffer. No sleep or scheduler timing decides this race.
     match role {
         Rendezvous::Producer(claimed, registered) => {
-            let Step::Compute(work) = worker.poll().expect("claim flat morsel") else {
+            let WorkerStep::Compute(work) = worker.poll().expect("claim flat morsel") else {
                 panic!("expected flat decode");
             };
             claimed.send(()).expect("peer alive");
@@ -158,7 +158,7 @@ async fn collect(mut worker: Worker, role: Rendezvous) -> Vec<ArrayRef> {
         }
         Rendezvous::Peer(claimed, registered) => {
             claimed.await.expect("producer claimed morsel");
-            let Step::Blocked(waiter) = worker.poll().expect("poll peer") else {
+            let WorkerStep::Blocked(waiter) = worker.poll().expect("poll peer") else {
                 panic!("expected peer to block behind the held morsel");
             };
             wait_for_transition(waiter, || registered.send(()).expect("producer alive")).await;
@@ -167,13 +167,13 @@ async fn collect(mut worker: Worker, role: Rendezvous) -> Vec<ArrayRef> {
     }
     loop {
         match worker.poll().expect("poll worker") {
-            Step::Batch(batch) => batches.push(batch),
-            Step::Compute(work) => {
+            WorkerStep::Batch(batch) => batches.push(batch),
+            WorkerStep::Compute(work) => {
                 let result = work.execute().expect("execute");
                 batches.extend(worker.complete(result).expect("complete"));
             }
-            Step::Blocked(waiter) => waiter.wait().await,
-            Step::Done => return batches,
+            WorkerStep::Blocked(waiter) => waiter.wait().await,
+            WorkerStep::Done => return batches,
         }
     }
 }
@@ -189,7 +189,7 @@ impl Host {
         self.drive(roles.into_iter().map(|role| (scan.worker(), role)))
     }
 
-    fn drive(self, workers: impl Iterator<Item = (Worker, Rendezvous)>) -> Vec<ArrayRef> {
+    fn drive(self, workers: impl Iterator<Item = (ScanWorker, Rendezvous)>) -> Vec<ArrayRef> {
         self.drive_tasks(workers.map(|(worker, role)| collect(worker, role)))
     }
 
@@ -453,7 +453,7 @@ fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
             // released at expansion would let a peer open the in-memory tail.
             let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
             for worker in &mut workers {
-                assert!(matches!(worker.poll()?, Step::Blocked(_)));
+                assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
             }
             let mut pending = Vec::new();
             assert_eq!(scheduler.take_reads(4, &mut pending), 2);
@@ -535,14 +535,14 @@ fn ordered_handoff(host: Host, mode: OrderMode, local: bool) -> VortexResult<()>
     let scan = Scan::open_with_scheduler(file, query, Arc::clone(&scheduler), mode)?;
     let mut owner = scan.worker();
     let mut peer = scan.worker();
-    assert!(matches!(owner.poll()?, Step::Blocked(_)));
+    assert!(matches!(owner.poll()?, WorkerStep::Blocked(_)));
     let (read, ack) = scheduler.issue_owned_reads(None, 1).next().expect("page");
     let batches = host.drive_tasks(std::iter::once(async move {
-        let Step::Blocked(wait) = peer.poll().expect("park peer") else {
+        let WorkerStep::Blocked(wait) = peer.poll().expect("park peer") else {
             panic!("idle ordered peer must park")
         };
         wait_for_transition(wait, || drop(owner)).await;
-        let Step::Blocked(wait) = peer.poll().expect("take over") else {
+        let WorkerStep::Blocked(wait) = peer.poll().expect("take over") else {
             panic!("ordered peer must wait for the outstanding page")
         };
         wait_for_transition(wait, || {

@@ -18,7 +18,7 @@ use crate::plan::{
     RowSet, UnnestNullHandling, UnnestSpec, ZoneBounds, col, get_item, is_null, list_contains,
     list_transform, lit, not_eq, pack, root, var,
 };
-use crate::scan::{OrderMode, Progress, Scan};
+use crate::scan::{OrderMode, Scan, WorkerProgress};
 
 use super::{ElementZones, try_resolve_unnest_list_target};
 
@@ -157,10 +157,10 @@ fn collect_rows(
     let mut actual = Vec::new();
     for _ in 0..1024 {
         let batch = match worker.step()? {
-            Progress::Batch(batch) => batch,
-            Progress::Done => return Ok(actual),
-            Progress::Yield => continue,
-            Progress::Blocked(_) => vortex_error::vortex_bail!("resident list blocked"),
+            WorkerProgress::Batch(batch) => batch,
+            WorkerProgress::Done => return Ok(actual),
+            WorkerProgress::Yield => continue,
+            WorkerProgress::Blocked(_) => vortex_error::vortex_bail!("resident list blocked"),
         };
         assert!(batch.len() <= max_rows);
         assert_eq!(batch.dtype(), virtual_dtype);
@@ -223,9 +223,9 @@ fn root_views_project_element_fields_instead_of_parent_fields() -> VortexResult<
     let mut actual = Vec::new();
     loop {
         let batch = match worker.step()? {
-            Progress::Batch(batch) => batch,
-            Progress::Done => break,
-            Progress::Yield | Progress::Blocked(_) => continue,
+            WorkerProgress::Batch(batch) => batch,
+            WorkerProgress::Done => break,
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => continue,
         };
         for row in 0..batch.len() {
             actual.push(
@@ -307,9 +307,9 @@ fn preserve_nulls_distinguishes_a_null_struct_from_a_null_list() -> VortexResult
             let mut actual = Vec::new();
             loop {
                 let batch = match worker.step()? {
-                    Progress::Batch(batch) => batch,
-                    Progress::Done => break,
-                    Progress::Yield | Progress::Blocked(_) => continue,
+                    WorkerProgress::Batch(batch) => batch,
+                    WorkerProgress::Done => break,
+                    WorkerProgress::Yield | WorkerProgress::Blocked(_) => continue,
                 };
                 for row in 0..batch.len() {
                     actual.push(batch.execute_scalar(row, &mut ctx)?.is_null());

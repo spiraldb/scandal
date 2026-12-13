@@ -45,7 +45,7 @@ use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
     RowSet, and, col, gt_eq, lit, lt,
 };
-use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
+use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SimIoMetrics {
@@ -245,7 +245,7 @@ fn drive_simulated_scan(
 
     for _ in 0..8_192_u32 {
         match worker.step()? {
-            Progress::Batch(arr) => {
+            WorkerProgress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut exec_ctx)?;
                 let p0 = st
                     .unmasked_field(0)
@@ -253,8 +253,8 @@ fn drive_simulated_scan(
                     .execute::<PrimitiveArray>(&mut exec_ctx)?;
                 rows_out.extend_from_slice(p0.as_slice::<i64>());
             }
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 scheduler.take_reads(usize::MAX, &mut in_flight);
                 if in_flight.is_empty() {
                     vortex_bail!("worker blocked without pending physical reads");
@@ -295,7 +295,7 @@ fn drive_simulated_scan(
                     .simulated_wall_ns
                     .saturating_add(driver.rtt_ns.saturating_add(xfer_ns));
             }
-            Progress::Done => {
+            WorkerProgress::Done => {
                 return Ok(RunOutcome {
                     rows_out,
                     io: driver.metrics,
@@ -926,10 +926,10 @@ mod tests {
             let mut reqs = Vec::new();
             loop {
                 match worker.step()? {
-                    Progress::Batch(arr) => rows += arr.len(),
-                    Progress::Done => break,
-                    Progress::Yield => {}
-                    Progress::Blocked(_) => {
+                    WorkerProgress::Batch(arr) => rows += arr.len(),
+                    WorkerProgress::Done => break,
+                    WorkerProgress::Yield => {}
+                    WorkerProgress::Blocked(_) => {
                         reqs.clear();
                         sched.take_reads(64, &mut reqs);
                         if !reqs.is_empty() {

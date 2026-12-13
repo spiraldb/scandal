@@ -63,7 +63,7 @@ use scandal::plan::{
     NumericOperator, Plan, ReadBuffers, RemapFieldTable, RowSet, ShareId, ZoneBounds,
     ZoneSelection, and, col, eq, gt, gt_eq, is_null, like, lit, not, numeric, root,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 fn make_exec_ctx() -> ExecutionCtx {
     EvidenceEvaluator::pruning_execution_ctx()
@@ -342,16 +342,16 @@ fn drive_scan_with_mem_io(scan: &Scan, nworkers: usize) -> VortexResult<(Vec<Arr
         let mut all_done = true;
         for w in &mut workers {
             match w.step()? {
-                Progress::Batch(arr) => {
+                WorkerProgress::Batch(arr) => {
                     all_done = false;
                     if !arr.is_empty() {
                         batches.push(arr);
                     }
                 }
-                Progress::Yield | Progress::Blocked(_) => {
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
                     all_done = false;
                 }
-                Progress::Done => {}
+                WorkerProgress::Done => {}
             }
         }
         reads_buf.clear();
@@ -558,7 +558,7 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     )?;
     let mut w = scan_cnt.worker();
     for _ in 0..64 {
-        if matches!(w.step()?, Progress::Done) {
+        if matches!(w.step()?, WorkerProgress::Done) {
             break;
         }
     }

@@ -107,7 +107,7 @@ impl Drop for Ticket {
     }
 }
 
-/// A pure CPU operation issued by [`crate::scan::Worker::poll`]. Return
+/// A pure CPU operation issued by [`crate::scan::ScanWorker::poll`]. Return
 /// its result to the same worker. Losing required work fails the scan.
 /// On a local execution error poll the issuing worker for the scan outcome.
 /// A concurrent LIMIT can close input while committed output remains.
@@ -155,7 +155,7 @@ impl IssuedCompute {
     }
 }
 
-/// A completed operation awaiting [`crate::scan::Worker::complete`].
+/// A completed operation awaiting [`crate::scan::ScanWorker::complete`].
 #[must_use]
 pub struct ComputeResult {
     output: ComputeOutput,

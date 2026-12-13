@@ -1,9 +1,9 @@
-//! Multi-slot sans-IO `Worker` (`poll` / `complete` / `step`) and `WorkerStats` (zero syscalls).
+//! Multi-slot sans-IO `ScanWorker` (`poll` / `complete` / `step`) and `WorkerStats` (zero syscalls).
 //!
-//! `Worker::poll()` runs only cheap metadata/planning transitions and submits coalescable
+//! `ScanWorker::poll()` runs only cheap metadata/planning transitions and submits coalescable
 //! I/O up to the adaptive per-worker `SegmentBudget` cap across multiple active pipeline slots
 //! (including `Plan::Lazy` footers, `RequiresIo` waves, `Filter -> Project`, and `Plan::List` waves),
-//! handing pure-CPU [`crate::scan::IssuedCompute`] units back to the host via [`Step::Compute`].
+//! handing pure-CPU [`crate::scan::IssuedCompute`] units back to the host via [`WorkerStep::Compute`].
 
 #![allow(clippy::type_complexity)]
 
@@ -86,11 +86,11 @@ use crate::sync::{OrderBuffer, OrderedStep, WaitQueue, WaitRegistration, Waiter}
 
 use super::compute::{
     CachedDictFilter, ComputeIssuer, ComputeOutcome, ComputeOutput, ComputeResult, ComputeSnapshot,
-    DecodedOutput, DictValuesKey, DriveStep, MorselExecution, MorselOperation, NestedCacheKey,
-    PendingNestedNode, PlanPath, ReadGoal, ReadyCompute, Step, WorkerExecutor,
-    col_mask_contains_path, masks_for_plan, peel_dict_plan, resolve_path_in_plan,
+    DecodedOutput, DictValuesKey, MorselExecution, MorselOperation, NestedCacheKey,
+    PendingNestedNode, PlanPath, ReadGoal, ReadyCompute, WorkerExecutor, WorkerProgress,
+    WorkerStep, col_mask_contains_path, masks_for_plan, peel_dict_plan, resolve_path_in_plan,
 };
-use super::driver::{OutputControl, PriorityOrder, Progress, Registration, Work};
+use super::driver::{OutputControl, PriorityOrder, Registration, Work};
 use super::frontier::{
     DiscoveryGuard, PartitionRun, PendingSubtree, SatisfactionBySlot, SubtreeContext,
     SubtreeSelection, WorkerReductionPhase, ZoneRecheck,
@@ -280,7 +280,7 @@ pub(super) struct WorkerHandoff {
     fold: Option<ScanAggState>,
 }
 
-/// One active in-flight pipeline slot on a [`Worker`].
+/// One active in-flight pipeline slot on a [`ScanWorker`].
 #[derive(Debug)]
 enum WorkerTask {
     /// A multi-page interval must reach the ordered head before reading elements.
@@ -368,7 +368,7 @@ enum Obligation {
 }
 
 /// Multi-slot sans-IO scan worker with deterministic RAII `Drop`.
-pub struct Worker {
+pub struct ScanWorker {
     steal_victim_hint: usize,
     /// The compiled query shared by execution and lazy expansion.
     planner: Planner,
@@ -405,16 +405,22 @@ pub struct Worker {
     shared: Registration,
 }
 
-impl fmt::Debug for Worker {
+impl fmt::Debug for ScanWorker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Worker")
+        f.debug_struct("ScanWorker")
             .field("slots", &self.slots.len())
             .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
 }
 
-impl Worker {
+/// Ready work stays local until the host explicitly requests a handoff.
+enum ReadyStep {
+    Compute(ReadyCompute),
+    Report(WorkerProgress),
+}
+
+impl ScanWorker {
     /// Attach worker-local slots, dynamic proofs and pending operations to one execution.
     #[must_use]
     pub(in crate::scan) fn bind(
@@ -828,16 +834,21 @@ impl Worker {
     /// returning the highest-priority ready `Batch`, `Compute(IssuedCompute)`, `Blocked(Waiter)`,
     /// or `Done`.
     /// A cooperative turn boundary is reported as an immediately ready waiter.
-    /// Hosts using `drive` receive an explicit `DriveStep::Yield`.
-    pub fn poll(&mut self) -> VortexResult<Step> {
+    /// Hosts using `drive` receive an explicit `WorkerProgress::Yield`.
+    pub fn poll(&mut self) -> VortexResult<WorkerStep> {
         self.transition(|worker| {
             let mut turn = worker.begin_turn();
-            let mut step = worker
-                .poll_turn(true, &mut turn)?
-                .unwrap_or_else(|| Step::Blocked(Waiter::ready()));
-            if let Step::Compute(work) = &mut step {
-                work.handoff(&worker.shared, turn);
-            }
+            let step = match worker.poll_turn(true, &mut turn)? {
+                ReadyStep::Compute(ready) => {
+                    let mut issued = worker.compute_issuer.issue(ready);
+                    issued.handoff(&worker.shared, turn);
+                    WorkerStep::Compute(issued)
+                }
+                ReadyStep::Report(WorkerProgress::Batch(batch)) => WorkerStep::Batch(batch),
+                ReadyStep::Report(WorkerProgress::Done) => WorkerStep::Done,
+                ReadyStep::Report(WorkerProgress::Blocked(waiter)) => WorkerStep::Blocked(waiter),
+                ReadyStep::Report(WorkerProgress::Yield) => WorkerStep::Blocked(Waiter::ready()),
+            };
             Ok(step)
         })
     }
@@ -855,11 +866,11 @@ impl Worker {
         &mut self,
         await_input: bool,
         turn: &mut Option<ConsumerTurn>,
-    ) -> VortexResult<Option<Step>> {
+    ) -> VortexResult<ReadyStep> {
         self.pause();
         let mut pulling = false;
         let mut step = if !self.shared.needs_input() {
-            None
+            ReadyStep::Report(WorkerProgress::Done)
         } else if self.reduction_phase == WorkerReductionPhase::Driving
             && self.compute_issuer.pending()
         {
@@ -868,17 +879,19 @@ impl Worker {
             .reduction_phase
             .before_poll(&self.shared.frontier, &mut self.agg_state)
         {
-            match step {
-                Step::Blocked(turnover) => self
+            ReadyStep::Report(match step {
+                WorkerProgress::Blocked(turnover) => self
                     .park_on(self.wake_queue.waiter(), [turnover])
-                    .map(Step::Blocked),
-                done => Some(done),
-            }
+                    .map_or(WorkerProgress::Yield, WorkerProgress::Blocked),
+                done => done,
+            })
         } else {
             pulling = await_input;
             let polled = self.poll_inner();
-            let mut step = self.settle_input(polled)?.flatten();
-            if matches!(step, Some(Step::Done)) {
+            let mut step = self
+                .settle_input(polled)?
+                .unwrap_or(ReadyStep::Report(WorkerProgress::Done));
+            if matches!(step, ReadyStep::Report(WorkerProgress::Done)) {
                 if self.compute_issuer.pending() {
                     step = self.wait_for_compute();
                 } else {
@@ -888,7 +901,7 @@ impl Worker {
             step
         };
         if pulling
-            && matches!(step, Some(Step::Blocked(_)))
+            && matches!(step, ReadyStep::Report(WorkerProgress::Blocked(_)))
             && let Some(WorkerSuspension::Park {
                 wait: Some(wait), ..
             }) = &self.suspension
@@ -901,18 +914,21 @@ impl Worker {
                 self.shared.scheduler.notify_driver();
             }
         }
-        if !matches!(step, Some(Step::Batch(_))) && !self.shared.needs_input() {
+        if !matches!(step, ReadyStep::Report(WorkerProgress::Batch(_)))
+            && !self.shared.needs_input()
+        {
             drop(step);
-            step = Some(self.drain_committed()?);
+            step = ReadyStep::Report(self.drain_committed()?);
         }
-        if let Some(Step::Batch(arr)) = step {
-            return Ok(Some(
-                self.finish_batch(arr)?.map_or(Step::Done, Step::Batch),
+        if let ReadyStep::Report(WorkerProgress::Batch(arr)) = step {
+            return Ok(ReadyStep::Report(
+                self.finish_batch(arr)?
+                    .map_or(WorkerProgress::Done, WorkerProgress::Batch),
             ));
         }
-        if matches!(step, Some(Step::Done)) {
+        if matches!(step, ReadyStep::Report(WorkerProgress::Done)) {
             self.flush_telemetry();
-        } else if step.is_none() {
+        } else if matches!(step, ReadyStep::Report(WorkerProgress::Yield)) {
             // Planning fuel and publication boundaries can also yield
             // after acquiring a payload. All three host entry points share
             // the same continuation contract here.
@@ -921,7 +937,7 @@ impl Worker {
         Ok(step)
     }
 
-    fn drain_committed(&mut self) -> VortexResult<Step> {
+    fn drain_committed(&mut self) -> VortexResult<WorkerProgress> {
         self.abort_early();
         if let Some(err) = self.shared.failure() {
             return Err(err);
@@ -929,21 +945,24 @@ impl Worker {
         if !self.shared.cancelled()
             && let Some(batch) = self.try_pop_ordered_batch()?
         {
-            return Ok(Step::Batch(batch));
+            return Ok(WorkerProgress::Batch(batch));
         }
-        Ok(Step::Done)
+        Ok(WorkerProgress::Done)
     }
 
     // Arm the same wake queue used for I/O parks. Completing host work
     // can make progress even when the worker is blocked on another input.
-    fn wait_for_compute(&mut self) -> Option<Step> {
+    fn wait_for_compute(&mut self) -> ReadyStep {
         let waiter = self.wake_queue.waiter();
         let frontier = &self.shared.frontier;
         let shared = frontier.waiter_at(frontier.epoch());
         if !self.shared.needs_input() {
-            return Some(Step::Done);
+            return ReadyStep::Report(WorkerProgress::Done);
         }
-        self.park_on(waiter, [shared]).map(Step::Blocked)
+        ReadyStep::Report(
+            self.park_on(waiter, [shared])
+                .map_or(WorkerProgress::Yield, WorkerProgress::Blocked),
+        )
     }
 
     // Arm a single wait transaction. A failed registration or a wake
@@ -1068,7 +1087,8 @@ impl Worker {
     pub fn complete(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>> {
         self.transition(|worker| {
             let turn = worker.begin_turn();
-            let out = worker.complete_turn(result)?;
+            let output = worker.compute_issuer.accept(result)?;
+            let out = worker.complete_turn(output)?;
             if out.is_none() {
                 worker.continue_compute(turn);
             }
@@ -1076,8 +1096,7 @@ impl Worker {
         })
     }
 
-    fn complete_turn(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>> {
-        let result = self.compute_issuer.accept(result)?;
+    fn complete_turn(&mut self, result: ComputeOutput) -> VortexResult<Option<ArrayRef>> {
         self.pause();
         if !self.shared.needs_input() {
             self.abort_early();
@@ -1125,33 +1144,28 @@ impl Worker {
         Ok(())
     }
 
-    /// Drives the worker through planning, automatic opportunistic I/O kicks, and CPU compute
-    /// until an output [`DriveStep::Batch`], [`DriveStep::Blocked`], or [`DriveStep::Done`] is
-    /// reached.
-    ///
-    /// Guarantees `exec.kick_io()` is called right before every [`crate::scan::IssuedCompute`] (overlapping
-    /// staged lookahead I/O with CPU decode) and whenever a batch returns with formable reads,
-    /// leaving host engines with zero state-machine discretion.
+    /// Run inline until a batch, cooperative yield, wait or end of input.
+    /// When reads can be submitted, kick I/O before compute and before returning a batch.
+    /// A yield requires another turn without waiting for a wake.
     pub fn drive(
         &mut self,
         exec_ctx: &mut ExecutionCtx,
         exec: &mut impl WorkerExecutor,
-    ) -> VortexResult<DriveStep> {
+    ) -> VortexResult<WorkerProgress> {
         self.transition(|worker| {
             let mut turn = worker.begin_turn();
             let mut remaining = exec.compute_budget().max(1);
             loop {
-                let Some(step) = worker.poll_turn(!exec.has_buffered_output(), &mut turn)? else {
-                    return Ok(DriveStep::Yield);
-                };
-                match step {
-                    Step::Batch(arr) => {
-                        if worker.shared.scheduler.has_formable_io() {
+                match worker.poll_turn(!exec.has_buffered_output(), &mut turn)? {
+                    ReadyStep::Report(progress) => {
+                        if matches!(progress, WorkerProgress::Batch(_))
+                            && worker.shared.scheduler.has_formable_io()
+                        {
                             exec.kick_io();
                         }
-                        return Ok(DriveStep::Batch(arr));
+                        return Ok(progress);
                     }
-                    Step::Compute(work) => {
+                    ReadyStep::Compute(work) => {
                         if worker.shared.scheduler.has_formable_io() {
                             exec.kick_io();
                         }
@@ -1167,53 +1181,45 @@ impl Worker {
                             if worker.shared.scheduler.has_formable_io() {
                                 exec.kick_io();
                             }
-                            return Ok(DriveStep::Batch(arr));
+                            return Ok(WorkerProgress::Batch(arr));
                         }
                         remaining -= 1;
                         if remaining == 0 {
                             let _ = worker.flush_io_if_dirty();
                             worker.continue_compute(turn);
-                            return Ok(DriveStep::Yield);
+                            return Ok(WorkerProgress::Yield);
                         }
                     }
-                    Step::Blocked(waiter) => return Ok(DriveStep::Blocked(waiter)),
-                    Step::Done => return Ok(DriveStep::Done),
                 }
             }
         })
     }
 
-    /// Convenience wrapper running one `poll` + inline `IssuedCompute::execute_with` + `complete`
-    /// step for simple synchronous callers and tests.
-    pub fn step(&mut self) -> VortexResult<Progress> {
+    /// Execute at most one ready task inline. A yield requires a fresh poll.
+    pub fn step(&mut self) -> VortexResult<WorkerProgress> {
         self.transition(|worker| {
             let mut turn = worker.begin_turn();
-            let Some(step) = worker.poll_turn(true, &mut turn)? else {
-                return Ok(Progress::Yield);
-            };
-            match step {
-                Step::Batch(arr) => Ok(Progress::Batch(arr)),
-                Step::Compute(work) => {
+            match worker.poll_turn(true, &mut turn)? {
+                ReadyStep::Report(progress) => Ok(progress),
+                ReadyStep::Compute(work) => {
                     let mut ctx = ExecutionCtx::new(worker.shared.request.session().clone());
                     let Some(res) = worker.settle_input(work.execute_with(&mut ctx))? else {
-                        return Ok(Progress::Yield);
+                        return Ok(WorkerProgress::Yield);
                     };
                     match worker.complete_turn(res)? {
-                        Some(arr) => Ok(Progress::Batch(arr)),
+                        Some(arr) => Ok(WorkerProgress::Batch(arr)),
                         None => {
                             worker.stats.yields += 1;
                             worker.continue_compute(turn);
-                            Ok(Progress::Yield)
+                            Ok(WorkerProgress::Yield)
                         }
                     }
                 }
-                Step::Blocked(waiter) => Ok(Progress::Blocked(waiter)),
-                Step::Done => Ok(Progress::Done),
             }
         })
     }
 
-    fn poll_inner(&mut self) -> VortexResult<Option<Step>> {
+    fn poll_inner(&mut self) -> VortexResult<ReadyStep> {
         let mut fuel = dispatch::PLANNING_QUANTUM;
         self.agg_state.check_valid()?;
 
@@ -1222,14 +1228,14 @@ impl Worker {
             // retries as well as admissions with the same turn budget.
             if fuel == 0 {
                 self.flush_io_if_dirty();
-                return Ok(None);
+                return Ok(ReadyStep::Report(WorkerProgress::Yield));
             }
             fuel -= 1;
             if !self.shared.needs_input() {
-                return Ok(None);
+                return Ok(ReadyStep::Report(WorkerProgress::Yield));
             }
             if let Some(batch) = self.pop_ready_batch()? {
-                return Ok(Some(Step::Batch(batch)));
+                return Ok(ReadyStep::Report(WorkerProgress::Batch(batch)));
             }
 
             // 1. Snapshot worker + steal-pool wake epochs BEFORE polling/admitting slots so any
@@ -1249,14 +1255,14 @@ impl Worker {
             let polled_progress = self.poll_slots()?;
             // 2. Drain any zero-I/O folded batches or ready contiguous `OrderBuffer` batches before extra planning.
             if let Some(batch) = self.pop_ready_batch()? {
-                return Ok(Some(Step::Batch(batch)));
+                return Ok(ReadyStep::Report(WorkerProgress::Batch(batch)));
             }
             if let Some(batch) = self.try_pop_ordered_batch()? {
-                return Ok(Some(Step::Batch(batch)));
+                return Ok(ReadyStep::Report(WorkerProgress::Batch(batch)));
             }
             if self.shared.output.is_done() {
                 self.abort_early();
-                return Ok(Some(Step::Done));
+                return Ok(ReadyStep::Report(WorkerProgress::Done));
             }
 
             // 3. If idle locally, steal already-ready in-RAM work (`UnlockIo` > `EmitBatch` >
@@ -1275,7 +1281,7 @@ impl Worker {
                             let _ = self.flush_io_if_dirty();
                             continue;
                         };
-                        return Ok(Some(Step::Compute(self.compute_issuer.issue(work))));
+                        return Ok(ReadyStep::Compute(work));
                     }
                     StealableTask::PendingMorselReads { pending, .. } => {
                         self.complete_pending_morsel_reads(*pending)?;
@@ -1291,7 +1297,7 @@ impl Worker {
             // 4. Snapshot before checking returned operations or discovering work.
             let frontier_epoch = self.shared.frontier.epoch();
             if let Some(batch) = self.pop_ready_batch()? {
-                return Ok(Some(Step::Batch(batch)));
+                return Ok(ReadyStep::Report(WorkerProgress::Batch(batch)));
             }
             if let Some(WorkerHandoff {
                 mut slots,
@@ -1317,7 +1323,7 @@ impl Worker {
             let admitted = self.advance_subtrees(&mut fuel)?;
             let flushed = self.flush_io_if_dirty();
             if self.scheduling.stopped == Some(super::AdmissionStop::PublishReads) {
-                return Ok(None);
+                return Ok(ReadyStep::Report(WorkerProgress::Yield));
             }
             if !self.ready_batches.is_empty() || (flushed && self.poll_slots()?) {
                 continue;
@@ -1331,7 +1337,7 @@ impl Worker {
                     continue;
                 };
                 let _ = self.flush_io_if_dirty();
-                return Ok(Some(Step::Compute(self.compute_issuer.issue(work))));
+                return Ok(ReadyStep::Compute(work));
             }
 
             if self.flush_io_if_dirty() {
@@ -1351,7 +1357,7 @@ impl Worker {
                     prefix_waiter.as_ref(),
                 ) {
                     self.reconsider_evidence();
-                    return Ok(Some(Step::Blocked(waiter)));
+                    return Ok(ReadyStep::Report(WorkerProgress::Blocked(waiter)));
                 }
                 // A slot's waiter advanced concurrently while registering; loop immediately!
                 continue;
@@ -1369,7 +1375,9 @@ impl Worker {
             let steal_waiter = self.shared.steal_pool.waiter_at(steal_epoch);
             if let Some(ob) = self.shared.output.order_buffer().cloned() {
                 match self.pop_ordered(&ob)? {
-                    OrderedStep::Batch { payload, .. } => return Ok(Some(Step::Batch(payload))),
+                    OrderedStep::Batch { payload, .. } => {
+                        return Ok(ReadyStep::Report(WorkerProgress::Batch(payload)));
+                    }
                     OrderedStep::Blocked(waiter) => {
                         let wake_waiter = self.wake_queue.waiter_at(wake_epoch);
                         if prefix_waiter.as_ref().is_some_and(Waiter::has_advanced) {
@@ -1381,28 +1389,28 @@ impl Worker {
                         if let Some(wait) =
                             self.park_on(wake_waiter, [waiter, steal_waiter, frontier])
                         {
-                            return Ok(Some(Step::Blocked(wait)));
+                            return Ok(ReadyStep::Report(WorkerProgress::Blocked(wait)));
                         }
                         continue;
                     }
-                    OrderedStep::Done => return Ok(Some(Step::Done)),
+                    OrderedStep::Done => return Ok(ReadyStep::Report(WorkerProgress::Done)),
                 }
             }
 
             if !self.shared.needs_input() {
                 self.abort_early();
-                return Ok(Some(Step::Done));
+                return Ok(ReadyStep::Report(WorkerProgress::Done));
             }
             if self.shared.steal_pool.total_len() == 0
                 && self.shared.frontier.is_exhausted()
                 && !steal_waiter.has_advanced()
             {
-                return Ok(Some(Step::Done));
+                return Ok(ReadyStep::Report(WorkerProgress::Done));
             }
             let wake_waiter = self.wake_queue.waiter_at(wake_epoch);
             let frontier = self.shared.frontier.waiter_at(frontier_epoch);
             if let Some(wait) = self.park_on(wake_waiter, [steal_waiter, frontier]) {
-                return Ok(Some(Step::Blocked(wait)));
+                return Ok(ReadyStep::Report(WorkerProgress::Blocked(wait)));
             }
         }
     }
@@ -2151,7 +2159,7 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
+impl Drop for ScanWorker {
     fn drop(&mut self) {
         let _callbacks = Callbacks::enter();
         self.shared.handoff = self.begin_turn();

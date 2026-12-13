@@ -26,7 +26,7 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::plan::{ColMask, Expression, IoCx, col, eq, gt_eq, lit};
-use scandal::{OrderMode, Progress, Scan};
+use scandal::{OrderMode, Scan, WorkerProgress};
 use vortex_array::buffer::BufferHandle;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_buffer::ByteBuffer;
@@ -122,7 +122,7 @@ fn read_with_scandal(
     let mut done = false;
     for _ in 0..10_000 {
         match w.step()? {
-            Progress::Batch(arr) => {
+            WorkerProgress::Batch(arr) => {
                 let mut ctx = vortex_array::ExecutionCtx::new(VortexSession::empty());
                 let arrow = arr.execute_arrow(None, &mut ctx)?;
                 let st = arrow
@@ -131,17 +131,17 @@ fn read_with_scandal(
                     .ok_or_else(|| vortex_err!("expected StructArray"))?;
                 batches.push(RecordBatch::from(st));
             }
-            Progress::Done => {
+            WorkerProgress::Done => {
                 done = true;
                 break;
             }
-            Progress::Yield | Progress::Blocked(_) => {}
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
         }
         drive_scheduler(&scheduler, obj_id, bytes);
     }
     assert!(
         done,
-        "Scan did not reach Progress::Done within 10_000 steps"
+        "Scan did not reach WorkerProgress::Done within 10_000 steps"
     );
     if batches.is_empty() {
         Ok(None)

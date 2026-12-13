@@ -15,7 +15,7 @@ use scandal::plan::{
     RowIdLeaf,
 };
 use scandal::plan::{AggregateEmptyOptions, CompareOperator, dynamic};
-use scandal::scan::{OrderMode, Progress, Scan, ScanAggState, ScanOptions, Step};
+use scandal::scan::{OrderMode, Scan, ScanAggState, ScanOptions, WorkerProgress, WorkerStep};
 use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
@@ -113,8 +113,8 @@ fn one_dense_morsel_survives_a_paused_consumer_and_worker_handoff() -> VortexRes
     let mut worker = builder().start().worker();
     loop {
         match worker.step()? {
-            Progress::Yield => {}
-            Progress::Done => break,
+            WorkerProgress::Yield => {}
+            WorkerProgress::Done => break,
             _ => vortex_bail!("unexpected output from a resident one-shot reduction"),
         }
     }
@@ -135,11 +135,11 @@ fn one_dense_morsel_survives_a_paused_consumer_and_worker_handoff() -> VortexRes
                 let mut producer = scan.worker();
                 loop {
                     match producer.step()? {
-                        Progress::Batch(batch) => {
+                        WorkerProgress::Batch(batch) => {
                             batches.push(batch);
                             break;
                         }
-                        Progress::Yield => {}
+                        WorkerProgress::Yield => {}
                         _ => vortex_bail!("expected the first resident slice"),
                     }
                 }
@@ -164,10 +164,10 @@ fn pending_host_compute_still_owns_partial_windows() -> VortexResult<()> {
         )?
         .start_partials(NonZeroUsize::new(7).expect("positive cap"))?;
         let mut worker = scan.worker();
-        let Step::Compute(work) = worker.poll()? else {
+        let WorkerStep::Compute(work) = worker.poll()? else {
             vortex_bail!("missing first input")
         };
-        let Step::Blocked(waiter) = worker.poll()? else {
+        let WorkerStep::Blocked(waiter) = worker.poll()? else {
             vortex_bail!("compute is still outstanding")
         };
         if abandon {
@@ -181,10 +181,10 @@ fn pending_host_compute_still_owns_partial_windows() -> VortexResult<()> {
         assert!(waiter.has_advanced());
         loop {
             match worker.step()? {
-                Progress::Done => break,
-                Progress::Batch(batch) => batches.push(batch),
-                Progress::Yield => {}
-                Progress::Blocked(_) => vortex_bail!("unexpected wait after completion"),
+                WorkerProgress::Done => break,
+                WorkerProgress::Batch(batch) => batches.push(batch),
+                WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => vortex_bail!("unexpected wait after completion"),
             }
         }
         assert!(worker.take_agg_state().is_err());
@@ -264,7 +264,7 @@ fn fixed_struct_state_can_answer_more_rows_than_the_window() -> VortexResult<()>
     )?
     .start();
     let mut worker = base.worker();
-    while !matches!(worker.step()?, Progress::Done) {}
+    while !matches!(worker.step()?, WorkerProgress::Done) {}
     let sum = worker.take_agg_state()?.export_partials()?[1].clone();
     let opens = Arc::new(AtomicUsize::new(0));
     let root = Arc::new(Plan::Lazy(Arc::new(WindowedFile {
@@ -314,12 +314,12 @@ fn suspended_partial_holds_the_file_grant_until_the_last_window() -> VortexResul
         let mut batches = Vec::new();
         while batches.len() < 3 {
             match owner.step()? {
-                Progress::Batch(batch) => batches.push(batch),
-                Progress::Yield => continue,
+                WorkerProgress::Batch(batch) => batches.push(batch),
+                WorkerProgress::Yield => continue,
                 _ => vortex_bail!("expected a resident partial window"),
             }
             if batches.len() < 3 {
-                assert!(matches!(peer.poll()?, Step::Blocked(_)));
+                assert!(matches!(peer.poll()?, WorkerStep::Blocked(_)));
                 assert_eq!(opens.load(Ordering::Relaxed), 1);
                 assert_eq!(scan.admission().active_file_count, 1);
             }

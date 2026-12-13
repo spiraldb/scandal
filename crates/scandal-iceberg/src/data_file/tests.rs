@@ -23,7 +23,7 @@ use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, MetadataRequest,
     NumericalAggregateOpts, Plan, ValueBound, bound,
 };
-use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
+use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -140,7 +140,7 @@ impl Store {
         let mut columns = std::array::from_fn(|_| Vec::new());
         loop {
             match worker.step()? {
-                Progress::Batch(batch) => {
+                WorkerProgress::Batch(batch) => {
                     let batch = batch.execute::<StructArray>(&mut ctx)?;
                     for (index, values) in columns.iter_mut().enumerate() {
                         let col = batch
@@ -150,8 +150,8 @@ impl Store {
                         values.extend_from_slice(col.as_slice::<i64>());
                     }
                 }
-                Progress::Done => return Ok(columns),
-                Progress::Blocked(_) | Progress::Yield => self.pump(),
+                WorkerProgress::Done => return Ok(columns),
+                WorkerProgress::Blocked(_) | WorkerProgress::Yield => self.pump(),
             }
         }
     }
@@ -531,9 +531,9 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
         let mut worker = scan.worker();
         loop {
             match worker.step()? {
-                Progress::Done => break,
-                Progress::Blocked(_) | Progress::Yield => store.pump(),
-                Progress::Batch(_) => vortex_bail!("unexpected batch in aggregate scan"),
+                WorkerProgress::Done => break,
+                WorkerProgress::Blocked(_) | WorkerProgress::Yield => store.pump(),
+                WorkerProgress::Batch(_) => vortex_bail!("unexpected batch in aggregate scan"),
             }
         }
         let count = worker.take_agg_state()?.finish()?;
@@ -836,9 +836,9 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
     let mut rows = 0;
     loop {
         match worker.step()? {
-            Progress::Batch(batch) => rows += batch.len(),
-            Progress::Blocked(_) | Progress::Yield => store.pump(),
-            Progress::Done => break,
+            WorkerProgress::Batch(batch) => rows += batch.len(),
+            WorkerProgress::Blocked(_) | WorkerProgress::Yield => store.pump(),
+            WorkerProgress::Done => break,
         }
     }
     assert_eq!(rows, 1);

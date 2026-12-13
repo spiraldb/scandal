@@ -16,7 +16,7 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
-use scandal::scan::{EvidencePolicy, OrderMode, Progress, Scan, ScanOptions};
+use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, WorkerProgress};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -115,7 +115,7 @@ impl Trace {
         let mut reads = Vec::new();
         for _ in 0..1024 {
             let mut repoll = match worker.step()? {
-                Progress::Batch(batch) => {
+                WorkerProgress::Batch(batch) => {
                     let fields = batch.execute::<StructArray>(&mut ctx)?;
                     let values = fields
                         .unmasked_field(0)
@@ -124,7 +124,7 @@ impl Trace {
                     trace.payload.extend_from_slice(values.as_slice::<u64>());
                     true
                 }
-                Progress::Done => {
+                WorkerProgress::Done => {
                     if timing == Timing::PageFirst {
                         let (id, result) =
                             held.ok_or_else(|| vortex_err!("missing pending Bloom read"))?;
@@ -138,13 +138,13 @@ impl Trace {
                         );
                         io.complete(id, result);
                         assert_eq!(io.in_flight_bytes(), 0);
-                        assert!(matches!(worker.step()?, Progress::Done));
+                        assert!(matches!(worker.step()?, WorkerProgress::Done));
                         assert_eq!(io.take_reads(32, &mut reads), 0);
                     }
                     return Ok(trace);
                 }
-                Progress::Blocked(waiter) => waiter.has_advanced(),
-                Progress::Yield => true,
+                WorkerProgress::Blocked(waiter) => waiter.has_advanced(),
+                WorkerProgress::Yield => true,
             };
             scan.scheduler().take_reads(32, &mut reads);
             trace.rounds += usize::from(!reads.is_empty());
@@ -156,8 +156,8 @@ impl Trace {
                             break;
                         }
                         repoll = match worker.step()? {
-                            Progress::Blocked(waiter) => waiter.has_advanced(),
-                            Progress::Yield => true,
+                            WorkerProgress::Blocked(waiter) => waiter.has_advanced(),
+                            WorkerProgress::Yield => true,
                             _ => vortex_bail!("unexpected output before completing the first read"),
                         };
                         let extra = scan.scheduler().take_reads(32, &mut reads);

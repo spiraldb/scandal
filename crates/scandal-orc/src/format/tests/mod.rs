@@ -17,7 +17,7 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
@@ -220,9 +220,9 @@ impl Fixture {
         let mut batches = Vec::new();
         loop {
             match worker.step()? {
-                Progress::Batch(batch) => batches.push(batch),
-                Progress::Done => return Ok(batches),
-                Progress::Yield | Progress::Blocked(_) => self.pump(),
+                WorkerProgress::Batch(batch) => batches.push(batch),
+                WorkerProgress::Done => return Ok(batches),
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => self.pump(),
             }
         }
     }

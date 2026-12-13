@@ -5,7 +5,7 @@ use std::sync::Arc;
 use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
 use scandal::plan::{Plan, RowIdLeaf, RowSet, gt, lit, lt, or, root};
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::split::ResolvedDeleteSource;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
@@ -94,8 +94,8 @@ fn one_morsel_keeps_its_remaining_segments_available_to_a_replacement_worker() -
         let mut worker = scan.worker();
         let batch = loop {
             match worker.step()? {
-                Progress::Batch(array) => break array,
-                Progress::Yield => {}
+                WorkerProgress::Batch(array) => break array,
+                WorkerProgress::Yield => {}
                 _ => panic!("expected another resident group"),
             }
         };

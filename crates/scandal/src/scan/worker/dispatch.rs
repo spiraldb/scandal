@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
-use super::{LazyStep, PendingNodeTask, Worker, WorkerTask};
+use super::{LazyStep, PendingNodeTask, ScanWorker, WorkerTask};
 use crate::kernel::LateMaterializationMode;
 use crate::scan::scheduling::turn::{
     Admission, AdmissionStop, MIN_PENDING_BYTES, Pipeline, Purpose, Resources, Turn, WorkSource,
@@ -14,7 +14,7 @@ use crate::scan::scheduling::turn::{
 // can otherwise keep advancing through empty children without any I/O.
 pub(super) const PLANNING_QUANTUM: usize = 128;
 
-impl Worker {
+impl ScanWorker {
     pub(super) fn pipeline(&self) -> Pipeline {
         let mut pipeline = Pipeline {
             work: self.shared.deque.summary(),

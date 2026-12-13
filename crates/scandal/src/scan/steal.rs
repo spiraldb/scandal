@@ -23,7 +23,7 @@ use crate::sync::OrderBuffer;
 #[cfg(test)]
 mod tests;
 
-/// A worker-agnostic, `Send` pipeline slot that can be executed by any [`super::Worker`] of the
+/// A worker-agnostic, `Send` pipeline slot that can be executed by any [`super::ScanWorker`] of the
 /// same [`super::Scan`].
 #[derive(Debug)]
 pub(crate) enum StealableTask {

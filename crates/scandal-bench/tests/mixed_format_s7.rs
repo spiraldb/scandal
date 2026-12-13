@@ -27,7 +27,7 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::plan::Plan;
-use scandal::{OrderMode, Progress, Scan};
+use scandal::{OrderMode, Scan, WorkerProgress};
 use scandal_bench::open::open_full;
 use scandal_iceberg::PosDeleteSource;
 use scandal_orc::OrcRowIndexZoneSource;
@@ -340,14 +340,14 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
 
     for _ in 0..128 {
         match w.step().expect("step") {
-            Progress::Batch(arr) => {
+            WorkerProgress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut ctx).expect("struct");
                 let col = st.unmasked_field(0).clone();
                 let prim = col.execute::<PrimitiveArray>(&mut ctx).expect("prim");
                 collected.extend_from_slice(prim.as_slice::<i32>());
             }
-            Progress::Done => break,
-            Progress::Yield | Progress::Blocked(_) => {}
+            WorkerProgress::Done => break,
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
         }
         drive_scheduler(&scheduler, &objects);
     }
@@ -424,9 +424,9 @@ fn s3_nullable_vortex_struct_validity_propagation() {
     let mut batches = Vec::new();
     for _ in 0..64 {
         match w.step().expect("step") {
-            Progress::Batch(arr) => batches.push(arr),
-            Progress::Done => break,
-            Progress::Yield | Progress::Blocked(_) => {}
+            WorkerProgress::Batch(arr) => batches.push(arr),
+            WorkerProgress::Done => break,
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
         }
         drive_scheduler(&scheduler, &objects);
     }

@@ -5,7 +5,7 @@ use super::*;
 use crate::scan::compute::should_use_full_span;
 use crate::scan::planner::fields::FieldDemand;
 
-impl Worker {
+impl ScanWorker {
     pub(super) fn lookup_dict_filter_cache(
         &self,
         share_id: ShareId,

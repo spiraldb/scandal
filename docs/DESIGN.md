@@ -29,7 +29,7 @@ Instead, ScanDAL separates **one shared columnar execution core** from a **finit
 
 | Driver | What Drives Control Flow | Input Constraint on `Plan` | Output Ordering | Progress Return Enum |
 |---|---|---|---|---|
-| **1. `Scan`** (`scan/`) | **Ordinal `0..N` `Frontier`**: `Cursor` Bisect-on-Steal + evidence (`falsify`/`satisfy`) + non-blocking `DynamicFilter` / `DynamicExpression` | Any `Plan` | `OrderMode::{Unordered, WorkerOrdered, RowOrdered, Reverse}` | `Worker::poll` → **`Step`**: `Batch \| Compute(IssuedCompute) \| Blocked(Waiter) \| Done`; `Worker::step` → **4-arm `Progress`**: `Batch \| Yield \| Blocked(Waiter) \| Done` |
+| **1. `Scan`** (`scan/`) | **Ordinal `0..N` `Frontier`**: `Cursor` Bisect-on-Steal + evidence (`falsify`/`satisfy`) + non-blocking `DynamicFilter` / `DynamicExpression` | Any `Plan` | `OrderMode::{Unordered, WorkerOrdered, RowOrdered, Reverse}` | `ScanWorker::poll` → **`WorkerStep`**: `Batch \| Compute(IssuedCompute) \| Blocked(Waiter) \| Done`; `ScanWorker::step` → **4-arm `WorkerProgress`**: `Batch \| Yield \| Blocked(Waiter) \| Done` |
 | **2a. `Probe::Sorted`** (`probe/sorted/`, `SortedProbe`, alias `SemiJoin`) | **External monotonic `KeyStream`**: `FileCursor` + `ZoneGallop` + `LeafNode::probe_sorted`; `MatchMode::{Include, Exclude}` (semi/anti-join) | Sorted `Plan` (or runs) + `SortOrder` | `SortedProbeOrderMode` | **5-arm `SortedProbeProgress`**: `Batch \| Yield \| NeedKeys { seek_hint } \| Blocked(Waiter) \| Done` |
 | **2b. `Probe::Random`** (`probe/random/`, `Probe` / `RandomProbe`) | **Caller-supplied point waves** (`ProbeWave`: row IDs or composite keys) over an `S3FifoCache`, optionally routed by `ProbeRouter` | Any `Plan` | Wave order | **5-arm `PointProbeProgress`**: `Batch \| Yield \| NeedWave \| Blocked(Waiter) \| Done` |
 | **3. `Merge`** (`merge/`, `Merge<K>`) | **$K$ sorted runs**: key-only `LoserTree` tournament resolving `MergePolicy` (`KeepAll`, `LastWriteWins`, `Combine`) before late-materializing payload | $K$ sorted `Plan`s; keys are primitives, strings, bytes, or composite `RowKey`s | Strictly key-ordered | **5-arm `MergeProgress`**: `PassthroughZone \| Batch \| Yield \| Blocked(Waiter) \| Done` |
@@ -60,16 +60,16 @@ Instead, ScanDAL separates **one shared columnar execution core** from a **finit
      │ • Frontier + Cursor       │ │ • Sorted: KeyStream,   │ │ • K LoserTree │
      │ • DynamicFilter           │ │   FileCursor + Gallop  │ │ • 0-decode    │
      │ • OrderBuffer             │ │ • Random: point waves, │ │   passthrough │
-     │ • Step / Progress         │ │   S3-FIFO, ProbeRouter │ │ • Late fetch  │
+     │ • WorkerStep / WorkerProgress         │ │   S3-FIFO, ProbeRouter │ │ • Late fetch  │
      └───────────────────────────┘ └────────────────────────┘ └───────────────┘
 ```
 
 ### Why `DynamicFilter` Belongs in `Scan` While `KeyStream` Does Not
-- **`DynamicFilter`** (`ArcSwap<FilterSnapshot>` stamped with a monotonic `generation`) is **advisory and non-blocking**: `Scan` never stalls waiting for it, keeps `Progress` to 4 clean variants, never invalidates already-emitted rows, and re-checks zone evidence (`EvidenceSource`) only before expensive steps when the snapshot `generation` advances.
+- **`DynamicFilter`** (`ArcSwap<FilterSnapshot>` stamped with a monotonic `generation`) is **advisory and non-blocking**: `Scan` never stalls waiting for it, keeps `WorkerProgress` to 4 clean variants, never invalidates already-emitted rows, and re-checks zone evidence (`EvidenceSource`) only before expensive steps when the snapshot `generation` advances.
 - **`KeyStream`** is **control-flow-defining**: the driver must emit `NeedKeys { seek_hint }` when probe keys drain, hold back trailing duplicate key runs across batch boundaries, and advance persistent `FileCursor`s in key space. Separating `Probe::Sorted` keeps `Scan` dead simple while sharing almost every line of execution, caching, and I/O code through `MorselRunner`.
 
 ### `open()` Work-Stealing vs. `Scan::splitter(n)` Distributed Partitions
-- **`Scan::open(plan, request, order_mode)`**: Returns a `Scan` of `plan` for a `ScanRequest` (its blueprint, hints and pruning sink, which every lazy expansion sees) whose `Scan::worker()` hands out $W$ `Send` `Worker`s stealing from one `Frontier` (ideal for standalone multi-core scans, DuckDB, DataFusion $N$-worker streams, ClickHouse).
+- **`Scan::open(plan, request, order_mode)`**: Returns a `Scan` of `plan` for a `ScanRequest` (its blueprint, hints and pruning sink, which every lazy expansion sees) whose `Scan::worker()` hands out $W$ `Send` `ScanWorker`s stealing from one `Frontier` (ideal for standalone multi-core scans, DuckDB, DataFusion $N$-worker streams, ClickHouse).
 - **`Scan::splitter(plan, n)`** (`split/`): Returns an explicit `Splitter` state machine (`SplitProgress::{Blocked(Waiter), Done(Vec<Split>)}`) that expands only the minimal metadata hierarchy (manifests → files → row-group boundaries) required to balance $n$ serializable `Split`s for distributed executors (Spark / Trino / Ray), embedding pre-fetched metadata slices inside each `Split`.
 
 ---
@@ -236,21 +236,21 @@ impl Scan {
     pub fn open(plan: Arc<Plan>, spec: ScanSpec, order_mode: OrderMode) -> VortexResult<Self>;
     pub fn builder(plan: Arc<Plan>, spec: ScanSpec, order_mode: OrderMode) -> VortexResult<ScanBuilder>;
     pub fn splitter(plan: Arc<Plan>, n: usize) -> Splitter;
-    pub fn worker(&self) -> Worker;
+    pub fn worker(&self) -> ScanWorker;
     pub fn scheduler(&self) -> &Arc<IoScheduler>;
     pub fn has_dynamic_filters(&self) -> bool;
 }
 
 /// Host-facing step: CPU work is handed back to the host instead of run inline.
-pub enum Step { Batch(ArrayRef), Compute(IssuedCompute), Blocked(Waiter), Done }
+pub enum WorkerStep { Batch(ArrayRef), Compute(IssuedCompute), Blocked(Waiter), Done }
 /// Convenience step for simple synchronous callers.
-pub enum Progress { Batch(ArrayRef), Yield, Blocked(Waiter), Done }
+pub enum WorkerProgress { Batch(ArrayRef), Yield, Blocked(Waiter), Done }
 
-impl Worker {
-    pub fn poll(&mut self) -> VortexResult<Step>;
+impl ScanWorker {
+    pub fn poll(&mut self) -> VortexResult<WorkerStep>;
     pub fn complete(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>>;
-    pub fn drive(&mut self, exec_ctx: &mut ExecutionCtx, exec: &mut impl WorkerExecutor) -> VortexResult<DriveStep>;
-    pub fn step(&mut self) -> VortexResult<Progress>;          // poll + inline execute + complete
+    pub fn drive(&mut self, exec_ctx: &mut ExecutionCtx, exec: &mut impl WorkerExecutor) -> VortexResult<WorkerProgress>;
+    pub fn step(&mut self) -> VortexResult<WorkerProgress>;          // poll + inline execute + complete
 }
 
 // --- Driver 2a: Probe::Sorted (sorted key stream -> FileCursor -> ZoneGallop -> MorselRunner) ---
@@ -329,7 +329,7 @@ pub enum ListReadState {
 
 A proven-empty root needs no work. A nonempty `RowSequence` starts as a `PartitionRun`. For other roots the frontier queues a `PendingSubtree` containing its plan, subtree context, predicate proofs and optional selection. A selection can cover every row and still carry earlier folds or opaque deletes. The worker follows one path through directories, indexes, masks and lazy expansion. A `Morsel` pairs the terminal plan with its live physical rows. The worker creates `MorselExecution` only for payload execution. A `PendingMorselReads` holds the execution and a `MorselResumePoint` while a read batch is outstanding. Scan and probe both use `DecodeCache` for columns, nested arrays and resolved lists.
 
-A `ReadyCompute` carries a `MorselTask` or an `AggregatePartialTask`. The former owns a per-dispatch `ComputeSnapshot`, the execution, read buffers and a `MorselOperation`. Workers can transfer ready tasks. Issuing an `IssuedCompute` creates a completion obligation. Its ticket travels with the local `ComputeOutput` in the `ComputeResult` returned to the issuing worker.
+A `ReadyCompute` carries a `MorselTask` or an `AggregatePartialTask`. The former owns a per-dispatch `ComputeSnapshot`, the execution, read buffers and a `MorselOperation`. Workers can transfer ready tasks. Only handing an `IssuedCompute` to the host creates a completion obligation. Its ticket travels with the local `ComputeOutput` in the `ComputeResult` returned to the issuing worker.
 
 Each claimed visit holds the right to publish descendants until it retires, publishes new work or transfers to payload execution. This hold moves with pending work when a worker leaves. A separate file grant can be shared by many descendants and remains charged through the last one. Metadata completions rejoin admission so the scheduler can rank them. A failed speculative open releases its grant and leaves a demand retry.
 
@@ -341,7 +341,7 @@ A split run holds its file grant and speculative scope only while it has outstan
 
 ### Compute ownership and delivery
 
-Internal work can move between workers until dispatch. At dispatch a worker issues a unique ticket. Executing the work moves its ticket into the result. Only the issuing worker can accept it. A worker cannot finish while required tickets are outstanding. An independent reduction can pipeline several computations. A sequential fold must wait for its prefix. A host can use `Worker::poll` and `complete` for offload or `drive` and the `before_compute` hook for inline execution. Losing a required ticket or retiring its issuer fails the execution and wakes peers. Explicit cancellation and a satisfied LIMIT permit discarding unnecessary work. The host bounds the number and working set of computations it takes. A worker owns its queue registrations for one park, including waits for a sequential fold. Claims and retries consume a bounded turn so that even a self-waking format returns control to the I/O driver. A retiring worker holds the frontier open across transfer, including synchronous wakeups during deque removal.
+Internal work can move between workers until dispatch. At handoff to the host a worker issues a unique ticket. Executing the work moves its ticket into the result. Only the issuing worker can accept it. A worker cannot finish while required tickets are outstanding. An independent reduction can pipeline several computations. A sequential fold must wait for its prefix. A host can use `ScanWorker::poll` and `complete` for offload or `drive` and the `before_compute` hook for inline execution. Losing a required ticket or retiring its issuer fails the execution and wakes peers. Explicit cancellation and a satisfied LIMIT permit discarding unnecessary work. The host bounds the number and working set of computations it takes. A worker owns its queue registrations for one park, including waits for a sequential fold. Claims and retries consume a bounded turn so that even a self-waking format returns control to the I/O driver. A retiring worker holds the frontier open across transfer, including synchronous wakeups during deque removal.
 
 Every worker and computation uses the same execution bindings. The execution owns dictionary values, evaluations and masks. Cancellation, failure or input closure seals cache publication before removing entries. A late decode can finish with private values. An input error cannot discard an ordered prefix that already covers LIMIT. Coverage stops at a gap or an unfinished page unless its available rows suffice.
 
@@ -418,7 +418,7 @@ The budget counts active plus resident payload bytes once. Metered imports adopt
 
 With a host accountant, a worker claims a successful payload when it can advance the continuation. Hard pressure may release unclaimed host slots, including partial results in a blocked wave. Each such slot retains its original placed request. Pending reads and failures keep their original semantics. On claim, a wave that lost a slot returns its remaining host aliases and stages its exact host set again. A surviving slice could still pin the old coalesced allocation. Each physical read acquires its own grant. A retry that joins an older, wider read waits for an exact transfer. When reclaiming for worker input, the driver preserves the oldest intact partial retry it can finish. Unissued requests hold no credit. A direct consumer can displace even that retry. A cooperative CPU continuation keeps its input runnable across a yield. Returning output releases the pull and wakes idle peers. Ordered workers defer claiming later payloads until the delivery head advances. Reclamation cannot issue I/O. It cannot take carried inputs, issued compute or exported results. Direct `IoScope` batches always represent demand. Under hard accounting each inbox completion needs an independent backing. Worker, format and direct batches may each share a dense backing across their own required slots. An optional neighbor cannot enlarge that backing. Wake-only subscriptions and cache hints can still share larger reads because their results remain revocable. Once the caller takes the result vector, retaining any slice can pin its entire allocation. The scheduler checks coverage before admission and again when late subscribers or cancellation change the live owners.
 
-All unclaimed worker inputs remain in shared deques. The producer and its peers check the same ordering constraints when claiming or sponsoring work. A worker parked for input can sponsor eligible stealable reads anywhere in the scan. A suspended format task carries weak references to its blocked inputs through child scopes and worker handoff. Only its current worker can sponsor those dependencies. A paused worker can still receive paid lookahead. A host suspending a runnable worker or returning buffered output calls `Worker::pause`. A new pull registers new interest. Issued compute belongs to its recipient until completion, abandonment or worker retirement.
+All unclaimed worker inputs remain in shared deques. The producer and its peers check the same ordering constraints when claiming or sponsoring work. A worker parked for input can sponsor eligible stealable reads anywhere in the scan. A suspended format task carries weak references to its blocked inputs through child scopes and worker handoff. Only its current worker can sponsor those dependencies. A paused worker can still receive paid lookahead. A host suspending a runnable worker or returning buffered output calls `ScanWorker::pause`. A new pull registers new interest. Issued compute belongs to its recipient until completion, abandonment or worker retirement.
 
 A completed replacement gets a chance to be claimed before a competing batch can displace it. The competing batch must observe the denial and park again. Each repeated loss adds one such opportunity. Only a claim of a damaged wave spends a retry, even if many slots were lost. A suspended consumer can be indistinguishable from a slow one. After eight exact retries, continuing hard pressure produces a terminal memory error for that operation on claim. This bounds repeated physical reads under adversarial polling. A transport error takes precedence. No successful payload already claimed by the caller can be revoked.
 
@@ -456,7 +456,7 @@ The table records the design targets. The shipped presets are `CoalesceConfig::{
 
 | ID | Sev | Domain | Verified Failure Mode (`vortex-data/vortex` refs) | Hardened Zero-Format-Change Fix |
 |---|---|---|---|---|
-| **R1** | **FATAL** | Concurrency | Worker 2 hitting `FlightTable`, empty `Frontier`, or budget stall has 0 local reads → ClickHouse hangs; DuckDB `native_io.rs` sleeps in `10ms` `Latch` loop; bolted `KeyStream` bloats `Scan`. | Shared Core + 3 access patterns (`Scan` `Step`/`Progress`, `Probe::Sorted` `SortedProbeProgress`, `Merge` `MergeProgress`); waiter-refcounted `FlightTable` (`vortex-io/src/segments/slot.rs:88`); epoch-checked `Waiter::register_scoped(waker)`. |
+| **R1** | **FATAL** | Concurrency | Worker 2 hitting `FlightTable`, empty `Frontier`, or budget stall has 0 local reads → ClickHouse hangs; DuckDB `native_io.rs` sleeps in `10ms` `Latch` loop; bolted `KeyStream` bloats `Scan`. | Shared Core + 3 access patterns (`Scan` `WorkerStep`/`WorkerProgress`, `Probe::Sorted` `SortedProbeProgress`, `Merge` `MergeProgress`); waiter-refcounted `FlightTable` (`vortex-io/src/segments/slot.rs:88`); epoch-checked `Waiter::register_scoped(waker)`. |
 | **R2** | **FATAL** | Concurrency | Dense `seq: u64` breaks in `RowOrdered` under out-of-order `Scout`, 0-row pruned morsels lacking tombstones, micro-subdivision, and premature `AtomicRowLimit` decrements. | Key `OrderBuffer` by `Range<u64>`; publish empty intervals only for proven skips, decrement `RowLimit` strictly at `next_expected_row`. |
 | **R3** | **FATAL** | Budget | Budgeting arbitrary decompressed `ArrayRef`s (`CORE_2026_08_3` lacks uncompressed sizes — `vortex-file/src/tests.rs:1897`) creates cross-pool deadlocks; `32 × 4 MiB` per-worker floors deadlock small budgets. | **Relaxed Segment-Only `SegmentBudget`** (`in_use_bytes` + `cached_bytes`); Global Pioneer evicts cache; `Prefetch` declines `> 75%`; `Chunking::Aligned { max_rows }` caps huge runs. |
 | **R4** | **FATAL** | Memory | Verified in `vortex-io/src/segments/read/request.rs:214`, `vortex-buffer/src/buffer.rs:490`, `vortex-cuda/src/device_buffer.rs:48`, unbounded `vortex-duckdb/src/exporter/cache.rs:19-33`, & `EntryState::Held` (`#12594`): retaining a 4 KiB slice pins 16 MiB! | **Detach-on-Retain** (`slice.len() * 4 < backing.capacity()`) before retaining in `EntryState::Held`, `SegmentCache`, or LRU-capped host caches; compact `VarBinView < 50%`. |
@@ -474,8 +474,8 @@ The table records the design targets. The shipped presets are `CoalesceConfig::{
 | **R16** | **HIGH** | Outputs | Missing uncompressed sizes in `CORE_2026_08_3` allow 100 KiB `RunEnd`/Zstd compression bombs to allocate 655 MiB during export. | Slice compressed `ArrayRef`s to `Chunking::Aligned { max_rows }` (inspecting `RunEnd`/page headers) *before* canonicalization/export. |
 | **R17** | **HIGH** | Formats | ORC 10K strides land mid-256 KiB compression block; sequential `StripeFooter → IndexStreams → Data` adds extra S3 RTTs. | 1-RTT coalesced `StripeFooter + IndexStreams`; extend stride span by `(+ blockSize + 3)` and cache decompressed blocks by `(ObjectId, stream_id, block_off)`. |
 | **R18** | **HIGH** | Formats | Parquet chunks switch dict→plain mid-chunk; mapping Parquet `DELTA_BINARY_PACKED` onto FastLanes `DeltaArray` is structurally wrong. | Lower Parquet to `Plan::Dict` only when `encoding_stats` proves 100% dict; eagerly decode `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`, `INT96`, BE-Decimal, nullable `PLAIN`. |
-| **R19** | **MEDIUM** | I/O | `IoScheduler::Demand::seeds` FIFO lets prefetches starve Pioneer; `Instant::now()` inside core breaks deterministic tests. | Key `Demand::seeds` by `(Priority::{Pioneer, Demand, Prefetch}, seq)`; keep clocks out of the core (explicit host timestamps, declarative `ObjectLatencyProfile`s; `Worker::poll`/`step` take no time argument); reuse `CoalesceConfig` + `IoLimits`. |
-| **R20** | **MEDIUM** | State/RAII | Loose `bool`+`Option` flags hide illegal coroutine transitions; dropping `Worker` mid-morsel leaks permits & hangs `RowOrdered`. | Enforce explicit `enum` state machines (`MorselResumePoint`, `WorkerTask`, `SortedProbeState`, `MergeState`); `Worker::Drop` frees permits, `FlightTable` waiters, `IoScope`, and `Morsel`s. |
+| **R19** | **MEDIUM** | I/O | `IoScheduler::Demand::seeds` FIFO lets prefetches starve Pioneer; `Instant::now()` inside core breaks deterministic tests. | Key `Demand::seeds` by `(Priority::{Pioneer, Demand, Prefetch}, seq)`; keep clocks out of the core (explicit host timestamps, declarative `ObjectLatencyProfile`s; `ScanWorker::poll`/`step` take no time argument); reuse `CoalesceConfig` + `IoLimits`. |
+| **R20** | **MEDIUM** | State/RAII | Loose `bool`+`Option` flags hide illegal coroutine transitions; dropping `ScanWorker` mid-morsel leaks permits & hangs `RowOrdered`. | Enforce explicit `enum` state machines (`MorselResumePoint`, `WorkerTask`, `SortedProbeState`, `MergeState`); `ScanWorker::Drop` frees permits, `FlightTable` waiters, `IoScope`, and `Morsel`s. |
 
 ---
 
@@ -501,7 +501,7 @@ scandal/
 │   │       ├── runtime/            # ScanRuntime: shared scheduler, block cache, I/O router
 │   │       ├── sync/               # FlightTable, Waiter, OrderBuffer, SpanGuard
 │   │       ├── morsel/             # CanonicalSlots, ColumnCache, ConjunctEwmaTable
-│   │       ├── scan/               # Driver 1: Scan, Frontier, Worker, steal, agg / group_by / unnest emits
+│   │       ├── scan/               # Driver 1: Scan, Frontier, ScanWorker, steal, agg / group_by / unnest emits
 │   │       ├── probe/              # Driver 2: sorted/ (SortedProbe, alias SemiJoin) and random/ (Probe, ProbeRouter)
 │   │       ├── merge/              # Driver 3: Merge (K-way LoserTree + disjoint pass-through, Combine)
 │   │       ├── split/              # Splitter (explicit SplitState -> Vec<Split>)

@@ -18,7 +18,7 @@ use scandal::io::{
     ReadTarget,
 };
 use scandal::plan::{Chunking, Plan};
-use scandal::scan::{OrderMode, Scan, Step, Worker};
+use scandal::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -41,8 +41,8 @@ impl HostMemoryAccountant for HostBytes {
     }
 }
 
-fn park(worker: &mut Worker) -> VortexResult<Waiter> {
-    let Step::Blocked(wait) = worker.poll()? else {
+fn park(worker: &mut ScanWorker) -> VortexResult<Waiter> {
+    let WorkerStep::Blocked(wait) = worker.poll()? else {
         panic!("unexpected progress with all reads withheld");
     };
     assert!(!wait.has_advanced(), "cooperative yield during park trial");

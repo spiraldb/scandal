@@ -126,9 +126,9 @@ pub use probe::{
     SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };
 pub use scan::{
-    ComputeResult, DriveStep, Frontier, InlineExecutor, IssuedCompute, Morsel, OrderMode,
-    PriorityOrder, Progress, Scan, ScanBuilder, ScanOptions, ScanPlan, Step, Worker,
-    WorkerExecutor, WorkerStats,
+    ComputeResult, Frontier, InlineExecutor, IssuedCompute, Morsel, OrderMode, PriorityOrder, Scan,
+    ScanBuilder, ScanOptions, ScanPlan, ScanWorker, WorkerExecutor, WorkerProgress, WorkerStats,
+    WorkerStep,
 };
 pub use session::{ScanV3Session, ScanV3SessionExt};
 pub use split::{Split, SplitProgress, SplitState, Splitter};

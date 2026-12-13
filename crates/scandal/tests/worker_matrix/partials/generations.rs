@@ -11,7 +11,7 @@ use scandal::plan::{
     AggRequest, AggregateFnVTableExt, BoundExpression, DynamicExpressionSource,
     NumericalAggregateOpts, case_when, dynamic_expression, eq, get_item, gt_eq, lit, root,
 };
-use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
+use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -82,11 +82,11 @@ fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
             if before == 1 {
                 for _ in 0..128 {
                     match producer.step()? {
-                        Progress::Batch(batch) => {
+                        WorkerProgress::Batch(batch) => {
                             batches.push(batch);
                             break;
                         }
-                        Progress::Yield => continue,
+                        WorkerProgress::Yield => continue,
                         _ => vortex_bail!("expected first resident partial"),
                     }
                 }

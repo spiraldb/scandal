@@ -65,7 +65,7 @@ use scandal::kernel::{
     CompositeKeySpec, NullsOrder, RowKey, SortDirection, SortKeyColumn, SortOrder, ZoneKeySpan,
 };
 use scandal::plan::{ColMask, FieldId, IoCx};
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::semi_join::{
     MatchMode, ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats,
 };
@@ -229,14 +229,14 @@ fn measure_full_scan_io(
     let mut total_rows = 0usize;
     loop {
         match worker.step()? {
-            Progress::Batch(arr) => total_rows += arr.len(),
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Batch(arr) => total_rows += arr.len(),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 let p = pump_scheduler_counted(&scheduler, file_bytes);
                 io_stats.gets += p.gets;
                 io_stats.bytes += p.bytes;
             }
-            Progress::Done => break,
+            WorkerProgress::Done => break,
         }
     }
     Ok((total_rows, io_stats))

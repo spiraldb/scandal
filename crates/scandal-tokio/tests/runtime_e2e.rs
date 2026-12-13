@@ -28,7 +28,7 @@ mod runtime_suite {
     mod kv_lifetime;
     use scandal::format::ScanSpec;
     use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
-    use scandal::scan::{DriveStep, Step, WorkerExecutor};
+    use scandal::scan::{WorkerExecutor, WorkerProgress, WorkerStep};
     use std::num::NonZeroUsize;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -54,7 +54,7 @@ mod runtime_suite {
         ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
         ReadBuffers, RowIdLeaf, RowSet, col, lit, lt, root,
     };
-    use scandal::scan::{OrderMode, Progress, Scan};
+    use scandal::scan::{OrderMode, Scan};
     use scandal::{HostMemoryAccountant, SegmentBudget};
     use scandal_tokio::ScanRuntime;
     use scandal_tokio::runtime::RuntimeBlockKey;
@@ -403,16 +403,16 @@ mod runtime_suite {
                 return Ok(std::mem::take(&mut vals));
             }
             match worker.step() {
-                Ok(Progress::Batch(arr)) => {
+                Ok(WorkerProgress::Batch(arr)) => {
                     extract_struct_i64(arr, &mut exec_ctx, &mut vals)?;
                     batches += 1;
                 }
-                Ok(Progress::Yield) => continue,
-                Ok(Progress::Blocked(waiter)) => {
+                Ok(WorkerProgress::Yield) => continue,
+                Ok(WorkerProgress::Blocked(waiter)) => {
                     pump.kick();
                     waiter.wait().await;
                 }
-                Ok(Progress::Done) => return Ok(std::mem::take(&mut vals)),
+                Ok(WorkerProgress::Done) => return Ok(std::mem::take(&mut vals)),
                 Err(e) => return Err(e),
             }
         }
@@ -888,7 +888,7 @@ mod runtime_suite {
         let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 16, 2048);
         let scan = rt.open_scan(plan, bp, OrderMode::Unordered)?;
         let mut first = scan.worker();
-        assert!(matches!(first.step()?, Progress::Blocked(_)));
+        assert!(matches!(first.step()?, WorkerProgress::Blocked(_)));
         let mut peer = scan.worker();
         let io = rt.scheduler();
         let mut pair = io.issue_reads(None, 2);
@@ -896,7 +896,7 @@ mod runtime_suite {
         let (read, ack) = pair.next().unwrap();
         assert_eq!(first_read.read.len(), CAP / 2);
         assert_eq!(read.read.len(), CAP / 2);
-        let Progress::Blocked(parked) = peer.step()? else {
+        let WorkerProgress::Blocked(parked) = peer.step()? else {
             panic!("expected a second demand")
         };
         assert!(io.admission().queued_reads > 0);
@@ -913,7 +913,7 @@ mod runtime_suite {
         ack.complete(rt.io_router().execute_read_sync(read).unwrap());
         assert_eq!(retry.1.load(Ordering::SeqCst), 1);
         drop(reg);
-        let Progress::Batch(a) = first.step()? else {
+        let WorkerProgress::Batch(a) = first.step()? else {
             panic!("missing first batch")
         };
         assert!(parked.has_advanced());
@@ -925,7 +925,7 @@ mod runtime_suite {
         // peer. It has a runnable sibling in the owner's stealable queue.
         assert_eq!(accountant.reserved_bytes(), CAP);
         assert_eq!(io.issue_reads(None, 1).len(), 0);
-        let Progress::Batch(b) = peer.step()? else {
+        let WorkerProgress::Batch(b) = peer.step()? else {
             panic!("peer did not resume the second batch")
         };
         let mut ctx = scan.session().create_execution_ctx();
@@ -965,14 +965,14 @@ mod runtime_suite {
             let scan = rt.open_scan(plan, bp, OrderMode::Unordered)?;
             let mut owner = scan.worker();
             let io = rt.scheduler();
-            assert!(matches!(owner.step()?, Progress::Blocked(_)));
+            assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
             let reads = io.issue_reads(None, 2);
             assert_eq!(reads.len(), 2);
             for (read, ack) in reads {
                 assert_eq!(read.read.len(), CAP / 2);
                 ack.complete(rt.io_router().execute_read_sync(read).unwrap());
             }
-            let Progress::Batch(first) = owner.step()? else {
+            let WorkerProgress::Batch(first) = owner.step()? else {
                 panic!("missing first batch")
             };
             let mut ctx = scan.session().create_execution_ctx();
@@ -1008,7 +1008,7 @@ mod runtime_suite {
                 assert_eq!(accountant.reserved_bytes(), 0);
                 continue;
             }
-            assert!(matches!(owner.step()?, Progress::Blocked(_)));
+            assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
             let (read, ack) = io
                 .issue_reads(None, 1)
                 .next()
@@ -1016,14 +1016,14 @@ mod runtime_suite {
             assert_eq!(read.object, obj);
             assert_eq!(read.read, ByteRead::range(16384, 16384));
             ack.complete(rt.io_router().execute_read_sync(read).unwrap());
-            let Progress::Batch(last) = owner.step()? else {
+            let WorkerProgress::Batch(last) = owner.step()? else {
                 panic!("lost continuation")
             };
             extract_struct_i64(last, &mut ctx, &mut out)?;
             assert_eq!(out, (0..4096).collect::<Vec<i64>>());
             assert_eq!(accountant.reserved_bytes(), 0);
             assert_eq!(accountant.underflows(), 0);
-            assert!(matches!(owner.step()?, Progress::Done));
+            assert!(matches!(owner.step()?, WorkerProgress::Done));
         }
         Ok(())
     }
@@ -1051,7 +1051,7 @@ mod runtime_suite {
                     let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
                     let scan = rt.open_scan(plan, bp, order)?;
                     let mut owner = scan.worker();
-                    assert!(matches!(owner.step()?, Progress::Blocked(_)));
+                    assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
                     let io = rt.scheduler();
                     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
                     assert_eq!(read.read, ByteRead::range(0, CAP as u32));
@@ -1061,27 +1061,27 @@ mod runtime_suite {
                         ack.complete(rt.io_router().execute_read_sync(read).unwrap());
                         assert_eq!(accountant.reserved_bytes(), if metered { CAP } else { 0 });
                     } else {
-                        let Progress::Blocked(wait) = peer.step()? else {
+                        let WorkerProgress::Blocked(wait) = peer.step()? else {
                             panic!("peer must park before delivery")
                         };
                         ack.complete(rt.io_router().execute_read_sync(read).unwrap());
                         assert!(wait.has_advanced(), "notified owner left peer asleep");
                     }
                     let consumer = if resume_owner { &mut owner } else { &mut peer };
-                    let Progress::Batch(head) = consumer.step()? else {
+                    let WorkerProgress::Batch(head) = consumer.step()? else {
                         panic!("lost head")
                     };
                     let mut out = Vec::new();
                     extract_struct_i64(head, &mut scan.session().create_execution_ctx(), &mut out)?;
                     assert_eq!(out, (0..2048).collect::<Vec<_>>());
-                    assert!(matches!(peer.step()?, Progress::Blocked(_)));
+                    assert!(matches!(peer.step()?, WorkerProgress::Blocked(_)));
                     let (read, ack) = io
                         .issue_reads(None, 1)
                         .next()
                         .expect("peer must drive the next slot");
                     assert_eq!(read.read, ByteRead::range(CAP as u64, CAP as u32));
                     ack.complete(rt.io_router().execute_read_sync(read).unwrap());
-                    let Progress::Batch(batch) = peer.step()? else {
+                    let WorkerProgress::Batch(batch) = peer.step()? else {
                         panic!("peer lost the second input")
                     };
                     extract_struct_i64(
@@ -1699,7 +1699,7 @@ mod runtime_suite {
             )?;
             let mut worker = scan.worker();
             let io = rt.scheduler();
-            assert!(matches!(worker.poll()?, Step::Blocked(_)));
+            assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
             let held_scope = io.scope();
             let alias = (mode >= 3).then(|| {
@@ -1708,7 +1708,7 @@ mod runtime_suite {
                 held_scope.submit_batch(&mut held_scope.session(), b, Priority::Demand)
             });
             ack.complete(rt.io_router().execute_read_sync(read).unwrap());
-            let Step::Compute(work) = worker.poll()? else {
+            let WorkerStep::Compute(work) = worker.poll()? else {
                 panic!("expected decode")
             };
             let peer = rt.register_memory_object(
@@ -1795,18 +1795,18 @@ mod runtime_suite {
                 .start_partials(NonZeroUsize::new(2048).unwrap())?;
             let mut worker = scan.worker();
             let io = rt.scheduler();
-            assert!(matches!(worker.step()?, Progress::Blocked(_)));
+            assert!(matches!(worker.step()?, WorkerProgress::Blocked(_)));
             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
             ack.complete(rt.io_router().execute_read_sync(read).unwrap());
             let mut ctx = scan.session().create_execution_ctx();
             match mode {
-                0 => assert!(matches!(worker.step()?, Progress::Yield)),
+                0 => assert!(matches!(worker.step()?, WorkerProgress::Yield)),
                 1 => assert!(matches!(
                     worker.drive(&mut ctx, &mut OneCompute)?,
-                    DriveStep::Yield
+                    WorkerProgress::Yield
                 )),
                 _ => {
-                    let Step::Compute(work) = worker.poll()? else {
+                    let WorkerStep::Compute(work) = worker.poll()? else {
                         panic!("expected decode")
                     };
                     assert!(worker.complete(work.execute_with(&mut ctx)?)?.is_none());
@@ -1827,7 +1827,7 @@ mod runtime_suite {
                 !batch.is_ready(),
                 "runnable partial mistaken for a pinned export"
             );
-            assert!(matches!(worker.step()?, Progress::Batch(_)));
+            assert!(matches!(worker.step()?, WorkerProgress::Batch(_)));
             assert!(wake.has_advanced());
             let (read, ack) = io
                 .issue_reads(None, 1)
@@ -1881,10 +1881,10 @@ mod runtime_suite {
             let mut head = scan.worker();
             let mut later = scan.worker();
             let io = rt.scheduler();
-            let Progress::Blocked(head_wait) = head.step()? else {
+            let WorkerProgress::Blocked(head_wait) = head.step()? else {
                 panic!("expected head demand")
             };
-            assert!(matches!(later.step()?, Progress::Blocked(_)));
+            assert!(matches!(later.step()?, WorkerProgress::Blocked(_)));
             let (read, ack) = io
                 .issue_reads(Some(later.session_id()), 1)
                 .next()
@@ -1896,7 +1896,7 @@ mod runtime_suite {
             };
             assert_ne!(read.read, ByteRead::range(start as u64, CAP as u32));
             ack.complete(rt.io_router().execute_read_sync(read).unwrap());
-            let Progress::Blocked(later_wait) = later.step()? else {
+            let WorkerProgress::Blocked(later_wait) = later.step()? else {
                 panic!("expected ordered wait")
             };
             let mut waits = [Some(head_wait), Some(later_wait)];
@@ -1911,10 +1911,12 @@ mod runtime_suite {
                     }
                     waits[idx] = None;
                     match worker.step()? {
-                        Progress::Batch(array) => extract_struct_i64(array, &mut ctx, &mut out)?,
-                        Progress::Done => done[idx] = true,
-                        Progress::Yield => {}
-                        Progress::Blocked(w) => waits[idx] = Some(w),
+                        WorkerProgress::Batch(array) => {
+                            extract_struct_i64(array, &mut ctx, &mut out)?
+                        }
+                        WorkerProgress::Done => done[idx] = true,
+                        WorkerProgress::Yield => {}
+                        WorkerProgress::Blocked(w) => waits[idx] = Some(w),
                     }
                 }
                 if done == [true, true] {
@@ -2173,10 +2175,12 @@ mod runtime_suite {
         let mut out_vals = Vec::new();
         for _ in 1..=256_u64 {
             match worker.step()? {
-                Progress::Batch(arr) => extract_struct_i64(arr, &mut exec_ctx, &mut out_vals)?,
-                Progress::Yield => {}
-                Progress::Blocked(_) => vortex_error::vortex_bail!("unexpected I/O block"),
-                Progress::Done => break,
+                WorkerProgress::Batch(arr) => {
+                    extract_struct_i64(arr, &mut exec_ctx, &mut out_vals)?
+                }
+                WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => vortex_error::vortex_bail!("unexpected I/O block"),
+                WorkerProgress::Done => break,
             }
         }
 

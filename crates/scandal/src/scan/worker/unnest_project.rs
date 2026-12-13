@@ -4,7 +4,7 @@ use vortex_error::vortex_bail;
 
 use super::*;
 
-impl Worker {
+impl ScanWorker {
     pub(super) fn finish_unnest_elem_filter_io(
         &mut self,
         execution: MorselExecution,

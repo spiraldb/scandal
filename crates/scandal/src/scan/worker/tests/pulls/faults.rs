@@ -1,7 +1,7 @@
 //! Final ownership and callbacks that reenter or unwind.
 use super::*;
 use crate::budget::BudgetIntent;
-use crate::scan::Worker;
+use crate::scan::ScanWorker;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 struct Reserve(SegmentBudget, usize, AtomicUsize);
@@ -33,7 +33,7 @@ fn bare_handle_and_workers_can_retire_in_either_order() -> VortexResult<()> {
             .start();
         let mut workers = [scan.worker(), scan.worker()];
         for worker in &mut workers {
-            assert!(matches!(worker.step()?, Progress::Blocked(_)));
+            assert!(matches!(worker.step()?, WorkerProgress::Blocked(_)));
         }
         for (_, ack) in io.issue_reads(None, 2) {
             ack.complete(Ok(ReadResult::new(
@@ -41,7 +41,7 @@ fn bare_handle_and_workers_can_retire_in_either_order() -> VortexResult<()> {
                 None,
             )));
         }
-        let claim = |worker: &mut Worker| -> VortexResult<()> {
+        let claim = |worker: &mut ScanWorker| -> VortexResult<()> {
             let turn = worker.begin_turn();
             worker.pause();
             assert!(worker.poll_slots()?);
@@ -88,7 +88,7 @@ fn a_panicking_completion_wake_cannot_publish_a_truncated_success() -> VortexRes
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool)));
     let (scan, mut owner, task) = progress::load(&io, "offload")?;
     let result = task.execute()?;
-    let Step::Blocked(wait) = owner.poll()? else {
+    let WorkerStep::Blocked(wait) = owner.poll()? else {
         panic!("missing completion wait")
     };
     let _listener = wait.register_scoped(Waker::from(Arc::new(Panic))).unwrap();
@@ -106,7 +106,7 @@ fn a_rejected_ticket_cannot_poison_the_receiver_on_unwind() -> VortexResult<()> 
     let (target, mut receiver, own) = progress::load(&io, "own")?;
     let foreign = foreign.execute()?;
     let own = own.execute()?;
-    let Step::Blocked(wait) = owner.poll()? else {
+    let WorkerStep::Blocked(wait) = owner.poll()? else {
         panic!("expected parked compute_issuer")
     };
     let _listener = wait.register_scoped(Waker::from(Arc::new(Panic))).unwrap();

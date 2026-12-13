@@ -35,7 +35,7 @@ use scandal::host::HostScanTelemetry;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult};
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
 use scandal::plan::{ColMask, FieldId, Plan, and, col, gt_eq, lit, lt};
-use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
+use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 
 fn make_vortex_session() -> VortexSession {
     let session = VortexSession::empty()
@@ -119,7 +119,7 @@ fn run_vortex_s3_scan(
 
     for _ in 0..8_192_u32 {
         match worker.step()? {
-            Progress::Batch(arr) => {
+            WorkerProgress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut exec_ctx)?;
                 let col_price = st
                     .unmasked_field(0)
@@ -127,8 +127,8 @@ fn run_vortex_s3_scan(
                     .execute::<PrimitiveArray>(&mut exec_ctx)?;
                 out_prices.extend_from_slice(col_price.as_slice::<i64>());
             }
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 let mut reads = Vec::new();
                 scheduler.take_reads(usize::MAX, &mut reads);
                 if reads.is_empty() {
@@ -156,7 +156,7 @@ fn run_vortex_s3_scan(
                     .simulated_wall_ns
                     .saturating_add(profile.rtt_ns.saturating_add(xfer_ns));
             }
-            Progress::Done => return Ok((out_prices, stats, scan.telemetry())),
+            WorkerProgress::Done => return Ok((out_prices, stats, scan.telemetry())),
         }
     }
     vortex_bail!("Vortex S3 scan exceeded step budget")

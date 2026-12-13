@@ -12,7 +12,7 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, bound};
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::DType;
@@ -160,9 +160,9 @@ impl Fixture {
         let mut batches = Vec::new();
         loop {
             match worker.step()? {
-                Progress::Batch(batch) => batches.push(batch),
-                Progress::Done => break,
-                Progress::Yield | Progress::Blocked(_) => {}
+                WorkerProgress::Batch(batch) => batches.push(batch),
+                WorkerProgress::Done => break,
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
             }
             let _ = self.driver.drive_sync(&self.scheduler, 32);
         }

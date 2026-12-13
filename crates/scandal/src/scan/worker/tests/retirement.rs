@@ -26,11 +26,11 @@ fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResul
             .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
             .start();
         let mut owner = scan.worker();
-        let Step::Compute(head) = owner.poll()? else {
+        let WorkerStep::Compute(head) = owner.poll()? else {
             panic!("expected first filter")
         };
         let mut peer = scan.worker();
-        let Step::Blocked(waiter) = peer.poll()? else {
+        let WorkerStep::Blocked(waiter) = peer.poll()? else {
             panic!("file must wait for the pioneer")
         };
         assert!(!waiter.has_advanced());
@@ -53,13 +53,13 @@ fn parked_peers_do_not_outlive_their_wait() -> VortexResult<()> {
     let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
     let scan = Scan::builder(root, spec, OrderMode::RowOrdered)?.start();
     let mut worker = scan.worker();
-    let Step::Compute(held) = worker.poll()? else {
+    let WorkerStep::Compute(held) = worker.poll()? else {
         panic!("expected first leaf")
     };
     for _ in 0..32 {
         let mut peer = scan.worker();
         let bridge = Arc::downgrade(&peer.wake_queue);
-        let Step::Blocked(waiter) = peer.poll()? else {
+        let WorkerStep::Blocked(waiter) = peer.poll()? else {
             panic!("missing head")
         };
         assert!(!waiter.has_advanced());
@@ -111,10 +111,10 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
         .start(),
     );
     let mut owner = scan.worker();
-    assert!(matches!(owner.poll()?, Step::Blocked(_)));
+    assert!(matches!(owner.poll()?, WorkerStep::Blocked(_)));
     assert!(!owner.shared.deque.is_empty());
     let mut peer = scan.worker();
-    let Step::Blocked(wait) = peer.poll()? else {
+    let WorkerStep::Blocked(wait) = peer.poll()? else {
         panic!("peer must park")
     };
     let observer = Arc::new(ObserveTransfer {
@@ -126,7 +126,7 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
         .expect("park");
     drop(owner);
     assert!(observer.wakes.load(Ordering::Relaxed) > 0);
-    assert!(matches!(peer.poll()?, Step::Blocked(_)));
+    assert!(matches!(peer.poll()?, WorkerStep::Blocked(_)));
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(8, &mut reads), 1);
     scheduler.complete(
@@ -139,10 +139,10 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
     let mut rows = 0;
     for _ in 0..32 {
         match peer.step()? {
-            Progress::Batch(arr) => rows += arr.len(),
-            Progress::Yield => {}
-            Progress::Done => break,
-            Progress::Blocked(_) => panic!("lost completed batch"),
+            WorkerProgress::Batch(arr) => rows += arr.len(),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Done => break,
+            WorkerProgress::Blocked(_) => panic!("lost completed batch"),
         }
     }
     assert_eq!(rows, 8);
@@ -206,7 +206,16 @@ fn self_waking_file_yields_to_its_io_driver() -> VortexResult<()> {
     let spec = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
     let scan = Scan::builder_with_scheduler(plan, spec, io.clone(), OrderMode::Unordered)?.start();
     let mut worker = scan.worker();
-    assert!(matches!(worker.step()?, Progress::Yield));
+    let crate::scan::WorkerStep::Blocked(waiter) = worker.poll()? else {
+        panic!("cooperative poll should return a ready waiter")
+    };
+    assert!(waiter.has_advanced());
+    assert!(matches!(worker.step()?, WorkerProgress::Yield));
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    assert!(matches!(
+        worker.drive(&mut ctx, &mut crate::scan::InlineExecutor)?,
+        WorkerProgress::Yield
+    ));
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(1, &mut reads), 1);
     io.complete(
@@ -216,8 +225,8 @@ fn self_waking_file_yields_to_its_io_driver() -> VortexResult<()> {
             None,
         )),
     );
-    assert!(matches!(worker.step()?, Progress::Batch(_)));
-    assert!(matches!(worker.step()?, Progress::Done));
+    assert!(matches!(worker.step()?, WorkerProgress::Batch(_)));
+    assert!(matches!(worker.step()?, WorkerProgress::Done));
     Ok(())
 }
 

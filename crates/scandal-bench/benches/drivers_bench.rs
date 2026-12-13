@@ -54,8 +54,8 @@ use scandal::split::SplitProgress;
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, DeleteSource, FieldId, IoCx, IoIntent, IoLimits, IoRequest,
     IoScheduler, LoserTree, MergeOutput, MergePolicy, ObjectId, ObjectIdentity, ObjectSpec,
-    OrderMode, Plan, Priority, ProbeProgress, Progress, ReadResult, RowSet, Scan, SemiJoin,
-    SortOrder, ZoneKeySpan,
+    OrderMode, Plan, Priority, ProbeProgress, ReadResult, RowSet, Scan, SemiJoin, SortOrder,
+    WorkerProgress, ZoneKeySpan,
 };
 use scandal_bench::open::full_request;
 use scandal_bench::{DatasetGen, DatasetKind, ThrottledMetrics, ThrottledObjectStore};
@@ -2371,18 +2371,18 @@ async fn run_multi_obj_cloud_scan(
                 let mut rows = 0usize;
                 loop {
                     match w.step()? {
-                        Progress::Batch(arr) => {
+                        WorkerProgress::Batch(arr) => {
                             let arrow = arr.execute_arrow(Some(field_w.as_ref()), &mut exec_ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());
                             rows += rb.num_rows();
                         }
-                        Progress::Yield => {}
-                        Progress::Blocked(waiter) => {
+                        WorkerProgress::Yield => {}
+                        WorkerProgress::Blocked(waiter) => {
                             if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                 std::thread::park();
                             }
                         }
-                        Progress::Done => break,
+                        WorkerProgress::Done => break,
                     }
                 }
                 Ok(rows)
@@ -2498,7 +2498,7 @@ async fn run_scan_workers(
                 let mut inline_reads = Vec::with_capacity(4);
                 loop {
                     match w.step()? {
-                        Progress::Batch(arr) => {
+                        WorkerProgress::Batch(arr) => {
                             let arrow = match field_w.as_deref() {
                                 Some(f) => arr.execute_arrow(Some(f), &mut exec_ctx)?,
                                 None => arr.execute_arrow_with_options(
@@ -2510,8 +2510,8 @@ async fn run_scan_workers(
                             let rb = RecordBatch::from(arrow.as_struct().clone());
                             rows += rb.num_rows();
                         }
-                        Progress::Yield => {}
-                        Progress::Blocked(waiter) => {
+                        WorkerProgress::Yield => {}
+                        WorkerProgress::Blocked(waiter) => {
                             #[cfg(unix)]
                             if let Some((ref file, flen)) = fd_w {
                                 inline_reads.clear();
@@ -2529,7 +2529,7 @@ async fn run_scan_workers(
                                 std::thread::park();
                             }
                         }
-                        Progress::Done => break,
+                        WorkerProgress::Done => break,
                     }
                 }
                 Ok(rows)

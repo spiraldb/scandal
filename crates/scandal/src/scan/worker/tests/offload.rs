@@ -1,6 +1,6 @@
 //! Observe conservation through public host steps, output and wakeups.
 use super::*;
-use crate::scan::{IssuedCompute, ScanBuilder, Worker};
+use crate::scan::{IssuedCompute, ScanBuilder, ScanWorker};
 
 const ORDERS: [OrderMode; 2] = [OrderMode::Unordered, OrderMode::RowOrdered];
 
@@ -14,9 +14,9 @@ fn projection(order: OrderMode, values: &[i64]) -> VortexResult<ScanBuilder> {
     Scan::builder(Plan::from_partitions(dt, parts), spec, order)
 }
 
-fn issue(worker: &mut Worker) -> VortexResult<IssuedCompute> {
+fn issue(worker: &mut ScanWorker) -> VortexResult<IssuedCompute> {
     match worker.poll()? {
-        Step::Compute(work) => Ok(work),
+        WorkerStep::Compute(work) => Ok(work),
         step => panic!("expected offload, got {step:?}"),
     }
 }
@@ -83,8 +83,8 @@ fn cancelled_or_satisfied_output_releases_speculation() -> VortexResult<()> {
             let mut worker = scan.worker();
             let first = issue(&mut worker)?;
             let second = match worker.poll()? {
-                Step::Compute(task) => Some(task),
-                Step::Blocked(_) if !cancel && order == OrderMode::RowOrdered => None,
+                WorkerStep::Compute(task) => Some(task),
+                WorkerStep::Blocked(_) if !cancel && order == OrderMode::RowOrdered => None,
                 step => panic!("unexpected {step:?} in {order:?} cancel {cancel}"),
             };
             if cancel {
@@ -96,7 +96,7 @@ fn cancelled_or_satisfied_output_releases_speculation() -> VortexResult<()> {
             }
             drop(second);
             drop(worker);
-            assert!(matches!(scan.worker().poll()?, Step::Done));
+            assert!(matches!(scan.worker().poll()?, WorkerStep::Done));
         }
     }
     Ok(())
@@ -119,7 +119,7 @@ fn losing_the_prefix_never_publishes_a_buffered_suffix() -> VortexResult<()> {
         let last = issue(&mut compute_issuer)?.execute()?;
         assert!(compute_issuer.complete(last)?.is_none());
         let mut peer = scan.worker();
-        let Step::Blocked(waiter) = peer.poll()? else {
+        let WorkerStep::Blocked(waiter) = peer.poll()? else {
             panic!("peer should park")
         };
         let wakes = Arc::new(Notify::default());
@@ -149,7 +149,7 @@ fn exhaustion_waits_for_every_offload_even_in_reverse_completion_order() -> Vort
     let second = issue(&mut worker)?;
     let mut values = Vec::new();
     for task in [second, first] {
-        let Step::Blocked(waiter) = worker.poll()? else {
+        let WorkerStep::Blocked(waiter) = worker.poll()? else {
             panic!("premature EOF")
         };
         let batch = worker.complete(task.execute()?)?.unwrap();
@@ -158,7 +158,7 @@ fn exhaustion_waits_for_every_offload_even_in_reverse_completion_order() -> Vort
         values.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>());
     }
     assert_eq!(values, [22, 11]);
-    assert!(matches!(worker.poll()?, Step::Done));
+    assert!(matches!(worker.poll()?, WorkerStep::Done));
     Ok(())
 }
 
@@ -195,7 +195,7 @@ fn offloaded_decode_failure_is_published_before_any_suffix() -> VortexResult<()>
     let suffix = issue(&mut compute_issuer)?.execute()?;
     assert!(compute_issuer.complete(suffix)?.is_none());
     let mut peer = scan.worker();
-    let Step::Blocked(waiter) = peer.poll()? else {
+    let WorkerStep::Blocked(waiter) = peer.poll()? else {
         panic!("missing prefix")
     };
     let err = std::thread::spawn(move || prefix.execute())
@@ -231,7 +231,7 @@ fn host_completion_wakes_a_worker_parked_on_unrelated_io() -> VortexResult<()> {
     .start();
     let mut worker = scan.worker();
     let first = issue(&mut worker)?;
-    let Step::Blocked(waiter) = worker.poll()? else {
+    let WorkerStep::Blocked(waiter) = worker.poll()? else {
         panic!("second input must block")
     };
     let mut reads = Vec::new();
@@ -247,7 +247,7 @@ fn host_completion_wakes_a_worker_parked_on_unrelated_io() -> VortexResult<()> {
     );
     let second = issue(&mut worker)?;
     assert_eq!(worker.complete(second.execute()?)?.unwrap().len(), 1);
-    assert!(matches!(worker.poll()?, Step::Done));
+    assert!(matches!(worker.poll()?, WorkerStep::Done));
     Ok(())
 }
 
@@ -274,7 +274,7 @@ fn a_late_failure_cannot_reopen_terminal_input() -> VortexResult<()> {
         } else {
             assert_eq!(worker.complete(prefix.execute()?)?.unwrap().len(), 1);
         }
-        assert!(matches!(worker.poll()?, Step::Done));
+        assert!(matches!(worker.poll()?, WorkerStep::Done));
         assert!(
             suffix
                 .execute()
@@ -282,7 +282,7 @@ fn a_late_failure_cannot_reopen_terminal_input() -> VortexResult<()> {
                 .to_string()
                 .contains("injected prefix decode failure")
         );
-        assert!(matches!(worker.poll()?, Step::Done));
+        assert!(matches!(worker.poll()?, WorkerStep::Done));
         assert_eq!(scan.is_cancelled(), cancel);
     }
     Ok(())
@@ -306,7 +306,7 @@ fn a_queued_projection_gets_its_issuer_only_after_handoff() -> VortexResult<()> 
     }
     values.sort_unstable();
     assert_eq!(values, [17, 29]);
-    assert!(matches!(receiver.poll()?, Step::Done));
+    assert!(matches!(receiver.poll()?, WorkerStep::Done));
     assert!(!scan.is_cancelled());
     Ok(())
 }
@@ -334,9 +334,9 @@ fn inline_dispatch_obeys_the_same_cancellation_as_offload() -> VortexResult<()> 
     let mut worker = scan.worker();
     assert!(matches!(
         worker.drive(&mut ctx, &mut CancelAtDispatch(&scan))?,
-        crate::scan::DriveStep::Done
+        crate::scan::WorkerProgress::Done
     ));
-    assert!(matches!(worker.poll()?, Step::Done));
+    assert!(matches!(worker.poll()?, WorkerStep::Done));
     Ok(())
 }
 
@@ -357,7 +357,7 @@ fn final_limit_batch_releases_undispatched_grants_without_repoll() -> VortexResu
         .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
         .start();
     let mut worker = scan.worker();
-    assert!(matches!(worker.step()?, Progress::Batch(_)));
+    assert!(matches!(worker.step()?, WorkerProgress::Batch(_)));
     assert_eq!(scan.admission().peak_file_count, 1);
     assert_eq!(scan.admission().active_file_count, 0);
     assert!(scan.shared_work_exhausted());

@@ -8,7 +8,7 @@ use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{FieldId, FieldMask, FieldMaskOps, FieldTable, Plan, and, col, gt, lit};
-use scandal::scan::{EvidenceAction, EvidenceEvent, EvidenceSkip, OrderMode, Scan, Step};
+use scandal::scan::{EvidenceAction, EvidenceEvent, EvidenceSkip, OrderMode, Scan, WorkerStep};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -92,9 +92,9 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
         );
         reads[0].id
     };
-    assert!(matches!(worker.poll()?, Step::Blocked(_)));
+    assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
     let probe = dispatch(index);
-    let Step::Blocked(waiter) = worker.poll()? else {
+    let WorkerStep::Blocked(waiter) = worker.poll()? else {
         panic!("both reads pending");
     };
     let payload = dispatch(page);
@@ -107,13 +107,13 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
     let mut keys = Vec::new();
     for _ in 0..32 {
         let batch = match worker.poll()? {
-            Step::Batch(batch) => Some(batch),
-            Step::Compute(work) => worker.complete(work.execute()?)?,
-            Step::Blocked(waiter) => {
+            WorkerStep::Batch(batch) => Some(batch),
+            WorkerStep::Compute(work) => worker.complete(work.execute()?)?,
+            WorkerStep::Blocked(waiter) => {
                 assert!(waiter.has_advanced(), "waiting on probe, at_root={at_root}");
                 continue;
             }
-            Step::Done => {
+            WorkerStep::Done => {
                 let expected: &[u64] = if value == 0 { &[] } else { &[2] };
                 assert_eq!(keys, expected);
                 assert_eq!(decodes.load(Ordering::Relaxed), 1);
@@ -190,7 +190,7 @@ fn independent_field_probes_cannot_both_claim_the_same_speculative_slot() -> Vor
     })
     .start();
     let mut worker = scan.worker();
-    assert!(matches!(worker.poll()?, Step::Blocked(_)));
+    assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
     let mut reads = Vec::new();
     assert!(io.take_reads(4, &mut reads) > 0);
     for read in reads {

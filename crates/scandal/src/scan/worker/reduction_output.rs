@@ -33,7 +33,7 @@ impl ReductionOutput {
 
 type CacheWrite = Option<(PendingResultCacheMeta, u64)>;
 
-impl Worker {
+impl ScanWorker {
     // Sequential prefixes move exclusively through OrderedReductionOwner. Independent
     // contributions travel with the same handoff as unfinished operations.
     pub(super) fn retire_partial(&mut self) -> Option<ScanAggState> {

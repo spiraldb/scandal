@@ -50,7 +50,7 @@ use scandal::plan::{
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, EvalCx, FieldId, FieldTable, IoCx, IoIntent, IoLimits,
     IoRequest, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan,
-    Priority, Progress, ReadBuffers, ReadResult, ReadTarget, RowSet, Scan,
+    Priority, ReadBuffers, ReadResult, ReadTarget, RowSet, Scan, WorkerProgress,
 };
 use scandal_bench::open::open_planned;
 use scandal_bench::{
@@ -439,11 +439,11 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
     let mut phys_reads = Vec::new();
     for _ in 0..64 {
         match worker.step()? {
-            Progress::Batch(arr) => {
+            WorkerProgress::Batch(arr) => {
                 emitted_rows += u64::try_from(arr.len()).unwrap_or(0);
             }
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 phys_reads.clear();
                 sched.take_reads(4, &mut phys_reads);
                 for pr in phys_reads.drain(..) {
@@ -459,7 +459,7 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
                     }
                 }
             }
-            Progress::Done => {
+            WorkerProgress::Done => {
                 done = true;
                 break;
             }
@@ -1247,7 +1247,7 @@ async fn drive_scan_to_arrow(
                 let mut arrow_rows = 0usize;
                 loop {
                     match w.step()? {
-                        Progress::Batch(arr) => {
+                        WorkerProgress::Batch(arr) => {
                             let arrow = match &field_w {
                                 Some(f) => arr.execute_arrow(Some(f.as_ref()), &mut exec_ctx)?,
                                 None => arr.execute_arrow_with_options(
@@ -1259,13 +1259,13 @@ async fn drive_scan_to_arrow(
                             let rb = RecordBatch::from(arrow.as_struct().clone());
                             arrow_rows = arrow_rows.saturating_add(rb.num_rows());
                         }
-                        Progress::Yield => {}
-                        Progress::Blocked(waiter) => {
+                        WorkerProgress::Yield => {}
+                        WorkerProgress::Blocked(waiter) => {
                             if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                 std::thread::park();
                             }
                         }
-                        Progress::Done => break,
+                        WorkerProgress::Done => break,
                     }
                 }
                 Ok(arrow_rows)

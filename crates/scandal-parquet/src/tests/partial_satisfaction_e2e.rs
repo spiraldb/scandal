@@ -34,7 +34,7 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
 };
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -248,9 +248,9 @@ mod tests {
         let mut scan1_batches = Vec::new();
         loop {
             match worker1.step()? {
-                Progress::Batch(arr) => scan1_batches.push(arr),
-                Progress::Done => break,
-                Progress::Yield | Progress::Blocked(_) => {}
+                WorkerProgress::Batch(arr) => scan1_batches.push(arr),
+                WorkerProgress::Done => break,
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
             }
             let mut prs: Vec<PhysicalRead> = Vec::new();
             sched1.take_reads(32, &mut prs);
@@ -340,9 +340,9 @@ mod tests {
         let mut scan2_batches = Vec::new();
         loop {
             match worker2.step()? {
-                Progress::Batch(arr) => scan2_batches.push(arr),
-                Progress::Done => break,
-                Progress::Yield | Progress::Blocked(_) => {}
+                WorkerProgress::Batch(arr) => scan2_batches.push(arr),
+                WorkerProgress::Done => break,
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
             }
             let mut prs: Vec<PhysicalRead> = Vec::new();
             sched2.take_reads(32, &mut prs);

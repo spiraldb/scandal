@@ -24,7 +24,7 @@ use scandal::plan::{
     FieldMaskOps, FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
     ZoneBounds, ZoneSelection,
 };
-use scandal::scan::{OrderMode, Progress, Scan, ScanAggState};
+use scandal::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
 
 #[derive(Debug)]
 struct Column {
@@ -226,7 +226,7 @@ fn run_aggregates(plan: Arc<Plan>, query: Blueprint) -> VortexResult<Vec<Scalar>
     let scan = Scan::open(plan, ScanSpec::new(Arc::new(query)), OrderMode::Unordered)?;
     let mut worker = scan.worker();
     for _ in 0..256 {
-        if matches!(worker.step()?, Progress::Done) {
+        if matches!(worker.step()?, WorkerProgress::Done) {
             return worker.take_agg_state()?.finish();
         }
     }
@@ -268,7 +268,7 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
     let mut batches = 0;
     loop {
         match worker.step()? {
-            Progress::Batch(batch) => {
+            WorkerProgress::Batch(batch) => {
                 let row = batch.execute_scalar(0, &mut ctx)?;
                 for slot in 0..3 {
                     let value = row
@@ -279,8 +279,8 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
                 }
                 batches += 1;
             }
-            Progress::Yield => {}
-            Progress::Done => break,
+            WorkerProgress::Yield => {}
+            WorkerProgress::Done => break,
             _ => vortex_bail!("unexpected I/O"),
         }
     }

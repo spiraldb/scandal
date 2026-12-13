@@ -12,7 +12,7 @@ use scandal::format::{Directory, ScanSpec};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -58,7 +58,7 @@ fn collect(
     let mut saw_read = false;
     for _ in 0..1024 {
         match worker.step()? {
-            Progress::Batch(batch) => {
+            WorkerProgress::Batch(batch) => {
                 let fields = batch.execute::<StructArray>(&mut ctx)?;
                 let column = fields
                     .unmasked_field(0)
@@ -66,11 +66,11 @@ fn collect(
                     .execute::<PrimitiveArray>(&mut ctx)?;
                 values.extend_from_slice(column.as_slice::<i64>());
             }
-            Progress::Done => {
+            WorkerProgress::Done => {
                 assert!(saw_read);
                 return Ok(values);
             }
-            Progress::Blocked(_) | Progress::Yield => {}
+            WorkerProgress::Blocked(_) | WorkerProgress::Yield => {}
         }
         scan.scheduler().take_reads(32, &mut reads);
         for read in reads.drain(..) {

@@ -1,6 +1,6 @@
 //! Apply frontier claims to the existing worker state machine.
 
-use super::{LazyStep, PendingNodeTask, Worker};
+use super::{LazyStep, PendingNodeTask, ScanWorker};
 use crate::plan::Plan;
 use crate::scan::frontier::{
     DiscoveryGuard, DiscoveryResult, FilePermit, PartitionRun, PendingSubtree, PrefixWork,
@@ -10,7 +10,7 @@ use crate::scan::scheduling::turn::{Admission, AdmissionStop, Purpose, Turn};
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
-impl Worker {
+impl ScanWorker {
     pub(super) fn admit_step(
         &self,
         admission: Admission,

@@ -76,7 +76,7 @@ use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{MergePolicy, SortOrder, ZoneKeySpan};
 use scandal::merge::{CombineMode, Merge, MergeStats};
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 const ZONE_ROWS: usize = 512;
 
@@ -434,12 +434,12 @@ async fn read_with_scandal_vortex(
     let mut rows = Vec::new();
     loop {
         match w.step()? {
-            Progress::Batch(arr) => rows.extend(decode_compact_rows(&arr, &mut ctx)?),
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Batch(arr) => rows.extend(decode_compact_rows(&arr, &mut ctx)?),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 driver.drive_sync(&scheduler, 64);
             }
-            Progress::Done => break,
+            WorkerProgress::Done => break,
         }
     }
     let data_gets = driver.total_gets().saturating_sub(gets_after_open);

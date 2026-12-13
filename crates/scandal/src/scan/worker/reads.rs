@@ -8,7 +8,7 @@ pub(super) use crate::io::ReadDependencies;
 use crate::io::scheduler::ReadAhead;
 use crate::scan::planner::fields::FieldDemand;
 
-impl Worker {
+impl ScanWorker {
     pub(super) fn maybe_append_speculative_list_reads(
         &self,
         execution: &MorselExecution,

@@ -5,7 +5,6 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_session::VortexSession;
 
@@ -18,10 +17,10 @@ use crate::kernel::LateMatCostGate;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{Chunking, Plan};
 use crate::split::Splitter;
-use crate::sync::{OrderBuffer, RowLimit, Waiter};
+use crate::sync::{OrderBuffer, RowLimit};
 use vortex_error::VortexResult;
 
-use super::worker::Worker;
+use super::worker::ScanWorker;
 
 mod builder;
 mod options;
@@ -61,17 +60,8 @@ impl OrderMode {
     }
 }
 
-/// 4-arm progress result from `Worker::step()`.
-#[derive(Debug)]
-pub enum Progress {
-    Batch(ArrayRef),
-    Yield,
-    Blocked(Waiter),
-    Done,
-}
-
 /// Explicit mutually-exclusive output ordering and row-limit state shared between [`Scan`] and
-/// its [`Worker`]s (eliminating impossible `RowOrdered` + `unordered_remaining` combinations).
+/// its [`ScanWorker`]s (eliminating impossible `RowOrdered` + `unordered_remaining` combinations).
 #[derive(Clone, Debug)]
 pub(super) enum OutputControl {
     Unordered {
@@ -336,9 +326,9 @@ impl Scan {
         Splitter::new(plan, n)
     }
 
-    /// Spawns a new `Worker` sharing this scan's `Frontier`, `IoScheduler`, `DynamicFilter`, and `CanonicalSlots`.
+    /// Spawns a new `ScanWorker` sharing this scan's `Frontier`, `IoScheduler`, `DynamicFilter`, and `CanonicalSlots`.
     #[must_use]
-    pub fn worker(&self) -> Worker {
+    pub fn worker(&self) -> ScanWorker {
         self.try_worker(usize::MAX)
             .unwrap_or_else(|| unreachable!("worker registry cannot contain usize::MAX deques"))
     }
@@ -346,8 +336,8 @@ impl Scan {
     /// Join only if fewer than `cap` workers are still attached. A departing
     /// worker returns capacity after its pending work is available to peers.
     #[must_use]
-    pub fn try_worker(&self, cap: usize) -> Option<Worker> {
-        Some(Worker::bind(
+    pub fn try_worker(&self, cap: usize) -> Option<ScanWorker> {
+        Some(ScanWorker::bind(
             self.work.register(cap)?,
             self.shape.priority_order.clone(),
             &self.shape.root,

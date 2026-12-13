@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl Worker {
+impl ScanWorker {
     pub(super) fn poll_pending_evidence_slot(
         &mut self,
         pending: PendingEvidence,

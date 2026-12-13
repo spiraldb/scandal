@@ -46,7 +46,7 @@ use scandal::probe::{
     MatchMode, PointProbeProgress, Probe, ProbeBatch, ProbeWave, RowAddress, SortedProbe,
     SortedProbeOrderMode, SortedProbeProgress,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::open::{full_request, open_full, open_planned};
 use scandal_parquet::{ParquetFile, ParquetFormat, ParquetSession, ParquetStatsExtractor};
@@ -784,15 +784,15 @@ async fn bench_full_scan_single_pass(
                 continue;
             }
             match w.step()? {
-                Progress::Batch(arr) => {
+                WorkerProgress::Batch(arr) => {
                     total_rows += arr.len();
                     any_progress = true;
                 }
-                Progress::Yield => {
+                WorkerProgress::Yield => {
                     any_progress = true;
                 }
-                Progress::Blocked(_) => {}
-                Progress::Done => {
+                WorkerProgress::Blocked(_) => {}
+                WorkerProgress::Done => {
                     done[i] = true;
                     any_progress = true;
                 }

@@ -31,7 +31,7 @@ use super::{
 
 impl ReadyCompute {
     /// Produce the local [`ComputeOutput`]. The issuing ticket turns it into
-    /// a [`super::ComputeResult`] for [`crate::scan::Worker::complete`].
+    /// a [`super::ComputeResult`] for [`crate::scan::ScanWorker::complete`].
     pub(super) fn execute(self) -> VortexResult<ComputeOutput> {
         let session = match &self.task {
             ComputeTask::Morsel(work) => &work.snapshot.bindings.session,
@@ -42,7 +42,10 @@ impl ReadyCompute {
     }
 
     /// Executes this pure-CPU work unit reusing an existing [`ExecutionCtx`].
-    pub(super) fn execute_with(self, exec_ctx: &mut ExecutionCtx) -> VortexResult<ComputeOutput> {
+    pub(in crate::scan) fn execute_with(
+        self,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ComputeOutput> {
         let MorselTask {
             snapshot,
             mut execution,

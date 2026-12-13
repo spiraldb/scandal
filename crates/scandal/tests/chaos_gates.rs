@@ -30,7 +30,7 @@ use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, checked_add, col,
     eq, gt, lit,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -146,9 +146,9 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
     let mut emitted = Vec::new();
     loop {
         match w.step().expect("step") {
-            Progress::Batch(arr) => emitted.push(arr),
-            Progress::Done => break,
-            Progress::Yield | Progress::Blocked(_) => {}
+            WorkerProgress::Batch(arr) => emitted.push(arr),
+            WorkerProgress::Done => break,
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
         }
     }
     assert_eq!(decoded_count.load(Ordering::Relaxed), 5);
@@ -335,7 +335,7 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
     let scan = Scan::open(plan, ScanSpec::new(bp), OrderMode::RowOrdered).expect("valid scan");
     let mut w = scan.worker();
     loop {
-        if matches!(w.step().expect("step"), Progress::Done) {
+        if matches!(w.step().expect("step"), WorkerProgress::Done) {
             break;
         }
     }

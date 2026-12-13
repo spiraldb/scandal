@@ -20,7 +20,7 @@ use crate::plan::{
     Emit, EvalCx, EvidenceSource, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
     ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection,
 };
-use crate::scan::{OrderMode, Progress, Scan};
+use crate::scan::{OrderMode, Scan, WorkerProgress};
 
 use super::*;
 
@@ -310,10 +310,12 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
-            Progress::Batch(b) => batches.push(b),
-            Progress::Yield => {}
-            Progress::Blocked(_) => panic!("unexpected I/O block on 0-I/O constant zone fold"),
-            Progress::Done => break,
+            WorkerProgress::Batch(b) => batches.push(b),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
+                panic!("unexpected I/O block on 0-I/O constant zone fold")
+            }
+            WorkerProgress::Done => break,
         }
     }
     assert_eq!(batches.len(), 1);
@@ -383,10 +385,10 @@ fn dict_all_values_referenced_distinct_skips_codes_io() -> VortexResult<()> {
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
-            Progress::Batch(b) => batches.push(b),
-            Progress::Yield => {}
-            Progress::Blocked(_) => panic!("unexpected I/O block on 0-codes Dict DISTINCT"),
-            Progress::Done => break,
+            WorkerProgress::Batch(b) => batches.push(b),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => panic!("unexpected I/O block on 0-codes Dict DISTINCT"),
+            WorkerProgress::Done => break,
         }
     }
     assert_eq!(batches.len(), 1);
@@ -580,10 +582,10 @@ fn nullable_struct_does_not_fold_from_unmasked_child_zone_stats() -> VortexResul
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
-            Progress::Batch(b) => batches.push(b),
-            Progress::Yield => {}
-            Progress::Blocked(_) => panic!("unexpected I/O block"),
-            Progress::Done => break,
+            WorkerProgress::Batch(b) => batches.push(b),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => panic!("unexpected I/O block"),
+            WorkerProgress::Done => break,
         }
     }
     assert_eq!(batches.len(), 1);

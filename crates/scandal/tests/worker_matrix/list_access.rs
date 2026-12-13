@@ -9,7 +9,7 @@ use scandal::format::ScanSpec;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::kernel::LateMaterializationMode::{AlwaysFuseSingleRtt, AlwaysLate};
 use scandal::plan::{EvalCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
-use scandal::scan::{OrderMode, Scan, ScanOptions, Step};
+use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerStep};
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::{BoolArray, ListViewArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
@@ -119,7 +119,7 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
     let mut worker = scan.worker();
     let fail_required = delivery == Delivery::RequiredFailure;
     let batches = host.drive_tasks(std::iter::once(async move {
-        let Step::Blocked(waiter) = worker.poll().expect("request mapping") else {
+        let WorkerStep::Blocked(waiter) = worker.poll().expect("request mapping") else {
             panic!("expected list metadata reads");
         };
         let mut reads = Vec::new();
@@ -160,15 +160,15 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
         let mut demanded = false;
         loop {
             match worker.poll() {
-                Ok(Step::Compute(work)) => {
+                Ok(WorkerStep::Compute(work)) => {
                     batches.extend(
                         worker
                             .complete(work.execute().expect("decode"))
                             .expect("publish"),
                     );
                 }
-                Ok(Step::Batch(batch)) => batches.push(batch),
-                Ok(Step::Blocked(waiter)) => {
+                Ok(WorkerStep::Batch(batch)) => batches.push(batch),
+                Ok(WorkerStep::Blocked(waiter)) => {
                     assert!(!demanded, "unexpected dependency on unused elements");
                     demanded = true;
                     assert_eq!(metadata_decodes.load(Ordering::Relaxed), metadata_count);
@@ -184,7 +184,7 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
                     }
                     waiter.wait().await;
                 }
-                Ok(Step::Done) => {
+                Ok(WorkerStep::Done) => {
                     assert!(!fail_required);
                     break;
                 }

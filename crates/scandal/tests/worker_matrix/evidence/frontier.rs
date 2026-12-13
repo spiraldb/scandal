@@ -14,7 +14,7 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, ReadResult, ReadTarget,
 };
 use scandal::plan::{Plan, gt, lit, root};
-use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, Step};
+use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, WorkerStep};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -198,10 +198,10 @@ impl Case {
             let step = worker.poll()?;
             link.dispatch(&io);
             let batch = match step {
-                Step::Batch(batch) => Some(batch),
-                Step::Compute(work) => worker.complete(work.execute()?)?,
-                Step::Done => break,
-                Step::Blocked(waiter) => {
+                WorkerStep::Batch(batch) => Some(batch),
+                WorkerStep::Compute(work) => worker.complete(work.execute()?)?,
+                WorkerStep::Done => break,
+                WorkerStep::Blocked(waiter) => {
                     // A worker self-wake gives the driver one turn to see a
                     // completion first. Otherwise advance only on real events.
                     if waiter.has_advanced() {

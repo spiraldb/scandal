@@ -6,7 +6,7 @@
 //!
 //! `read_vortex` uses DuckDB's multi-file reader (one file scan at a time). Here all files form a
 //! single `Plan::RowSequence` of lazy per-file nodes inside one `Scan`: binding reads only the first
-//! file's metadata, and every DuckDB thread runs one `Worker` across the whole scan, opening files
+//! file's metadata, and every DuckDB thread runs one `ScanWorker` across the whole scan, opening files
 //! on DuckDB's async pool and stealing chunks across files. Every file is opened and planned
 //! through the [`FileFormat`](scandal::format::FileFormat) its function's
 //! [`TableFormat`](crate::formats::TableFormat) names.

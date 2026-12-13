@@ -22,7 +22,7 @@ use scandal::plan::{
     FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
     ZoneSelection, lit,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 #[derive(Debug)]
 struct Column {
@@ -187,7 +187,7 @@ fn missing_or_unindexed_sibling_does_not_force_a_covered_column_read() -> Vortex
         )?;
         let mut worker = scan.worker();
         for step in 0..256 {
-            if matches!(worker.step()?, Progress::Done) {
+            if matches!(worker.step()?, WorkerProgress::Done) {
                 break;
             }
             if step == 255 {

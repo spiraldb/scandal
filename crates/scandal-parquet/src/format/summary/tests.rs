@@ -16,7 +16,7 @@ use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, LazyNode,
     MetadataRequest, NumericalAggregateOpts, Plan, RowSequence, ValueBound,
 };
-use scandal::scan::{OrderMode, Progress};
+use scandal::scan::{OrderMode, WorkerProgress};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
@@ -242,7 +242,7 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
         let progress = worker.step()?;
         scheduler.take_reads(32, &mut reads);
         assert!(reads.is_empty(), "footer aggregate issued a read");
-        if matches!(progress, Progress::Done) {
+        if matches!(progress, WorkerProgress::Done) {
             assert_eq!(worker.finish_aggregates()?, [nullable(9_i64)]);
             return Ok(());
         }

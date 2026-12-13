@@ -25,7 +25,7 @@ use scandal::plan::{
     IndexEvidence, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
     ZoneSelection, lit, lt, root,
 };
-use scandal::scan::{OrderMode, PriorityOrder, Progress, Scan};
+use scandal::scan::{OrderMode, PriorityOrder, Scan, WorkerProgress};
 use scandal::split::ResolvedDeleteSource;
 
 #[derive(Debug)]
@@ -146,7 +146,7 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
             )?;
             let mut worker = scan.worker();
             for step in 0..256 {
-                if matches!(worker.step()?, Progress::Done) {
+                if matches!(worker.step()?, WorkerProgress::Done) {
                     break;
                 }
                 if step == 255 {
@@ -221,7 +221,7 @@ fn later_metadata_does_not_win_first_over_earlier_data() -> VortexResult<()> {
     )?;
     let mut worker = scan.worker();
     for _ in 0..256 {
-        if matches!(worker.step()?, Progress::Done) {
+        if matches!(worker.step()?, WorkerProgress::Done) {
             assert_eq!(
                 worker.finish_aggregates()?,
                 [Scalar::primitive(1_i64, Nullability::Nullable)]
@@ -305,7 +305,7 @@ fn signed_sum_keeps_the_earlier_negative_term_before_the_overflow_boundary() -> 
 fn check_sum(scan: &Scan) -> VortexResult<()> {
     let mut worker = scan.worker();
     for _ in 0..256 {
-        if matches!(worker.step()?, Progress::Done) {
+        if matches!(worker.step()?, WorkerProgress::Done) {
             assert_eq!(
                 worker.finish_aggregates()?,
                 [Scalar::primitive(i64::MAX, Nullability::Nullable)]

@@ -76,7 +76,7 @@ use scandal::kernel::{
 };
 use scandal::merge::{CombineMode, Merge, MergeKey, MergeProgress, MergeState, MergeStats};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan};
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 const ZONE_ROWS: usize = 512;
 
@@ -350,12 +350,12 @@ fn materialize_passthrough_for_oracle(
     let mut all_rows = Vec::new();
     loop {
         match w.step()? {
-            Progress::Batch(arr) => all_rows.extend(decode_lsm_rows(&arr, ctx)?),
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Batch(arr) => all_rows.extend(decode_lsm_rows(&arr, ctx)?),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 let _ = pump_multi_object_scheduler(scheduler, objects);
             }
-            Progress::Done => break,
+            WorkerProgress::Done => break,
         }
     }
     let start = usize::try_from(row_range.start).unwrap_or(0);
@@ -436,13 +436,13 @@ fn measure_full_3file_scan_io(
         let mut w = scan.worker();
         loop {
             match w.step()? {
-                Progress::Batch(_) | Progress::Yield => {}
-                Progress::Blocked(_) => {
+                WorkerProgress::Batch(_) | WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => {
                     let m = pump_multi_object_scheduler(&scheduler, &obj_map);
                     total.gets += m.gets;
                     total.bytes += m.bytes;
                 }
-                Progress::Done => break,
+                WorkerProgress::Done => break,
             }
         }
     }

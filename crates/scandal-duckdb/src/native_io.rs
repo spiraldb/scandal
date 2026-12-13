@@ -3,7 +3,7 @@
 
 //! Performing sans-IO V3 scan reads through DuckDB's `FileSystem` as DuckDB async tasks.
 //!
-//! A V3 scan steps its [`Worker`](scandal::scan::Worker) synchronously on the DuckDB
+//! A V3 scan steps its [`ScanWorker`](scandal::scan::ScanWorker) synchronously on the DuckDB
 //! thread with zero `block_on`. When the worker blocks on I/O:
 //!
 //! - If the query's [`IoScheduler`] has formable reads, the scan returns `BLOCKED` with one
@@ -45,9 +45,9 @@ use scandal::io::ObjectId;
 use scandal::io::ObjectSpec;
 use scandal::io::PhysicalRead;
 use scandal::io::ReadResult;
-use scandal::scan::DriveStep;
+use scandal::scan::WorkerProgress;
 use scandal::scan::InlineExecutor;
-use scandal::scan::Worker;
+use scandal::scan::ScanWorker;
 use scandal::sync::WaitRegistration;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
@@ -413,12 +413,12 @@ impl DuckDbIo {
         }
     }
 
-    /// Steps a sans-IO V3 [`Worker`] until it produces an [`ArrayRef`], finishes, errors, or
+    /// Steps a sans-IO V3 [`ScanWorker`] until it produces an [`ArrayRef`], finishes, errors, or
     /// blocks on reads that DuckDB executes on its async pool (or parks when reads are in flight
     /// elsewhere).
     pub(crate) fn step_worker(
         &self,
-        worker: &mut Worker,
+        worker: &mut ScanWorker,
         exec_ctx: &mut ExecutionCtx,
         wait_state: &mut WorkerWaitState,
         waiting: Waiting<'_>,
@@ -426,10 +426,10 @@ impl DuckDbIo {
         wait_state.withdraw();
         loop {
             match worker.drive(exec_ctx, &mut InlineExecutor) {
-                Ok(DriveStep::Batch(array)) => return Polled::Ready(Some(Ok(array))),
-                Ok(DriveStep::Done) => return Polled::Ready(None),
+                Ok(WorkerProgress::Batch(array)) => return Polled::Ready(Some(Ok(array))),
+                Ok(WorkerProgress::Done) => return Polled::Ready(None),
                 Err(err) => return Polled::Ready(Some(Err(err))),
-                Ok(progress @ (DriveStep::Yield | DriveStep::Blocked(_))) => {
+                Ok(progress @ (WorkerProgress::Yield | WorkerProgress::Blocked(_))) => {
                     match self.try_drain_or_defer(worker.session_id()) {
                         DrainOutcome::PerformedInline => continue,
                         DrainOutcome::Blocked(polled) => return polled,
@@ -444,7 +444,7 @@ impl DuckDbIo {
                     }
                     // Format operations can publish reads from a separate
                     // session. Drain those too before resuming a yielded worker.
-                    let DriveStep::Blocked(waiter) = progress else {
+                    let WorkerProgress::Blocked(waiter) = progress else {
                         continue;
                     };
                     let progress_waiter = self.0.scheduler.driver_waiter();
