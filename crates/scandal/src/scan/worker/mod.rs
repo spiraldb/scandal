@@ -688,7 +688,7 @@ impl Worker {
     #[inline]
     fn push_pending_io(&mut self, pending: PendingIo, est_bytes: usize) {
         if est_bytes > 0 {
-            self.scheduling.last_bytes = est_bytes;
+            self.scheduling.saw_payload = true;
         }
         self.shared.deque.push_back(StealableSlot::PendingIo {
             pool_wake: None,
@@ -1096,7 +1096,7 @@ impl Worker {
             || self.shared.cancelled()
             || self.shared.output.is_done()
             || self.shared.output.has_row_limit()
-            || (self.scheduling.coalesce_bytes.is_none()
+            || (!self.scheduling.saw_payload
                 && !self.shared.frontier.has_discovery()
                 && !self.shared.frontier.has_lazy_prefix()
                 && !self.local_runs.iter().any(|r| r.is_lazy_parent))
@@ -1236,14 +1236,6 @@ impl Worker {
                 .map(|ob| ob.progress_waiter());
 
             let polled_progress = self.poll_slots()?;
-            if self.scheduling.background() {
-                self.scheduling.completed(
-                    self.pipeline(),
-                    self.resources(),
-                    self.shared.output.has_row_limit(),
-                );
-            }
-
             // 2. Drain any zero-I/O folded batches or ready contiguous `OrderBuffer` batches before extra planning.
             if let Some(batch) = self.pop_ready_batch()? {
                 return Ok(Some(Step::Batch(batch)));
@@ -1348,7 +1340,6 @@ impl Worker {
                     frontier_epoch,
                     prefix_waiter.as_ref(),
                 ) {
-                    self.scheduling.stalled(self.resources());
                     self.reconsider_evidence();
                     return Ok(Some(Step::Blocked(waiter)));
                 }

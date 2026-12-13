@@ -47,7 +47,7 @@ fn first_ready_can_progress_under_memory_pressure_without_another_open() {
         .unwrap();
     assert!(!choice.allow_file);
     assert_eq!(choice.purpose(ReadyRegion), Ok(FirstReady));
-    scheduler.coalesce_bytes = Some(1 << 21);
+    scheduler.saw_payload = true;
     let choice = scheduler
         .choose(&turn, pending(1 << 16), QUERY, RESOURCES, || false)
         .unwrap();
@@ -66,7 +66,7 @@ fn feedback_only_holds_work_it_can_eliminate() {
         ),
     ] {
         let mut scheduler = RunScheduler {
-            coalesce_bytes: Some(1 << 20),
+            saw_payload: true,
             ..Default::default()
         };
         for bytes in [(1 << 14) - 1, 1 << 14, 1 << 16] {
@@ -129,4 +129,41 @@ fn a_footer_claim_can_reorder_contributions_even_before_payload_admission() {
             Err(AdmissionStop::ReductionOrder)
         ));
     }
+}
+
+#[test]
+fn pending_leases_spend_the_visit_window_while_scouts_keep_their_own_allowance() {
+    let scheduler = RunScheduler {
+        saw_payload: true,
+        ..Default::default()
+    };
+    let mut pipeline = pending(2 * MIN_PENDING_BYTES);
+    pipeline.work.pending_count = 2;
+    pipeline.opening = 1;
+    pipeline.metadata = 1;
+    let full = Err(AdmissionStop::Window);
+    assert_eq!(
+        scheduler.payload_window(pipeline, false, || true),
+        Ok(Overlap)
+    );
+    pipeline.work.pending_count += 1;
+    assert_eq!(scheduler.payload_window(pipeline, false, || true), full);
+    assert_eq!(
+        scheduler.payload_window(pipeline, true, || panic!("limited")),
+        full
+    );
+
+    pipeline.work.pending_count = MAX_PIPELINED_VISITS;
+    assert_eq!(
+        scheduler.payload_window(pipeline, false, || false),
+        Ok(Overlap)
+    );
+    // Replace the scout with a private lease continuation.
+    pipeline.opening = 0;
+    pipeline.metadata = 0;
+    assert_eq!(scheduler.payload_window(pipeline, false, || false), full);
+    // A completion changes readiness without retiring the visit.
+    pipeline.work.pending_count -= 1;
+    pipeline.work.ready_count += 1;
+    assert_eq!(scheduler.payload_window(pipeline, false, || false), full);
 }
