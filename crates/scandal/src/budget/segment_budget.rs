@@ -10,6 +10,7 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
+use crate::io::read_batch::unclaimed::Unclaimed;
 use crate::io::{DeviceId, MemoryPlacement};
 use crate::sync::{WaitQueue, Waiter};
 
@@ -139,6 +140,7 @@ impl Default for DevicePool {
 }
 
 struct SegmentBudgetInner {
+    unclaimed: Arc<Unclaimed>,
     host: Arc<HostPool>,
     aux_evictor: RwLock<Option<AuxCacheEvictor>>,
     device_pools: Arc<RwLock<FxHashMap<DeviceId, DevicePool>>>,
@@ -214,6 +216,10 @@ impl Wake for InputWait {
 }
 
 impl SegmentBudget {
+    pub(crate) fn unclaimed(&self) -> &Arc<Unclaimed> {
+        &self.inner.unclaimed
+    }
+
     fn start_turn(&self) -> ConsumerTurn {
         self.inner.host.pool.begin_turn();
         ConsumerTurn(Arc::clone(&self.inner))
@@ -250,6 +256,7 @@ impl SegmentBudget {
         Self {
             reserve_host_io: capacity_bytes < usize::MAX,
             inner: Arc::new(SegmentBudgetInner {
+                unclaimed: Arc::default(),
                 host: HostPool::new(capacity_bytes, None),
                 aux_evictor: RwLock::new(None),
                 device_pools: Arc::default(),
@@ -274,6 +281,7 @@ impl SegmentBudget {
         Self {
             reserve_host_io: true,
             inner: Arc::new(SegmentBudgetInner {
+                unclaimed: Arc::default(),
                 host: HostPool::new(self.capacity_bytes(), Some(accountant)),
                 aux_evictor: RwLock::new(self.inner.aux_evictor.read().clone()),
                 device_pools: Arc::clone(&self.inner.device_pools),

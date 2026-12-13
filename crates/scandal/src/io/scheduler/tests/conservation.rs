@@ -1,21 +1,26 @@
 //! Independent accounting at the host boundary. The ledger knows only
 //! granted bytes and actual allocation destruction, never scheduler state.
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Wake, Waker};
 use std::thread;
 
+use crate::budget::segment_budget::InputWait;
 use bytes::Bytes;
+use parking_lot::Mutex;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::budget::{HostMemoryAccountant, SegmentBudget};
+use crate::io::read_batch::InputPull;
 use crate::io::{
     ByteRead, DeviceId, IoIntent, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity,
     ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
 };
+use crate::sync::WaitQueue;
 
 #[derive(Debug)]
 struct Ledger {
@@ -452,4 +457,86 @@ fn a_device_transfer_cannot_deliver_unfunded_host_memory() {
     assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
     assert_eq!(budget.device_in_use_bytes(dev), 0);
     assert_eq!(ledger.charged(), 0);
+}
+
+#[test]
+fn reclaiming_partial_input_keeps_the_original_failure_and_wait_epoch() {
+    let ledger = Ledger::new(128);
+    let budget = SegmentBudget::new(128).with_accountant(ledger.clone());
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::new(128, 2),
+        Some(budget.clone()),
+    ));
+    let pull = Arc::new(InputPull::default());
+    let scope = io.scope();
+    let mut b = ReadBatchBuilder::default();
+    for name in ["partial", "unfinished"] {
+        let obj = io.register(ObjectSpec::nvme(name, Some(64)));
+        b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
+    }
+    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    batch.bind_pull(&pull, Some(budget.unclaimed()));
+    let mut reads = io.issue_reads(None, 2);
+    let (_, a) = reads.next().unwrap();
+    let (_, b) = reads.next().unwrap();
+    let waiting = batch.waiter().unwrap();
+    a.complete(Ok(ledger.read(64)));
+    // Reclamation disposes only of the first result. Its sibling
+    // retains its credit and its failure must reach this exact waiter.
+    assert!(budget.unclaimed().reclaim());
+    assert_eq!(ledger.charged(), 64);
+    assert!(!waiting.has_advanced());
+    assert_eq!(batch.remaining(), 1);
+    b.complete(Err(Arc::new(vortex_err!("injected transport fault"))));
+    assert!(waiting.has_advanced());
+    let Err(err) = batch.claim() else {
+        panic!("failed wave was replayed")
+    };
+    assert!(err.to_string().contains("injected transport fault"));
+    assert_eq!((ledger.charged(), io.in_flight_reads()), (0, 0));
+    assert!(!io.has_pending_io());
+}
+
+#[test]
+fn denial_from_an_earlier_pull_cannot_reject_a_new_wait() {
+    struct Reject(Mutex<Option<(Arc<InputPull>, Arc<InputWait>)>>);
+    impl fmt::Debug for Reject {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("Reject")
+        }
+    }
+    impl HostMemoryAccountant for Reject {
+        fn try_grow(&self, _bytes: usize) -> VortexResult<()> {
+            if let Some((pull, next)) = self.0.lock().take() {
+                pull.pause();
+                pull.park(next);
+            }
+            Err(vortex_err!("injected refusal"))
+        }
+        fn shrink(&self, _bytes: usize) {
+            panic!("no grants")
+        }
+    }
+    let host = Arc::new(Reject(Mutex::default()));
+    let budget = SegmentBudget::new(128).with_accountant(host.clone());
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::new(128, 2),
+        Some(budget.clone()),
+    ));
+    let pull = Arc::new(InputPull::default());
+    let wake = Arc::new(WaitQueue::new());
+    pull.park(budget.input_wait(&wake).unwrap());
+    *host.0.lock() = Some((pull.clone(), budget.input_wait(&wake).unwrap()));
+    let obj = io.register(ObjectSpec::nvme("reentrant", Some(64)));
+    let scope = io.scope();
+    let mut b = ReadBatchBuilder::default();
+    b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 64)));
+    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    batch.bind_pull(&pull, Some(budget.unclaimed()));
+    assert_eq!(io.issue_reads(None, 1).len(), 0);
+    assert!(!batch.is_ready());
+    assert_eq!(io.issue_reads(None, 1).len(), 0);
+    assert!(batch.claim().is_err());
+    assert!(!io.has_pending_io());
+    pull.pause();
 }

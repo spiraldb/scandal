@@ -42,7 +42,8 @@ mod runtime_suite {
     use scandal::host::HostIoDriver;
     use scandal::io::{
         ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
-        ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
+        ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadBatchBuilder, ReadBatchStep,
+        ReadResult, ReadTarget,
     };
     use scandal::plan::{
         ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
@@ -949,6 +950,89 @@ mod runtime_suite {
         assert_eq!(io.issue_reads(None, 1).len(), 1);
         scan.cancel();
         assert_eq!(accountant.underflows(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn paused_lookahead_releases_a_shared_slab_and_replays_only_when_claimed() -> VortexResult<()> {
+        const CAP: usize = 32 * 1024;
+        for (handoff, cancel) in [(false, false), (true, false), (true, true)] {
+            let accountant = StrictHostAccountant::new(CAP);
+            let rt = ScanRuntime::builder()
+                .with_memory_budget_bytes(CAP)
+                .with_accountant(accountant.clone())
+                .with_io_limits(IoLimits::new(CAP, 4))
+                .build();
+            let obj = rt.register_memory_object(
+                ObjectSpec::new(
+                    ObjectIdentity::named("paused"),
+                    4,
+                    Some(CoalesceConfig::new(CAP as u64, CAP as u64)),
+                    Some(CAP as u64),
+                ),
+                encode_i64_payload(0, 4096),
+            );
+            let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
+            let scan = rt.open_scan(plan, bp, OrderMode::Unordered)?;
+            let mut owner = scan.worker();
+            let io = rt.scheduler();
+            assert!(matches!(owner.step()?, Progress::Blocked(_)));
+            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+            assert_eq!(read.read.len(), CAP);
+            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            let Progress::Batch(first) = owner.step()? else {
+                panic!("missing first batch")
+            };
+            let mut ctx = scan.session().create_execution_ctx();
+            let mut out = Vec::new();
+            extract_struct_i64(first, &mut ctx, &mut out)?;
+            assert_eq!(accountant.reserved_bytes(), CAP);
+            let peer = rt.register_memory_object(
+                ObjectSpec::nvme("independent", Some(CAP as u64)),
+                encode_i64_payload(10, 4096),
+            );
+            let scope = io.scope();
+            let mut builder = ReadBatchBuilder::default();
+            builder.add_fetch(ReadTarget::new(peer, ByteRead::range(0, CAP as u32)));
+            let other = scope.submit_batch(&mut scope.session(), builder, Priority::Demand);
+            let (read, ack) = io
+                .issue_reads(None, 1)
+                .next()
+                .expect("idle slab must be reclaimable");
+            assert_eq!(read.object, peer);
+            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            assert!(matches!(other.poll(), ReadBatchStep::Ready(Ok(_))));
+            assert_eq!(accountant.reserved_bytes(), 0);
+            assert!(!io.has_pending_io());
+            if handoff {
+                let successor = scan.worker();
+                drop(owner);
+                owner = successor;
+            }
+            if cancel {
+                scan.cancel();
+                drop(owner);
+                assert_eq!(io.issue_reads(None, 1).len(), 0);
+                assert_eq!(accountant.reserved_bytes(), 0);
+                continue;
+            }
+            assert!(matches!(owner.step()?, Progress::Blocked(_)));
+            let (read, ack) = io
+                .issue_reads(None, 1)
+                .next()
+                .expect("claim must restore one missing range");
+            assert_eq!(read.object, obj);
+            assert_eq!(read.read, ByteRead::range(16384, 16384));
+            ack.complete(rt.io_router().execute_read_sync(read).unwrap());
+            let Progress::Batch(last) = owner.step()? else {
+                panic!("lost continuation")
+            };
+            extract_struct_i64(last, &mut ctx, &mut out)?;
+            assert_eq!(out, (0..4096).collect::<Vec<i64>>());
+            assert_eq!(accountant.reserved_bytes(), 0);
+            assert_eq!(accountant.underflows(), 0);
+            assert!(matches!(owner.step()?, Progress::Done));
+        }
         Ok(())
     }
 

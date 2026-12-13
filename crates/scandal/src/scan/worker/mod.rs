@@ -1178,7 +1178,7 @@ impl Worker {
                 if let Some(pull) = &self.input_pull {
                     for slot in &slots {
                         if let PipelineSlot::PendingIo { pending, .. } = slot {
-                            pending.batch.bind_pull(pull);
+                            pending.batch.handoff(pull);
                         }
                     }
                 }
@@ -1700,10 +1700,37 @@ impl Worker {
     }
 
     fn complete_pending_io(&mut self, mut pending: PendingIo) -> VortexResult<()> {
-        let (delivered, hints) = pending.batch.into_ready()?;
+        let payload = pending.batch.claim()?;
         let mut entries = pending.carried_bufs.into_placed_entries();
-        entries.extend(delivered);
-        if let Some(ahead) = hints {
+        entries.extend(payload.delivered);
+        if let Some(first) = payload.missing.first() {
+            let IoIntent::Fetch(priority) = first.intent else {
+                unreachable!("payload is required")
+            };
+            let bytes = reads::ReadDependencies::bytes(&payload.missing);
+            let batch = ReadBatch::stage(
+                &mut self.io_session,
+                priority,
+                payload
+                    .missing
+                    .iter()
+                    .map(|r| (r.target, r.placement(), r.scope_retain())),
+            );
+            if let Some(pull) = &self.input_pull {
+                batch.bind_pull(pull, None);
+            }
+            self.io_dirty = true;
+            pending.state.record_storage_bytes_read(bytes);
+            pending.batch = batch.with_hints(payload.hints);
+            pending.carried_bufs = ReadBuffers::from_placed_entries(entries);
+            let estimate = pending
+                .carried_bufs
+                .total_bytes()
+                .saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
+            self.push_pending_io(pending, estimate);
+            return Ok(());
+        }
+        if let Some(ahead) = payload.hints {
             let mut arrived = 0u64;
             for (key, handle) in ahead.ready() {
                 arrived = arrived.saturating_add(handle.len() as u64);
@@ -1722,6 +1749,11 @@ impl Worker {
     /// Returns `true` if at least one slot transitioned or completed.
     fn poll_slots(&mut self) -> VortexResult<bool> {
         let mut progressed = false;
+        // Leave surplus successes in their original slots while compute
+        // is ready. A thief may consume them, or pressure may reclaim them.
+        let mut claim = self.input_pull.is_none()
+            || (!self.slots.iter().any(|s| !s.is_pending())
+                && self.deque.summary().ready_count == 0);
         // Preserve the allocation on the common synchronous path. The stealable
         // deque still needs polling even when local compute is already ready.
         let slots = match self.slots.as_slice() {
@@ -1745,7 +1777,8 @@ impl Worker {
                     self.slots.push(ready);
                 }
                 PipelineSlot::PendingIo { pending, est_bytes } => {
-                    if pending.batch.is_ready() {
+                    if claim && pending.batch.is_ready() {
+                        claim = self.input_pull.is_none();
                         progressed = true;
                         if let Err(e) = self.complete_pending_io(pending) {
                             self.slots.extend(iter);
@@ -1790,9 +1823,10 @@ impl Worker {
             }
         }
 
-        if !self.deque.is_empty() {
+        if claim && !self.deque.is_empty() {
             let mut ready_io = Vec::new();
-            self.deque.drain_ready_io(&mut ready_io);
+            self.deque
+                .drain_ready_io(&mut ready_io, self.input_pull.is_some());
             for pending in ready_io {
                 progressed = true;
                 self.complete_pending_io(pending)?;

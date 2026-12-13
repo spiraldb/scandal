@@ -202,8 +202,8 @@ impl WorkerDeque {
         (s.has_ready_unlock, s.has_ready_emit, s.pending_count > 0)
     }
 
-    /// Pops all `PendingIo` slots whose `ReadBatch` has completed so the owner can advance them.
-    pub(crate) fn drain_ready_io(&self, out: &mut Vec<PendingIo>) {
+    /// Pops `PendingIo` slots whose `ReadBatch` has completed so the owner can advance them.
+    pub(crate) fn drain_ready_io(&self, out: &mut Vec<PendingIo>, single: bool) {
         if self.len.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -223,6 +223,9 @@ impl WorkerDeque {
                 {
                     removed += 1;
                     out.push(*pending);
+                    if single {
+                        break;
+                    }
                 } else {
                     i += 1;
                 }

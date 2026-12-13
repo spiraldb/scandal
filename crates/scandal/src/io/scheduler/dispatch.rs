@@ -132,7 +132,17 @@ impl IoScheduler {
                     // A funding callback can drain, publish or withdraw on this stripe.
                     self.reconcile(&shard, sub_idx, &demand);
                     drop(demand);
-                    let decision = offer.fund(self, budget);
+                    let mut decision = offer.fund(self, budget);
+                    // A paused consumer may have unclaimed input even
+                    // after every ordinary cache reference has gone.
+                    // Refund callbacks run without any scheduler locks.
+                    if matches!(decision, Admission::Denied(_))
+                        && required.is_some()
+                        && offer.seed.key.1.is_host()
+                        && budget.unclaimed().reclaim()
+                    {
+                        decision = offer.fund(self, budget);
+                    }
                     demand = stripe.demand.lock();
                     if !offer.valid(&demand, session_filter) {
                         // A callback changed the dependencies of this offer.
