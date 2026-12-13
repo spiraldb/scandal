@@ -755,7 +755,7 @@ mod tests {
         let gate = Arc::new(HoldWake(Barrier::new(2)));
         let _first = queue
             .waiter()
-            .register_scoped(Waker::from(gate.clone()))
+            .register_scoped(Waker::from(Arc::clone(&gate)))
             .unwrap();
         let task = CountingTask(Arc::default());
         let mut state = WorkerWaitState::default();

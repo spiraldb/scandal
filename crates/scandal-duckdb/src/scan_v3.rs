@@ -433,7 +433,7 @@ mod tests {
 
     impl ParkableTask for ParkCounter {
         fn rescheduler(&self) -> Rescheduler {
-            let calls = self.0.clone();
+            let calls = Arc::clone(&self.0);
             Box::new(move || {
                 calls.fetch_add(1, Ordering::SeqCst);
             })
@@ -446,8 +446,12 @@ mod tests {
         let io = test_duckdb_io(2);
         let root = RowIdLeaf::new(0, 1).into_plan();
         let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
-        let scan =
-            Scan::open_with_scheduler(root, spec, io.scheduler().clone(), OrderMode::RowOrdered)?;
+        let scan = Scan::open_with_scheduler(
+            root,
+            spec,
+            Arc::clone(io.scheduler()),
+            OrderMode::RowOrdered,
+        )?;
         let table = V3TableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
         let Step::Compute(held) = owner.worker.poll()? else {
@@ -483,8 +487,12 @@ mod tests {
         let io = test_duckdb_io(2);
         let root = RowIdLeaf::new(0, 1).into_plan();
         let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
-        let scan =
-            Scan::open_with_scheduler(root, spec, io.scheduler().clone(), OrderMode::Unordered)?;
+        let scan = Scan::open_with_scheduler(
+            root,
+            spec,
+            Arc::clone(io.scheduler()),
+            OrderMode::Unordered,
+        )?;
         let table = V3TableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
         let Step::Compute(held) = owner.worker.poll()? else {
