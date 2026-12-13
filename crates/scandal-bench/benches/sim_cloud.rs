@@ -44,7 +44,7 @@ use parquet::file::metadata::PageIndexPolicy;
 use scandal::compile::ScanProgram;
 use scandal::format::LayoutHints;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
@@ -255,7 +255,7 @@ async fn verify_and_bench_s3_coalescing() -> BenchResult {
             plan,
             request,
             sched,
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
 
         let metrics = ScandalRunner::run(
@@ -431,7 +431,7 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
         Plan::from_partitions(struct_dt, children),
         request,
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_row_limit(100)
     .start();
@@ -550,7 +550,7 @@ async fn verify_and_bench_rung2_http_fault_recovery() -> BenchResult {
         plan,
         request,
         sched,
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?);
 
     let run_m =
@@ -1090,7 +1090,7 @@ async fn run_scandal_parquet_once(
         plan,
         ScanRequest::from(program),
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?);
     let rows = drive_scan_to_arrow(&scan, session, None, &store, &location, workers_n, 32).await?;
     drop(retain_scope);
@@ -1157,7 +1157,7 @@ async fn run_scandal_vortex_once(
         plan,
         ScanRequest::from(program),
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?);
     let rows = drive_scan_to_arrow(
         &scan,

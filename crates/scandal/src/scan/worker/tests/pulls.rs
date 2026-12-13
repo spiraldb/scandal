@@ -76,7 +76,7 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
         ))));
         let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
         let scan =
-            Scan::builder_with_scheduler(plan, request, io.clone(), OrderMode::Unordered)?.start();
+            Scan::builder_with_scheduler(plan, request, io.clone(), ScanOrder::Unordered)?.start();
         let mut owner = scan.worker();
         let mut peer = scan.worker();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -93,11 +93,11 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
         assert!(matches!(peer.step()?, WorkerProgress::Blocked(_)));
         for _ in 0..3 {
             assert_eq!(io.issue_reads(None, 1).len(), 0);
-            assert_eq!(io.admission().queued_reads, 1);
+            assert_eq!(io.resource_snapshot().queued_reads, 1);
         }
         drop(owner);
         assert_eq!(io.issue_reads(None, 1).len(), 0);
-        assert_eq!(io.admission().queued_reads, 1);
+        assert_eq!(io.resource_snapshot().queued_reads, 1);
         let WorkerProgress::Blocked(wait) = peer.step()? else {
             panic!("lost nested wait")
         };
@@ -166,7 +166,7 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
         let root = Plan::from_partitions(dtype.clone(), vec![first, last]);
         let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
         let scan =
-            Scan::builder_with_scheduler(root, request, io.clone(), OrderMode::RowOrdered)?.start();
+            Scan::builder_with_scheduler(root, request, io.clone(), ScanOrder::RowOrdered)?.start();
         let mut worker = scan.worker();
         assert!(matches!(worker.step()?, WorkerProgress::Blocked(_)));
         let (read, ack) = io
@@ -186,12 +186,12 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
         };
         assert_eq!(first.len(), 4);
         assert_eq!(ceiling.0.load(Ordering::SeqCst), 4);
-        assert_eq!(io.admission().queued_reads, 1);
+        assert_eq!(io.resource_snapshot().queued_reads, 1);
         let mut held = Some(first);
         if !headroom {
             for _ in 0..3 {
                 assert_eq!(io.issue_reads(None, 1).len(), 0);
-                assert_eq!(io.admission().queued_reads, 1);
+                assert_eq!(io.resource_snapshot().queued_reads, 1);
             }
             drop(held.take());
         }
@@ -265,7 +265,7 @@ fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() 
         root,
         ScanRequest::from(program),
         io.clone(),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .start();
     let mut worker = scan.worker();
@@ -281,7 +281,7 @@ fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() 
         WorkerProgress::Blocked(_)
     ));
     assert_eq!(driver.1.load(Ordering::SeqCst), 1);
-    assert_eq!(io.admission().queued_reads, 1);
+    assert_eq!(io.resource_snapshot().queued_reads, 1);
     assert_eq!(proof.1.load(Ordering::SeqCst), 1);
     ceiling.shrink(4);
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
@@ -317,7 +317,7 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
             ))));
             let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
             let scan = Arc::new(
-                Scan::builder_with_scheduler(plan, request, io.clone(), OrderMode::Unordered)?
+                Scan::builder_with_scheduler(plan, request, io.clone(), ScanOrder::Unordered)?
                     .start(),
             );
             let pending = scan.participate();
@@ -331,7 +331,7 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
                 let mut peer = scan.try_worker(1).expect("capacity returned");
                 assert!(matches!(peer.step()?, WorkerProgress::Blocked(_)));
             }
-            assert_eq!(io.admission().queued_reads, usize::from(!issued));
+            assert_eq!(io.resource_snapshot().queued_reads, usize::from(!issued));
             assert_eq!(ceiling.0.load(Ordering::SeqCst), if issued { 4 } else { 0 });
             let mut replacement = resume.then(|| scan.try_worker(1).unwrap());
             drop(pending);
@@ -352,7 +352,7 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
             assert!(!io.has_pending_io());
             assert_eq!(io.in_flight_bytes(), 0);
             assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
-            assert_eq!(scan.admission().active_file_count, 0);
+            assert_eq!(scan.resource_snapshot().active_file_count, 0);
             assert_eq!(scan.is_cancelled(), !resume);
         }
     }
@@ -373,7 +373,7 @@ fn a_pull_cannot_refuse_detached_payload_until_republished() -> VortexResult<()>
     let root = Plan::from_partitions(pages[0].dtype().clone(), pages);
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(root.dtype()));
     let scan =
-        Scan::builder_with_scheduler(root, request, io.clone(), OrderMode::Unordered)?.start();
+        Scan::builder_with_scheduler(root, request, io.clone(), ScanOrder::Unordered)?.start();
     let mut left = scan.worker();
     let mut right = scan.worker();
     assert!(matches!(left.poll()?, WorkerStep::Blocked(_)));
@@ -391,13 +391,13 @@ fn a_pull_cannot_refuse_detached_payload_until_republished() -> VortexResult<()>
     let mut detached = left.registration.deque.drain_all();
     let peer = sponsor();
     assert_eq!(io.issue_reads(Some(left.session_id()), 1).len(), 0);
-    assert_eq!(io.admission().queued_reads, 2);
+    assert_eq!(io.resource_snapshot().queued_reads, 2);
     peer.invalidate();
     right.registration.deque.push_back(detached.pop().unwrap());
     let _live = sponsor();
     assert_eq!(io.issue_reads(Some(left.session_id()), 1).len(), 0);
-    assert_eq!(io.admission().queued_reads, 1);
+    assert_eq!(io.resource_snapshot().queued_reads, 1);
     drop((left, right, scan));
-    assert_eq!(io.admission().queued_reads, 0);
+    assert_eq!(io.resource_snapshot().queued_reads, 0);
     Ok(())
 }

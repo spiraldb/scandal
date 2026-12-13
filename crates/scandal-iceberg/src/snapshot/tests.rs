@@ -6,7 +6,7 @@ use scandal::io::{
     ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
 use scandal::plan::{
     ConstantLeaf, IoCx, LazyNode, Plan, PreloadedDeletes, RowSequence, RowSet, bound,
 };
@@ -141,9 +141,9 @@ fn snapshot_grant_covers_payload_until_retirement_or_cancel() -> VortexResult<()
             Plan::from_partitions(dtype, snapshots.into()),
             base_request,
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
-        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+        .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
         .start();
         let mut workers = [scan.worker(), scan.worker()];
         let mut seen = Vec::new();
@@ -164,7 +164,7 @@ fn snapshot_grant_covers_payload_until_retirement_or_cancel() -> VortexResult<()
                 pending.extend(reads);
             }
             assert_eq!(pending.len(), 1);
-            assert_eq!(scan.admission().active_file_count, 1);
+            assert_eq!(scan.resource_snapshot().active_file_count, 1);
             let read = &pending[0];
             assert!(objects.contains(&read.object) && !seen.contains(&read.object));
             seen.push(read.object);
@@ -173,7 +173,7 @@ fn snapshot_grant_covers_payload_until_retirement_or_cancel() -> VortexResult<()
                 for worker in &mut workers {
                     assert!(matches!(worker.step()?, WorkerProgress::Done));
                 }
-                assert_eq!(scan.admission().active_file_count, 0);
+                assert_eq!(scan.resource_snapshot().active_file_count, 0);
             }
             scheduler.complete(
                 read.id,
@@ -197,7 +197,7 @@ fn snapshot_grant_covers_payload_until_retirement_or_cancel() -> VortexResult<()
         scheduler.take_reads(2, &mut extra);
         assert!(extra.is_empty());
         assert_eq!(rows, if cancel { 0 } else { 2 });
-        assert_eq!(scan.admission().active_file_count, 0);
+        assert_eq!(scan.resource_snapshot().active_file_count, 0);
         assert!(scan.shared_work_exhausted());
     }
     Ok(())

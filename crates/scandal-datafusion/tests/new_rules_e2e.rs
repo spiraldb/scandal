@@ -2,8 +2,8 @@
 //!
 //! 1. [`ZonemapSortEliminationRule`] & [`ReverseScanRule`]:
 //!    - Verifies `SortExec` and `SortPreservingMergeExec` are **completely removed** from the
-//!      optimized physical plan for `ORDER BY ts ASC LIMIT 10` (`OrderMode::RowOrdered`) and
-//!      `ORDER BY ts DESC LIMIT 10` (`OrderMode::Reverse`) across multi-zone and multi-file
+//!      optimized physical plan for `ORDER BY ts ASC LIMIT 10` (`ScanOrder::RowOrdered`) and
+//!      `ORDER BY ts DESC LIMIT 10` (`ScanOrder::Reverse`) across multi-zone and multi-file
 //!      **Vortex** and **Parquet** tables, with bit-exact parity against native DataFusion and
 //!      early-stop zone skipping (`<= 1` zone scanned out of `6`!).
 //!    - Verifies 100% soundness on negative cases: `SortExec` IS **preserved** when zones overlap,
@@ -49,7 +49,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::operator::scan::OrderMode;
+use scandal::operator::scan::ScanOrder;
 use scandal_datafusion::{
     ReverseScanRule, ScandalExec, ScandalFormat, ScandalProbeHydrateExec, ScandalTableConfig,
     ScandalTableProvider, TopKLateMaterializeProbeRule, VortexZoneBloomIndex,
@@ -380,17 +380,17 @@ async fn zonemap_sort_elimination_and_reverse_scan_vortex_and_parquet() -> Vorte
         for (sql, expected_mode, expect_global_limit) in [
             (
                 "SELECT ts, seq, tag, metric FROM events ORDER BY ts ASC LIMIT 10",
-                OrderMode::RowOrdered,
+                ScanOrder::RowOrdered,
                 false,
             ),
             (
                 "SELECT ts, seq, tag, metric FROM events ORDER BY ts DESC LIMIT 10",
-                OrderMode::Reverse,
+                ScanOrder::Reverse,
                 false,
             ),
             (
                 "SELECT ts, seq FROM events WHERE regexp_like(tag, '^evt_[37]$') ORDER BY ts DESC LIMIT 7",
-                OrderMode::Reverse,
+                ScanOrder::Reverse,
                 true,
             ),
         ] {

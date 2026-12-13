@@ -6,9 +6,9 @@
 #[cfg(test)]
 mod tests;
 
-use self::Purpose::{Demand, FirstReady, Metadata, Overlap};
+use self::SchedulingPurpose::{Demand, FirstReady, Metadata, Overlap};
 use self::WorkSource::{Discovery, OrderedPrefix, Partition, ReadySubtree, SharedRun};
-use crate::kernel::admission::AdmissionWindow;
+use crate::kernel::admission::{DiscoveryLimit, DiscoveryLimits};
 use crate::scan::planner::traversal::{Feedback, SubtreeStep, TraversalConstraints};
 use crate::scan::steal::DequeSummary;
 
@@ -30,12 +30,12 @@ pub enum WorkSource {
 
 /// Why the scheduler returned control to execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AdmissionStop {
+pub enum SchedulingStopReason {
     NoCandidate,
-    FileGrant,
+    /// The worker reached its pending-open target or the scan ran out of file permits.
+    FileCapacity,
     OrderedHead,
     ReductionOrder,
-    RetryHead,
     ReadyCompute,
     Memory,
     Window,
@@ -45,58 +45,58 @@ pub enum AdmissionStop {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::scan) enum Purpose {
+pub(in crate::scan) enum SchedulingPurpose {
     /// Always leave a path to make progress without an optional update.
     Demand,
-    /// Advance a discovered region while the other footers are outstanding.
+    /// Advance a discovered subtree while the other footers are outstanding.
     FirstReady,
-    /// Open metadata, but do not commit the region to a payload read.
+    /// Open metadata, but do not commit the subtree to a payload read.
     Metadata,
     /// Start another contribution to overlap I/O and CPU.
     Overlap,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::scan) struct Pipeline {
-    pub work: DequeSummary,
-    pub opening: usize,
-    pub metadata: usize,
+pub(in crate::scan) struct PipelineOccupancy {
+    pub tasks: DequeSummary,
+    /// Includes cache lookups that can lead to a lazy open.
+    pub pending_opens: usize,
+    /// Subset of pending opens for metadata or prefetch.
+    pub pending_metadata_opens: usize,
 }
 
-impl Pipeline {
+impl PipelineOccupancy {
     pub fn idle(self) -> bool {
-        self.work.pending_count == 0 && self.work.ready_count == 0
+        self.tasks.pending_count == 0 && self.tasks.ready_count == 0
     }
 
     fn waiting_only_for(self, count: usize) -> bool {
-        count > 0 && self.work.pending_count == count && self.work.ready_count == 0
+        count > 0 && self.tasks.pending_count == count && self.tasks.ready_count == 0
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(in crate::scan) struct Resources {
-    pub headroom: usize,
-    pub share: usize,
+pub(in crate::scan) struct WorkerCapacity {
+    pub headroom_bytes: usize,
+    pub fair_share_bytes: usize,
     pub file_slots: usize,
 }
 
 /// A turn grants payload and file capacity separately. A rejected
 /// payload still leaves a possible metadata offer for the same subtree.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::scan) struct Admission {
+pub(in crate::scan) struct SchedulingDecision {
     demand: TraversalConstraints,
-    payload: Result<Purpose, AdmissionStop>,
-    pub allow_file: bool,
-    lazy_capacity: bool,
+    payload: Result<SchedulingPurpose, SchedulingStopReason>,
+    pub file: Result<(), SchedulingStopReason>,
 }
 
-impl Admission {
-    pub fn demand(demand: TraversalConstraints) -> Self {
+impl SchedulingDecision {
+    fn demand(demand: TraversalConstraints) -> Self {
         Self {
             demand,
             payload: Ok(Demand),
-            allow_file: true,
-            lazy_capacity: true,
+            file: Ok(()),
         }
     }
 
@@ -115,47 +115,53 @@ impl Admission {
 
     /// A worker can inherit later pending reads while the earliest
     /// continuation is ready. Only that head may cross a closed window.
-    pub fn pioneer(demand: TraversalConstraints, stop: AdmissionStop) -> Self {
+    fn pioneer(demand: TraversalConstraints, stop: SchedulingStopReason) -> Self {
         debug_assert!(demand.prefix);
         Self {
             demand,
             payload: Err(stop),
-            allow_file: false,
-            lazy_capacity: false,
+            file: Err(stop),
         }
     }
 
-    pub fn fallback(self) -> AdmissionStop {
-        self.payload.err().unwrap_or(AdmissionStop::NoCandidate)
+    fn has_open_slot(self) -> bool {
+        self.file != Err(SchedulingStopReason::FileCapacity)
+    }
+
+    pub fn fallback(self) -> SchedulingStopReason {
+        self.payload
+            .err()
+            .unwrap_or(SchedulingStopReason::NoCandidate)
     }
 
     /// Price feedback only where it can avoid a commitment. An idle
     /// pipeline never waits for a threshold that may never arrive.
-    pub fn purpose(self, source: WorkSource) -> Result<Purpose, AdmissionStop> {
+    pub fn purpose(self, source: WorkSource) -> Result<SchedulingPurpose, SchedulingStopReason> {
         if source == Discovery
             && (self.payload.is_err()
                 || (self.payload != Ok(Demand) && self.demand.feedback != Feedback::None))
         {
-            return if self.allow_file {
-                Ok(Metadata)
-            } else {
-                Err(self.payload.err().unwrap_or(AdmissionStop::FileGrant))
-            };
+            return self
+                .file
+                .map(|()| Metadata)
+                .map_err(|reason| self.payload.err().unwrap_or(reason));
         }
-        if source == Discovery && !self.lazy_capacity {
-            return Err(AdmissionStop::FileGrant);
+        if source == Discovery && !self.has_open_slot() {
+            return Err(SchedulingStopReason::FileCapacity);
         }
         self.payload
     }
 
-    pub fn admits(self, step: SubtreeStep) -> Result<(), AdmissionStop> {
+    pub fn admits(self, step: SubtreeStep) -> Result<(), SchedulingStopReason> {
         match self.payload? {
             Demand => Ok(()),
-            _ if step == SubtreeStep::RetryOpen => Err(AdmissionStop::AwaitFeedback),
-            _ if !self.lazy_capacity && step == SubtreeStep::Expand => {
-                Err(AdmissionStop::FileGrant)
+            _ if step == SubtreeStep::RetryOpen => Err(SchedulingStopReason::AwaitFeedback),
+            _ if !self.has_open_slot() && step == SubtreeStep::Expand => {
+                Err(SchedulingStopReason::FileCapacity)
             }
-            Overlap if self.demand.feedback.can_skip(step) => Err(AdmissionStop::AwaitFeedback),
+            Overlap if self.demand.feedback.can_skip(step) => {
+                Err(SchedulingStopReason::AwaitFeedback)
+            }
             _ => Ok(()),
         }
     }
@@ -165,29 +171,29 @@ impl Admission {
     }
 }
 
-impl Purpose {
+impl SchedulingPurpose {
     pub fn lookahead(self) -> bool {
         self != Demand
     }
 }
 
 #[derive(Default, Debug)]
-pub(in crate::scan) struct RunScheduler {
+pub(in crate::scan) struct WorkerScheduler {
     pub last_source: Option<WorkSource>,
-    pub stopped: Option<AdmissionStop>,
+    pub stop_reason: Option<SchedulingStopReason>,
     pub rtt_ns: u64,
     pub saw_payload: bool,
 }
 
-impl RunScheduler {
-    pub fn begin(&mut self, pipeline: Pipeline) -> Turn {
-        self.stopped = None;
-        Turn {
-            pending_at_entry: pipeline.work.pending_count > 0,
+impl WorkerScheduler {
+    pub fn begin(&mut self, pipeline: PipelineOccupancy) -> SchedulingTurn {
+        self.stop_reason = None;
+        SchedulingTurn {
+            pending_at_entry: pipeline.tasks.pending_count > 0,
             claims: pipeline
-                .work
+                .tasks
                 .pending_count
-                .saturating_add(pipeline.work.ready_count)
+                .saturating_add(pipeline.tasks.ready_count)
                 .saturating_sub(1),
             no_io: 0,
         }
@@ -195,17 +201,17 @@ impl RunScheduler {
 
     pub fn offered(
         &mut self,
-        turn: &mut Turn,
+        turn: &mut SchedulingTurn,
         source: WorkSource,
-        before: Pipeline,
-        after: Pipeline,
+        before: PipelineOccupancy,
+        after: PipelineOccupancy,
     ) {
         self.last_source = Some(source);
         if before.idle() {
             return;
         }
         turn.claims += 1;
-        if after.work.pending_count <= before.work.pending_count {
+        if after.tasks.pending_count <= before.tasks.pending_count {
             turn.no_io += 1;
         }
     }
@@ -215,99 +221,120 @@ impl RunScheduler {
     /// makes the initial payload target zero.
     pub fn choose(
         &self,
-        turn: &Turn,
-        pipeline: Pipeline,
+        turn: &SchedulingTurn,
+        pipeline: PipelineOccupancy,
         demand: TraversalConstraints,
-        resources: Resources,
+        capacity: impl FnOnce() -> WorkerCapacity,
         cold_filter: impl FnOnce() -> bool,
-    ) -> Result<Admission, AdmissionStop> {
+    ) -> Result<SchedulingDecision, SchedulingStopReason> {
+        if pipeline.idle() {
+            return Ok(SchedulingDecision::demand(demand));
+        }
+        match self.choose_lookahead(turn, pipeline, demand, capacity(), cold_filter) {
+            Err(reason @ (SchedulingStopReason::Window | SchedulingStopReason::Memory))
+                if demand.prefix && pipeline.tasks.ready_count == 0 =>
+            {
+                Ok(SchedulingDecision::pioneer(demand, reason))
+            }
+            result => result,
+        }
+    }
+
+    fn choose_lookahead(
+        &self,
+        turn: &SchedulingTurn,
+        pipeline: PipelineOccupancy,
+        demand: TraversalConstraints,
+        capacity: WorkerCapacity,
+        cold_filter: impl FnOnce() -> bool,
+    ) -> Result<SchedulingDecision, SchedulingStopReason> {
         // A checked prefix must consume the earlier input before a later
         // one can contribute. Positional selectors can retire independently.
         if demand.ordered_reduction && !pipeline.idle() {
-            return Err(AdmissionStop::ReductionOrder);
+            return Err(SchedulingStopReason::ReductionOrder);
         }
-        let work = pipeline.work;
-        let retained = work.pending_bytes.saturating_add(work.ready_bytes);
-        if work.has_ready_unlock
-            || (work.has_ready_emit && (turn.pending_at_entry || retained == 0 || turn.no_io > 0))
+        let tasks = pipeline.tasks;
+        let retained_bytes = tasks.pending_bytes.saturating_add(tasks.ready_bytes);
+        if tasks.has_ready_unlock
+            || (tasks.has_ready_emit
+                && (turn.pending_at_entry || retained_bytes == 0 || turn.no_io > 0))
         {
-            return Err(AdmissionStop::ReadyCompute);
+            return Err(SchedulingStopReason::ReadyCompute);
         }
-        let share = resources.share;
-        let allow_file = AdmissionWindow::new(resources.file_slots, share).can_discover(
-            pipeline.opening,
-            retained,
-            MIN_PENDING_BYTES,
-        );
+        let fair_share_bytes = capacity.fair_share_bytes;
+        let file = DiscoveryLimits::new(capacity.file_slots, fair_share_bytes)
+            .check(pipeline.pending_opens, retained_bytes, MIN_PENDING_BYTES)
+            .map_err(|limit| match limit {
+                DiscoveryLimit::FileSlots => SchedulingStopReason::FileCapacity,
+                DiscoveryLimit::Bytes => SchedulingStopReason::Memory,
+            });
         // An open cannot make progress on behalf of an unrelated ready
         // subtree. A file permit gates the next open, never that subtree's demand.
-        let waiting = if demand.feedback == Feedback::None && resources.file_slots > 1 {
-            pipeline.opening
+        let waiting = if demand.feedback == Feedback::None && capacity.file_slots > 1 {
+            pipeline.pending_opens
         } else {
-            pipeline.metadata
+            pipeline.pending_metadata_opens
         };
         if pipeline.waiting_only_for(waiting) {
-            return Ok(Admission {
+            return Ok(SchedulingDecision {
                 demand,
-                allow_file,
-                lazy_capacity: pipeline.opening < resources.file_slots,
+                file,
                 payload: Ok(FirstReady),
             });
         }
-        if share == 0
-            || (retained >= share
-                && !(work.has_ready_emit
-                    && work.pending_count == 0
-                    && retained < resources.headroom))
+        if fair_share_bytes == 0
+            || (retained_bytes >= fair_share_bytes
+                && !(tasks.has_ready_emit
+                    && tasks.pending_count == 0
+                    && retained_bytes < capacity.headroom_bytes))
         {
-            return Err(AdmissionStop::Memory);
+            return Err(SchedulingStopReason::Memory);
         }
         let payload = self.payload_window(pipeline, demand.limited, cold_filter);
         if let Err(stop) = payload
-            && (demand.prefix || !allow_file || work.ready_count != 0)
+            && (demand.prefix || file.is_err() || tasks.ready_count != 0)
         {
             return Err(stop);
         }
-        Ok(Admission {
+        Ok(SchedulingDecision {
             demand,
-            allow_file,
-            lazy_capacity: pipeline.opening < resources.file_slots,
+            file,
             payload,
         })
     }
 
     fn payload_window(
         &self,
-        pipeline: Pipeline,
+        pipeline: PipelineOccupancy,
         limited: bool,
         cold_filter: impl FnOnce() -> bool,
-    ) -> Result<Purpose, AdmissionStop> {
+    ) -> Result<SchedulingPurpose, SchedulingStopReason> {
         // The shared byte check already covers all retained work. Only
         // constrain the number of payloads here. An unobserved filter
         // gets the current subtree and one successor before feedback.
         // Pending morsel evidence, cache and nested work may turn into
         // payload without another claim. Metadata opens have a separate allowance.
-        debug_assert!(pipeline.opening <= pipeline.work.pending_count);
-        let pending = pipeline.work.pending_count - pipeline.opening;
-        let task_count = pending.saturating_add(pipeline.work.ready_count);
+        debug_assert!(pipeline.pending_opens <= pipeline.tasks.pending_count);
+        let pending = pipeline.tasks.pending_count - pipeline.pending_opens;
+        let task_count = pending.saturating_add(pipeline.tasks.ready_count);
         if limited
             || !self.saw_payload
             || task_count >= MAX_PIPELINED_TASKS
             || (task_count >= 2 && cold_filter())
         {
-            return Err(AdmissionStop::Window);
+            return Err(SchedulingStopReason::Window);
         }
         Ok(Overlap)
     }
 }
 
-pub(in crate::scan) struct Turn {
+pub(in crate::scan) struct SchedulingTurn {
     pending_at_entry: bool,
     pub claims: usize,
     no_io: usize,
 }
 
-impl Turn {
+impl SchedulingTurn {
     /// Share a finite local tail once no independent file is available.
     pub fn local_share_used(
         &self,

@@ -12,7 +12,7 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, ReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, WorkerStep};
+use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, WorkerStep};
 use scandal::plan::{Plan, gt, lit, root};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
@@ -90,7 +90,7 @@ impl Link {
     // Scheduler gauges sampled at event boundaries. This excludes arbitrary
     // working memory and the host's simulation buffers.
     fn sample_io(&mut self, io: &IoScheduler) {
-        let state = io.admission();
+        let state = io.resource_snapshot();
         self.sample.peak_io = self
             .sample
             .peak_io
@@ -171,7 +171,7 @@ impl Case {
         let filter = gt(root(), lit(0_u64)).bind(&ID)?;
         let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&ID));
         let mut builder =
-            Scan::builder_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)?
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&io), ScanOrder::RowOrdered)?
                 .with_options(ScanOptions::new().with_evidence_policy(self.policy))
                 .with_row_limit(1);
         if trace {
@@ -248,7 +248,7 @@ impl Case {
         while let Some((i, finish)) = link.next() {
             link.complete(&io, i, finish);
         }
-        assert_eq!(io.admission(), Default::default());
+        assert_eq!(io.resource_snapshot(), Default::default());
         let expected = [u64::from(self.value), 1].into_iter().find(|&id| id > 0);
         assert_eq!(ids, expected.into_iter().collect::<Vec<_>>());
         link.sample.drain = link.now;
@@ -265,8 +265,8 @@ impl Sample {
         let fits = case.limits.concurrency > 1 && case.limits.in_flight_bytes > PAGE_BYTES as usize;
         let probe = match case.policy {
             EvidencePolicy::Adaptive => fits,
-            EvidencePolicy::AlwaysWait => true,
-            EvidencePolicy::AlwaysRead => false,
+            EvidencePolicy::WaitForEvidence => true,
+            EvidencePolicy::SkipOptionalEvidence => false,
         };
         let index_finish = case.index_rtt + NS_PER_BYTE;
         let race = case.recheck.filter(|&delay| {
@@ -358,8 +358,8 @@ fn cases(host: &str) -> Vec<(String, Case)> {
                 for &(arrival, index_rtt, recheck) in ARRIVALS {
                     for value in [0, 2] {
                         for (name, policy) in [
-                            ("read", EvidencePolicy::AlwaysRead),
-                            ("wait", EvidencePolicy::AlwaysWait),
+                            ("read", EvidencePolicy::SkipOptionalEvidence),
+                            ("wait", EvidencePolicy::WaitForEvidence),
                             ("adaptive", EvidencePolicy::Adaptive),
                         ] {
                             let key = format!(

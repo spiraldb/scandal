@@ -8,7 +8,7 @@ use bytes::Bytes;
 use scandal::compile::ScanProgram;
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions};
+use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder};
 use scandal::plan::{ColMask, FieldId, LazyNode, Plan, bound};
 use vortex_error::{VortexResult, vortex_err};
 
@@ -40,7 +40,7 @@ fn run(
         Arc::new(Plan::Lazy(Arc::new(file))),
         ScanRequest::from(Arc::new(query)),
         scheduler,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_options(options)
     .with_session(ParquetSession::new())
@@ -64,8 +64,8 @@ fn run(
         .column_index_range()
         .ok_or_else(|| vortex_err!("missing column index"))?;
     let acquire = match policy {
-        EvidencePolicy::AlwaysWait => true,
-        EvidencePolicy::AlwaysRead => false,
+        EvidencePolicy::WaitForEvidence => true,
+        EvidencePolicy::SkipOptionalEvidence => false,
         EvidencePolicy::Adaptive => resident,
     };
     let race = resident && timing != Timing::Immediate && policy == EvidencePolicy::Adaptive;
@@ -106,8 +106,8 @@ fn paired_bloom_acquisition_measures_physical_dispatch() -> VortexResult<()> {
                 assert_eq!(trace.payload, expected, "{policy:?}");
                 Ok(trace)
             };
-            let read = trial(EvidencePolicy::AlwaysRead)?;
-            let wait = trial(EvidencePolicy::AlwaysWait)?;
+            let read = trial(EvidencePolicy::SkipOptionalEvidence)?;
+            let wait = trial(EvidencePolicy::WaitForEvidence)?;
             let adaptive = trial(EvidencePolicy::Adaptive)?;
             if resident && delayed {
                 let first = run(

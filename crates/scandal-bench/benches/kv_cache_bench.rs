@@ -33,7 +33,7 @@ use scandal::cache::{
 use scandal::format::FileFormat;
 use scandal::host::HostIoDriver;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan};
+use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
     AggRequest, BoundExpression, Emit, IoCx, NumericalAggregateOpts, col, lit, lt,
 };
@@ -255,7 +255,7 @@ async fn run_scan_once(
         Arc::clone(plan),
         request.clone(),
         Arc::clone(&sched),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .with_session(vx_session.clone());
     if let Some(kv_cache) = kv {

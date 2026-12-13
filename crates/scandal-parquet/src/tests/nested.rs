@@ -35,7 +35,7 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::morsel::{CanonicalSlots, ColumnCache};
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     ColMask, CompareOperator, EvalCx, FieldId, FieldMask, FieldPath, FloatOrder, IoCx, LeafNode,
     NestedNode, ReadBuffers, RowSet, ScalarCompareMode, bound,
@@ -317,7 +317,7 @@ fn s1_variant_and_canonical_extension_types_uuid_json() -> VortexResult<()> {
 
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
     let scan =
-        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::RowOrdered)?;
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     for _ in 0..32 {
@@ -469,7 +469,7 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
         plan,
         ScanRequest::from(program),
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let mut worker = scan.worker();
     let mut total = 0usize;
@@ -673,7 +673,7 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
     let masks = vec![FieldMask::Exact(zip_path), FieldMask::Exact(ev_kept_path)];
     let request = ScanRequest::project_masks(plan.dtype(), None, &masks)?;
     let scan =
-        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::RowOrdered)?;
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
     let mut read_ranges = Vec::new();
     let mut batches = Vec::new();

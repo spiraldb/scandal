@@ -76,7 +76,7 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
             Plan::from_partition_source(source),
             ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_row_limit(1)
         .start();
@@ -92,10 +92,10 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
         Plan::from_partition_source(manifest.clone()),
         ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
         Arc::clone(&scheduler),
-        OrderMode::WorkerOrdered,
+        ScanOrder::WorkerOrdered,
     )?
     .with_row_limit(1)
-    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
     .start();
     let mut first = scan.worker();
     let mut second = scan.worker();
@@ -104,7 +104,7 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
     let mut reads = vec![];
     assert_eq!(scheduler.take_reads(4, &mut reads), 1);
     assert_eq!(manifest.materializations.load(Ordering::Relaxed), 1);
-    assert_eq!(scan.admission().active_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_count, 1);
     scan.cancel();
     scheduler.complete(
         reads[0].id,
@@ -176,11 +176,11 @@ impl PartitionRowIndex for SparseTail {
 fn singleton_survivor_seeks_directly_to_virtual_tail() -> VortexResult<()> {
     let last = 1_u64 << 32;
     for (order, files, survivor) in [
-        (OrderMode::Unordered, false, last),
-        (OrderMode::Unordered, true, last),
-        (OrderMode::RowOrdered, true, last),
-        (OrderMode::Reverse, true, 0),
-        (OrderMode::Reverse, false, last),
+        (ScanOrder::Unordered, false, last),
+        (ScanOrder::Unordered, true, last),
+        (ScanOrder::RowOrdered, true, last),
+        (ScanOrder::Reverse, true, 0),
+        (ScanOrder::Reverse, false, last),
     ] {
         let dtype = DType::Struct(
             StructFields::new(
@@ -205,7 +205,7 @@ fn singleton_survivor_seeks_directly_to_virtual_tail() -> VortexResult<()> {
             Arc::clone(&scheduler),
             order,
         )?
-        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+        .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
         .start();
         assert_eq!(
             drain_scan_i64(&scan, &scheduler)?,
@@ -279,7 +279,7 @@ fn nested_filter_dependencies_survive_on_demand_partitioning() -> VortexResult<(
         let (batches, _) = collect_all_batches(&Scan::open(
             input,
             ScanRequest::from(Arc::new(program)),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?)?;
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
         let mut values = Vec::new();
@@ -312,7 +312,7 @@ fn projected_field_cannot_compact_away_parent_positions() -> VortexResult<()> {
     let result = collect_all_batches(&Scan::open(
         input,
         ScanRequest::from(Arc::new(program)),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?);
     let Err(error) = result else {
         panic!("silently removed two positions from a projected field");
@@ -369,7 +369,7 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
         }),
         ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
         scheduler.clone(),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .start();
     let mut worker = scan.worker();
@@ -426,7 +426,7 @@ impl LazyNode for Manifest {
 }
 
 #[test]
-fn a_manifest_grant_cannot_open_every_file_in_a_directory() -> VortexResult<()> {
+fn a_manifest_permit_cannot_open_every_file_in_a_directory() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -455,9 +455,9 @@ fn a_manifest_grant_cannot_open_every_file_in_a_directory() -> VortexResult<()> 
         manifest,
         request,
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
-    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
     .with_expected_workers(2)
     .start();
     let mut workers = [scan.worker(), scan.worker()];
@@ -467,6 +467,6 @@ fn a_manifest_grant_cannot_open_every_file_in_a_directory() -> VortexResult<()> 
     let mut reads = Vec::new();
     scheduler.take_reads(4, &mut reads);
     assert_eq!(reads.len(), 1);
-    assert_eq!(scan.admission().active_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_count, 1);
     Ok(())
 }

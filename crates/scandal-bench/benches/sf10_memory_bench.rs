@@ -52,7 +52,7 @@ use scandal::format::{FileFormat, LayoutHints};
 use scandal::host::LocalFileDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan};
+use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
 use scandal_bench::compat::PartitionStream;
 use scandal_bench::open::open_planned;
@@ -1040,7 +1040,7 @@ async fn run_direct_segment_budget_suite(
                         root_plan,
                         request,
                         Arc::clone(&scheduler),
-                        OrderMode::Unordered,
+                        ScanOrder::Unordered,
                     )?
                     .with_session(vx_session.clone())
                     .start(),

@@ -33,7 +33,7 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -241,7 +241,7 @@ mod tests {
             plan1,
             ScanRequest::from(program1),
             Arc::clone(&sched1),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let mut worker1 = scan1.worker();
         let mut scan1_read_ranges: Vec<Range<u64>> = Vec::new();
@@ -333,7 +333,7 @@ mod tests {
             plan2,
             ScanRequest::from(program2),
             Arc::clone(&sched2),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let mut worker2 = scan2.worker();
         let mut scan2_read_ranges: Vec<Range<u64>> = Vec::new();

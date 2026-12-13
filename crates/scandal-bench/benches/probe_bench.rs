@@ -33,7 +33,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanHint};
+use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanRequirement};
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadBatchStep,
@@ -45,7 +45,7 @@ use scandal::operator::probe::{
     SortedProbe, SortedProbeOrderMode, SortedProbeProgress,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, RowSequence};
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::open::{full_request, open_full, open_planned};
@@ -754,7 +754,7 @@ async fn bench_full_scan_single_pass(
 
     let request = ScanRequest::project_columns(plan.dtype(), None, proj_mask)?;
     let scan = Arc::new(
-        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)?
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
             .with_session(session.clone())
             .start(),
     );
@@ -1235,7 +1235,7 @@ async fn bench_sorted_probe_mode(
                     let expansion =
                         ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
                             .with_requirements(LayoutRequirements {
-                                ordered: Some(OrderedScanHint {
+                                ordered: Some(OrderedScanRequirement {
                                     column: FieldId(0),
                                     descending: order.direction == SortDirection::Descending,
                                     verify_within_zones: false,

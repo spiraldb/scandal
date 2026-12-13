@@ -6,7 +6,7 @@
   //  1. runs the oldest morsel in its own lookahead deque;
   //  2. else steals a READY morsel (bytes arrived) from a peer's deque, round-robin from its right;
   //     a morsel still waiting for bytes is never stolen;
-  //  3. else pops the shared frontier (the root scout, which becomes one run);
+  //  3. else pops the shared frontier (the pending root subtree, which becomes one run);
   //  4. else claims from its own run: the morsel to run now plus LOOK more, into its deque;
   //  5. else steal_run: an unowned run whole, else bisect the run with the most children left
   //     (owner keeps [claimed, mid), thief gets [mid, end)), else share a run with one child left.
@@ -24,7 +24,7 @@
   }
   function simFrontier(costs) {
     var segs = [], kids = costs.map(function () { return { claimT: null, doneT: null, stolen: false, w: null }; });
-    var frontier = [{ type: "scout" }], runs = [], splits = 0, ramSteals = 0, ws = [];
+    var frontier = [{ type: "pendingSubtree" }], runs = [], splits = 0, ramSteals = 0, ws = [];
     for (var w = 0; w < N_WORK; w++) ws.push({ id: w, until: 0, pending: null, run: null, dq: [] });
     function slow(w) { return w === 0 ? SLOW : 1; }
     function stealRun() {

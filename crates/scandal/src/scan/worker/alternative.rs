@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::scan::EvidenceEvent;
-use crate::scan::scheduling::{EvidencePlan, Opportunity};
+use crate::scan::scheduling::{EvidenceCostInputs, EvidencePlan};
 use parking_lot::Mutex;
 use std::future::{Future, poll_fn};
 use std::ops::ControlFlow;
@@ -12,18 +12,18 @@ use std::pin::pin;
 use std::sync::Weak;
 
 #[derive(Debug, Clone, Copy)]
-struct Candidate {
+struct FilterReadCandidate {
     read: IoRequest,
     id: u64,
     complete: bool,
 }
 
 #[derive(Debug, Default)]
-enum State {
+enum FilterReadPhase {
     #[default]
     Idle,
-    Offered(Candidate),
-    Armed(Candidate),
+    Offered(FilterReadCandidate),
+    Armed(FilterReadCandidate),
     Submitted(Waiter),
     Spent,
 }
@@ -31,39 +31,42 @@ enum State {
 /// The worker and the format future alternate at poll boundaries. They never
 /// hold the cell while polling, notifying, accessing the scheduler or suspending.
 #[derive(Debug)]
-pub(super) struct Alternative {
-    state: Mutex<State>,
+pub(super) struct FilterReadRace {
+    phase: Mutex<FilterReadPhase>,
     // The frontier can own this task between worker attachments.
     owner: Weak<SharedScan>,
 }
 
-impl Alternative {
+impl FilterReadRace {
     pub(super) fn for_queue(
         queue: &[(usize, EvidencePlan)],
         owner: &Arc<SharedScan>,
     ) -> Option<Arc<Self>> {
         // Only subsequent operations can be repriced after a suspension.
         let eligible = queue.iter().enumerate().any(|(i, (_, plan))| {
-            plan.opportunity.is_some_and(|offer| {
+            plan.evidence_cost_inputs.is_some_and(|cost_inputs| {
                 if i == 0 {
                     plan.deferred_bytes()
-                        .and_then(|bytes| offer.race(bytes))
+                        .and_then(|bytes| cost_inputs.race(bytes))
                         .is_some()
                 } else {
-                    offer.overlap.is_some()
+                    cost_inputs.overlap.is_some()
                 }
             })
         });
         eligible.then(|| {
             Arc::new(Self {
                 owner: Arc::downgrade(owner),
-                state: Mutex::default(),
+                phase: Mutex::default(),
             })
         })
     }
 
     pub(super) fn peers(&self) -> Option<usize> {
-        if matches!(*self.state.lock(), State::Spent | State::Submitted(..)) {
+        if matches!(
+            *self.phase.lock(),
+            FilterReadPhase::Spent | FilterReadPhase::Submitted(..)
+        ) {
             return None;
         }
         Some(self.owner.upgrade()?.peers())
@@ -76,17 +79,19 @@ impl Alternative {
         plan: &EvidencePlan,
         operation: impl Future<Output = VortexResult<()>>,
     ) -> VortexResult<ControlFlow<()>> {
-        let Some((read, complete)) = plan
-            .opportunity
-            .and_then(|offer| Some((offer.race(plan.deferred_bytes()?)?, offer.complete_input)))
-        else {
+        let Some((read, complete)) = plan.evidence_cost_inputs.and_then(|cost_inputs| {
+            Some((
+                cost_inputs.race(plan.deferred_bytes()?)?,
+                cost_inputs.complete_input,
+            ))
+        }) else {
             return operation.await.map(ControlFlow::Continue);
         };
-        if matches!(*self.state.lock(), State::Spent) {
+        if matches!(*self.phase.lock(), FilterReadPhase::Spent) {
             return operation.await.map(ControlFlow::Continue);
         }
         let id = plan.decision_id;
-        *self.state.lock() = State::Offered(Candidate { read, id, complete });
+        *self.phase.lock() = FilterReadPhase::Offered(FilterReadCandidate { read, id, complete });
         let retired = {
             let mut operation = pin!(operation);
             let mut subscription = None;
@@ -94,19 +99,19 @@ impl Alternative {
                 if let Poll::Ready(answer) = operation.as_mut().poll(cx) {
                     return Poll::Ready(answer.map(|()| false));
                 }
-                let waiter = match &*self.state.lock() {
-                    State::Submitted(waiter) => waiter.clone(),
+                let waiter = match &*self.phase.lock() {
+                    FilterReadPhase::Submitted(waiter) => waiter.clone(),
                     _ => return Poll::Pending,
                 };
                 subscription = waiter.register_scoped(cx.waker().clone());
                 if subscription.is_some() {
                     return Poll::Pending;
                 }
-                *self.state.lock() = State::Spent;
+                *self.phase.lock() = FilterReadPhase::Spent;
                 if self
                     .owner
                     .upgrade()
-                    .is_some_and(|shared_scan| shared_scan.scheduler.read_is_resident(read))
+                    .is_some_and(|shared_scan| shared_scan.scheduler.read_residency_hint(read))
                 {
                     Poll::Ready(Ok(true))
                 } else {
@@ -117,19 +122,19 @@ impl Alternative {
         };
         if retired {
             if let Some(shared_scan) = self.owner.upgrade()
-                && let Some(observer) = &shared_scan.observer
+                && let Some(evidence_observer) = &shared_scan.evidence_observer
             {
-                observer.emit(EvidenceEvent::InputReady {
+                evidence_observer.emit(EvidenceEvent::InputReady {
                     id,
                     target: read.target,
                 });
             }
             return Ok(ControlFlow::Break(()));
         }
-        let mut state = self.state.lock();
-        *state = match *state {
-            State::Submitted(..) | State::Spent => State::Spent,
-            _ => State::Idle,
+        let mut phase = self.phase.lock();
+        *phase = match *phase {
+            FilterReadPhase::Submitted(..) | FilterReadPhase::Spent => FilterReadPhase::Spent,
+            _ => FilterReadPhase::Idle,
         };
         Ok(ControlFlow::Continue(()))
     }
@@ -137,21 +142,21 @@ impl Alternative {
     fn consider(&self, idle: &mut Idle<'_>, subtree_context: &mut SubtreeContext) {
         let shared_scan = idle.shared_scan;
         let (candidate, arm) = {
-            let mut state = self.state.lock();
-            match *state {
-                State::Offered(candidate) => {
-                    *state = State::Armed(candidate);
+            let mut phase = self.phase.lock();
+            match *phase {
+                FilterReadPhase::Offered(candidate) => {
+                    *phase = FilterReadPhase::Armed(candidate);
                     (candidate, true)
                 }
-                State::Armed(candidate) => (candidate, false),
+                FilterReadPhase::Armed(candidate) => (candidate, false),
                 _ => return,
             }
         };
-        let Candidate { id, read, complete } = candidate;
+        let FilterReadCandidate { id, read, complete } = candidate;
         if arm {
             idle.recheck = true;
-            if let Some(observer) = &shared_scan.observer {
-                observer.emit(EvidenceEvent::Armed {
+            if let Some(evidence_observer) = &shared_scan.evidence_observer {
+                evidence_observer.emit(EvidenceEvent::Armed {
                     id,
                     target: read.target,
                 });
@@ -165,10 +170,10 @@ impl Alternative {
         // A peer can start this page after pricing, consuming the last
         // slot. Joining needs no new credit. Flush rechecks under the
         // demand lock so a disappearing peer cannot authorize a new GET.
-        let joining = scheduler.read_is_committed(read);
+        let joining = scheduler.read_commitment_hint(read);
         let scope = if joining {
             if !complete {
-                *self.state.lock() = State::Spent;
+                *self.phase.lock() = FilterReadPhase::Spent;
                 return;
             }
             shared_scan.io_scope.subscribing_child()
@@ -177,7 +182,8 @@ impl Alternative {
                 return;
             };
             if idle.issued != 0
-                || Opportunity::room(scheduler, read, shared_scan.peers(), 1, profile).is_none()
+                || EvidenceCostInputs::room(scheduler, read, shared_scan.peers(), 1, profile)
+                    .is_none()
             {
                 return;
             }
@@ -189,13 +195,13 @@ impl Alternative {
             // cache scope. A completed notification never pins the page.
             let batch = ReadBatch::subscribe(&mut session, read.target, read.placement());
             if let Some(waiter) = batch.waiter() {
-                *self.state.lock() = State::Submitted(waiter);
+                *self.phase.lock() = FilterReadPhase::Submitted(waiter);
                 idle.recheck = true;
             }
             Some(batch)
         } else {
             let _ = session.submit(read.target, IoIntent::Prefetch);
-            *self.state.lock() = State::Spent;
+            *self.phase.lock() = FilterReadPhase::Spent;
             None
         };
         scope.flush(&mut session);
@@ -204,8 +210,8 @@ impl Alternative {
             return;
         }
         idle.issued = read.target.read.len();
-        if let Some(observer) = &shared_scan.observer {
-            observer.emit(EvidenceEvent::Prefetched {
+        if let Some(evidence_observer) = &shared_scan.evidence_observer {
+            evidence_observer.emit(EvidenceEvent::Prefetched {
                 id,
                 target: read.target,
             });
@@ -232,7 +238,7 @@ impl ScanWorker {
             };
             match pending {
                 PendingEvidence::Subtree { task, subtree, .. } => {
-                    if let Some(alt) = &task.alternative {
+                    if let Some(alt) = &task.filter_read_race {
                         alt.consider(&mut idle, &mut subtree.subtree_context);
                     }
                 }
@@ -240,7 +246,7 @@ impl ScanWorker {
                     tasks, execution, ..
                 } => {
                     for task in tasks {
-                        if let Some(alt) = &task.task.alternative {
+                        if let Some(alt) = &task.task.filter_read_race {
                             alt.consider(&mut idle, &mut execution.morsel.subtree_context);
                         }
                     }

@@ -8,8 +8,8 @@ use vortex_error::{VortexResult, vortex_err};
 
 use super::SubtreeContext;
 use crate::plan::{Plan, RowSequence, RowSet, RowSpan, ZoneBounds, ZoneSource};
-use crate::scan::PriorityOrder;
-use crate::scan::driver::Rank;
+use crate::scan::SubtreeRanking;
+use crate::scan::driver::SubtreeRank;
 
 #[derive(Clone, Debug)]
 pub(super) enum RunSource {
@@ -74,7 +74,7 @@ impl SubtreeContext {
     /// physical cursor consumes them once, before rebasing its children.
     pub(crate) fn offer_zone_ranking(
         &mut self,
-        order: &PriorityOrder,
+        order: &SubtreeRanking,
         source: &Arc<dyn ZoneSource>,
         bounds: &ZoneBounds,
         rows: u64,
@@ -98,7 +98,7 @@ impl ZoneRankingSource {
 
     pub(super) fn order(
         &self,
-        order: &PriorityOrder,
+        order: &SubtreeRanking,
         source: &RunSource,
         selected: Option<&RowSet>,
         indices: &[usize],
@@ -111,7 +111,7 @@ impl ZoneRankingSource {
             let rows = source.estimated_parent_row_range(i);
             let overlap = self.bounds.overlapping(rows.clone());
             let mut start = zones.len();
-            if overlap.len() <= (2 * PriorityOrder::WINDOW - start) {
+            if overlap.len() <= (2 * SubtreeRanking::WINDOW - start) {
                 for z in overlap {
                     if let Some(live) = selected {
                         let zone = self.bounds.zone_row_range(z)?;
@@ -153,7 +153,7 @@ impl ZoneRankingSource {
             .collect();
         order.ordered(indices.iter().copied().zip(spans).map(|(i, span)| {
             let best = scores[span].iter().min_by(|a, b| order.compare(a, b));
-            (i, best.cloned().unwrap_or(Rank::Unknown))
+            (i, best.cloned().unwrap_or(SubtreeRank::Unknown))
         }))
     }
 }

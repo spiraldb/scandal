@@ -17,7 +17,7 @@ use vortex_error::vortex_err;
 
 use crate::sync::flight::{FlightAcquire, FlightLeader, FlightPoll, FlightTable};
 
-use super::policy::{CacheLookupCtx, CachePolicy, CacheStoreCandidate, CostBenefitPolicy};
+use super::policy::{CacheLookupCandidate, CachePolicy, CacheStoreCandidate, CostBenefitPolicy};
 #[cfg(feature = "tokio")]
 use super::writer::CacheWriterGuard;
 use super::writer::{CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink};
@@ -137,7 +137,7 @@ impl ScanKvCache {
     /// Evaluates [`CachePolicy::should_lookup`] for `ctx`.
     #[inline]
     #[must_use]
-    pub fn should_lookup(&self, ctx: &CacheLookupCtx) -> bool {
+    pub fn should_lookup(&self, ctx: &CacheLookupCandidate) -> bool {
         self.policy.should_lookup(ctx)
     }
 

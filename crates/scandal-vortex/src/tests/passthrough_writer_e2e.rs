@@ -75,7 +75,7 @@ use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{DuplicateKeyPolicy, SortOrder, ZoneKeySpan};
 use scandal::operator::merge::{Merge, MergeStats, PayloadCombineMode};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
 
 const ZONE_ROWS: usize = 512;
@@ -427,7 +427,7 @@ async fn read_with_scandal_vortex(
             plan,
             ScanRequest::from(program),
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_session(session.clone())
         .start(),

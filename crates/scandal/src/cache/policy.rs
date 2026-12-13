@@ -11,7 +11,7 @@ use super::{CacheKey, CacheNamespace, StoreDecision};
 
 /// Context inspected before issuing a [`super::KvCache::get`] lookup.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct CacheLookupCtx {
+pub struct CacheLookupCandidate {
     pub namespace: CacheNamespace,
     pub object_rtt_ns: u64,
     pub row_count: u64,
@@ -35,7 +35,7 @@ pub struct CacheStoreCandidate {
 /// Pluggable sans-IO cache lookup and admission policy.
 pub trait CachePolicy: Send + Sync + fmt::Debug + 'static {
     /// Returns `true` if the scan should probe the KV cache for `ctx`.
-    fn should_lookup(&self, ctx: &CacheLookupCtx) -> bool;
+    fn should_lookup(&self, ctx: &CacheLookupCandidate) -> bool;
 
     /// Decides whether `candidate` should be admitted into the KV cache.
     fn should_store(&self, candidate: &CacheStoreCandidate) -> StoreDecision;
@@ -125,7 +125,7 @@ impl CostBenefitPolicy {
 }
 
 impl CachePolicy for CostBenefitPolicy {
-    fn should_lookup(&self, ctx: &CacheLookupCtx) -> bool {
+    fn should_lookup(&self, ctx: &CacheLookupCandidate) -> bool {
         if self.require_version_token && !ctx.has_version_token {
             return false;
         }
@@ -322,7 +322,7 @@ impl<P: CachePolicy> SecondHitPolicy<P> {
 }
 
 impl<P: CachePolicy> CachePolicy for SecondHitPolicy<P> {
-    fn should_lookup(&self, ctx: &CacheLookupCtx) -> bool {
+    fn should_lookup(&self, ctx: &CacheLookupCandidate) -> bool {
         self.inner.should_lookup(ctx)
     }
 
@@ -388,7 +388,7 @@ impl AlwaysStorePolicy {
 }
 
 impl CachePolicy for AlwaysStorePolicy {
-    fn should_lookup(&self, ctx: &CacheLookupCtx) -> bool {
+    fn should_lookup(&self, ctx: &CacheLookupCandidate) -> bool {
         !self.require_version_token || ctx.has_version_token
     }
 
@@ -446,7 +446,7 @@ impl ReadOnlyPolicy {
 }
 
 impl CachePolicy for ReadOnlyPolicy {
-    fn should_lookup(&self, ctx: &CacheLookupCtx) -> bool {
+    fn should_lookup(&self, ctx: &CacheLookupCandidate) -> bool {
         if self.require_version_token && !ctx.has_version_token {
             return false;
         }

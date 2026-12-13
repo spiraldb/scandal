@@ -301,7 +301,7 @@ struct OrderBufferInner<T> {
     reorder_ceiling_bytes: AtomicUsize,
 }
 
-/// Interval-keyed reorder buffer for `OrderMode::RowOrdered` (`R2`, `R20`, `S0`).
+/// Interval-keyed reorder buffer for `ScanOrder::RowOrdered` (`R2`, `R20`, `S0`).
 ///
 /// Keyed by non-overlapping `Range<u64>` start ordinals so out-of-order lazy expansions,
 /// `Cursor` bisections, and 0-row pruned morsels seamlessly advance `next_delivery_row` without
@@ -702,7 +702,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     }
                     Self::maybe_tighten_speculative_cutoff(&guard, &inner.limit);
                     // Even below the byte ceiling an advance can unlock
-                    // a file grant, a page continuation or a segment.
+                    // a file permit, a page continuation or a segment.
                     true
                 } else {
                     let touches_frontier = delivery_row_range.start <= guard.next_delivery_row;

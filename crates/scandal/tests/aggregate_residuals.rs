@@ -19,7 +19,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{AccumulatorSet, OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnRef, AggregateFnVTableExt, EvalCx, FieldId, FieldMask, FieldMaskOps,
     FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
@@ -226,7 +226,7 @@ fn run_aggregates(plan: Arc<Plan>, query: ScanProgram) -> VortexResult<Vec<Scala
     let scan = Scan::open(
         plan,
         ScanRequest::from(Arc::new(query)),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let mut worker = scan.worker();
     for _ in 0..256 {
@@ -268,7 +268,7 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
     let scan = Scan::builder(
         plan,
         ScanRequest::from(Arc::new(query)),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .start_partials(NonZeroUsize::MIN)?;
     let mut worker = scan.worker();

@@ -383,7 +383,7 @@ async fn reset_after_cancellation_accepts_the_other_partition_first() -> TestRes
     drop(first);
     assert_eq!(runtime.pump().active_partitions(), 0);
     let reset = reset_plan_states(Arc::<ScandalExec>::clone(&source))?;
-    assert!(source.admission().is_none());
+    assert!(source.resource_snapshot().is_none());
     store.blocked.close();
     let mut rows = values(reset.execute(1, ctx.task_ctx())?).await?;
     rows.extend(values(reset.execute(0, ctx.task_ctx())?).await?);

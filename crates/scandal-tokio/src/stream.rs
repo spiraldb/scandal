@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use futures::Stream;
 use scandal::host::HostScanTelemetry;
 use scandal::operator::scan::{
-    OrderMode, Scan, ScanAdmission, ScanParticipant, ScanWorker, WorkerExecutor, WorkerProgress,
+    Scan, ScanOrder, ScanParticipant, ScanResourceSnapshot, ScanWorker, WorkerExecutor,
+    WorkerProgress,
 };
 use scandal::sync::WaitRegistration;
 use vortex_array::arrays::ChunkedArray;
@@ -93,7 +94,7 @@ impl ScanArrayStream {
             _activity: pump.acquire_activity(),
         };
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
-        let target_batch_rows = if scan.order_mode() != OrderMode::Unordered
+        let target_batch_rows = if scan.order_mode() != ScanOrder::Unordered
             || scan.requested_limit().is_some()
             || scan.partial_output_dtype().is_some()
             || scan.has_result_feedback()
@@ -145,10 +146,10 @@ impl ScanArrayStream {
         self
     }
 
-    /// Samples scan admission and shared scheduler demand for diagnostics.
+    /// Samples scan resource use and shared scheduler demand for diagnostics.
     #[must_use]
-    pub fn admission(&self) -> ScanAdmission {
-        self.scan.admission()
+    pub fn resource_snapshot(&self) -> ScanResourceSnapshot {
+        self.scan.resource_snapshot()
     }
 
     /// Returns a snapshot of scan-wide telemetry.

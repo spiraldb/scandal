@@ -26,7 +26,7 @@ use vortex_session::registry::{CachedId, ReadContext};
 use scandal::compile::ScanProgram;
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
 use scandal::kernel::{LateMaterializationMode, RowSet};
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{ListMapping, Plan};
 
 use crate::{
@@ -200,7 +200,7 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
             plan,
             request,
             Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_session(session.clone())
         .start();
@@ -367,7 +367,7 @@ fn listview_s3_batches_metadata_and_speculatively_prefetches_elements_in_one_wav
             plan,
             scandal::operator::scan::ScanRequest::from(program),
             Arc::clone(&sched),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_session(session.clone())
         .with_late_materialization_mode(mode)

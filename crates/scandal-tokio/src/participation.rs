@@ -21,7 +21,7 @@ use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalRead, Priority,
     ReadResult, ReadTarget,
 };
-use scandal::operator::scan::{OrderMode, Scan};
+use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::RowIdLeaf;
 
 #[tokio::test]
@@ -32,7 +32,7 @@ async fn host_batch_target_cannot_join_distinct_ordered_segments() -> vortex_err
     let request =
         scandal::operator::scan::ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
     let scan = Arc::new(
-        Scan::builder(plan, request, OrderMode::RowOrdered)?
+        Scan::builder(plan, request, ScanOrder::RowOrdered)?
             .start_segmented_output([3, 2, 4].into_iter())?,
     );
     let pump = SharedIoPump::new(
@@ -90,7 +90,7 @@ async fn clean_stream_completion_releases_announcements_while_scan_and_participa
                 scandal::plan::Emit::project_all(&DType::Null),
             ),
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )
         .expect("valid scan"),
     );
@@ -159,7 +159,7 @@ fn last_unstarted_consumer_releases_scan_announcements_without_a_pump() {
         scandal::plan::Emit::project_all(&DType::Null),
     );
     let scan = Arc::new(
-        Scan::open_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::Unordered)
+        Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::Unordered)
             .expect("valid scan"),
     );
 

@@ -8,7 +8,7 @@ use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
-    EvidenceAction, EvidenceEvent, EvidenceSkip, OrderMode, Scan, WorkerStep,
+    EvidenceAction, EvidenceEvent, EvidenceSkip, Scan, ScanOrder, WorkerStep,
 };
 use scandal::plan::{FieldId, FieldMask, FieldMaskOps, FieldTable, Plan, and, col, gt, lit};
 use vortex_array::ExecutionCtx;
@@ -82,7 +82,7 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
         if at_root { indexed(table) } else { table },
         ScanRequest::from(Arc::new(query)),
         Arc::clone(&io),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let mut worker = scan.worker();
     let dispatch = |target: ReadTarget| {
@@ -124,7 +124,7 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
                 assert_eq!(io.in_flight_bytes(), 1);
                 io.complete(probe, Err(Arc::new(vortex_err!("cancelled probe"))));
                 assert_eq!(io.in_flight_bytes(), 0);
-                assert_eq!(io.admission().retained_bytes, 0);
+                assert_eq!(io.resource_snapshot().retained_bytes, 0);
                 return Ok(());
             }
         };
@@ -185,7 +185,7 @@ fn independent_field_probes_cannot_both_claim_the_same_speculative_slot() -> Vor
         }),
         ScanRequest::from(Arc::new(query)),
         Arc::clone(&io),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_evidence_observer(move |event| {
         let _ = tx.send(event);

@@ -3,7 +3,7 @@
 mod sources;
 pub(super) use sources::Sources;
 
-use super::alternative::Alternative;
+use super::alternative::FilterReadRace;
 use super::opportunity::FilterInput;
 use super::*;
 use crate::compile::evidence::ProofBatch;
@@ -46,7 +46,7 @@ pub(super) struct SubtreeEvidence {
 #[derive(Debug)]
 pub(super) struct EvidenceTask {
     pub(super) node: NodeTask<PruningEvidence>,
-    pub(super) alternative: Option<Arc<Alternative>>,
+    pub(super) filter_read_race: Option<Arc<FilterReadRace>>,
 }
 
 impl EvidenceTask {
@@ -76,7 +76,7 @@ impl ScanWorker {
         generation: Option<u64>,
     ) -> Option<BindingTrace<'_>> {
         Some(BindingTrace {
-            observer: self.registration.observer.as_deref()?,
+            evidence_observer: self.registration.evidence_observer.as_deref()?,
             conjunct,
             generation,
             field_path,
@@ -208,7 +208,7 @@ impl ScanWorker {
                 self.binding_trace(c_idx, true, generation),
                 |predicate| sources.lookup(predicate, |_| None),
                 || {
-                    self.opportunity(
+                    self.evidence_cost_inputs(
                         &execution.morsel.plan,
                         &execution.morsel.subtree_context,
                         active_rows,
@@ -264,7 +264,7 @@ impl ScanWorker {
             lookup,
             self.binding_trace(idx, false, self.bound_generation(idx)),
             |predicate, columns| {
-                self.opportunity(
+                self.evidence_cost_inputs(
                     &subtree.plan,
                     &subtree.subtree_context,
                     &subtree.rows(),
@@ -380,17 +380,17 @@ impl ScanWorker {
         pending: Vec<(usize, EvidencePlan)>,
         mut progress: PruningEvidence,
     ) -> EvidenceTask {
-        let alternative = Alternative::for_queue(&pending, &self.registration.shared_scan);
-        let competing = alternative.clone();
-        let scope = alternative.as_ref().map_or_else(
+        let filter_read_race = FilterReadRace::for_queue(&pending, &self.registration.shared_scan);
+        let competing = filter_read_race.clone();
+        let scope = filter_read_race.as_ref().map_or_else(
             || Arc::clone(&self.registration.io_scope),
             |_| Arc::new(self.registration.io_scope.child()),
         );
         let session = self.registration.request.session().clone();
-        let observer = self.registration.observer.clone();
+        let evidence_observer = self.registration.evidence_observer.clone();
         let node = NodeTask::for_worker(Arc::new(zones), (), scope, move |zones, _, io| {
             Box::pin(async move {
-                let observer = observer.as_deref();
+                let evidence_observer = evidence_observer.as_deref();
                 let mut ctx = ExecutionCtx::new(session);
                 let bounds = zones.as_ref().map(|(_, bounds)| bounds);
                 let source = zones.as_ref().map(|(source, _)| source.as_ref());
@@ -410,8 +410,8 @@ impl ScanWorker {
                         && !plan.reprice(
                             io.scheduler(),
                             source,
-                            competing.as_deref().and_then(Alternative::peers),
-                            observer,
+                            competing.as_deref().and_then(FilterReadRace::peers),
+                            evidence_observer,
                         )
                     {
                         continue;
@@ -421,8 +421,8 @@ impl ScanWorker {
                         if let (Some(proof), Some(batch)) = (&plan.falsify, &mut batch) {
                             let mask = batch.eval(proof, io, &mut ctx).await?;
                             progress.falsify(&mask, plan.strength);
-                            if let Some(observer) = observer {
-                                observer.emit(EvidenceEvent::ZonesEvaluated {
+                            if let Some(evidence_observer) = evidence_observer {
+                                evidence_observer.emit(EvidenceEvent::ZonesEvaluated {
                                     id: plan.decision_id,
                                     satisfaction_by_slot: false,
                                 });
@@ -434,8 +434,8 @@ impl ScanWorker {
                         if let (Some(proof), Some(batch)) = (&plan.satisfy, &mut batch) {
                             let mask = batch.eval(proof, io, &mut ctx).await?;
                             progress.satisfy(idx, mask, plan.strength);
-                            if let Some(observer) = observer {
-                                observer.emit(EvidenceEvent::ZonesEvaluated {
+                            if let Some(evidence_observer) = evidence_observer {
+                                evidence_observer.emit(EvidenceEvent::ZonesEvaluated {
                                     id: plan.decision_id,
                                     satisfaction_by_slot: true,
                                 });
@@ -445,8 +445,8 @@ impl ScanWorker {
                             }
                         }
                         if let Some(probe) = &plan.index {
-                            if let Some(observer) = observer {
-                                observer.emit(EvidenceEvent::ProbeStarted {
+                            if let Some(evidence_observer) = evidence_observer {
+                                evidence_observer.emit(EvidenceEvent::ProbeStarted {
                                     id: plan.decision_id,
                                 });
                             }
@@ -454,8 +454,8 @@ impl ScanWorker {
                                 .probe(row_range.clone(), io)
                                 .await?
                                 .within_child(row_range.end);
-                            if let Some(observer) = observer {
-                                observer.finish(plan.decision_id, &result);
+                            if let Some(evidence_observer) = evidence_observer {
+                                evidence_observer.finish(plan.decision_id, &result);
                             }
                             progress.index(idx, result, plan.strength);
                         }
@@ -478,6 +478,9 @@ impl ScanWorker {
                 Ok(progress)
             })
         });
-        EvidenceTask { node, alternative }
+        EvidenceTask {
+            node,
+            filter_read_race,
+        }
     }
 }

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::scan::agg::SelectorScratch;
-use crate::scan::compute::PendingResultCacheMeta;
+use crate::scan::compute::ResultCacheCandidate;
 use crate::scan::frontier::SourcePosition;
 
 pub(super) enum ReductionOutput {
@@ -31,7 +31,7 @@ impl ReductionOutput {
     }
 }
 
-type CacheWrite = Option<(PendingResultCacheMeta, u64)>;
+type CacheWrite = Option<(ResultCacheCandidate, u64)>;
 
 impl ScanWorker {
     // Sequential prefixes move exclusively through OrderedReductionOwner. Independent

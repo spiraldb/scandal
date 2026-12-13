@@ -61,7 +61,7 @@ use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, ColMask, CompareOperator, FieldId, FloatOrder, IoCx, NumericalAggregateOpts, Plan,
     ScalarCompareMode, bound,
@@ -163,7 +163,7 @@ fn drive_scan_in_memory(
 ) -> VortexResult<Vec<ArrayRef>> {
     let request = ScanRequest::project_columns(plan.dtype(), None, proj)?;
     let scan =
-        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::RowOrdered)?;
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     for _ in 0..4096_u64 {
@@ -502,7 +502,7 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
         let request = ScanRequest::project_columns(plan.dtype(), None, proj)?;
         let scan =
-            Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)?;
+            Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?;
         let mut worker = scan.worker();
         let mut scan_gets = 0usize;
         let mut rows = 0usize;
@@ -643,7 +643,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         ];
         let request = ScanRequest::new(None, scandal::plan::Emit::Aggregate(aggs));
         let scan =
-            Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)?;
+            Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?;
         let mut worker = scan.worker();
         let mut data_gets = 0usize;
         loop {
@@ -715,7 +715,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
             pruned_plan,
             ScanRequest::from(program_flt),
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?;
         let mut w_flt = scan_flt.worker();
         let mut surv_rows = 0usize;

@@ -22,7 +22,7 @@ use vortex_layout::layouts::table::TableStrategy;
 use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::RowSet;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     Emit, Field, FieldMask, FieldMaskOps, Lambda, Plan, RowSequence, SlotId, UnnestNullHandling,
     UnnestSpec, list_transform,
@@ -142,7 +142,7 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
             plan,
             ScanRequest::from(program),
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let mut worker = scan.worker();
         let mut read_ranges = Vec::new();
@@ -322,7 +322,7 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
             plan,
             qplan,
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
         .with_session(session.clone())
         .with_expected_workers(4)
@@ -493,7 +493,7 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
             plan,
             qplan,
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_session(session.clone())
         .start();
@@ -712,7 +712,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             plan,
             qplan,
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_session(session.clone())
         .start();
@@ -945,7 +945,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
             plan,
             qplan,
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_session(session.clone())
         .start();

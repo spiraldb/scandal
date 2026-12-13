@@ -93,7 +93,7 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, ConstantLeaf, Emit, IoCx, LayoutOutput, Plan, RowSequence, ZoneBounds, ZoneSource,
 };
@@ -526,7 +526,7 @@ fn run_scan_collect(
     file_bytes: &ByteBuffer,
 ) -> VortexResult<(Vec<ArrayRef>, Option<Vec<Scalar>>, Vec<Range<u64>>)> {
     let scan =
-        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::RowOrdered)?;
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     let mut read_ranges = Vec::new();
@@ -1639,7 +1639,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
             plan,
             qplan,
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_row_limit(130)
         .start();

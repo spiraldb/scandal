@@ -34,7 +34,7 @@ use scandal::host::HostScanTelemetry;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult};
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
 use scandal::plan::{ColMask, FieldId, Plan, and, col, gt_eq, lit, lt};
 
 fn make_vortex_session() -> VortexSession {
@@ -108,7 +108,7 @@ fn run_vortex_s3_scan(
         plan,
         ScanRequest::from(program),
         Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_options(options)
     .start();

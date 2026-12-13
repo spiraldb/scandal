@@ -46,7 +46,7 @@ use scandal::format::{FileFormat, LayoutHints, LayoutRequirements};
 use scandal::host::HostIoDriver;
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
     DynamicExpressionSource, EvalCx, FieldMaskOps, FieldPath, LazyNode, LeafNode, ReadBuffers,
@@ -516,7 +516,7 @@ async fn bench_host_shape_nvme(
             plan,
             request,
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
 
         let rows = match shape {
@@ -1107,7 +1107,7 @@ async fn bench_dynamic_filter_case(
             plan,
             request,
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
         let published = Arc::new(AtomicBool::new(false));
         let min_k = spec.min_key;
@@ -1482,9 +1482,9 @@ async fn bench_row_limit_case(
         }
 
         let order_mode = if row_limit.is_some() {
-            OrderMode::RowOrdered
+            ScanOrder::RowOrdered
         } else {
-            OrderMode::Unordered
+            ScanOrder::Unordered
         };
         let request = ScanRequest::project_columns(plan.dtype(), None, proj_mask.clone())?;
         let mut builder =
@@ -2059,7 +2059,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
             plan,
             request.clone(),
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
         let mut stream = RecordBatchStream::new(scan, 4, Arc::clone(&host_drv));
         let mut rows = 0usize;
@@ -2339,7 +2339,7 @@ async fn bench_four_format_unified_stream(
             unified_root,
             request.clone(),
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
 
         // Stream ALL 4 formats through unified `RecordBatchStream` — zero format-specific host code!

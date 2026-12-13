@@ -1,7 +1,7 @@
 //! Create payload execution state only after discovery and ranking finish.
 
 use super::*;
-use crate::scan::compute::PendingResultCacheMeta;
+use crate::scan::compute::ResultCacheCandidate;
 use crate::scan::planner::fields::FieldDemand;
 
 impl ScanWorker {
@@ -14,7 +14,7 @@ impl ScanWorker {
     pub(super) fn start_morsel(
         &mut self,
         subtree: PendingSubtree,
-        cache: Option<PendingResultCacheMeta>,
+        cache: Option<ResultCacheCandidate>,
     ) -> VortexResult<()> {
         let (mut morsel, satisfaction_by_slot) = subtree.into_morsel()?;
         let physical_row_range = morsel.physical_row_range();
@@ -28,7 +28,7 @@ impl ScanWorker {
                 .mark_pruned(morsel.delivery_row_range());
             return Ok(());
         }
-        if let Some(order) = self.priority_order.as_ref()
+        if let Some(order) = self.subtree_ranking.as_ref()
             && let Some(run) = PartitionRun::ranked_spans(&mut morsel, order)?
         {
             self.adopt_partition_run(Arc::new(run.with_satisfaction(satisfaction_by_slot)));

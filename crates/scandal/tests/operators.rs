@@ -14,7 +14,7 @@ use scandal::operator::probe::{
     MatchMode, RandomProbe, RandomProbeProgress, RandomProbeState, RandomProbeWave, SortedProbe,
     SortedProbeOrderMode, SortedProbeProgress,
 };
-use scandal::operator::scan::OrderMode;
+use scandal::operator::scan::ScanOrder;
 use scandal::operator::scan::{Scan, ScanRequest, WorkerProgress};
 use scandal::plan::ConstantLeaf;
 #[cfg(any(feature = "probe", feature = "merge"))]
@@ -67,7 +67,7 @@ impl Sink {
 fn scan_preserves_physical_order_across_partitions() -> VortexResult<()> {
     let plan = run(&[8, 2, 8, 1]);
     let request = ScanRequest::new(None, Emit::project_all(plan.dtype()));
-    let scan = Scan::open(plan, request, OrderMode::RowOrdered)?;
+    let scan = Scan::open(plan, request, ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
     let mut sink = Sink::new();
     loop {

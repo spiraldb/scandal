@@ -12,7 +12,7 @@ use scandal::compile::ScanProgram;
 use scandal::format::ExpansionRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
-    AccumulatorSet, OrderMode, Scan, ScanOptions, WorkerProgress, WorkerStep,
+    AccumulatorSet, Scan, ScanOptions, ScanOrder, WorkerProgress, WorkerStep,
 };
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, IoCx, LazyLayout, LazyNode, NumericalAggregateOpts, Plan,
@@ -44,7 +44,7 @@ fn committed_windows_allow_dynamic_selection_but_require_stable_measures() -> Vo
         Scan::builder(
             Arc::clone(&plan),
             ScanRequest::from(Arc::new(program)),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
         .start_partials(NonZeroUsize::MIN)
     };
@@ -111,7 +111,7 @@ fn one_dense_morsel_survives_a_paused_consumer_and_worker_handoff() -> VortexRes
     let rows = 65_537_u64;
     let plan = RowIdLeaf::new(1, rows).into_plan();
     let builder = || {
-        Scan::builder(Arc::clone(&plan), measures(&ID), OrderMode::Unordered).expect("valid scan")
+        Scan::builder(Arc::clone(&plan), measures(&ID), ScanOrder::Unordered).expect("valid scan")
     };
     let mut worker = builder().start().worker();
     loop {
@@ -163,7 +163,7 @@ fn pending_host_compute_still_owns_partial_windows() -> VortexResult<()> {
         let scan = Scan::builder(
             RowIdLeaf::new(1, 64).into_plan(),
             measures(&ID),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
         .start_partials(NonZeroUsize::new(7).expect("positive cap"))?;
         let mut worker = scan.worker();
@@ -203,7 +203,7 @@ fn empty_input_leaves_finalization_to_the_consumer() -> VortexResult<()> {
     let scan = Scan::builder(
         RowIdLeaf::new(0, 0).into_plan(),
         measures(&ID),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .start_partials(NonZeroUsize::MIN)?;
     let batches = Host::Fixed.run(&scan, vec![Rendezvous::Solo]);
@@ -265,7 +265,7 @@ fn fixed_struct_state_can_answer_more_rows_than_the_window() -> VortexResult<()>
     let base = Scan::builder(
         RowIdLeaf::new(1, 3).into_plan(),
         measures(&ID),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .start();
     let mut worker = base.worker();
@@ -277,7 +277,7 @@ fn fixed_struct_state_can_answer_more_rows_than_the_window() -> VortexResult<()>
         opens: Arc::clone(&opens),
         sum,
     })));
-    let scan = Scan::builder(root, measures(&ID), OrderMode::Unordered)?
+    let scan = Scan::builder(root, measures(&ID), ScanOrder::Unordered)?
         .start_partials(NonZeroUsize::MIN)?;
     let batches = Host::Fixed.run(&scan, vec![Rendezvous::Solo]);
     assert_eq!(opens.load(Ordering::Relaxed), 0);
@@ -303,15 +303,15 @@ fn two_files(opens: [&Arc<AtomicUsize>; 2]) -> Arc<Plan> {
 }
 
 #[test]
-fn suspended_partial_holds_the_file_grant_until_the_last_window() -> VortexResult<()> {
+fn suspended_partial_holds_the_file_permit_until_the_last_window() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
         let opens = Arc::new(AtomicUsize::new(0));
         let plan = two_files([&opens, &opens]);
-        let scan = Scan::builder(plan, measures(&ID), OrderMode::Unordered)?
+        let scan = Scan::builder(plan, measures(&ID), ScanOrder::Unordered)?
             .with_options(
                 ScanOptions::new()
                     .with_expected_workers(2)
-                    .with_max_scan_lazy_scouts(1),
+                    .with_max_active_files_per_scan(1),
             )
             .start_partials(NonZeroUsize::MIN)?;
         let mut owner = scan.worker();
@@ -326,14 +326,14 @@ fn suspended_partial_holds_the_file_grant_until_the_last_window() -> VortexResul
             if batches.len() < 3 {
                 assert!(matches!(peer.poll()?, WorkerStep::Blocked(_)));
                 assert_eq!(opens.load(Ordering::Relaxed), 1);
-                assert_eq!(scan.admission().active_file_count, 1);
+                assert_eq!(scan.resource_snapshot().active_file_count, 1);
             }
         }
-        assert_eq!(scan.admission().active_file_count, 0);
+        assert_eq!(scan.resource_snapshot().active_file_count, 0);
         batches
             .extend(host.drive([(owner, Rendezvous::Solo), (peer, Rendezvous::Solo)].into_iter()));
         assert_eq!(opens.load(Ordering::Relaxed), 2);
-        assert_eq!(scan.admission().active_file_count, 0);
+        assert_eq!(scan.resource_snapshot().active_file_count, 0);
         let output = merge(&scan, &batches, 1)?;
         assert_eq!(output[0], Scalar::from(6_u64));
         assert_eq!(output[1].as_primitive().as_::<u64>(), Some(21));
@@ -347,14 +347,14 @@ fn partials_require_an_unordered_reduction_with_every_slot_reorderable() {
     let signed = RowIdLeaf::new_i64(0, 8).into_plan();
     let project = ScanRequest::new(None, scandal::plan::Emit::project_all(&ID));
     for builder in [
-        Scan::builder(Arc::clone(&unsigned), measures(&ID), OrderMode::RowOrdered)
+        Scan::builder(Arc::clone(&unsigned), measures(&ID), ScanOrder::RowOrdered)
             .expect("valid scan"),
-        Scan::builder(unsigned, project, OrderMode::Unordered).expect("valid scan"),
+        Scan::builder(unsigned, project, ScanOrder::Unordered).expect("valid scan"),
         // COUNT(*) is safe but signed SUM can overflow in a different order.
         Scan::builder(
             Arc::clone(&signed),
             measures(signed.dtype()),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )
         .expect("valid scan"),
     ] {

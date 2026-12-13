@@ -41,7 +41,7 @@ use scandal::compile::ScanProgram;
 use scandal::format::LayoutHints;
 use scandal::host::HostIoDriver;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
@@ -1499,7 +1499,7 @@ async fn run_single_scandal_parquet(
             plan,
             ScanRequest::from(program),
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
         let mut w = scan.worker();
         loop {
@@ -1578,7 +1578,7 @@ async fn run_single_scandal_parquet(
         plan,
         ScanRequest::from(program),
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?);
 
     let stop_prefetch = Arc::new(AtomicBool::new(false));
@@ -2112,7 +2112,7 @@ async fn run_single_scandal_vortex(
             plan,
             ScanRequest::from(program),
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
         let mut w = scan.worker();
         loop {
@@ -2149,7 +2149,7 @@ async fn run_single_scandal_vortex(
         plan,
         ScanRequest::from(program),
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?);
 
     let mut run_metrics = if let Some(local_fd) = opened_local_fd {

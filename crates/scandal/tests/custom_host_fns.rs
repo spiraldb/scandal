@@ -62,7 +62,7 @@ use scandal::io::{
     PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
     AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColMask, EvalCx,
@@ -878,7 +878,7 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
         root_plan,
         ScanRequest::from(Arc::clone(&program)),
         scheduler,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (batches, _, _) = drive_scan_sans_io(&scan)?;
     assert_eq!(batches.len(), 1);
@@ -916,7 +916,7 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
         bad_root,
         ScanRequest::from(program),
         bad_sched,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let err = drive_scan_sans_io(&bad_scan).expect_err("live denom == 0 must fail");
     assert!(
@@ -1006,7 +1006,7 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
         root_miss,
         ScanRequest::from(program_miss),
         sched_miss,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (miss_batches, miss_phys_reads, _) = drive_scan_sans_io(&scan_miss)?;
     assert!(
@@ -1073,7 +1073,7 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
         root_hit,
         ScanRequest::from(program_hit),
         sched_hit,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (hit_batches, _, _) = drive_scan_sans_io(&scan_hit)?;
     assert_eq!(codes_reads2.load(Ordering::Relaxed), 1);
@@ -1216,7 +1216,7 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         zoned_clean_plan,
         ScanRequest::from(Arc::clone(&program_agg)),
         sched_clean,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (_, clean_phys_reads, clean_aggs) = drive_scan_sans_io(&scan_clean)?;
     assert!(
@@ -1302,7 +1302,7 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         zoned_mixed_plan,
         ScanRequest::from(program_agg),
         sched_mixed,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (_, mixed_phys_reads, mixed_aggs) = drive_scan_sans_io(&scan_mixed)?;
     assert_eq!(

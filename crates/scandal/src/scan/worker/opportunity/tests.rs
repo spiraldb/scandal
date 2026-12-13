@@ -5,7 +5,7 @@ use crate::io::{
     ByteRead, DeviceId, IoLimits, IoScheduler, MemoryPlacement, ObjectSpec, ReadResult, ReadTarget,
 };
 use crate::plan::{FieldTable, col, gt, lit};
-use crate::scan::{Morsel, OrderMode, Scan};
+use crate::scan::{Morsel, Scan, ScanOrder};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{Nullability, PType};
 use vortex_buffer::ByteBuffer;
@@ -29,7 +29,10 @@ fn race_needs_free_bytes_and_two_object_slots() {
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
         let page = BufferHandle::new_host(ByteBuffer::full(0, retained as usize));
         scheduler.complete(reads[0].id, Ok(ReadResult::new(page, None)));
-        assert_eq!(scheduler.admission().retained_bytes, retained as usize);
+        assert_eq!(
+            scheduler.resource_snapshot().retained_bytes,
+            retained as usize
+        );
 
         let mut spec = ObjectSpec::object_storage("s3://key", Some(8192));
         spec.concurrency = slots;
@@ -38,11 +41,11 @@ fn race_needs_free_bytes_and_two_object_slots() {
             ReadTarget::new(object, ByteRead::range(0, 4096)),
             IoIntent::Fetch(Priority::Demand),
         );
-        let mut offer = Opportunity::test(4096, true);
-        offer.overlap = Some(key);
-        offer.price_race(&scheduler, Some(1));
+        let mut cost_inputs = EvidenceCostInputs::test(4096, true);
+        cost_inputs.overlap = Some(key);
+        cost_inputs.price_race(&scheduler, Some(1));
         assert_eq!(
-            offer.race(1),
+            cost_inputs.race(1),
             expected.then_some(key),
             "retained={retained} slots={slots}"
         );
@@ -104,13 +107,13 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
         Arc::new(plan([read; 2], true)),
         ScanRequest::new(Some(filter.clone()), crate::plan::Emit::project_all(&table)),
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let worker = scan.worker();
     let live = RowSet::from_range(5..7);
     let morsel = |reads, exact| Morsel::new(0..20, live.clone(), Arc::new(plan(reads, exact)));
-    let price = |read, exact, expr: &BoundExpression| {
-        worker.opportunity(
+    let estimate_cost_inputs = |read, exact, expr: &BoundExpression| {
+        worker.evidence_cost_inputs(
             &plan([read; 2], exact),
             &SubtreeContext::default(),
             &live,
@@ -118,16 +121,19 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
         )
     };
 
-    let estimate = price(read, false, &filter);
+    let estimate = estimate_cost_inputs(read, false, &filter);
     assert!(estimate.profile.is_high_latency());
     assert_eq!(estimate.cold_bytes, 1024);
     assert!(estimate.overlap.is_none());
-    assert_eq!(price(read, true, &filter).overlap, Some(read));
-    assert!(price(read, true, &filter).complete_input);
+    assert_eq!(
+        estimate_cost_inputs(read, true, &filter).overlap,
+        Some(read)
+    );
+    assert!(estimate_cost_inputs(read, true, &filter).complete_input);
 
     let mut nested = morsel([read; 2], true);
     nested.subtree_context.resources.speculative = Some(Arc::new((None, scheduler.scope())));
-    let occupied = worker.opportunity(
+    let occupied = worker.evidence_cost_inputs(
         &nested.plan,
         &nested.subtree_context,
         &live,
@@ -141,18 +147,18 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     let mut wide = read;
     wide.target.read = ByteRead::range(1536, 2048);
     for pair in [[wide, read], [read, wide]] {
-        let mut offer = worker.opportunity(
+        let mut cost_inputs = worker.evidence_cost_inputs(
             &plan(pair, true),
             &SubtreeContext::default(),
             &live,
             FilterInput::Root(&filter, &ColMask::all()),
         );
-        offer.price_race(&scheduler, Some(2));
-        assert_eq!(offer.race(1), None);
-        offer.price_race(&scheduler, Some(1));
-        assert_eq!(offer.race(1), Some(read));
-        assert_eq!(offer.cold_bytes, 3072);
-        assert!(!offer.complete_input);
+        cost_inputs.price_race(&scheduler, Some(2));
+        assert_eq!(cost_inputs.race(1), None);
+        cost_inputs.price_race(&scheduler, Some(1));
+        assert_eq!(cost_inputs.race(1), Some(read));
+        assert_eq!(cost_inputs.cold_bytes, 3072);
+        assert!(!cost_inputs.complete_input);
     }
 
     let missing = DType::struct_(
@@ -160,14 +166,17 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
         Nullability::NonNullable,
     );
     assert_eq!(
-        price(read, true, &col("absent").bind(&missing)?).cold_bytes,
+        estimate_cost_inputs(read, true, &col("absent").bind(&missing)?).cold_bytes,
         0
     );
     let mismatch = DType::struct_(
         [("k", DType::Bool(Nullability::NonNullable))],
         Nullability::NonNullable,
     );
-    assert_eq!(price(read, true, &col("k").bind(&mismatch)?).cold_bytes, 0);
+    assert_eq!(
+        estimate_cost_inputs(read, true, &col("k").bind(&mismatch)?).cold_bytes,
+        0
+    );
 
     let scope = scheduler.scope();
     let mut session = scope.session();
@@ -176,9 +185,9 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     let mut issued = Vec::new();
     scheduler.take_reads(1, &mut issued);
     assert_eq!(issued.len(), 1);
-    assert_eq!(price(read, false, &filter).cold_bytes, 0);
-    assert_eq!(price(read, true, &filter).cold_bytes, 0);
-    let device = price(
+    assert_eq!(estimate_cost_inputs(read, false, &filter).cold_bytes, 0);
+    assert_eq!(estimate_cost_inputs(read, true, &filter).cold_bytes, 0);
+    let device = estimate_cost_inputs(
         read.with_placement(MemoryPlacement::Device(DeviceId(0))),
         true,
         &filter,

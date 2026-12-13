@@ -14,7 +14,7 @@ use scandal::io::{
 };
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, WorkerStep};
 use scandal::plan::{Chunking, Plan};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -153,7 +153,7 @@ impl Trial {
             .map(|x| x.end_ns)
             .min()
             .expect("parked without I/O");
-        let io = self.io.admission();
+        let io = self.io.resource_snapshot();
         let reads = io.submitted_reads;
         let credit = io.submitted_bytes;
         assert_eq!(t.pending.len(), reads);
@@ -234,7 +234,7 @@ impl Trial {
         let plan = Plan::try_from_partitions(ID.clone(), pages)?;
         let query = ScanRequest::new(None, scandal::plan::Emit::project_all(&ID));
         let mut builder =
-            Scan::builder_with_scheduler(plan, query, Arc::clone(io), OrderMode::Unordered)?
+            Scan::builder_with_scheduler(plan, query, Arc::clone(io), ScanOrder::Unordered)?
                 .with_expected_workers(workers)
                 .with_chunking(Chunking::Aligned { max_rows: 1 });
         if limited {
@@ -294,7 +294,7 @@ impl Trial {
         assert!(ids.into_iter().eq(0..VISITS));
         let t = trial.timeline.lock();
         assert!(t.pending.is_empty());
-        let drain = trial.io.admission();
+        let drain = trial.io.resource_snapshot();
         assert_eq!(
             drain.queued_reads + drain.submitted_reads + drain.submitted_bytes,
             0

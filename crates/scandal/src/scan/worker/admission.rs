@@ -6,22 +6,24 @@ use crate::scan::frontier::{
     DiscoveryGuard, DiscoveryResult, FilePermit, PartitionRun, PendingSubtree, PrefixWork,
 };
 use crate::scan::planner::traversal::SubtreeStep;
-use crate::scan::scheduling::turn::{Admission, AdmissionStop, Purpose, Turn};
+use crate::scan::scheduling::turn::{
+    SchedulingDecision, SchedulingPurpose, SchedulingStopReason, SchedulingTurn,
+};
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
 impl ScanWorker {
     pub(super) fn admit_step(
         &self,
-        admission: Admission,
-        turn: &Turn,
-        purpose: Purpose,
+        decision: SchedulingDecision,
+        turn: &SchedulingTurn,
+        purpose: SchedulingPurpose,
         step: SubtreeStep,
         ordinal_count: Option<usize>,
         peers: usize,
-    ) -> Result<(), AdmissionStop> {
-        admission.admits(step)?;
-        if purpose == Purpose::Overlap
+    ) -> Result<(), SchedulingStopReason> {
+        decision.admits(step)?;
+        if purpose == SchedulingPurpose::Overlap
             && let Some(ordinal_count) = ordinal_count
             && !self.registration.frontier.has_discovery()
             && turn.local_share_used(
@@ -31,22 +33,22 @@ impl ScanWorker {
                     && self.scheduling.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion,
             )
         {
-            return Err(AdmissionStop::FairShare);
+            return Err(SchedulingStopReason::FairShare);
         }
         Ok(())
     }
 
     pub(super) fn admit_prefix(
         &mut self,
-        admission: Admission,
-        turn: &Turn,
-        mut purpose: Purpose,
-        stop: &mut AdmissionStop,
+        decision: SchedulingDecision,
+        turn: &SchedulingTurn,
+        mut purpose: SchedulingPurpose,
+        stop: &mut SchedulingStopReason,
     ) -> VortexResult<bool> {
         let Some(buffer) = self.registration.output.order_buffer() else {
             return Ok(false);
         };
-        // The frontier invokes the admission check under its own lock.
+        // The frontier invokes the decision check under its own lock.
         // Snapshot advisory membership before entering that transaction.
         let peers = self.registration.peers();
         let Some((work, file_permit, discovery_guard)) =
@@ -55,16 +57,18 @@ impl ScanWorker {
                 .take_prefix(|start, step, ordinal_count| {
                     let expected = buffer.admit_child(start)?;
                     if start == expected {
-                        purpose = Purpose::Demand;
+                        purpose = SchedulingPurpose::Demand;
                     } else {
                         if let Err(reason) =
-                            self.admit_step(admission, turn, purpose, step, ordinal_count, peers)
+                            self.admit_step(decision, turn, purpose, step, ordinal_count, peers)
                         {
                             *stop = reason;
                             return None;
                         }
-                        if step == SubtreeStep::Expand && !admission.allow_file {
-                            *stop = AdmissionStop::FileGrant;
+                        if step == SubtreeStep::Expand
+                            && let Err(reason) = decision.file
+                        {
+                            *stop = reason;
                             return None;
                         }
                     }
@@ -88,7 +92,7 @@ impl ScanWorker {
         &mut self,
         run: &Arc<PartitionRun>,
         admitted: usize,
-        purpose: Purpose,
+        purpose: SchedulingPurpose,
     ) -> VortexResult<bool> {
         let Some((file_permit, discovery_guard)) =
             self.registration.frontier.begin_child(run, admitted)
@@ -106,17 +110,14 @@ impl ScanWorker {
 
     pub(super) fn discover_child(
         &mut self,
-        purpose: Purpose,
-        allow_file: bool,
-        stop: &mut AdmissionStop,
+        purpose: SchedulingPurpose,
+        file: Result<(), SchedulingStopReason>,
+        stop: &mut SchedulingStopReason,
     ) -> VortexResult<bool> {
-        if purpose == Purpose::Metadata {
-            if !allow_file {
-                *stop = AdmissionStop::FileGrant;
-                return Ok(false);
-            }
+        if purpose == SchedulingPurpose::Metadata {
+            debug_assert!(file.is_ok());
             let Some(claim) = self.registration.frontier.discover_metadata() else {
-                *stop = AdmissionStop::AwaitFeedback;
+                *stop = SchedulingStopReason::AwaitFeedback;
                 return Ok(false);
             };
             self.advance_window(&claim.run);
@@ -142,10 +143,10 @@ impl ScanWorker {
             )?;
             return Ok(true);
         }
-        match self.registration.frontier.discover(allow_file) {
+        match self.registration.frontier.discover(file.is_ok()) {
             DiscoveryResult::Empty => Ok(false),
             DiscoveryResult::Blocked => {
-                *stop = AdmissionStop::FileGrant;
+                *stop = file.err().unwrap_or(SchedulingStopReason::FileCapacity);
                 Ok(false)
             }
             DiscoveryResult::Child(run, ordinal, file_permit, discovery_guard) => {
@@ -155,7 +156,7 @@ impl ScanWorker {
     }
 
     fn advance_window(&mut self, run: &PartitionRun) {
-        if let Some(next) = run.successor(self.priority_order.as_ref()) {
+        if let Some(next) = run.successor(self.subtree_ranking.as_ref()) {
             while self
                 .local_runs
                 .last()
@@ -171,7 +172,7 @@ impl ScanWorker {
         &mut self,
         run: &Arc<PartitionRun>,
         claimed: Option<usize>,
-        purpose: Purpose,
+        purpose: SchedulingPurpose,
         file_permit: Option<Arc<FilePermit>>,
         discovery_guard: DiscoveryGuard,
     ) -> VortexResult<bool> {

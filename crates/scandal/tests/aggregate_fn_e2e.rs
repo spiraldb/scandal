@@ -53,7 +53,7 @@ use scandal::io::{
     PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{AccumulatorSet, OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
     AggregateFnVTable, AggregateFnVTableExt, BoundExpression, EvalCx, FieldId, FieldMask,
@@ -762,7 +762,7 @@ fn streaming_count_star_keeps_the_zero_read_fast_path() -> VortexResult<()> {
         leaf,
         ScanRequest::from(Arc::new(query)),
         scheduler,
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .start_partials(NonZeroUsize::MIN)?;
     let consumer = AccumulatorSet::try_new(scan.emit().aggregates())?;
@@ -829,7 +829,7 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
             Arc::clone(&plan),
             request.clone(),
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )
         .expect("valid scan")
     };
@@ -864,7 +864,7 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
         plan,
         ScanRequest::from(Arc::new(query)),
         scheduler,
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let (result, reads) = drive_aggregate_scan(&mixed, 2)?;
     assert_eq!(
@@ -1061,7 +1061,7 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
         Arc::clone(&zoned_plan),
         ScanRequest::from(program_aligned),
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
 
     let (aligned_out, aligned_reads) = drive_aggregate_scan(&scan_aligned, 2)?;
@@ -1098,7 +1098,7 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
         full_unfiltered,
         ScanRequest::from(program_unfiltered),
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let (unfiltered_out, unfiltered_reads) = drive_aggregate_scan(&scan_unfiltered, 2)?;
     assert!(unfiltered_reads.is_empty());
@@ -1133,7 +1133,7 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
         zoned_plan,
         ScanRequest::from(program_boundary),
         scheduler,
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let (boundary_out, boundary_reads) = drive_aggregate_scan(&scan_boundary, 2)?;
     assert_eq!(
@@ -1282,7 +1282,7 @@ fn expression_aggregate_decodes_only_referenced_paths_with_zero_payload_io() -> 
         None,
         scandal::plan::Emit::Aggregate(vec![AggRequest::row_count(), req_net, req_weighted]),
     );
-    let scan = Scan::open_with_scheduler(concat_plan, request, scheduler, OrderMode::Unordered)?;
+    let scan = Scan::open_with_scheduler(concat_plan, request, scheduler, ScanOrder::Unordered)?;
     let (results, _) = drive_aggregate_scan(&scan, 2)?;
 
     // Referenced leaves (`a`, `b`, `meta.weight`) are read via descriptor (possibly once for
@@ -1478,7 +1478,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
         .with_reorderable_aggregates(|req| {
             req.func.is::<XorHash>() || req.func.is::<SumOfSquares>()
         });
-    let scan = Scan::open_with_scheduler(root, request, scheduler, OrderMode::Unordered)?;
+    let scan = Scan::open_with_scheduler(root, request, scheduler, ScanOrder::Unordered)?;
     let (out, _) = drive_aggregate_scan(&scan, 3)?;
 
     // Zone 0 & Lazy folded in 0 I/O (`combine_partials`); ONLY Zone 1 read leaf data (`accumulate`)!
@@ -1571,7 +1571,7 @@ fn overlapping_field_zones_require_decoding_the_missing_maximum() -> VortexResul
         }),
         ScanRequest::new(None, scandal::plan::Emit::Aggregate(vec![max])),
         scheduler,
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let (values, _) = drive_aggregate_scan(&scan, 1)?;
     assert_eq!(values[0].as_primitive().as_::<i64>(), Some(99));

@@ -19,7 +19,7 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, ReadResult,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{AccumulatorSet, OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, FieldPath, FloatOrder,
     IoCx, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
@@ -301,7 +301,7 @@ async fn run_aggregate_scan_s3(
 ) -> VortexResult<(Vec<Scalar>, u64)> {
     let reqs = request.emit().aggregates().to_vec();
     let scan = Arc::new(
-        Scan::builder_with_scheduler(plan, request, scheduler, OrderMode::Unordered)?
+        Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::Unordered)?
             .with_session(DuckDbSession::new())
             .start(),
     );
@@ -339,7 +339,7 @@ where
     M: FnMut(&mut Acc, Acc),
 {
     let scan = Arc::new(
-        Scan::builder_with_scheduler(plan, request, scheduler, OrderMode::Unordered)?
+        Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::Unordered)?
             .with_session(DuckDbSession::new())
             .start(),
     );

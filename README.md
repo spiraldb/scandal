@@ -72,7 +72,7 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | [Narrowed `LayoutDemand` pushdown & two-phase list assembly](docs/CAPABILITIES.md#narrowed-layoutdemand-pushdown--two-phase-list-assembly) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Zero-copy encoding-preserving export (`Arrow` / DuckDB `ArrayExporter`) & virtual `row_idx`](docs/CAPABILITIES.md#zero-copy-encoding-preserving-export--virtual-row_idx) | 🟢 (`ArrayRef`) | 🟢 (Arrow zero-copy) | 🟢 (C++ `ArrayExporter`) | 🟢 |
 | ***[Optimizer Rewrites & Access Patterns](docs/CAPABILITIES.md#optimizer-rewrites-deletes-schema-evolution--splits)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
-| [Best-first `TopK` file & zone scheduling (`PriorityOrder`)](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟡 (`TopKZoneOrderRule`) | 🔴 | 🟢 |
+| [Best-first `TopK` file & zone scheduling (`SubtreeRanking`)](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟡 (`TopKZoneOrderRule`) | 🔴 | 🟢 |
 | [Zero-I/O metadata & compressed aggregate pushdown](docs/CAPABILITIES.md#zero-io-metadata--compressed-aggregate-pushdown) | 🟢 | 🟡 (`AggregatePushdownRule`) | 🟡 (`aggregate_fn_pushdown`) | 🟢 |
 | [Compressed-domain `DISTINCT` & Dictionary `GROUP BY`](docs/CAPABILITIES.md#compressed-domain-distinct--dictionary-group-by) | 🟢 | 🟡 (`ScandalGroupByExec`, single key) | 🔴 | 🟢 |
 | [`UNNEST` pushdown (`Emit::Unnest`)](docs/CAPABILITIES.md#unnest-pushdown) | 🟢 | 🟡 (`ScandalUnnestRule`) | 🟡 (`unnest_pushdown`) | 🟢 |
@@ -97,7 +97,7 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | [Secondary index & Bloom ROI gate (`EvidenceSource::eval_index`)](docs/CAPABILITIES.md#secondary-index--bloom-filter-cost-gated-roi-gate) | 🟡 (test-only per-zone Bloom index) | 🟢 (PageIndex + SBBF) | 🟡 (reuses Parquet Bloom store) | 🔴 | 🔴 |
 | [Nested element zonemap & `LayoutDemand` sub-layout pushdown](docs/CAPABILITIES.md#narrowed-layoutdemand-pushdown--two-phase-list-assembly) | 🟢 | 🟡 (leaf Dremel pruning) | 🟢 (delegates) | 🔴 | 🔴 |
 | [Zero-I/O metadata aggregate folding](docs/CAPABILITIES.md#zero-io-metadata--compressed-aggregate-pushdown) | 🟢 | 🟢 | 🟢 | 🟢 | 🟡 |
-| [Best-first `PriorityOrder` extreme-stat scheduling](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟢 | 🟢 (delegates) | 🟢 | 🟡 |
+| [Best-first `SubtreeRanking` extreme-stat scheduling](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟢 | 🟢 (delegates) | 🟢 | 🟡 |
 | [Row-level positional deletes & Roaring deletion vectors (`Plan::Deleted`)](docs/CAPABILITIES.md#positional-deletes--roaring-deletion-vectors) | 🟢 | 🟢 | 🟢 (pos deletes + Puffin DV) | 🟢 (delete vectors) | ⚪ |
 | [Schema evolution & default column synthesis (`RemapFieldTable`)](docs/CAPABILITIES.md#schema-evolution-default-columns--distributed-splits) | 🔴 (core type, tests only) | 🔴 | 🔴 | 🔴 | 🔴 |
 | [**`RandomProbe`** (row-granular seek & sparse `IncludeByIndex`)](docs/CAPABILITIES.md#randomprobe-point-lookups-and-vector-hydration) | 🟢 | 🟢 | 🟡 | 🟢 | 🔴 |

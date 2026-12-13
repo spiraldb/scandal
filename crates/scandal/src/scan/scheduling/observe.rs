@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{EvidenceAction, Opportunity};
+use super::{EvidenceAction, EvidenceCostInputs};
 use crate::io::ReadTarget;
 use crate::kernel::ObjectLatencyProfile;
 use crate::plan::{EvidenceCost, IndexEvidence};
@@ -14,25 +14,25 @@ use crate::scan::EvidencePolicy;
 /// Information available to the optimizer before any evidence read completes.
 /// Forced controls can bypass pricing entirely.
 #[derive(Clone, Copy, Debug)]
-pub struct EvidencePrice {
+pub struct EvidenceCostSnapshot {
     pub cold_bytes: u64,
     pub profile: ObjectLatencyProfile,
     pub independent_work: bool,
     pub candidate: Option<ReadTarget>,
     pub complete_input: bool,
     /// Estimated room for the probe after allowing for the candidate page.
-    pub probe_headroom: Option<usize>,
+    pub probe_headroom_bytes: Option<usize>,
 }
 
-impl From<Opportunity> for EvidencePrice {
-    fn from(offer: Opportunity) -> Self {
+impl From<EvidenceCostInputs> for EvidenceCostSnapshot {
+    fn from(cost_inputs: EvidenceCostInputs) -> Self {
         Self {
-            cold_bytes: offer.cold_bytes,
-            profile: offer.profile,
-            independent_work: offer.independent_work,
-            candidate: offer.overlap.map(|read| read.target),
-            complete_input: offer.complete_input,
-            probe_headroom: offer.probe_headroom,
+            cold_bytes: cost_inputs.cold_bytes,
+            profile: cost_inputs.profile,
+            independent_work: cost_inputs.independent_work,
+            candidate: cost_inputs.overlap.map(|read| read.target),
+            complete_input: cost_inputs.complete_input,
+            probe_headroom_bytes: cost_inputs.probe_headroom_bytes,
         }
     }
 }
@@ -48,7 +48,7 @@ pub enum EvidenceEvent {
         generation: Option<u64>,
         field_path: bool,
         policy: EvidencePolicy,
-        price: Option<EvidencePrice>,
+        cost_snapshot: Option<EvidenceCostSnapshot>,
         index: Option<EvidenceCost>,
         zones: Option<EvidenceCost>,
         index_action: EvidenceAction,
@@ -56,7 +56,7 @@ pub enum EvidenceEvent {
     },
     Repriced {
         id: u64,
-        price: EvidencePrice,
+        cost_snapshot: EvidenceCostSnapshot,
         cost: Option<EvidenceCost>,
         zones: bool,
         action: EvidenceAction,
@@ -93,18 +93,18 @@ pub enum EvidenceEvent {
     },
 }
 
-pub(in crate::scan) struct Observer {
+pub(in crate::scan) struct EvidenceObserver {
     next: AtomicU64,
     sink: Box<dyn Fn(EvidenceEvent) + Send + Sync>,
 }
 
-impl fmt::Debug for Observer {
+impl fmt::Debug for EvidenceObserver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Observer").finish_non_exhaustive()
+        f.debug_struct("EvidenceObserver").finish_non_exhaustive()
     }
 }
 
-impl Observer {
+impl EvidenceObserver {
     pub(in crate::scan) fn new(sink: impl Fn(EvidenceEvent) + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             next: AtomicU64::new(1),

@@ -16,7 +16,7 @@ use scandal::io::{
     ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, WorkerStep};
 use scandal::plan::{Chunking, Plan};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
@@ -99,7 +99,7 @@ impl Trial {
         let plan = Plan::try_from_partitions(ID.clone(), pages)?;
         let query = ScanRequest::new(None, scandal::plan::Emit::project_all(&ID));
         let scan =
-            Scan::builder_with_scheduler(plan, query, Arc::clone(&io), OrderMode::Unordered)?
+            Scan::builder_with_scheduler(plan, query, Arc::clone(&io), ScanOrder::Unordered)?
                 .with_expected_workers(owners)
                 .with_chunking(Chunking::Aligned { max_rows: 1 })
                 .start();
@@ -148,7 +148,7 @@ impl Trial {
         live.push((probe, wait));
         assert!(live.iter().all(|(_, w)| !w.has_advanced()));
         assert_eq!(live[0].0.dependencies().read_batch_count, batches / owners);
-        let queued = io.admission().queued_reads;
+        let queued = io.resource_snapshot().queued_reads;
         assert_eq!(queued, batches);
 
         // No new poll until completion wakes an existing wait. Count the
@@ -157,7 +157,7 @@ impl Trial {
         let start = Instant::now();
         assert_eq!(io.take_reads(batches, &mut reads), batches);
         let admit = start.elapsed().as_nanos();
-        let submitted = io.admission().submitted_reads;
+        let submitted = io.resource_snapshot().submitted_reads;
         assert_eq!(submitted, batches);
         let reserved = bytes.0.load(Ordering::Relaxed);
         if metered {
@@ -192,7 +192,7 @@ impl Trial {
         ids.sort_unstable();
         assert!(ids.into_iter().eq(0..batches as u64));
         assert!(scan.shared_work_exhausted());
-        let end = io.admission();
+        let end = io.resource_snapshot();
         assert_eq!(
             end.queued_reads + end.submitted_reads + end.submitted_bytes,
             0

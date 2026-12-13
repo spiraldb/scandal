@@ -53,15 +53,15 @@ impl ScanRequest {
     /// compiled program and its dynamic inputs, with independent layout options.
     ///
     /// ```
-    /// use scandal::{Layout, OrderMode};
-    /// use scandal::operator::scan::{PreparedScan, ScanRequest};
+    /// use scandal::format::Layout;
+    /// use scandal::operator::scan::{PreparedScan, ScanOrder, ScanRequest};
     /// use scandal::plan::{BoundExpression, Emit};
     /// use vortex_error::VortexResult;
     ///
     /// fn prepare(layout: &Layout, filter: Option<BoundExpression>, emit: Emit)
     ///     -> VortexResult<PreparedScan>
     /// {
-    ///     layout.prepare(ScanRequest::new(filter, emit), OrderMode::Unordered)
+    ///     layout.prepare(ScanRequest::new(filter, emit), ScanOrder::Unordered)
     /// }
     /// ```
     #[must_use]

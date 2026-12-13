@@ -3,7 +3,7 @@
 //! 1. [`ZonemapSortEliminationRule`] & [`ReverseScanRule`] (`sort_elim`): inspect `SortExec` (and
 //!    `SortPreservingMergeExec`, including `fetch = Some(k)`) above [`ScandalExec`](crate::ScandalExec)
 //!    and completely eliminate `SortExec` whenever file/zone `[min, max]` bounds are strictly
-//!    non-overlapping and globally monotonic (`OrderMode::RowOrdered` or `OrderMode::Reverse`).
+//!    non-overlapping and globally monotonic (`ScanOrder::RowOrdered` or `ScanOrder::Reverse`).
 //! 2. [`TopKLateMaterializeProbeRule`] (`topk_probe`): rewrite wide-table `SortExec(fetch = Some(k))`
 //!    over [`ScandalExec`](crate::ScandalExec) into a narrow Phase 1 key + row number scan
 //!    followed by Phase 2 [`ScandalProbeHydrateExec`] (`RandomProbe` / `RandomProbeWave::RowIds`),
@@ -36,7 +36,7 @@ pub use topk_probe::{
 };
 
 /// Returns the new DataFusion physical optimizer rules in canonical execution order:
-/// 1. [`ZonemapSortEliminationRule`] (includes reverse-scan `OrderMode::Reverse` elimination first
+/// 1. [`ZonemapSortEliminationRule`] (includes reverse-scan `ScanOrder::Reverse` elimination first
 ///    so zero-sort ordered scans win over two-phase Top-K probe hydration whenever data is sorted!)
 /// 2. [`ReverseScanRule`] (no-op if `ZonemapSortEliminationRule` already eliminated the sort; exposed
 ///    for standalone composition)

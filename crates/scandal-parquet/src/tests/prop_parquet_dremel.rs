@@ -24,7 +24,7 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{ColMask, Expression, IoCx, col, eq, gt_eq, lit};
 use vortex_array::buffer::BufferHandle;
 use vortex_arrow::ExecuteArrowExt;
@@ -111,7 +111,7 @@ fn read_with_scandal(
     let bound_filter = filter.map(|f| f.clone().bind(plan.dtype())).transpose()?;
     let request = ScanRequest::new(bound_filter, scandal::plan::Emit::project_all(plan.dtype()));
     let scan =
-        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::RowOrdered)?;
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?;
     let mut w = scan.worker();
     let mut batches = Vec::new();
     let mut done = false;

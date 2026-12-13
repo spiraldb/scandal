@@ -12,7 +12,7 @@
 //! 2. Parallel `MorselNested` execution across multiple uncached nested fields.
 //! 3. Colocated field groups (`FieldTable::field_groups`).
 //! 4. `FieldTable` metadata hints (`object_ids` / `seek_granularity`) avoiding unprojected probes.
-//! 5. Configurable `ScanOptions::max_concurrent_lazy_scouts`.
+//! 5. Configurable `ScanOptions::target_pending_opens_per_worker`.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -35,7 +35,7 @@ use scandal::io::{
     ReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
 use scandal::plan::{
     BoundExpression, ColMask, EvalCx, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldTable,
     IoCx, LazyLayout, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity,
@@ -261,7 +261,7 @@ fn check_nested_filter(threshold: Option<i32>) -> VortexResult<()> {
         ColMask::from_indices(vec![FieldId(1)]),
     )?;
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::RowOrdered)?;
+    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
 
     assert_eq!(eval_filter_calls.load(Ordering::Relaxed), expected_calls);
@@ -369,7 +369,7 @@ fn morsel_nested_overlaps_io_across_multiple_nested_fields() -> VortexResult<()>
     });
 
     let request = ScanRequest::project_columns(&struct_dt, None, ColMask::all())?;
-    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::RowOrdered)?;
+    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let backing = vec![0u8; 4096];
     let (batches, rtt_waves, reads_per_wave) = drive_scan_sync(&scan, &sched, &backing)?;
 
@@ -510,7 +510,7 @@ fn scan_packed_group(
 
     let request = ScanRequest::project_columns(&table_dt, None, ColMask::all())?;
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::RowOrdered)?;
+    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
     Ok(batches)
 }
@@ -667,7 +667,7 @@ impl LazyNode for AsyncLazyFile {
 }
 
 #[test]
-fn configurable_max_concurrent_lazy_scouts_overlaps_lazy_opens() -> VortexResult<()> {
+fn configurable_target_pending_opens_per_worker_overlaps_lazy_opens() -> VortexResult<()> {
     let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let make_plan = |sched: &Arc<IoScheduler>| {
         let children: Vec<Arc<Plan>> = (0..4u64)
@@ -690,33 +690,33 @@ fn configurable_max_concurrent_lazy_scouts_overlaps_lazy_opens() -> VortexResult
 
     let backing = vec![0u8; 8192];
 
-    // Default: max_concurrent_lazy_scouts == 1 -> first wave opens 1 lazy child.
+    // Default: target_pending_opens_per_worker == 1 -> first wave opens 1 lazy child.
     let sched_default = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let program1 = Arc::new(ScanProgram::compile(&i32_dt, None, ColMask::all())?);
     let scan_default = Scan::open_with_scheduler(
         make_plan(&sched_default),
         ScanRequest::from(program1),
         Arc::clone(&sched_default),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (_, _, waves_default) = drive_scan_sync(&scan_default, &sched_default, &backing)?;
     assert_eq!(waves_default[0], 1);
 
-    // Configured: max_concurrent_lazy_scouts == 4 -> first wave overlaps multiple lazy opens.
+    // Configured: target_pending_opens_per_worker == 4 -> first wave overlaps multiple lazy opens.
     let sched_parallel = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let program2 = Arc::new(ScanProgram::compile(&i32_dt, None, ColMask::all())?);
     let scan_parallel = Scan::builder_with_scheduler(
         make_plan(&sched_parallel),
         ScanRequest::from(program2),
         Arc::clone(&sched_parallel),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
-    .with_options(ScanOptions::new().with_max_concurrent_lazy_scouts(4))
+    .with_options(ScanOptions::new().with_target_pending_opens_per_worker(4))
     .start();
     let (batches, _, waves_parallel) = drive_scan_sync(&scan_parallel, &sched_parallel, &backing)?;
     assert!(
         waves_parallel[0] > 1,
-        "expected > 1 concurrent lazy opens in wave 0 when max_concurrent_lazy_scouts=4, got {waves_parallel:?}"
+        "expected > 1 concurrent lazy opens in wave 0 when target_pending_opens_per_worker=4, got {waves_parallel:?}"
     );
     let total_rows: usize = batches.iter().map(ArrayRef::len).sum();
     assert_eq!(total_rows, 64);

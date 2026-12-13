@@ -77,7 +77,7 @@ use scandal::compile::{ScanProgram, ZoneStats};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan};
+use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, ColMask, EvalCx, FieldId, FieldMaskOps,
     FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSequence, RowSet, SeekGranularity,
@@ -651,7 +651,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
             sp.plan,
             ScanRequest::from(Arc::clone(&program_split)),
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?);
         let batches: Vec<vortex_array::ArrayRef> = rt.block_on(async {
             let pump = SharedIoPump::new(Arc::clone(sp_scan.scheduler()), Arc::clone(&driver) as _);
@@ -717,7 +717,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
         custom_plan,
         ScanRequest::from(program_dyn),
         Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?);
 
     let (dyn_rows, dyn_tel) = rt.block_on(async {

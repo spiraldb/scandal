@@ -7,8 +7,8 @@ pub mod frontier;
 pub mod group_by;
 mod planner;
 mod scheduling;
-pub use scheduling::observe::{EvidenceEvent, EvidencePrice};
-pub use scheduling::turn::{AdmissionStop, WorkSource};
+pub use scheduling::observe::{EvidenceCostSnapshot, EvidenceEvent};
+pub use scheduling::turn::{SchedulingStopReason, WorkSource};
 pub use scheduling::{EvidenceAction, EvidenceSkip};
 pub(crate) mod steal;
 #[doc(hidden)]
@@ -21,8 +21,8 @@ pub use compute::{
     ComputeResult, InlineExecutor, IssuedCompute, WorkerExecutor, WorkerProgress, WorkerStep,
 };
 pub use driver::{
-    EvidencePolicy, OrderMode, PreparedScan, PriorityOrder, Scan, ScanAdmission, ScanBuilder,
-    ScanOptions, ScanParticipant,
+    EvidencePolicy, PreparedScan, Scan, ScanBuilder, ScanOptions, ScanOrder, ScanParticipant,
+    ScanResourceSnapshot, SubtreeRanking,
 };
 pub use frontier::{Frontier, Morsel, PartitionRun, SatisfactionBySlot};
 pub use worker::{ScanWorker, WorkerDependencies, WorkerStats};
@@ -57,7 +57,7 @@ mod tests {
         ZoneBounds, ZoneSelection, ZoneSource,
     };
 
-    use super::{OrderMode, Scan, WorkerProgress};
+    use super::{Scan, ScanOrder, WorkerProgress};
 
     #[derive(Debug)]
     struct IoLeaf {
@@ -190,7 +190,7 @@ mod tests {
         let scan = Scan::open(
             dummy_plan,
             ScanRequest::from(Arc::clone(&program)),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )
         .expect("valid scan");
         let obj = scan.scheduler().register(ObjectSpec::new(
@@ -203,7 +203,7 @@ mod tests {
         let s0 = make_struct(obj, 100);
         let s1 = make_struct(obj, 100);
         let real_plan = Plan::from_partitions(struct_dtype, vec![s0, s1]);
-        let scan = Scan::open(real_plan, ScanRequest::from(program), OrderMode::RowOrdered)
+        let scan = Scan::open(real_plan, ScanRequest::from(program), ScanOrder::RowOrdered)
             .expect("valid scan");
         let _obj = scan.scheduler().register(ObjectSpec::new(
             ObjectIdentity::named("mem://test2.bin"),
@@ -320,7 +320,7 @@ mod tests {
         });
         let filter = eq(root(), lit(999_i32)).bind(&i32_dtype).expect("bind");
         let request = ScanRequest::new(Some(filter), crate::plan::Emit::project_all(&i32_dtype));
-        let scan = Scan::open(indexed, request, OrderMode::Unordered).expect("valid scan");
+        let scan = Scan::open(indexed, request, ScanOrder::Unordered).expect("valid scan");
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         loop {
@@ -346,15 +346,15 @@ mod tests {
     #[test]
     fn concat_cursor_shares_work_across_workers() {
         for mode in [
-            OrderMode::Unordered,
-            OrderMode::RowOrdered,
-            OrderMode::Reverse,
+            ScanOrder::Unordered,
+            ScanOrder::RowOrdered,
+            ScanOrder::Reverse,
         ] {
             share_concat(mode);
         }
     }
 
-    fn share_concat(mode: OrderMode) {
+    fn share_concat(mode: ScanOrder) {
         let scheduler = Arc::new(crate::io::IoScheduler::new(
             crate::io::IoLimits::default(),
             None,
@@ -433,7 +433,7 @@ mod tests {
         }
         assert_eq!(total_rows, 320);
         let total_steals: u64 = workers.iter().map(|w| w.stats().steals).sum();
-        if mode == OrderMode::Unordered {
+        if mode == ScanOrder::Unordered {
             assert!(
                 total_steals > 0,
                 "expected bisect-on-steal across 4 workers"
@@ -447,7 +447,7 @@ mod tests {
                 "all four workers can claim before completion"
             );
             let len = ids.len();
-            let first = if mode == OrderMode::Reverse {
+            let first = if mode == ScanOrder::Reverse {
                 32 - len
             } else {
                 0
@@ -532,7 +532,7 @@ mod tests {
             )
             .expect("compile"),
         );
-        let scan = Scan::open(plan, ScanRequest::from(program), OrderMode::RowOrdered)
+        let scan = Scan::open(plan, ScanRequest::from(program), ScanOrder::RowOrdered)
             .expect("valid scan");
         let mut w = scan.worker();
         loop {
@@ -637,7 +637,7 @@ mod tests {
             plan,
             ScanRequest::from(program),
             scheduler,
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )
         .expect("valid scan");
         let mut w = scan.worker();
@@ -715,7 +715,7 @@ mod tests {
             .collect();
         let plan = Plan::from_partitions(dtype.clone(), children);
         let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
-        let scan = Scan::builder_with_scheduler(plan, request, scheduler, OrderMode::RowOrdered)
+        let scan = Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)
             .expect("valid scan")
             .with_row_limit(100)
             .start();
@@ -861,7 +861,7 @@ mod tests {
         });
         let request = ScanRequest::new(None, crate::plan::Emit::Aggregate(aggs.clone()));
         let scan =
-            Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)
+            Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)
                 .expect("valid scan");
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
@@ -906,7 +906,7 @@ mod tests {
             plan_b,
             ScanRequest::from(program_b),
             Arc::clone(&scheduler_b),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )
         .expect("valid scan");
         let mut wb = scan_b.worker();
@@ -1029,7 +1029,7 @@ mod tests {
             plan,
             ScanRequest::from(program),
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )
         .expect("valid scan");
         let mut w = scan.worker();

@@ -3184,7 +3184,7 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
         .map_err(|_| {
             vortex_err!(
                 "pump did not retire after {phase}: {:?}",
-                scheduler.admission()
+                scheduler.resource_snapshot()
             )
         })?;
         assert_eq!(pump.active_partitions(), 0, "{phase}");

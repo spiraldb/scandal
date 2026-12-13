@@ -32,7 +32,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::format::FileFormat;
 use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan};
+use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{LazyNode, Plan, col, lit, lt};
 use scandal::{ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec};
 use scandal_bench::ThrottledObjectStore;
@@ -308,7 +308,7 @@ async fn bench_scandal_vortex(
             ColMask::from_indices(vec![FieldId(1)]),
         )?;
         let scan = Arc::new(
-            Scan::builder_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::Unordered)?
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::Unordered)?
                 .with_session(session.clone())
                 .with_late_materialization_mode(late_mat_mode)
                 .start(),
@@ -389,7 +389,7 @@ async fn bench_scandal_parquet(
             ColMask::from_indices(vec![FieldId(1)]),
         )?;
         let scan = Arc::new(
-            Scan::builder_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::Unordered)?
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::Unordered)?
                 .with_session(pq_session.clone())
                 .start(),
         );

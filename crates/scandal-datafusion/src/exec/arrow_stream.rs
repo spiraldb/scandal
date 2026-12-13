@@ -85,10 +85,10 @@ impl ScandalArrowStream {
         self
     }
 
-    /// Samples scan admission and shared scheduler demand for diagnostics.
+    /// Samples scan resource use and shared scheduler demand for diagnostics.
     #[must_use]
-    pub fn admission(&self) -> scandal::operator::scan::ScanAdmission {
-        self.inner.admission()
+    pub fn resource_snapshot(&self) -> scandal::operator::scan::ScanResourceSnapshot {
+        self.inner.resource_snapshot()
     }
 
     /// Returns a snapshot of scan-wide telemetry.

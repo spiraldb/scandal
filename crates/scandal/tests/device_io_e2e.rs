@@ -57,7 +57,7 @@ use scandal::io::{
     ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
 };
@@ -587,9 +587,9 @@ mod tests {
             b.add_fetch_placed(target, placement);
             let batch = scope.submit_batch(&mut session, b, Priority::Demand);
             drop(session);
-            assert_eq!(io.admission().queued_reads, 1);
+            assert_eq!(io.resource_snapshot().queued_reads, 1);
             drop(batch);
-            assert_eq!(io.admission().queued_reads, 0);
+            assert_eq!(io.resource_snapshot().queued_reads, 0);
             assert!(!io.has_pending_io());
         }
         let mut b = ReadBatchBuilder::default();
@@ -875,7 +875,7 @@ mod tests {
             root,
             request,
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let actual = drive_scan(&scan, &driver, 2)?;
 
@@ -1042,9 +1042,9 @@ mod tests {
             if !cached {
                 finish();
             }
-            assert_eq!(io.admission().queued_reads, 1);
+            assert_eq!(io.resource_snapshot().queued_reads, 1);
             drop(owner);
-            assert_eq!(io.admission().queued_reads, 0);
+            assert_eq!(io.resource_snapshot().queued_reads, 0);
             assert_eq!(io.take_reads(1, &mut reads), 0);
             assert_eq!(budget.device_in_use_bytes(device), 0);
             assert_eq!(budget.device_cached_bytes(device), 0);
@@ -1458,7 +1458,7 @@ mod tests {
             root,
             request,
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let actual = drive_scan(&scan, &driver, 2)?;
 
@@ -1541,7 +1541,7 @@ mod tests {
             root_a,
             ScanRequest::from(program_a),
             scheduler_a,
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let out_a = drive_scan(&scan_a, &read_at_driver, 2)?;
         assert_eq!(out_a, vals_a);
@@ -1624,7 +1624,7 @@ mod tests {
             root_b,
             ScanRequest::from(program_b),
             scheduler_b,
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let out_b = drive_scan(&scan_b, &seg_driver, 2)?;
         assert_eq!(out_b, vec![10, 20, 30, 40, 50, 60, 70, 80]);

@@ -2036,7 +2036,7 @@ pub enum PruneDecision {
 /// newer generation of the query.
 pub trait FileDiscovery: Send + Sync + fmt::Debug {
     /// Return an opened node in the directory's row domain. It must not ask
-    /// for discovery again. The caller retains the file grant across this step.
+    /// for discovery again. The caller retains the file permit across this step.
     fn open<'a>(
         &'a self,
         keep: Option<&'a dyn crate::format::FileMetadataSink>,

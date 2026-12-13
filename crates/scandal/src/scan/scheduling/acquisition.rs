@@ -2,16 +2,16 @@
 
 use vortex_array::expr::BoundExpression;
 
-use super::observe::{EvidenceEvent, Observer};
+use super::observe::{EvidenceEvent, EvidenceObserver};
 use super::{EvidenceAction, EvidencePlan, EvidenceSkip, IndexProbe};
 
 use crate::plan::EvidenceCost;
 use crate::scan::EvidencePolicy;
 use crate::scan::planner::EvidenceBinding;
-use crate::scan::scheduling::Opportunity;
+use crate::scan::scheduling::EvidenceCostInputs;
 
 pub(in crate::scan) struct BindingTrace<'a> {
-    pub observer: &'a Observer,
+    pub evidence_observer: &'a EvidenceObserver,
     pub conjunct: usize,
     pub generation: Option<u64>,
     pub field_path: bool,
@@ -27,16 +27,17 @@ impl EvidenceBinding {
         zones: Option<EvidenceCost>,
         lookup: Option<(EvidenceCost, IndexProbe)>,
         trace: Option<BindingTrace<'_>>,
-        opportunity: impl FnOnce(&BoundExpression, &crate::plan::ColMask) -> Opportunity,
+        evidence_cost_inputs: impl FnOnce(&BoundExpression, &crate::plan::ColMask) -> EvidenceCostInputs,
     ) -> EvidencePlan {
         let index = lookup.as_ref().map(|(cost, _)| *cost);
-        let offer = std::cell::LazyCell::new(|| opportunity(&self.predicate, &self.columns));
-        let price = || *offer;
+        let cost_inputs =
+            std::cell::LazyCell::new(|| evidence_cost_inputs(&self.predicate, &self.columns));
+        let get_cost_inputs = || *cost_inputs;
         let zones = zones.filter(|_| self.falsify.is_some() || self.satisfy.is_some());
-        let mut index_action = EvidenceAction::choose(index, price);
-        let mut zone_action = EvidenceAction::choose(zones, price);
+        let mut index_action = EvidenceAction::choose(index, get_cost_inputs);
+        let mut zone_action = EvidenceAction::choose(zones, get_cost_inputs);
         if let EvidenceAction::Defer { estimated_bytes } = zone_action
-            && offer.policy != EvidencePolicy::AlwaysWait
+            && cost_inputs.policy != EvidencePolicy::WaitForEvidence
         {
             match index_action {
                 EvidenceAction::Probe => {
@@ -56,29 +57,30 @@ impl EvidenceBinding {
         let cold = matches!(zones, Some(EvidenceCost::RequiresIo { .. }))
             || matches!(index, Some(EvidenceCost::RequiresIo { .. }));
         let id = trace.map_or(0, |trace| {
-            trace.observer.start(|id| EvidenceEvent::Planned {
+            trace.evidence_observer.start(|id| EvidenceEvent::Planned {
                 id,
                 conjunct: trace.conjunct,
                 generation: trace.generation,
                 field_path: trace.field_path,
                 policy: trace.policy,
-                price: (cold && trace.policy == EvidencePolicy::Adaptive).then(|| price().into()),
+                cost_snapshot: (cold && trace.policy == EvidencePolicy::Adaptive)
+                    .then(|| get_cost_inputs().into()),
                 index,
                 zones,
                 index_action,
                 zone_action,
             })
         });
-        let feedback = (matches!(zone_action, EvidenceAction::Defer { .. })
+        let deferred_cost_inputs = (matches!(zone_action, EvidenceAction::Defer { .. })
             || matches!(index_action, EvidenceAction::Defer { .. }))
-        .then(price);
+        .then(get_cost_inputs);
         if !zone_action.should_probe() {
             self.falsify = None;
             self.satisfy = None;
         }
         let mut plan = self.evaluate(index_action, lookup.map(|(_, probe)| probe));
         plan.decision_id = id;
-        plan.opportunity = feedback;
+        plan.evidence_cost_inputs = deferred_cost_inputs;
         if let EvidenceAction::Defer { estimated_bytes } = zone_action {
             plan.zone_bytes = Some(estimated_bytes);
         }
@@ -90,10 +92,10 @@ impl EvidenceBinding {
         zones: Option<EvidenceCost>,
         trace: Option<BindingTrace<'_>>,
         index_cost: impl FnOnce(&BoundExpression) -> Option<(EvidenceCost, IndexProbe)>,
-        opportunity: impl FnOnce() -> Opportunity,
+        evidence_cost_inputs: impl FnOnce() -> EvidenceCostInputs,
     ) -> Option<EvidencePlan> {
         let index = index_cost(&self.predicate);
-        let plan = self.plan_acquisition(zones, index, trace, |_, _| opportunity());
+        let plan = self.plan_acquisition(zones, index, trace, |_, _| evidence_cost_inputs());
         (plan.index.is_some() || plan.falsify.is_some() || plan.satisfy.is_some()).then_some(plan)
     }
 }
@@ -111,8 +113,8 @@ mod tests {
     use crate::compile::ScanProgram;
     use crate::plan::{EvidenceCost, col, lit, lt};
     use crate::scan::planner::EvidenceScope;
+    use crate::scan::scheduling::EvidenceCostInputs;
     use crate::scan::scheduling::IndexProbe;
-    use crate::scan::scheduling::Opportunity;
 
     #[test]
     fn declining_a_remote_probe_preserves_inline_zones_only() -> VortexResult<()> {
@@ -146,7 +148,7 @@ mod tests {
                         IndexProbe::Direct(Arc::new(Lookup), expr.clone()),
                     ))
                 },
-                || Opportunity::test(4096, remote),
+                || EvidenceCostInputs::test(4096, remote),
             )
         };
         let deferred = EvidenceCost::RequiresIo {
@@ -168,7 +170,7 @@ mod tests {
                 Some(deferred),
                 None,
                 |_| None,
-                || Opportunity::test(4096, false),
+                || EvidenceCostInputs::test(4096, false),
             )
             .unwrap();
         assert!(only_map.index.is_none());

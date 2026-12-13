@@ -30,7 +30,7 @@ use smallvec::SmallVec;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use super::driver::{PriorityOrder, Rank};
+use super::driver::{SubtreeRank, SubtreeRanking};
 use super::planner::traversal::SubtreeStep;
 use crate::plan::{ConjunctSatisfaction, Plan, RowSet, SeekGranularity, ZoneBounds, ZoneSource};
 use crate::sync::{WaitQueue, Waiter};
@@ -137,7 +137,7 @@ pub(crate) struct PendingSubtree {
     pub subtree_context: SubtreeContext,
     pub satisfaction_by_slot: SatisfactionBySlot,
     pub selection: Option<SubtreeSelection>,
-    pub cache: Option<super::compute::PendingResultCacheMeta>,
+    pub cache: Option<super::compute::ResultCacheCandidate>,
 }
 
 impl PendingSubtree {
@@ -260,7 +260,7 @@ impl Drop for DiscoveryGuard {
 #[derive(Debug)]
 pub(in crate::scan) struct QueuedSubtree {
     needs_file_permit: bool,
-    rank: Option<Rank>,
+    rank: Option<SubtreeRank>,
     pub(in crate::scan) subtree: PendingSubtree,
     step: SubtreeStep,
 }
@@ -329,7 +329,7 @@ impl Frontier {
     pub(super) fn for_output(
         output: &super::driver::OutputControl,
         sequential: bool,
-        file_limit: usize,
+        max_active_files_per_scan: usize,
     ) -> Self {
         let traversal_mode = if output.order_buffer().is_some() {
             TraversalMode::OrderedOutput
@@ -342,7 +342,7 @@ impl Frontier {
             traversal_mode,
             ..Self::default()
         };
-        frontier.set_max_active_files_per_scan(file_limit);
+        frontier.set_max_active_files_per_scan(max_active_files_per_scan);
         frontier
     }
 
@@ -367,7 +367,7 @@ impl Frontier {
         let _ = self.waiters.notify_all();
     }
 
-    pub(crate) fn publish(&self, subtree: PendingSubtree, order: Option<&PriorityOrder>) {
+    pub(crate) fn publish(&self, subtree: PendingSubtree, order: Option<&SubtreeRanking>) {
         let step = SubtreeStep::for_plan(
             &subtree.plan,
             !subtree.subtree_context.zone_rechecks.is_empty(),
@@ -384,7 +384,7 @@ impl Frontier {
         &self,
         subtree: PendingSubtree,
         step: SubtreeStep,
-        order: Option<&PriorityOrder>,
+        order: Option<&SubtreeRanking>,
     ) {
         // Score resident metadata before acquiring the lock. Preserve file permit
         // precedence even when the best file has no estimate.
@@ -418,7 +418,7 @@ impl Frontier {
                 state
                     .queued_subtrees
                     .iter()
-                    .take(PriorityOrder::WINDOW)
+                    .take(SubtreeRanking::WINDOW)
                     .take_while(|other| {
                         !other.needs_file_permit
                             && other
@@ -433,7 +433,7 @@ impl Frontier {
                         .queued_subtrees
                         .iter()
                         .rev()
-                        .take(PriorityOrder::WINDOW)
+                        .take(SubtreeRanking::WINDOW)
                         .take_while(|other| {
                             !other.subtree.admitted()
                                 && other
@@ -734,8 +734,8 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::{
-        DiscoveryResult, Frontier, PartitionRun, PendingSubtree, PriorityOrder, RowPlacement,
-        SubtreeContext, SubtreeSelection,
+        DiscoveryResult, Frontier, PartitionRun, PendingSubtree, RowPlacement, SubtreeContext,
+        SubtreeRanking, SubtreeSelection,
     };
     use crate::plan::{
         ConstantLeaf, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, RowSet, SeekGranularity,
@@ -791,7 +791,7 @@ mod tests {
     #[test]
     fn opened_files_compete_with_peers_after_required_work() -> VortexResult<()> {
         let dtype = DType::Primitive(PType::F64, Nullability::Nullable);
-        let order = PriorityOrder::descending(root().bind(&dtype)?);
+        let order = SubtreeRanking::descending(root().bind(&dtype)?);
         for cap in [usize::MAX, 5] {
             let frontier = Arc::new(Frontier::new());
             frontier.set_max_active_files_per_scan(cap);

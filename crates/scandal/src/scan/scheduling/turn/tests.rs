@@ -1,8 +1,8 @@
 use super::*;
 
-const RESOURCES: Resources = Resources {
-    share: 1 << 21,
-    headroom: 1 << 21,
+const CAPACITY: WorkerCapacity = WorkerCapacity {
+    fair_share_bytes: 1 << 21,
+    headroom_bytes: 1 << 21,
     file_slots: 4,
 };
 const QUERY: TraversalConstraints = TraversalConstraints {
@@ -12,9 +12,9 @@ const QUERY: TraversalConstraints = TraversalConstraints {
     ordered_reduction: false,
 };
 
-fn pending(bytes: usize) -> Pipeline {
-    Pipeline {
-        work: DequeSummary {
+fn pending(bytes: usize) -> PipelineOccupancy {
+    PipelineOccupancy {
+        tasks: DequeSummary {
             pending_count: 1,
             pending_bytes: bytes,
             ..Default::default()
@@ -25,31 +25,46 @@ fn pending(bytes: usize) -> Pipeline {
 
 #[test]
 fn first_ready_can_progress_under_memory_pressure_without_another_open() {
-    let mut scheduler = RunScheduler::default();
-    let opening = Pipeline {
-        opening: 1,
-        metadata: 1,
+    let mut scheduler = WorkerScheduler::default();
+    let pending_opens = PipelineOccupancy {
+        pending_opens: 1,
+        pending_metadata_opens: 1,
         ..pending(MIN_PENDING_BYTES)
     };
-    let turn = scheduler.begin(opening);
+    let turn = scheduler.begin(pending_opens);
     let choice = scheduler
         .choose(
             &turn,
-            opening,
+            pending_opens,
             QUERY,
-            Resources {
-                share: 0,
-                headroom: 0,
+            || WorkerCapacity {
+                fair_share_bytes: 0,
+                headroom_bytes: 0,
                 file_slots: 1,
             },
             || panic!("priced payload during footer"),
         )
         .unwrap();
-    assert!(!choice.allow_file);
+    assert_eq!(choice.file, Err(SchedulingStopReason::FileCapacity));
+    let limited = scheduler
+        .choose(
+            &turn,
+            pending_opens,
+            QUERY,
+            || WorkerCapacity {
+                fair_share_bytes: 0,
+                headroom_bytes: 0,
+                file_slots: 2,
+            },
+            || panic!("priced payload during footer"),
+        )
+        .unwrap();
+    assert_eq!(limited.file, Err(SchedulingStopReason::Memory));
+    assert_eq!(limited.purpose(ReadySubtree), Ok(FirstReady));
     assert_eq!(choice.purpose(ReadySubtree), Ok(FirstReady));
     scheduler.saw_payload = true;
     let choice = scheduler
-        .choose(&turn, pending(1 << 16), QUERY, RESOURCES, || false)
+        .choose(&turn, pending(1 << 16), QUERY, || CAPACITY, || false)
         .unwrap();
     assert_eq!(choice.purpose(Partition), Ok(Overlap));
 }
@@ -61,46 +76,46 @@ fn feedback_only_holds_work_it_can_eliminate() {
         (Feedback::Predicate, Ok(Overlap), Metadata),
         (
             Feedback::Revisit,
-            Err(AdmissionStop::AwaitFeedback),
+            Err(SchedulingStopReason::AwaitFeedback),
             Metadata,
         ),
     ] {
-        let mut scheduler = RunScheduler {
+        let mut scheduler = WorkerScheduler {
             saw_payload: true,
             ..Default::default()
         };
         for bytes in [(1 << 14) - 1, 1 << 14, 1 << 16] {
             let pipeline = pending(bytes);
             let turn = scheduler.begin(pipeline);
-            let admission = scheduler
+            let decision = scheduler
                 .choose(
                     &turn,
                     pipeline,
                     TraversalConstraints { feedback, ..QUERY },
-                    RESOURCES,
+                    || CAPACITY,
                     || false,
                 )
                 .unwrap();
             assert_eq!(
-                admission
+                decision
                     .admits(SubtreeStep::Rows)
-                    .and_then(|()| admission.purpose(Partition)),
+                    .and_then(|()| decision.purpose(Partition)),
                 partition
             );
             assert_eq!(
-                admission.admits(SubtreeStep::Recheck).is_ok(),
+                decision.admits(SubtreeStep::Recheck).is_ok(),
                 feedback == Feedback::None
             );
-            assert_eq!(admission.purpose(Discovery), Ok(discovery));
+            assert_eq!(decision.purpose(Discovery), Ok(discovery));
         }
     }
 }
 
 #[test]
 fn repolling_cannot_reset_fair_share() {
-    let mut scheduler = RunScheduler::default();
+    let mut scheduler = WorkerScheduler::default();
     let mut pipeline = pending(4096);
-    pipeline.work.pending_count = 2;
+    pipeline.tasks.pending_count = 2;
     for _ in 0..4 {
         let turn = scheduler.begin(pipeline);
         assert!(turn.local_share_used(100, 2, true));
@@ -110,60 +125,60 @@ fn repolling_cannot_reset_fair_share() {
 
 #[test]
 fn a_footer_claim_can_reorder_contributions_even_before_payload_admission() {
-    let mut scheduler = RunScheduler::default();
+    let mut scheduler = WorkerScheduler::default();
     let demand = TraversalConstraints {
         ordered_reduction: true,
         ..QUERY
     };
     for pipeline in [
         pending(4096),
-        Pipeline {
-            opening: 1,
-            metadata: 1,
+        PipelineOccupancy {
+            pending_opens: 1,
+            pending_metadata_opens: 1,
             ..pending(4096)
         },
     ] {
         let turn = scheduler.begin(pipeline);
         assert!(matches!(
-            scheduler.choose(&turn, pipeline, demand, RESOURCES, || false),
-            Err(AdmissionStop::ReductionOrder)
+            scheduler.choose(&turn, pipeline, demand, || CAPACITY, || false),
+            Err(SchedulingStopReason::ReductionOrder)
         ));
     }
 }
 
 #[test]
 fn pending_morsels_spend_the_task_window_while_opens_keep_their_own_allowance() {
-    let scheduler = RunScheduler {
+    let scheduler = WorkerScheduler {
         saw_payload: true,
         ..Default::default()
     };
     let mut pipeline = pending(2 * MIN_PENDING_BYTES);
-    pipeline.work.pending_count = 2;
-    pipeline.opening = 1;
-    pipeline.metadata = 1;
-    let full = Err(AdmissionStop::Window);
+    pipeline.tasks.pending_count = 2;
+    pipeline.pending_opens = 1;
+    pipeline.pending_metadata_opens = 1;
+    let full = Err(SchedulingStopReason::Window);
     assert_eq!(
         scheduler.payload_window(pipeline, false, || true),
         Ok(Overlap)
     );
-    pipeline.work.pending_count += 1;
+    pipeline.tasks.pending_count += 1;
     assert_eq!(scheduler.payload_window(pipeline, false, || true), full);
     assert_eq!(
         scheduler.payload_window(pipeline, true, || panic!("limited")),
         full
     );
 
-    pipeline.work.pending_count = MAX_PIPELINED_TASKS;
+    pipeline.tasks.pending_count = MAX_PIPELINED_TASKS;
     assert_eq!(
         scheduler.payload_window(pipeline, false, || false),
         Ok(Overlap)
     );
     // Replace the pending open with a private morsel continuation.
-    pipeline.opening = 0;
-    pipeline.metadata = 0;
+    pipeline.pending_opens = 0;
+    pipeline.pending_metadata_opens = 0;
     assert_eq!(scheduler.payload_window(pipeline, false, || false), full);
     // A completion changes readiness without retiring the task.
-    pipeline.work.pending_count -= 1;
-    pipeline.work.ready_count += 1;
+    pipeline.tasks.pending_count -= 1;
+    pipeline.tasks.ready_count += 1;
     assert_eq!(scheduler.payload_window(pipeline, false, || false), full);
 }

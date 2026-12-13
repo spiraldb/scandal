@@ -11,7 +11,7 @@ use vortex_session::VortexSession;
 use crate::ScanRequest;
 use crate::cache::ScanKvCache;
 use crate::host::HostScanTelemetry;
-use crate::io::{IoAdmission, IoIntent, IoRequest, IoScheduler};
+use crate::io::{IoIntent, IoRequest, IoResourceSnapshot, IoScheduler};
 use crate::kernel::LateMatCostGate;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::Emit;
@@ -39,12 +39,12 @@ use plan::ScanTraversal;
 pub(super) use shared_scan::{DeferredTurn, SharedScan};
 
 mod priority;
-pub use priority::PriorityOrder;
-pub(super) use priority::Rank;
+pub(super) use priority::SubtreeRank;
+pub use priority::SubtreeRanking;
 
 /// Output ordering contract for `Scan`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum OrderMode {
+pub enum ScanOrder {
     Unordered,
     WorkerOrdered,
     RowOrdered,
@@ -54,7 +54,7 @@ pub enum OrderMode {
     Reverse,
 }
 
-impl OrderMode {
+impl ScanOrder {
     fn requires_order_buffer(self) -> bool {
         matches!(self, Self::RowOrdered | Self::Reverse)
     }
@@ -158,18 +158,19 @@ impl OutputControl {
     }
 }
 
-/// Point-in-time admission diagnostics. Scan-local counts and shared scheduler
+/// Point-in-time resource diagnostics. Scan-local counts and shared scheduler
 /// counters have different scopes. Their byte totals can overlap and must not be summed.
 #[derive(Clone, Copy, Debug)]
-pub struct ScanAdmission {
-    /// File grants held through cache lookup, expansion and descendant work.
+pub struct ScanResourceSnapshot {
+    /// File permits held through cache lookup, expansion and descendant work.
+    /// Unlimited scans acquire no permits and report zero.
     pub active_file_count: usize,
     /// Peak simultaneous file permits, zero when the cap is disabled.
     pub peak_file_count: usize,
     /// Bytes behind the current prefix in this scan's order buffer.
     pub ordered_bytes: usize,
     /// Pending and submitted reads and retained buffers across this scheduler.
-    pub scheduler: IoAdmission,
+    pub scheduler: IoResourceSnapshot,
     /// Live permits and evictable cache charges in the shared segment budget.
     pub segment_bytes: Option<usize>,
     pub cached_bytes: Option<usize>,
@@ -219,7 +220,7 @@ impl Scan {
     pub fn open(
         plan: Arc<Plan>,
         request: ScanRequest,
-        order_mode: OrderMode,
+        order_mode: ScanOrder,
     ) -> VortexResult<Self> {
         Ok(Self::builder(plan, request, order_mode)?.start())
     }
@@ -229,7 +230,7 @@ impl Scan {
         plan: Arc<Plan>,
         request: ScanRequest,
         scheduler: Arc<IoScheduler>,
-        order_mode: OrderMode,
+        order_mode: ScanOrder,
     ) -> VortexResult<Self> {
         Ok(Self::builder_with_scheduler(plan, request, scheduler, order_mode)?.start())
     }
@@ -307,10 +308,10 @@ impl Scan {
         self.shared_scan.output.segments().is_some()
     }
 
-    /// Returns `true` when this scan runs with a TopK / priority ordering.
+    /// Returns `true` when the scan ranks subtrees before visiting them.
     #[must_use]
-    pub const fn has_priority_order(&self) -> bool {
-        self.traversal.priority_order.is_some()
+    pub const fn has_subtree_ranking(&self) -> bool {
+        self.traversal.subtree_ranking.is_some()
     }
 
     /// Return early batches promptly when a consumer can use them to
@@ -320,7 +321,7 @@ impl Scan {
         self.has_dynamic_filters()
             || self
                 .traversal
-                .priority_order
+                .subtree_ranking
                 .as_ref()
                 .is_some_and(|p| p.external_feedback)
     }
@@ -356,7 +357,7 @@ impl Scan {
     pub fn try_worker(&self, cap: usize) -> Option<ScanWorker> {
         Some(ScanWorker::bind(
             self.shared_scan.register(cap)?,
-            self.traversal.priority_order.clone(),
+            self.traversal.subtree_ranking.clone(),
             &self.traversal.root,
         ))
     }
@@ -437,10 +438,10 @@ impl Scan {
 
     /// Reads counters on demand without adding a clock or a metrics sink to the worker.
     #[must_use]
-    pub fn admission(&self) -> ScanAdmission {
+    pub fn resource_snapshot(&self) -> ScanResourceSnapshot {
         let (active_file_count, peak_file_count) = self.shared_scan.frontier.file_permit_counts();
         let budget = self.shared_scan.scheduler.budget();
-        ScanAdmission {
+        ScanResourceSnapshot {
             active_file_count,
             peak_file_count,
             ordered_bytes: self
@@ -454,7 +455,7 @@ impl Scan {
                         .segments()
                         .map_or(0, |s| s.buffered_bytes()),
                 ),
-            scheduler: self.shared_scan.scheduler.admission(),
+            scheduler: self.shared_scan.scheduler.resource_snapshot(),
             segment_bytes: budget.map(|b| b.in_use_bytes()),
             cached_bytes: budget.map(|b| b.cached_bytes()),
         }
@@ -487,9 +488,9 @@ impl Scan {
         &self.shared_scan.scheduler
     }
 
-    /// Returns the `OrderMode`.
+    /// Returns the `ScanOrder`.
     #[must_use]
-    pub fn order_mode(&self) -> OrderMode {
+    pub fn order_mode(&self) -> ScanOrder {
         self.traversal.order_mode
     }
 

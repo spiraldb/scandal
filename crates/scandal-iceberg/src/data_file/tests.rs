@@ -19,7 +19,7 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, MetadataRequest,
@@ -142,7 +142,7 @@ impl Store {
             plan,
             request,
             Arc::clone(&self.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let mut worker = scan.worker();
         let mut ctx = ExecutionCtx::new(ParquetSession::new());
@@ -532,7 +532,7 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
             plan,
             request,
             Arc::clone(&store.scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?;
         let mut worker = scan.worker();
         loop {
@@ -833,9 +833,9 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
         Arc::new(Plan::Lazy(Arc::new(table))),
         ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype)),
         Arc::clone(&store.scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
-    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
     .with_row_limit(1)
     .start();
     let mut worker = scan.worker();
@@ -849,7 +849,7 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
     }
     assert_eq!(rows, 1);
     assert!(store.gets(first) > 0);
-    assert_eq!(scan.admission().peak_file_count, 1);
+    assert_eq!(scan.resource_snapshot().peak_file_count, 1);
     Ok(())
 }
 

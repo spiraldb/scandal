@@ -32,11 +32,11 @@ use crate::plan::{
 };
 
 use super::{
-    AlwaysStorePolicy, CacheKey, CacheLookupCtx, CacheNamespace, CachePolicy, CacheStoreCandidate,
-    CacheWritePayload, CanonicalFingerprint, CostBenefitPolicy, KvCache, MemoryKvCache,
-    NullKvCache, PlanCacheIdentity, ReadOnlyPolicy, ScanKvCache, SecondHitPolicy, StoreDecision,
-    decode_aggregate_partials, decode_array, decode_row_set, encode_aggregate_partials,
-    encode_array, encode_row_set,
+    AlwaysStorePolicy, CacheKey, CacheLookupCandidate, CacheNamespace, CachePolicy,
+    CacheStoreCandidate, CacheWritePayload, CanonicalFingerprint, CostBenefitPolicy, KvCache,
+    MemoryKvCache, NullKvCache, PlanCacheIdentity, ReadOnlyPolicy, ScanKvCache, SecondHitPolicy,
+    StoreDecision, decode_aggregate_partials, decode_array, decode_row_set,
+    encode_aggregate_partials, encode_array, encode_row_set,
 };
 use crate::compile::ScanProgram;
 
@@ -487,19 +487,19 @@ fn policies_cost_benefit_second_hit_always_store_and_read_only() {
     let nvme_rtt = 50_000; // 50 us (< 1 ms default threshold)
 
     // Lookup boundaries: requires version token and >= 1ms RTT.
-    assert!(policy.should_lookup(&CacheLookupCtx {
+    assert!(policy.should_lookup(&CacheLookupCandidate {
         namespace: CacheNamespace::ScanResult,
         object_rtt_ns: s3_rtt,
         row_count: 100_000,
         has_version_token: true,
     }));
-    assert!(!policy.should_lookup(&CacheLookupCtx {
+    assert!(!policy.should_lookup(&CacheLookupCandidate {
         namespace: CacheNamespace::ScanResult,
         object_rtt_ns: nvme_rtt,
         row_count: 100_000,
         has_version_token: true,
     }));
-    assert!(!policy.should_lookup(&CacheLookupCtx {
+    assert!(!policy.should_lookup(&CacheLookupCandidate {
         namespace: CacheNamespace::Metadata,
         object_rtt_ns: s3_rtt,
         row_count: 100_000,
@@ -599,7 +599,7 @@ fn policies_cost_benefit_second_hit_always_store_and_read_only() {
 
     // ReadOnlyPolicy: allows lookup, never stores.
     let ro = ReadOnlyPolicy::new().with_min_rtt_ns(1_000_000);
-    assert!(ro.should_lookup(&CacheLookupCtx {
+    assert!(ro.should_lookup(&CacheLookupCandidate {
         namespace: CacheNamespace::Metadata,
         object_rtt_ns: s3_rtt,
         row_count: 10,

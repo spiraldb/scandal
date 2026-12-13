@@ -79,10 +79,10 @@ fn deferred_subtrees_use_child_local_extents_and_delete_positions() -> VortexRes
             let expected = values(&Scan::open(
                 stored.clone(),
                 request(&stored),
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?)?;
             let deferred = Plan::from_partition_source(Arc::new(Deferred::new(parts, files)));
-            let scan = Scan::open(deferred.clone(), request(&deferred), OrderMode::Unordered)?;
+            let scan = Scan::open(deferred.clone(), request(&deferred), ScanOrder::Unordered)?;
             assert_eq!(values(&scan)?, expected);
         }
     }
@@ -111,8 +111,8 @@ fn identical_scheduling_hints_can_hide_unknown_empty_and_productive_children() -
     }
 
     let plan = Arc::new(Plan::RowSequence(sequence));
-    assert!(Scan::open(plan.clone(), request(&plan), OrderMode::RowOrdered).is_err());
-    let scan = Scan::open(plan.clone(), request(&plan), OrderMode::Unordered)?;
+    assert!(Scan::open(plan.clone(), request(&plan), ScanOrder::RowOrdered).is_err());
+    let scan = Scan::open(plan.clone(), request(&plan), ScanOrder::Unordered)?;
     assert_eq!(values(&scan)?, [7, 7, 11, 11]);
     Ok(())
 }
@@ -136,12 +136,12 @@ fn deferred_positions_are_rejected_before_discovery() {
         let source = Arc::new(Deferred::new(vec![leaf(&[7]); count], true));
         let input = Plan::from_partition_source(source.clone());
         for mode in [
-            OrderMode::RowOrdered,
-            OrderMode::Reverse,
-            OrderMode::Unordered,
+            ScanOrder::RowOrdered,
+            ScanOrder::Reverse,
+            ScanOrder::Unordered,
         ] {
             let req = request(&input).with_requirements(LayoutRequirements {
-                row_address: matches!(mode, OrderMode::Unordered),
+                row_address: matches!(mode, ScanOrder::Unordered),
                 ..LayoutRequirements::default()
             });
             let Err(error) = Scan::open(input.clone(), req, mode) else {
@@ -170,12 +170,12 @@ fn limit_stops_virtual_directory_after_nested_lazy_discovery() -> VortexResult<(
         ..Deferred::new(vec![file], true)
     });
     let input = Plan::from_partition_source(source.clone());
-    let scan = Scan::builder(input.clone(), request(&input), OrderMode::WorkerOrdered)?
+    let scan = Scan::builder(input.clone(), request(&input), ScanOrder::WorkerOrdered)?
         .with_row_limit(2)
-        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+        .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
         .start();
     assert_eq!(values(&scan)?, [4, 5]);
-    assert_eq!(scan.admission().active_file_count, 0);
+    assert_eq!(scan.resource_snapshot().active_file_count, 0);
     Ok(())
 }
 
@@ -193,7 +193,7 @@ fn count_cannot_skip_an_unplaced_dictionary_codes_domain() {
     let scan = Scan::open(
         input,
         ScanRequest::from(Arc::new(count)),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )
     .expect("valid scan");
     let Err(error) = collect_all_batches(&scan) else {
@@ -214,7 +214,7 @@ fn dictionary_projection_requires_a_placed_values_domain() {
         ShareId(2),
     ));
     let scan =
-        Scan::open(input.clone(), request(&input), OrderMode::Unordered).expect("valid scan");
+        Scan::open(input.clone(), request(&input), ScanOrder::Unordered).expect("valid scan");
     let Err(error) = collect_all_batches(&scan) else {
         panic!("dictionary projection accepted an unplaced values mask")
     };
@@ -278,7 +278,7 @@ impl PartitionSource for EmptyManifest {
 fn synchronous_pruning_yields_and_observes_cancellation() -> VortexResult<()> {
     let manifest = Arc::new(EmptyManifest(AtomicUsize::new(0)));
     let input = Plan::from_partition_source(manifest.clone());
-    let scan = Scan::builder(input.clone(), request(&input), OrderMode::Unordered)?.start();
+    let scan = Scan::builder(input.clone(), request(&input), ScanOrder::Unordered)?.start();
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     assert!(matches!(
@@ -336,7 +336,7 @@ impl PartitionRowIndex for EmptySeams {
 
 #[test]
 fn empty_seams_share_no_opening_rights_with_the_pioneer() -> VortexResult<()> {
-    for (mode, live) in [(OrderMode::RowOrdered, 512), (OrderMode::Reverse, 0)] {
+    for (mode, live) in [(ScanOrder::RowOrdered, 512), (ScanOrder::Reverse, 0)] {
         let source = Arc::new(EmptySeams {
             data: leaf(&[7]),
             live,
@@ -345,16 +345,16 @@ fn empty_seams_share_no_opening_rights_with_the_pioneer() -> VortexResult<()> {
         let input = Plan::from_partition_source(source.clone());
         let scan = Scan::builder(input.clone(), request(&input), mode)?
             .with_row_limit(1)
-            .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+            .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
             .start();
         let mut worker = scan.worker();
         assert!(matches!(worker.step()?, WorkerProgress::Yield));
         assert_eq!(source.materialized.load(Ordering::Relaxed), 0);
-        assert_eq!(scan.admission().active_file_count, 0);
+        assert_eq!(scan.resource_snapshot().active_file_count, 0);
         drop(worker);
         assert_eq!(values(&scan)?, [7]);
         assert_eq!(source.materialized.load(Ordering::Relaxed), 1);
-        assert_eq!(scan.admission().active_file_count, 0);
+        assert_eq!(scan.resource_snapshot().active_file_count, 0);
     }
     Ok(())
 }
@@ -404,8 +404,8 @@ fn split_preserves_row_addresses_across_omitted_children() -> VortexResult<()> {
     assert_eq!(split.estimated_live_rows, 2);
     let request = ScanRequest::from(Arc::new(program));
     for (order, expected) in [
-        (OrderMode::RowOrdered, [0, 8]),
-        (OrderMode::Reverse, [8, 0]),
+        (ScanOrder::RowOrdered, [0, 8]),
+        (ScanOrder::Reverse, [8, 0]),
     ] {
         let scan = Scan::open(Arc::clone(&split.plan), request.clone(), order)?;
         let (batches, _) = collect_all_batches(&scan)?;

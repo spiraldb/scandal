@@ -85,7 +85,7 @@ fn view_projection_requests_nested_sizes_then_the_selected_element_union() -> Vo
         plan,
         ScanRequest::from(Arc::new(query)),
         Arc::clone(&io),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .start();
     let mut worker = scan.worker();
@@ -172,7 +172,7 @@ fn invalid_mappings_fail_before_projecting_selected_positions() {
             validity: None,
         });
         let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
-        collect_all_batches(&Scan::open(plan, request, OrderMode::RowOrdered).expect("valid scan"))
+        collect_all_batches(&Scan::open(plan, request, ScanOrder::RowOrdered).expect("valid scan"))
     };
     for mapping in [
         ListMapping::Offsets(leaf(vec![-1, 1])),

@@ -25,7 +25,7 @@ use scandal::format::LayoutDemand;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
-    EvidencePolicy, OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep,
+    EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorker, WorkerStep,
 };
 use scandal::plan::{
     BoundExpression, EvalCx, EvidenceCost, FieldId, FieldMask, FieldTable, IndexEvidence, IoCx,
@@ -240,7 +240,7 @@ fn with_fallback(first: Arc<Plan>, manifest: bool) -> Arc<Plan> {
 
 #[derive(Clone, Copy, Debug)]
 enum Region {
-    Scout,
+    Subtree,
     SelectedMorsel,
 }
 
@@ -270,7 +270,7 @@ fn trial(
         }))),
     });
     let first = match region {
-        Region::Scout => first,
+        Region::Subtree => first,
         Region::SelectedMorsel => Arc::new(Plan::Deleted {
             data: first,
             deletes: Arc::new(ResolvedDeleteSource::new(RowSet::empty())),
@@ -279,7 +279,7 @@ fn trial(
     let plan = with_fallback(first, manifest);
     let filter = gt(root(), lit(0_u64)).bind(&ID)?;
     let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&ID));
-    let scan = Scan::builder_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)?
+    let scan = Scan::builder_with_scheduler(plan, request, Arc::clone(&io), ScanOrder::RowOrdered)?
         .with_options(ScanOptions::new().with_evidence_policy(policy))
         .with_row_limit(1)
         .start();
@@ -293,7 +293,7 @@ fn trial(
     let expected = [u64::from(value), 1].into_iter().find(|&id| id > 0);
     assert_eq!(ids, expected.into_iter().collect::<Vec<_>>());
 
-    let direct = matches!(policy, EvidencePolicy::AlwaysRead);
+    let direct = matches!(policy, EvidencePolicy::SkipOptionalEvidence);
     let overlap = late && matches!(policy, EvidencePolicy::Adaptive);
     let calls = decodes.load(Ordering::Relaxed);
     let name = match host {
@@ -322,7 +322,7 @@ fn trial(
         1 + usize::from(value > 0 && !direct && !overlap)
     );
     assert_eq!(calls > 0, value > 0 || direct);
-    let io = scan.admission().scheduler;
+    let io = scan.resource_snapshot().scheduler;
     assert_eq!(io.retained_bytes, 0, "no page retained beyond its region");
     assert_eq!(
         (io.queued_reads, io.submitted_reads, io.submitted_bytes),
@@ -336,13 +336,13 @@ fn optional_evidence_at_the_payload_dispatch_boundary() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
         for manifest in [false, true] {
             for policy in [
-                EvidencePolicy::AlwaysWait,
-                EvidencePolicy::AlwaysRead,
+                EvidencePolicy::WaitForEvidence,
+                EvidencePolicy::SkipOptionalEvidence,
                 EvidencePolicy::Adaptive,
             ] {
                 for value in [0, 2] {
                     for late in [false, true] {
-                        for region in [Region::Scout, Region::SelectedMorsel] {
+                        for region in [Region::Subtree, Region::SelectedMorsel] {
                             trial(host, region, manifest, policy, value, late, false)?;
                             if late && policy == EvidencePolicy::Adaptive {
                                 trial(host, region, manifest, policy, value, late, true)?;
@@ -436,7 +436,7 @@ fn negative_probe_races_only_one_resident_filter_read() -> VortexResult<()> {
                     plan,
                     request,
                     Arc::clone(&io),
-                    OrderMode::RowOrdered,
+                    ScanOrder::RowOrdered,
                 )?
                 .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive))
                 .start();
@@ -445,7 +445,7 @@ fn negative_probe_races_only_one_resident_filter_read() -> VortexResult<()> {
                 assert!(trace.batches.is_empty());
                 assert_eq!((trace.probes, trace.pages), (1, usize::from(late)));
                 assert_eq!(decodes.load(Ordering::Relaxed), 0);
-                assert_eq!(scan.admission().scheduler.retained_bytes, 0);
+                assert_eq!(scan.resource_snapshot().scheduler.retained_bytes, 0);
             }
         }
     }
@@ -467,7 +467,7 @@ fn a_resident_key_never_waits_for_an_optional_remote_index() -> VortexResult<()>
             plan,
             ScanRequest::new(Some(filter.clone()), scandal::plan::Emit::project_all(&ID)),
             Arc::clone(&io),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?;
         let trace = run_trace(
             host,

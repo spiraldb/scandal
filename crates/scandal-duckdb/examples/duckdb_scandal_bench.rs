@@ -19,7 +19,7 @@ use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::CoalesceConfig;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     ColMask, CompareOperator, FieldId, FloatOrder, IoCx, ScalarCompareMode, bound,
 };
@@ -406,7 +406,7 @@ fn run_direct_scandal_vs_duckdb(
             Arc::clone(&li_plan),
             request_range.clone(),
             Arc::clone(&sched),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
         .with_session(session.clone())
         .start();
@@ -463,7 +463,7 @@ fn run_direct_scandal_vs_duckdb(
             Arc::clone(&li_plan),
             request_wide.clone(),
             Arc::clone(&sched),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
         .with_session(session.clone())
         .start();

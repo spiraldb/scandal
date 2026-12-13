@@ -35,7 +35,7 @@ use crate::io::types::{ByteRead, IoLimits, PhysicalRead, PhysicalReadId, ReadRes
 use crate::kernel::ObjectLatencyProfile;
 use crate::sync::{WaitQueue, Waiter};
 
-pub use self::admission::IoAdmission;
+pub use self::admission::IoResourceSnapshot;
 use self::demand::{Demand, EntryState};
 pub use self::reservation::ReadExpansion;
 use self::reservation::{ReadReservation, ReadSlots};

@@ -63,16 +63,16 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
         file.clone(),
         request(&file),
         scheduler.clone(),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
-    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
     .start();
     let mut owner = scan.worker();
     let mut peer = scan.worker();
     assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(2, &mut reads), 1);
-    assert_eq!(scan.admission().active_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_count, 1);
     let WorkerProgress::Blocked(wait) = peer.step()? else {
         panic!("pending selected discovery can still publish work");
     };
@@ -80,7 +80,7 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
     drop(owner);
     assert!(wait.has_advanced());
     assert!(matches!(peer.step()?, WorkerProgress::Blocked(_)));
-    assert_eq!(scan.admission().active_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_count, 1);
     scheduler.complete(
         reads[0].id,
         Ok(ReadResult::new(
@@ -104,7 +104,7 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
             WorkerProgress::Blocked(_) => panic!("only read already completed"),
             WorkerProgress::Done => {
                 assert_eq!(actual, [20]);
-                let drained = scan.admission();
+                let drained = scan.resource_snapshot();
                 assert_eq!(drained.active_file_count, 0);
                 assert_eq!(drained.peak_file_count, 1);
                 assert_eq!(drained.scheduler.submitted_bytes, 0);
@@ -179,7 +179,7 @@ fn selected_descriptor(decision: PruneDecision, rows: usize) -> VortexResult<Vec
     values(&Scan::open(
         input.clone(),
         request(&input),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?)
 }
 
@@ -248,8 +248,8 @@ fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<(
             data: leaf(&[7]),
             wrong_lookup: false,
         }));
-        let mut builder = Scan::builder(input.clone(), request(&input), OrderMode::RowOrdered)?
-            .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1));
+        let mut builder = Scan::builder(input.clone(), request(&input), ScanOrder::RowOrdered)?
+            .with_options(ScanOptions::new().with_max_active_files_per_scan(1));
         if let Some(n) = limit {
             builder = builder.with_row_limit(n);
         }
@@ -287,7 +287,7 @@ fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<(
 
 #[test]
 fn sparse_seeks_must_prove_containment_before_retiring_gaps() {
-    for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
+    for order in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
         let input = Arc::new(Plan::Deleted {
             data: Plan::from_partition_source(Arc::new(InvalidTail {
                 data: leaf(&[7]),

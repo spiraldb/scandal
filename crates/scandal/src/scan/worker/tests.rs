@@ -49,7 +49,7 @@ use crate::plan::{
     UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic,
     eq, get_item, gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
-use crate::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, WorkerProgress, WorkerStep};
+use crate::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, WorkerProgress, WorkerStep};
 
 #[derive(Debug)]
 struct CountingLeaf {
@@ -231,7 +231,7 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
         Arc::clone(&concat),
         request,
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let got = drain_scan_i64(&scan, &sched)?;
     assert_eq!(got, vec![1, 11, 21, 31, 41, 51, 61, 71]);
@@ -255,7 +255,7 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
         Arc::clone(&concat),
         ScanRequest::from(program_none),
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     assert!(drain_scan_i64(&scan_none, &sched)?.is_empty());
     assert!(val_decodes.load(Ordering::Relaxed) >= 1);
@@ -287,7 +287,7 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
         concat,
         ScanRequest::from(program_dyn),
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let mut worker = scan_dyn.worker();
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
@@ -396,7 +396,7 @@ fn column_indexed_dict_on_s3_respects_roi_gate_floor() -> VortexResult<()> {
     let pred = eq(col("shipmode"), lit("AIR")).bind(&st_dt)?;
     let request =
         ScanRequest::project_columns(&st_dt, Some(pred), ColMask::from_indices(vec![FieldId(1)]))?;
-    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), OrderMode::RowOrdered)?;
+    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let got = drain_scan_i64(&scan, &sched)?;
     assert_eq!(got, vec![70, 420]);
     assert_eq!(
@@ -503,7 +503,7 @@ fn ephemeral_lazy_dicts_with_colliding_share_id_never_aba_and_bound_cache_size()
     let pred = eq(col("shipmode"), lit("AIR")).bind(&st_dt)?;
     let request =
         ScanRequest::project_columns(&st_dt, Some(pred), ColMask::from_indices(vec![FieldId(1)]))?;
-    let scan = Scan::open_with_scheduler(root, request, sched, OrderMode::RowOrdered)?;
+    let scan = Scan::open_with_scheduler(root, request, sched, ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let mut got = Vec::new();
@@ -636,7 +636,7 @@ fn idle_worker_waits_for_metadata_open_or_cancellation() -> VortexResult<()> {
         Arc::clone(&root),
         ScanRequest::from(Arc::clone(&program)),
         Arc::clone(&sched),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
 
     let mut w0 = scan.worker();
@@ -645,8 +645,8 @@ fn idle_worker_waits_for_metadata_open_or_cancellation() -> VortexResult<()> {
     // Worker 0 claims the pending subtree and blocks on I/O.
     assert!(matches!(w0.step()?, WorkerProgress::Blocked(_)));
 
-    // Worker 1 sees an empty frontier with active_scouts == 1 and MUST block on Frontier's
-    // Waiter (zero CPU spin) instead of returning WorkerProgress::Yield!
+    // The frontier is empty while worker 0 owns the subtree. Worker 1
+    // must block on the frontier waiter until more work becomes available.
     let frontier_waiter = match w1.step()? {
         WorkerProgress::Blocked(w) => w,
         other => panic!("expected idle worker to block on frontier waiter, got {other:?}"),
@@ -679,7 +679,7 @@ fn idle_worker_waits_for_metadata_open_or_cancellation() -> VortexResult<()> {
         root,
         ScanRequest::from(program),
         Arc::clone(&sched),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let mut a = scan2.worker();
     let mut b = scan2.worker();
@@ -787,7 +787,7 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
     let root = Plan::from_partitions(st_dt.clone(), children);
     let request =
         ScanRequest::project_columns(&st_dt, None, ColMask::from_indices(vec![FieldId(0)]))?;
-    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), OrderMode::Unordered)?;
+    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     let mut physical_reads = 0usize;
     let mut batches = 0usize;
@@ -921,7 +921,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
     let pred = and(eq(col("a"), lit(1_i64)), eq(col("b"), lit(999_i64))).bind(&st_dt)?;
     let request =
         ScanRequest::project_columns(&st_dt, Some(pred), ColMask::from_indices(vec![FieldId(2)]))?;
-    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), OrderMode::Unordered)?;
+    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     let mut physical_reads = 0usize;
     let mut rtt_waves = 0usize;
@@ -1095,7 +1095,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
     let root = Plan::from_partitions(st_dt.clone(), vec![file0, file1]);
     let request =
         ScanRequest::project_columns(&st_dt, None, ColMask::from_indices(vec![FieldId(0)]))?;
-    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), OrderMode::Unordered)?;
+    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
 
     // 1. First poll blocks on File 0's footer read.
@@ -1280,7 +1280,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     let pred = eq(col("k"), lit(1_i64)).bind(&st_dt)?;
     let request =
         ScanRequest::project_columns(&st_dt, Some(pred), ColMask::from_indices(vec![FieldId(1)]))?;
-    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), OrderMode::Unordered)?;
+    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
 
     // 1. Poll submits BOTH Chunk 0's and Chunk 1's filter reads concurrently.
@@ -1507,7 +1507,7 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
     let root = Plan::from_partitions(st_dt.clone(), children);
     let request =
         ScanRequest::project_columns(&st_dt, None, ColMask::from_indices(vec![FieldId(0)]))?;
-    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), OrderMode::Unordered)?;
+    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
 
     // Worker 0 stages all eight unclaimed chunks in one coalesced read.
     let mut w0 = scan.worker();
@@ -1811,7 +1811,7 @@ fn deep_list_field_mask_prunes_unreferenced_nested_elements_zero_io() -> VortexR
 
     let request = ScanRequest::new(None, crate::plan::Emit::Project(proj_expr));
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let scan = Scan::open_with_scheduler(root, request, sched, OrderMode::RowOrdered)?;
+    let scan = Scan::open_with_scheduler(root, request, sched, ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let mut batches = Vec::new();
@@ -2002,7 +2002,7 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
         root_plan,
         ScanRequest::from(program),
         sched,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_session(session.clone())
     .start();
@@ -2092,7 +2092,7 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
     let null_scan = Scan::builder(
         nullable_plan,
         ScanRequest::from(null_program),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_session(session)
     .start();
@@ -2331,7 +2331,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
         root_plan,
         ScanRequest::from(program),
         sched,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let mut worker = scan.worker();
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
@@ -2528,7 +2528,7 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
     )?;
 
     let scan =
-        Scan::open_with_scheduler(root_plan, request, Arc::clone(&sched), OrderMode::Unordered)?;
+        Scan::open_with_scheduler(root_plan, request, Arc::clone(&sched), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     let mut first_wave = true;
     loop {
@@ -2641,7 +2641,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         plan_exact,
         ScanRequest::from(program_exact),
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     assert_eq!(drain_scan_i64(&scan_exact, &sched)?.len(), 80);
     assert_eq!(k_decodes_exact.load(Ordering::Relaxed), 20);
@@ -2662,7 +2662,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         plan_a,
         ScanRequest::from(program_a),
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     assert_eq!(drain_scan_i64(&scan_a, &sched)?.len(), 80);
     assert_eq!(
@@ -2699,7 +2699,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         plan_b,
         ScanRequest::from(program_b),
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let rows_b = drain_scan_i64(&scan_b, &sched)?;
     assert_eq!(
@@ -2735,7 +2735,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         plan_c,
         ScanRequest::from(program_c),
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let mut w_c = scan_c.worker();
     let mut batches_before = 0usize;
@@ -2827,7 +2827,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         dict_concat,
         ScanRequest::from(lazy_program),
         Arc::clone(&sched),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let mut w0 = lazy_scan.worker();
     // w0 evaluates Morsel 0 at dyn_gen == 0 (`None -> AllTrue` cached in `dict_filter_cache` under gen=0):
@@ -3133,7 +3133,7 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
     let spec = UnnestSpec::new(list_path, proj).with_element_filter(elem_filter);
     let request = ScanRequest::new(None, Emit::unnest(spec));
 
-    let scan = Scan::open(root_plan, request, OrderMode::RowOrdered)?;
+    let scan = Scan::open(root_plan, request, ScanOrder::RowOrdered)?;
     let (batches, stats) = collect_all_batches(&scan)?;
 
     // 1. Dead element zones 0 and 3 pruned before element data I/O.
@@ -3265,7 +3265,7 @@ fn unnest_null_handling_modes_with_nonnullable_struct_subfields() -> VortexResul
             spec = spec.with_element_filter(ef);
         }
         let request = ScanRequest::new(None, Emit::unnest(spec));
-        let scan = Scan::open(plan, request, OrderMode::RowOrdered)?;
+        let scan = Scan::open(plan, request, ScanOrder::RowOrdered)?;
         let (batches, _) = collect_all_batches(&scan)?;
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mut rows = Vec::new();
@@ -3401,7 +3401,7 @@ fn unnest_zero_column_count_star_reads_only_offsets_and_validity() -> VortexResu
         .with_null_handling(UnnestNullHandling::PreserveNulls);
     let request = ScanRequest::new(None, Emit::unnest(spec));
 
-    let scan = Scan::open(root_plan, request, OrderMode::Unordered)?;
+    let scan = Scan::open(root_plan, request, ScanOrder::Unordered)?;
     let (batches, _) = collect_all_batches(&scan)?;
     let total_rows: usize = batches.iter().map(ArrayRef::len).sum();
     assert_eq!(total_rows, 4);
@@ -3503,7 +3503,7 @@ fn unnest_nested_list_path_and_nullable_ancestor_struct() -> VortexResult<()> {
     let (drop_batches, _) = collect_all_batches(&Scan::open(
         make_plan(),
         ScanRequest::from(program_drop),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let drop_st = drop_batches[0].clone().execute::<StructArray>(&mut ctx)?;
@@ -3546,7 +3546,7 @@ fn unnest_nested_list_path_and_nullable_ancestor_struct() -> VortexResult<()> {
     let (pres_batches, _) = collect_all_batches(&Scan::open(
         make_plan(),
         ScanRequest::from(program_pres),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     let pres_st = pres_batches[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(pres_st.len(), 4);
@@ -3629,7 +3629,7 @@ fn unnest_leaf_fallback_supports_overlapping_out_of_order_listview_and_fixed_siz
         .with_element_filter(elem_filter);
     let request = ScanRequest::new(None, Emit::unnest(spec));
 
-    let (batches, _) = collect_all_batches(&Scan::open(lv_plan, request, OrderMode::RowOrdered)?)?;
+    let (batches, _) = collect_all_batches(&Scan::open(lv_plan, request, ScanOrder::RowOrdered)?)?;
     assert_eq!(batches.len(), 1);
     let out_st = batches[0]
         .as_opt::<vortex_array::arrays::Struct>()
@@ -3692,7 +3692,7 @@ fn unnest_leaf_fallback_supports_overlapping_out_of_order_listview_and_fixed_siz
     let (fsl_batches, _) = collect_all_batches(&Scan::open(
         fsl_plan,
         ScanRequest::from(fsl_program),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     let fsl_st = fsl_batches[0]
         .as_opt::<vortex_array::arrays::Struct>()
@@ -3795,7 +3795,7 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     let (full_batches, _) = collect_all_batches(&Scan::open(
         build_concat(),
         ScanRequest::from(Arc::clone(&program)),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     assert_eq!(full_batches.len(), 1);
     let st = full_batches[0]
@@ -3809,7 +3809,7 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
 
     // 2. `with_row_limit(3)`: early parent rows `0..4` have empty lists (`0` output rows), so
     //    parent-row speculative cutoff MUST NOT prune Morsel 2 (`delivery_row_start == 4 >= 3`)!
-    for mode in [OrderMode::RowOrdered, OrderMode::Unordered] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::Unordered] {
         let limited_scan = Scan::builder(
             build_concat(),
             ScanRequest::from(Arc::clone(&program)),
@@ -3837,7 +3837,7 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     let chunked_scan = Scan::builder(
         build_concat(),
         ScanRequest::from(Arc::clone(&program)),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_chunking(Chunking::Aligned { max_rows: 4 })
     .start();
@@ -3871,7 +3871,7 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     let lim_chunked_scan = Scan::builder(
         build_concat(),
         ScanRequest::from(program),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_row_limit(6)
     .with_chunking(Chunking::Aligned { max_rows: 4 })
@@ -4071,7 +4071,7 @@ fn unnest_regression_tests_for_nested_merge_run_end_elements_and_deleted_wrapper
         Emit::unnest(UnnestSpec::new(list_path, proj).with_element_filter(elem_filter)),
     );
     let (batches, _) =
-        collect_all_batches(&Scan::open(root_plan, request, OrderMode::RowOrdered)?)?;
+        collect_all_batches(&Scan::open(root_plan, request, ScanOrder::RowOrdered)?)?;
     assert_eq!(x_decodes.load(Ordering::Relaxed), 1);
     assert_eq!(y_decodes.load(Ordering::Relaxed), 1);
     assert_eq!(y_rows.load(Ordering::Relaxed), 2);
@@ -4159,7 +4159,7 @@ fn unnest_regression_tests_for_nested_merge_run_end_elements_and_deleted_wrapper
     let (re_batches, _) = collect_all_batches(&Scan::open(
         re_root_plan,
         ScanRequest::from(re_program),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     let re_raw_st = re_batches[0]
         .as_opt::<vortex_array::arrays::Struct>()
@@ -4345,7 +4345,7 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
     let scan = Scan::builder(
         concat_plan,
         ScanRequest::from(program),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_session(session.clone())
     .start();
@@ -4456,7 +4456,7 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
     let (eq_batches, _) = collect_all_batches(&Scan::open(
         build_nullable_ancestor_plan(),
         ScanRequest::from(program_eq),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     assert_eq!(eq_batches.len(), 1);
     let eq_st = eq_batches[0].clone().execute::<StructArray>(&mut ctx)?;
@@ -4480,7 +4480,7 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
     let (null_batches, _) = collect_all_batches(&Scan::open(
         build_nullable_ancestor_plan(),
         ScanRequest::from(program_null),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     assert_eq!(null_batches.len(), 1);
     let null_st = null_batches[0].clone().execute::<StructArray>(&mut ctx)?;
@@ -4515,7 +4515,7 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
     let scan_len_null = Scan::builder(
         build_nullable_ancestor_plan(),
         ScanRequest::from(program_len_null),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_session(session)
     .start();
@@ -4634,7 +4634,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
     let (batches_a, stats_a) = collect_all_batches(&Scan::open(
         plan_a,
         ScanRequest::from(program_a),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     assert_eq!(stats_a.zones_pruned_static, 2);
     assert_eq!(b_decodes_a.load(Ordering::Relaxed), 1);
@@ -4667,7 +4667,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
     let (batches_b, stats_b) = collect_all_batches(&Scan::open(
         plan_b,
         ScanRequest::from(program_b),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     assert_eq!(stats_b.zones_pruned_static, 2);
     let out_b = batches_b[0].clone().execute::<StructArray>(&mut ctx)?;
@@ -4696,7 +4696,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
     let (batches_c, stats_c) = collect_all_batches(&Scan::open(
         plan_c,
         ScanRequest::from(program_c),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     assert_eq!(stats_c.zones_pruned_static, 0);
     let out_c = batches_c[0].clone().execute::<StructArray>(&mut ctx)?;
@@ -4791,9 +4791,9 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         let scan = Scan::builder(
             root_plan,
             ScanRequest::from(program_d),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
-        .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::AlwaysWait))
+        .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::WaitForEvidence))
         .start();
         let (batches_d, _) = collect_all_batches(&scan)?;
         assert_eq!(
@@ -4932,7 +4932,7 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
     let (gb_batches, _) = collect_all_batches(&Scan::open(
         gb_plan,
         ScanRequest::from(program_gb),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     assert_eq!(
         b_dec.load(Ordering::Relaxed),
@@ -4985,7 +4985,7 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
     let (gb_null_batches, _) = collect_all_batches(&Scan::open(
         gb_null_plan,
         ScanRequest::from(program_gb_null),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     assert_eq!(b_null_dec.load(Ordering::Relaxed), 1);
     let mut groups: Vec<(Option<i64>, u64)> = Vec::new();
@@ -5061,7 +5061,7 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
     let (dist_batches, _) = collect_all_batches(&Scan::open(
         dist_plan,
         ScanRequest::from(program_dist),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?)?;
     assert_eq!(c_reads.load(Ordering::Relaxed), 0);
     assert_eq!(c_decodes.load(Ordering::Relaxed), 0);
@@ -5080,7 +5080,7 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
     let (dist_null_batches, _) = collect_all_batches(&Scan::open(
         dist_null_plan,
         ScanRequest::from(program_dist_null),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?)?;
     assert_eq!(c_null_reads.load(Ordering::Relaxed), 1);
     assert_eq!(c_null_decodes.load(Ordering::Relaxed), 1);
@@ -5201,7 +5201,7 @@ fn reverse_row_idx_preserves_physical_positions_across_uneven_files() -> VortexR
         Some(eq(col("x"), lit(1_i64)).bind(&dtype)?),
         Emit::Project(test_row_idx_expr().bind(&dtype)?),
     );
-    let scan = Scan::builder(files, request, OrderMode::Reverse)?
+    let scan = Scan::builder(files, request, ScanOrder::Reverse)?
         .with_row_idx_offset(1000)
         .start();
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
@@ -5249,7 +5249,7 @@ fn row_limit_applies_to_ordered_projections_but_not_reductions() -> VortexResult
     let scan_gb = Scan::builder(
         Arc::clone(&plan),
         ScanRequest::from(Arc::new(grouped)),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_row_limit(2)
     .start();
@@ -5260,8 +5260,8 @@ fn row_limit_applies_to_ordered_projections_but_not_reductions() -> VortexResult
     let request = ScanRequest::from(Arc::new(projected));
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     for (order, expected) in [
-        (OrderMode::RowOrdered, [1, 2]),
-        (OrderMode::Reverse, [4, 3]),
+        (ScanOrder::RowOrdered, [1, 2]),
+        (ScanOrder::Reverse, [4, 3]),
     ] {
         let scan = Scan::builder(Arc::clone(&plan), request.clone(), order)?
             .with_row_limit(2)
@@ -5317,7 +5317,7 @@ fn wave1_filter_step_honors_root_field_table_validity_for_eq_and_is_null() -> Vo
     let (eq_batches, _) = collect_all_batches(&Scan::open(
         make_plan(),
         ScanRequest::from(program_eq),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     let mut eq_ys = Vec::new();
     for b in eq_batches {
@@ -5338,7 +5338,7 @@ fn wave1_filter_step_honors_root_field_table_validity_for_eq_and_is_null() -> Vo
     let (null_batches, _) = collect_all_batches(&Scan::open(
         make_plan(),
         ScanRequest::from(program_null),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?)?;
     let mut null_rids = Vec::new();
     for b in null_batches {
@@ -5398,7 +5398,7 @@ fn cached_filter_conjuncts_preserve_root_validity() -> VortexResult<()> {
         let scan = Scan::open(
             plan,
             ScanRequest::from(Arc::new(program)),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let mut rows = Vec::new();
         for batch in collect_all_batches(&scan)?.0 {
@@ -5438,7 +5438,7 @@ fn empty_root_selection_in_filter_still_evaluates_on_a_struct() -> VortexResult<
         Some(filter),
         crate::plan::Emit::Project(empty.bind(plan.dtype())?),
     );
-    let scan = Scan::open(plan, request, OrderMode::RowOrdered)?;
+    let scan = Scan::open(plan, request, ScanOrder::RowOrdered)?;
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     let (mut batches, _) = collect_all_batches(&scan)?;
     assert_eq!(batches.len(), 1);
@@ -5463,7 +5463,7 @@ fn empty_projection_keeps_root_validity_across_physical_layouts() -> VortexResul
     ] {
         for filter in [Some(eq(lit(1_i32), lit(1_i32)).bind(plan.dtype())?), None] {
             let request = ScanRequest::project_masks(plan.dtype(), filter, &[])?;
-            let scan = Scan::open(plan.clone(), request, OrderMode::RowOrdered)?;
+            let scan = Scan::open(plan.clone(), request, ScanOrder::RowOrdered)?;
             let mut ctx = ExecutionCtx::new(scan.session().clone());
             let (mut batches, _) = collect_all_batches(&scan)?;
             assert_eq!(batches.len(), 1);
@@ -5482,7 +5482,7 @@ fn empty_projection_keeps_root_validity_across_physical_layouts() -> VortexResul
 fn empty_mask_on_a_scalar_is_a_root_projection() -> VortexResult<()> {
     let (plan, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([17_i64, 23]).into_array());
     let request = ScanRequest::project_masks(plan.dtype(), None, &[])?;
-    let scan = Scan::open(plan, request, OrderMode::RowOrdered)?;
+    let scan = Scan::open(plan, request, ScanOrder::RowOrdered)?;
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     let (mut batches, _) = collect_all_batches(&scan)?;
     assert_eq!(batches.len(), 1);
@@ -5596,7 +5596,7 @@ fn wave1_synthesizing_field_table_hits_structural_list_and_nested_caches() -> Vo
     });
 
     let request = ScanRequest::new(None, Emit::Project(root().bind(&dt)?));
-    let (batches, _) = collect_all_batches(&Scan::open(plan, request, OrderMode::RowOrdered)?)?;
+    let (batches, _) = collect_all_batches(&Scan::open(plan, request, ScanOrder::RowOrdered)?)?;
     let total_rows: usize = batches.iter().map(ArrayRef::len).sum();
     assert_eq!(total_rows, 3);
     let st = batches[0].clone().execute::<StructArray>(&mut ctx)?;
@@ -5674,11 +5674,11 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
     let program = Arc::new(ScanProgram::compile_emit(None, Emit::unnest(spec)));
 
     for (mode, limited) in [
-        (OrderMode::Unordered, false),
-        (OrderMode::RowOrdered, false),
-        (OrderMode::RowOrdered, true),
-        (OrderMode::Reverse, false),
-        (OrderMode::Reverse, true),
+        (ScanOrder::Unordered, false),
+        (ScanOrder::RowOrdered, false),
+        (ScanOrder::RowOrdered, true),
+        (ScanOrder::Reverse, false),
+        (ScanOrder::Reverse, true),
     ] {
         let builder = Scan::builder(
             Arc::clone(&plan),
@@ -5714,13 +5714,13 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
                 pairs.push((rids.as_slice::<u64>()[i], vs.as_slice::<i64>()[i]));
             }
         }
-        if mode == OrderMode::Unordered {
+        if mode == ScanOrder::Unordered {
             pairs.sort_unstable();
         }
         let mut expected = vec![(1000, 1), (1000, 2)];
         expected.extend((10..=24).filter(|&v| v != 13).map(|v| (1001, v)));
         expected.extend([(1003, 30), (1003, 31), (1003, 32)]);
-        if mode == OrderMode::Reverse {
+        if mode == ScanOrder::Reverse {
             expected.reverse();
         }
         if limited {
@@ -5752,50 +5752,50 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
     // a rejected list whose successor must start at its own first element.
     for (mode, split, tags, nested, expected) in [
         (
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
             2,
             [250_i64, 400],
             false,
             vec![0_i64, 1],
         ),
-        (OrderMode::RowOrdered, 2, [250, 400], false, vec![0, 1]),
-        (OrderMode::Reverse, 2, [400, 250], false, vec![3, 2]),
+        (ScanOrder::RowOrdered, 2, [250, 400], false, vec![0, 1]),
+        (ScanOrder::Reverse, 2, [400, 250], false, vec![3, 2]),
         (
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
             5,
             [250, 400],
             false,
             vec![0, 1, 2, 3, 4],
         ),
-        (OrderMode::Unordered, 5, [400, 250], false, vec![0, 1, 5, 6]),
+        (ScanOrder::Unordered, 5, [400, 250], false, vec![0, 1, 5, 6]),
         (
-            OrderMode::Reverse,
+            ScanOrder::Reverse,
             5,
             [400, 250],
             false,
             vec![9, 8, 7, 6, 5],
         ),
         (
-            OrderMode::Reverse,
+            ScanOrder::Reverse,
             5,
             [250, 400],
             false,
             vec![9, 8, 4, 3, 2, 1, 0],
         ),
         // A residual on an unrelated nested field must preserve the list cursor.
-        (OrderMode::RowOrdered, 5, [250, 400], true, (0..5).collect()),
+        (ScanOrder::RowOrdered, 5, [250, 400], true, (0..5).collect()),
         (
-            OrderMode::Reverse,
+            ScanOrder::Reverse,
             5,
             [400, 250],
             true,
             (5..10).rev().collect(),
         ),
-        (OrderMode::RowOrdered, 5, [400, 250], true, vec![0, 1, 5, 6]),
+        (ScanOrder::RowOrdered, 5, [400, 250], true, vec![0, 1, 5, 6]),
     ] {
         let end = if split == 2 {
             4
-        } else if mode == OrderMode::Reverse {
+        } else if mode == ScanOrder::Reverse {
             10
         } else {
             7
@@ -5920,7 +5920,7 @@ fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance(
     let request =
         ScanRequest::project_columns(&dt, Some(dyn_pred), ColMask::from_indices(vec![FieldId(0)]))?
             .with_skip_unselective_dynamic(false);
-    let scan = Scan::open(outer_indexed, request, OrderMode::RowOrdered)?;
+    let scan = Scan::open(outer_indexed, request, ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
 
     // Emit chunk 0 (`[0, 1, 2, 3]`):
@@ -6007,7 +6007,7 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
     });
     let plan = Plan::from_partitions(dt.clone(), vec![chunk0, chunk1]);
     let request = ScanRequest::new(None, Emit::Project(root().bind(&dt)?));
-    let scan = Scan::builder(plan, request, OrderMode::RowOrdered)?.start();
+    let scan = Scan::builder(plan, request, ScanOrder::RowOrdered)?.start();
     let mut w = scan.worker();
 
     let bindings = Arc::clone(&w.registration.bindings);
@@ -6121,7 +6121,7 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
     let proj = get_item("b", root()).bind(&dt)?;
     let request = ScanRequest::new(Some(pred), Emit::Project(proj));
 
-    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::RowOrdered)?;
+    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let mut w = scan.worker();
 
     // First poll admits both chunks and returns chunk 0's `FilterStep` (`UnlockIo`),
@@ -6149,7 +6149,7 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
 }
 
 #[test]
-fn sole_poller_can_use_last_granted_file_while_other_footers_stall() -> VortexResult<()> {
+fn sole_poller_can_use_last_file_permit_while_other_footers_stall() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -6177,15 +6177,15 @@ fn sole_poller_can_use_last_granted_file_while_other_footers_stall() -> VortexRe
         crate::plan::Emit::project_all(&dtype),
     );
     let scan =
-        Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)?
+        Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
             .with_row_limit(1)
             // Only one partition is polled. It must be able to fill the
             // shared window even if three more were expected by the host.
             .with_expected_workers(4)
             .map_options(|options| {
                 options
-                    .with_max_concurrent_lazy_scouts(4)
-                    .with_max_scan_lazy_scouts(4)
+                    .with_target_pending_opens_per_worker(4)
+                    .with_max_active_files_per_scan(4)
             })
             .start();
     let mut worker = scan.worker();
@@ -6229,7 +6229,7 @@ fn sole_poller_can_use_last_granted_file_while_other_footers_stall() -> VortexRe
 }
 
 #[test]
-fn lazy_footer_admission_is_shared_and_refills_across_workers() -> VortexResult<()> {
+fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -6238,7 +6238,7 @@ fn lazy_footer_admission_is_shared_and_refills_across_workers() -> VortexResult<
         Nullability::NonNullable,
     );
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    // Rebinding a file to a wider table schema cannot waive its grant.
+    // Rebinding a file to a wider table schema cannot waive its file permit.
     let table = DType::Struct(
         StructFields::new(
             FieldNames::from(["x", "added"]),
@@ -6261,11 +6261,11 @@ fn lazy_footer_admission_is_shared_and_refills_across_workers() -> VortexResult<
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&table));
     let root = directory.into_plan()?;
     let scan =
-        Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)?
+        Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
             .with_options(
                 crate::scan::ScanOptions::new()
-                    .with_max_concurrent_lazy_scouts(2)
-                    .with_max_scan_lazy_scouts(4),
+                    .with_target_pending_opens_per_worker(2)
+                    .with_max_active_files_per_scan(4),
             )
             .start();
     let mut workers: Vec<_> = (0..8).map(|_| scan.worker()).collect();
@@ -6275,7 +6275,7 @@ fn lazy_footer_admission_is_shared_and_refills_across_workers() -> VortexResult<
     let mut pending = Vec::new();
     scheduler.take_reads(12, &mut pending);
     assert_eq!(pending.len(), 4, "workers must share the four footer slots");
-    assert_eq!(scan.admission().active_file_count, 4);
+    assert_eq!(scan.resource_snapshot().active_file_count, 4);
 
     let finish = |id| {
         scheduler.complete(
@@ -6318,7 +6318,7 @@ fn lazy_footer_admission_is_shared_and_refills_across_workers() -> VortexResult<
         assert!(matches!(worker.step()?, WorkerProgress::Done));
     }
     assert_eq!(scheduler.take_reads(12, &mut pending), 0);
-    let drained = scan.admission();
+    let drained = scan.resource_snapshot();
     assert_eq!(drained.active_file_count, 0);
     assert_eq!(drained.peak_file_count, 4);
     assert_eq!(drained.scheduler.submitted_bytes, 0);
@@ -6358,8 +6358,8 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
     let plan = Plan::from_partitions(dtype.clone(), vec![lazy(0), lazy(1), eager]);
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
     let scan =
-        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)?
-            .with_options(crate::scan::ScanOptions::new().with_max_scan_lazy_scouts(1))
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
+            .with_options(crate::scan::ScanOptions::new().with_max_active_files_per_scan(1))
             .with_expected_workers(2)
             .with_row_limit(1)
             .start();
@@ -6399,7 +6399,7 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
 }
 
 #[test]
-fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexResult<()> {
+fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -6423,8 +6423,8 @@ fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexRes
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
     let root = Plan::from_partitions(dtype, children);
     let scan =
-        Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), OrderMode::Unordered)?
-            .with_options(crate::scan::ScanOptions::new().with_max_scan_lazy_scouts(1))
+        Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
+            .with_options(crate::scan::ScanOptions::new().with_max_active_files_per_scan(1))
             .start();
     let mut worker = scan.worker();
     let finish = |id| {
@@ -6448,7 +6448,7 @@ fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexRes
     let mut worker = scan.worker();
     assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
     assert_eq!(scheduler.take_reads(2, &mut reads), 0);
-    assert_eq!(scan.admission().active_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_count, 1);
     finish(first.id);
 
     // The host finishes both groups but publishes them out of order.
@@ -6462,22 +6462,25 @@ fn file_grant_survives_until_last_descendant_compute_is_published() -> VortexRes
     assert_eq!(worker.complete(sibling.execute()?)?.unwrap().len(), 1);
     let WorkerStep::Blocked(waiter) = worker.poll()? else {
         return Err(vortex_error::vortex_err!(
-            "expected file admission to block"
+            "expected file capacity to block discovery"
         ));
     };
     assert_eq!(scheduler.take_reads(2, &mut reads), 0);
-    assert_eq!(scan.admission().active_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_count, 1);
     assert!(!waiter.has_advanced());
 
     assert_eq!(worker.complete(held)?.unwrap().len(), 1);
-    assert!(waiter.has_advanced(), "exhausted run retained the grant");
+    assert!(
+        waiter.has_advanced(),
+        "exhausted run retained the file permit"
+    );
     assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
     assert_eq!(scheduler.take_reads(2, &mut reads), 1);
     assert_eq!(reads[0].object, objects[1]);
     scan.cancel();
     finish(reads[0].id);
     assert!(matches!(worker.poll()?, WorkerStep::Done));
-    let drained = scan.admission();
+    let drained = scan.resource_snapshot();
     assert_eq!(drained.active_file_count, 0);
     assert_eq!(drained.peak_file_count, 1);
     assert_eq!(drained.scheduler.submitted_bytes, 0);

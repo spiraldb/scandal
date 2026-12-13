@@ -11,7 +11,7 @@ use scandal::compile::{EvidenceEvaluator, ScanProgram};
 use scandal::format::LayoutDemand;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan};
+use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
     ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionRowIndex, PartitionSource, Plan,
     ReadBuffers, RowSet, col, gt_eq, lit,
@@ -175,7 +175,7 @@ impl Path {
                 Scan::builder(
                     root,
                     ScanRequest::from(Arc::new(query)),
-                    OrderMode::Unordered,
+                    ScanOrder::Unordered,
                 )?
                 .with_expected_workers(workers)
                 .start(),

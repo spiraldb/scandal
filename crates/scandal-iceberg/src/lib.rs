@@ -28,7 +28,7 @@ mod tests {
     use scandal::format::{IndexProbeCounters, LayoutHints, LayoutRequirements, PrunedZones};
     use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity};
     use scandal::operator::scan::ScanRequest;
-    use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+    use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
     use scandal::plan::{
         DeleteSource, EvalCx, FieldId, IoCx, LazyLayout, LazyNode, LeafNode, Plan, ReadBuffers,
         RowSet, bound,
@@ -178,7 +178,7 @@ mod tests {
         let deletes = Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1, 3])));
         let deleted_plan = Arc::new(Plan::Deleted { data, deletes });
         let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
-        let scan = Scan::open(deleted_plan, request, OrderMode::RowOrdered)?;
+        let scan = Scan::open(deleted_plan, request, ScanOrder::RowOrdered)?;
         let mut w = scan.worker();
         let mut got = Vec::new();
         let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());

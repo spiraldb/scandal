@@ -19,13 +19,13 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
 use crate::cache::{
-    CacheKey, CacheLookupCtx, CacheNamespace, CacheStoreCandidate, CacheWritePayload,
+    CacheKey, CacheLookupCandidate, CacheNamespace, CacheStoreCandidate, CacheWritePayload,
     CanonicalFingerprint, PlanCacheIdentity, ScanKvCache, decode_aggregate_partials, decode_array,
     decode_row_set,
 };
 use crate::plan::{BoundExpression, ConjunctSatisfaction, LazyNode, Plan, ReadBuffers, RowSet};
 use crate::scan::AccumulatorSet;
-use crate::scan::compute::{MorselExecution, PendingResultCacheMeta};
+use crate::scan::compute::{MorselExecution, ResultCacheCandidate};
 use crate::scan::frontier::{SourcePosition, SubtreeContext};
 use crate::split::WindowedPlan;
 
@@ -38,7 +38,7 @@ pub(super) struct ActiveKvLookup {
 
 impl ActiveKvLookup {
     #[inline]
-    pub(super) const fn is_scout_lazy(&self) -> bool {
+    pub(super) const fn counts_as_pending_open(&self) -> bool {
         matches!(
             self.continuation,
             KvLookupContinuation::SubtreeResult { .. }
@@ -60,11 +60,11 @@ pub(super) enum KvLookupContinuation {
         subtree: PendingSubtree,
         discovery_guard: DiscoveryGuard,
         subtree_request: crate::format::SubtreeRequest,
-        meta: PendingResultCacheMeta,
+        meta: ResultCacheCandidate,
     },
     MorselResult {
         execution: MorselExecution,
-        meta: PendingResultCacheMeta,
+        meta: ResultCacheCandidate,
     },
     MorselFilterBitmap {
         execution: MorselExecution,
@@ -173,11 +173,11 @@ impl ScanWorker {
 
     pub(super) fn lazy_lookup(
         &self,
-        meta: &PendingResultCacheMeta,
+        meta: &ResultCacheCandidate,
         delivery_row_range: Option<&Range<u64>>,
     ) -> Option<Arc<ScanKvCache>> {
         let kv = self.kv_cache.as_ref()?;
-        let ctx = CacheLookupCtx {
+        let ctx = CacheLookupCandidate {
             namespace: meta.key.namespace,
             object_rtt_ns: meta.object_rtt_ns,
             row_count: meta.rows_scanned,
@@ -198,7 +198,7 @@ impl ScanWorker {
         subtree: PendingSubtree,
         discovery_guard: DiscoveryGuard,
         subtree_request: crate::format::SubtreeRequest,
-        meta: PendingResultCacheMeta,
+        meta: ResultCacheCandidate,
     ) -> VortexResult<()> {
         let active = Self::spawn_kv_lookup(
             &kv,
@@ -222,7 +222,7 @@ impl ScanWorker {
         lazy: &Arc<dyn LazyNode>,
         satisfaction_by_slot: &[ConjunctSatisfaction],
         subtree_context: &SubtreeContext,
-    ) -> Option<PendingResultCacheMeta> {
+    ) -> Option<ResultCacheCandidate> {
         let _ = self.kv_cache.as_ref()?;
         if subtree_context.query_restricted
             || !self.cacheable_lazy_result(lazy, subtree_context)
@@ -245,7 +245,7 @@ impl ScanWorker {
             root_dt,
         )?;
         let object_rtt_ns = self.resolve_object_rtt_ns(&plan_id, None);
-        Some(PendingResultCacheMeta {
+        Some(ResultCacheCandidate {
             key,
             has_version_token: plan_id.has_version_token(),
             object_rtt_ns,
@@ -259,7 +259,7 @@ impl ScanWorker {
     pub(super) fn morsel_lookup(
         &self,
         execution: &mut MorselExecution,
-    ) -> Option<(Arc<ScanKvCache>, PendingResultCacheMeta)> {
+    ) -> Option<(Arc<ScanKvCache>, ResultCacheCandidate)> {
         let kv = self.kv_cache.as_ref()?;
         let morsel = &execution.morsel;
         let whole_input = !morsel.subtree_context.partitioned
@@ -311,7 +311,7 @@ impl ScanWorker {
         let object_rtt_ns = self.resolve_object_rtt_ns(&plan_id, Some(&execution.morsel.plan));
         let has_version_token = plan_id.has_version_token();
         let rows_scanned = execution.morsel.live_rows.len();
-        let meta = PendingResultCacheMeta {
+        let meta = ResultCacheCandidate {
             key,
             has_version_token,
             object_rtt_ns,
@@ -319,7 +319,7 @@ impl ScanWorker {
             storage_bytes_read: execution.storage_bytes_read,
         };
 
-        let ctx = CacheLookupCtx {
+        let ctx = CacheLookupCandidate {
             namespace: key.namespace,
             object_rtt_ns,
             row_count: rows_scanned,
@@ -343,7 +343,7 @@ impl ScanWorker {
         eval_rows: &RowSet,
         is_partial: bool,
         filter_req_bytes: u64,
-    ) -> Option<PendingResultCacheMeta> {
+    ) -> Option<ResultCacheCandidate> {
         let _ = self.kv_cache.as_ref()?;
         if is_partial || self.planner.has_any_dynamic_conjunct() {
             return None;
@@ -365,7 +365,7 @@ impl ScanWorker {
             root_dt,
         )?;
         let object_rtt_ns = self.resolve_object_rtt_ns(&base_plan_id, Some(&execution.morsel.plan));
-        Some(PendingResultCacheMeta {
+        Some(ResultCacheCandidate {
             key: pred_key,
             has_version_token: base_plan_id.has_version_token(),
             object_rtt_ns,
@@ -416,7 +416,7 @@ impl ScanWorker {
             root_dt,
         )?;
         let object_rtt_ns = self.resolve_object_rtt_ns(&base_plan_id, Some(&execution.morsel.plan));
-        let ctx = CacheLookupCtx {
+        let ctx = CacheLookupCandidate {
             namespace: CacheNamespace::PredicateBitmap,
             object_rtt_ns,
             row_count: execution.morsel.plan.estimated_physical_rows(),
@@ -629,7 +629,7 @@ impl ScanWorker {
     /// Enqueues a non-blocking out-of-band Tier-1 `PredicateBitmap` write.
     pub(super) fn maybe_enqueue_filter_bitmap_write(
         &self,
-        meta: PendingResultCacheMeta,
+        meta: ResultCacheCandidate,
         matched_rows: RowSet,
     ) {
         let Some(kv) = &self.kv_cache else {
@@ -653,7 +653,7 @@ impl ScanWorker {
     /// Enqueues a non-blocking out-of-band Tier-2 `ScanResult` write for a materialized array.
     pub(super) fn maybe_enqueue_array_result_cache(
         &self,
-        meta: PendingResultCacheMeta,
+        meta: ResultCacheCandidate,
         arr: &ArrayRef,
     ) {
         let Some(kv) = &self.kv_cache else {
@@ -683,7 +683,7 @@ impl ScanWorker {
     }
 
     /// Enqueues a non-blocking out-of-band Tier-2 write for an empty result (`0` surviving rows).
-    pub(super) fn maybe_enqueue_empty_result_cache(&self, meta: PendingResultCacheMeta) {
+    pub(super) fn maybe_enqueue_empty_result_cache(&self, meta: ResultCacheCandidate) {
         let Some(_kv) = &self.kv_cache else {
             return;
         };
@@ -749,7 +749,7 @@ impl ScanWorker {
     /// Enqueues a non-blocking out-of-band Tier-2 `AggregatePartial` write.
     pub(super) fn maybe_enqueue_agg_partials_cache(
         &self,
-        meta: PendingResultCacheMeta,
+        meta: ResultCacheCandidate,
         partials: Vec<Option<Scalar>>,
         rows_output: u64,
     ) {

@@ -1066,7 +1066,7 @@ impl ParquetRowGroupFieldTable {
     }
 
     /// Attaches a shared RowGroup [`crate::stats::ParquetZoneSource`] and per-column dynamic zone columns so
-    /// mid-scan dynamic filters prune single-column leaves in 0 I/O even after lookahead scouting.
+    /// mid-scan dynamic filters prune single-column leaves in 0 I/O even after worker lookahead.
     #[must_use]
     pub fn with_dynamic_zone_source(
         mut self,

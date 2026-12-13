@@ -31,7 +31,7 @@ use scandal::host::HostIoDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanBuilder};
+use scandal::operator::scan::{Scan, ScanBuilder, ScanOrder};
 use scandal::plan::Plan;
 
 pub use self::blocks::RuntimeBlockCache;
@@ -318,7 +318,7 @@ impl ScanRuntime {
         &self,
         plan: Arc<Plan>,
         request: ScanRequest,
-        order_mode: OrderMode,
+        order_mode: ScanOrder,
     ) -> vortex_error::VortexResult<Scan> {
         Ok(self.scan_builder(plan, request, order_mode)?.start())
     }
@@ -328,7 +328,7 @@ impl ScanRuntime {
         &self,
         plan: Arc<Plan>,
         request: ScanRequest,
-        order_mode: OrderMode,
+        order_mode: ScanOrder,
     ) -> vortex_error::VortexResult<ScanBuilder> {
         let mut builder =
             Scan::builder_with_scheduler(plan, request, Arc::clone(&self.scheduler), order_mode)?;

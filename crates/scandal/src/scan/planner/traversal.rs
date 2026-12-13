@@ -3,7 +3,7 @@
 
 use super::Planner;
 use crate::plan::Plan;
-use crate::scan::PriorityOrder;
+use crate::scan::SubtreeRanking;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::scan) enum Feedback {
@@ -62,7 +62,7 @@ impl Planner {
         &self,
         prefix: bool,
         limited: bool,
-        priority: Option<&PriorityOrder>,
+        priority: Option<&SubtreeRanking>,
     ) -> TraversalConstraints {
         let feedback = if priority.is_some_and(|p| p.external_feedback) {
             Feedback::Revisit

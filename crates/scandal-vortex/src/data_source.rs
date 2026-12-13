@@ -19,7 +19,7 @@ use scandal::budget::SegmentBudget;
 use scandal::host::VortexReadAtDriver;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanParticipant};
+use scandal::operator::scan::{Scan, ScanOrder, ScanParticipant};
 use scandal::plan::Emit;
 use vortex_array::dtype::{DType, FieldPath};
 use vortex_array::stats::{Precision, StatsSet};
@@ -219,7 +219,7 @@ impl ScandalDataSource {
             }
             let plan = VortexLazyTableFile::build_table_plan(lazy_files, self.dtype.clone());
             let mut builder =
-                Scan::builder_with_scheduler(plan, request, scheduler, OrderMode::Unordered)?
+                Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::Unordered)?
                     .with_session(self.session.clone());
             if let Some(limit) = scan_request.limit {
                 builder = builder.with_row_limit(limit);
@@ -261,7 +261,7 @@ impl ScandalDataSource {
             }));
         }
 
-        // Ordered mode: one independent `OrderMode::RowOrdered` partition per file in file order.
+        // Ordered mode: one independent `ScanOrder::RowOrdered` partition per file in file order.
         let partitions: Vec<PartitionRef> = selected_files
             .into_iter()
             .map(|(index, entry)| {
@@ -436,10 +436,10 @@ impl Partition for OrderedFilePartition {
         }
         let plan = Arc::new(scandal::plan::Plan::Lazy(Arc::new(lazy)));
         let order_mode = if has_known_rows {
-            OrderMode::RowOrdered
+            ScanOrder::RowOrdered
         } else {
             // Single worker sequentially drains chunks in file order even without upfront row count.
-            OrderMode::Unordered
+            ScanOrder::Unordered
         };
         let mut builder = Scan::builder_with_scheduler(plan, self.request, scheduler, order_mode)?
             .with_session(self.session);

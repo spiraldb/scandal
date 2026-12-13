@@ -16,9 +16,9 @@ pub enum EvidencePolicy {
     #[default]
     Adaptive,
     /// Wait for applicable zone maps and indexes before reading data.
-    AlwaysWait,
+    WaitForEvidence,
     /// Bypass optional zone and index reads.
-    AlwaysRead,
+    SkipOptionalEvidence,
 }
 
 /// Declarative sans-IO execution options for [`Scan`].
@@ -36,16 +36,16 @@ pub struct ScanOptions {
     pub evidence_policy: EvidencePolicy,
     /// Optional shared sans-IO KV cache (`None` default, zero overhead when disabled).
     pub kv_cache: Option<Arc<ScanKvCache>>,
-    /// Per-worker target for concurrent lazy opens (one by default).
+    /// Soft target for pending opens per worker, including cache lookups (default one).
     /// An inherited tail cannot block progress on the next required row.
     /// Use the scan-wide file limit for a hard bound across handoffs.
     ///
     /// Increasing this value allows high-RTT object stores to overlap metadata opens across
     /// multiple lazy files/partitions simultaneously.
-    pub max_concurrent_lazy_scouts: usize,
+    pub target_pending_opens_per_worker: usize,
     /// Scan-wide limit on active lazy files in concat runs.
-    /// A grant covers cache lookup, expansion and all descendant work. Defaults to unlimited.
-    pub max_scan_lazy_scouts: usize,
+    /// A file permit covers cache lookup, expansion and all descendant work. Defaults to unlimited.
+    pub max_active_files_per_scan: usize,
 }
 
 impl PartialEq for ScanOptions {
@@ -60,8 +60,8 @@ impl PartialEq for ScanOptions {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             }
-            && self.max_concurrent_lazy_scouts == other.max_concurrent_lazy_scouts
-            && self.max_scan_lazy_scouts == other.max_scan_lazy_scouts
+            && self.target_pending_opens_per_worker == other.target_pending_opens_per_worker
+            && self.max_active_files_per_scan == other.max_active_files_per_scan
     }
 }
 
@@ -91,8 +91,8 @@ impl ScanOptions {
             late_mat_gate: LateMatCostGate::new(),
             evidence_policy: EvidencePolicy::Adaptive,
             kv_cache: None,
-            max_concurrent_lazy_scouts: 1,
-            max_scan_lazy_scouts: usize::MAX,
+            target_pending_opens_per_worker: 1,
+            max_active_files_per_scan: usize::MAX,
         }
     }
 
@@ -143,17 +143,17 @@ impl ScanOptions {
         self
     }
 
-    /// Sets the per-worker target for concurrent lazy opens (`>= 1`, default `1`).
+    /// Sets the per-worker target for pending opens (`>= 1`, default `1`).
     #[must_use]
-    pub const fn with_max_concurrent_lazy_scouts(mut self, max_scouts: usize) -> Self {
-        self.max_concurrent_lazy_scouts = if max_scouts == 0 { 1 } else { max_scouts };
+    pub const fn with_target_pending_opens_per_worker(mut self, target: usize) -> Self {
+        self.target_pending_opens_per_worker = if target == 0 { 1 } else { target };
         self
     }
 
     /// Bounds active lazy files across workers in concat runs (minimum one).
     #[must_use]
-    pub const fn with_max_scan_lazy_scouts(mut self, max_scouts: usize) -> Self {
-        self.max_scan_lazy_scouts = if max_scouts == 0 { 1 } else { max_scouts };
+    pub const fn with_max_active_files_per_scan(mut self, limit: usize) -> Self {
+        self.max_active_files_per_scan = if limit == 0 { 1 } else { limit };
         self
     }
 }

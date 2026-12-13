@@ -18,7 +18,7 @@ use scandal::compile::EvidenceEvaluator;
 use scandal::format::LayoutDemand;
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, WorkerStep};
 use scandal::plan::{
     ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionRowIndex, PartitionSource, Plan,
     ReadBuffers, RowIdLeaf, RowSet, gt_eq, lit, root,
@@ -253,11 +253,11 @@ impl Path {
             let request = ScanRequest::new(filter.clone(), scandal::plan::Emit::project_all(&ID));
 
             if prefix {
-                Scan::builder(root, request, OrderMode::RowOrdered)
+                Scan::builder(root, request, ScanOrder::RowOrdered)
                     .expect("valid scan")
                     .with_row_limit(LIMIT)
             } else {
-                Scan::builder(root, request, OrderMode::Unordered).expect("valid scan")
+                Scan::builder(root, request, ScanOrder::Unordered).expect("valid scan")
             }
             .with_expected_workers(workers)
             .start()

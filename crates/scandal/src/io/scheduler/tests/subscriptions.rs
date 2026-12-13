@@ -134,7 +134,7 @@ fn only_a_session_with_an_active_interest_can_dispatch_the_seed() {
     assert!(!io.has_live_io());
     assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
     drop(hint);
-    assert_eq!(io.admission().queued_reads, 0);
+    assert_eq!(io.resource_snapshot().queued_reads, 0);
 }
 
 struct Abandon {
@@ -276,12 +276,12 @@ fn shared_wave_conserves_slots_and_physical_credit_across_failures() {
                         if stage == 0 {
                             scope.flush(&mut session);
                             let expected = pending[0] | pending[1];
-                            let snapshot = io.admission();
+                            let snapshot = io.resource_snapshot();
                             assert_eq!(snapshot.queued_reads, expected.count_ones() as usize);
                             assert_eq!(snapshot.queued_bytes, expected.count_ones() as usize * 32);
                             assert_eq!(io.has_formable_io(), expected != 0);
                             io.take_reads(3, &mut issued);
-                            assert_eq!(io.admission().queued_reads, 0);
+                            assert_eq!(io.resource_snapshot().queued_reads, 0);
                             assert!(!io.has_formable_io());
                             assert_eq!(issued.len(), expected.count_ones() as usize);
                             for (i, obj) in objects.iter().enumerate() {

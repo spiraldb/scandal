@@ -447,7 +447,7 @@ impl fmt::Debug for VortexLazyTableFile {
 impl VortexLazyTableFile {
     /// Combines lazy table files into one [`Plan::RowSequence`] for cross-file work-stealing inside a
     /// single [`scandal::operator::scan::Scan`]. The layout retains physical file order. Supply ranking
-    /// per execution through [`scandal::operator::scan::ScanBuilder::with_priority_order`].
+    /// per execution through [`scandal::operator::scan::ScanBuilder::with_subtree_ranking`].
     #[must_use]
     pub fn build_table_plan(files: Vec<Arc<VortexLazyTableFile>>, dtype: DType) -> Arc<Plan> {
         let children: Vec<Arc<Plan>> = files
@@ -793,7 +793,7 @@ mod tests {
         ReadResult,
     };
     use scandal::kernel::RowSet;
-    use scandal::operator::scan::{OrderMode, PriorityOrder, Scan, WorkerProgress};
+    use scandal::operator::scan::{Scan, ScanOrder, SubtreeRanking, WorkerProgress};
     use scandal::plan::{
         AggRequest, AggregateFnVTableExt, ColMask, FieldId, LazyNode, MetadataRequest,
         NumericalAggregateOpts, Plan, RowRestriction, ValueBound,
@@ -999,7 +999,7 @@ mod tests {
                 plan,
                 request,
                 Arc::clone(&scheduler),
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?
             .with_session(session.clone())
             .with_expected_workers(4)
@@ -1102,8 +1102,8 @@ mod tests {
             let key = col("event_time").bind(&root_dt)?;
             let plan = VortexLazyTableFile::build_table_plan(lazy_files, root_dt.clone());
             for (best, priority) in [
-                (0, PriorityOrder::ascending(key.clone())),
-                (num_files - 1, PriorityOrder::descending(key.clone())),
+                (0, SubtreeRanking::ascending(key.clone())),
+                (num_files - 1, SubtreeRanking::descending(key.clone())),
             ] {
                 // A cutoff belongs to one execution. No state on a physical
                 // file is reset when another scan chooses the opposite order.
@@ -1131,10 +1131,10 @@ mod tests {
                     Arc::clone(&plan),
                     request,
                     Arc::clone(&scheduler),
-                    OrderMode::Unordered,
+                    ScanOrder::Unordered,
                 )?
                 .with_session(session.clone())
-                .with_priority_order(priority.with_external_feedback())
+                .with_subtree_ranking(priority.with_external_feedback())
                 .with_expected_workers(4)
                 .start();
 

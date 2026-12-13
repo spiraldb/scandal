@@ -13,7 +13,7 @@ use scandal::format::LayoutDemand;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{ListMapping, PartitionRowIndex, PartitionSource, Plan, RowIdLeaf};
 
 static ELEMENT_DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -82,7 +82,7 @@ fn read_boundary(
         plan,
         request,
         Arc::new(IoScheduler::new(IoLimits::unlimited(), budget)),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_session(session.clone())
     .with_late_materialization_mode(mode)

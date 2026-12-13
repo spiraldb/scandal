@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::kernel::LateMaterializationMode::{AlwaysFuseSingleRtt, AlwaysLate};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerStep};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerStep};
 use scandal::plan::{EvalCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::{BoolArray, ListViewArray, PrimitiveArray};
@@ -112,7 +112,7 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
     } else {
         AlwaysLate
     };
-    let scan = Scan::builder_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)?
+    let scan = Scan::builder_with_scheduler(plan, request, Arc::clone(&io), ScanOrder::RowOrdered)?
         .with_options(ScanOptions::new().with_late_materialization_mode(mode))
         .start();
     let mut worker = scan.worker();
@@ -198,14 +198,14 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
         }
         assert!(demanded);
         assert_eq!(metadata_decodes.load(Ordering::Relaxed), metadata_count);
-        assert_eq!(io.admission().queued_reads, 0);
+        assert_eq!(io.resource_snapshot().queued_reads, 0);
         if let Some(id) = held {
             assert!(io.retire_if_unused(id), "unused elements still retained");
             io.complete(id, ready());
         }
         batches
     }));
-    let io = scan.admission().scheduler;
+    let io = scan.resource_snapshot().scheduler;
     assert_eq!(
         (io.queued_reads, io.submitted_reads, io.submitted_bytes),
         (0, 0, 0)

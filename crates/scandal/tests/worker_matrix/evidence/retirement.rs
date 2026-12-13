@@ -8,7 +8,7 @@ use scandal::io::{
     ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, WorkerStep};
 use scandal::plan::{Plan, gt, lit, root};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
@@ -53,7 +53,7 @@ impl Race {
         let filter = gt(root(), lit(0_u64)).bind(&ID)?;
         let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&ID));
         let scan =
-            Scan::open_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)?;
+            Scan::open_with_scheduler(plan, request, Arc::clone(&io), ScanOrder::RowOrdered)?;
         let mut producer = scan.worker();
         assert!(matches!(producer.poll()?, WorkerStep::Blocked(_)));
         let scope = io.scope();
@@ -81,7 +81,7 @@ impl Race {
                 .expect("exact physical request")
                 .id
         };
-        assert_eq!(io.admission().submitted_bytes, 4097);
+        assert_eq!(io.resource_snapshot().submitted_bytes, 4097);
         drop(producer);
         Ok(Self {
             scan,
@@ -135,7 +135,7 @@ impl Race {
                     assert!(!retry, "required page was never retried");
                     assert_eq!(ids, expected);
                     assert_eq!(self.io.take_reads(2, &mut Vec::new()), 0);
-                    assert_eq!(self.io.admission().retained_bytes, 0);
+                    assert_eq!(self.io.resource_snapshot().retained_bytes, 0);
                     return Ok(());
                 }
             };
@@ -155,17 +155,20 @@ fn cancelling_with_a_parked_worker_releases_both_interests_immediately() -> Vort
         assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
         if resident {
             race.deliver(race.payload, 2);
-            assert_eq!(race.io.admission().retained_bytes, PAGE_BYTES as usize);
+            assert_eq!(
+                race.io.resource_snapshot().retained_bytes,
+                PAGE_BYTES as usize
+            );
         }
         race.scan.cancel();
         assert!(race.io.retire_if_unused(race.probe));
-        assert_eq!(race.io.admission().retained_bytes, 0);
+        assert_eq!(race.io.resource_snapshot().retained_bytes, 0);
         if !resident {
             assert!(race.io.retire_if_unused(race.payload));
             race.deliver(race.payload, 2);
         }
         race.deliver(race.probe, 1);
-        assert_eq!(race.io.admission(), Default::default());
+        assert_eq!(race.io.resource_snapshot(), Default::default());
         assert_eq!(race.decodes.load(Ordering::Relaxed), 0);
         drop(worker);
     }
@@ -199,7 +202,7 @@ fn page_resolves_residual_after_handoff_without_waiting_for_probe() -> VortexRes
                 race.finish(&mut worker, expected, false)?;
                 assert_eq!(race.decodes.load(Ordering::Relaxed), 1);
                 assert_eq!(io.retire_if_unused(race.probe), !shared);
-                assert_eq!(io.admission().submitted_reads, 1);
+                assert_eq!(io.resource_snapshot().submitted_reads, 1);
                 assert_eq!(io.in_flight_bytes(), 1);
                 if let Some(id) = subscription {
                     race.deliver(race.probe, 1);
@@ -263,7 +266,7 @@ fn a_ready_probe_error_cannot_be_masked_by_a_resident_page() -> VortexResult<()>
     let mut worker = race.scan.worker();
     assert!(matches!(worker.poll(), Err(error) if error.to_string().contains("probe failed")));
     assert_eq!(race.decodes.load(Ordering::Relaxed), 0);
-    assert_eq!(race.io.admission(), Default::default());
+    assert_eq!(race.io.resource_snapshot(), Default::default());
     Ok(())
 }
 
@@ -280,6 +283,6 @@ fn a_peer_can_start_the_page_between_pricing_and_dispatch() -> VortexResult<()> 
     race.finish(&mut worker, &[2], false)?;
     assert!(race.io.retire_if_unused(race.probe));
     race.deliver(race.probe, 1);
-    assert_eq!(race.io.admission(), Default::default());
+    assert_eq!(race.io.resource_snapshot(), Default::default());
     Ok(())
 }

@@ -78,7 +78,7 @@ impl ScanWorker {
                 gens.clone(),
             ));
         }
-        if let Some(order) = self.priority_order.as_ref() {
+        if let Some(order) = self.subtree_ranking.as_ref() {
             subtree
                 .subtree_context
                 .offer_zone_ranking(order, evidence, bounds, total_rows);

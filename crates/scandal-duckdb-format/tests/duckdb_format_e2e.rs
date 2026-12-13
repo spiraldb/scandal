@@ -16,7 +16,7 @@ use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, ColMask, FieldId, FieldPath, IoCx, NumericalAggregateOpts,
     Plan, bound,
@@ -94,7 +94,7 @@ fn execute_scan_parallel<D: HostIoDriver>(
     scheduler: Arc<IoScheduler>,
     driver: Arc<D>,
     num_workers: usize,
-    order_mode: OrderMode,
+    order_mode: ScanOrder,
 ) -> VortexResult<Vec<vortex_array::ArrayRef>> {
     let session = DuckDbSession::new();
     let scan = Scan::builder_with_scheduler(
@@ -283,7 +283,7 @@ fn verify_all_codecs_file(db_path: &Path) -> VortexResult<Vec<String>> {
         Arc::clone(&scheduler),
         Arc::clone(&driver),
         1,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
 
     let plan_par = db.table_plan("all_codecs")?;
@@ -298,7 +298,7 @@ fn verify_all_codecs_file(db_path: &Path) -> VortexResult<Vec<String>> {
         Arc::clone(&scheduler),
         Arc::clone(&driver),
         4,
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let par_rows: usize = par_batches.iter().map(|b| b.len()).sum();
 
@@ -794,7 +794,7 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
         plan_agg,
         ScanRequest::from(program_agg),
         Arc::clone(&sched),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .with_session(DuckDbSession::new())
     .start();
@@ -852,7 +852,7 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
         Arc::clone(&sched),
         Arc::clone(&mem_drv),
         2,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let bytes_read_for_pruned_scan = mem_drv.object_bytes(obj_id) - bytes_before_prune;
 
@@ -987,7 +987,7 @@ fn duckdb_v152_tpch_lineitem_200k_queries_exact_parity() -> VortexResult<()> {
         Arc::clone(&sched),
         Arc::clone(&mem_drv),
         4,
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
 
     let session = DuckDbSession::new();
@@ -1077,7 +1077,7 @@ fn duckdb_v152_empty_table_all_deleted_custom_schema_hugeint_uuid_and_checksum_f
         Arc::clone(&sched),
         Arc::clone(&mem_drv),
         2,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     assert_eq!(empty_batches.iter().map(|b| b.len()).sum::<usize>(), 0);
 
@@ -1090,7 +1090,7 @@ fn duckdb_v152_empty_table_all_deleted_custom_schema_hugeint_uuid_and_checksum_f
         Arc::clone(&sched),
         Arc::clone(&mem_drv),
         2,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     assert_eq!(del_batches.iter().map(|b| b.len()).sum::<usize>(), 0);
 
@@ -1103,7 +1103,7 @@ fn duckdb_v152_empty_table_all_deleted_custom_schema_hugeint_uuid_and_checksum_f
         Arc::clone(&sched),
         Arc::clone(&mem_drv),
         1,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let session = DuckDbSession::new();
     let mut ctx = session.create_execution_ctx();
@@ -1166,7 +1166,7 @@ fn duckdb_v152_empty_table_all_deleted_custom_schema_hugeint_uuid_and_checksum_f
                 let p = bad_db2.table_plan("analytics.events")?;
                 let program = Arc::new(ScanProgram::project_all(p.dtype(), None));
                 let _ = bad_db;
-                execute_scan_parallel(p, program, bad_sched, bad_drv, 1, OrderMode::RowOrdered)
+                execute_scan_parallel(p, program, bad_sched, bad_drv, 1, ScanOrder::RowOrdered)
                     .is_err()
             }
         };
@@ -1288,7 +1288,7 @@ fn duckdb_zone_stats_soundness_regressions_619() -> VortexResult<()> {
         Some(pred),
         ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
     )?);
-    let batches = execute_scan_parallel(plan, program, sched, mem_drv, 1, OrderMode::RowOrdered)?;
+    let batches = execute_scan_parallel(plan, program, sched, mem_drv, 1, ScanOrder::RowOrdered)?;
     let session = DuckDbSession::new();
     let mut ctx = session.create_execution_ctx();
     assert_eq!(batches.len(), 1);
@@ -1537,7 +1537,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         lazy_cnt_plan,
         ScanRequest::from(program_cnt),
         Arc::clone(&lazy_sched),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .with_session(DuckDbSession::new())
     .start();
@@ -1577,7 +1577,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         Arc::clone(&lazy_sched),
         Arc::clone(&lazy_drv),
         2,
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     assert_wide_projection(proj_batches, &["id"], 500)?;
     assert!(
@@ -1596,7 +1596,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         Arc::clone(&lazy_sched),
         Arc::clone(&lazy_drv),
         2,
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     assert!(lazy_db.metadata_store().len() < all_meta_ids.len());
     let before = lazy_drv.object_gets(lazy_oid);
@@ -1639,7 +1639,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
             Arc::clone(&io),
             driver,
             2,
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?;
         assert_wide_projection(batches, &["c23"], 500)?;
     }
@@ -1690,7 +1690,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         Arc::clone(&unopened_plan),
         ScanRequest::from(program_tbl_cnt),
         Arc::clone(&tbl_sched),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .with_session(DuckDbSession::new())
     .start();
@@ -1735,7 +1735,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         Arc::clone(&unopened_plan),
         ScanRequest::from(program_tbl_minmax),
         Arc::clone(&tbl_sched),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .with_session(DuckDbSession::new())
     .start();
@@ -1778,7 +1778,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         tbl_sched,
         tbl_drv,
         4,
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     assert_wide_projection(tbl_batches, &["id", "c23"], 1_000)?;
 
@@ -1822,7 +1822,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         sf_plan,
         ScanRequest::from(sf_program_mm),
         Arc::clone(&sf_sched),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .with_session(DuckDbSession::new())
     .start();
@@ -2437,7 +2437,7 @@ fn materialize_passthrough_range(
     ctx: &mut vortex_array::ExecutionCtx,
 ) -> VortexResult<Vec<MergeTestRow>> {
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
-    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(sched), OrderMode::RowOrdered)?;
+    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(sched), ScanOrder::RowOrdered)?;
     let mut w = scan.worker();
     let mut all_rows = Vec::new();
     loop {

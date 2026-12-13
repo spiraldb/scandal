@@ -38,7 +38,7 @@ use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -242,7 +242,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
         plan1,
         ScanRequest::from(program_unproj),
         Arc::clone(&sched1),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_session(session.clone())
     .start();
@@ -355,7 +355,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
         plan2,
         ScanRequest::from(program_proj),
         Arc::clone(&sched2),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_session(session.clone())
     .start();
@@ -545,7 +545,7 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
         plan,
         ScanRequest::from(program),
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_session(session.clone())
     .start();

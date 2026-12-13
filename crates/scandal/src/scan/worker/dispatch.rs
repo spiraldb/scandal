@@ -7,24 +7,31 @@ use vortex_error::VortexResult;
 use super::{LazyStep, PendingNodeTask, ScanWorker, WorkerTask};
 use crate::kernel::LateMaterializationMode;
 use crate::scan::scheduling::turn::{
-    Admission, AdmissionStop, MIN_PENDING_BYTES, Pipeline, Purpose, Resources, Turn, WorkSource,
+    MIN_PENDING_BYTES, PipelineOccupancy, SchedulingDecision, SchedulingPurpose,
+    SchedulingStopReason, SchedulingTurn, WorkSource, WorkerCapacity,
 };
 
 // Cap synchronous expansion between host submissions. A virtual sequence
 // can otherwise keep advancing through empty children without any I/O.
 pub(super) const PLANNING_QUANTUM: usize = 128;
 
+enum ClaimOutcome {
+    Claimed(WorkSource),
+    RetryHead,
+    Stop(SchedulingStopReason),
+}
+
 impl ScanWorker {
-    pub(super) fn pipeline(&self) -> Pipeline {
-        let mut pipeline = Pipeline {
-            work: self.registration.deque.summary(),
-            ..Pipeline::default()
+    pub(super) fn pipeline_occupancy(&self) -> PipelineOccupancy {
+        let mut pipeline = PipelineOccupancy {
+            tasks: self.registration.deque.summary(),
+            ..PipelineOccupancy::default()
         };
-        let work = &mut pipeline.work;
+        let tasks = &mut pipeline.tasks;
         for slot in &self.slots {
             if slot.is_pending() {
-                pipeline.opening += usize::from(slot.is_scout_lazy());
-                pipeline.metadata += usize::from(matches!(
+                pipeline.pending_opens += usize::from(slot.counts_as_pending_open());
+                pipeline.pending_metadata_opens += usize::from(matches!(
                     slot,
                     WorkerTask::PendingNodeTask {
                         pending: PendingNodeTask::Lazy {
@@ -34,48 +41,48 @@ impl ScanWorker {
                         ..
                     }
                 ));
-                work.pending_count += 1;
-                work.pending_bytes = work
+                tasks.pending_count += 1;
+                tasks.pending_bytes = tasks
                     .pending_bytes
                     .saturating_add(slot.est_bytes().max(MIN_PENDING_BYTES));
             } else {
-                work.ready_count += 1;
-                work.ready_bytes = work.ready_bytes.saturating_add(slot.est_bytes());
+                tasks.ready_count += 1;
+                tasks.ready_bytes = tasks.ready_bytes.saturating_add(slot.est_bytes());
                 if slot.is_ready_unlock() {
-                    work.has_ready_unlock = true;
+                    tasks.has_ready_unlock = true;
                 } else {
-                    work.has_ready_emit = true;
+                    tasks.has_ready_emit = true;
                 }
             }
         }
         pipeline
     }
 
-    pub(super) fn resources(&self) -> Resources {
-        let headroom = self.registration.scheduler.prefetch_headroom_bytes();
-        Resources {
-            headroom,
-            share: headroom
+    pub(super) fn worker_capacity(&self) -> WorkerCapacity {
+        let headroom_bytes = self.registration.scheduler.prefetch_headroom_bytes();
+        WorkerCapacity {
+            headroom_bytes,
+            fair_share_bytes: headroom_bytes
                 / self
                     .registration
                     .peers()
                     .max(self.registration.scheduler.active_sessions()),
-            file_slots: self.max_concurrent_lazy_scouts,
+            file_slots: self.target_pending_opens_per_worker,
         }
     }
 
     pub(super) fn advance_subtrees(&mut self, fuel: &mut usize) -> VortexResult<bool> {
-        let mut pipeline = self.pipeline();
+        let mut pipeline = self.pipeline_occupancy();
         let mut turn = self.scheduling.begin(pipeline);
         let demand = self.planner.traversal_constraints(
             self.registration.frontier.uses_prefix(),
             self.registration.output.has_row_limit(),
-            self.priority_order.as_ref(),
+            self.subtree_ranking.as_ref(),
         );
         let mut progressed = false;
         loop {
             if *fuel == 0 || self.registration.cancelled() {
-                self.scheduling.stopped = Some(AdmissionStop::PublishReads);
+                self.scheduling.stop_reason = Some(SchedulingStopReason::PublishReads);
                 break;
             }
             while self
@@ -85,52 +92,46 @@ impl ScanWorker {
             {
                 self.local_runs.pop();
             }
-            let admission = if pipeline.idle() {
-                Admission::demand(demand)
-            } else {
-                let resources = self.resources();
-                let decision = self
-                    .scheduling
-                    .choose(&turn, pipeline, demand, resources, || {
-                        let conjuncts = &self.planner.request.program().conjuncts;
-                        self.stats.late_mat_morsels > 0
-                            && self.stats.fused_single_rtt_morsels == 0
-                            && self.late_mat_gate.mode == LateMaterializationMode::Adaptive
-                            && !conjuncts.is_empty()
-                            && (0..conjuncts.len()).all(|idx| {
-                                self.registration
-                                    .bindings
-                                    .ewma
-                                    .selectivity_ppm(idx, 0)
-                                    .is_none()
-                            })
-                    });
-                match decision {
-                    Ok(admission) => admission,
-                    Err(reason)
-                        if demand.prefix
-                            && pipeline.work.ready_count == 0
-                            && matches!(reason, AdmissionStop::Window | AdmissionStop::Memory) =>
-                    {
-                        Admission::pioneer(demand, reason)
-                    }
-                    Err(reason) => {
-                        self.scheduling.stopped = Some(reason);
-                        break;
-                    }
+            let choice = self.scheduling.choose(
+                &turn,
+                pipeline,
+                demand,
+                || self.worker_capacity(),
+                || {
+                    let conjuncts = &self.planner.request.program().conjuncts;
+                    self.stats.late_mat_morsels > 0
+                        && self.stats.fused_single_rtt_morsels == 0
+                        && self.late_mat_gate.mode == LateMaterializationMode::Adaptive
+                        && !conjuncts.is_empty()
+                        && (0..conjuncts.len()).all(|idx| {
+                            self.registration
+                                .bindings
+                                .ewma
+                                .selectivity_ppm(idx, 0)
+                                .is_none()
+                        })
+                },
+            );
+            let decision = match choice {
+                Ok(decision) => decision,
+                Err(reason) => {
+                    self.scheduling.stop_reason = Some(reason);
+                    break;
                 }
             };
-            let mut stop = admission.fallback();
-            let Some(source) = self.claim_next(admission, &turn, &mut stop)? else {
-                if stop == AdmissionStop::RetryHead {
+            let source = match self.claim_next(decision, &turn)? {
+                ClaimOutcome::Claimed(source) => source,
+                ClaimOutcome::RetryHead => {
                     *fuel -= 1;
-                    pipeline = self.pipeline();
+                    pipeline = self.pipeline_occupancy();
                     continue;
                 }
-                self.scheduling.stopped = Some(stop);
-                break;
+                ClaimOutcome::Stop(reason) => {
+                    self.scheduling.stop_reason = Some(reason);
+                    break;
+                }
             };
-            let after = self.pipeline();
+            let after = self.pipeline_occupancy();
             // Every successful claim spends one transition, even if it
             // leaves outstanding work for the host to drive.
             *fuel -= 1;
@@ -146,34 +147,34 @@ impl ScanWorker {
 
     fn claim_next(
         &mut self,
-        admission: Admission,
-        turn: &Turn,
-        stop: &mut AdmissionStop,
-    ) -> VortexResult<Option<WorkSource>> {
-        for &source in admission.sources() {
+        decision: SchedulingDecision,
+        turn: &SchedulingTurn,
+    ) -> VortexResult<ClaimOutcome> {
+        let mut stop = decision.fallback();
+        for &source in decision.sources() {
             if source == WorkSource::Discovery && !self.registration.frontier.has_discovery() {
                 continue;
             }
-            let purpose = match admission.purpose(source) {
+            let purpose = match decision.purpose(source) {
                 // A closed optional window can still admit the earliest
                 // required row. Check its position under the claim lock.
-                Err(_) if source == WorkSource::OrderedPrefix => Purpose::Demand,
+                Err(_) if source == WorkSource::OrderedPrefix => SchedulingPurpose::Demand,
                 Ok(purpose) => purpose,
                 Err(reason) => {
-                    *stop = reason;
+                    stop = reason;
                     continue;
                 }
             };
             let ahead = purpose.lookahead();
             let claimed = match source {
                 WorkSource::OrderedPrefix => {
-                    *stop = AdmissionStop::OrderedHead;
-                    self.admit_prefix(admission, turn, purpose, stop)?
+                    stop = SchedulingStopReason::OrderedHead;
+                    self.admit_prefix(decision, turn, purpose, &mut stop)?
                 }
                 WorkSource::ReadySubtree => {
                     let ready = self.registration.frontier.pop_front_if(|start, step| {
-                        if let Err(reason) = admission.admits(step) {
-                            *stop = reason;
+                        if let Err(reason) = decision.admits(step) {
+                            stop = reason;
                             return false;
                         }
                         !(ahead && self.is_past_limit_cutoff(start))
@@ -191,18 +192,17 @@ impl ScanWorker {
                     };
                     let (ordinal, end) = run.cursor.snapshot();
                     if ordinal == end {
-                        *stop = AdmissionStop::RetryHead;
-                        return Ok(None);
+                        return Ok(ClaimOutcome::RetryHead);
                     }
                     if let Err(reason) = self.admit_step(
-                        admission,
+                        decision,
                         turn,
                         purpose,
                         run.next_step(ordinal),
                         Some(run.ordinal_count),
                         self.registration.peers(),
                     ) {
-                        *stop = reason;
+                        stop = reason;
                         continue;
                     }
                     if ahead
@@ -216,21 +216,20 @@ impl ScanWorker {
                     // new head before considering work from another run.
                     let run = Arc::clone(run);
                     if !self.claim_from_run(&run, ordinal, purpose)? {
-                        *stop = AdmissionStop::RetryHead;
-                        return Ok(None);
+                        return Ok(ClaimOutcome::RetryHead);
                     }
                     true
                 }
                 WorkSource::Discovery => {
-                    if purpose == Purpose::Overlap
+                    if purpose == SchedulingPurpose::Overlap
                         && self
                             .local_runs
                             .last()
-                            .is_some_and(|run| admission.prefer_local(run.cursor.remaining()))
+                            .is_some_and(|run| decision.prefer_local(run.cursor.remaining()))
                     {
                         continue;
                     }
-                    self.discover_child(purpose, admission.allow_file, stop)?
+                    self.discover_child(purpose, decision.file, &mut stop)?
                 }
                 WorkSource::SharedRun => {
                     let claim = if self.planner.ordered_reduction {
@@ -250,9 +249,9 @@ impl ScanWorker {
                 }
             };
             if claimed {
-                return Ok(Some(source));
+                return Ok(ClaimOutcome::Claimed(source));
             }
         }
-        Ok(None)
+        Ok(ClaimOutcome::Stop(stop))
     }
 }

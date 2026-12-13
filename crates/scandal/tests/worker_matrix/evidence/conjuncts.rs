@@ -13,7 +13,7 @@ use scandal::io::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
-    EvidenceEvent, EvidencePolicy, OrderMode, Scan, ScanOptions, WorkerStep,
+    EvidenceEvent, EvidencePolicy, Scan, ScanOptions, ScanOrder, WorkerStep,
 };
 use scandal::plan::{
     BoundExpression, EvidenceCost, FieldId, FieldMask, FieldMaskOps, FieldTable, IndexEvidence,
@@ -130,7 +130,7 @@ fn trial(
         with_fallback(first, manifest),
         ScanRequest::from(Arc::new(program)),
         Arc::clone(&io),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_options(ScanOptions::new().with_evidence_policy(policy))
     .with_row_limit(1)
@@ -157,7 +157,7 @@ fn trial(
     assert_eq!(trace.pages, usize::from(value > 0));
     assert_eq!(trace.stalls, 1 + if race { 0 } else { trace.pages });
     assert_eq!(decodes.load(Ordering::Relaxed) > 0, value > 0);
-    let io = scan.admission().scheduler;
+    let io = scan.resource_snapshot().scheduler;
     assert_eq!(io.retained_bytes, 0);
     assert_eq!(
         (io.queued_reads, io.submitted_reads, io.submitted_bytes),
@@ -170,12 +170,12 @@ fn trial(
 fn stop_on_empty_candidates_and_resume_without_reprobing() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
         for manifest in [false, true] {
-            trial(host, manifest, false, 0, EvidencePolicy::AlwaysWait)?;
+            trial(host, manifest, false, 0, EvidencePolicy::WaitForEvidence)?;
             // A committed filter page retires the second probe. Value 3
             // still fails the residual and returns the fallback row.
             trial(host, manifest, false, 3, EvidencePolicy::Adaptive)?;
             for value in [0, 2, 3] {
-                trial(host, manifest, true, value, EvidencePolicy::AlwaysWait)?;
+                trial(host, manifest, true, value, EvidencePolicy::WaitForEvidence)?;
             }
         }
     }
@@ -306,7 +306,7 @@ fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<P
         plan,
         ScanRequest::from(Arc::new(program)),
         Arc::clone(&io),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive))
     .with_evidence_observer(move |event| tx.send(event).expect("live observer"))
@@ -336,7 +336,7 @@ fn dropping_a_handed_back_queue_releases_probe_and_page() -> VortexResult<()> {
     assert!(io.active_sessions() > 0);
     drop(scan);
     assert_eq!(io.active_sessions(), 0);
-    assert_eq!(io.admission(), Default::default());
+    assert_eq!(io.resource_snapshot(), Default::default());
     Ok(())
 }
 
@@ -452,7 +452,7 @@ fn two_keys(host: Host, cheap_first: bool, cheap_matches: bool) -> VortexResult<
     );
     assert_eq!(decodes.load(Ordering::Relaxed), 0);
     assert_eq!(lowerings.load(Ordering::Relaxed), 0);
-    let scheduler = scan.admission().scheduler;
+    let scheduler = scan.resource_snapshot().scheduler;
     assert_eq!(
         (
             scheduler.queued_reads,
@@ -479,10 +479,10 @@ fn two_keys(host: Host, cheap_first: bool, cheap_matches: bool) -> VortexResult<
         match event {
             EvidenceEvent::Repriced {
                 id: decision,
-                price,
+                cost_snapshot,
                 ..
             } if decision == id => {
-                assert_eq!(price.candidate, Some(expected));
+                assert_eq!(cost_snapshot.candidate, Some(expected));
                 raced.push("repriced");
             }
             EvidenceEvent::Armed {
@@ -568,14 +568,14 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
             plan,
             ScanRequest::from(Arc::new(program)),
             Arc::clone(&io),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
-        .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::AlwaysWait))
+        .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::WaitForEvidence))
         .start();
         let mut worker = scan.worker();
         assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
         let mut reads = Vec::new();
-        assert_eq!(io.admission().queued_reads, 2);
+        assert_eq!(io.resource_snapshot().queued_reads, 2);
         let n = if dispatched { 2 } else { 1 };
         assert_eq!(io.take_reads(n, &mut reads), n);
         // Either index may win. Attach to the other one before the

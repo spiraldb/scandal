@@ -40,7 +40,7 @@ use scandal::io::{
 };
 use scandal::kernel::{LateMatCostGate, LateMaterializationMode, ObjectLatencyProfile};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
 use scandal::plan::ListMapping;
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
@@ -233,7 +233,7 @@ fn drive_simulated_scan(
         plan,
         ScanRequest::from(program),
         Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_options(options)
     .start();
@@ -922,7 +922,7 @@ mod tests {
                 plan,
                 ScanRequest::from(program),
                 Arc::clone(&sched),
-                OrderMode::RowOrdered,
+                ScanOrder::RowOrdered,
             )?
             .with_options(opts)
             .start();

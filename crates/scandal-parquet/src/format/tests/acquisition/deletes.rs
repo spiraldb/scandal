@@ -6,7 +6,7 @@ use futures::future::BoxFuture;
 use scandal::compile::ScanProgram;
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions};
+use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder};
 use scandal::plan::{
     ColMask, DeleteSource, FieldId, IoCx, LazyNode, Plan, PreloadedDeletes, RowSet, bound,
 };
@@ -62,9 +62,9 @@ fn membership_keeps_original_delete_offsets_and_empty_vectors_do_no_extra_io() -
             Arc::new(Plan::Lazy(Arc::new(file))),
             request,
             scheduler,
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
-        .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::AlwaysWait))
+        .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::WaitForEvidence))
         .with_session(crate::ParquetSession::new())
         .start();
         let mut trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;

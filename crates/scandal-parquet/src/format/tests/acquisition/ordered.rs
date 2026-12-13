@@ -8,10 +8,10 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::compile::ScanProgram;
-use scandal::format::{LayoutRequirements, OrderedScanHint};
+use scandal::format::{LayoutRequirements, OrderedScanRequirement};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan};
+use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, bound};
 use vortex_error::{VortexResult, vortex_err};
 
@@ -63,7 +63,7 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
         let projection = ColMask::from_indices(vec![FieldId(0)]);
         let query = ScanProgram::compile(file.dtype(), Some(filter), projection)?;
         let request = ScanRequest::from(Arc::new(query)).with_requirements(LayoutRequirements {
-            ordered: Some(OrderedScanHint {
+            ordered: Some(OrderedScanRequirement {
                 column: FieldId(0),
                 descending: false,
                 verify_within_zones: true,
@@ -92,7 +92,7 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
             plan.plan,
             request,
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
         assert_eq!(trace.payload, (32..48).collect::<Vec<_>>());

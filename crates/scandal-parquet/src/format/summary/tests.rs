@@ -12,7 +12,7 @@ use parquet::schema::types::ColumnPath;
 use scandal::format::{Directory, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, WorkerProgress};
+use scandal::operator::scan::{ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, LazyNode,
     MetadataRequest, NumericalAggregateOpts, Plan, RowSequence, ValueBound,
@@ -234,7 +234,7 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
     let request = ScanRequest::new(None, scandal::plan::Emit::Aggregate(vec![a]));
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scan = layout
-        .prepare(request, OrderMode::Unordered)?
+        .prepare(request, ScanOrder::Unordered)?
         .start(Arc::clone(&scheduler));
     let mut worker = scan.worker();
     let mut reads = Vec::new();

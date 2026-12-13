@@ -42,7 +42,7 @@ pub struct ZoneAnswers {
     pub columns: Vec<ArrayRef>,
     /// The zones are finer than the format's default scan unit (Parquet pages rather than row
     /// groups), so an ordered scan relying on them must ask for
-    /// [`OrderedScanHint::fine_zones`](super::OrderedScanHint::fine_zones).
+    /// [`OrderedScanRequirement::fine_zones`](super::OrderedScanRequirement::fine_zones).
     pub fine: bool,
 }
 

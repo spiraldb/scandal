@@ -10,7 +10,7 @@ use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use scandal::host::SyncArrayScanner;
-use scandal::operator::scan::OrderMode;
+use scandal::operator::scan::ScanOrder;
 use scandal::operator::scan::ScanRequest;
 use scandal::{ColMask, FieldId, Plan};
 use scandal_tokio::runtime::ObjectLease;
@@ -203,7 +203,7 @@ fn open_scan_stream(
     })?;
     let mut builder = rt
         .inner
-        .scan_builder(plan, request, OrderMode::Unordered)
+        .scan_builder(plan, request, ScanOrder::Unordered)
         .map_err(|e| (ScandalStatus::Internal, format!("failed to bind scan: {e}")))?
         .with_expected_workers(num_workers.max(1));
     if limit >= 0 {

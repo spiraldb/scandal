@@ -64,7 +64,7 @@ fn queued_prefetch_can_upgrade_past_the_speculative_ceiling() {
     assert_eq!(reads[0].priority, Priority::Prefetch);
     assert_eq!(budget.in_use_bytes(), 48);
     // A declined hint remains available for coalescing or promotion.
-    assert_eq!(sched.admission().queued_reads, 0);
+    assert_eq!(sched.resource_snapshot().queued_reads, 0);
 
     let pending = if reads[0].object == a.object { b } else { a };
     let _ = session.submit(pending, IoIntent::Fetch(Priority::Demand));
@@ -225,7 +225,7 @@ fn optional_metadata_rejection_settles_inbox_and_direct_builder() {
         assert_eq!(session.poll_completions(&mut done), 1);
         assert_eq!(done[0].request_id, request);
         assert!(done[0].result.is_err());
-        assert_eq!(sched.admission().queued_reads, 0);
+        assert_eq!(sched.resource_snapshot().queued_reads, 0);
         scope.clear();
         assert_eq!(session.poll_completions(&mut done), 0);
     }

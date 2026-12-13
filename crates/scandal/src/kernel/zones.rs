@@ -73,7 +73,7 @@ impl<'a> ZoneWindow<'a> {
         }
     }
 
-    /// Scouts retire only as a whole. Credit a split zone to the child
+    /// Subtrees retire only as a whole. Credit a split zone to the child
     /// containing its first physical row, even when this child gets zero credit.
     pub(crate) fn fully_pruned(&self) -> Option<u64> {
         let zones = self.bounds.overlapping(self.child.clone());

@@ -7,7 +7,7 @@ use crate::split::{Splitter, SplitterProgress};
 
 #[test]
 fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResult<()> {
-    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
         let first = TrackingLeaf::new(PrimitiveArray::from_iter([0_i64]).into_array()).0;
         let dtype = first.dtype().clone();
         let last = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
@@ -15,7 +15,7 @@ fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResul
             dtype: dtype.clone(),
             recorded_filters: Arc::default(),
         })));
-        let parts = if mode == OrderMode::Reverse {
+        let parts = if mode == ScanOrder::Reverse {
             vec![last, first]
         } else {
             vec![first, last]
@@ -23,7 +23,7 @@ fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResul
         let predicate = gt(root(), lit(0_i64)).bind(&dtype)?;
         let request = ScanRequest::new(Some(predicate), crate::plan::Emit::project_all(&dtype));
         let scan = Scan::builder(Plan::from_partitions(dtype, parts), request, mode)?
-            .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+            .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
             .start();
         let mut owner = scan.worker();
         let WorkerStep::Compute(head) = owner.poll()? else {
@@ -51,7 +51,7 @@ fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResul
 fn parked_peers_do_not_outlive_their_wait() -> VortexResult<()> {
     let (root, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([1_i64]).into_array());
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(root.dtype()));
-    let scan = Scan::builder(root, request, OrderMode::RowOrdered)?.start();
+    let scan = Scan::builder(root, request, ScanOrder::RowOrdered)?.start();
     let mut worker = scan.worker();
     let WorkerStep::Compute(held) = worker.poll()? else {
         panic!("expected first leaf")
@@ -106,7 +106,7 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
             Plan::from_partitions(dtype, children),
             request,
             scheduler.clone(),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
         .start(),
     );
@@ -205,7 +205,7 @@ fn self_waking_file_yields_to_its_io_driver() -> VortexResult<()> {
     ))));
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
     let scan =
-        Scan::builder_with_scheduler(plan, request, io.clone(), OrderMode::Unordered)?.start();
+        Scan::builder_with_scheduler(plan, request, io.clone(), ScanOrder::Unordered)?.start();
     let mut worker = scan.worker();
     let crate::scan::WorkerStep::Blocked(waiter) = worker.poll()? else {
         panic!("cooperative poll should return a ready waiter")
