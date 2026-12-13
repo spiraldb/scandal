@@ -12,7 +12,6 @@ use arrow_schema::SchemaRef;
 use arrow_select::concat::concat_batches;
 use scandal::ColMask;
 use scandal::host::HostIoDriver;
-use scandal::io::IoScheduler;
 use scandal::operator::probe::{RandomProbe, RandomProbeProgress, RandomProbeWave};
 use scandal_tokio::runtime::ObjectLease;
 use vortex::VortexSessionDefault;
@@ -28,7 +27,6 @@ use crate::table::ScandalTable;
 /// Opaque random-probe handle for point lookups by global row ID.
 pub struct ScandalProbe {
     probe: RandomProbe,
-    scheduler: Arc<IoScheduler>,
     io_driver: Arc<dyn HostIoDriver>,
     session: VortexSession,
     schema: SchemaRef,
@@ -78,16 +76,14 @@ pub extern "C" fn scandal_probe_open(
         let parsed = unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
         let proj = parsed.col_mask.unwrap_or_else(ColMask::all);
 
-        let scheduler = Arc::clone(rt.inner.scheduler());
         let session = VortexSession::default();
         let probe = RandomProbe::open(
             tbl.probe_plan(proj.clone(), &session)?,
             proj,
-            Arc::clone(&scheduler),
+            Arc::clone(rt.inner.scheduler()),
         );
         let handle = ScandalProbe {
             probe,
-            scheduler,
             io_driver: rt.io_driver(),
             session,
             schema: parsed.projected_schema,
@@ -182,7 +178,7 @@ pub extern "C" fn scandal_probe_row_ids(
                         batches.push(RecordBatch::from(struct_arr));
                     }
                     RandomProbeProgress::Blocked(waiter) => {
-                        let completed = p.io_driver.drive_sync(&p.scheduler, 64);
+                        let completed = p.io_driver.drive_sync(p.probe.scheduler(), 64);
                         // A deferred decoder may have woken itself during the poll.
                         if completed == 0 && !waiter.has_advanced() {
                             return Err((
@@ -191,7 +187,8 @@ pub extern "C" fn scandal_probe_row_ids(
                             ));
                         }
                     }
-                    RandomProbeProgress::Yield => {}
+                    // The synchronous caller owns the next turn immediately.
+                    RandomProbeProgress::Yield => continue,
                     RandomProbeProgress::NeedInput => break,
                     RandomProbeProgress::Done => {
                         return Err((

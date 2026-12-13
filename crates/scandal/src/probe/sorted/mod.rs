@@ -187,6 +187,55 @@ mod tests {
     }
 
     #[test]
+    fn missed_wave_yields_after_wake_without_losing_the_held_key() -> VortexResult<()> {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let obj = scheduler.register(ObjectSpec::new(
+            ObjectIdentity::named("sorted-key-wave"),
+            64,
+            None,
+            Some(64),
+        ));
+        let driver = MemoryObjectDriver::new();
+        driver.insert(obj, Bytes::from(vec![0u8; 64]));
+        let data = Arc::new(Plan::Leaf(Arc::new(SortedLeaf::with_io(
+            DType::Primitive(PType::I64, Nullability::NonNullable),
+            vec![0, 3],
+            obj,
+            0,
+        ))));
+        let mut probe = SortedProbe::open(
+            data,
+            FieldId(0),
+            ColMask::all(),
+            SortOrder::ascending_sql(),
+            SortedProbeOrderMode::KeyOrdered,
+            Arc::clone(&scheduler),
+        )
+        .with_max_wave_keys(1);
+        probe.push_input(&[1_i64, 2, 3])?;
+        let SortedProbeProgress::Blocked(waiter) = probe.step()? else {
+            panic!("first key wave needs its page");
+        };
+        assert_eq!(driver.drive_sync(&scheduler, 1), 1);
+        assert!(waiter.has_advanced());
+        // One miss is complete. The next key is runnable without another wake.
+        assert!(matches!(probe.step()?, SortedProbeProgress::Yield));
+        assert_eq!(probe.stats().key_runs_probed, 1);
+        assert_eq!(probe.stats().rows_matched, 0);
+        // No yield before an input boundary. The terminal key is still held.
+        assert!(matches!(probe.step()?, SortedProbeProgress::NeedInput));
+        assert_eq!(probe.stats().key_runs_probed, 2);
+        probe.push_input(&[3])?;
+        probe.finish_input();
+        let batches = drive_probe(&mut probe, &scheduler, &driver)?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 1);
+        assert_eq!(probe.stats().key_runs_probed, 3);
+        assert_eq!(probe.stats().duplicate_keys_collapsed, 1);
+        Ok(())
+    }
+
+    #[test]
     fn sorted_probe_collapses_duplicate_keys_and_emits_matched_batches() {
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let plan = Arc::new(Plan::Leaf(Arc::new(SortedLeaf::in_mem(

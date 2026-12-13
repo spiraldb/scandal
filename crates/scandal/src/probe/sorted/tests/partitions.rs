@@ -509,10 +509,18 @@ fn sortedness_is_local_to_the_window() -> VortexResult<()> {
 fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
     let mut probe = SortedProbe::<i64>::new(leaf(&[1, 2, 3])).with_match_mode(MatchMode::Exclude);
     probe.push_input(&[1])?;
+    let before = probe.stats();
+    assert!(before.total_zones > 0);
     assert!(probe.push_input(&[3, 2]).is_err());
+    assert_eq!(probe.stats(), before, "unvisited zones were never skipped");
     assert!(probe.push_input(&[4]).is_err());
     probe.finish_input();
     assert!(matches!(probe.step()?, SortedProbeProgress::Done));
+    assert_eq!(
+        probe.stats(),
+        before,
+        "a terminal poll must preserve the failure"
+    );
 
     let mut missing = SortedProbe::<i64>::open(
         leaf(&[1, 2, 3]),

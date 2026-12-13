@@ -59,6 +59,8 @@ struct SortedPayloadProjection {
 enum SortedProbePhase<K> {
     NeedInput,
     Done,
+    // Only successful exhaustion proves that the untouched suffix was skipped.
+    Aborted,
     Probing,
     LoadingKeySpans(PendingKeySpanReads<K>),
     FetchingKeys {
@@ -95,7 +97,6 @@ pub struct SortedProbe<K = i64> {
     phase: SortedProbePhase<K>,
     exclude_emitted_upto: Vec<usize>,
     exclude_matched: Vec<Vec<RowSet>>,
-    scheduler: Arc<IoScheduler>,
     io_scope: IoScope,
     io_session: IoSession,
     canonical_slots: CanonicalSlots,
@@ -285,7 +286,6 @@ impl<K: ProbeKey> SortedProbe<K> {
             exclude_emitted_upto,
             exclude_matched,
             cache: ProbeCache::for_scheduler(&scheduler),
-            scheduler,
             io_scope,
             io_session,
             canonical_slots: CanonicalSlots::new(),
@@ -348,6 +348,8 @@ impl<K: ProbeKey> SortedProbe<K> {
     }
 
     /// Overrides the maximum number of deduplicated key runs processed per wave.
+    /// If a wave produces no output and another is ready, step returns
+    /// [SortedProbeProgress::Yield] before starting the next wave.
     #[must_use]
     pub const fn with_max_wave_keys(mut self, max_wave_keys: usize) -> Self {
         self.max_wave_keys = if max_wave_keys == 0 { 1 } else { max_wave_keys };
@@ -356,7 +358,7 @@ impl<K: ProbeKey> SortedProbe<K> {
 
     /// Pushes a sorted batch of probe keys into the RLE `KeyStream`.
     pub fn push_input(&mut self, keys: &[K]) -> VortexResult<()> {
-        if matches!(self.phase, SortedProbePhase::Done) || self.keys.is_closed() {
+        if self.keys.is_closed() {
             vortex_bail!("cannot push keys after sorted probe ended");
         }
         self.keys.push_keys(keys).inspect_err(|_| self.abort())?;
@@ -390,7 +392,7 @@ impl<K: ProbeKey> SortedProbe<K> {
         match self.phase {
             SortedProbePhase::LoadingKeySpans(_) => SortedProbeState::LoadingZones,
             SortedProbePhase::NeedInput => SortedProbeState::NeedInput,
-            SortedProbePhase::Done => SortedProbeState::Done,
+            SortedProbePhase::Done | SortedProbePhase::Aborted => SortedProbeState::Done,
             SortedProbePhase::Probing
             | SortedProbePhase::FetchingKeys { .. }
             | SortedProbePhase::FetchingPayload { .. }
@@ -444,7 +446,7 @@ impl<K: ProbeKey> SortedProbe<K> {
     /// Returns the backing `IoScheduler`.
     #[must_use]
     pub const fn scheduler(&self) -> &Arc<IoScheduler> {
-        &self.scheduler
+        self.io_scope.scheduler()
     }
 
     /// Snapshot of `SortedProbe` zone-skip, RLE key deduplication, and 2-phase I/O telemetry.
@@ -490,7 +492,7 @@ impl<K: ProbeKey> SortedProbe<K> {
     }
 
     fn abort(&mut self) {
-        self.phase = SortedProbePhase::Done;
+        self.phase = SortedProbePhase::Aborted;
         self.metadata_locked = true;
         self.keys.abort();
         self.io_scope.clear();
@@ -504,8 +506,8 @@ impl<K: ProbeKey> SortedProbe<K> {
         }
         loop {
             match std::mem::replace(&mut self.phase, SortedProbePhase::Probing) {
-                SortedProbePhase::Done => {
-                    self.phase = SortedProbePhase::Done;
+                end @ (SortedProbePhase::Done | SortedProbePhase::Aborted) => {
+                    self.phase = end;
                     return Ok(SortedProbeProgress::Done);
                 }
                 SortedProbePhase::NeedInput => {
@@ -520,6 +522,8 @@ impl<K: ProbeKey> SortedProbe<K> {
                         self.phase = SortedProbePhase::LoadingKeySpans(meta);
                         return Ok(SortedProbeProgress::Blocked(waiter));
                     }
+                    // Loading metadata has not consumed a key wave.
+                    continue;
                 }
                 SortedProbePhase::DecodingMatches {
                     mut remaining,
@@ -608,9 +612,9 @@ impl<K: ProbeKey> SortedProbe<K> {
                         if self.match_mode == MatchMode::Exclude {
                             self.evaluate_key_tasks(Vec::new(), ProjectionBatch::default())?;
                         }
-                        continue;
+                    } else {
+                        self.phase = SortedProbePhase::FetchingKeys { tasks, wave };
                     }
-                    self.phase = SortedProbePhase::FetchingKeys { tasks, wave };
                 }
                 SortedProbePhase::FetchingKeys { tasks, mut wave } => {
                     if let Some(waiter) = wave.poll(
@@ -640,6 +644,11 @@ impl<K: ProbeKey> SortedProbe<K> {
                     }
                     self.materialize_matches(matches, wave)?;
                 }
+            }
+            // Returning to Probing completes a wave, including one resumed
+            // after I/O. A held key alone needs input, not another turn.
+            if matches!(self.phase, SortedProbePhase::Probing) && self.keys.has_pending() {
+                return Ok(SortedProbeProgress::Yield);
             }
         }
     }

@@ -833,7 +833,13 @@ impl VortexPassthroughWriter {
                 MergeProgress::Batch(batch) => {
                     self.write_recompressed_batch(batch).await?;
                 }
-                MergeProgress::Yield => continue,
+                MergeProgress::Yield => {
+                    // Merge yields between completed windows or before a refill.
+                    // It has no outstanding read here. Awaiting a driver batch
+                    // could park this writer on another consumer's transfer.
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 MergeProgress::Blocked(waiter) => {
                     drive_or_wait(merge.scheduler(), driver, waiter).await;
                     continue;

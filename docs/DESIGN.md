@@ -196,6 +196,8 @@ Call `step()?` on the worker, probe or merge. Propagate errors independently of 
 
 **Scan.** `ScanWorker::step` executes inline. `drive(ctx, executor)` reuses a host execution context and supports bounded turns and I/O kicks before computation. Both return `WorkerProgress`. `ScanOrder` governs output. `SubtreeRanking` only prioritizes work. A `ZoneRankingHint` cannot establish an `OrderedScanRequirement`. For offload, use `poll` and match `WorkerStep`, which has `Batch`, `Compute(IssuedCompute)`, `Blocked` and `Done`. Submit queued reads before executing the computation. Pass its `ComputeResult` back to the issuing worker via `complete` and consume any returned batch. Call `pause` before relinquishing a runnable pull. A scalar aggregate host takes `worker.take_accumulators()?` once after `Done`. Streamed partials arrive as batches.
 
+A sorted probe yields between key waves when the current wave has no output and the next is ready. A held trailing key instead needs another input or end of input. The wave size controls deduplicated key count. It gives no wall-clock bound. Only successful exhaustion credits the untouched suffix as skipped.
+
 **Probe.** This adapter sketch assumes an upstream source that can produce the next input synchronously. For sorted keys, import `SortedProbeProgress as P` and return borrowed key slices from the source.
 
 ```rust

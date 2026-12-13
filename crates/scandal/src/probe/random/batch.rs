@@ -244,7 +244,7 @@ pub enum RandomProbeState {
 pub enum RandomProbeProgress {
     /// Completed [`RandomProbeBatch`] scattered back in caller `request_idx` order.
     Batch(RandomProbeBatch),
-    /// Internal state transition completed; call `step` again immediately.
+    /// Service queued I/O and resume on another turn. No external wake is promised.
     Yield,
     /// Driver is idle and ready for `push_input(...)` or `finish_input()`.
     NeedInput,

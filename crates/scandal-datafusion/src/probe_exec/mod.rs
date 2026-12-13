@@ -721,8 +721,18 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
                         "sorted probe requested keys after finish_input".to_owned(),
                     ));
                 }
-                SortedProbeProgress::Yield => {}
-                SortedProbeProgress::Done => st.finish_probe(),
+                SortedProbeProgress::Yield => {
+                    st.io.pump.kick();
+                    tokio::task::yield_now().await;
+                }
+                SortedProbeProgress::Done => {
+                    st.finish_probe();
+                    // Even an unbounded wave can finish without a batch.
+                    // Give the host a turn before starting another root.
+                    if !st.queue.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                }
                 SortedProbeProgress::Batch(arr) => {
                     if arr.is_empty() {
                         continue;

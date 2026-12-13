@@ -271,7 +271,7 @@ impl IoScope {
     /// Parent scheduler handle.
     #[inline]
     #[must_use]
-    pub fn scheduler(&self) -> &Arc<IoScheduler> {
+    pub const fn scheduler(&self) -> &Arc<IoScheduler> {
         &self.scheduler
     }
 

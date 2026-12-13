@@ -546,7 +546,10 @@ async fn hydrate_deferred_columns_via_random_probe(
     let probe_batch: RandomProbeBatch = loop {
         match probe.step().map_err(vortex_to_df_err)? {
             RandomProbeProgress::Batch(b) => break b,
-            RandomProbeProgress::Yield => continue,
+            RandomProbeProgress::Yield => {
+                pump.kick();
+                tokio::task::yield_now().await;
+            }
             RandomProbeProgress::Blocked(waiter) => {
                 pump.kick();
                 waiter.wait().await;
