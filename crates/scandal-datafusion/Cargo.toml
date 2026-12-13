@@ -61,6 +61,7 @@ vortex-utils = { workspace = true, features = ["dashmap"] }
 vortex-uuid.workspace = true
 
 [dev-dependencies]
+serde = { version = "1", features = ["derive"] }
 roaring.workspace = true
 scandal-orc = { path = "../scandal-orc", features = ["test-support"] }
 tempfile.workspace = true

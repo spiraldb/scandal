@@ -3959,6 +3959,7 @@ dependencies = [
  "scandal-parquet",
  "scandal-tokio",
  "scandal-vortex",
+ "serde",
  "tempfile",
  "tokio",
  "tracing",
