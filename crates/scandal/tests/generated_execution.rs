@@ -301,7 +301,15 @@ fn materialization_and_coalescing_change_physical_reads() {
     c.layout.materialization = Materialization::Late;
     assert_eq!(extents(&c), vec![0..40]);
     c.layout.dictionary = true;
-    assert_eq!(extents(&c), vec![0..32, 32..37]);
+    // With no matching dictionary entry, the values alone reject the page.
+    assert_eq!(extents(&c), vec![32..37]);
+    let mut mixed = c.clone();
+    mixed.rows[3].score = Some(-1);
+    let reads = extents(&mixed);
+    assert!(
+        reads.contains(&(0..32)) && reads.contains(&(32..42)),
+        "{reads:?}"
+    );
     c.layout.dictionary = false;
     c.layout.materialization = Materialization::Eager;
     assert_eq!(extents(&c), vec![0..40, 40..72, 72..112]);
