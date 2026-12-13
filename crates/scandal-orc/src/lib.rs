@@ -35,8 +35,8 @@ mod tests {
         ReadBatchBuilder,
     };
     use scandal::plan::{
-        AggRequest, CompareOperator, EvidenceSource, FieldId, FloatOrder, IoCx, ScalarCompareMode,
-        ZoneBounds, ZoneSelection, bound,
+        AggRequest, CompareOperator, FieldId, FloatOrder, IoCx, ScalarCompareMode, ZoneBounds,
+        ZoneSelection, ZoneSource, bound,
     };
 
     use super::{OrcBlockCache, OrcBlockKey, OrcGroup, OrcRowIndexZoneSource, OrcStripeLayout};

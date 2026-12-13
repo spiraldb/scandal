@@ -56,9 +56,9 @@ impl DecodeCache {
             Plan::Leaf(_) | Plan::RowSequence(_) if col.0 == 0 && !plan.dtype().is_struct() => {
                 Ok(Some(Arc::clone(plan)))
             }
-            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
-                Self::direct_column(data, masks, col)
-            }
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
+            | Plan::Indexed { data, .. } => Self::direct_column(data, masks, col),
             Plan::Struct { fields, row_count } if fields.validity()?.is_none() => {
                 let projected =
                     ProjectedFields::resolve(fields.as_ref(), *row_count, masks, None, None)?;
@@ -249,6 +249,7 @@ impl DecodeCache {
                 Ok(())
             }
             Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => {

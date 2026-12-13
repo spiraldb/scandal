@@ -13,6 +13,7 @@ impl Plan {
         match self {
             Self::RowSequence(seq) => seq.region_count(),
             Self::WithFileMetadata { data, .. }
+            | Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.work_units(),
@@ -33,6 +34,7 @@ impl Plan {
         match self {
             Self::Lazy(_) => true,
             Self::WithFileMetadata { data, .. }
+            | Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.has_lazy_nodes(),

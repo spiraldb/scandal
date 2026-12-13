@@ -1,4 +1,4 @@
-//! `VortexZoneSource` and `VortexFileZoneSource` [`EvidenceSource`] implementations.
+//! `VortexZoneSource` and `VortexFileZoneSource` [`ZoneSource`] implementations.
 
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -26,8 +26,8 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::{ByteRead, FormatBatch, ObjectId, ReadTarget};
 use scandal::plan::{
-    AggRequest, DynamicExprUpdates, EvidenceCost, EvidenceSource, Field, FieldMaskOps, IntegerSum,
-    IoCx, MetadataRequest, ZoneBounds, ZoneSelection,
+    AggRequest, DynamicExprUpdates, EvidenceCost, Field, FieldMaskOps, IntegerSum, IoCx,
+    MetadataRequest, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 use crate::registry::VortexSharedState;
@@ -43,7 +43,7 @@ mod sums;
 #[cfg(test)]
 mod tests;
 
-/// Column-level [`EvidenceSource`] backed by a Vortex `ZonedLayout` stats table.
+/// Column-level [`ZoneSource`] backed by a Vortex `ZonedLayout` stats table.
 pub struct VortexZoneSource {
     zone_len: u64,
     row_count: u64,
@@ -275,7 +275,7 @@ impl VortexZoneSource {
     }
 }
 
-impl EvidenceSource for VortexZoneSource {
+impl ZoneSource for VortexZoneSource {
     fn zone_ranking_hints(
         &self,
         req: &MetadataRequest,
@@ -617,7 +617,7 @@ impl EvidenceSource for VortexZoneSource {
     }
 }
 
-/// File-level [`EvidenceSource`] wrapping a Vortex root `Plan` with `Footer::statistics()`.
+/// File-level [`ZoneSource`] wrapping a Vortex root `Plan` with `Footer::statistics()`.
 ///
 /// Answers 0-I/O pushdown aggregates (`COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`, `SUM`, `NULL_COUNT`,
 /// and any custom `AggregateFnVTable` recorded in `FileStatistics`) and file-level pruning proofs
@@ -807,7 +807,7 @@ impl VortexFileZoneSource {
     }
 }
 
-impl EvidenceSource for VortexFileZoneSource {
+impl ZoneSource for VortexFileZoneSource {
     fn zone_ranking_hints(
         &self,
         req: &MetadataRequest,

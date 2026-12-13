@@ -58,7 +58,7 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
     let indexed = |data| {
         Arc::new(Plan::Indexed {
             data,
-            evidence: Arc::new(PositiveIndex(index)),
+            index: Arc::new(PositiveIndex(index)),
         })
     };
     let dtype = DType::Struct(
@@ -160,7 +160,7 @@ fn independent_field_probes_cannot_both_claim_the_same_speculative_slot() -> Vor
     let children = (0..2)
         .map(|i| {
             Arc::new(Plan::Indexed {
-                evidence: Arc::new(PositiveIndex(indexes[i])),
+                index: Arc::new(PositiveIndex(indexes[i])),
                 data: Arc::new(Plan::Leaf(Arc::new(Page {
                     data: DataPage(pages[i]),
                     extra: None,

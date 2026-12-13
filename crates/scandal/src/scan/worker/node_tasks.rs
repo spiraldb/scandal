@@ -256,7 +256,7 @@ impl WorkerTask {
     pub(super) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
         match self {
             Self::PendingEvidence { pending, .. } => match pending {
-                PendingEvidence::Index { task, .. } => task.node.sponsor(wait),
+                PendingEvidence::Subtree { task, .. } => task.node.sponsor(wait),
                 PendingEvidence::Fields { tasks, .. } => {
                     let mut active = false;
                     for field in tasks {

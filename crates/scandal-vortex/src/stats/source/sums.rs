@@ -1,7 +1,7 @@
 //! Integer SUM needs a non-null witness because a stored legacy zero is ambiguous.
 
 use scandal::compile::ZoneStats;
-use scandal::plan::{AggRequest, EvidenceSource, ZoneSelection};
+use scandal::plan::{AggRequest, ZoneSelection, ZoneSource};
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::arrays::StructArray;

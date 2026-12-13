@@ -363,9 +363,9 @@ impl VortexPlanBuilder {
         if surviving_windows.len() == 1 && surviving_windows[0] == (0..full_rows) {
             let data_plan = self.registry.lower(footer.layout(), &base_cx)?;
             let plan = if conjuncts.is_empty() {
-                Arc::new(Plan::Indexed {
+                Arc::new(Plan::Zoned {
                     data: data_plan,
-                    evidence: Arc::new(VortexFileZoneSource::new(
+                    zones: Arc::new(VortexFileZoneSource::new(
                         full_rows,
                         footer.statistics().cloned().map(Arc::new),
                         footer.layout().dtype().clone(),

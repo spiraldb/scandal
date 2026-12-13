@@ -158,8 +158,8 @@ mod tests {
     use crate::format::ScanSpec;
     use crate::io::{MetadataCache, ObjectIdentity};
     use crate::plan::{
-        EvidenceCost, EvidenceSource, IndexEvidence, IoCx, LazyLayout, LazyNode, Plan,
-        PreparedIndex, PruneDecision, ScanQuery, ZoneBounds, col, eq, in_list, lit, or,
+        EvidenceCost, IndexEvidence, IoCx, LazyLayout, LazyNode, Plan, PreparedIndex,
+        PruneDecision, ScanQuery, SecondaryIndex, col, eq, in_list, lit, or,
     };
 
     fn test_schema() -> DType {
@@ -316,14 +316,7 @@ mod tests {
         eval_calls: Arc<AtomicUsize>,
     }
 
-    impl EvidenceSource for PrepEvidence {
-        fn zone_bounds(&self) -> ZoneBounds {
-            ZoneBounds::Fixed {
-                zone_len: 100,
-                row_count: 100,
-            }
-        }
-
+    impl SecondaryIndex for PrepEvidence {
         fn prepare_index(
             &self,
             conjunct: &CompiledConjunct,

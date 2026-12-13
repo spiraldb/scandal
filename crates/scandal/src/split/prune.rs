@@ -12,35 +12,28 @@ use crate::compile::EvidenceEvaluator;
 use crate::format::ScanRequest;
 use crate::io::IoScheduler;
 use crate::plan::{
-    EvidenceCost, EvidenceSource, IndexEvidence, NodeTask, Plan, PreparedIndex, RowSet, ZoneBounds,
+    EvidenceCost, IndexEvidence, NodeTask, Plan, RowSet, SecondaryIndex, ZoneBounds, ZoneSource,
 };
 
 #[derive(Debug)]
-enum PrunePhase {
-    EvalFalsify {
-        c_idx: usize,
-        task: NodeTask<Mask>,
-    },
-    EvalIndex {
-        c_idx: usize,
-        task: NodeTask<IndexEvidence>,
-    },
+struct ZoneProof {
+    c_idx: usize,
+    task: NodeTask<Mask>,
 }
 
-/// Sans-IO state machine evaluating `ScanRequest::open_conjuncts` against an `EvidenceSource`.
+/// Sans-IO state machine evaluating `ScanRequest::open_conjuncts` against an `ZoneSource`.
 #[derive(Debug)]
-pub(crate) struct IndexedPruneDriver {
-    evidence: Arc<dyn EvidenceSource>,
-    total_rows: u64,
+pub(crate) struct ZonePruner {
+    evidence: Arc<dyn ZoneSource>,
     bounds: ZoneBounds,
     request: Arc<ScanRequest>,
     live: Vec<bool>,
-    phase: Option<PrunePhase>,
+    phase: Option<ZoneProof>,
 }
 
-impl IndexedPruneDriver {
+impl ZonePruner {
     pub(crate) fn start(
-        evidence: Arc<dyn EvidenceSource>,
+        evidence: Arc<dyn ZoneSource>,
         data: &Plan,
         request: Arc<ScanRequest>,
         scheduler: &Arc<IoScheduler>,
@@ -49,11 +42,9 @@ impl IndexedPruneDriver {
         if bounds.is_empty() || !bounds.covers_plan(data) {
             return None;
         }
-        let total_rows = data.row_count();
         let nzones = bounds.len();
         let mut driver = Self {
             evidence,
-            total_rows,
             bounds,
             request,
             live: vec![true; nzones],
@@ -67,7 +58,7 @@ impl IndexedPruneDriver {
         self.bounds.len()
     }
 
-    /// Polls active `EvidenceSource` futures; returns `Poll::Ready(Ok(Some(surviving_runs)))` when
+    /// Polls active `ZoneSource` futures; returns `Poll::Ready(Ok(Some(surviving_runs)))` when
     /// partial zones survive, `Poll::Ready(Ok(None))` when all zones survive unpruned, or
     /// `Poll::Ready(Ok(Some(vec![])))` when 100% of zones are pruned.
     pub(crate) fn poll(
@@ -82,53 +73,25 @@ impl IndexedPruneDriver {
                 return Poll::Ready(Ok(self.finalize_runs()));
             };
 
-            match &mut phase {
-                PrunePhase::EvalFalsify { c_idx, task } => match task.poll(cx) {
-                    Poll::Ready(Ok(falsified_mask)) => {
-                        let n = nzones.min(falsified_mask.len());
-                        for (z, live) in self.live.iter_mut().enumerate().take(n) {
-                            if falsified_mask.value(z) {
+            match phase.task.poll(cx) {
+                Poll::Ready(Ok(mask)) => {
+                    if mask.len() == nzones {
+                        for (z, live) in self.live.iter_mut().enumerate() {
+                            if mask.value(z) {
                                 *live = false;
                             }
                         }
                         if self.live.iter().all(|&b| !b) {
                             return Poll::Ready(Ok(Some(Vec::new())));
                         }
-                        let cur_c = *c_idx;
-                        if !self.maybe_start_index(cur_c, scheduler) {
-                            self.advance_conjunct(cur_c + 1, scheduler);
-                        }
                     }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => {
-                        self.phase = Some(phase);
-                        return Poll::Pending;
-                    }
-                },
-                PrunePhase::EvalIndex { c_idx, task } => match task.poll(cx) {
-                    Poll::Ready(Ok(ev)) => {
-                        if let IndexEvidence::Candidates(cand) | IndexEvidence::Exact(cand) = ev {
-                            for (z, is_live) in self.live.iter_mut().enumerate() {
-                                if *is_live
-                                    && let Some(r) = self.bounds.range(z)
-                                    && cand.intersect(&RowSet::from_range(r)).is_empty()
-                                {
-                                    *is_live = false;
-                                }
-                            }
-                            if self.live.iter().all(|&b| !b) {
-                                return Poll::Ready(Ok(Some(Vec::new())));
-                            }
-                        }
-                        let next_c = *c_idx + 1;
-                        self.advance_conjunct(next_c, scheduler);
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => {
-                        self.phase = Some(phase);
-                        return Poll::Pending;
-                    }
-                },
+                    self.advance_conjunct(phase.c_idx + 1, scheduler);
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    self.phase = Some(phase);
+                    return Poll::Pending;
+                }
             }
         }
     }
@@ -151,42 +114,12 @@ impl IndexedPruneDriver {
                             .await
                     })
                 });
-                self.phase = Some(PrunePhase::EvalFalsify { c_idx, task });
-                return;
-            }
-            if self.maybe_start_index(c_idx, scheduler) {
+                self.phase = Some(ZoneProof { c_idx, task });
                 return;
             }
             c_idx += 1;
         }
         self.phase = None;
-    }
-
-    fn maybe_start_index(&mut self, c_idx: usize, scheduler: &Arc<IoScheduler>) -> bool {
-        let Some(conj) = self.request.open_conjuncts().get(c_idx) else {
-            return false;
-        };
-        let prepared: Option<Arc<dyn PreparedIndex>> = match self.evidence.prepare_index(conj) {
-            Some((EvidenceCost::InMemory, idx)) => Some(Arc::from(idx)),
-            Some(_) => return false,
-            None => {
-                if self.evidence.index_cost(&conj.eval) != Some(EvidenceCost::InMemory) {
-                    return false;
-                }
-                None
-            }
-        };
-        let ev = Arc::clone(&self.evidence);
-        let arg = (prepared, conj.eval.clone(), 0..self.total_rows);
-        let task = NodeTask::new(ev, arg, scheduler, |src, (prep, ce, rr), io_cx| {
-            if let Some(idx) = prep {
-                idx.eval(rr.clone(), io_cx)
-            } else {
-                src.eval_index(ce, rr.clone(), io_cx)
-            }
-        });
-        self.phase = Some(PrunePhase::EvalIndex { c_idx, task });
-        true
     }
 
     fn finalize_runs(&mut self) -> Option<Vec<Range<u64>>> {
@@ -212,4 +145,50 @@ impl IndexedPruneDriver {
         }
         Some(runs)
     }
+}
+
+/// Only resident lookups can reduce a split. The resulting restriction
+/// survives slicing in child coordinates. Each split runs its own residual,
+/// even if the lookup happened to be exact for the original query.
+pub(super) fn lookup_rows(
+    indexes: Vec<Arc<dyn SecondaryIndex>>,
+    request: Arc<ScanRequest>,
+    rows: u64,
+    scheduler: &Arc<IoScheduler>,
+) -> NodeTask<Option<RowSet>> {
+    NodeTask::new(request, indexes, scheduler, move |request, indexes, io| {
+        Box::pin(async move {
+            let mut candidates: Option<RowSet> = None;
+            for conjunct in request.open_conjuncts() {
+                for source in indexes {
+                    let answer = match source.prepare_index(conjunct) {
+                        Some((EvidenceCost::InMemory, prepared)) => {
+                            prepared.eval(0..rows, io).await?
+                        }
+                        Some(_) => continue,
+                        None if source.index_cost(&conjunct.eval)
+                            == Some(EvidenceCost::InMemory) =>
+                        {
+                            source.eval_index(&conjunct.eval, 0..rows, io).await?
+                        }
+                        None => continue,
+                    };
+                    if let IndexEvidence::Candidates(hits) | IndexEvidence::Exact(hits) =
+                        answer.within_child(rows)
+                    {
+                        let hits = match candidates.take() {
+                            Some(previous) => previous.intersect(&hits),
+                            None => hits,
+                        };
+                        if hits.is_empty() {
+                            return Ok(Some(hits));
+                        }
+                        candidates = Some(hits);
+                    }
+                    break;
+                }
+            }
+            Ok(candidates)
+        })
+    })
 }

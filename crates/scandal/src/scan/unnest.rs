@@ -313,7 +313,10 @@ pub(crate) fn prune_elem_zones<'a>(
             return Ok((elem_rows, 0));
         }
         match elem_plan {
-            Plan::Indexed { data, evidence } => {
+            Plan::Zoned {
+                data,
+                zones: evidence,
+            } => {
                 let Some(mut zones) =
                     ElementZones::new(data, None, evidence.zone_bounds(), &elem_rows)
                 else {
@@ -344,6 +347,7 @@ pub(crate) fn prune_elem_zones<'a>(
                 Ok((next_rows, pruned_zones + sub_pruned))
             }
             Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => {
                 prune_elem_zones(data, elem_rows, elem_conjuncts, io, exec_ctx).await
@@ -365,7 +369,11 @@ pub(crate) fn prune_elem_zones<'a>(
                     if any_ancestor_nullable && conj.single_path_null_can_satisfy {
                         continue;
                     }
-                    if let Plan::Indexed { data, evidence } = col_plan.as_ref() {
+                    if let Plan::Zoned {
+                        data,
+                        zones: evidence,
+                    } = col_plan.without_indexes()
+                    {
                         let Some(mut zones) = ElementZones::new(
                             data,
                             Some(elem_plan.row_count()),
@@ -772,7 +780,8 @@ fn collect_parent_reads_with_orig_cache(
         }
         return Ok(());
     }
-    if let Plan::Indexed { data, .. }
+    if let Plan::Zoned { data, .. }
+    | Plan::Indexed { data, .. }
     | Plan::WithFileMetadata { data, .. }
     | Plan::Selected { data, .. }
     | Plan::Deleted { data, .. } = plan
@@ -1005,7 +1014,8 @@ fn decode_parent_plan_with_orig_cache(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let mut cur = plan;
-    while let Plan::Indexed { data, .. }
+    while let Plan::Zoned { data, .. }
+    | Plan::Indexed { data, .. }
     | Plan::WithFileMetadata { data, .. }
     | Plan::Selected { data, .. }
     | Plan::Deleted { data, .. } = cur

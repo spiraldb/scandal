@@ -2144,7 +2144,9 @@ async fn bench_puffin_dv_vortex_nvme(
 
 fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
     let base = match plan.as_ref() {
-        Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => data,
+        Plan::WithFileMetadata { data, .. }
+        | Plan::Zoned { data, .. }
+        | Plan::Indexed { data, .. } => data,
         _ => plan,
     };
     if let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = base.as_ref() {
@@ -2761,6 +2763,7 @@ fn collect_announce_reads(
             }
         }
         Plan::WithFileMetadata { data, .. }
+        | Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => {

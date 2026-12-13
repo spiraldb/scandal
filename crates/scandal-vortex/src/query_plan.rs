@@ -18,8 +18,8 @@ use scandal::compile::Blueprint;
 use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::kernel::RowSet;
 use scandal::plan::{
-    AggRequest, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, IoCx, LazyLayout,
-    LazyNode, MetadataRequest, Plan, RowRestriction, ScanQuery, ValueBound, ZoneSelection,
+    AggRequest, Field, FieldId, FieldMask, FieldMaskOps, IoCx, LazyLayout, LazyNode,
+    MetadataRequest, Plan, RowRestriction, ScanQuery, ValueBound, ZoneSelection, ZoneSource,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -648,9 +648,9 @@ impl VortexLazyTableFile {
                 Some(Arc::new(stats.clone())),
                 self.dtype.clone(),
             );
-            return Ok(Arc::new(Plan::Indexed {
+            return Ok(Arc::new(Plan::Zoned {
                 data: plan,
-                evidence: Arc::new(evidence),
+                zones: Arc::new(evidence),
             }));
         }
         Ok(plan)

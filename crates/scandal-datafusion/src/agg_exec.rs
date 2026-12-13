@@ -358,7 +358,7 @@ fn bind_extremum_fn(data_type: &DataType, is_max: bool) -> AggregateFnRef {
 /// Pump traffic includes concurrent users of the same runtime.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScandalAggTelemetry {
-    /// Number of zones answered completely in 0 leaf I/O from `EvidenceSource` summaries.
+    /// Number of zones answered completely in 0 leaf I/O from `ZoneSource` summaries.
     pub zones_folded_zero_io: u64,
     /// Number of uncertain or fallback zones requiring leaf column reads.
     pub zones_scanned_fallback: u64,

@@ -65,9 +65,9 @@ use scandal::io::{
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
     AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColMask, EvalCx,
-    EvidenceSource, ExecutionArgs, FieldId, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
-    ReadBuffers, RowSet, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
-    ScalarFnVTable, ShareId, ZoneBounds, ZoneSelection, and, col, eq, lit, not, pack,
+    ExecutionArgs, FieldId, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
+    ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
+    ShareId, ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, lit, not, pack,
 };
 use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
@@ -694,7 +694,7 @@ struct TestFloatZoneSource {
     zones: Vec<(Range<u64>, ZoneStats)>,
 }
 
-impl EvidenceSource for TestFloatZoneSource {
+impl ZoneSource for TestFloatZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -1203,8 +1203,8 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         ],
     });
 
-    let zoned_clean_plan = Arc::new(Plan::Indexed {
-        evidence: all_clean_zones,
+    let zoned_clean_plan = Arc::new(Plan::Zoned {
+        zones: all_clean_zones,
         data: Plan::from_partitions(float_dt.clone(), vec![z0_leaf, z1_leaf, z2_leaf]),
     });
 
@@ -1293,8 +1293,8 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         ],
     });
 
-    let zoned_mixed_plan = Arc::new(Plan::Indexed {
-        evidence: mixed_zones,
+    let zoned_mixed_plan = Arc::new(Plan::Zoned {
+        zones: mixed_zones,
         data: Plan::from_partitions(float_dt, vec![h0_leaf, h1_leaf, h2_leaf]),
     });
 

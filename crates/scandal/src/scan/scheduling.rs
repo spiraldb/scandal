@@ -12,7 +12,7 @@ use crate::compile::evidence::CompiledProof;
 use crate::io::IoRequest;
 use crate::kernel::ObjectLatencyProfile;
 use crate::plan::EvidenceCost;
-use crate::plan::PreparedIndex;
+use crate::plan::{PreparedIndex, SecondaryIndex, ZoneSource};
 use std::sync::Arc;
 use vortex_array::expr::BoundExpression;
 
@@ -58,7 +58,7 @@ impl EvidenceAction {
 #[derive(Clone, Debug)]
 pub(super) enum IndexProbe {
     Prepared(Arc<dyn PreparedIndex>),
-    Direct(BoundExpression),
+    Direct(Arc<dyn SecondaryIndex>, BoundExpression),
 }
 
 #[derive(Clone, Debug)]
@@ -79,12 +79,9 @@ impl EvidenceBinding {
     pub(super) fn evaluate(
         self,
         action: EvidenceAction,
-        prepared: Option<Arc<dyn PreparedIndex>>,
+        probe: Option<IndexProbe>,
     ) -> EvidencePlan {
-        let index = action.should_probe().then(|| match prepared {
-            Some(index) => IndexProbe::Prepared(index),
-            None => IndexProbe::Direct(self.predicate),
-        });
+        let index = probe.filter(|_| action.should_probe());
         EvidencePlan {
             decision_id: 0,
             falsify: self.falsify,
@@ -149,7 +146,7 @@ impl EvidencePlan {
     pub(super) fn reprice(
         &mut self,
         scheduler: &crate::io::IoScheduler,
-        source: &dyn crate::plan::EvidenceSource,
+        source: Option<&dyn ZoneSource>,
         peers: Option<usize>,
         observer: Option<&observe::Observer>,
     ) -> bool {
@@ -166,8 +163,8 @@ impl EvidencePlan {
         // still yield while an unrelated index remains cold.
         let zones = self.zone_bytes.is_some();
         let cost = if zones {
-            source.zone_stat_cost()
-        } else if let Some(IndexProbe::Direct(predicate)) = &self.index {
+            source.and_then(ZoneSource::zone_stat_cost)
+        } else if let Some(IndexProbe::Direct(source, predicate)) = &self.index {
             source.index_cost(predicate)
         } else {
             Some(EvidenceCost::RequiresIo { estimated_bytes })

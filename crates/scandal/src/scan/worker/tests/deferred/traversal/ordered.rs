@@ -236,9 +236,9 @@ fn ancestor_seam_survives_wrapped_estimated_zero_until_file_open() -> VortexResu
             decision: PruneDecision::MayMatch,
             exact: false,
         })));
-        let indexed = Arc::new(Plan::Indexed {
+        let indexed = Arc::new(Plan::Zoned {
             data: file.clone(),
-            evidence: Arc::new(FixedI64ZoneSource { zones: Vec::new() }),
+            zones: Arc::new(FixedI64ZoneSource { zones: Vec::new() }),
         });
         for child in [file, indexed] {
             let input = Arc::new(Plan::Deleted {
@@ -334,9 +334,9 @@ fn wrappers_compete_for_the_same_opening_capacity() -> VortexResult<()> {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let children: Vec<_> = (0..32)
             .map(|i| {
-                Arc::new(Plan::Indexed {
+                Arc::new(Plan::Zoned {
                     data: groups(&scheduler, i),
-                    evidence: Arc::new(FixedI64ZoneSource { zones: Vec::new() }),
+                    zones: Arc::new(FixedI64ZoneSource { zones: Vec::new() }),
                 })
             })
             .collect();

@@ -8,11 +8,11 @@ use rustc_hash::FxHashMap;
 use scandal::compile::MembershipClause;
 use scandal::format::IndexProbeCounters;
 use scandal::plan::{
-    BoundExpression, EvidenceCost, EvidenceSource, FieldId, IndexEvidence, IoCx, RegionIndex,
-    RowSet, ZoneBounds,
+    BoundExpression, EvidenceCost, FieldId, IndexEvidence, IoCx, Plan, RootIndex, RowSet,
+    SecondaryIndex,
 };
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
@@ -26,6 +26,8 @@ use values::{all_vortex_scalars_absent, populate_sbbf_from_arrow};
 /// zone maps span the entire key domain.
 #[derive(Debug)]
 pub struct VortexZoneBloomIndex {
+    // Keep the allocation identity alive without retaining the table.
+    snapshot: Weak<Plan>,
     zone_rows: u64,
     ranges: Vec<RangeBloomFilters>,
     fields: FxHashMap<FieldId, FieldRef>,
@@ -47,13 +49,14 @@ fn compatible_key_type(left: &DataType, right: &DataType) -> bool {
 }
 
 impl VortexZoneBloomIndex {
-    pub(crate) fn compatible_with(&self, schema: &Schema) -> bool {
-        self.fields.iter().all(|(col, expected)| {
-            schema.fields().get(col.0).is_some_and(|actual| {
-                actual.name() == expected.name()
-                    && compatible_key_type(actual.data_type(), expected.data_type())
+    pub(crate) fn compatible_with(&self, root: &Arc<Plan>, schema: &Schema) -> bool {
+        self.snapshot.ptr_eq(&Arc::downgrade(root))
+            && self.fields.iter().all(|(col, expected)| {
+                schema.fields().get(col.0).is_some_and(|actual| {
+                    actual.name() == expected.name()
+                        && compatible_key_type(actual.data_type(), expected.data_type())
+                })
             })
-        })
     }
 
     pub(super) fn has_column(&self, col: FieldId) -> bool {
@@ -66,9 +69,12 @@ impl VortexZoneBloomIndex {
     /// `ZonedLayout`), zones counted from each range's start, and target false-positive
     /// probability `fpp` (e.g. `0.01`).
     ///
-    /// The index is keyed by the table's rows alone: a part of the table plan uses the filters of
-    /// every range it overlaps, however the table's files split its rows.
+    /// The caller supplies batches from this immutable root, in physical
+    /// row order before deletes. The batches may cover a prefix and may
+    /// cross file boundaries. Reopening or reordering the table requires a
+    /// new index even when the schema and row count remain unchanged.
     pub fn try_from_file_batches(
+        root: &Arc<Plan>,
         schema: &Schema,
         file_batches: &[Vec<RecordBatch>],
         indexed_cols: &[usize],
@@ -159,7 +165,13 @@ impl VortexZoneBloomIndex {
             start += total_rows;
         }
 
+        if !root.has_exact_row_count() || start > root.row_count() {
+            return Err(DataFusionError::Plan(
+                "Bloom input needs a verified physical range in the supplied root".into(),
+            ));
+        }
         Ok(Self {
+            snapshot: Arc::downgrade(root),
             zone_rows: z_rows,
             fields,
             ranges,
@@ -273,8 +285,8 @@ impl BoundSidecar {
     }
 }
 
-impl RegionIndex for BoundSidecar {
-    fn bind(self: Arc<Self>, rows: Range<u64>) -> Option<Arc<dyn EvidenceSource>> {
+impl RootIndex for BoundSidecar {
+    fn bind_physical_rows(self: Arc<Self>, rows: Range<u64>) -> Option<Arc<dyn SecondaryIndex>> {
         if rows.is_empty() || !self.index.has_filters_over(rows.clone()) {
             return None;
         }
@@ -291,28 +303,7 @@ struct VortexBloomEvidenceSource {
     rows: Range<u64>,
 }
 
-impl EvidenceSource for VortexBloomEvidenceSource {
-    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
-        None
-    }
-
-    fn zone_bounds(&self) -> ZoneBounds {
-        let start = self.rows.start;
-        let mut zones = Vec::new();
-        let mut next = start;
-        for zone in self.sidecar.index.zones_over(self.rows.clone()) {
-            if next < zone.rows.start {
-                zones.push(next - start..zone.rows.start - start);
-            }
-            zones.push(zone.rows.start - start..zone.rows.end - start);
-            next = zone.rows.end;
-        }
-        if next < self.rows.end {
-            zones.push(next - start..self.rows.end - start);
-        }
-        ZoneBounds::Ragged(zones.into())
-    }
-
+impl SecondaryIndex for VortexBloomEvidenceSource {
     fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
         let clauses = self.sidecar.clauses(predicate);
         let mut filter_bytes = None::<u64>;
@@ -336,7 +327,7 @@ impl EvidenceSource for VortexBloomEvidenceSource {
     fn eval_index(
         &self,
         conjunct: &BoundExpression,
-        _row_range: Range<u64>,
+        row_range: Range<u64>,
         _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
         let clauses = self.sidecar.clauses(conjunct);
@@ -348,9 +339,14 @@ impl EvidenceSource for VortexBloomEvidenceSource {
         // covers survive.
         let start = self.rows.start;
         let mut surviving = Vec::new();
-        let mut next = start;
+        let request = start.saturating_add(row_range.start)
+            ..start.saturating_add(row_range.end).min(self.rows.end);
+        if request.is_empty() {
+            return Box::pin(async { Ok(IndexEvidence::Unknown) });
+        }
+        let mut next = request.start;
         let mut pruned_zones = 0_u64;
-        for zone in self.sidecar.index.zones_over(self.rows.clone()) {
+        for zone in self.sidecar.index.zones_over(request.clone()) {
             if clauses
                 .iter()
                 .any(|(id, _)| zone.range.columns.contains_key(id))
@@ -363,7 +359,7 @@ impl EvidenceSource for VortexBloomEvidenceSource {
                 pruned_zones += 1;
             }
         }
-        surviving.push(next - start..self.rows.end - start);
+        surviving.push(next - start..request.end - start);
 
         let evidence = if pruned_zones > 0 {
             self.sidecar.counters.record_pruned(pruned_zones);

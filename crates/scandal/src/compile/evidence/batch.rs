@@ -29,7 +29,7 @@ use vortex_expr::bound::{eq, lit};
 use vortex_expr::lambda::row_count::{contains_row_count, substitute_row_count};
 use vortex_mask::Mask;
 
-use crate::plan::{EvidenceSource, IoCx, ZoneBounds, ZoneStatRequest};
+use crate::plan::{IoCx, ZoneBounds, ZoneSource, ZoneStatRequest};
 
 use super::{CompiledProof, CompiledStatSlot, EvidenceEvaluator};
 
@@ -40,7 +40,7 @@ type StatKey = (BoundExpression, AggregateFnRef, DType);
 /// One source, one physical partition and one query snapshot. Drop the batch
 /// when the snapshot changes. No proof mask or aggregate state is retained.
 pub(crate) struct ProofBatch<'a> {
-    source: &'a dyn EvidenceSource,
+    source: &'a dyn ZoneSource,
     bounds: &'a ZoneBounds,
     columns: Option<FxHashMap<StatKey, ArrayRef>>,
     row_counts: Option<ArrayRef>,
@@ -49,7 +49,7 @@ pub(crate) struct ProofBatch<'a> {
 impl<'a> ProofBatch<'a> {
     /// Disable sharing for a single proof, whose slots are already deduplicated.
     pub(crate) fn new(
-        source: &'a dyn EvidenceSource,
+        source: &'a dyn ZoneSource,
         bounds: &'a ZoneBounds,
         share_stats: bool,
     ) -> Self {

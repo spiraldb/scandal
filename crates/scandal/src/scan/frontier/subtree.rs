@@ -1,6 +1,6 @@
 //! Facts and resources inherited by descendants of a pending subtree.
 use super::{FilePermit, PartitionRun, RowPlacement, ZoneRecheck};
-use crate::plan::{LazyLayout, Plan, RegionIndex, RowSequence};
+use crate::plan::{LazyLayout, Plan, RootIndex, RowSequence};
 use crate::scan::planner::fold::AggregateDemand;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -56,7 +56,7 @@ impl SourcePosition {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SubtreeContext {
     pub(crate) row_placement: RowPlacement,
-    pub(crate) index: Option<Arc<dyn RegionIndex>>,
+    pub(crate) root_index: Option<Arc<dyn RootIndex>>,
     pub(crate) aggregates: AggregateDemand,
     pub(crate) position: SourcePosition,
     /// A physical child may have its own exact extent without covering the scan.
@@ -81,10 +81,10 @@ pub(crate) struct SubtreeResources {
 }
 
 impl SubtreeContext {
-    pub(crate) fn root(plan: &Plan, reverse: bool, index: Option<Arc<dyn RegionIndex>>) -> Self {
+    pub(crate) fn root(plan: &Plan, reverse: bool, index: Option<Arc<dyn RootIndex>>) -> Self {
         Self {
             row_placement: RowPlacement::root(0, plan.row_domain(), reverse),
-            index,
+            root_index: index,
             ..Self::default()
         }
     }
@@ -92,14 +92,17 @@ impl SubtreeContext {
     /// Transparent wrappers keep their physical domain even when they
     /// restrict the live selection. Bind once at the first compacting
     /// expansion or terminal, after crossing any directory boundaries.
-    pub(crate) fn bind_index(&mut self, plan: &mut Arc<Plan>, root_deletes: bool) {
-        if self.index.is_none() {
+    pub(crate) fn bind_root_index(&mut self, plan: &mut Arc<Plan>, root_deletes: bool) {
+        if self.root_index.is_none() {
             return;
         }
-        match plan.as_ref() {
+        let mut child = plan.as_ref();
+        while let Plan::Indexed { data, .. } | Plan::Zoned { data, .. } = child {
+            child = data;
+        }
+        match child {
             Plan::RowSequence(_)
             | Plan::WithFileMetadata { .. }
-            | Plan::Indexed { .. }
             | Plan::Selected { .. }
             | Plan::Deleted { .. } => return,
             Plan::Lazy(node)
@@ -113,13 +116,13 @@ impl SubtreeContext {
             }
             _ => {}
         }
-        if let Some(index) = self.index.take()
+        if let Some(index) = self.root_index.take()
             && let RowPlacement::Root { span, .. } = self.row_placement
-            && let Some(evidence) = index.bind(span.rows())
+            && let Some(evidence) = index.bind_physical_rows(span.rows())
         {
             *plan = Arc::new(Plan::Indexed {
                 data: Arc::clone(plan),
-                evidence,
+                index: evidence,
             });
         }
     }

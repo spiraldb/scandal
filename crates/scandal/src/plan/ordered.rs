@@ -88,9 +88,9 @@ impl Prefix {
             return Ok(None);
         }
         match plan.as_ref() {
-            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
-                self.visit(data, rows)
-            }
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
+            | Plan::Indexed { data, .. } => self.visit(data, rows),
             Plan::Selected { data, restriction } => {
                 restriction.validate(data)?;
                 self.visit(data, restriction.apply(&rows))

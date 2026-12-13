@@ -3,9 +3,7 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
-use scandal::plan::{
-    AggRequest, EvidenceSource, FieldId, IntegerSum, IoCx, SumWidth, ZoneSelection,
-};
+use scandal::plan::{AggRequest, FieldId, IntegerSum, IoCx, SumWidth, ZoneSelection, ZoneSource};
 use vortex_array::aggregate_fn::fns::bounded_max::{
     BOUNDED_MAX_BOUND, BOUNDED_MAX_UNKNOWN, BoundedMax, BoundedMaxOptions,
 };

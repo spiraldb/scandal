@@ -21,9 +21,9 @@ use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
 use scandal::io::IoRequest;
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, BoundExpression, EvalCx, EvidenceCost, EvidenceSource,
-    IndexEvidence, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
-    ZoneSelection, lit, lt, root,
+    AggRequest, AggregateFnVTableExt, BoundExpression, EvalCx, EvidenceCost, IndexEvidence, IoCx,
+    LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, SecondaryIndex, ZoneBounds,
+    ZoneSelection, ZoneSource, lit, lt, root,
 };
 use scandal::scan::{OrderMode, PriorityOrder, Scan, WorkerProgress};
 use scandal::split::ResolvedDeleteSource;
@@ -61,26 +61,9 @@ struct LessThanTen {
     has_partial: bool,
 }
 
-impl EvidenceSource for LessThanTen {
+impl ZoneSource for LessThanTen {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Ragged(Arc::from([0..3, 3..8, 8..10, 10..12]))
-    }
-
-    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
-        Some(EvidenceCost::InMemory)
-    }
-
-    fn eval_index<'a>(
-        &'a self,
-        _: &'a BoundExpression,
-        span: Range<u64>,
-        _: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-        Box::pin(async move {
-            let hits = RowSet::from_ranges([0..4, 7..8, 10..12]);
-            let selected = hits.intersect(&RowSet::from_range(span));
-            Ok(IndexEvidence::Exact(selected))
-        })
     }
 
     fn eval_aggregate<'a>(
@@ -127,9 +110,13 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
             );
             let query = Blueprint::compile_aggregates(Some(filter), vec![sum]);
             let leaf = Arc::clone(&values);
+            let source = Arc::new(LessThanTen { has_partial });
             let plan = Plan::Indexed {
-                data: Arc::new(Plan::Leaf(leaf)),
-                evidence: Arc::new(LessThanTen { has_partial }),
+                data: Arc::new(Plan::Zoned {
+                    data: Arc::new(Plan::Leaf(leaf)),
+                    zones: Arc::<LessThanTen>::clone(&source),
+                }),
+                index: source,
             };
             let plan = if delete {
                 Plan::Deleted {
@@ -178,7 +165,7 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
 #[derive(Debug)]
 struct LaterFirst;
 
-impl EvidenceSource for LaterFirst {
+impl ZoneSource for LaterFirst {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 5,
@@ -210,9 +197,9 @@ fn later_metadata_does_not_win_first_over_earlier_data() -> VortexResult<()> {
     });
     let first = AggRequest::root(values.dtype().clone(), First.bind(EmptyOptions));
     let query = Blueprint::compile_aggregates(None, vec![first]);
-    let plan = Plan::Indexed {
+    let plan = Plan::Zoned {
         data: Arc::new(Plan::Leaf(values)),
-        evidence: Arc::new(LaterFirst),
+        zones: Arc::new(LaterFirst),
     };
     let scan = Scan::open(
         Arc::new(plan),
@@ -235,7 +222,7 @@ fn later_metadata_does_not_win_first_over_earlier_data() -> VortexResult<()> {
 #[derive(Debug)]
 struct LaterSums;
 
-impl EvidenceSource for LaterSums {
+impl ZoneSource for LaterSums {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 1,
@@ -282,9 +269,9 @@ fn signed_sum_keeps_the_earlier_negative_term_before_the_overflow_boundary() -> 
         SumV2.bind(NumericalAggregateOpts::default()),
     );
     let query = Blueprint::compile_aggregates(None, vec![sum]);
-    let plan = Plan::Indexed {
+    let plan = Plan::Zoned {
         data: Arc::new(Plan::Leaf(values)),
-        evidence: Arc::new(LaterSums),
+        zones: Arc::new(LaterSums),
     };
     let order = PriorityOrder::descending(root().bind(plan.dtype())?).with_min_zone_rows(1);
     let plan = Arc::new(plan);
@@ -314,4 +301,23 @@ fn check_sum(scan: &Scan) -> VortexResult<()> {
         }
     }
     vortex_bail!("in-memory scan did not finish")
+}
+
+impl SecondaryIndex for LessThanTen {
+    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+        Some(EvidenceCost::InMemory)
+    }
+
+    fn eval_index<'a>(
+        &'a self,
+        _: &'a BoundExpression,
+        span: Range<u64>,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+        Box::pin(async move {
+            let hits = RowSet::from_ranges([0..4, 7..8, 10..12]);
+            let selected = hits.intersect(&RowSet::from_range(span));
+            Ok(IndexEvidence::Exact(selected))
+        })
+    }
 }

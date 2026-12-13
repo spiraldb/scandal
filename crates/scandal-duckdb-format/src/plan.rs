@@ -447,7 +447,7 @@ impl DuckDbDatabase {
     }
 }
 
-/// Builder lowering a [`DuckDbTableMeta`] into `Plan::RowSequence` -> (`Plan::Lazy` | `Plan::Deleted` -> `Plan::Indexed` -> `Plan::Struct`).
+/// Builder lowering a [`DuckDbTableMeta`] into `Plan::RowSequence` -> (`Plan::Lazy` | `Plan::Deleted` -> `Plan::Zoned` -> `Plan::Struct`).
 #[derive(Clone, Debug)]
 pub struct DuckDbPlanBuilder {
     object_id: ObjectId,
@@ -577,9 +577,9 @@ pub(crate) fn build_single_row_group_plan(
 
     let evidence = DuckDbRowGroupEvidence::new(Arc::clone(table), Arc::clone(meta_store), rg_idx)
         .with_object_id(object_id);
-    let indexed_plan = Arc::new(Plan::Indexed {
+    let indexed_plan = Arc::new(Plan::Zoned {
         data: struct_plan,
-        evidence: Arc::new(evidence),
+        zones: Arc::new(evidence),
     });
 
     if let Some(ref deleted) = rg.deleted_rows {

@@ -5,8 +5,7 @@ use rustc_hash::FxHashMap;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::format::ZoneAnswers;
 use scandal::plan::{
-    AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, MetadataRequest, ValueBound,
-    ZoneBounds,
+    AggRequest, FieldId, FieldMaskOps, IoCx, MetadataRequest, ValueBound, ZoneBounds, ZoneSource,
 };
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -111,7 +110,7 @@ impl ManifestBounds {
     }
 }
 
-impl EvidenceSource for ManifestBounds {
+impl ZoneSource for ManifestBounds {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.row_count.max(1),

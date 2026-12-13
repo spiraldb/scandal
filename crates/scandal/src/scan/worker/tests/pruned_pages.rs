@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn element_view(
     count: u64,
-    evidence: Arc<dyn EvidenceSource>,
+    evidence: Arc<dyn ZoneSource>,
 ) -> VortexResult<(
     Arc<Plan>,
     Arc<Blueprint>,
@@ -17,7 +17,10 @@ pub(super) fn element_view(
     );
     let (data, reads, decodes, _) =
         TrackingLeaf::new(PrimitiveArray::from_iter((0..count).map(|_| 1_i32)).into_array());
-    let elements = Arc::new(Plan::Indexed { data, evidence });
+    let elements = Arc::new(Plan::Zoned {
+        data,
+        zones: evidence,
+    });
     let list = Arc::new(Plan::List {
         row_count: 1,
         dtype: list_dt,

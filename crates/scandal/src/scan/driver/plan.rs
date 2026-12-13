@@ -122,7 +122,7 @@ impl ScanShape {
     pub(super) fn frontier(
         &self,
         request: &ScanRequest,
-        index: Option<Arc<dyn crate::plan::RegionIndex>>,
+        index: Option<Arc<dyn crate::plan::RootIndex>>,
         output: &super::OutputControl,
         file_limit: usize,
     ) -> Arc<Frontier> {

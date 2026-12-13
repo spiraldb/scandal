@@ -333,9 +333,9 @@ impl WindowedPlan {
                 false,
                 *share_id,
             )),
-            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
-                Self::slice(data, clamped)?
-            }
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
+            | Plan::Indexed { data, .. } => Self::slice(data, clamped)?,
             Plan::Selected { data, restriction } => {
                 restriction.validate(data)?;
                 Arc::new(Plan::Selected {
@@ -473,6 +473,7 @@ impl WindowedPlan {
             }
             Plan::Dict { codes, .. } => Self::seek_granularity(codes),
             Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::seek_granularity(data),
@@ -571,6 +572,7 @@ impl WindowedPlan {
                 Self::visit_objects(codes, found) && Self::visit_objects(values, found)
             }
             Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::visit_objects(data, found),

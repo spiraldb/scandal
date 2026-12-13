@@ -58,19 +58,19 @@ pub use traits::{
     AggregateFnVTableExt, Arity, ArrayExprExt, Between, BetweenOptions, BooleanOperator,
     BoundExpression, ChildName, ColMask, CompareOperator, ConjunctSatisfaction, DeleteSource,
     DynAccumulator, DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions,
-    DynamicExpressionSource, Emit, EvalCx, EvidenceCost, EvidenceSource, ExecutionArgs, Expression,
-    Field, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet,
-    FieldTable, FileDiscovery, FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda,
-    LazyLayout, LazyNode, LeafNode, LowerBound, NestedNode, NumericOperator,
-    NumericalAggregateOpts, PartitionIndex, PartitionSource, PreloadedDeletes, PreparedIndex,
-    PruneDecision, ReadBuffers, ReadPreview, RegionIndex, RowSet, ScalarCompareMode,
-    ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
-    ScalarFnVTableExt, SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison,
-    TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds,
-    ZoneSelection, ZoneStatRequest, and, and_collect, between, bound, case_when, cast, checked_add,
-    col, compare, compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike,
-    in_list, in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit,
-    lt, lt_eq, mask, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root, select,
+    DynamicExpressionSource, Emit, EvalCx, EvidenceCost, ExecutionArgs, Expression, Field,
+    FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable,
+    FileDiscovery, FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda, LazyLayout,
+    LazyNode, LeafNode, LowerBound, NestedNode, NumericOperator, NumericalAggregateOpts,
+    PartitionIndex, PartitionSource, PreloadedDeletes, PreparedIndex, PruneDecision, ReadBuffers,
+    ReadPreview, RootIndex, RowSet, ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult,
+    ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt, SecondaryIndex,
+    SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison, TotalOrderFloatExtremum,
+    TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneSelection, ZoneSource,
+    ZoneStatRequest, and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
+    compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list,
+    in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit, lt, lt_eq,
+    mask, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root, select,
     select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
@@ -195,9 +195,15 @@ pub enum Plan {
         data: Arc<Plan>,
         metadata: crate::format::FileZoneMetadata,
     },
+    /// Statistics over a disjoint partition of the child's physical rows.
+    Zoned {
+        data: Arc<Plan>,
+        zones: Arc<dyn ZoneSource>,
+    },
+    /// A lookup bound to this exact child snapshot and physical row mapping.
     Indexed {
         data: Arc<Plan>,
-        evidence: Arc<dyn EvidenceSource>,
+        index: Arc<dyn SecondaryIndex>,
     },
     Dict {
         dtype: DType,
@@ -235,15 +241,60 @@ pub enum Plan {
 }
 
 impl Plan {
+    /// Gather lookups on this physical domain before any zone partition
+    /// is processed. Retain the partitions in order and cross no selection,
+    /// delete, layout, or coordinate boundary.
+    pub(crate) fn detach_indexes(self: &Arc<Self>) -> (Vec<Arc<dyn SecondaryIndex>>, Arc<Self>) {
+        let mut child = self;
+        let mut indexes = Vec::new();
+        let mut partitions = smallvec::SmallVec::<[&Arc<dyn ZoneSource>; 1]>::new();
+        let mut suffix = self;
+        let mut rebuild = 0;
+        loop {
+            child = match child.as_ref() {
+                Self::Indexed { data, index } => {
+                    indexes.push(index.clone());
+                    // Everything below the deepest lookup can be shared unchanged.
+                    suffix = data;
+                    rebuild = partitions.len();
+                    data
+                }
+                Self::Zoned { data, zones } => {
+                    partitions.push(zones);
+                    data
+                }
+                _ => break,
+            };
+        }
+        let mut data = suffix.clone();
+        for zones in partitions.into_iter().take(rebuild).rev() {
+            data = Arc::new(Self::Zoned {
+                data,
+                zones: zones.clone(),
+            });
+        }
+        (indexes, data)
+    }
+
+    /// Look through secondary indexes without changing child coordinates.
+    #[must_use]
+    pub fn without_indexes(&self) -> &Self {
+        let mut plan = self;
+        while let Self::Indexed { data, .. } = plan {
+            plan = data;
+        }
+        plan
+    }
+
     /// Whether physical zone statistics cover the same rows as this plan. Deferred
     /// children can introduce restrictions or deletes, so let them expand before folding a zone.
     pub(crate) fn preserves_physical_rows(&self) -> bool {
         match self {
             Self::Selected { .. } | Self::Deleted { .. } | Self::Lazy(_) => false,
             Self::RowSequence(RowSequence::OnDemand(source)) => source.preserves_physical_rows(),
-            Self::WithFileMetadata { data, .. } | Self::Indexed { data, .. } => {
-                data.preserves_physical_rows()
-            }
+            Self::WithFileMetadata { data, .. }
+            | Self::Zoned { data, .. }
+            | Self::Indexed { data, .. } => data.preserves_physical_rows(),
             Self::RowSequence(RowSequence::Stored(children)) => children.preserves_physical_rows(),
             Self::Struct { .. }
             | Self::Dict { .. }
@@ -290,6 +341,7 @@ impl Plan {
             Self::Lazy(node) => node.has_exact_row_count(),
             Self::RowSequence(seq) => seq.domain().exact_count().is_some(),
             Self::WithFileMetadata { data, .. }
+            | Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.has_exact_row_count(),
@@ -322,6 +374,7 @@ impl Plan {
             Self::Struct { row_count, .. } | Self::List { row_count, .. } => *row_count,
             Self::RowSequence(seq) => seq.row_count(),
             Self::WithFileMetadata { data, .. }
+            | Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.row_count(),
@@ -341,6 +394,7 @@ impl Plan {
             Self::RowSequence(seq) => seq.dtype(),
             Self::Struct { fields, .. } => fields.dtype(),
             Self::WithFileMetadata { data, .. }
+            | Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.dtype(),
@@ -354,7 +408,7 @@ impl Plan {
     /// Resolves the optional physical [`crate::cache::PlanCacheIdentity`] of this plan tree.
     ///
     /// - `Lazy`, `Struct`, `Leaf` delegate directly to their node's `cache_identity()`.
-    /// - `Indexed` and `WithFileMetadata` delegate to `data.cache_identity()`.
+    /// - `Zoned`, `Indexed` and `WithFileMetadata` delegate to `data.cache_identity()`.
     /// - `Deleted` fails closed unless **both** `data.cache_identity()` and `deletes.cache_digest()`
     ///   return `Some`, folding the delete digest into [`crate::cache::PlanCacheIdentity::with_delete_digest`].
     /// - Query restrictions have no persisted cache identity.
@@ -365,9 +419,9 @@ impl Plan {
             Self::Lazy(node) => node.cache_identity(),
             Self::Struct { fields, .. } => fields.cache_identity(),
             Self::Leaf(node) => node.cache_identity(),
-            Self::WithFileMetadata { data, .. } | Self::Indexed { data, .. } => {
-                data.cache_identity()
-            }
+            Self::WithFileMetadata { data, .. }
+            | Self::Zoned { data, .. }
+            | Self::Indexed { data, .. } => data.cache_identity(),
             Self::Deleted { data, deletes } => {
                 let base = data.cache_identity()?;
                 let del_digest = deletes.cache_digest()?;

@@ -1,4 +1,4 @@
-//! Vectorized `EvidenceSource` proof compiler and evaluator built on `vortex_expr::stats`.
+//! Vectorized `ZoneSource` proof compiler and evaluator built on `vortex_expr::stats`.
 
 mod batch;
 mod facts;
@@ -42,7 +42,7 @@ use vortex_functions::like::Like;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use crate::plan::{DynamicExprUpdates, EvidenceSource, IoCx, ZoneBounds};
+use crate::plan::{DynamicExprUpdates, IoCx, ZoneBounds, ZoneSource};
 
 pub(crate) static PRUNE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty()
@@ -514,7 +514,7 @@ impl EvidenceEvaluator {
     /// source-level file-wide proof cache when available.
     pub fn eval_compiled_proof<'a>(
         proof: &'a CompiledProof,
-        evidence: &'a dyn EvidenceSource,
+        evidence: &'a dyn ZoneSource,
         bounds: &'a ZoneBounds,
         io: &'a mut IoCx<'_>,
         ctx: &'a mut ExecutionCtx,
@@ -554,7 +554,7 @@ impl EvidenceEvaluator {
     /// when `evidence` resolves immediately from in-memory / preloaded metadata or `None` if `Pending`.
     pub fn eval_compiled_proof_now(
         proof: &CompiledProof,
-        evidence: &dyn EvidenceSource,
+        evidence: &dyn ZoneSource,
         bounds: &ZoneBounds,
         io: &mut IoCx<'_>,
         ctx: &mut ExecutionCtx,
@@ -567,7 +567,7 @@ impl EvidenceEvaluator {
     /// file-wide proof cache when available.
     pub fn eval_proof<'a>(
         proof: &'a BoundExpression,
-        evidence: &'a dyn EvidenceSource,
+        evidence: &'a dyn ZoneSource,
         bounds: &'a ZoneBounds,
         io: &'a mut IoCx<'_>,
         ctx: &'a mut ExecutionCtx,
@@ -583,11 +583,11 @@ impl EvidenceEvaluator {
     }
 
     /// Evaluates a `falsify` or `satisfy` `proof` directly against `evidence` without consulting
-    /// [`EvidenceSource::eval_proof_cached`] (used both as the default path and by sources
+    /// [`ZoneSource::eval_proof_cached`] (used both as the default path and by sources
     /// populating a file-wide cache).
     pub fn eval_proof_uncached<'a>(
         proof: &'a BoundExpression,
-        evidence: &'a dyn EvidenceSource,
+        evidence: &'a dyn ZoneSource,
         bounds: &'a ZoneBounds,
         io: &'a mut IoCx<'_>,
         ctx: &'a mut ExecutionCtx,
@@ -607,7 +607,7 @@ impl EvidenceEvaluator {
     /// `evidence` resolves immediately from in-memory / preloaded metadata or `None` if `Pending`.
     pub fn eval_proof_now(
         proof: &BoundExpression,
-        evidence: &dyn EvidenceSource,
+        evidence: &dyn ZoneSource,
         bounds: &ZoneBounds,
         io: &mut IoCx<'_>,
         ctx: &mut ExecutionCtx,

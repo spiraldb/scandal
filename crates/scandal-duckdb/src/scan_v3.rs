@@ -555,7 +555,7 @@ mod tests {
 
         let v3_scan = multi_scan(4);
         // Simulate DuckDB's `reader_try_initialize_scan` burst under the global lock before
-        // Thread 0 steps its root `Plan::Indexed` zone-map scout (`unclaimed_work() == 1`).
+        // Thread 0 steps its root `Plan::Zoned` zone-map scout (`unclaimed_work() == 1`).
         let handles: Vec<_> = (0..4)
             .map(|idx| {
                 v3_scan.try_join_worker().unwrap_or_else(|| {

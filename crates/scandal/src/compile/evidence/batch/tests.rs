@@ -20,7 +20,7 @@ use vortex_mask::Mask;
 
 use crate::compile::ZoneStats;
 use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{EvidenceSource, IoCx, ZoneBounds, ZoneStatRequest};
+use crate::plan::{IoCx, ZoneBounds, ZoneSource, ZoneStatRequest};
 
 use super::{CompiledProof, EvidenceEvaluator, ProofBatch};
 
@@ -30,7 +30,7 @@ struct Source {
     short_cache: Option<bool>,
 }
 
-impl EvidenceSource for Source {
+impl ZoneSource for Source {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 4,
@@ -179,7 +179,7 @@ fn wrong_window_cache_hits_cannot_discard_a_zone() -> VortexResult<()> {
 #[derive(Debug)]
 struct MissingFirst;
 
-impl EvidenceSource for MissingFirst {
+impl ZoneSource for MissingFirst {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 1,

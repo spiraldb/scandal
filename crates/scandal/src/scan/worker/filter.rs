@@ -322,7 +322,7 @@ impl ScanWorker {
             }
 
             if let Some(filter_fields) = filter_fields_opt {
-                // 1. Per-column / nested-path `Plan::Indexed` inspection.
+                // 1. Per-column / nested-path `Plan::Zoned` inspection.
                 if filter_fields.len() == 1 {
                     if let Some(candidate) =
                         self.path_evidence(c_idx, &mut execution, &mut active_rows)?

@@ -37,8 +37,8 @@ mod tests {
         ReadTarget,
     };
     use crate::plan::{
-        ColMask, DeleteSource, EvalCx, EvidenceSource, FieldId, FieldMask, FieldTable, IoCx,
-        LeafNode, Plan, ReadBuffers, RowSet, ZoneBounds,
+        ColMask, DeleteSource, EvalCx, FieldId, FieldMask, FieldTable, IoCx, LeafNode, Plan,
+        ReadBuffers, RowSet, ZoneBounds, ZoneSource,
     };
 
     use super::{KeySchema, PointProbeProgress, Probe, ProbeWave, RandomProbe, RowAddress};
@@ -254,7 +254,7 @@ mod tests {
     #[derive(Debug)]
     struct ProbeZones(ZoneBounds);
 
-    impl EvidenceSource for ProbeZones {
+    impl ZoneSource for ProbeZones {
         fn zone_bounds(&self) -> ZoneBounds {
             self.0.clone()
         }
@@ -270,12 +270,12 @@ mod tests {
         let chunks = [vec![10, 20], vec![30, 40]]
             .into_iter()
             .map(|values| {
-                let leaf = Arc::new(Plan::Indexed {
+                let leaf = Arc::new(Plan::Zoned {
                     data: Arc::new(Plan::Leaf(Arc::new(MemLeaf {
                         dtype: dtype.clone(),
                         values,
                     }))),
-                    evidence: Arc::new(ProbeZones(ZoneBounds::Fixed {
+                    zones: Arc::new(ProbeZones(ZoneBounds::Fixed {
                         zone_len: 1,
                         row_count: 2,
                     })),
@@ -289,9 +289,9 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        let plan = Arc::new(Plan::Indexed {
+        let plan = Arc::new(Plan::Zoned {
             data: Plan::from_partitions(schema, chunks),
-            evidence: Arc::new(ProbeZones(ZoneBounds::Ragged(Arc::from([0..2, 3..4])))),
+            zones: Arc::new(ProbeZones(ZoneBounds::Ragged(Arc::from([0..2, 3..4])))),
         });
         let mut probe = Probe::new(plan).with_key_schema(KeySchema::single(FieldId(0)));
         // Discover the second chunk first. A key wave must fill the gap

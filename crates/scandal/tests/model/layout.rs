@@ -16,8 +16,8 @@ use scandal::io::{
 };
 use scandal::kernel::LateMaterializationMode;
 use scandal::plan::{
-    BoundExpression, ColMask, DeleteSource, EvalCx, EvidenceSource, Expression, FieldId, FieldMask,
-    FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds, and, col,
+    BoundExpression, ColMask, DeleteSource, EvalCx, Expression, FieldId, FieldMask, FieldMaskOps,
+    FieldTable, LeafNode, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSource, and, col,
     gt_eq, is_null, lit, lt, or,
 };
 use scandal::scan::{OrderMode, Scan, ScanOptions};
@@ -228,7 +228,7 @@ struct Scores {
     facts: Arc<ZoneFacts>,
 }
 
-impl EvidenceSource for Scores {
+impl ZoneSource for Scores {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -340,9 +340,9 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
             }),
         });
         if layout.evidence {
-            data = Arc::new(Plan::Indexed {
+            data = Arc::new(Plan::Zoned {
                 data,
-                evidence: Arc::new(Scores::new(c, span.clone(), &dtype)?),
+                zones: Arc::new(Scores::new(c, span.clone(), &dtype)?),
             });
         }
         regions.push(data.with_file_deletes(Some(&file_deletes), span.start as u64));

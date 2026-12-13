@@ -104,8 +104,8 @@ impl ScanBuilder {
 
     /// Offer an index over the root's physical row coordinates. Unplaced
     /// partitions remain scannable without using the index.
-    pub fn with_region_index(mut self, index: Arc<dyn crate::plan::RegionIndex>) -> Self {
-        self.config.index = Some(index);
+    pub fn with_root_index(mut self, index: Arc<dyn crate::plan::RootIndex>) -> Self {
+        self.config.root_index = Some(index);
         self
     }
 
@@ -372,7 +372,7 @@ impl BoundScan {
         let reduction = request.blueprint().is_reduction();
         let file_limit = config.options.max_scan_lazy_scouts;
         let output = OutputControl::new(&shape, reduction, &scheduler, delivery_row_ends);
-        let frontier = shape.frontier(&request, config.index.take(), &output, file_limit);
+        let frontier = shape.frontier(&request, config.root_index.take(), &output, file_limit);
         let mut work = Work::configured(frontier, request, scheduler, output, config);
         work.partials = partials;
         if !reduction && shape.requested_limit == Some(0) && shape.root.row_count() > 0 {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use vortex_error::{VortexResult, vortex_err};
 
 use super::SubtreeContext;
-use crate::plan::{EvidenceSource, Plan, RowSequence, RowSet, RowSpan, ZoneBounds};
+use crate::plan::{Plan, RowSequence, RowSet, RowSpan, ZoneBounds, ZoneSource};
 use crate::scan::PriorityOrder;
 use crate::scan::driver::Rank;
 
@@ -64,7 +64,7 @@ impl RunSource {
 /// Advisory only. All claims still use the owner's validated positions.
 #[derive(Debug)]
 pub(super) struct ZoneRankingSource {
-    pub(super) source: Arc<dyn EvidenceSource>,
+    pub(super) source: Arc<dyn ZoneSource>,
     pub(super) bounds: ZoneBounds,
     pub(super) outer: Option<Arc<ZoneRankingSource>>,
 }
@@ -75,7 +75,7 @@ impl SubtreeContext {
     pub(crate) fn offer_zone_ranking(
         &mut self,
         order: &PriorityOrder,
-        source: &Arc<dyn EvidenceSource>,
+        source: &Arc<dyn ZoneSource>,
         bounds: &ZoneBounds,
         rows: u64,
     ) {

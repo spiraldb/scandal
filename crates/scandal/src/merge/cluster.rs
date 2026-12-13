@@ -94,9 +94,9 @@ impl ZoneClusterPlanner {
                     && child.dtype() == children.dtype()
                     && Self::can_splice(child, &(rows.start - span.start..rows.end - span.start))
             }
-            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
-                Self::can_splice(data, rows)
-            }
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
+            | Plan::Indexed { data, .. } => Self::can_splice(data, rows),
             Plan::Selected { data, restriction } => {
                 restriction.validate(data).is_ok()
                     && restriction

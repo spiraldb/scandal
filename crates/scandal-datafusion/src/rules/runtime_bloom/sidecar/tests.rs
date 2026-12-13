@@ -2,7 +2,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use arrow_array::{Int64Array, RecordBatch};
-use scandal::plan::{FieldId, eq, get_item, lit, root};
+use scandal::plan::{ConstantLeaf, FieldId, eq, get_item, lit, root};
 use vortex::VortexSessionDefault;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
@@ -25,7 +25,9 @@ fn probe_keys_follow_names_across_physical_reordering() -> Result<(), Box<dyn Er
     let session = VortexSession::default();
     let physical = session.arrow().from_arrow_schema(&file.schema())?;
     let dtype = session.arrow().from_arrow_schema(&table.schema())?;
+    let snapshot = ConstantLeaf::null(dtype.clone(), 1).into_plan();
     let index = VortexZoneBloomIndex::try_from_file_batches(
+        &snapshot,
         &table.schema(),
         &[vec![table]],
         &[1],

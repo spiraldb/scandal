@@ -33,7 +33,9 @@ pub(crate) fn peel_dict_plan(plan: &Plan) -> Option<(&Arc<Plan>, &Arc<Plan>, Sha
             share_id,
             ..
         } => Some((codes, values, *share_id)),
-        Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => peel_dict_plan(data),
+        Plan::WithFileMetadata { data, .. }
+        | Plan::Zoned { data, .. }
+        | Plan::Indexed { data, .. } => peel_dict_plan(data),
         _ => None,
     }
 }
@@ -229,7 +231,10 @@ fn resolve_struct_path(
         // Peel only intermediate indexes. The final field's evidence belongs to the caller.
         let mut parent = current.as_deref().unwrap_or(root);
         if current.is_some() {
-            while let Plan::Indexed { data, .. } | Plan::WithFileMetadata { data, .. } = parent {
+            while let Plan::Zoned { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::WithFileMetadata { data, .. } = parent
+            {
                 parent = data;
             }
         }

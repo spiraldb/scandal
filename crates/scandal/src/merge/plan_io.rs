@@ -34,7 +34,9 @@ impl MergePlanIo {
     pub(crate) fn check_root(mut plan: &Plan) -> VortexResult<()> {
         loop {
             match plan {
-                Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => plan = data,
+                Plan::WithFileMetadata { data, .. }
+                | Plan::Zoned { data, .. }
+                | Plan::Indexed { data, .. } => plan = data,
                 Plan::Selected { data, restriction } => {
                     restriction.validate(data)?;
                     plan = data;
@@ -86,6 +88,7 @@ impl MergePlanIo {
         match plan {
             Plan::Leaf(leaf) => leaf.reads(rows, out),
             Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => {
@@ -177,6 +180,7 @@ impl MergePlanIo {
                 Ok(())
             }
             Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::decode_projected_col_chunks(
@@ -280,16 +284,16 @@ impl MergePlanIo {
             Plan::Selected { .. } | Plan::Deleted { .. } => {
                 vortex_bail!("Merge cannot align row restrictions nested inside a column")
             }
-            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
-                Self::decode_scalar_col_chunks(
-                    data,
-                    rows,
-                    bufs,
-                    canonical_slots,
-                    col_cache,
-                    out_chunks,
-                )
-            }
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
+            | Plan::Indexed { data, .. } => Self::decode_scalar_col_chunks(
+                data,
+                rows,
+                bufs,
+                canonical_slots,
+                col_cache,
+                out_chunks,
+            ),
             Plan::Dict { codes, values, .. } => {
                 let mut code_chunks = Vec::new();
                 Self::decode_scalar_col_chunks(
@@ -494,6 +498,7 @@ impl MergePlanIo {
         }
         match plan {
             Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => {

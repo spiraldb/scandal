@@ -1,4 +1,4 @@
-//! Resume a suspended region index or field evidence wave.
+//! Resume a suspended subtree or field evidence wave.
 
 use super::*;
 
@@ -30,7 +30,8 @@ impl ScanWorker {
                             let done = tasks.swap_remove(idx);
                             if !self.apply_column_evidence(
                                 done.c_idx,
-                                &done.bounds,
+                                done.generation,
+                                done.bounds.as_ref(),
                                 result?,
                                 &mut active_rows,
                                 &mut execution.satisfaction_by_slot,
@@ -54,21 +55,21 @@ impl ScanWorker {
                     tasks,
                 }
             }
-            PendingEvidence::Index {
+            PendingEvidence::Subtree {
                 mut subtree,
-                index,
+                evidence,
                 discovery_guard,
                 mut task,
             } => {
                 if let Poll::Ready(result) = task.poll(&mut cx) {
-                    if self.resolve_index(&mut subtree, &index, Some(result?))? {
+                    if self.apply_subtree_evidence(&mut subtree, &evidence, Some(result?))? {
                         self.shared.frontier.publish(subtree, None);
                     }
                     return Ok(true);
                 }
-                PendingEvidence::Index {
+                PendingEvidence::Subtree {
                     subtree,
-                    index,
+                    evidence,
                     discovery_guard,
                     task,
                 }
@@ -94,7 +95,8 @@ impl ScanWorker {
     pub(super) fn apply_column_evidence(
         &mut self,
         c_idx: usize,
-        bounds: &ZoneBounds,
+        generation: Option<u64>,
+        bounds: Option<&ZoneBounds>,
         progress: PruningEvidence,
         active_rows: &mut RowSet,
         satisfaction_by_slot: &mut SatisfactionBySlot,
@@ -105,8 +107,12 @@ impl ScanWorker {
         let decision = progress.finish(bounds, active_rows, satisfaction_by_slot);
         self.record_evidence(&decision, false);
         *active_rows = decision.candidate_rows;
-        if active_rows.is_empty() && decision.dynamic_zones_pruned != 0 {
-            let generation = self.conjunct_dyn_gen(c_idx);
+        // An index can reject every row without any zone partition.
+        // Credit the bound generation only if it is still current.
+        if active_rows.is_empty()
+            && let Some(generation) = generation
+            && generation == self.conjunct_dyn_gen(c_idx)
+        {
             self.shared.bindings.ewma.record(c_idx, 0, 100, 0);
             self.shared
                 .bindings

@@ -222,6 +222,7 @@ impl ScanWorker {
     pub(super) fn leaf_row_elem_bytes(data: &Plan, filter_cols: &ColMask) -> u64 {
         match data {
             Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::leaf_row_elem_bytes(data, filter_cols),

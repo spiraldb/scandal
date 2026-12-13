@@ -1,4 +1,4 @@
-//! Sans-IO DuckDB RowGroup `EvidenceSource` (`BaseStatistics` zone pruning & 0-I/O aggregate folding).
+//! Sans-IO DuckDB RowGroup `ZoneSource` (`BaseStatistics` zone pruning & 0-I/O aggregate folding).
 
 use std::fmt;
 use std::sync::Arc;
@@ -16,8 +16,7 @@ use vortex_error::{VortexResult, vortex_err};
 use scandal::compile::ZoneStats;
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps, IoCx, ZoneBounds,
-    ZoneSelection,
+    AggRequest, EvidenceCost, FieldId, FieldMaskOps, IoCx, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 use crate::catalog::{DuckDbColumnSegments, DuckDbStatsVecExt, DuckDbTableMeta};
@@ -25,7 +24,7 @@ use crate::deser::{MetaReadError, MetadataBlockStore};
 use crate::header::DEFAULT_BLOCK_ALLOC_SIZE;
 use crate::types::DuckDbStats;
 
-/// Per-RowGroup `EvidenceSource` backed by pre-fetched or lazily-loaded DuckDB `MetadataBlockStore` (`0` data-block I/O).
+/// Per-RowGroup `ZoneSource` backed by pre-fetched or lazily-loaded DuckDB `MetadataBlockStore` (`0` data-block I/O).
 pub struct DuckDbRowGroupEvidence {
     object_id: Option<ObjectId>,
     table: Arc<DuckDbTableMeta>,
@@ -146,7 +145,7 @@ impl DuckDbRowGroupEvidence {
     }
 }
 
-impl EvidenceSource for DuckDbRowGroupEvidence {
+impl ZoneSource for DuckDbRowGroupEvidence {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -249,7 +248,7 @@ mod tests {
     use vortex_error::{VortexResult, vortex_err};
 
     use scandal::io::ObjectId;
-    use scandal::plan::{EvidenceCost, EvidenceSource};
+    use scandal::plan::{EvidenceCost, ZoneSource};
 
     use crate::catalog::{DuckDbColumnDef, DuckDbRowGroupMeta, DuckDbTableMeta};
     use crate::deser::{MetaBlockPointer, MetadataBlockStore};

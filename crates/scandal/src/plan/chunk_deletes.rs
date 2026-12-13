@@ -100,7 +100,7 @@ impl Plan {
     /// This plan of the file rows from `first_row` on, less the rows `deletes` (in file row
     /// ordinals) removes from them.
     ///
-    /// Zone evidence stays outermost, so an [`Plan::Indexed`] chunk keeps pruning by its zones
+    /// Zone evidence stays outermost, so an [`Plan::Zoned`] chunk keeps pruning by its zones
     /// before its deletes are read. A chunk whose preloaded deletes miss it is returned as is.
     #[must_use]
     pub fn with_file_deletes(
@@ -111,10 +111,20 @@ impl Plan {
         let Some(deletes) = deletes else {
             return self;
         };
-        if let Self::Indexed { data, evidence } = self.as_ref() {
+        if let Self::Indexed { data, index } = self.as_ref() {
             return Arc::new(Self::Indexed {
                 data: Arc::clone(data).with_file_deletes(Some(deletes), first_row),
-                evidence: Arc::clone(evidence),
+                index: Arc::clone(index),
+            });
+        }
+        if let Self::Zoned {
+            data,
+            zones: evidence,
+        } = self.as_ref()
+        {
+            return Arc::new(Self::Zoned {
+                data: Arc::clone(data).with_file_deletes(Some(deletes), first_row),
+                zones: Arc::clone(evidence),
             });
         }
         let rows = self.row_count();

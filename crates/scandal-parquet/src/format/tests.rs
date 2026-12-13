@@ -191,6 +191,7 @@ fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
             .map(|idx| morsels(&seq.materialize(idx, None)?))
             .sum(),
         Plan::WithFileMetadata { data, .. }
+        | Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => morsels(data),

@@ -15,7 +15,7 @@ enum LaterFact {
     Max,
 }
 
-impl EvidenceSource for LaterFact {
+impl ZoneSource for LaterFact {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 2,
@@ -209,9 +209,9 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
 fn later_sibling_partial_cannot_overtake_blocked_first() -> VortexResult<()> {
     let io = Siblings::new();
     let earlier = leaf(Some(io.early), [3, 9]);
-    let later = Arc::new(Plan::Indexed {
+    let later = Arc::new(Plan::Zoned {
         data: leaf(Some(io.late), [7, 8]),
-        evidence: Arc::new(LaterFact::Selectors),
+        zones: Arc::new(LaterFact::Selectors),
     });
     let dtype = earlier.dtype().clone();
     let measures = selectors_and_max(&dtype);
@@ -252,9 +252,9 @@ fn later_sibling_residual_cannot_overtake_blocked_first() -> VortexResult<()> {
     let earlier = partition(leaf(Some(io.early), [3, 1]), leaf(None, [2, 4]));
     // Folding MAX(b) removes the later partition's only I/O dependency.
     // Its in-memory FIRST(a) must still follow the blocked earlier FIRST(a).
-    let later = Arc::new(Plan::Indexed {
+    let later = Arc::new(Plan::Zoned {
         data: partition(leaf(None, [7, 8]), leaf(Some(io.late), [5, 9])),
-        evidence: Arc::new(LaterFact::Max),
+        zones: Arc::new(LaterFact::Max),
     });
     let measures = vec![
         AggRequest::top_field(&dtype, FieldId(0), First.bind(EmptyOptions))?,

@@ -31,9 +31,7 @@ use vortex_mask::Mask;
 
 use super::driver::{PriorityOrder, Rank};
 use super::planner::traversal::SubtreeStep;
-use crate::plan::{
-    ConjunctSatisfaction, EvidenceSource, Plan, RowSet, SeekGranularity, ZoneBounds,
-};
+use crate::plan::{ConjunctSatisfaction, Plan, RowSet, SeekGranularity, ZoneBounds, ZoneSource};
 use crate::sync::{WaitQueue, Waiter};
 
 /// Inline-allocated per-conjunct satisfaction vector (`0` heap allocs for `<= 8` conjuncts on `None`/`All`).
@@ -50,7 +48,7 @@ pub(crate) struct ZoneRecheck {
 
 #[derive(Debug)]
 pub(super) struct SharedZoneEvidence {
-    pub(super) source: Arc<dyn EvidenceSource>,
+    pub(super) source: Arc<dyn ZoneSource>,
     pub(super) bounds: ZoneBounds,
     pub(super) zone_base_row_offset: u64,
     pub(super) falsified: ArcSwapOption<(SmallVec<[u64; 4]>, Mask)>,
@@ -58,7 +56,7 @@ pub(super) struct SharedZoneEvidence {
 
 impl ZoneRecheck {
     pub(super) fn new(
-        source: Arc<dyn EvidenceSource>,
+        source: Arc<dyn ZoneSource>,
         bounds: ZoneBounds,
         zone_base_row_offset: u64,
         evaluated_dyn_gens: SmallVec<[u64; 4]>,

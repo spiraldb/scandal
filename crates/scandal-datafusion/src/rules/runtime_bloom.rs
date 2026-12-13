@@ -22,7 +22,7 @@ mod sidecar;
 pub(crate) use sidecar::BoundSidecar;
 pub use sidecar::VortexZoneBloomIndex;
 
-/// Snapshot of runtime Bloom secondary-index (`EvidenceSource::eval_index`) probes and pruned zones.
+/// Snapshot of runtime Bloom secondary-index (`SecondaryIndex::eval_index`) probes and pruned zones.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuntimeBloomTelemetry {
     /// Total admitted membership probes.

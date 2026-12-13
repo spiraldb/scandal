@@ -22,8 +22,8 @@ use scandal::io::{
     ReadTarget,
 };
 use scandal::plan::{
-    EvalCx, EvidenceSource, IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource,
-    Plan, ReadBuffers, RowIdLeaf, RowSet, ScanQuery, ZoneBounds, eq, lit, root,
+    EvalCx, IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan,
+    ReadBuffers, RowIdLeaf, RowSet, ScanQuery, ZoneBounds, ZoneSource, eq, lit, root,
 };
 use scandal::scan::{OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep};
 use tokio::runtime::Builder;
@@ -624,7 +624,7 @@ impl LazyNode for Unopened {
     }
 }
 
-impl EvidenceSource for Unopened {
+impl ZoneSource for Unopened {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Ragged(Arc::from([]))
     }
@@ -632,9 +632,9 @@ impl EvidenceSource for Unopened {
 
 #[test]
 fn indexed_zero_estimate_still_discovers_rows_on_both_hosts() -> VortexResult<()> {
-    let plan = Arc::new(Plan::Indexed {
+    let plan = Arc::new(Plan::Zoned {
         data: Arc::new(Plan::Lazy(Arc::new(Unopened))),
-        evidence: Arc::new(Unopened),
+        zones: Arc::new(Unopened),
     });
     let request = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None)));
     for order in [OrderMode::RowOrdered, OrderMode::Reverse] {

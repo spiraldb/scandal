@@ -17,7 +17,7 @@ use scandal::compile::{CompiledConjunct, EvidenceEvaluator};
 use scandal::format::FilePlan;
 use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::{AggRequest, EvidenceSource, IoCx, MetadataRequest, ValueBound};
+use scandal::plan::{AggRequest, IoCx, MetadataRequest, ValueBound, ZoneSource};
 use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;

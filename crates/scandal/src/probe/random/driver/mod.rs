@@ -27,8 +27,8 @@ use crate::io::{IoLimits, IoScheduler, IoScope, IoSession};
 use crate::kernel::SortOrder;
 use crate::morsel::CanonicalSlots;
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, FieldMaskOps, NodeTask, Plan,
-    ReadBuffers, RowSet, ZoneSelection,
+    AggRequest, ColMask, DeleteSource, FieldId, FieldMaskOps, NodeTask, Plan, ReadBuffers, RowSet,
+    ZoneSelection, ZoneSource,
 };
 use crate::probe::ProbeCache;
 use crate::probe::projection::{Projection, Projections};
@@ -49,8 +49,8 @@ type ZoneBoundsFuture = NodeTask<Vec<Option<Scalar>>>;
 pub(super) struct ChunkDesc {
     pub(super) local_range: Range<u64>,
     pub(super) plan: Arc<Plan>,
-    /// `(EvidenceSource, delta = chunk.local_range.start - evidence_src_base_offset)`
-    pub(super) zones: Vec<(Arc<dyn EvidenceSource>, u64)>,
+    /// `(ZoneSource, delta = chunk.local_range.start - evidence_src_base_offset)`
+    pub(super) zones: Vec<(Arc<dyn ZoneSource>, u64)>,
     /// `(DeleteSource, delta = chunk.local_range.start - delete_src_base_offset)`
     pub(super) deletes: Vec<(Arc<dyn DeleteSource>, u64)>,
     /// Cached per-zone `(min, max)` bounds lazily extracted on first `Keys` wave (`0` recomputation!).

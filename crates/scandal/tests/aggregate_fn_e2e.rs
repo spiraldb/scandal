@@ -55,9 +55,9 @@ use scandal::io::{
 };
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, EvalCx, EvidenceSource, FieldId,
-    FieldMask, FieldMaskOps, FieldTable, IoCx, LazyLayout, LazyNode, LeafNode,
-    NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection, bound,
+    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, EvalCx, FieldId, FieldMask,
+    FieldMaskOps, FieldTable, IoCx, LazyLayout, LazyNode, LeafNode, NumericalAggregateOpts, Plan,
+    ReadBuffers, RowSet, ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
 use scandal::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
 
@@ -220,7 +220,7 @@ struct MockZoneSource {
     per_zone: Vec<Vec<(FieldId, ZoneColEntry)>>,
 }
 
-impl EvidenceSource for MockZoneSource {
+impl ZoneSource for MockZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -987,9 +987,9 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
             ],
         ],
     });
-    let zoned_plan = Arc::new(Plan::Indexed {
+    let zoned_plan = Arc::new(Plan::Zoned {
         data: zoned_data,
-        evidence: zones,
+        zones,
     });
 
     // `LazyNode` whose `exact_summary` folds directly when unfiltered!
@@ -1425,7 +1425,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
         ],
     });
 
-    let zoned_part = Arc::new(Plan::Indexed {
+    let zoned_part = Arc::new(Plan::Zoned {
         data: Plan::from_partitions(
             schema_dt.clone(),
             vec![
@@ -1439,7 +1439,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
                 }),
             ],
         ),
-        evidence: zones,
+        zones,
     });
 
     let (lk, lk_r, _) =
@@ -1530,7 +1530,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
 #[derive(Debug)]
 struct OverlappingZones;
 
-impl EvidenceSource for OverlappingZones {
+impl ZoneSource for OverlappingZones {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Ragged(Arc::from([0..2, 1..3]))
     }
@@ -1558,9 +1558,9 @@ fn overlapping_field_zones_require_decoding_the_missing_maximum() -> VortexResul
         0,
         PrimitiveArray::from_iter([1_i64, 2, 3, 99]).into_array(),
     );
-    let column = Arc::new(Plan::Indexed {
+    let column = Arc::new(Plan::Zoned {
         data: leaf,
-        evidence: Arc::new(OverlappingZones),
+        zones: Arc::new(OverlappingZones),
     });
     let fields = StaticStructTable::new(&["v"], vec![column]);
     let max = AggRequest::top_field(

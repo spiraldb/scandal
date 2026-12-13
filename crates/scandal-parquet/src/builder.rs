@@ -295,7 +295,7 @@ impl ParquetPlanBuilder {
         self
     }
 
-    /// Skips wrapping lowered RowGroup/morsel `Plan::Struct`s in an outer `Plan::Indexed` when static
+    /// Skips wrapping lowered RowGroup/morsel `Plan::Struct`s in an outer `Plan::Zoned` when static
     /// page pruning has already been applied at open time and no runtime zone evidence is needed.
     #[must_use]
     pub const fn with_skip_runtime_zone_index(mut self, skip: bool) -> Self {

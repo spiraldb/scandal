@@ -25,7 +25,7 @@ use crate::scan::scheduling::observe::Observer;
 
 #[derive(Debug, Default)]
 pub(super) struct WorkConfig {
-    pub(super) index: Option<Arc<dyn crate::plan::RegionIndex>>,
+    pub(super) root_index: Option<Arc<dyn crate::plan::RootIndex>>,
     pub(super) observer: Option<Arc<Observer>>,
     pub(super) object_binding: Option<Arc<dyn ObjectBinding>>,
     pub(super) options: ScanOptions,

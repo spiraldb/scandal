@@ -1,5 +1,8 @@
 //! Bind evidence once and execute only the remaining operations.
 
+mod sources;
+pub(super) use sources::Sources;
+
 use super::alternative::Alternative;
 use super::opportunity::FilterInput;
 use super::*;
@@ -15,20 +18,18 @@ use futures::future::BoxFuture;
 impl IndexProbe {
     fn probe<'a>(
         &'a self,
-        source: &'a dyn EvidenceSource,
         rows: Range<u64>,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         match self {
-            Self::Direct(predicate) => source.eval_index(predicate, rows, io),
+            Self::Direct(source, predicate) => source.eval_index(predicate, rows, io),
             Self::Prepared(index) => index.eval(rows, io),
         }
     }
 }
 pub(super) struct DeferredPath {
     c_idx: usize,
-    source: Arc<dyn EvidenceSource>,
-    bounds: ZoneBounds,
+    sources: Sources,
     data: Arc<Plan>,
     zones: Option<EvidenceCost>,
     binding: EvidenceBinding,
@@ -37,9 +38,8 @@ pub(super) struct DeferredPath {
 }
 
 #[derive(Debug)]
-pub(super) struct IndexScope {
-    pub(super) source: Arc<dyn EvidenceSource>,
-    pub(super) bounds: ZoneBounds,
+pub(super) struct SubtreeEvidence {
+    pub(super) zones: Option<(Arc<dyn ZoneSource>, ZoneBounds)>,
     pub(super) generations: Option<SmallVec<[u64; 4]>>,
 }
 
@@ -100,7 +100,8 @@ impl ScanWorker {
         let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, path)? else {
             return Ok(None);
         };
-        let Plan::Indexed { data, evidence } = leaf.leaf_plan.as_ref() else {
+        let (sources, data) = Sources::gather(&leaf.leaf_plan);
+        if !sources.available() || !data.has_exact_row_count() {
             return Ok(None);
         };
         let path = path.clone();
@@ -122,26 +123,26 @@ impl ScanWorker {
         ) else {
             return Ok(None);
         };
-        let bounds = evidence.zone_bounds();
-        if bounds.is_empty()
-            || !bounds.covers_plan(data)
-            || !execution.morsel.plan.has_exact_row_count()
+        if !execution.morsel.plan.has_exact_row_count()
             || execution.morsel.plan.row_count() != data.row_count()
         {
             return Ok(None);
         }
-        let zones = evidence.zone_stat_cost();
-        if zones == Some(EvidenceCost::InMemory) {
+        let zones = sources.cost();
+        if zones == Some(EvidenceCost::InMemory)
+            && let Some((evidence, bounds)) = &sources.zones
+        {
             let mut result = PruningEvidence::new(bounds.len(), bp_count);
             let mut batch = ProofBatch::new(
                 evidence.as_ref(),
-                &bounds,
+                bounds,
                 binding.falsify.is_some() && binding.satisfy.is_some(),
             );
             self.consume_resident_proofs(c_idx, &mut binding, &mut batch, &mut result)?;
             if !self.apply_column_evidence(
                 c_idx,
-                &bounds,
+                generation,
+                Some(bounds),
                 result,
                 active_rows,
                 &mut execution.satisfaction_by_slot,
@@ -159,9 +160,8 @@ impl ScanWorker {
         }
         Ok(Some(DeferredPath {
             c_idx,
-            source: Arc::clone(evidence),
-            bounds,
-            data: Arc::clone(data),
+            sources,
+            data,
             zones,
             binding,
             generation,
@@ -192,8 +192,7 @@ impl ScanWorker {
         let mut bytes = 0usize;
         for DeferredPath {
             c_idx,
-            source,
-            bounds,
+            sources,
             data,
             zones,
             binding,
@@ -207,7 +206,7 @@ impl ScanWorker {
             let Some(plan) = binding.plan_path(
                 zones,
                 self.binding_trace(c_idx, true, generation),
-                |predicate| source.index_cost(predicate),
+                |predicate| sources.lookup(predicate, |_| None),
                 || {
                     self.opportunity(
                         &execution.morsel.plan,
@@ -223,19 +222,20 @@ impl ScanWorker {
                 continue;
             };
             bytes = bytes.saturating_add(plan.deferred_bytes().unwrap_or(0));
+            let bounds = sources.bounds().cloned();
             let progress = PruningEvidence::new(
-                bounds.len(),
+                bounds.as_ref().map_or(0, ZoneBounds::len),
                 self.planner.request.blueprint().conjuncts.len(),
             );
             let task = self.evidence_task(
-                source,
-                &bounds,
+                sources.zones,
                 0..data.row_count(),
                 vec![(c_idx, plan)],
                 progress,
             );
             tasks.push(PreFilterEvidenceTask {
                 c_idx,
+                generation,
                 bounds,
                 task,
             });
@@ -243,27 +243,25 @@ impl ScanWorker {
         (!tasks.is_empty()).then_some((tasks, bytes))
     }
 
-    fn plan_index(
+    fn plan_evidence(
         &mut self,
         idx: usize,
         binding: EvidenceBinding,
-        source: &Arc<dyn EvidenceSource>,
+        sources: &Sources,
         subtree: &PendingSubtree,
         zone_cost: Option<EvidenceCost>,
     ) -> EvidencePlan {
-        let prepared = if binding.can_prepare {
-            self.planner.get_or_prepare_index(source, idx)
-        } else {
-            None
-        };
-        let (cost, prepared) = match prepared {
-            Some((cost, index)) => (Some(cost), Some(index)),
-            None => (source.index_cost(&binding.predicate), None),
-        };
+        let lookup = sources.lookup(&binding.predicate, |source| {
+            if !binding.can_prepare {
+                return None;
+            }
+            self.planner
+                .get_or_prepare_index(source, idx)
+                .map(|(cost, index)| (cost, IndexProbe::Prepared(index)))
+        });
         binding.plan_acquisition(
             zone_cost,
-            cost,
-            prepared,
+            lookup,
             self.binding_trace(idx, false, self.bound_generation(idx)),
             |predicate, columns| {
                 self.opportunity(
@@ -302,37 +300,21 @@ impl ScanWorker {
         Ok(())
     }
 
-    /// Bind before polling. Residency is checked at completion because
-    /// acquisition itself may make a cold source available for rechecks.
-    pub(super) fn index_scope(
-        &self,
-        source: &Arc<dyn EvidenceSource>,
-        bounds: ZoneBounds,
-    ) -> IndexScope {
-        IndexScope {
-            source: source.clone(),
-            bounds,
-            generations: self
-                .planner
-                .has_any_dynamic_conjunct()
-                .then(|| self.current_dyn_gens()),
-        }
-    }
-
-    pub(super) fn acquire_index(
+    pub(super) fn acquire_subtree_evidence(
         &mut self,
         subtree: &PendingSubtree,
-        index: &IndexScope,
+        sources: &Sources,
         demand: ZoneDemand,
     ) -> VortexResult<Acquisition> {
-        let IndexScope { source, bounds, .. } = index;
+        let bounds = sources.bounds();
+        let zone_count = bounds.map_or(0, ZoneBounds::len);
         if demand != ZoneDemand::Evaluate {
             // Pure projection needs neither a rejection vector nor a live
             // mask. Ranking can consult a sparse subset of the facts later.
             return Ok(Acquisition::Ready(
-                self.planner.request.blueprint().is_reduction().then(|| {
+                (bounds.is_some() && self.planner.request.blueprint().is_reduction()).then(|| {
                     PruningEvidence::new(
-                        bounds.len(),
+                        zone_count,
                         self.planner.request.blueprint().conjuncts.len(),
                     )
                 }),
@@ -341,10 +323,8 @@ impl ScanWorker {
         let data = subtree.plan.as_ref();
         self.refresh_all_dynamic_proofs();
         let n = self.planner.request.blueprint().conjuncts.len();
-        let mut progress = PruningEvidence::new(bounds.len(), n);
-        let mut batch = ProofBatch::new(
-            source.as_ref(),
-            bounds,
+        let mut progress = PruningEvidence::new(zone_count, n);
+        let mut batch = sources.batch(
             n > 1
                 || self
                     .planner
@@ -355,7 +335,7 @@ impl ScanWorker {
                     .is_some_and(|c| c.satisfy_proof.is_some() && c.falsify_proof.is_some()),
         );
         let mut pending = EvidenceQueue::default();
-        let zone_cost = source.zone_stat_cost();
+        let zone_cost = sources.cost();
         for idx in 0..n {
             let Some(mut binding) = self.planner.evidence_binding(
                 idx,
@@ -364,8 +344,10 @@ impl ScanWorker {
             ) else {
                 continue;
             };
-            if zone_cost == Some(EvidenceCost::InMemory) {
-                self.consume_resident_proofs(idx, &mut binding, &mut batch, &mut progress)?;
+            if zone_cost == Some(EvidenceCost::InMemory)
+                && let Some(batch) = &mut batch
+            {
+                self.consume_resident_proofs(idx, &mut binding, batch, &mut progress)?;
                 if progress.exhausted() {
                     return Ok(Acquisition::Ready(Some(progress)));
                 }
@@ -373,7 +355,7 @@ impl ScanWorker {
                     continue;
                 }
             }
-            let plan = self.plan_index(idx, binding, source, subtree, zone_cost);
+            let plan = self.plan_evidence(idx, binding, sources, subtree, zone_cost);
             pending.push(idx, plan);
         }
         if pending.is_empty() {
@@ -386,8 +368,7 @@ impl ScanWorker {
         let bytes = pending.bytes();
         let pending = pending.into_ordered();
         let task = self.evidence_task(
-            Arc::clone(source),
-            bounds,
+            sources.zones.clone(),
             0..data.row_count(),
             pending,
             progress,
@@ -397,8 +378,7 @@ impl ScanWorker {
 
     fn evidence_task(
         &self,
-        evidence: Arc<dyn EvidenceSource>,
-        bounds: &ZoneBounds,
+        zones: Option<(Arc<dyn ZoneSource>, ZoneBounds)>,
         row_range: Range<u64>,
         pending: Vec<(usize, EvidencePlan)>,
         mut progress: PruningEvidence,
@@ -411,94 +391,96 @@ impl ScanWorker {
         );
         let session = self.shared.request.session().clone();
         let observer = self.shared.observer.clone();
-        let node = NodeTask::for_worker(
-            evidence,
-            bounds.clone(),
-            scope,
-            move |source, bounds, io| {
-                Box::pin(async move {
-                    let observer = observer.as_deref();
-                    let mut ctx = ExecutionCtx::new(session);
-                    let mut batch = ProofBatch::new(
-                        source,
+        let node = NodeTask::for_worker(Arc::new(zones), (), scope, move |zones, _, io| {
+            Box::pin(async move {
+                let observer = observer.as_deref();
+                let mut ctx = ExecutionCtx::new(session);
+                let bounds = zones.as_ref().map(|(_, bounds)| bounds);
+                let source = zones.as_ref().map(|(source, _)| source.as_ref());
+                let mut batch = zones.as_ref().map(|(source, bounds)| {
+                    ProofBatch::new(
+                        source.as_ref(),
                         bounds,
                         pending.len() > 1
                             || pending
                                 .first()
                                 .is_some_and(|(_, p)| p.falsify.is_some() && p.satisfy.is_some()),
-                    );
-                    let mut waited_for_cold = false;
-                    for (idx, mut plan) in pending {
-                        if waited_for_cold
-                            && !plan.reprice(
-                                io.scheduler(),
-                                source,
-                                competing.as_deref().and_then(Alternative::peers),
-                                observer,
-                            )
-                        {
-                            continue;
+                    )
+                });
+                let mut waited_for_cold = false;
+                for (idx, mut plan) in pending {
+                    if waited_for_cold
+                        && !plan.reprice(
+                            io.scheduler(),
+                            source,
+                            competing.as_deref().and_then(Alternative::peers),
+                            observer,
+                        )
+                    {
+                        continue;
+                    }
+                    waited_for_cold |= plan.deferred_bytes().is_some();
+                    let operation = async {
+                        if let (Some(proof), Some(batch)) = (&plan.falsify, &mut batch) {
+                            let mask = batch.eval(proof, io, &mut ctx).await?;
+                            progress.falsify(&mask, plan.strength);
+                            if let Some(observer) = observer {
+                                observer.emit(EvidenceEvent::ZonesEvaluated {
+                                    id: plan.decision_id,
+                                    satisfaction_by_slot: false,
+                                });
+                            }
+                            if progress.exhausted_in(bounds) {
+                                return Ok(());
+                            }
                         }
-                        waited_for_cold |= plan.deferred_bytes().is_some();
-                        let operation = async {
-                            if let Some(proof) = &plan.falsify {
-                                let mask = batch.eval(proof, io, &mut ctx).await?;
-                                progress.falsify(&mask, plan.strength);
-                                if let Some(observer) = observer {
-                                    observer.emit(EvidenceEvent::ZonesEvaluated {
-                                        id: plan.decision_id,
-                                        satisfaction_by_slot: false,
-                                    });
-                                }
-                                if progress.exhausted_in(bounds) {
-                                    return Ok(());
-                                }
+                        if let (Some(proof), Some(batch)) = (&plan.satisfy, &mut batch) {
+                            let mask = batch.eval(proof, io, &mut ctx).await?;
+                            progress.satisfy(idx, mask, plan.strength);
+                            if let Some(observer) = observer {
+                                observer.emit(EvidenceEvent::ZonesEvaluated {
+                                    id: plan.decision_id,
+                                    satisfaction_by_slot: true,
+                                });
                             }
-                            if let Some(proof) = &plan.satisfy {
-                                let mask = batch.eval(proof, io, &mut ctx).await?;
-                                progress.satisfy(idx, mask, plan.strength);
-                                if let Some(observer) = observer {
-                                    observer.emit(EvidenceEvent::ZonesEvaluated {
-                                        id: plan.decision_id,
-                                        satisfaction_by_slot: true,
-                                    });
-                                }
-                                if progress.proven(idx) {
-                                    return Ok(());
-                                }
+                            if progress.proven(idx) {
+                                return Ok(());
                             }
-                            if let Some(probe) = &plan.index {
-                                if let Some(observer) = observer {
-                                    observer.emit(EvidenceEvent::ProbeStarted {
-                                        id: plan.decision_id,
-                                    });
-                                }
-                                let result = probe.probe(source, row_range.clone(), io).await?;
-                                if let Some(observer) = observer {
-                                    observer.finish(plan.decision_id, &result);
-                                }
-                                progress.index(idx, result, plan.strength);
-                            }
-                            Ok(())
-                        };
-                        if let Some(alt) = &competing {
-                            // Resident operations ran first. Once the input wins,
-                            // resume the residual without reusing the abandoned
-                            // session or counting its pending I/O as useful work.
-                            if alt.resolve(&plan, operation).await?.is_break() {
-                                break;
-                            }
-                        } else {
-                            operation.await?;
                         }
-                        if progress.exhausted_in(bounds) {
+                        if let Some(probe) = &plan.index {
+                            if let Some(observer) = observer {
+                                observer.emit(EvidenceEvent::ProbeStarted {
+                                    id: plan.decision_id,
+                                });
+                            }
+                            let result = probe
+                                .probe(row_range.clone(), io)
+                                .await?
+                                .within_child(row_range.end);
+                            if let Some(observer) = observer {
+                                observer.finish(plan.decision_id, &result);
+                            }
+                            progress.index(idx, result, plan.strength);
+                        }
+                        Ok(())
+                    };
+                    if let Some(alt) = &competing {
+                        // Resident operations ran first. Once the input wins,
+                        // resume the residual without reusing the abandoned
+                        // session or counting its pending I/O as useful work.
+                        if alt.resolve(&plan, operation).await?.is_break() {
                             break;
                         }
+                    } else {
+                        operation.await?;
                     }
-                    Ok(progress)
-                })
-            },
-        );
+                    if progress.exhausted_in(bounds) {
+                        break;
+                    }
+                }
+                Ok(progress)
+            })
+        });
         EvidenceTask { node, alternative }
     }
 }

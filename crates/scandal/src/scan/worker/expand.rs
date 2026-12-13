@@ -1,6 +1,6 @@
 //! All subtrees, including selections, use the same wrapper traversal.
 //! A pending operation keeps its discovery guard until publication or retirement.
-use super::evidence::Acquisition;
+use super::evidence::{Acquisition, Sources, SubtreeEvidence};
 use super::*;
 use crate::scan::planner::expansion::ZoneDemand;
 
@@ -66,7 +66,7 @@ impl ScanWorker {
             }
             subtree
                 .subtree_context
-                .bind_index(&mut subtree.plan, self.planner.request.deletes().is_some());
+                .bind_root_index(&mut subtree.plan, self.planner.request.deletes().is_some());
             let cache = subtree.cache.take();
             let plan = subtree.plan.clone();
             match plan.as_ref() {
@@ -152,21 +152,15 @@ impl ScanWorker {
                         }
                     }
                 }
-                Plan::Indexed { data, evidence } => {
-                    subtree.plan = data.clone();
-                    // An index over an unresolved descriptor cannot prove
-                    // an empty input, even when its cost estimate is zero.
-                    if !data.has_exact_row_count() {
+                Plan::Zoned { .. } | Plan::Indexed { .. } => {
+                    let (sources, data) = Sources::gather(&subtree.plan);
+                    subtree.plan = data;
+                    if !subtree.plan.has_exact_row_count() {
                         continue;
                     }
-                    let bounds = evidence.zone_bounds();
                     let demand = ZoneDemand::choose(
-                        data.row_count(),
-                        if bounds.covers_plan(data) {
-                            bounds.len()
-                        } else {
-                            0
-                        },
+                        subtree.plan.row_count(),
+                        sources.available(),
                         self.shared.output.order_buffer().is_some(),
                         || self.has_unsatisfied_conjuncts(&subtree.satisfaction_by_slot),
                     );
@@ -178,10 +172,20 @@ impl ScanWorker {
                         }
                         ZoneDemand::Evaluate | ZoneDemand::FoldOnly => {}
                     }
-                    let index = self.index_scope(evidence, bounds);
-                    match self.acquire_index(&subtree, &index, demand)? {
+                    // Capture the generation before binding. Only chosen lookups
+                    // belong in the task. Completion needs just the zone partition.
+                    let generations = self
+                        .planner
+                        .has_any_dynamic_conjunct()
+                        .then(|| self.current_dyn_gens());
+                    let acquisition = self.acquire_subtree_evidence(&subtree, &sources, demand)?;
+                    let evidence = SubtreeEvidence {
+                        zones: sources.zones,
+                        generations,
+                    };
+                    match acquisition {
                         Acquisition::Ready(progress) => {
-                            if !self.resolve_index(&mut subtree, &index, progress)? {
+                            if !self.apply_subtree_evidence(&mut subtree, &evidence, progress)? {
                                 return Ok(());
                             }
                             if !self.ready_batches.is_empty() {
@@ -191,9 +195,9 @@ impl ScanWorker {
                         }
                         Acquisition::Pending { task, bytes } => {
                             self.poll_pending_evidence_slot(
-                                PendingEvidence::Index {
+                                PendingEvidence::Subtree {
                                     subtree,
-                                    index,
+                                    evidence,
                                     discovery_guard,
                                     task,
                                 },

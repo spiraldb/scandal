@@ -71,9 +71,9 @@ use crate::io::{IoIntent, IoRequest, IoSession, Priority, ReadBatch};
 use crate::kernel::{LateMatCostGate, ObjectLatencyProfile};
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
-    AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost,
-    EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx,
-    LazyNode, NestedNode, NodeTask, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection,
+    AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost, Field,
+    FieldId, FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx, LazyNode, NestedNode,
+    NodeTask, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use crate::scan::ScanAggState;
 use crate::scan::agg::PartialWindow;
@@ -123,7 +123,8 @@ pub struct WorkerStats {
 #[derive(Debug)]
 struct PreFilterEvidenceTask {
     c_idx: usize,
-    bounds: ZoneBounds,
+    generation: Option<u64>,
+    bounds: Option<ZoneBounds>,
     task: evidence::EvidenceTask,
 }
 
@@ -133,9 +134,9 @@ struct PreFilterEvidenceTask {
     reason = "WorkerTask already stores inline payload state for other phases. Keep field waves allocation-free."
 )]
 enum PendingEvidence {
-    Index {
+    Subtree {
         subtree: PendingSubtree,
-        index: evidence::IndexScope,
+        evidence: evidence::SubtreeEvidence,
         discovery_guard: DiscoveryGuard,
         task: evidence::EvidenceTask,
     },
@@ -829,7 +830,7 @@ impl ScanWorker {
         })
     }
 
-    /// Non-blocking planning step: advances metadata, `Plan::Lazy` footers, `EvidenceSource`
+    /// Non-blocking planning step: advances metadata, `Plan::Lazy` footers, `ZoneSource`
     /// waves, and multi-morsel I/O submission up to the adaptive per-worker `SegmentBudget` cap,
     /// returning the highest-priority ready `Batch`, `Compute(IssuedCompute)`, `Blocked(Waiter)`,
     /// or `Done`.

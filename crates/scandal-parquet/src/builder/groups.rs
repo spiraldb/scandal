@@ -149,10 +149,7 @@ impl RowGroups {
                 return Ok(data);
             }
             let evidence = self.zones(id, &self.metadata, &self.schema_map);
-            return Ok(Arc::new(Plan::Indexed {
-                data,
-                evidence: Arc::new(evidence),
-            }));
+            return Ok(Arc::new(evidence).attach(data, true));
         }
         self.windows(id, &self.metadata, &self.schema_map, false)
     }
@@ -233,10 +230,10 @@ impl RowGroups {
             shared_dicts: Arc::new(SharedRowGroupDictCache::new()),
         });
 
-        let runtime_stats = !self.builder.skip_runtime_zone_index
-            || refined
-            || self.builder.has_membership(metadata, rg_idx);
-        let need_zones = runtime_stats || !self.builder.dynamic_zone_cols.is_empty();
+        let membership = self.builder.has_membership(metadata, rg_idx);
+        let runtime_stats = !self.builder.skip_runtime_zone_index || refined;
+        let need_evidence =
+            runtime_stats || membership || !self.builder.dynamic_zone_cols.is_empty();
         let mut win_plans = Vec::with_capacity(windows.len());
 
         for win in windows {
@@ -249,7 +246,7 @@ impl RowGroups {
                 .as_ref()
                 .map_or(0, |offsets| offsets[rg_idx] + win.start);
 
-            let zones = need_zones.then(|| {
+            let zones = need_evidence.then(|| {
                 let zones = ParquetZoneSource::new_for_windows_with_cache(
                     rg_idx,
                     slice::from_ref(&win),
@@ -284,14 +281,15 @@ impl RowGroups {
             })
             .with_file_deletes(self.builder.file_deletes.as_ref(), first_row);
 
-            if let Some(evidence) = zones.filter(|_| runtime_stats) {
-                win_plans.push(Arc::new(Plan::Indexed {
+            let data_plan = match zones {
+                Some(source) if runtime_stats => source.attach(data_plan, membership),
+                Some(index) if membership => Arc::new(Plan::Indexed {
                     data: data_plan,
-                    evidence,
-                }));
-            } else {
-                win_plans.push(data_plan);
-            }
+                    index,
+                }),
+                _ => data_plan,
+            };
+            win_plans.push(data_plan);
         }
 
         if win_plans.is_empty() {

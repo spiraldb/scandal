@@ -18,7 +18,7 @@ pub(in crate::scan) struct PruningEvidence {
     dynamic: ZoneSet,
     satisfied: Vec<Option<ZoneSet>>,
     candidates: Option<RowSet>,
-    dynamic_index: bool,
+    exact: smallvec::SmallVec<[usize; 2]>,
 }
 
 pub(in crate::scan) struct PruningResult {
@@ -35,14 +35,18 @@ impl PruningEvidence {
             zone_count: zones,
             rejected: ZoneSet::default(),
             dynamic: ZoneSet::default(),
-            satisfied: vec![None; conjuncts],
+            satisfied: if zones == 0 {
+                Vec::new()
+            } else {
+                vec![None; conjuncts]
+            },
             candidates: None,
-            dynamic_index: false,
+            exact: Default::default(),
         }
     }
 
     pub(in crate::scan) fn exhausted(&self) -> bool {
-        self.rejected.count() == self.zone_count
+        (self.zone_count != 0 && self.rejected.count() == self.zone_count)
             || self.candidates.as_ref().is_some_and(RowSet::is_empty)
     }
 
@@ -52,7 +56,13 @@ impl PruningEvidence {
         }
     }
 
-    pub(in crate::scan) fn exhausted_in(&self, bounds: &ZoneBounds) -> bool {
+    pub(in crate::scan) fn exhausted_in<'a>(
+        &self,
+        bounds: impl Into<Option<&'a ZoneBounds>>,
+    ) -> bool {
+        let Some(bounds) = bounds.into() else {
+            return self.exhausted();
+        };
         self.exhausted()
             || (!self.rejected.is_empty()
                 && self.candidates.as_ref().is_some_and(|rows| {
@@ -81,11 +91,16 @@ impl PruningEvidence {
     }
 
     pub(in crate::scan) fn proven(&self, idx: usize) -> bool {
-        self.satisfied[idx].as_ref().is_some_and(|proof| {
-            proof.count() == self.zone_count
-                || (!self.rejected.is_empty()
-                    && self.rejected.union(proof).count() == self.zone_count)
-        })
+        self.exact.contains(&idx)
+            || self
+                .satisfied
+                .get(idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|proof| {
+                    proof.count() == self.zone_count
+                        || (!self.rejected.is_empty()
+                            && self.rejected.union(proof).count() == self.zone_count)
+                })
     }
 
     pub(in crate::scan) fn index(
@@ -98,11 +113,10 @@ impl PruningEvidence {
             IndexEvidence::Unknown => return,
             IndexEvidence::Candidates(rows) => rows,
             IndexEvidence::Exact(rows) => {
-                self.satisfied[idx] = Some(ZoneSet::from_mask(Mask::new_true(self.zone_count)));
+                self.exact.push(idx);
                 rows
             }
         };
-        self.dynamic_index |= strength == ProofStrength::Dynamic;
         self.candidates = Some(match self.candidates.take() {
             Some(previous) => previous.intersect(&rows),
             None => rows,
@@ -117,20 +131,35 @@ impl PruningEvidence {
 
     /// Intersect with the current selection, which may have narrowed while
     /// probes ran. Never enumerate all the other zones of a sparse hit.
-    pub(in crate::scan) fn finish(
+    pub(in crate::scan) fn finish<'a>(
         self,
-        bounds: &ZoneBounds,
+        bounds: impl Into<Option<&'a ZoneBounds>>,
         active: &RowSet,
         residuals: &mut [ConjunctSatisfaction],
     ) -> PruningResult {
-        let touched = ZoneSet::touched(bounds, active);
-        let (candidates, selected) = match &self.candidates {
-            Some(index) => {
-                let rows = active.intersect(index);
-                let selected = ZoneSet::touched(bounds, &rows);
-                (rows, selected)
+        let candidates = self
+            .candidates
+            .as_ref()
+            .map_or_else(|| active.clone(), |index| active.intersect(index));
+        if !candidates.is_empty() {
+            for idx in self.exact {
+                residuals[idx] = ConjunctSatisfaction::All;
             }
-            None => (active.clone(), touched.clone()),
+        }
+        let Some(bounds) = bounds.into() else {
+            return PruningResult {
+                candidate_rows: candidates,
+                restricted: self.candidates.is_some(),
+                live_zones: ZoneSet::default(),
+                static_zones_pruned: 0,
+                dynamic_zones_pruned: 0,
+            };
+        };
+        let touched = ZoneSet::touched(bounds, active);
+        let selected = if self.candidates.is_some() {
+            ZoneSet::touched(bounds, &candidates)
+        } else {
+            touched.clone()
         };
         let rejected = selected.intersection(&self.rejected);
         let live = selected.difference(&rejected);
@@ -141,11 +170,10 @@ impl PruningEvidence {
         } else {
             candidates.difference(&rejected.rows(bounds))
         };
-        let removed = touched.count() - live.count();
-        let mut dynamic_pruned = touched.intersection(&self.dynamic).count();
-        if self.dynamic_index {
-            dynamic_pruned += removed - touched.intersection(&self.rejected).count();
-        }
+        // Only rejected zone proofs count here. A lookup can narrow a
+        // selection regardless of any incidental partition of that domain.
+        let removed = touched.intersection(&self.rejected).count();
+        let dynamic_pruned = touched.intersection(&self.dynamic).count();
         if !live.is_empty() {
             for (slot, proof) in residuals.iter_mut().zip(self.satisfied) {
                 let Some(proof) = proof else { continue };

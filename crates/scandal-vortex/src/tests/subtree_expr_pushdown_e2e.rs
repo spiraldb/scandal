@@ -94,8 +94,7 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::plan::{
-    AggRequest, ConstantLeaf, Emit, EvidenceSource, IoCx, LayoutOutput, Plan, RowSequence,
-    ZoneBounds,
+    AggRequest, ConstantLeaf, Emit, IoCx, LayoutOutput, Plan, RowSequence, ZoneBounds, ZoneSource,
 };
 use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
@@ -194,7 +193,7 @@ struct SingleZoneEvidence {
     stats: Vec<Option<ZoneStats>>,
 }
 
-impl EvidenceSource for SingleZoneEvidence {
+impl ZoneSource for SingleZoneEvidence {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.zone_rows.max(1),

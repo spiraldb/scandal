@@ -1,13 +1,11 @@
 //! Price the same path predicate that will run, including its dynamic snapshot.
 
-use std::sync::Arc;
-
 use vortex_array::expr::BoundExpression;
 
 use super::observe::{EvidenceEvent, Observer};
-use super::{EvidenceAction, EvidencePlan, EvidenceSkip};
+use super::{EvidenceAction, EvidencePlan, EvidenceSkip, IndexProbe};
 
-use crate::plan::{EvidenceCost, PreparedIndex};
+use crate::plan::EvidenceCost;
 use crate::scan::EvidencePolicy;
 use crate::scan::planner::EvidenceBinding;
 use crate::scan::scheduling::Opportunity;
@@ -27,11 +25,11 @@ impl EvidenceBinding {
     pub(in crate::scan) fn plan_acquisition(
         mut self,
         zones: Option<EvidenceCost>,
-        index: Option<EvidenceCost>,
-        prepared: Option<Arc<dyn PreparedIndex>>,
+        lookup: Option<(EvidenceCost, IndexProbe)>,
         trace: Option<BindingTrace<'_>>,
         opportunity: impl FnOnce(&BoundExpression, &crate::plan::ColMask) -> Opportunity,
     ) -> EvidencePlan {
+        let index = lookup.as_ref().map(|(cost, _)| *cost);
         let offer = std::cell::LazyCell::new(|| opportunity(&self.predicate, &self.columns));
         let price = || *offer;
         let zones = zones.filter(|_| self.falsify.is_some() || self.satisfy.is_some());
@@ -78,7 +76,7 @@ impl EvidenceBinding {
             self.falsify = None;
             self.satisfy = None;
         }
-        let mut plan = self.evaluate(index_action, prepared);
+        let mut plan = self.evaluate(index_action, lookup.map(|(_, probe)| probe));
         plan.decision_id = id;
         plan.opportunity = feedback;
         if let EvidenceAction::Defer { estimated_bytes } = zone_action {
@@ -91,19 +89,24 @@ impl EvidenceBinding {
         self,
         zones: Option<EvidenceCost>,
         trace: Option<BindingTrace<'_>>,
-        index_cost: impl FnOnce(&BoundExpression) -> Option<EvidenceCost>,
+        index_cost: impl FnOnce(&BoundExpression) -> Option<(EvidenceCost, IndexProbe)>,
         opportunity: impl FnOnce() -> Opportunity,
     ) -> Option<EvidencePlan> {
         let index = index_cost(&self.predicate);
-        let plan = self.plan_acquisition(zones, index, None, trace, |_, _| opportunity());
+        let plan = self.plan_acquisition(zones, index, trace, |_, _| opportunity());
         (plan.index.is_some() || plan.falsify.is_some() || plan.satisfy.is_some()).then_some(plan)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
     use vortex_error::VortexResult;
+
+    #[derive(Debug)]
+    struct Lookup;
+    impl crate::plan::SecondaryIndex for Lookup {}
 
     use crate::compile::Blueprint;
     use crate::plan::{EvidenceCost, col, lit, lt};
@@ -135,9 +138,12 @@ mod tests {
                 None,
                 |expr| {
                     assert_eq!(expr, predicate);
-                    Some(EvidenceCost::RequiresIo {
-                        estimated_bytes: 16,
-                    })
+                    Some((
+                        EvidenceCost::RequiresIo {
+                            estimated_bytes: 16,
+                        },
+                        IndexProbe::Direct(Arc::new(Lookup), expr.clone()),
+                    ))
                 },
                 || Opportunity::test(4096, remote),
             )
@@ -171,7 +177,7 @@ mod tests {
             let approved = plan(zones, false).unwrap();
             assert_eq!(approved.deferred_bytes(), Some(bytes));
             assert!(
-                matches!(approved.index, Some(IndexProbe::Direct(ref expr)) if expr == predicate)
+                matches!(approved.index, Some(IndexProbe::Direct(_, ref expr)) if expr == predicate)
             );
         }
         Ok(())

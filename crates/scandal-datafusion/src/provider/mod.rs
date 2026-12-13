@@ -369,7 +369,7 @@ impl ScandalTableConfig {
     }
 
     /// Attaches a per-zone Split-Block Bloom Filter secondary index for Vortex tables
-    /// (`RuntimeBloomFilterPushdown` / `EvidenceSource::eval_index`).
+    /// (`RuntimeBloomFilterPushdown` / `SecondaryIndex::eval_index`).
     /// Supply batches from the same immutable table snapshot in physical row order,
     /// including deleted rows. Schema checks cannot establish snapshot identity.
     #[must_use]
@@ -445,6 +445,17 @@ pub struct ScandalTableProvider {
 }
 
 impl ScandalTableProvider {
+    /// Attach an index built from this provider's immutable table snapshot.
+    /// Execution declines mismatched snapshots and incompatible field mappings.
+    #[must_use]
+    pub fn with_vortex_bloom_index(
+        mut self,
+        index: Arc<crate::rules::VortexZoneBloomIndex>,
+    ) -> Self {
+        self.config = self.config.with_vortex_bloom_index(index);
+        self
+    }
+
     /// Constructs a [`ScandalTableProvider`] over the table plan `table`, whose files are the
     /// objects of `storage` in order, with pre-resolved schema, row count, and byte size. The
     /// plan may be any [`scandal::plan::Plan`] (see [`ScandalTable::new`]) or a single

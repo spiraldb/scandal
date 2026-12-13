@@ -1365,6 +1365,7 @@ fn count_plan_morsels(plan: &Plan) -> usize {
             children.iter().map(|c| count_plan_morsels(c)).sum()
         }
         Plan::WithFileMetadata { data, .. }
+        | Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => count_plan_morsels(data),
@@ -1390,6 +1391,7 @@ fn collect_announce_reads(
             }
         }
         Plan::WithFileMetadata { data, .. }
+        | Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => {

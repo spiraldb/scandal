@@ -17,7 +17,8 @@ pub(super) enum ProjectionLayout {
 
 impl ProjectionLayout {
     pub(super) fn resolve(plan: &Plan, columns: &ColMask) -> Self {
-        if let Plan::Indexed { data, .. }
+        if let Plan::Zoned { data, .. }
+        | Plan::Indexed { data, .. }
         | Plan::WithFileMetadata { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } = plan

@@ -250,7 +250,11 @@ impl Fixture {
 
     /// What plain DataFusion returns for `sql` over the files' rows and `dim`.
     /// A bloom index on `h` over the table's rows, its ranges split at the table rows `splits`.
-    fn bloom_index(&self, splits: &[i64]) -> VortexResult<Arc<VortexZoneBloomIndex>> {
+    fn bloom_index(
+        &self,
+        provider: &ScandalTableProvider,
+        splits: &[i64],
+    ) -> VortexResult<Arc<VortexZoneBloomIndex>> {
         let table = arrow_select::concat::concat_batches(&schema(), &self.batches)
             .map_err(|e| vortex_err!("{e}"))?;
         let bounds = [Ok(0)]
@@ -264,6 +268,7 @@ impl Fixture {
             .map(|w| vec![table.slice(w[0], w[1] - w[0])])
             .collect();
         let index = VortexZoneBloomIndex::try_from_file_batches(
+            provider.table().plan(),
             &schema(),
             &ranges,
             &[1],
@@ -445,7 +450,6 @@ async fn sorted_probe_runs_per_file() -> VortexResult<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn bloom_index_by_row_range() -> VortexResult<()> {
     let fixture = Fixture::new().await?;
-    let index = fixture.bloom_index(&[ROWS])?;
     // Two keys in the second file's fourth zone, one in no file.
     let (a, b) = (hash(ROWS + 3_100), hash(ROWS + 3_200));
     let sql = format!("SELECT k, h FROM t WHERE h IN ({a}, {b}, 7) ORDER BY k");
@@ -455,18 +459,12 @@ async fn bloom_index_by_row_range() -> VortexResult<()> {
     for (name, provider) in [
         (
             "directory",
-            fixture
-                .directory(ScandalTableConfig::new().with_vortex_bloom_index(Arc::clone(&index)))
-                .await?,
+            fixture.directory(ScandalTableConfig::new()).await?,
         ),
-        (
-            "iceberg",
-            fixture
-                .iceberg(ScandalTableConfig::new().with_vortex_bloom_index(Arc::clone(&index)))
-                .await?,
-        ),
+        ("iceberg", fixture.iceberg(ScandalTableConfig::new()).await?),
     ] {
-        let planned = Planned::new(provider, &sql, None).await?;
+        let index = fixture.bloom_index(&provider, &[ROWS])?;
+        let planned = Planned::new(provider.with_vortex_bloom_index(index), &sql, None).await?;
         let scans = planned.nodes::<ScandalExec>();
         vortex_ensure!(scans.len() == 1, "{name}:\n{}", planned.display());
         let actual = planned.rows().await?;
@@ -491,14 +489,14 @@ async fn bloom_index_by_row_range() -> VortexResult<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn bloom_index_ranges_need_not_match_files() -> VortexResult<()> {
     let fixture = Fixture::new().await?;
-    let index = fixture.bloom_index(&[ROWS / 2, ROWS * 3 / 2])?;
+    let provider = fixture.iceberg(ScandalTableConfig::new()).await?;
+    let index = fixture.bloom_index(&provider, &[ROWS / 2, ROWS * 3 / 2])?;
     // One key in each of the second file's ranges, one in no file.
     let (a, b) = (hash(ROWS + 3_100), hash(ROWS + 6_000));
     let sql = format!("SELECT k, h FROM t WHERE h IN ({a}, {b}, 7) ORDER BY k");
     let expected = fixture.oracle(&sql, None).await?;
     vortex_ensure!(expected.len() == 2, "{expected:?}");
-    let config = ScandalTableConfig::new().with_vortex_bloom_index(index);
-    let planned = Planned::new(fixture.iceberg(config).await?, &sql, None).await?;
+    let planned = Planned::new(provider.with_vortex_bloom_index(index), &sql, None).await?;
     let actual = planned.rows().await?;
     vortex_ensure!(actual == expected, "{actual:?} != {expected:?}");
     let telemetry = planned
@@ -630,13 +628,13 @@ async fn sorted_probes_apply_deletes_across_parquet_row_groups() -> VortexResult
 #[tokio::test(flavor = "multi_thread")]
 async fn manifest_pruned_files_keep_their_rows() -> VortexResult<()> {
     let fixture = Fixture::new().await?;
-    let index = fixture.bloom_index(&[ROWS])?;
     let (a, b) = (hash(ROWS + 3_100), hash(ROWS + 3_200));
     let bloom = format!("SELECT k, h FROM t WHERE k >= {ROWS} AND h IN ({a}, {b}, 7) ORDER BY k");
     let expected = fixture.oracle(&bloom, None).await?;
     vortex_ensure!(expected.len() == 2, "{expected:?}");
-    let config = ScandalTableConfig::new().with_vortex_bloom_index(Arc::clone(&index));
-    let planned = Planned::new(fixture.iceberg(config).await?, &bloom, None).await?;
+    let provider = fixture.iceberg(ScandalTableConfig::new()).await?;
+    let index = fixture.bloom_index(&provider, &[ROWS])?;
+    let planned = Planned::new(provider.with_vortex_bloom_index(index), &bloom, None).await?;
     let actual = planned.rows().await?;
     vortex_ensure!(actual == expected, "{actual:?} != {expected:?}");
     let scans = planned.nodes::<ScandalExec>();

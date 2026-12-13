@@ -21,9 +21,9 @@ use scandal::format::{IndexProbeCounters, IndexProbeCounts, ScanNeeds, ScanSpec,
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, EvidenceCost, EvidenceSource,
-    FieldId, IndexEvidence, IoCx, MetadataRequest, NumericalAggregateOpts, Plan, RowSequence,
-    bound,
+    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, EvidenceCost, FieldId,
+    IndexEvidence, IoCx, MetadataRequest, NumericalAggregateOpts, Plan, RowSequence,
+    SecondaryIndex, bound,
 };
 
 use crate::format::ParquetFile;
@@ -160,7 +160,7 @@ impl BloomFile {
     /// Probes `evidence` with `predicate` over its zone, pumping reads from the file.
     fn probe(
         &self,
-        evidence: &Arc<dyn EvidenceSource>,
+        evidence: &Arc<dyn SecondaryIndex>,
         predicate: &BoundExpression,
         rows: std::ops::Range<u64>,
     ) -> VortexResult<IndexEvidence> {
@@ -177,7 +177,7 @@ impl BloomFile {
 }
 
 /// A zone's file row range and evidence.
-type Zone = (std::ops::Range<u64>, Arc<dyn EvidenceSource>);
+type Zone = (std::ops::Range<u64>, Arc<dyn SecondaryIndex>);
 
 /// Every `Plan::Indexed` zone in file order, with its row range.
 fn indexed_zones(plan: &Arc<Plan>) -> VortexResult<Vec<Zone>> {
@@ -194,7 +194,10 @@ fn indexed_zones(plan: &Arc<Plan>) -> VortexResult<Vec<Zone>> {
                 }
             }
             Plan::Selected { data, .. } | Plan::Deleted { data, .. } => walk(data, next_row, out)?,
-            Plan::Indexed { data, evidence } => {
+            Plan::Indexed {
+                data,
+                index: evidence,
+            } => {
                 let start = *next_row;
                 *next_row += data.row_count();
                 out.push((start..*next_row, Arc::clone(evidence)));
@@ -229,7 +232,7 @@ fn planned_zones_probe_their_own_row_group_bloom_filter() -> VortexResult<()> {
             assert_eq!(answer, IndexEvidence::Unknown);
         } else {
             assert!(is_refuted(&answer), "rows {rows:?} lack 101: {answer:?}");
-            pruned += u64::try_from(evidence.zone_bounds().len()).unwrap_or(0);
+            pruned += 1;
         }
         covered += n;
     }
@@ -393,7 +396,6 @@ fn file_projection_retains_only_unchanged_named_indexes() -> VortexResult<()> {
         assert_eq!(zones.len(), GROUPS);
         let (rows, evidence) = &zones[0];
         let k = bound::col("k", table.clone());
-        assert!(evidence.resident_zone_facts(Some(&k))?.is_none());
         for name in ["v", "missing"] {
             let predicate = bound::eq(bound::col(name, table.clone()), bound::lit(42_i64));
             assert!(evidence.index_cost(&predicate).is_none());

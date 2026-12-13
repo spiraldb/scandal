@@ -529,7 +529,7 @@ pub struct CompiledSubStructExpr {
 
 /// Precompiled filter conjunct bundling open `BoundExpression` residual evaluation,
 /// `falsify`/`satisfy` proofs, referenced `ColMask`, and single-column `Plan::Dict` / per-column
-/// `Plan::Indexed` pushdown forms.
+/// `Plan::Zoned` pushdown forms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledConjunct {
     /// Residual predicate bound to the scan's root `DType`.
@@ -547,16 +547,16 @@ pub struct CompiledConjunct {
     /// When `eval` references a single top-level column `col_id`, holds `(col_id, col_rooted_expr)`
     /// where `get_item(col_name, root())` has been rewritten to `root()` at `col_dtype`.
     pub single_col_expr: Option<(FieldId, BoundExpression)>,
-    /// Precompiled `falsify` proof for `single_col_expr` (used on per-column `Plan::Indexed`, e.g. `VortexZoneSource`).
+    /// Precompiled `falsify` proof for `single_col_expr` (used on per-column `Plan::Zoned`, e.g. `VortexZoneSource`).
     pub single_col_falsify: Option<Arc<super::evidence::CompiledProof>>,
-    /// Precompiled `satisfy` proof for `single_col_expr` (used on per-column `Plan::Indexed`, e.g. `VortexZoneSource`).
+    /// Precompiled `satisfy` proof for `single_col_expr` (used on per-column `Plan::Zoned`, e.g. `VortexZoneSource`).
     pub single_col_satisfy: Option<Arc<super::evidence::CompiledProof>>,
     /// When `eval` references a single arbitrary-depth [`FieldPath`], holds `(path, path_rooted_expr)`
     /// where the `GetItem` chain for `path` has been rewritten to `root()` at the target `DType`.
     pub single_path_expr: Option<(FieldPath, BoundExpression)>,
-    /// Precompiled `falsify` proof for `single_path_expr` (used on nested & top-level `Plan::Indexed`).
+    /// Precompiled `falsify` proof for `single_path_expr` (used on nested & top-level `Plan::Zoned`).
     pub single_path_falsify: Option<Arc<super::evidence::CompiledProof>>,
-    /// Precompiled `satisfy` proof for `single_path_expr` (used on nested & top-level `Plan::Indexed`).
+    /// Precompiled `satisfy` proof for `single_path_expr` (used on nested & top-level `Plan::Zoned`).
     pub single_path_satisfy: Option<Arc<super::evidence::CompiledProof>>,
     /// `true` iff evaluating `single_path_expr` on a 1-row `NULL` leaf can yield `true`
     /// (suppresses `single_path_falsify` when an enclosing `Plan::Struct` along `path` is nullable).
@@ -566,7 +566,7 @@ pub struct CompiledConjunct {
     /// allowing adaptive unselective backoff with periodic and `dyn_gen` re-probing.
     pub advisory_dynamic: bool,
     /// Normalized single-column equality / `IN` / `OR`-of-`Eq` / `ListContains` membership set,
-    /// consumed by [`crate::plan::EvidenceSource::prepare_index`].
+    /// consumed by [`crate::plan::SecondaryIndex::prepare_index`].
     pub eq_set: Option<super::blueprint::EqSet>,
     /// `true` iff every scalar operator inside `eval` is infallible (safe to evaluate on dead rows
     /// without risking division-by-zero, cast, or overflow errors).

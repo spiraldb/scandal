@@ -19,7 +19,7 @@
 //!    - Verifies non-monotonic `FixedSizeBinary(16)` UUID and hashed string/integer join keys where
 //!      every zone's `[min, max]` spans the entire domain (`[0000..., ffff...]`, so min-max zone maps
 //!      alone prune **0** zones!) prune dead Parquet RowGroups (`Sbbf`) and Vortex zones
-//!      (`VortexZoneBloomIndex`) mid-flight via `EvidenceSource::eval_index` + ScanDAL's two-factor
+//!      (`VortexZoneBloomIndex`) mid-flight via `SecondaryIndex::eval_index` + ScanDAL's two-factor
 //!      Bloom cost gate. Check native discrete sets and the opaque lookup fallback.
 #![allow(clippy::tests_outside_test_module)]
 
@@ -1173,8 +1173,16 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
     )
     .map_err(|e| vortex_err!("{e}"))?;
 
+    let vx_snapshot = ScandalTableProvider::try_from_local_path(
+        ScandalFormat::Vortex,
+        &vx_path,
+        ScandalTableConfig::default(),
+    )
+    .await
+    .map_err(|e| vortex_err!("{e}"))?;
     let vx_bloom_index = Arc::new(
         VortexZoneBloomIndex::try_from_file_batches(
+            vx_snapshot.table().plan(),
             fact_batch.schema().as_ref(),
             &[vec![fact_batch.clone()]],
             &[0, 1, 2],
@@ -1265,13 +1273,9 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
             .await
             .map_err(|e| vortex_err!("{e}"))?;
 
-            let vx_prov = ScandalTableProvider::try_from_local_path(
-                ScandalFormat::Vortex,
-                &vx_path,
-                ScandalTableConfig::default().with_vortex_bloom_index(Arc::clone(&vx_bloom_index)),
-            )
-            .await
-            .map_err(|e| vortex_err!("{e}"))?;
+            let vx_prov = vx_snapshot
+                .clone()
+                .with_vortex_bloom_index(Arc::clone(&vx_bloom_index));
 
             for (fmt_label, prov) in [("Parquet", pq_prov), ("Vortex", vx_prov)] {
                 let mut cfg = SessionConfig::new().with_target_partitions(2);
@@ -1360,8 +1364,8 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
                     "{fmt_label} ({case_label}) expected {expected} rejections on {join_sql}, got {rb_telem:?}"
                 );
                 vortex_ensure!(
-                    dyn_pruned >= expected,
-                    "missing dynamic rejections {dyn_pruned} < {expected}"
+                    dyn_pruned == 0,
+                    "{fmt_label} ({case_label}) credited {dyn_pruned} Bloom rejections to zone statistics"
                 );
             }
         }
@@ -1377,13 +1381,9 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
         "SELECT amount FROM facts WHERE uuid_hex IN ('{target_hex_0}', '{target_hex_1}', '{miss_hex}') ORDER BY amount ASC"
     );
 
-    let vx_in_prov = ScandalTableProvider::try_from_local_path(
-        ScandalFormat::Vortex,
-        &vx_path,
-        ScandalTableConfig::default().with_vortex_bloom_index(Arc::clone(&vx_bloom_index)),
-    )
-    .await
-    .map_err(|e| vortex_err!("{e}"))?;
+    let vx_in_prov = vx_snapshot
+        .clone()
+        .with_vortex_bloom_index(Arc::clone(&vx_bloom_index));
     let in_ctx = make_scandal_ctx(2);
     in_ctx
         .register_table("facts", Arc::new(vx_in_prov))

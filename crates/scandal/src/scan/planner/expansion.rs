@@ -15,8 +15,8 @@ impl DeleteAction {
     }
 }
 
-/// With no predicates left, indexed nodes still participate in aggregate folding.
-/// Missing zone metadata instead passes the child through unchanged.
+/// With no predicates left, zones still participate in aggregate folding.
+/// Lookups run only when an outstanding predicate needs evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::scan) enum ZoneDemand {
     Prune,
@@ -28,13 +28,13 @@ pub(in crate::scan) enum ZoneDemand {
 impl ZoneDemand {
     pub(in crate::scan) fn choose(
         rows: u64,
-        zones: usize,
+        available: bool,
         ordered: bool,
         residual: impl FnOnce() -> bool,
     ) -> Self {
         if rows == 0 && ordered {
             Self::Prune
-        } else if zones == 0 || rows == 0 {
+        } else if !available || rows == 0 {
             Self::Descend
         } else if !residual() {
             Self::FoldOnly
@@ -72,21 +72,24 @@ mod tests {
     #[test]
     fn zone_demand_checks_scope_before_binding() {
         let no_filter = || unreachable!("there are no zones to evaluate");
-        assert_eq!(ZoneDemand::choose(0, 1, true, no_filter), ZoneDemand::Prune);
         assert_eq!(
-            ZoneDemand::choose(0, 1, false, no_filter),
+            ZoneDemand::choose(0, true, true, no_filter),
+            ZoneDemand::Prune
+        );
+        assert_eq!(
+            ZoneDemand::choose(0, true, false, no_filter),
             ZoneDemand::Descend
         );
         assert_eq!(
-            ZoneDemand::choose(8, 0, true, no_filter),
+            ZoneDemand::choose(8, false, true, no_filter),
             ZoneDemand::Descend
         );
         assert_eq!(
-            ZoneDemand::choose(8, 1, true, || false),
+            ZoneDemand::choose(8, true, true, || false),
             ZoneDemand::FoldOnly
         );
         assert_eq!(
-            ZoneDemand::choose(8, 1, false, || true),
+            ZoneDemand::choose(8, true, false, || true),
             ZoneDemand::Evaluate
         );
     }

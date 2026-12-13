@@ -13,8 +13,8 @@ use scandal::io::{
     ReadTarget,
 };
 use scandal::plan::{
-    BoundExpression, EvidenceCost, EvidenceSource, FieldId, FieldMask, FieldMaskOps, FieldTable,
-    IndexEvidence, IoCx, Plan, RowSet, ZoneBounds, and, col, gt, lit, not_eq, root,
+    BoundExpression, EvidenceCost, FieldId, FieldMask, FieldMaskOps, FieldTable, IndexEvidence,
+    IoCx, Plan, RowSet, SecondaryIndex, and, col, gt, lit, not_eq, root,
 };
 use scandal::scan::{EvidenceEvent, EvidencePolicy, OrderMode, Scan, ScanOptions, WorkerStep};
 use vortex_array::ExecutionCtx;
@@ -36,14 +36,7 @@ struct TwoIndexes {
     other_calls: AtomicUsize,
 }
 
-impl EvidenceSource for TwoIndexes {
-    fn zone_bounds(&self) -> ZoneBounds {
-        ZoneBounds::Fixed {
-            zone_len: 1,
-            row_count: 1,
-        }
-    }
-
+impl SecondaryIndex for TwoIndexes {
     fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
         let target = if predicate == &self.positive {
             Some(self.positive_byte)
@@ -124,7 +117,7 @@ fn trial(
     assert_eq!(blueprint.conjuncts().len(), 2);
     let decodes = Arc::new(AtomicUsize::new(0));
     let first = Arc::new(Plan::Indexed {
-        evidence: Arc::<TwoIndexes>::clone(&evidence),
+        index: Arc::<TwoIndexes>::clone(&evidence),
         data: Arc::new(Plan::Leaf(Arc::new(Page {
             data: DataPage(page),
             extra: None,
@@ -291,7 +284,7 @@ fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<P
     if field_index {
         keys[0] = Arc::new(Plan::Indexed {
             data: Arc::clone(&keys[0]),
-            evidence: Arc::new(PositiveIndex(target("s3://fixture/field-index", 1))),
+            index: Arc::new(PositiveIndex(target("s3://fixture/field-index", 1))),
         });
     }
     let lowerings = Arc::new(AtomicUsize::new(0));
@@ -304,7 +297,7 @@ fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<P
                 lowerings: Arc::clone(&lowerings),
             }),
         }),
-        evidence: Arc::<TwoIndexes>::clone(&evidence),
+        index: Arc::<TwoIndexes>::clone(&evidence),
     });
     let (tx, rx) = mpsc::channel();
     let scan = Scan::builder_with_scheduler(
@@ -558,7 +551,7 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
             let payload = target(["left-page", "right-page"][i]);
             Arc::new(Plan::Indexed {
                 data: Arc::new(Plan::Leaf(Arc::new(DataPage(payload)))),
-                evidence: Arc::new(PositiveIndex(indexes[i])),
+                index: Arc::new(PositiveIndex(indexes[i])),
             })
         });
         let plan = Arc::new(Plan::Struct {
