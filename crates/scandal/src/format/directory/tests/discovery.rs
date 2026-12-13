@@ -10,7 +10,7 @@ use vortex_error::VortexResult;
 
 use super::{CountKept, int};
 use crate::compile::Blueprint;
-use crate::format::{Directory, FileFormat, ScanNeeds, ScanRequest, ScanSpec};
+use crate::format::{Directory, ExpansionRequest, FileFormat, ScanNeeds, ScanSpec};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::plan::{FieldId, IoCx, LazyLayout, LazyNode, Plan, RowSet, col, eq, lit};
 use crate::split::ResolvedDeleteSource;
@@ -65,14 +65,14 @@ impl LazyNode for Footer {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let view = self.expansions.fetch_add(1, Ordering::Relaxed);
         assert_eq!(request.needs().dynamic_zone_cols, [FieldId(1)]);
         assert_eq!(request.deletes().is_some(), view == 1);
         assert_eq!(
-            request.query_for(&self.dtype).compaction_allowed(),
+            request.demand_for(&self.dtype).compaction_allowed(),
             view == 0
         );
         assert_eq!(request.open_conjuncts().len(), usize::from(view != 2));
@@ -137,8 +137,8 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
         .with_deletes(Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
             2..5,
         ))));
-    let deleted = deleted.into_request(crate::compile::EvidenceEvaluator::default_session());
-    let request = request.into_request(crate::compile::EvidenceEvaluator::default_session());
+    let deleted = deleted.for_expansion(crate::compile::EvidenceEvaluator::default_session());
+    let request = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let restricted = deleted.for_file(&table, true);
     for view in [&request, &deleted, &restricted] {
         let parts = opened

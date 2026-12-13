@@ -12,7 +12,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::cache::ScanKvCache;
-use crate::format::{IndexProbeCounters, KeepOpened, PrunedZones, ScanRequest, ScanSpec};
+use crate::format::{ExpansionRequest, IndexProbeCounters, KeepOpened, PrunedZones, ScanSpec};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::ConjunctEwmaTable;
@@ -50,7 +50,7 @@ pub struct ScanBuilder {
 #[must_use = "start the bound execution"]
 struct BoundScan {
     shape: ScanShape,
-    request: Arc<ScanRequest>,
+    request: Arc<ExpansionRequest>,
     scheduler: Arc<IoScheduler>,
     config: WorkConfig,
 }

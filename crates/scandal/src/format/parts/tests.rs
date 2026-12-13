@@ -11,9 +11,10 @@ use vortex_error::VortexResult;
 
 use super::PlanPart;
 use crate::compile::Blueprint;
-use crate::format::{ScanRequest, ScanSpec};
+use crate::format::{ExpandedFile, LayoutDemand, PrunedZones};
+use crate::format::{ExpansionRequest, ScanSpec};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
-use crate::plan::{IoCx, LazyLayout, LazyNode, PartitionIndex, PartitionSource, Plan, ScanQuery};
+use crate::plan::{IoCx, LazyLayout, LazyNode, PartitionIndex, PartitionSource, Plan};
 
 fn int() -> DType {
     DType::Primitive(PType::I64, Nullability::NonNullable)
@@ -45,7 +46,7 @@ impl LazyNode for Piece {
 
     fn expand<'a>(
         &'a self,
-        _request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let plan = Arc::new(match self.planned {
@@ -56,6 +57,9 @@ impl LazyNode for Piece {
             ))),
         });
         async move {
+            if self.planned == 0 {
+                request.record_pruned(1, 0);
+            }
             io.bind_object(&ObjectSpec::nvme("piece", None))?;
             Ok(plan)
         }
@@ -68,11 +72,15 @@ impl LazyNode for Piece {
 struct Pieces(Arc<Plan>);
 
 impl Pieces {
-    async fn plan(&self, request: &ScanRequest, io: &mut IoCx<'_>) -> VortexResult<Arc<Plan>> {
+    async fn plan(&self, request: &ExpansionRequest, io: &mut IoCx<'_>) -> VortexResult<Arc<Plan>> {
         self.0.expand_files(request, io, 2).await
     }
 
-    async fn parts(&self, request: &ScanRequest, io: &mut IoCx<'_>) -> VortexResult<Vec<PlanPart>> {
+    async fn parts(
+        &self,
+        request: &ExpansionRequest,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Vec<PlanPart>> {
         self.0.expand_parts(request, io, 2).await
     }
 }
@@ -92,7 +100,7 @@ impl LazyNode for Pieces {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.plan(request, io).boxed()
@@ -100,7 +108,7 @@ impl LazyNode for Pieces {
 
     fn expand_parts<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
         self.parts(request, io).boxed()
@@ -144,7 +152,7 @@ fn parts_place_pruned_and_nested_pieces_in_the_row_domain() -> VortexResult<()> 
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
     let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
-        .into_request(crate::compile::EvidenceEvaluator::default_session());
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let parts = table
         .expand_parts(&request, &mut io, 2)
         .now_or_never()
@@ -179,10 +187,10 @@ fn estimated_children_cannot_assign_addresses_even_when_the_estimate_is_zero() -
             row_address: true,
             ..Default::default()
         })
-        .into_request(crate::compile::EvidenceEvaluator::default_session());
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     assert!(!table.is_proven_empty());
     let ordinary = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
-        .into_request(crate::compile::EvidenceEvaluator::default_session());
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let plans = table
         .expand_file_plans(&ordinary, &mut io, 2)
         .now_or_never()
@@ -267,7 +275,7 @@ fn addressed_children_retain_host_binding_and_absolute_offsets() -> VortexResult
             row_address: true,
             ..Default::default()
         })
-        .into_request(crate::compile::EvidenceEvaluator::default_session());
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let parts = table
         .expand_addressed_parts(&[6], &request, &mut io, 2)
         .now_or_never()
@@ -298,7 +306,7 @@ impl LazyNode for DeferredFile {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move {
@@ -313,7 +321,7 @@ impl LazyNode for DeferredFile {
 
     fn expand_parts<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
         async move {
@@ -336,8 +344,8 @@ impl PartitionSource for Catalog {
         const { &DType::Primitive(PType::I64, Nullability::NonNullable) }
     }
 
-    fn materialize(&self, index: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        assert!(query.is_none());
+    fn materialize(&self, index: usize, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+        assert!(demand.is_none());
         self.0.fetch_add(1, Ordering::Relaxed);
         let (rows, planned) = [(3, 0), (2, 1), (5, 5)][index];
         let gate = if index == 0 {
@@ -360,7 +368,7 @@ fn deferred_files_keep_physical_prefixes_across_pruning_and_reordering() -> Vort
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
     let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
-        .into_request(crate::compile::EvidenceEvaluator::default_session());
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let catalog = Arc::new(Catalog::default());
     let table = Plan::from_partition_source(catalog.clone());
     let parts = {
@@ -406,7 +414,7 @@ impl PartitionSource for PlacedFiles {
         Some(self)
     }
 
-    fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         if index == 0 && self.prune_first {
             return Ok(Arc::new(Plan::Empty { dtype: int() }));
         }
@@ -441,7 +449,7 @@ fn positions_do_not_imply_files_are_already_open() -> VortexResult<()> {
             row_address: true,
             ..Default::default()
         })
-        .into_request(crate::compile::EvidenceEvaluator::default_session());
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let parts = root
         .expand_parts(&request, &mut io, 2)
         .now_or_never()
@@ -457,7 +465,7 @@ fn positions_do_not_imply_files_are_already_open() -> VortexResult<()> {
     );
     let pruned = Plan::from_partition_source(Arc::new(PlacedFiles { prune_first: true }));
     let ordinary = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
-        .into_request(crate::compile::EvidenceEvaluator::default_session());
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let kept = pruned
         .expand_parts(&ordinary, &mut io, 2)
         .now_or_never()
@@ -469,5 +477,29 @@ fn positions_do_not_imply_files_are_already_open() -> VortexResult<()> {
         pruned.expand_files(&request, &mut io, 2).now_or_never(),
         Some(Err(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn inspecting_an_expansion_before_publication_counts_its_pruning_once() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let counts = Arc::new(PrunedZones::default());
+    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&int(), None)))
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session())
+        .with_pruned(counts.clone());
+    let piece = Piece {
+        rows: 3,
+        planned: 0,
+    };
+    let expansion = ExpandedFile::expand(&piece, &request, &mut io)
+        .now_or_never()
+        .expect("resident expansion")?;
+    assert_eq!(expansion.static_zones_pruned, 1);
+    assert_eq!(counts.static_zones(), 0);
+    assert_eq!(expansion.into_plan(&request).row_count(), 0);
+    assert_eq!(counts.static_zones(), 1);
     Ok(())
 }

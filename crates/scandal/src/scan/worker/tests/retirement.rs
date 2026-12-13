@@ -166,7 +166,7 @@ impl LazyNode for BusyFile {
     }
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let mut batch = io.submit_fetch([self.1], Priority::Demand);

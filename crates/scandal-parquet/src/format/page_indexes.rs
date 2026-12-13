@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
-use scandal::format::ScanRequest;
+use scandal::format::ExpansionRequest;
 use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::{FieldId, IoCx};
 use vortex_array::expr::BoundExpression;
@@ -50,7 +50,7 @@ impl ParquetFile {
     pub(crate) async fn open_for_scan(
         loader: &ParquetMetadataLoader,
         preloaded: Option<&Arc<ParquetMetaData>>,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         session: VortexSession,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
@@ -212,7 +212,7 @@ impl ParquetFile {
     pub(super) async fn page_indexed(
         &self,
         object: ObjectId,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         row_groups: &[usize],
         io: &mut IoCx<'_>,
     ) -> VortexResult<PageIndexed> {
@@ -233,7 +233,7 @@ impl ParquetFile {
     /// for each group that still has live rows after testing the footer.
     pub(super) fn page_refinement(
         &self,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         group_count: usize,
     ) -> Option<PageRefinement> {
         let PageIndexes::Leaves { resident, tail } = &self.page_indexes else {
@@ -314,7 +314,7 @@ impl ParquetFile {
 
     /// Columns the needs keep per-page evidence on though no conjunct filters them: those
     /// dynamic filters tighten on, and the columns zones are ordered or reordered by.
-    fn indexed_hint_cols(request: &ScanRequest) -> Vec<FieldId> {
+    fn indexed_hint_cols(request: &ExpansionRequest) -> Vec<FieldId> {
         let needs = request.needs();
         let mut cols = needs.dynamic_zone_cols.clone();
         cols.extend(needs.ordered.map(|ordered| ordered.column));

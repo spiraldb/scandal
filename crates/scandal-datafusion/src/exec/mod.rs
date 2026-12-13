@@ -747,7 +747,7 @@ impl ScandalExec {
         };
         let budget = self.config.lazy_footer_concurrency.max(1);
         #[cfg(test)]
-        let request = spec.clone().into_request(&self.vortex_session);
+        let request = spec.for_expansion(&self.vortex_session);
         let mut builder = Scan::builder_with_scheduler(
             Arc::clone(&root),
             spec,

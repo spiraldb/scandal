@@ -12,7 +12,7 @@ use vortex_session::VortexSession;
 
 use crate::compile::EvidenceEvaluator;
 use crate::compile::blueprint::ResidualConjuncts;
-use crate::format::{Expansion, Region, ScanRequest};
+use crate::format::{ExpansionRequest, OpenSnapshot, SubtreeRequest};
 use crate::plan::{
     ConjunctSatisfaction, DynamicExprUpdates, EvidenceCost, PinnedArcKey, PreparedIndex,
     SecondaryIndex,
@@ -28,11 +28,11 @@ type Prepared = (EvidenceCost, Arc<dyn PreparedIndex>);
 /// One independent cursor over a scan's query. Reuse is local to the driver
 /// advancing it, so dynamic snapshot changes require no global coordination.
 pub(in crate::scan) struct Planner {
-    pub(in crate::scan) request: Arc<ScanRequest>,
+    pub(in crate::scan) request: Arc<ExpansionRequest>,
     pub(in crate::scan) ordered_reduction: bool,
     pub(in crate::scan) updates: Arc<[Option<DynamicExprUpdates>]>,
     pub(in crate::scan) proofs: Vec<Option<CachedDynamicProofs>>,
-    cached_lazy_query: Option<(DType, Vec<Option<u64>>, Expansion)>,
+    open_snapshot: Option<(DType, Vec<Option<u64>>, OpenSnapshot)>,
     /// Prepared static indexes live only for this cursor.
     prepared_indexes: FxHashMap<PreparedKey, Prepared>,
 }
@@ -41,7 +41,7 @@ impl Planner {
     const MAX_PREPARED: usize = 256;
 
     pub(in crate::scan) fn new(
-        request: Arc<ScanRequest>,
+        request: Arc<ExpansionRequest>,
         session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> Self {
@@ -51,7 +51,7 @@ impl Planner {
             request,
             proofs: vec![None; updates.len()],
             updates,
-            cached_lazy_query: None,
+            open_snapshot: None,
             prepared_indexes: FxHashMap::default(),
         };
         planner.refresh(session, ctx, |_, _| {});
@@ -165,38 +165,49 @@ impl Planner {
             })
     }
 
-    pub(in crate::scan) fn lazy_scan_query(
+    pub(in crate::scan) fn subtree_request(
         &mut self,
         lazy_dtype: &DType,
         satisfaction_by_slot: &[ConjunctSatisfaction],
         has_row_restriction: bool,
         demand: &AggregateDemand,
-    ) -> Region {
+    ) -> SubtreeRequest {
         let has_row_restriction = has_row_restriction
             || satisfaction_by_slot
                 .iter()
                 .any(|proof| matches!(proof, ConjunctSatisfaction::Partial(_)));
-        let cur_gens = if self.has_any_dynamic_conjunct() {
+        let mut cur_gens = if self.has_any_dynamic_conjunct() {
             self.current_dyn_gens_vec()
         } else {
             Vec::new()
         };
+        // Element updates invalidate layout hints only. Keep their versions
+        // outside the row proof domain even if there are no dynamic rows.
+        let row_versions = cur_gens.len();
+        cur_gens.extend(
+            self.request
+                .blueprint()
+                .compiled_unnest()
+                .into_iter()
+                .flat_map(|u| u.updates())
+                .map(|update| Some(update.version())),
+        );
         let residuals = self
             .request
             .blueprint()
             .residuals(satisfaction_by_slot)
-            .snapshot(&cur_gens);
-        let (dtype, generations, base) = self.cached_lazy_query.get_or_insert_with(|| {
+            .snapshot(&cur_gens[..row_versions]);
+        let (dtype, generations, base) = self.open_snapshot.get_or_insert_with(|| {
             (
                 lazy_dtype.clone(),
                 cur_gens.clone(),
-                Expansion::snapshot(&self.request, lazy_dtype),
+                OpenSnapshot::snapshot(&self.request, lazy_dtype),
             )
         });
         if dtype != lazy_dtype || *generations != cur_gens {
             *dtype = lazy_dtype.clone();
             generations.clone_from(&cur_gens);
-            *base = Expansion::snapshot(&self.request, lazy_dtype);
+            *base = OpenSnapshot::snapshot(&self.request, lazy_dtype);
         }
         let bp = self.request.blueprint();
         if demand.shared() || !bp.is_aggregate() {
@@ -206,7 +217,7 @@ impl Planner {
             .filter(|&i| demand.outstanding(i))
             .collect();
         let partial = slots.iter().any(|&i| !demand.needs_whole(i));
-        let mut region = base.residual(&residuals, has_row_restriction || partial);
+        let mut subtree_request = base.residual(&residuals, has_row_restriction || partial);
         if slots.len() != bp.aggregates().len() {
             let root = base.root_dtype(lazy_dtype);
             let payload = FieldDemand::payload_for(bp, root, demand);
@@ -217,8 +228,8 @@ impl Planner {
                 .masks()
                 .with_filters(&payload, root, filters)
                 .to_field_masks(root);
-            region.retain_aggregates(slots, masks);
+            subtree_request.retain_aggregates(slots, masks);
         }
-        region
+        subtree_request
     }
 }

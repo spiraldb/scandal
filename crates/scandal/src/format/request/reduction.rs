@@ -12,11 +12,11 @@ use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 
-use super::ScanRequest;
+use super::ExpansionRequest;
 use crate::compile::blueprint::MergeLaw;
 use crate::plan::{AggRequest, LazyNode, Plan, SumBounds};
 
-impl ScanRequest {
+impl ExpansionRequest {
     /// Bind before choosing traversal, driver ownership or partial delivery.
     /// Filtering and deletes can only shrink the set of contributing rows.
     /// Never ask a directory to enumerate children for an arithmetic proof.

@@ -11,9 +11,10 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::mask::rebind_bound_expr_to_dtype;
+use crate::format::LayoutDemand;
 use crate::plan::{
     BoundExpression, EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence, IoCx,
-    MetadataRequest, PartitionIndex, PartitionSource, Plan, RowSequence, ScanQuery, SecondaryIndex,
+    MetadataRequest, PartitionIndex, PartitionSource, Plan, RowSequence, SecondaryIndex,
 };
 
 use super::{CastLeaf, FieldMapping, RemapFieldTable};
@@ -93,8 +94,8 @@ impl SchemaProjection {
 
     /// Supply the physical inputs, keeping the output and any residual
     /// predicate above the projection. Missing fields are constants.
-    pub(crate) fn input_query(&self, query: &ScanQuery, prune: bool) -> ScanQuery {
-        let mut masks = query.field_masks().to_vec();
+    pub(crate) fn input_demand(&self, demand: &LayoutDemand, prune: bool) -> LayoutDemand {
+        let mut masks = demand.field_masks().to_vec();
         if let DType::Struct(fields, _) = &self.physical {
             masks.retain(|mask| match mask {
                 FieldMask::All => true,
@@ -104,7 +105,7 @@ impl SchemaProjection {
                 },
             });
         }
-        let predicates = query
+        let predicates = demand
             .row_predicates()
             .iter()
             .filter(|p| {
@@ -117,7 +118,7 @@ impl SchemaProjection {
                     .map(|expr| p.rebind(expr))
             })
             .collect();
-        query.inputs(masks.into(), predicates)
+        demand.inputs(masks.into(), predicates)
     }
 
     pub(crate) const fn table_dtype(&self) -> &DType {
@@ -309,11 +310,11 @@ impl PartitionSource for ProjectedPartitions {
             .partition_ranking_hints(&self.projection.rebind(request)?, ordinals)
     }
 
-    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         let projection = &self.projection;
-        let input = query
+        let input = demand
             .filter(|_| projection.mappings.is_some())
-            .map(|query| projection.input_query(query, true));
+            .map(|demand| projection.input_demand(demand, true));
         projection.apply(&self.source.materialize(idx, input.as_ref())?)
     }
 }

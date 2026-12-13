@@ -16,7 +16,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use scandal::cache::PlanCacheIdentity;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
-use scandal::format::ScanRequest;
+use scandal::format::ExpansionRequest;
 use scandal::io::ObjectIdentity;
 use scandal::plan::{
     DeleteSource, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan, RowSet, ZoneBounds, ZoneSource,
@@ -317,7 +317,7 @@ impl IcebergSnapshotNode {
 
     async fn expand_inner(
         &self,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
         // Phase 1: Inspect DELETES / EqualityDeletes manifests first (`R7`).
@@ -327,10 +327,10 @@ impl IcebergSnapshotNode {
         // Resolve dynamic predicates once so manifest pruning and all child
         // expansions observe the same generation. Snapshot deletes stay here.
         let file = request.for_file(&self.dtype, false);
-        let query = file.query_for(&self.dtype);
+        let demand = file.demand_for(&self.dtype);
         let deleted_file = file.for_file(&self.dtype, true);
-        let prune = query.compaction_allowed();
-        if prune && query.is_empty() {
+        let prune = demand.compaction_allowed();
+        if prune && demand.is_empty() {
             return Ok(Arc::new(Plan::Empty {
                 dtype: self.dtype.clone(),
             }));
@@ -416,7 +416,7 @@ impl LazyNode for IcebergSnapshotNode {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(self.expand_inner(request, io))

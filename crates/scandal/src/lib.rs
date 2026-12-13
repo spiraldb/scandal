@@ -116,7 +116,7 @@ pub use plan::traits::{
 };
 pub use plan::{
     Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowRestriction, RowSpan,
-    ScanQuery, UnnestNullHandling, UnnestSpec,
+    UnnestNullHandling, UnnestSpec,
 };
 #[cfg(feature = "probe")]
 pub use probe::{

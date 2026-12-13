@@ -1473,7 +1473,7 @@ async fn run_single_scandal_parquet(
                     target_morsel_rows: morsel_target,
                     ..ScanTuning::default()
                 })
-                .into_request(scandal::compile::EvidenceEvaluator::default_session());
+                .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
             file.expand(&request, &mut io_cx).await
         };
         drive_open_future(
@@ -2067,7 +2067,7 @@ async fn run_single_scandal_vortex(
                     coarse_morsels: is_cloud,
                     ..ScanTuning::default()
                 })
-                .into_request(scandal::compile::EvidenceEvaluator::default_session());
+                .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
             let plan = node.expand(&request, &mut io_cx).await?;
             Ok::<_, vortex::error::VortexError>((node.footer().clone(), plan))
         });

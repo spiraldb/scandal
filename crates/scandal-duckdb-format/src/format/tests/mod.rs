@@ -53,7 +53,7 @@ fn plans_return_the_bridge_rows_filtered_and_unfiltered() -> VortexResult<()> {
             let (plan, _) = fixture.plan(
                 table,
                 &ScanSpec::new(Arc::clone(&bp))
-                    .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
             )?;
             let got = fixture.scan(plan, Arc::clone(&bp))?;
             let bridge = fixture.scan(fixture.bridge_plan(table)?, bp)?;
@@ -93,9 +93,7 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
         Some(bound::gt_eq(col(&dt, "id"), bound::lit(250_000_i64))),
     )?;
     let spec = ScanSpec::new(bp);
-    let request = spec
-        .clone()
-        .into_request(scandal::compile::EvidenceEvaluator::default_session());
+    let request = spec.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, dynamic) = fixture.plan("deleted", &request)?;
     assert_eq!(
         plan.row_count(),
@@ -114,7 +112,7 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
     )
     .bind(&dt)?;
     let dynamic_request = ScanSpec::new(blueprint(&dt, Some(filter))?)
-        .into_request(scandal::compile::EvidenceEvaluator::default_session());
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, dynamic) = fixture.plan("deleted", &dynamic_request)?;
     assert_eq!(plan.row_count(), last_zone_rows);
     assert_eq!(dynamic, u64::try_from(zones.zone_count() - 1).unwrap_or(0));
@@ -124,7 +122,7 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
         row_address: true,
         ..ScanNeeds::default()
     });
-    let addressed = addressed.into_request(scandal::compile::EvidenceEvaluator::default_session());
+    let addressed = addressed.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, _) = fixture.plan("deleted", &addressed)?;
     assert_eq!(plan.row_count(), zones.rows.iter().sum::<u64>());
     Ok(())

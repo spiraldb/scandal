@@ -13,7 +13,7 @@ use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_error::VortexResult;
 
-use super::ScanRequest;
+use super::ExpansionRequest;
 use crate::compile::Blueprint;
 use crate::format::ScanSpec;
 use crate::plan::{AggRequest, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, RowDomain};
@@ -62,7 +62,7 @@ impl LazyNode for File {
 
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         panic!("choosing merge order must not expand a file")
@@ -85,9 +85,7 @@ fn mixed_sum() -> VortexResult<ScanSpec> {
 #[test]
 fn a_new_root_rechecks_both_the_extent_and_the_value_domain() -> VortexResult<()> {
     let spec = mixed_sum()?;
-    let mut request = spec
-        .clone()
-        .into_request(crate::compile::EvidenceEvaluator::default_session());
+    let mut request = spec.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let root = |extent, maximum| Arc::new(Plan::Lazy(Arc::new(File { extent, maximum })));
     let extent = RowDomain::Exact(10_000_000);
     let narrow = root(extent, Some(249));
@@ -113,7 +111,7 @@ fn a_new_root_rechecks_both_the_extent_and_the_value_domain() -> VortexResult<()
         assert!(other.requires_ordered_reduction());
     }
     assert!(request.can_reorder_all());
-    let original = spec.into_request(crate::compile::EvidenceEvaluator::default_session());
+    let original = spec.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     assert!(!original.can_reorder_slot(0));
     assert!(!original.can_reorder_slot(1));
     Ok(())

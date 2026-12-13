@@ -237,8 +237,9 @@ mod tests {
     use vortex_error::{VortexResult, vortex_bail};
 
     use super::{DiscoveryResult, Frontier, PartitionRun, RowSequence};
+    use crate::format::LayoutDemand;
     use crate::io::{IoLimits, IoScheduler};
-    use crate::plan::{PartitionIndex, PartitionSource, Plan, RowSet, ScanQuery, SeekGranularity};
+    use crate::plan::{PartitionIndex, PartitionSource, Plan, RowSet, SeekGranularity};
 
     #[derive(Debug)]
     struct SparseDirectory;
@@ -254,7 +255,7 @@ mod tests {
         fn dtype(&self) -> &DType {
             &DType::Null
         }
-        fn materialize(&self, _: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        fn materialize(&self, _: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
             vortex_bail!("discovery must not materialize an address")
         }
     }

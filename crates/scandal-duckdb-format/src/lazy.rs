@@ -190,7 +190,7 @@ impl LazyNode for DuckDbLazyRowGroup {
 
     fn expand<'a>(
         &'a self,
-        request: &'a scandal::format::ScanRequest,
+        request: &'a scandal::format::ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if request.deletes().is_some() {
@@ -200,9 +200,9 @@ impl LazyNode for DuckDbLazyRowGroup {
                 )
             });
         }
-        let query = &*request.query_for(self.dtype());
+        let demand = &*request.demand_for(self.dtype());
         let col_indices =
-            FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, query.field_masks());
+            FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, demand.field_masks());
         let load = self.table.resolve_columns(
             &self.meta_store,
             Some(self.object_id),
@@ -304,7 +304,7 @@ impl LazyNode for DuckDbLazyTable {
 
     fn expand<'a>(
         &'a self,
-        request: &'a scandal::format::ScanRequest,
+        request: &'a scandal::format::ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if request.deletes().is_some() {

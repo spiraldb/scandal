@@ -119,7 +119,7 @@ mod tests {
             ),
         ];
         let ordered = ScanSpec::new(Blueprint::compile_aggregates(None, measures.clone()).into())
-            .into_request(crate::compile::EvidenceEvaluator::default_session());
+            .for_expansion(crate::compile::EvidenceEvaluator::default_session());
         assert!(ordered.can_concatenate_all());
         assert!(!ordered.can_reorder_all());
         assert!(ordered.can_reorder_slot(2));
@@ -133,7 +133,7 @@ mod tests {
             ),
         ]);
         let mixed = ScanSpec::new(Blueprint::compile_aggregates(None, measures).into())
-            .into_request(crate::compile::EvidenceEvaluator::default_session());
+            .for_expansion(crate::compile::EvidenceEvaluator::default_session());
         assert!(!mixed.can_concatenate_all());
         for slot in 0..7 {
             assert_eq!(
@@ -163,7 +163,7 @@ mod tests {
                 .with_reorderable_aggregates(|req| req.func.is::<AllNull>())
                 .with_filter(Some(gt(root(), lit(0_i64)).bind(&dtype)?));
             let request = ScanSpec::new(bp.clone().into())
-                .into_request(crate::compile::EvidenceEvaluator::default_session());
+                .for_expansion(crate::compile::EvidenceEvaluator::default_session());
             assert!(!request.can_reorder_all());
             assert!(!request.can_reorder_slot(0));
             assert!(request.can_reorder_slot(1));
@@ -171,7 +171,7 @@ mod tests {
             assert!(!request.can_reorder_slot(3));
             assert!(
                 !ScanSpec::new(bp.with_emit(emit).into())
-                    .into_request(crate::compile::EvidenceEvaluator::default_session())
+                    .for_expansion(crate::compile::EvidenceEvaluator::default_session())
                     .can_reorder_slot(2)
             );
         }
@@ -199,7 +199,7 @@ mod tests {
         .with_reorderable_aggregates(|req| req.func.is::<AllNull>());
         assert!(
             ScanSpec::new(bp.clone().into())
-                .into_request(crate::compile::EvidenceEvaluator::default_session())
+                .for_expansion(crate::compile::EvidenceEvaluator::default_session())
                 .can_reorder_all()
         );
         assert!(!bp.can_fold_slot(0));

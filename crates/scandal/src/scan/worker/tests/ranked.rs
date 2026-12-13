@@ -55,7 +55,7 @@ impl LazyNode for RankedFile {
     }
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.data.clone())).boxed()
@@ -193,7 +193,7 @@ impl PartitionSource for RankedSource {
                 .collect(),
         )
     }
-    fn materialize(&self, i: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, i: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         // A single worker must retire each old map from both its local
         // stack and the shared frontier, even without any steal attempts.
         assert!(self.owner.strong_count() <= 6, "retained exhausted windows");

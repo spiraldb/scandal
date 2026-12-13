@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use scandal::format::{PlanPart, ScanRequest, ZoneAnswers, ZoneGrain};
+use scandal::format::{ExpansionRequest, PlanPart, ZoneAnswers, ZoneGrain};
 use scandal::plan::{
     AggRequest, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, ValueBound,
 };
@@ -61,13 +61,17 @@ impl IcebergTable {
     /// The table's data files expanded for `request` in parts, one per file at the prefix sums
     /// of the manifests' record counts: a file the manifest prunes is an empty part, never
     /// opened, and the rest expand through their own formats with their own deletes.
-    async fn parts(&self, request: &ScanRequest, io: &mut IoCx<'_>) -> VortexResult<Vec<PlanPart>> {
+    async fn parts(
+        &self,
+        request: &ExpansionRequest,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Vec<PlanPart>> {
         self.files
             .expand_parts(request, io, EXPAND_CONCURRENCY)
             .await
     }
 
-    async fn plan(&self, request: &ScanRequest, io: &mut IoCx<'_>) -> VortexResult<Arc<Plan>> {
+    async fn plan(&self, request: &ExpansionRequest, io: &mut IoCx<'_>) -> VortexResult<Arc<Plan>> {
         PlanPart::into_plan(self.parts(request, io).await?, &self.dtype)
     }
 }
@@ -128,7 +132,7 @@ impl LazyNode for IcebergTable {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.plan(request, io).boxed()
@@ -143,7 +147,7 @@ impl LazyNode for IcebergTable {
 
     fn expand_parts<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
         self.parts(request, io).boxed()

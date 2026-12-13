@@ -8,10 +8,11 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::compile::Blueprint;
+use crate::format::LayoutDemand;
 use crate::format::ScanSpec;
 use crate::plan::{
     ConstantEvidenceSource, ConstantLeaf, FieldId, FieldMask, FieldPath, FieldTable,
-    PartitionIndex, PartitionSource, Plan, ReadPreview, RowSet, ScanQuery, ShareId, col, eq, lit,
+    PartitionIndex, PartitionSource, Plan, ReadPreview, RowSet, ShareId, col, eq, lit,
 };
 
 use super::SchemaProjection;
@@ -59,23 +60,23 @@ impl PartitionSource for File {
         &self.dtype
     }
 
-    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         if idx == 1 {
-            let query = query.unwrap();
-            let masks = query.field_masks();
+            let demand = demand.unwrap();
+            let masks = demand.field_masks();
             assert!(masks.contains(&subfield()));
             for name in ["key", "flag"] {
                 assert!(masks.contains(&FieldMask::Prefix(FieldPath::from_name(name))));
             }
             assert!(!masks.contains(&FieldMask::Prefix(FieldPath::from_name("added"))));
             assert!(!masks.contains(&FieldMask::All));
-            assert!(query.has_opaque_filters());
-            assert!(!query.compaction_allowed());
+            assert!(demand.has_opaque_filters());
+            assert!(!demand.compaction_allowed());
             assert_eq!(
-                query.row_predicates()[0].expression,
+                demand.row_predicates()[0].expression,
                 eq(col("flag"), lit(true)).bind(&self.dtype)?
             );
-            assert_eq!(query.output(), &crate::plan::LayoutOutput::Inputs);
+            assert_eq!(demand.output(), &crate::plan::LayoutOutput::Inputs);
         }
         self.opened.fetch_add(1, Ordering::Relaxed);
         let data = Arc::new(Plan::Struct {
@@ -163,11 +164,11 @@ fn adapts_only_requested_regions_and_preserves_projected_subfields() -> VortexRe
     let filter =
         vortex_expr::and(eq(col("flag"), lit(true)), eq(col("key"), lit(1_i64))).bind(&table)?;
     let bp = Blueprint::compile_masks(&table, Some(filter), &masks)?;
-    let request = ScanSpec::new(Arc::new(bp))
-        .into_request(crate::compile::EvidenceEvaluator::default_session())
+    let demand = ScanSpec::new(Arc::new(bp))
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session())
         .for_window(&table)
-        .query_for(&table);
-    let region = sequence.materialize(1, Some(&request))?;
+        .demand_for(&table);
+    let region = sequence.materialize(1, Some(&demand))?;
     assert_eq!(file.opened.load(Ordering::Relaxed), 1);
     assert_eq!(region.dtype(), &table);
     let Plan::Struct { fields, .. } = region.as_ref() else {

@@ -7,7 +7,7 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanRequest, ScanSpec};
+use scandal::format::{ExpansionRequest, FileFormat, ScanSpec};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
@@ -107,13 +107,13 @@ impl Fixture {
     pub(super) fn plan(
         &self,
         table: &str,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
     ) -> VortexResult<(Arc<Plan>, u64)> {
         let metadata = self.open(table)?;
         let file_plan = with_io!(
             self,
             io,
-            self.block_on(scandal::format::FilePlan::expand(
+            self.block_on(scandal::format::ExpandedFile::expand(
                 metadata.as_ref(),
                 request,
                 &mut io

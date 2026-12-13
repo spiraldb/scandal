@@ -10,7 +10,7 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
 use crate::compile::Blueprint;
-use crate::format::{ScanNeeds, ScanRequest, ScanSpec, ScanTuning};
+use crate::format::{ExpansionRequest, ScanNeeds, ScanSpec, ScanTuning};
 use crate::io::{IoLimits, IoScheduler};
 use crate::plan::{ColMask, FieldId, IoCx, LazyLayout, LazyNode, Plan};
 
@@ -42,7 +42,7 @@ impl LazyNode for PrunedFile {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.seen

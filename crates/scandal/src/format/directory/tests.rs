@@ -10,7 +10,7 @@ use vortex_error::VortexResult;
 
 use super::{Directory, KeepOpened};
 use crate::compile::Blueprint;
-use crate::format::{FileFormat, ScanRequest, ScanSpec, ScanTuning};
+use crate::format::{ExpansionRequest, FileFormat, ScanSpec, ScanTuning};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::plan::{IoCx, LazyLayout, LazyNode, Plan, RowSet};
 use crate::scan::{OrderMode, WorkerProgress};
@@ -55,7 +55,7 @@ impl LazyNode for StubFile {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.workers
@@ -111,7 +111,7 @@ fn expand(plan: &Arc<Plan>, kept: &Arc<CountKept>) -> VortexResult<Arc<Plan>> {
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
     let request = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
-    let mut request = request.into_request(crate::compile::EvidenceEvaluator::default_session());
+    let mut request = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     request.keep_opened = Some(Arc::clone(kept) as Arc<dyn KeepOpened>);
     plan.expand_files(&request, &mut io, 4)
         .now_or_never()

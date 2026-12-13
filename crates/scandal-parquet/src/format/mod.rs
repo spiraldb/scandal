@@ -16,7 +16,7 @@ use futures::future::BoxFuture;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
-use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
+use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
 use scandal::plan::{
     AggRequest, ColMask, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, ValueBound,
@@ -229,7 +229,7 @@ impl LazyNode for ParquetFile {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move { Ok(self.plan_file(request, io).await?.into_plan(request)) }.boxed()

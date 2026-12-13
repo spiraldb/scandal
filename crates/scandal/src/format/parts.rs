@@ -14,7 +14,7 @@ use futures::{StreamExt as _, TryStreamExt as _, stream};
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::ScanRequest;
+use super::ExpansionRequest;
 use crate::plan::{IoCx, LazyNode, Plan, RowSequence, RowSet, RowSpan};
 
 /// The plan of one piece of a node's rows, as [`LazyNode::expand_parts`] planned it.
@@ -70,7 +70,7 @@ impl RowSequence {
 
     fn files(
         &self,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
     ) -> VortexResult<impl Iterator<Item = VortexResult<(Arc<Plan>, Option<RowSpan>)>> + '_> {
         if request.deletes().is_some() {
             vortex_bail!("attach file-relative deletes before concatenating files");
@@ -80,7 +80,7 @@ impl RowSequence {
 
     async fn open_files(
         &self,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &IoCx<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<Arc<Plan>>> {
@@ -153,7 +153,7 @@ impl Plan {
     /// its own I/O session of `io`'s scheduler. Any other plan is one part; an empty one none.
     pub async fn expand_parts(
         self: &Arc<Self>,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
@@ -185,7 +185,7 @@ impl Plan {
     pub async fn expand_addressed_parts(
         self: &Arc<Self>,
         rows: &[u64],
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
@@ -227,7 +227,7 @@ impl Plan {
     /// a sidecar or row address requires the original physical positions.
     pub async fn expand_file_plans(
         self: &Arc<Self>,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<Arc<Self>>> {
@@ -251,7 +251,7 @@ impl Plan {
     /// among partitions, say) rather than as workers reach each.
     pub async fn expand_files(
         self: &Arc<Self>,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
         concurrency: usize,
     ) -> VortexResult<Arc<Self>> {
@@ -277,7 +277,7 @@ impl Plan {
 /// Only the ordered drain can assign the next offset after a deferred open.
 async fn expand_children(
     children: impl Iterator<Item = VortexResult<(Arc<Plan>, Option<RowSpan>)>>,
-    request: &ScanRequest,
+    request: &ExpansionRequest,
     io: &IoCx<'_>,
     concurrency: usize,
 ) -> VortexResult<Vec<PlanPart>> {
@@ -338,7 +338,7 @@ async fn expand_children(
 /// Expands `node` for `request` as one part covering all its rows.
 pub(crate) async fn expand_whole<N: LazyNode + ?Sized>(
     node: &N,
-    request: &ScanRequest,
+    request: &ExpansionRequest,
     io: &mut IoCx<'_>,
 ) -> VortexResult<Vec<PlanPart>> {
     if !node.has_exact_row_count() {

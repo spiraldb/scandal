@@ -39,7 +39,7 @@ impl PartitionSource for UpdatingPartitions {
         Some(self)
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         self.opened.lock().push(idx);
         if idx == self.update_at {
             // Deterministic even if admission runs ahead of the first batch.

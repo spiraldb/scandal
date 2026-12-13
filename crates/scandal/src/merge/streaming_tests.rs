@@ -9,11 +9,12 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
+use crate::format::LayoutDemand;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{CompositeKeySpec, MergePolicy, SortKeyColumn, SortOrder};
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::test_rows::{read_tags, tagged_run};
-use crate::plan::{ColMask, FieldId, PartitionIndex, PartitionSource, Plan, ScanQuery};
+use crate::plan::{ColMask, FieldId, PartitionIndex, PartitionSource, Plan};
 use crate::scan::worker::WORKER_SESSION;
 
 use super::run_tests::nullable_pair;
@@ -42,7 +43,7 @@ impl PartitionSource for InterleavedRun {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         self.extent.fetch_max(idx + 1, Ordering::Relaxed);
         if idx >= PAGE {
             vortex_bail!("poisoned merge tail at {idx}");

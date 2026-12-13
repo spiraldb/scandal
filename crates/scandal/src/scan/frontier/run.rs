@@ -11,8 +11,9 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::run_source::{RunSource, ZoneRankingSource};
 use super::{Morsel, RowPlacement, SatisfactionBySlot, SubtreeContext, subtree};
+use crate::format::LayoutDemand;
 use crate::kernel::Cursor;
-use crate::plan::{LazyNode, Plan, RowSequence, RowSet, RowSpan, ScanQuery, SeekGranularity};
+use crate::plan::{LazyNode, Plan, RowSequence, RowSet, RowSpan, SeekGranularity};
 use crate::scan::PriorityOrder;
 use crate::scan::planner::traversal::SubtreeStep;
 
@@ -552,7 +553,7 @@ impl PartitionRun {
     pub fn materialize_child(
         &self,
         ordinal: usize,
-        query: Option<&ScanQuery>,
+        demand: Option<&LayoutDemand>,
     ) -> VortexResult<Option<(Range<u64>, Arc<Plan>)>> {
         if ordinal >= self.ordinal_count
             || self
@@ -563,7 +564,7 @@ impl PartitionRun {
             return Ok(None);
         }
         let child = self.child(ordinal)?;
-        let plan = child.materialize(query)?;
+        let plan = child.materialize(demand)?;
         let mut row_placement = child.row_placement;
         row_placement.resolve(&plan, self.selection.is_some())?;
         Ok(Some((row_placement.delivery(), plan)))
@@ -612,10 +613,10 @@ impl RunChild<'_> {
         }))
     }
 
-    pub(crate) fn materialize(&self, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    pub(crate) fn materialize(&self, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         match &self.run.source {
             RunSource::Partitions(seq) => {
-                seq.discover_at(self.physical_index, self.parent_row_span, query)
+                seq.discover_at(self.physical_index, self.parent_row_span, demand)
             }
             RunSource::ZoneSpans { owner, .. } => Ok(owner.clone()),
         }

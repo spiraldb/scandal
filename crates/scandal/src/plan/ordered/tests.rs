@@ -7,7 +7,8 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::OrderedWindow;
-use crate::plan::{ConstantLeaf, PartitionIndex, PartitionSource, Plan, RowSet, ScanQuery};
+use crate::format::LayoutDemand;
+use crate::plan::{ConstantLeaf, PartitionIndex, PartitionSource, Plan, RowSet};
 use crate::split::ResolvedDeleteSource;
 use crate::split::window::ResolvedKeepDeleteSource;
 
@@ -32,7 +33,7 @@ impl PartitionSource for Pages {
         Some(self)
     }
 
-    fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         let call = self.opens.fetch_add(1, Ordering::Relaxed);
         if let Some((expected, plan)) = self.allowed.get(call)
             && *expected == index

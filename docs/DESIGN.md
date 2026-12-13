@@ -492,7 +492,7 @@ scandal/
 ├── crates/
 │   ├── scandal/                    # Core. features: default = [vortex-io, probe, merge], arrow, loom
 │   │   └── src/
-│   │       ├── plan/               # enum Plan, the 7 plug-in traits, Dict, List, ScanQuery
+│   │       ├── plan/               # enum Plan, the 7 plug-in traits, Dict, List, LayoutDemand
 │   │       ├── compile/            # Blueprint: conjunct split (falsify/satisfy/eval), masks, dict pushdown
 │   │       ├── kernel/             # Pure sync zero-I/O kernels: row_set, gallop, probe, key_runs, loser_tree,
 │   │       │                       #   evidence, cursor, coalesce, late_mat, row_key

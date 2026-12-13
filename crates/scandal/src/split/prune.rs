@@ -9,7 +9,7 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use crate::compile::EvidenceEvaluator;
-use crate::format::ScanRequest;
+use crate::format::ExpansionRequest;
 use crate::io::IoScheduler;
 use crate::plan::{
     EvidenceCost, IndexEvidence, NodeTask, Plan, RowSet, SecondaryIndex, ZoneBounds, ZoneSource,
@@ -21,12 +21,12 @@ struct ZoneProof {
     task: NodeTask<Mask>,
 }
 
-/// Sans-IO state machine evaluating `ScanRequest::open_conjuncts` against an `ZoneSource`.
+/// Sans-IO state machine evaluating `ExpansionRequest::open_conjuncts` against an `ZoneSource`.
 #[derive(Debug)]
 pub(crate) struct ZonePruner {
     evidence: Arc<dyn ZoneSource>,
     bounds: ZoneBounds,
-    request: Arc<ScanRequest>,
+    request: Arc<ExpansionRequest>,
     live: Vec<bool>,
     phase: Option<ZoneProof>,
 }
@@ -35,7 +35,7 @@ impl ZonePruner {
     pub(crate) fn start(
         evidence: Arc<dyn ZoneSource>,
         data: &Plan,
-        request: Arc<ScanRequest>,
+        request: Arc<ExpansionRequest>,
         scheduler: &Arc<IoScheduler>,
     ) -> Option<Self> {
         let bounds = evidence.zone_bounds();
@@ -152,7 +152,7 @@ impl ZonePruner {
 /// even if the lookup happened to be exact for the original query.
 pub(super) fn lookup_rows(
     indexes: Vec<Arc<dyn SecondaryIndex>>,
-    request: Arc<ScanRequest>,
+    request: Arc<ExpansionRequest>,
     rows: u64,
     scheduler: &Arc<IoScheduler>,
 ) -> NodeTask<Option<RowSet>> {

@@ -15,7 +15,8 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use scandal::Waiter;
 use scandal::compile::Blueprint;
-use scandal::format::{ScanRequest, ScanSpec};
+use scandal::format::LayoutDemand;
+use scandal::format::{ExpansionRequest, ScanSpec};
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, Priority, ReadResult,
@@ -23,7 +24,7 @@ use scandal::io::{
 };
 use scandal::plan::{
     EvalCx, IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan,
-    ReadBuffers, RowIdLeaf, RowSet, ScanQuery, ZoneBounds, ZoneSource, eq, lit, root,
+    ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource, eq, lit, root,
 };
 use scandal::scan::{OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep};
 use tokio::runtime::Builder;
@@ -58,7 +59,7 @@ impl PartitionSource for MillionChildren {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         let base = self.child_row_range(idx).start;
         assert!(base < LIMIT, "materialized poisoned tail child {idx}");
         self.opened.fetch_add(1, Ordering::Relaxed);
@@ -396,7 +397,7 @@ impl LazyNode for File {
 
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         // Assign pages in open order, independent of how workers split the run.
@@ -617,7 +618,7 @@ impl LazyNode for Unopened {
 
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async { Ok(RowIdLeaf::new(7, 2).into_plan()) })

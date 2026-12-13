@@ -74,9 +74,7 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
             &scheduler,
             &bytes,
             file.plan_file(
-                &request
-                    .clone()
-                    .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+                &request.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
                 &mut io,
             ),
         )?;

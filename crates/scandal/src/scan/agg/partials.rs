@@ -13,7 +13,7 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{ScanAggSlot, ScanAggState};
-use crate::format::ScanRequest;
+use crate::format::ExpansionRequest;
 use crate::scan::compute::expr_contains_row_idx;
 use crate::scan::group_by::group_by_field_names;
 
@@ -39,7 +39,7 @@ impl PartialWindow {
     }
 
     pub(in crate::scan) fn bind(
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         limit: NonZeroUsize,
     ) -> VortexResult<Arc<Self>> {
         let bp = request.blueprint();

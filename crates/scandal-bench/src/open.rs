@@ -23,8 +23,8 @@ pub async fn open_planned(
     io: &mut IoCx<'_>,
 ) -> VortexResult<(Arc<dyn LazyNode>, Arc<Plan>)> {
     let node = format.open(object, io).await?;
-    let request =
-        request(node.dtype())?.into_request(scandal::compile::EvidenceEvaluator::default_session());
+    let request = request(node.dtype())?
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let plan = node.expand(&request, io).await?;
     Ok((node, plan))
 }

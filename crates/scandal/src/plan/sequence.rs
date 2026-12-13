@@ -7,7 +7,8 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::{PartitionList, PartitionSource, Plan, RowDomain, RowSet, RowSpan, ScanQuery};
+use super::{PartitionList, PartitionSource, Plan, RowDomain, RowSet, RowSpan};
+use crate::format::LayoutDemand;
 
 /// Consecutive physical row partitions. Both representations may contain
 /// lazy children. Use the sequence methods for position-dependent work.
@@ -147,11 +148,15 @@ impl RowSequence {
 
     /// Resolve a child for positional work. An unopened directory cannot
     /// supply child-local offsets until its internal boundaries are known.
-    pub fn materialize(&self, index: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    pub fn materialize(
+        &self,
+        index: usize,
+        demand: Option<&LayoutDemand>,
+    ) -> VortexResult<Arc<Plan>> {
         if self.domain().exact_count().is_none() {
             vortex_bail!("positional materialization requires exact partition boundaries");
         }
-        let child = self.discover(index, query)?;
+        let child = self.discover(index, demand)?;
         if !child.has_exact_row_count() {
             vortex_bail!("partition {index} still has an unknown physical extent");
         }
@@ -164,9 +169,9 @@ impl RowSequence {
     pub(crate) fn discover(
         &self,
         index: usize,
-        query: Option<&ScanQuery>,
+        demand: Option<&LayoutDemand>,
     ) -> VortexResult<Arc<Plan>> {
-        Ok(self.discover_with_span(index, query)?.0)
+        Ok(self.discover_with_span(index, demand)?.0)
     }
 
     /// Keep an index's original placement even when discovery returns an
@@ -174,10 +179,10 @@ impl RowSequence {
     pub(crate) fn discover_with_span(
         &self,
         index: usize,
-        query: Option<&ScanQuery>,
+        demand: Option<&LayoutDemand>,
     ) -> VortexResult<(Arc<Plan>, Option<RowSpan>)> {
         let span = self.known_span(index)?;
-        Ok((self.discover_at(index, span, query)?, span))
+        Ok((self.discover_at(index, span, demand)?, span))
     }
 
     /// The caller validated the seams before applying physical proofs.
@@ -185,7 +190,7 @@ impl RowSequence {
         &self,
         index: usize,
         span: Option<RowSpan>,
-        query: Option<&ScanQuery>,
+        demand: Option<&LayoutDemand>,
     ) -> VortexResult<Arc<Plan>> {
         match self {
             Self::Stored(children) => children
@@ -193,7 +198,7 @@ impl RowSequence {
                 .cloned()
                 .ok_or_else(|| vortex_err!("partition {index} is outside the sequence")),
             Self::OnDemand(source) => {
-                let child = source.materialize(index, query)?;
+                let child = source.materialize(index, demand)?;
                 if child.dtype() != source.dtype() {
                     vortex_bail!(
                         "partition {index} has type {}, expected {}",
@@ -307,7 +312,7 @@ impl SelectedPartition<'_> {
         &self.rows
     }
 
-    pub fn materialize(&self, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        self.parent.materialize(self.index, query)
+    pub fn materialize(&self, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+        self.parent.materialize(self.index, demand)
     }
 }

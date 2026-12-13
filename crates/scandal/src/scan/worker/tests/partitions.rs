@@ -19,7 +19,7 @@ impl PartitionSource for VirtualManifest {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         self.materializations.fetch_add(1, Ordering::Relaxed);
         if idx != 0 {
             return Err(vortex_error::vortex_err!(
@@ -142,7 +142,7 @@ impl PartitionSource for SparseTail {
         &self.dtype
     }
 
-    fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         let (value, _, _, _) = TrackingLeaf::new(
             PrimitiveArray::from_iter([i64::try_from(index).unwrap()]).into_array(),
         );
@@ -229,7 +229,7 @@ impl PartitionSource for NestedPartitions {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         if self.1 && index == 0 {
             return Ok(Arc::new(Plan::Empty {
                 dtype: self.dtype().clone(),
@@ -417,7 +417,7 @@ impl LazyNode for Manifest {
     }
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.0.clone())).boxed()

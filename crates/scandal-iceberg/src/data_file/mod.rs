@@ -16,7 +16,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
-use scandal::format::{FileFormat, ScanRequest, ZoneAnswers, ZoneGrain};
+use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
 use scandal::plan::{AggRequest, FieldId, IoCx, MetadataRequest, Plan, RowSet, ValueBound};
 use scandal::plan::{LazyLayout, LazyNode};
@@ -139,7 +139,7 @@ impl IcebergDataFile {
     async fn expand_with_deletes(
         &self,
         deletes: &IcebergDeletes,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let inner = Arc::clone(self.inner(io).await?);
@@ -151,7 +151,7 @@ impl IcebergDataFile {
 
     /// Whether the manifest's bounds prove the request's open-time conjuncts false for every
     /// row: then the file costs no reads, neither its footer nor its deletes.
-    pub(crate) fn pruned_by_manifest(&self, request: &ScanRequest, io: &mut IoCx<'_>) -> bool {
+    pub(crate) fn pruned_by_manifest(&self, request: &ExpansionRequest, io: &mut IoCx<'_>) -> bool {
         if !request.allows_open_pruning() || !self.bounds.prunes(request.open_conjuncts(), io) {
             return false;
         }
@@ -238,7 +238,7 @@ impl LazyNode for IcebergDataFile {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move {

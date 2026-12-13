@@ -6,10 +6,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::compile::Blueprint;
-use scandal::format::{ScanRequest, ScanSpec};
+use scandal::format::LayoutDemand;
+use scandal::format::{ExpansionRequest, ScanSpec};
 use scandal::plan::{
     BoundExpression, EvidenceCost, IndexEvidence, IoCx, LazyLayout, LazyNode, PartitionSource,
-    Plan, RootIndex, RowIdLeaf, RowSet, ScanQuery, SecondaryIndex, eq, lit, root,
+    Plan, RootIndex, RowIdLeaf, RowSet, SecondaryIndex, eq, lit, root,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::ResolvedDeleteSource;
@@ -112,7 +113,7 @@ impl LazyNode for Directory {
     }
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         panic!("resident directory must be traversed directly")
@@ -128,7 +129,7 @@ impl PartitionSource for Unplaced {
     fn dtype(&self) -> &DType {
         &ID
     }
-    fn materialize(&self, i: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, i: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         Ok(RowIdLeaf::new(i as u64 * 2, 2).into_plan())
     }
 }

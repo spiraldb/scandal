@@ -1194,7 +1194,7 @@ async fn bench_sorted_probe_mode(
                             target_morsel_rows: Some(BLOCK_ROWS),
                             ..ScanTuning::default()
                         })
-                        .into_request(scandal::compile::EvidenceEvaluator::default_session());
+                        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
                     let plan = node.expand(&request, &mut io_cx).await?;
                     Ok((node.footer().clone(), plan))
                 },
@@ -1254,7 +1254,7 @@ async fn bench_sorted_probe_mode(
                             fine_zones: true,
                         }),
                         ..ScanNeeds::default()
-                    }).into_request(scandal::compile::EvidenceEvaluator::default_session());
+                    }).for_expansion(scandal::compile::EvidenceEvaluator::default_session());
                     let plan = file.expand(&request, &mut io_cx).await?;
                     Ok((plan, spans))
                 },

@@ -236,19 +236,20 @@ impl ScanWorker {
         let whole = subtree.selection.is_none();
         if !pending_deletes && matches!(lazy.layout(), crate::plan::LazyLayout::Descriptor(_)) {
             // A descriptor can reject the region before a required open.
-            // Speculation does not bind the query or commit a proof.
+            // Speculation does not bind the subtree request or commit a proof.
             let speculative = whole
                 && ahead
                 && subtree.subtree_context.resources.file_permit.is_none()
                 && self.shared.output.order_buffer().is_none();
             if !speculative {
-                let query = self.planner.lazy_scan_query(
+                let subtree_request = self.planner.subtree_request(
                     lazy.dtype(),
                     &subtree.satisfaction_by_slot,
                     !whole || !subtree.subtree_context.zone_rechecks.is_empty(),
                     &subtree.subtree_context.aggregates,
                 );
-                if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::CannotMatch
+                if subtree_request.is_empty()
+                    || lazy.prune(&subtree_request) == crate::plan::PruneDecision::CannotMatch
                 {
                     self.shared.output.mark_pruned(range);
                     return Ok(());
@@ -332,13 +333,15 @@ impl ScanWorker {
                 }
             }
         }
-        let query = self.planner.lazy_scan_query(
+        let subtree_request = self.planner.subtree_request(
             lazy.dtype(),
             &subtree.satisfaction_by_slot,
             !whole || !subtree.subtree_context.zone_rechecks.is_empty(),
             &subtree.subtree_context.aggregates,
         );
-        if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::CannotMatch {
+        if subtree_request.is_empty()
+            || lazy.prune(&subtree_request) == crate::plan::PruneDecision::CannotMatch
+        {
             self.shared.output.mark_pruned(range);
             return Ok(());
         }
@@ -369,13 +372,19 @@ impl ScanWorker {
         let cache = match cache {
             Some(meta) => {
                 if let Some(kv) = self.lazy_lookup(&meta, &range) {
-                    return self.lookup_subtree_result(kv, subtree, discovery_guard, query, meta);
+                    return self.lookup_subtree_result(
+                        kv,
+                        subtree,
+                        discovery_guard,
+                        subtree_request,
+                        meta,
+                    );
                 }
                 Some(meta)
             }
             None => None,
         };
-        let task = self.spawn_lazy_task(lazy.clone(), query);
+        let task = self.spawn_lazy_task(lazy.clone(), subtree_request);
         self.poll_pending_node_slot(
             PendingNodeTask::Lazy {
                 subtree,

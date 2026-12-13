@@ -41,7 +41,7 @@ impl ProbeBuild {
         };
         let blueprint =
             Blueprint::compile(table.dtype(), None, read_cols).map_err(vortex_to_df_err)?;
-        let request = ScanSpec::new(Arc::new(blueprint))
+        let expansion = ScanSpec::new(Arc::new(blueprint))
             .with_tuning(ScanTuning {
                 target_morsel_rows,
                 ..ScanTuning::default()
@@ -61,7 +61,7 @@ impl ProbeBuild {
                 finest_zones: vec![key],
                 ..ScanNeeds::default()
             })
-            .into_request(self.probe_source.vortex_session());
+            .for_expansion(self.probe_source.vortex_session());
         let scope = host.scope();
         let pump = &host.pump;
         let mut session = scope.session();
@@ -71,7 +71,7 @@ impl ProbeBuild {
         // summaries only when the snapshot establishes those offsets.
         let mut ctx = ExecutionCtx::new(self.probe_source.vortex_session().clone());
         let (files, table_spans) = if table.has_exact_row_count() {
-            let parts = drive_with_pump(table.expand_parts(&request, &mut io, 1), pump)
+            let parts = drive_with_pump(table.expand_parts(&expansion, &mut io, 1), pump)
                 .await
                 .map_err(vortex_to_df_err)?;
             let files = parts
@@ -83,7 +83,7 @@ impl ProbeBuild {
                 ZoneKeySpan::<K>::for_plan(table, key, self.sort_order, &mut ctx),
             )
         } else {
-            let plans = drive_with_pump(table.expand_file_plans(&request, &mut io, 1), pump)
+            let plans = drive_with_pump(table.expand_file_plans(&expansion, &mut io, 1), pump)
                 .await
                 .map_err(vortex_to_df_err)?;
             (plans.into_iter().map(|plan| (plan, None)).collect(), None)
@@ -91,7 +91,7 @@ impl ProbeBuild {
         let splits = splits.div_ceil(files.len().max(1)).max(1);
         let mut probes = Vec::new();
         for (file, rows) in files {
-            let plan = drive_with_pump(file.expand_files(&request, &mut io, 1), pump)
+            let plan = drive_with_pump(file.expand_files(&expansion, &mut io, 1), pump)
                 .await
                 .map_err(vortex_to_df_err)?;
             // Compaction can rebase the file's coordinates. Prefer final
@@ -99,7 +99,7 @@ impl ProbeBuild {
             let count = plan.row_domain().exact_count();
             let spans = ZoneKeySpan::<K>::for_plan(&plan, key, self.sort_order, &mut ctx)
                 .or_else(|| {
-                    if request.requires_positions()
+                    if expansion.requires_positions()
                         && !Arc::ptr_eq(&plan, &file)
                         && count.is_some()
                         && file.row_domain().exact_count() == count

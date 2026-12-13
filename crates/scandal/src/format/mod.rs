@@ -1,7 +1,7 @@
 //! A format describes physical layout and implements discovery and decoding.
 //! A table adapter can assemble these nodes into a root [crate::Plan]. The
 //! execution host supplies resources and drives the scan without knowing how
-//! the root is stored. Core derives a [ScanRequest] for each region from the
+//! the root is stored. Core derives an [ExpansionRequest] for each region from the
 //! engine's [ScanSpec] and the current proofs and row restrictions.
 //!
 //! File-backed nodes use two operations.
@@ -12,7 +12,7 @@
 //!    keep opened files across queries. The node keeps the file's [`ObjectSpec`] but no
 //!    [`crate::io::ObjectId`], because object ids belong to one query's scheduler.
 //! 2. **Expand** ([`LazyNode::expand`]), once per file per query: register the file on the
-//!    query's scheduler and build its row-group/page plan for a [`ScanRequest`], pruning with the
+//!    query's scheduler and build its row-group/page plan for an [`ExpansionRequest`], pruning with the
 //!    request's conjuncts and honouring its [`ScanNeeds`]. Expanding may read metadata open left
 //!    behind (Parquet page indexes, say, including those [`ScanNeeds::finest_zones`] asks for).
 //!
@@ -34,17 +34,18 @@ use futures::future::BoxFuture;
 use vortex_error::VortexResult;
 
 pub use self::directory::{Directory, FileCatalog, FileSchema, KeepOpened};
-pub use self::file_plan::{FilePlan, FileZoneMetadata, FileZoneSource};
+pub use self::file_plan::{ExpandedFile, FileZoneMetadata, FileZoneSource};
 pub use self::index::{IndexProbeCounters, IndexProbeCounts};
 pub use self::layout::Layout;
 pub use self::parts::PlanPart;
 pub(crate) use self::parts::expand_whole;
-pub(crate) use self::request::{Expansion, Region};
 pub use self::request::{
-    OrderedScanHint, PrunedZones, ScanNeeds, ScanRequest, ScanSpec, ScanTuning, ZoneOrderHint,
+    ExpansionRequest, OrderedScanHint, PrunedZones, ScanNeeds, ScanSpec, ScanTuning, ZoneOrderHint,
 };
+pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};
 pub use self::zones::{FileZone, FileZones, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use crate::io::ObjectSpec;
+pub use crate::plan::demand::LayoutDemand;
 use crate::plan::{IoCx, LazyNode};
 
 /// Opens a file as reusable physical metadata.

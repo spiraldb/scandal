@@ -8,8 +8,9 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use super::{FileFormat, FileSchema, FileSource, Layout, UnopenedFile};
+use crate::format::LayoutDemand;
 use crate::io::ObjectSpec;
-use crate::plan::{LazyNode, PartitionSource, Plan, ScanQuery};
+use crate::plan::{LazyNode, PartitionSource, Plan};
 
 /// Immutable physical descriptors from a known snapshot. Both operations
 /// must be synchronous metadata lookups. A descriptor may point at another
@@ -64,7 +65,11 @@ impl PartitionSource for CatalogPartitions {
         Some(self.unopened(ordinal))
     }
 
-    fn materialize(&self, ordinal: usize, _query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(
+        &self,
+        ordinal: usize,
+        _demand: Option<&LayoutDemand>,
+    ) -> VortexResult<Arc<Plan>> {
         Ok(Arc::new(Plan::Lazy(self.unopened(ordinal))))
     }
 }

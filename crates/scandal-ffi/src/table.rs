@@ -100,7 +100,7 @@ impl ScandalTable {
                     row_address: true,
                     ..ScanNeeds::default()
                 })
-                .into_request(session);
+                .for_expansion(session);
             self.plan.expand_files(&request, &mut io, 1).await
         })
     }

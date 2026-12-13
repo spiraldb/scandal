@@ -8,11 +8,12 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::format::LayoutDemand;
 use scandal::format::ScanSpec;
 use scandal::io::IoRequest;
 use scandal::plan::{
     ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan,
-    ReadBuffers, RowSet, ScanQuery, col, gt_eq, lit,
+    ReadBuffers, RowSet, col, gt_eq, lit,
 };
 use scandal::scan::{OrderMode, Scan};
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -121,7 +122,7 @@ impl PartitionSource for Input {
         self.0[0].dtype()
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         Ok(self.leaf(idx))
     }
 }

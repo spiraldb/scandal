@@ -1,11 +1,11 @@
-//! [`FilePlan`]: what a format's file node learns expanding itself, turned into the plan the
+//! [`ExpandedFile`]: what a format's file node learns expanding itself, turned into the plan the
 //! scan sees.
 
 use std::sync::{Arc, Weak};
 
 use vortex_error::VortexResult;
 
-use super::{PrunedZones, ScanRequest, ZoneAnswers, ZoneGrain};
+use super::{ExpansionRequest, PrunedZones, ZoneAnswers, ZoneGrain};
 use crate::plan::{FieldId, IoCx, LazyNode, MetadataRequest, Plan, SchemaProjection};
 
 #[cfg(test)]
@@ -13,7 +13,7 @@ mod tests;
 
 /// A file's expanded plan and what expanding it learned.
 #[derive(Clone, Debug)]
-pub struct FilePlan {
+pub struct ExpandedFile {
     /// The plan to scan.
     pub plan: Arc<Plan>,
     /// Zones the request's static conjuncts pruned, for scan telemetry.
@@ -22,7 +22,7 @@ pub struct FilePlan {
     pub dynamic_zones_pruned: u64,
 }
 
-impl FilePlan {
+impl ExpandedFile {
     /// A plan that pruned nothing.
     #[must_use]
     pub const fn new(plan: Arc<Plan>) -> Self {
@@ -33,11 +33,11 @@ impl FilePlan {
         }
     }
 
-    /// Expands `node` for `request`, collecting what it pruned (and crediting it to the
-    /// request's own counter too): for a caller that wants the counts of one expansion.
+    /// Collect this expansion's local pruning counts. Only [Self::into_plan]
+    /// credits them to the requesting execution.
     pub async fn expand(
         node: &dyn LazyNode,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         let pruned = Arc::new(PrunedZones::default());
@@ -45,7 +45,6 @@ impl FilePlan {
         let plan = node.expand(&counted, io).await?;
         let (static_zones_pruned, dynamic_zones_pruned) =
             (pruned.static_zones(), pruned.dynamic_zones());
-        request.record_pruned(static_zones_pruned, dynamic_zones_pruned);
         Ok(Self {
             plan,
             static_zones_pruned,
@@ -62,7 +61,7 @@ impl FilePlan {
     #[must_use]
     pub fn with_file_zones(
         self,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         file: impl FnOnce() -> Arc<dyn LazyNode>,
     ) -> Self {
         if request.needs().finest_zones.is_empty()
@@ -93,7 +92,7 @@ impl FilePlan {
 
     /// Credit pruning to the request once, when handing the plan to the scan.
     #[must_use]
-    pub fn into_plan(self, request: &ScanRequest) -> Arc<Plan> {
+    pub fn into_plan(self, request: &ExpansionRequest) -> Arc<Plan> {
         request.record_pruned(self.static_zones_pruned, self.dynamic_zones_pruned);
         self.plan
     }
@@ -210,7 +209,7 @@ impl SchemaProjection {
     pub(super) fn apply_file(
         self: &Arc<Self>,
         plan: &Arc<Plan>,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
     ) -> VortexResult<Arc<Plan>> {
         let Plan::WithFileMetadata { data, metadata } = plan.as_ref() else {
             return self.apply(plan);

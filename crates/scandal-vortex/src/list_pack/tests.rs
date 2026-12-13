@@ -190,9 +190,8 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
         .lower_selected(
             &lv_layout,
             request
-                .clone()
-                .into_request(scandal::compile::EvidenceEvaluator::default_session())
-                .query_for(lv_layout.dtype()),
+                .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                .demand_for(lv_layout.dtype()),
             None,
             selection,
             Arc::clone(&shared_state),

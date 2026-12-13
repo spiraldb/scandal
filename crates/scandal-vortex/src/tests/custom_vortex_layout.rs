@@ -263,7 +263,7 @@ impl FieldTable for CustomLazyFieldTable {
                     .cx
                     .field(self.layout.dtype(), idx, child_layout.dtype())?;
                 let demand = child
-                    .scan_query()
+                    .demand()
                     .expect("the active root supplies field demand");
                 assert!(!demand.compaction_allowed());
                 let field_plan = child.lower(&child_layout)?;

@@ -11,8 +11,8 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::FilePlan;
-use scandal::format::{FileFormat, ScanRequest, ScanSpec};
+use scandal::format::ExpandedFile;
+use scandal::format::{ExpansionRequest, FileFormat, ScanSpec};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::plan::IoCx;
@@ -204,12 +204,12 @@ impl Fixture {
         self.with_io(|io| self.block_on(OrcFile::open(&spec, io)))
     }
 
-    fn plan(&self, file: &dyn LazyNode, request: &ScanRequest) -> VortexResult<FilePlan> {
-        self.with_io(|io| self.block_on(FilePlan::expand(file, request, io)))
+    fn plan(&self, file: &dyn LazyNode, request: &ExpansionRequest) -> VortexResult<ExpandedFile> {
+        self.with_io(|io| self.block_on(ExpandedFile::expand(file, request, io)))
     }
 
     /// Scans `plan` with `blueprint`, in row order.
-    fn scan(&self, plan: &FilePlan, blueprint: &Arc<Blueprint>) -> VortexResult<Vec<ArrayRef>> {
+    fn scan(&self, plan: &ExpandedFile, blueprint: &Arc<Blueprint>) -> VortexResult<Vec<ArrayRef>> {
         let scan = Scan::open_with_scheduler(
             Arc::clone(&plan.plan),
             ScanSpec::new(Arc::clone(blueprint)),

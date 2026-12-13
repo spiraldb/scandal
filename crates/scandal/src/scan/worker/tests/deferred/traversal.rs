@@ -25,7 +25,7 @@ impl LazyNode for SelectedGroups {
     }
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.0.expand_values(io, self.1)
@@ -136,12 +136,12 @@ impl LazyNode for Descriptor {
     fn dtype(&self) -> &DType {
         self.inner.dtype()
     }
-    fn prune(&self, _: &ScanQuery) -> PruneDecision {
+    fn prune(&self, _: &LayoutDemand) -> PruneDecision {
         self.decision
     }
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         panic!("expanded descriptor without discovery")
@@ -235,7 +235,7 @@ impl PartitionSource for InvalidTail {
     fn dtype(&self) -> &DType {
         self.data.dtype()
     }
-    fn materialize(&self, i: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, i: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         assert_eq!(i, 0, "bad placement reached materialization");
         Ok(self.data.clone())
     }

@@ -42,7 +42,7 @@ impl Blueprint {
     /// their current concrete `BoundExpression`s at the time of the call.
     ///
     /// Used both to refresh zone-pruning proofs (`falsify_proof`) when `dyn_gen` advances and to
-    /// populate live concrete predicates in [`crate::plan::ScanQuery::row_predicates`] for `LazyNode` /
+    /// populate live concrete predicates in [`crate::format::LayoutDemand::row_predicates`] for `LazyNode` /
     /// `PartitionSource` expansion.
     #[must_use]
     pub fn snapshot_dynamic_expr(expr: &BoundExpression) -> BoundExpression {

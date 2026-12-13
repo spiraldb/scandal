@@ -155,11 +155,12 @@ mod tests {
 
     use super::EqSet;
     use crate::compile::{Blueprint, CompiledConjunct, ZoneStats};
+    use crate::format::LayoutDemand;
     use crate::format::ScanSpec;
     use crate::io::{MetadataCache, ObjectIdentity};
     use crate::plan::{
         EvidenceCost, IndexEvidence, IoCx, LazyLayout, LazyNode, Plan, PreparedIndex,
-        PruneDecision, ScanQuery, SecondaryIndex, col, eq, in_list, lit, or,
+        PruneDecision, SecondaryIndex, col, eq, in_list, lit, or,
     };
 
     fn test_schema() -> DType {
@@ -281,8 +282,8 @@ mod tests {
         assert!(empty.cache_identity().is_none());
 
         let q = ScanSpec::new(Arc::new(Blueprint::project_all(&dt, None)))
-            .into_request(crate::compile::EvidenceEvaluator::default_session())
-            .query_for(&dt);
+            .for_expansion(crate::compile::EvidenceEvaluator::default_session())
+            .demand_for(&dt);
         assert!(q.compaction_allowed());
         assert!(
             !Arc::unwrap_or_clone(q.clone())
@@ -364,8 +365,8 @@ mod tests {
         fn dtype(&self) -> &DType {
             &self.0
         }
-        fn prune(&self, query: &ScanQuery) -> PruneDecision {
-            if !query.row_predicates().is_empty() {
+        fn prune(&self, demand: &LayoutDemand) -> PruneDecision {
+            if !demand.row_predicates().is_empty() {
                 PruneDecision::CannotMatch
             } else {
                 PruneDecision::MayMatch
@@ -373,7 +374,7 @@ mod tests {
         }
         fn expand(
             &self,
-            _request: &crate::format::ScanRequest,
+            _request: &crate::format::ExpansionRequest,
             _io: &mut IoCx<'_>,
         ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
             panic!("expand must not be called when prune() returns Prune");
@@ -385,15 +386,15 @@ mod tests {
         let dt = test_schema();
         let node = PrunableLazy(dt.clone());
         let empty_q = ScanSpec::new(Arc::new(Blueprint::project_all(&dt, None)))
-            .into_request(crate::compile::EvidenceEvaluator::default_session())
-            .query_for(&dt);
+            .for_expansion(crate::compile::EvidenceEvaluator::default_session())
+            .demand_for(&dt);
         assert_eq!(node.prune(&empty_q), PruneDecision::MayMatch);
         let filtered_q = ScanSpec::new(Arc::new(Blueprint::project_all(
             &dt,
             Some(eq(col("id"), lit(1i32)).bind(&dt).unwrap()),
         )))
-        .into_request(crate::compile::EvidenceEvaluator::default_session())
-        .query_for(&dt);
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session())
+        .demand_for(&dt);
         assert_eq!(node.prune(&filtered_q), PruneDecision::CannotMatch);
     }
 }

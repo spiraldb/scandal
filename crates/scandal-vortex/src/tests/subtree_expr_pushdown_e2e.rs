@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! End-to-end integration tests for Phase 7 subtree expression & output pushdown (`ScanQuery`).
+//! End-to-end integration tests for Phase 7 subtree expression & output pushdown (`LayoutDemand`).
 //!
 //! Proves that custom [`VortexLayoutLowerer`]s nested inside both `Struct` (`Struct -> Struct ->
 //! Custom`) and `List` (`Struct -> List -> Struct -> Custom`) receive narrowed, child-rooted
-//! [`ScanQuery`]s (`row_predicates`, `LayoutOutput`, and `field_masks`) via
-//! [`VortexLowerCx::scan_query`], prune dead zones in 0 segment I/O, fold `Emit::Aggregate` zone
+//! [`LayoutDemand`]s (`row_predicates`, `LayoutOutput`, and `field_masks`) via
+//! [`VortexLowerCx::demand`], prune dead zones in 0 segment I/O, fold `Emit::Aggregate` zone
 //! sums without corrupting `Emit::Project`, and isolate `VortexSharedState` list-element caches
 //! across distinct queries.
 
@@ -87,8 +87,8 @@ use crate::{
     VortexLayoutLowerer, VortexLazyTableFile, VortexLowerCx, VortexLowererRegistry,
     VortexSharedState, WindowSelection,
 };
-use scandal::ScanQuery;
 use scandal::compile::{Blueprint, EvidenceEvaluator, ZoneStats};
+use scandal::format::LayoutDemand;
 use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
@@ -249,7 +249,7 @@ fn eval_zone_proof(proof: &BoundExpression, col_dtype: &DType, zs: ZoneSummary, 
 #[derive(Clone, Debug)]
 struct ObservedLowerCall {
     dtype: DType,
-    scan_query: Option<ScanQuery>,
+    demand: Option<LayoutDemand>,
 }
 
 #[derive(Debug, Default)]
@@ -278,7 +278,7 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
     fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
         self.telemetry.calls.lock().push(ObservedLowerCall {
             dtype: layout.dtype().clone(),
-            scan_query: cx.scan_query().cloned(),
+            demand: cx.demand().cloned(),
         });
 
         let typed = layout
@@ -288,7 +288,7 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
             .slot(0)?
             .ok_or_else(|| vortex_err!("CustomZoneSummary missing data child"))?;
 
-        let Some(query) = cx.scan_query() else {
+        let Some(demand) = cx.demand() else {
             return cx.lower(&data_layout);
         };
 
@@ -303,14 +303,14 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
 
         // Only a filter-only subtree can use an element witness in place
         // of the underlying values. A projected list needs every element.
-        let predicates = if matches!(query.output(), LayoutOutput::PredicateOnly) {
-            query
+        let predicates = if matches!(demand.output(), LayoutOutput::PredicateOnly) {
+            demand
                 .row_predicates()
                 .iter()
-                .chain(query.element_hints())
+                .chain(demand.element_hints())
                 .collect::<Vec<_>>()
         } else {
-            query.row_predicates().iter().collect()
+            demand.row_predicates().iter().collect()
         };
         let falsify_proofs: Vec<_> = predicates
             .iter()
@@ -321,8 +321,8 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
             .map(|p| EvidenceEvaluator::compile_satisfy_with_session(&p.expression, cx.session()))
             .collect();
 
-        let is_pure_root_sum_agg = !query.has_opaque_filters()
-            && match query.emit() {
+        let is_pure_root_sum_agg = !demand.has_opaque_filters()
+            && match demand.emit() {
                 Some(Emit::Aggregate(reqs)) if reqs.len() == 1 => {
                     reqs[0].input.as_ref().is_some_and(BoundExpression::is_root)
                         && (reqs[0].func.is::<Sum>() || reqs[0].func.is::<SumV2>())
@@ -361,7 +361,7 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
                     .is_some_and(|proof| eval_zone_proof(proof, col_dtype, zs, full_zone_rows))
             });
 
-            if all_filters_satisfied && matches!(query.output(), LayoutOutput::PredicateOnly) {
+            if all_filters_satisfied && matches!(demand.output(), LayoutOutput::PredicateOnly) {
                 // Filter-only subtree: every row in this zone satisfies all
                 // narrowed conjuncts and no ancestor projects or aggregates this column!
                 self.telemetry.pruned_zones.fetch_add(1, Ordering::Relaxed);
@@ -521,17 +521,12 @@ fn custom_file(
 
 fn run_scan_collect(
     plan: Arc<Plan>,
-    blueprint: Arc<Blueprint>,
+    request: ScanSpec,
     scheduler: Arc<IoScheduler>,
     file_bytes: &ByteBuffer,
 ) -> VortexResult<(Vec<ArrayRef>, Option<Vec<Scalar>>, Vec<Range<u64>>)> {
-    let is_agg = blueprint.is_aggregate();
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanSpec::new(blueprint),
-        Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
-    )?;
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::RowOrdered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     let mut read_ranges = Vec::new();
@@ -544,7 +539,7 @@ fn run_scan_collect(
                 assert!(n > 0, "worker blocked without queued I/O reads");
             }
             WorkerProgress::Done => {
-                let aggs = if is_agg {
+                let aggs = if scan.blueprint().is_aggregate() {
                     Some(worker.finish_aggregates()?)
                 } else {
                     None
@@ -561,7 +556,7 @@ fn run_scan_collect(
 // ============================================================================
 
 #[test]
-fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResult<()> {
+fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResult<()> {
     vx_block_on(|handle| async move {
         let session = make_session().with_handle(handle);
         let n_rows = 4 * ZONE_LEN; // 256 rows across 4 chunks of 64 rows
@@ -718,7 +713,7 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
         let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id: ObjectId = scheduler.register(ObjectSpec::new(
-            ObjectIdentity::unique("nested-struct-scan-query"),
+            ObjectIdentity::unique("nested-struct-scan-demand"),
             32,
             None, // uncoalesced so physical GETs equal exact read segments!
             Some(file_bytes.len() as u64),
@@ -758,12 +753,8 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
             obj_id,
         ))));
 
-        let (batches_1a, _, reads_1a) = run_scan_collect(
-            plan_1a,
-            Arc::clone(qplan_1a.blueprint()),
-            Arc::clone(&scheduler),
-            &file_bytes,
-        )?;
+        let (batches_1a, _, reads_1a) =
+            run_scan_collect(plan_1a, qplan_1a, Arc::clone(&scheduler), &file_bytes)?;
         assert!(
             !ranges_overlap(&reads_1a, &forbidden_ranges),
             "sibling fields (weight, pad, audit) must incur 0 physical reads!"
@@ -778,23 +769,23 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
             "Emit::Project must NOT fold non-constant Zone 3 into mean scalars!"
         );
 
-        // Verify the narrowed `ScanQuery` observed at `payload.val`:
+        // Verify the narrowed `LayoutDemand` observed at `payload.val`:
         {
             let calls = telemetry_proj.calls.lock();
             assert!(!calls.is_empty());
             assert_eq!(calls[0].dtype, i64_dt);
-            let sq = calls[0]
-                .scan_query
+            let demand = calls[0]
+                .demand
                 .as_ref()
-                .ok_or_else(|| vortex_err!("expected ScanQuery at payload.val"))?;
+                .ok_or_else(|| vortex_err!("expected LayoutDemand at payload.val"))?;
             let expected_child_filter = gt_eq(root(), lit(200_i64)).bind(&i64_dt)?;
-            assert_eq!(sq.row_predicates()[0].expression, expected_child_filter);
-            assert!(!sq.compaction_allowed(), "siblings must stay aligned");
+            assert_eq!(demand.row_predicates()[0].expression, expected_child_filter);
+            assert!(!demand.compaction_allowed(), "siblings must stay aligned");
             assert_eq!(
-                sq.emit(),
+                demand.emit(),
                 Some(&Emit::Project(BoundExpression::new_root(i64_dt.clone())))
             );
-            assert_eq!(sq.field_masks(), vec![FieldMask::All]);
+            assert_eq!(demand.field_masks(), vec![FieldMask::All]);
         }
 
         let mut exec_ctx = session.create_execution_ctx();
@@ -845,8 +836,12 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
             obj_id,
         ))));
 
-        let (_, aggs_1b, reads_1b) =
-            run_scan_collect(plan_1b, bp_1b, Arc::clone(&scheduler), &file_bytes)?;
+        let (_, aggs_1b, reads_1b) = run_scan_collect(
+            plan_1b,
+            ScanSpec::new(bp_1b),
+            Arc::clone(&scheduler),
+            &file_bytes,
+        )?;
         assert_eq!(
             reads_1b.len(),
             1,
@@ -857,12 +852,12 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
         assert_eq!(telemetry_agg.folded_agg_zones.load(Ordering::Relaxed), 2);
         {
             let calls = telemetry_agg.calls.lock();
-            let sq = calls[0]
-                .scan_query
+            let demand = calls[0]
+                .demand
                 .as_ref()
-                .ok_or_else(|| vortex_err!("expected ScanQuery on Aggregate"))?;
+                .ok_or_else(|| vortex_err!("expected LayoutDemand on Aggregate"))?;
             assert_eq!(
-                sq.emit(),
+                demand.emit(),
                 Some(&Emit::Aggregate(vec![AggRequest::expr(
                     BoundExpression::new_root(i64_dt.clone()),
                     sum_fn
@@ -898,12 +893,8 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
             obj_id,
         ))));
 
-        let (batches_1c, _, _) = run_scan_collect(
-            plan_1c,
-            Arc::clone(qplan_1c.blueprint()),
-            Arc::clone(&scheduler),
-            &file_bytes,
-        )?;
+        let (batches_1c, _, _) =
+            run_scan_collect(plan_1c, qplan_1c, Arc::clone(&scheduler), &file_bytes)?;
         let total_1c: usize = batches_1c.iter().map(ArrayRef::len).sum();
         let expected_cnt_1c = vals.iter().filter(|&&v| v >= 200).count();
         assert_eq!(total_1c, expected_cnt_1c);
@@ -915,7 +906,7 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
         {
             let calls = telemetry_flt_only.calls.lock();
             assert_eq!(
-                calls[0].scan_query.as_ref().map(ScanQuery::output),
+                calls[0].demand.as_ref().map(LayoutDemand::output),
                 Some(&LayoutOutput::PredicateOnly)
             );
         }
@@ -923,7 +914,7 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
         // --------------------------------------------------------------------
         // Case 1D: Cross-Column Filtered Aggregate (`WHERE region = 'us'`, `SUM(payload.val)`)
         //   `region = 'us'` selects `[401, 399, 401]` inside Zone 3 (`mean != 400`!).
-        //   `ScanQuery` MUST set `has_opaque_filters = true` and downgrade `payload.val`'s
+        //   `LayoutDemand` MUST set `has_opaque_filters = true` and downgrade `payload.val`'s
         //   `output` to `Emit::Project(Root)` so Zone 3 is NEVER unsoundly folded to `400 * 48`!
         // --------------------------------------------------------------------
         let telemetry_opaque = Arc::new(CustomLowererTelemetry::default());
@@ -946,8 +937,12 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
             &session,
             obj_id,
         ))));
-        let (_, aggs_1d, _) =
-            run_scan_collect(plan_1d, bp_1d, Arc::clone(&scheduler), &file_bytes)?;
+        let (_, aggs_1d, _) = run_scan_collect(
+            plan_1d,
+            ScanSpec::new(bp_1d),
+            Arc::clone(&scheduler),
+            &file_bytes,
+        )?;
         assert_eq!(
             telemetry_opaque.folded_agg_zones.load(Ordering::Relaxed),
             0,
@@ -955,13 +950,13 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
         );
         {
             let calls = telemetry_opaque.calls.lock();
-            let sq = calls[0]
-                .scan_query
+            let demand = calls[0]
+                .demand
                 .as_ref()
-                .ok_or_else(|| vortex_err!("expected ScanQuery in Case 1D"))?;
-            assert!(sq.has_opaque_filters());
+                .ok_or_else(|| vortex_err!("expected LayoutDemand in Case 1D"))?;
+            assert!(demand.has_opaque_filters());
             assert_eq!(
-                sq.emit(),
+                demand.emit(),
                 Some(&Emit::Project(BoundExpression::new_root(i64_dt.clone())))
             );
         }
@@ -983,7 +978,7 @@ fn scan_query_narrows_into_nested_struct_prunes_and_folds_aggregates() -> Vortex
 // ============================================================================
 
 #[test]
-fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexResult<()> {
+fn demand_narrows_into_list_elements_and_isolates_shared_state() -> VortexResult<()> {
     vx_block_on(|handle| async move {
         let session = make_session().with_handle(handle);
         let mut exec_ctx = session.create_execution_ctx();
@@ -1148,7 +1143,7 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
         let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id = scheduler.register(ObjectSpec::new(
-            ObjectIdentity::unique("nested-list-scan-query"),
+            ObjectIdentity::unique("nested-list-scan-demand"),
             32,
             None,
             Some(file_bytes.len() as u64),
@@ -1179,12 +1174,8 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
             obj_id,
         ))));
 
-        let (batches_2a, _, reads_2a) = run_scan_collect(
-            plan_2a,
-            Arc::clone(qplan_2a.blueprint()),
-            Arc::clone(&scheduler),
-            &file_bytes,
-        )?;
+        let (batches_2a, _, reads_2a) =
+            run_scan_collect(plan_2a, qplan_2a, Arc::clone(&scheduler), &file_bytes)?;
         assert!(
             !ranges_overlap(&reads_2a, &tag_ranges),
             "unreferenced list element field `items[].tag` must incur 0 GETs!"
@@ -1199,17 +1190,17 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
         );
         {
             let calls = telemetry_2a.calls.lock();
-            let sq = calls[0]
-                .scan_query
+            let demand = calls[0]
+                .demand
                 .as_ref()
-                .ok_or_else(|| vortex_err!("expected ScanQuery at items[].weight"))?;
+                .ok_or_else(|| vortex_err!("expected LayoutDemand at items[].weight"))?;
             assert_eq!(
-                sq.element_hints()[0].expression,
+                demand.element_hints()[0].expression,
                 gt_eq(root(), lit(500_i64)).bind(&i64_dt)?
             );
-            assert!(sq.row_predicates().is_empty());
-            assert_eq!(sq.output(), &LayoutOutput::PredicateOnly);
-            assert_eq!(sq.field_masks(), vec![FieldMask::All]);
+            assert!(demand.row_predicates().is_empty());
+            assert_eq!(demand.output(), &LayoutOutput::PredicateOnly);
+            assert_eq!(demand.field_masks(), vec![FieldMask::All]);
         }
 
         let mut got_docs_2a = Vec::new();
@@ -1245,12 +1236,7 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
                     ]))?),
                 ),
         )));
-        let (batches, _, _) = run_scan_collect(
-            plan,
-            Arc::clone(request.blueprint()),
-            Arc::clone(&scheduler),
-            &file_bytes,
-        )?;
+        let (batches, _, _) = run_scan_collect(plan, request, Arc::clone(&scheduler), &file_bytes)?;
         let mut actual = Vec::new();
         for batch in batches {
             let lists = batch.execute::<ListViewArray>(&mut exec_ctx)?;
@@ -1271,7 +1257,7 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
 
         // --------------------------------------------------------------------
         // Case 2B: `SUM(list_sum(list_transform(items, x -> x.weight)))` +
-        //          `VortexSharedState` isolation across distinct `ScanQuery`s!
+        //          `VortexSharedState` isolation across distinct `LayoutDemand`s!
         // --------------------------------------------------------------------
         let shared_state = Arc::new(VortexSharedState::new());
         let telemetry_2b = Arc::new(CustomLowererTelemetry::default());
@@ -1294,7 +1280,7 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
         let plan_agg = Arc::new(Plan::Lazy(Arc::new(physical.clone())));
         let (_, aggs_2b, reads_agg) = run_scan_collect(
             Arc::clone(&plan_agg),
-            Arc::clone(qplan_agg.blueprint()),
+            qplan_agg.clone(),
             Arc::clone(&scheduler),
             &file_bytes,
         )?;
@@ -1320,7 +1306,7 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
         let plan_proj_items = Arc::clone(&plan_agg);
         let (batches_items, _, _) = run_scan_collect(
             plan_proj_items,
-            Arc::clone(qplan_proj_items.blueprint()),
+            qplan_proj_items,
             Arc::clone(&scheduler),
             &file_bytes,
         )?;
@@ -1339,7 +1325,7 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
         assert_eq!(
             last_weights.as_slice::<i64>(),
             &[599, 601, 599, 601],
-            "Reused VortexSharedState must isolate list element plans by ScanQuery (not return folded [600, 600, 600, 600])!"
+            "Reused VortexSharedState must isolate list element plans by LayoutDemand (not return folded [600, 600, 600, 600])!"
         );
 
         // Query 3 on the EXACT SAME `shared_state` + `qplan_agg` with partial `row_range = Some(0..1)`:
@@ -1350,7 +1336,7 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
         )));
         let (_, aggs_partial, _) = run_scan_collect(
             plan_agg_partial,
-            Arc::clone(qplan_agg.blueprint()),
+            qplan_agg,
             Arc::clone(&scheduler),
             &file_bytes,
         )?;
@@ -1376,11 +1362,11 @@ fn scan_query_narrows_into_list_elements_and_isolates_shared_state() -> VortexRe
 }
 
 // ============================================================================
-// Test 3: Algebraic `ScanQuery` narrowing (`Select`, `Mask`, `GroupBy`, cross-col filters)
+// Test 3: Algebraic `LayoutDemand` narrowing (`Select`, `Mask`, `GroupBy`, cross-col filters)
 // ============================================================================
 
 #[test]
-fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
+fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
     let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
     let utf8_dt = DType::Utf8(Nullability::NonNullable);
     let a_dt = DType::struct_(
@@ -1404,18 +1390,17 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
 
     // 2. `Mask(Select::Exclude(["c"], Root), IsNotNull(Root))` includes `a` & `b` and excludes `c`.
     let masked_select = mask(select_exclude(["c"], root()), is_not_null(root())).bind(&root_dt)?;
-    let sq_proj = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+    let demand_proj = ScanSpec::new(Arc::new(Blueprint::compile_emit(
         Some(vortex_expr::bound::and(
             f_single_a.clone(),
             vortex_expr::bound::and(f_single_b.clone(), f_cross),
         )),
         Emit::Project(masked_select),
     )))
-    .clone()
-    .into_request(scandal::compile::EvidenceEvaluator::default_session())
-    .query_for(&root_dt);
+    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+    .demand_for(&root_dt);
 
-    let narrowed_a = sq_proj.narrow_struct_field("a", &a_dt);
+    let narrowed_a = demand_proj.narrow_struct_field("a", &a_dt);
     assert!(
         narrowed_a.has_opaque_filters(),
         "f_single_b and f_cross did not narrow into `a`, so has_opaque_filters must be true!"
@@ -1429,7 +1414,7 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
         Some(&Emit::Project(BoundExpression::new_root(a_dt.clone())))
     );
 
-    let narrowed_c = sq_proj.narrow_struct_field("c", &i64_dt);
+    let narrowed_c = demand_proj.narrow_struct_field("c", &i64_dt);
     assert!(narrowed_c.row_predicates().is_empty());
     assert!(narrowed_c.has_opaque_filters());
     assert_eq!(
@@ -1439,17 +1424,20 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
     );
 
     // `Select::Include(["b"])` includes `b` and excludes `a`.
-    let sq_inc = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+    let demand_inc = ScanSpec::new(Arc::new(Blueprint::compile_emit(
         None,
         Emit::Project(select(["b"], root()).bind(&root_dt)?),
     )))
-    .clone()
-    .into_request(scandal::compile::EvidenceEvaluator::default_session())
-    .query_for(&root_dt);
-    assert!(!sq_inc.narrow_struct_field("b", &b_dt).has_opaque_filters());
-    assert_eq!(sq_inc.narrow_struct_field("a", &a_dt).emit(), None);
+    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+    .demand_for(&root_dt);
+    assert!(
+        !demand_inc
+            .narrow_struct_field("b", &b_dt)
+            .has_opaque_filters()
+    );
+    assert_eq!(demand_inc.narrow_struct_field("a", &a_dt).emit(), None);
     assert_eq!(
-        sq_inc.narrow_struct_field("b", &b_dt).emit(),
+        demand_inc.narrow_struct_field("b", &b_dt).emit(),
         Some(&Emit::Project(BoundExpression::new_root(b_dt.clone())))
     );
 
@@ -1459,7 +1447,7 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
     //      ungrouped `Emit::Aggregate`!
     //    - `c` is unreferenced -> `None`!
     let sum_fn = SumV2.bind(NumericalAggregateOpts::default());
-    let sq_gb = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+    let demand_gb = ScanSpec::new(Arc::new(Blueprint::compile_emit(
         None,
         Emit::GroupBy {
             keys: vec![get_item("k", col("a")).bind(&root_dt)?],
@@ -1469,11 +1457,10 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
             ],
         },
     )))
-    .clone()
-    .into_request(scandal::compile::EvidenceEvaluator::default_session())
-    .query_for(&root_dt);
+    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+    .demand_for(&root_dt);
 
-    let gb_a = sq_gb.narrow_struct_field("a", &a_dt);
+    let gb_a = demand_gb.narrow_struct_field("a", &a_dt);
     assert_eq!(
         gb_a.emit(),
         Some(&Emit::GroupBy {
@@ -1491,14 +1478,14 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
         "Grouped agg column `a.x` without grouping key `a.k` MUST downgrade to Project, never Aggregate!"
     );
     assert_eq!(
-        sq_gb.narrow_struct_field("b", &b_dt).emit(),
+        demand_gb.narrow_struct_field("b", &b_dt).emit(),
         Some(&Emit::Project(get_item("y", root()).bind(&b_dt)?)),
         "Cross-struct grouped agg `b` MUST downgrade to Project, never Aggregate!"
     );
-    assert_eq!(sq_gb.narrow_struct_field("c", &i64_dt).emit(), None);
+    assert_eq!(demand_gb.narrow_struct_field("c", &i64_dt).emit(), None);
 
     // Multi-struct `GROUP BY a.k, b.y` -> partial keys on `a` MUST downgrade to `Emit::Project`!
-    let sq_multi_gb = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+    let demand_multi_gb = ScanSpec::new(Arc::new(Blueprint::compile_emit(
         None,
         Emit::GroupBy {
             keys: vec![
@@ -1508,11 +1495,10 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
             aggs: Vec::new(),
         },
     )))
-    .clone()
-    .into_request(scandal::compile::EvidenceEvaluator::default_session())
-    .query_for(&root_dt);
+    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+    .demand_for(&root_dt);
     assert_eq!(
-        sq_multi_gb.narrow_struct_field("a", &a_dt).emit(),
+        demand_multi_gb.narrow_struct_field("a", &a_dt).emit(),
         Some(&Emit::Project(get_item("k", root()).bind(&a_dt)?)),
         "Partial grouping key on `a` MUST downgrade to Project, never partial GroupBy!"
     );
@@ -1520,17 +1506,16 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
     // 4. `ListView` / nullable / windowed / filtered `List` MUST downgrade `ListSum -> Sum`
     //    aggregate pushdown to `Emit::Project` (`has_opaque_filters == true`).
     let list_i64_dt = DType::List(Arc::new(i64_dt.clone()), Nullability::NonNullable);
-    let sq_list_sum = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+    let demand_list_sum = ScanSpec::new(Arc::new(Blueprint::compile_emit(
         None,
         Emit::Aggregate(vec![AggRequest::expr(
             list_sum(root()).bind(&list_i64_dt)?,
             sum_fn.clone(),
         )]),
     )))
-    .clone()
-    .into_request(scandal::compile::EvidenceEvaluator::default_session())
-    .query_for(&list_i64_dt);
-    let clean_list_elem = sq_list_sum.narrow_list_elements_for_layout(&i64_dt, true);
+    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+    .demand_for(&list_i64_dt);
+    let clean_list_elem = demand_list_sum.narrow_list_elements_for_layout(&i64_dt, true);
     assert!(!clean_list_elem.has_opaque_filters());
     assert_eq!(
         clean_list_elem.emit(),
@@ -1540,21 +1525,21 @@ fn scan_query_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()>
         )]))
     );
 
-    let listview_or_nullable_elem = sq_list_sum.narrow_list_elements_for_layout(&i64_dt, false);
+    let listview_or_nullable_elem = demand_list_sum.narrow_list_elements_for_layout(&i64_dt, false);
     assert!(listview_or_nullable_elem.has_opaque_filters());
     assert_eq!(
         listview_or_nullable_elem.emit(),
         Some(&Emit::Project(BoundExpression::new_root(i64_dt.clone())))
     );
 
-    let sq_filtered_list_sum = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+    let demand_filtered_list_sum = ScanSpec::new(Arc::new(Blueprint::compile_emit(
         Some(list_contains(root(), lit(10_i64)).bind(&list_i64_dt)?),
-        sq_list_sum.emit().unwrap().clone(),
+        demand_list_sum.emit().unwrap().clone(),
     )))
-    .clone()
-    .into_request(scandal::compile::EvidenceEvaluator::default_session())
-    .query_for(&list_i64_dt);
-    let filtered_list_elem = sq_filtered_list_sum.narrow_list_elements_for_layout(&i64_dt, true);
+    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+    .demand_for(&list_i64_dt);
+    let filtered_list_elem =
+        demand_filtered_list_sum.narrow_list_elements_for_layout(&i64_dt, true);
     assert!(filtered_list_elem.has_opaque_filters());
     assert_eq!(
         filtered_list_elem.emit(),
@@ -1633,9 +1618,8 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
             .lower_selected(
                 vxf.footer().layout(),
                 qplan
-                    .clone()
-                    .into_request(scandal::compile::EvidenceEvaluator::default_session())
-                    .query_for(vxf.footer().dtype()),
+                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                    .demand_for(vxf.footer().dtype()),
                 None,
                 WindowSelection::All,
                 Arc::new(VortexSharedState::new()),
@@ -1770,12 +1754,8 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
                 Selection::ExcludeByIndex(StrictSortedBuffer::try_new(Buffer::from_iter([0_u64]))?),
             ),
         )));
-        let (_, selected_aggs, _) = run_scan_collect(
-            selected_plan,
-            Arc::clone(qplan_alt.blueprint()),
-            Arc::clone(&scheduler),
-            &alt_bytes,
-        )?;
+        let (_, selected_aggs, _) =
+            run_scan_collect(selected_plan, qplan_alt, Arc::clone(&scheduler), &alt_bytes)?;
         let expected_sum: i64 = alt_vals[1..].iter().sum();
         assert_eq!(
             selected_aggs.ok_or_else(|| vortex_err!("missing excluded seq agg"))?[0],
@@ -1801,7 +1781,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
             ));
             let (batches, _, _) = run_scan_collect(
                 Arc::clone(&lazy_file),
-                bp,
+                ScanSpec::new(bp),
                 Arc::clone(&scheduler),
                 &file_bytes,
             )?;

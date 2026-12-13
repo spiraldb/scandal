@@ -59,7 +59,7 @@ pub(super) enum KvLookupContinuation {
     SubtreeResult {
         subtree: PendingSubtree,
         discovery_guard: DiscoveryGuard,
-        query: crate::format::Region,
+        subtree_request: crate::format::SubtreeRequest,
         meta: PendingResultCacheMeta,
     },
     MorselResult {
@@ -197,7 +197,7 @@ impl ScanWorker {
         kv: Arc<ScanKvCache>,
         subtree: PendingSubtree,
         discovery_guard: DiscoveryGuard,
-        query: crate::format::Region,
+        subtree_request: crate::format::SubtreeRequest,
         meta: PendingResultCacheMeta,
     ) -> VortexResult<()> {
         let active = Self::spawn_kv_lookup(
@@ -206,7 +206,7 @@ impl ScanWorker {
             KvLookupContinuation::SubtreeResult {
                 subtree,
                 discovery_guard,
-                query,
+                subtree_request,
                 meta,
             },
         );
@@ -461,7 +461,7 @@ impl ScanWorker {
             KvLookupContinuation::SubtreeResult {
                 subtree,
                 discovery_guard,
-                query,
+                subtree_request,
                 meta,
             } => {
                 if let Some(bytes) = hit_opt
@@ -476,7 +476,7 @@ impl ScanWorker {
                 let Plan::Lazy(lazy) = subtree.plan.as_ref() else {
                     unreachable!()
                 };
-                let task = self.spawn_lazy_task(lazy.clone(), query);
+                let task = self.spawn_lazy_task(lazy.clone(), subtree_request);
                 self.poll_pending_node_slot(
                     PendingNodeTask::Lazy {
                         subtree,

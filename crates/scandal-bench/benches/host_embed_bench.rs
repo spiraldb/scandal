@@ -1222,7 +1222,7 @@ async fn open_vortex_zoned_plan_sans_io(
             ColMask::all(),
         )?))
         .with_tuning(morsels_of(if is_cloud { 65_536 } else { 8_192 }))
-        .into_request(scandal::compile::EvidenceEvaluator::default_session());
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let plan = node.expand(&request, &mut io_cx).await?;
         Ok::<_, vortex::error::VortexError>((node.footer().clone(), plan))
     });

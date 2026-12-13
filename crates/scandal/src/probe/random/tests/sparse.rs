@@ -8,7 +8,8 @@ use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::plan::{PartitionIndex, PartitionSource, Plan, RowSet, ScanQuery};
+use crate::format::LayoutDemand;
+use crate::plan::{PartitionIndex, PartitionSource, Plan, RowSet};
 use crate::probe::random::{PointProbeProgress, Probe, ProbeWave, RowAddress};
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
@@ -38,7 +39,7 @@ impl PartitionSource for SparseSource {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         self.opens.fetch_add(1, Ordering::Relaxed);
         match idx {
             0 | LAST => {

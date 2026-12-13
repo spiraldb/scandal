@@ -212,7 +212,7 @@ impl PartitionSource for OneChild {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn materialize(&self, i: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, i: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         assert_eq!(i, 0);
         Ok(self.0.clone())
     }
@@ -272,7 +272,7 @@ impl LazyNode for Chunk {
     }
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.0.clone())).boxed()

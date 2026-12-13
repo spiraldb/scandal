@@ -10,12 +10,13 @@ use vortex_array::dtype::{DType, FieldNames, FieldPath, Nullability, PType, Stru
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
+use crate::format::LayoutDemand;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{CompositeKeySpec, MergePolicy, SortKeyColumn, SortOrder, ZoneKeySpan};
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::test_rows::TestRow;
 use crate::plan::{
-    ColMask, DeleteSource, FieldId, IoCx, PartitionIndex, PartitionSource, Plan, RowSet, ScanQuery,
+    ColMask, DeleteSource, FieldId, IoCx, PartitionIndex, PartitionSource, Plan, RowSet,
 };
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
@@ -171,7 +172,7 @@ impl PartitionSource for PrunedRun {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         if idx == 1 {
             return Ok(Arc::new(Plan::Empty {
                 dtype: self.dtype().clone(),

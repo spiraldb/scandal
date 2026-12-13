@@ -5,14 +5,17 @@ use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
 use vortex_session::VortexSession;
 
-use super::ScanRequest;
+use super::ExpansionRequest;
 use crate::compile::QueryMasks;
-use crate::plan::{LayoutPredicate, PredicateId, ScanQuery};
+use crate::format::LayoutDemand;
+use crate::plan::{BoundExpression, DynamicExprUpdates, LayoutPredicate, PredicateId};
+use vortex_expr::bound::lit;
 
 use crate::compile::{Blueprint, CompiledConjunct};
 
 #[derive(Debug, Default)]
 pub(super) struct OpenPredicates {
+    pub(super) elements: Option<Arc<[LayoutPredicate]>>,
     pub(super) all: Vec<CompiledConjunct>,
     pub(super) static_only: Option<Vec<CompiledConjunct>>,
 }
@@ -34,7 +37,11 @@ impl OpenPredicates {
             }
             all.push(bound);
         }
-        Self { all, static_only }
+        Self {
+            all,
+            static_only,
+            elements: None,
+        }
     }
 
     /// A snapshot or schema-local rewrite can refute a region. Neither
@@ -46,16 +53,44 @@ impl OpenPredicates {
         bound
     }
 
+    /// A failed dynamic rebind can leave live nodes in an executable
+    /// expression. Decline the *whole* conjunct, including under negation,
+    /// without dropping its slot, input masks or dynamic attribution.
+    fn snapshot_filter(expr: &BoundExpression) -> BoundExpression {
+        let snapshot = Blueprint::snapshot_dynamic_expr(expr);
+        if DynamicExprUpdates::new(&snapshot).is_some() {
+            lit(true)
+        } else {
+            snapshot
+        }
+    }
+
     pub(super) fn snapshot(bp: &Blueprint, session: &VortexSession) -> Option<Arc<Self>> {
         let updates = bp.dyn_updates();
-        if updates.iter().all(Option::is_none) {
+        // Capture element hints even when there are no row predicates. A
+        // standalone expansion may derive demand repeatedly across files.
+        let elements = bp
+            .compiled_unnest()
+            .filter(|compiled| !compiled.elem_conjuncts.is_empty())
+            .map(|compiled| {
+                compiled
+                    .elem_conjuncts
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, c)| LayoutPredicate {
+                        id: PredicateId::Unnest(slot),
+                        expression: Self::snapshot_filter(&c.eval),
+                    })
+                    .collect()
+            });
+        if elements.is_none() && updates.iter().all(Option::is_none) {
             return None;
         }
         let mut ctx = ExecutionCtx::new(session.clone());
         let bindings = bp.conjuncts().iter().enumerate().map(|(slot, c)| {
             let bound = if updates[slot].is_some() {
                 Self::pruning_only(Blueprint::compile_single_conjunct(
-                    Blueprint::snapshot_dynamic_expr(&c.eval),
+                    Self::snapshot_filter(&c.eval),
                     c.filter_cols.clone(),
                     Some(session),
                     &mut ctx,
@@ -65,10 +100,17 @@ impl OpenPredicates {
             };
             (slot, bound)
         });
-        Some(Arc::new(Self::collect(bp, bindings)))
+        Some(Arc::new(Self {
+            elements,
+            ..Self::collect(bp, bindings)
+        }))
     }
 
-    pub(super) fn for_file(request: &ScanRequest, file: &DType, inputs: &ScanQuery) -> Self {
+    pub(super) fn for_file(
+        request: &ExpansionRequest,
+        file: &DType,
+        inputs: &LayoutDemand,
+    ) -> Self {
         if inputs.row_predicates().is_empty() {
             return Self::default();
         }
@@ -90,7 +132,10 @@ impl OpenPredicates {
         Self::collect(&request.spec.blueprint, bindings)
     }
 
-    pub(super) fn residual(request: &ScanRequest, predicates: &[LayoutPredicate]) -> Arc<Self> {
+    pub(super) fn residual(
+        request: &ExpansionRequest,
+        predicates: &[LayoutPredicate],
+    ) -> Arc<Self> {
         let snapshot = request.open_conjuncts();
         debug_assert_eq!(snapshot.len(), request.spec.blueprint.conjuncts().len());
         let bindings = predicates.iter().filter_map(|predicate| {

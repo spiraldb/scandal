@@ -13,7 +13,7 @@ use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::compile::Blueprint;
-use scandal::format::{ScanNeeds, ScanRequest, ScanSpec};
+use scandal::format::{ExpansionRequest, ScanNeeds, ScanSpec};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{FieldMask, FieldPath, IoCx, LazyNode, Plan, col, eq, gt_eq, lit};
 use scandal_parquet::{ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
@@ -75,7 +75,7 @@ fn expand(
             None,
             &[FieldMask::All],
         )?))
-        .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
         scheduler,
         file,
     )
@@ -83,7 +83,7 @@ fn expand(
 
 fn expand_query(
     node: &ParquetLazyFileNode,
-    request: ScanRequest,
+    request: ExpansionRequest,
     scheduler: &Arc<IoScheduler>,
     file: &Bytes,
 ) -> VortexResult<(Arc<Plan>, usize)> {
@@ -174,7 +174,7 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
         None,
         &[FieldMask::Exact(FieldPath::from_name("v"))],
     )?))
-    .into_request(scandal::compile::EvidenceEvaluator::default_session());
+    .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, _) = expand_query(&node, query, &sched, &file)?;
     assert_eq!(plan.row_count(), ROWS as u64);
 
@@ -187,7 +187,7 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
         None,
         &[FieldMask::Exact(FieldPath::from_name("id"))],
     )?))
-    .into_request(scandal::compile::EvidenceEvaluator::default_session());
+    .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let err = expand_query(&node, query, &sched, &file).map(|_| ());
     assert!(
         err.as_ref()
@@ -210,9 +210,7 @@ fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()>
     // group's file ordinals under an enclosing delete mask.
     let (pruned, _) = expand_query(
         &node,
-        query
-            .clone()
-            .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+        query.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
         &sched,
         &file,
     )?;
@@ -224,7 +222,7 @@ fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()>
                 row_address: true,
                 ..ScanNeeds::default()
             })
-            .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
         &sched,
         &file,
     )?;
@@ -253,7 +251,7 @@ fn preloaded_footer_defers_bloom_and_page_reads() -> VortexResult<()> {
     let dtype = table_dtype(PType::I64);
     let filter = eq(col("id"), lit(42_i64)).bind(&dtype)?;
     let query = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))))
-        .into_request(scandal::compile::EvidenceEvaluator::default_session());
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let node = ParquetLazyFileNode::with_preloaded_footer(
         id,
         len,

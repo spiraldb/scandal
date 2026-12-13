@@ -38,7 +38,7 @@ impl PartitionSource for Deferred {
         self.children[0].dtype()
     }
 
-    fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         assert!(
             self.opened.fetch_add(1, Ordering::Relaxed) < 64,
             "unbounded discovery"
@@ -233,7 +233,7 @@ impl PartitionSource for EmptyManifest {
         &DType::Null
     }
 
-    fn materialize(&self, _: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, _: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         assert!(
             self.0.fetch_add(1, Ordering::Relaxed) < 1024,
             "planner starved host"
@@ -283,7 +283,7 @@ impl PartitionSource for EmptySeams {
     fn dtype(&self) -> &DType {
         self.data.dtype()
     }
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         self.materialized.fetch_add(1, Ordering::Relaxed);
         assert_eq!(
             idx, self.live,
@@ -339,7 +339,7 @@ impl PartitionSource for SparseSplit {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         assert_ne!(idx, 1, "a skipped child was opened");
         Ok(Arc::clone(&self.0))
     }

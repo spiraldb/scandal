@@ -11,7 +11,7 @@ use vortex_error::VortexError;
 
 use vortex_session::VortexSession;
 
-use crate::format::ScanRequest;
+use crate::format::ExpansionRequest;
 use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoScheduler, IoScope, ObjectBinding};
 use crate::morsel::ConjunctEwmaTable;
@@ -65,7 +65,7 @@ pub(in crate::scan) struct Work {
     deferred: Mutex<Weak<DeferredTurn>>,
     pub(in crate::scan) options: ScanOptions,
     pub(in crate::scan) output: OutputControl,
-    pub(in crate::scan) request: Arc<ScanRequest>,
+    pub(in crate::scan) request: Arc<ExpansionRequest>,
 }
 
 impl Work {
@@ -201,7 +201,7 @@ impl Work {
 
     pub(super) fn configured(
         frontier: Arc<Frontier>,
-        request: Arc<ScanRequest>,
+        request: Arc<ExpansionRequest>,
         scheduler: Arc<IoScheduler>,
         output: OutputControl,
         config: WorkConfig,

@@ -73,6 +73,15 @@ impl Eq for SharedDynamicUpdates {}
 pub struct CompiledUnnest {
     pub masks: UnnestMaskSplit,
     pub elem_conjuncts: Vec<CompiledConjunct>,
+    updates: SharedDynamicUpdates,
+}
+
+impl CompiledUnnest {
+    /// Separate from row-predicate slots. A new element generation invalidates
+    /// layout hints but never discharges a row predicate.
+    pub(crate) fn updates(&self) -> impl Iterator<Item = &DynamicExprUpdates> {
+        self.updates.0.iter().flatten()
+    }
 }
 
 /// Immutable compiled query blueprint produced by Stage 1 compilation.
@@ -308,6 +317,14 @@ impl Blueprint {
                 }
                 Some(CompiledUnnest {
                     masks: split,
+                    updates: SharedDynamicUpdates(
+                        spec.element_filter
+                            .iter()
+                            .chain(&spec.post_filter)
+                            .chain([&spec.projection])
+                            .map(DynamicExprUpdates::new)
+                            .collect(),
+                    ),
                     elem_conjuncts,
                 })
             }

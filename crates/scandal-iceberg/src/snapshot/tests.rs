@@ -52,9 +52,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
     for (expected, key) in files.iter().zip([1_i64, 2]) {
         let filter = bound::eq(bound::root(dtype.clone()), bound::lit(key));
         let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))));
-        let request = spec
-            .clone()
-            .into_request(scandal::compile::EvidenceEvaluator::default_session());
+        let request = spec.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let compact = snapshot.expand(&request, &mut io).await?;
         let Plan::RowSequence(RowSequence::Stored(children)) = compact.as_ref() else {
             vortex_bail!("expected a concatenation of surviving files");
@@ -72,7 +70,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         let deleted = RowSet::from_indices(vec![5]);
         let request = spec
             .with_deletes(Arc::new(PosDeleteSource::preloaded(deleted.clone())))
-            .into_request(scandal::compile::EvidenceEvaluator::default_session());
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let expanded = snapshot.expand(&request, &mut io).await?;
         let Plan::Deleted { data, deletes } = expanded.as_ref() else {
             vortex_bail!("expected a snapshot-wide delete");
@@ -84,7 +82,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         assert_eq!(rows, &deleted);
     }
     let all = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)))
-        .into_request(scandal::compile::EvidenceEvaluator::default_session());
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     assert_eq!(snapshot.expand(&all, &mut io).await?.row_count(), 8);
     Ok(())
 }

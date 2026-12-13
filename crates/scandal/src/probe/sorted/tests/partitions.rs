@@ -12,12 +12,13 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_temporal::datetime::{Date, TimeUnit};
 
 use super::{SortedLeaf, TwoColTable, drive_probe};
+use crate::format::LayoutDemand;
 use crate::host::MemoryObjectDriver;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{SortOrder, ZoneKeySpan};
 use crate::plan::{
     ColMask, ConstantLeaf, DeleteSource, FieldId, IoCx, PartitionIndex, PartitionSource, Plan,
-    RowSet, ScanQuery, ShareId,
+    RowSet, ShareId,
 };
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
 use crate::scan::worker::WORKER_SESSION;
@@ -57,7 +58,7 @@ impl PartitionSource for Pairs {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         self.0[idx]
             .as_ref()
             .map(Arc::clone)

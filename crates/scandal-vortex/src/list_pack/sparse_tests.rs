@@ -10,10 +10,11 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use scandal::SegmentBudget;
 use scandal::compile::Blueprint;
+use scandal::format::LayoutDemand;
 use scandal::format::ScanSpec;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::LateMaterializationMode;
-use scandal::plan::{ListMapping, PartitionIndex, PartitionSource, Plan, RowIdLeaf, ScanQuery};
+use scandal::plan::{ListMapping, PartitionIndex, PartitionSource, Plan, RowIdLeaf};
 use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 static ELEMENT_DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -37,7 +38,7 @@ impl PartitionSource for SparseElements {
         &ELEMENT_DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         match idx {
             1023 if self.prune_first => Ok(Arc::new(Plan::Empty {
                 dtype: self.dtype().clone(),

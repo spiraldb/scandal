@@ -1119,7 +1119,7 @@ async fn run_scandal_vortex_once(
             let plan = node
                 .expand(
                     &ScanSpec::new(Arc::clone(&blueprint))
-                        .into_request(scandal::compile::EvidenceEvaluator::default_session()),
+                        .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
                     &mut io_cx,
                 )
                 .await?;

@@ -315,9 +315,8 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
             .lower_selected(
                 vxf.footer().layout(),
                 qplan
-                    .clone()
-                    .into_request(scandal::compile::EvidenceEvaluator::default_session())
-                    .query_for(vxf.footer().dtype()),
+                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                    .demand_for(vxf.footer().dtype()),
                 None,
                 WindowSelection::All,
                 Arc::clone(&shared_state),
@@ -491,9 +490,8 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
             .lower_selected(
                 vxf.footer().layout(),
                 qplan
-                    .clone()
-                    .into_request(scandal::compile::EvidenceEvaluator::default_session())
-                    .query_for(vxf.footer().dtype()),
+                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                    .demand_for(vxf.footer().dtype()),
                 None,
                 WindowSelection::All,
                 Arc::clone(&shared_state),
@@ -618,9 +616,8 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             .lower_selected(
                 vxf.footer().layout(),
                 qplan
-                    .clone()
-                    .into_request(scandal::compile::EvidenceEvaluator::default_session())
-                    .query_for(vxf.footer().dtype()),
+                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                    .demand_for(vxf.footer().dtype()),
                 None,
                 WindowSelection::All,
                 Arc::clone(&shared_state),
@@ -634,9 +631,8 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
                 0,
                 Some(
                     &qplan
-                        .clone()
-                        .into_request(scandal::compile::EvidenceEvaluator::default_session())
-                        .query_for(&root_dt),
+                        .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                        .demand_for(&root_dt),
                 ),
             )?,
             other => Arc::new(other.clone()),
@@ -893,9 +889,8 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
             .lower_selected(
                 vxf.footer().layout(),
                 qplan
-                    .clone()
-                    .into_request(scandal::compile::EvidenceEvaluator::default_session())
-                    .query_for(vxf.footer().dtype()),
+                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                    .demand_for(vxf.footer().dtype()),
                 None,
                 WindowSelection::All,
                 Arc::clone(&shared_state),

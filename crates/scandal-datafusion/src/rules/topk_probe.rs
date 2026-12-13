@@ -798,7 +798,7 @@ async fn plan_for_row_addresses(
             random_access: true,
             ..ScanTuning::default()
         })
-        .into_request(source.vortex_session());
+        .for_expansion(source.vortex_session());
     let scope = host.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);

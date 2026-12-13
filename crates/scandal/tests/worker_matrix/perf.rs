@@ -15,11 +15,12 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::format::LayoutDemand;
 use scandal::format::ScanSpec;
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::plan::{
     ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan,
-    ReadBuffers, RowIdLeaf, RowSet, ScanQuery, gt_eq, lit, root,
+    ReadBuffers, RowIdLeaf, RowSet, gt_eq, lit, root,
 };
 use scandal::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use tokio::runtime::{Builder, Runtime};
@@ -54,7 +55,7 @@ impl PartitionSource for Groups {
         &ID
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(RowIdLeaf::new(self.child_row_range(idx).start, ROWS).into_plan())
     }

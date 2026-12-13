@@ -751,7 +751,7 @@ mod tests {
 
         fn expand<'a>(
             &'a self,
-            _request: &'a crate::format::ScanRequest,
+            _request: &'a crate::format::ExpansionRequest,
             _io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             Box::pin(async move {

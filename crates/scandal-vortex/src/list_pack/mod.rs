@@ -112,10 +112,10 @@ fn lower_list(
     let elements_cx = cx.list_elements(elements_layout.dtype(), allow_aggregate);
     let elements = cx
         .shared_state()
-        .get_or_try_insert_list_elements_with_query(
+        .get_or_try_insert_list_elements_with_demand(
             &elements_layout,
             cx.object_id(),
-            elements_cx.scan_query_arc(),
+            elements_cx.demand_arc(),
             || elements_cx.lower(&elements_layout),
         )?;
     Ok(Arc::new(Plan::List {

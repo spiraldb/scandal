@@ -8,8 +8,8 @@ use std::sync::atomic::AtomicU64;
 
 use futures::future::BoxFuture;
 use parquet::file::metadata::ParquetMetaData;
-use scandal::ScanQuery;
-use scandal::format::ScanRequest;
+use scandal::format::ExpansionRequest;
+use scandal::format::LayoutDemand;
 use scandal::io::{IoIntent, IoRequest, Priority};
 use scandal::plan::{
     FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, PartitionIndex, PartitionSource, Plan,
@@ -101,7 +101,7 @@ impl PartitionSource for GroupSequence {
         )
     }
 
-    fn materialize(&self, idx: usize, _query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         let &(group, _) = self
             .0
             .positions
@@ -365,7 +365,7 @@ impl LazyNode for PendingPages {
 
     fn expand<'a>(
         &'a self,
-        _request: &'a ScanRequest,
+        _request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
