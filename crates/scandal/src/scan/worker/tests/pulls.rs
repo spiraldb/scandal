@@ -2,6 +2,8 @@
 use super::*;
 use crate::scan::{DriveStep, WorkerExecutor};
 use crate::{HostMemoryAccountant, SegmentBudget};
+use std::task::{Wake, Waker};
+use vortex_mask::Mask;
 #[derive(Debug, Default)]
 struct Ceiling(AtomicUsize, usize);
 impl HostMemoryAccountant for Ceiling {
@@ -204,5 +206,86 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
         assert!(matches!(worker.step()?, Progress::Done));
         assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
     }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ColdZone(ReadTarget, AtomicUsize);
+impl EvidenceSource for ColdZone {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            zone_len: 4,
+            row_count: 4,
+        }
+    }
+    fn eval_proof_cached<'a>(
+        &'a self,
+        _: &'a BoundExpression,
+        _: &'a ZoneBounds,
+        io: &'a mut IoCx<'_>,
+        _: &'a mut ExecutionCtx,
+    ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
+        Some(Box::pin(async move {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            let bytes = io.submit_fetch([self.0], Priority::Pioneer).wait().await?;
+            Ok(Some(if bytes[0].as_host().as_slice()[0] != 0 {
+                Mask::new_true(1)
+            } else {
+                Mask::new_false(1)
+            }))
+        }))
+    }
+}
+
+struct Drain(Arc<IoScheduler>, AtomicUsize);
+impl Wake for Drain {
+    fn wake(self: Arc<Self>) {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(self.0.issue_reads(None, 1).len(), 0);
+    }
+}
+
+#[test]
+fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() -> VortexResult<()>
+{
+    let ceiling = Arc::new(Ceiling(AtomicUsize::new(0), 4));
+    let pool = SegmentBudget::new(16).with_accountant(ceiling.clone());
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool)));
+    let target = ReadTarget::new(
+        io.register(ObjectSpec::nvme("proof", Some(4))),
+        ByteRead::range(0, 4),
+    );
+    let proof = Arc::new(ColdZone(target, AtomicUsize::new(0)));
+    let (root, bp, reads, decodes) = super::pruned_pages::element_view(4, proof.clone())?;
+    let scan =
+        Scan::builder_with_scheduler(root, ScanSpec::new(bp), io.clone(), OrderMode::RowOrdered)?
+            .start();
+    let mut worker = scan.worker();
+    let mut ctx = ExecutionCtx::new(scan.session().clone());
+    ceiling.try_grow(4)?;
+    let driver = Arc::new(Drain(io.clone(), AtomicUsize::new(0)));
+    let _reg = io
+        .driver_waiter()
+        .register_scoped(Waker::from(driver.clone()))
+        .unwrap();
+    assert!(matches!(
+        worker.drive(&mut ctx, &mut Buffered)?,
+        DriveStep::Blocked(_)
+    ));
+    assert_eq!(driver.1.load(Ordering::SeqCst), 1);
+    assert_eq!(io.admission().queued_reads, 1);
+    assert_eq!(proof.1.load(Ordering::SeqCst), 1);
+    ceiling.shrink(4);
+    let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+    assert_eq!(read.object, target.object);
+    ack.complete(Ok(ReadResult::new(
+        BufferHandle::new_host(ByteBuffer::full(1, 4)),
+        None,
+    )));
+    assert!(matches!(worker.step()?, Progress::Done));
+    assert_eq!(proof.1.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(decodes.load(Ordering::SeqCst), 0);
+    assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
     Ok(())
 }

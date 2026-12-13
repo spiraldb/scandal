@@ -1,10 +1,14 @@
 use super::*;
 
-#[test]
-fn unnest_resumes_many_fully_pruned_pages_of_one_view() -> VortexResult<()> {
-    // A filtered page spans four raw elements at max_rows = 1. Leave a short
-    // final page and use one resident zone so every proof completes inline.
-    const ELEMENTS: u64 = 4 * 512 + 1;
+pub(super) fn element_view(
+    count: u64,
+    evidence: Arc<dyn EvidenceSource>,
+) -> VortexResult<(
+    Arc<Plan>,
+    Arc<Blueprint>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+)> {
     let elem_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let list_dt = DType::List(Arc::new(elem_dt.clone()), Nullability::NonNullable);
     let dtype = DType::Struct(
@@ -12,28 +16,14 @@ fn unnest_resumes_many_fully_pruned_pages_of_one_view() -> VortexResult<()> {
         Nullability::NonNullable,
     );
     let (data, reads, decodes, _) =
-        TrackingLeaf::new(PrimitiveArray::from_iter((0..ELEMENTS).map(|_| 1_i32)).into_array());
-    let elements = Arc::new(Plan::Indexed {
-        data,
-        evidence: Arc::new(FixedElemZoneSource {
-            zone_len: ELEMENTS,
-            total_rows: ELEMENTS,
-            col_dtype: elem_dt.clone(),
-            zones: vec![Some(ZoneStats {
-                min: Some(Scalar::from(1_i32)),
-                max: Some(Scalar::from(1_i32)),
-                null_count: Some(0),
-                nan_count: Some(0),
-                is_exact: true,
-            })],
-        }),
-    });
+        TrackingLeaf::new(PrimitiveArray::from_iter((0..count).map(|_| 1_i32)).into_array());
+    let elements = Arc::new(Plan::Indexed { data, evidence });
     let list = Arc::new(Plan::List {
         row_count: 1,
         dtype: list_dt,
         mapping: ListMapping::Views {
             offsets: TrackingLeaf::new(PrimitiveArray::from_iter([0_u64]).into_array()).0,
-            sizes: TrackingLeaf::new(PrimitiveArray::from_iter([ELEMENTS]).into_array()).0,
+            sizes: TrackingLeaf::new(PrimitiveArray::from_iter([count]).into_array()).0,
         },
         elements,
         validity: None,
@@ -51,6 +41,28 @@ fn unnest_resumes_many_fully_pruned_pages_of_one_view() -> VortexResult<()> {
         }),
     });
     let bp = Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec)));
+
+    Ok((plan, bp, reads, decodes))
+}
+
+#[test]
+fn unnest_resumes_many_fully_pruned_pages_of_one_view() -> VortexResult<()> {
+    // A filtered page spans four raw elements at max_rows = 1. Leave a short
+    // final page and use one resident zone so every proof completes inline.
+    const ELEMENTS: u64 = 4 * 512 + 1;
+    let evidence = Arc::new(FixedElemZoneSource {
+        zone_len: ELEMENTS,
+        total_rows: ELEMENTS,
+        col_dtype: DType::Primitive(PType::I32, Nullability::NonNullable),
+        zones: vec![Some(ZoneStats {
+            min: Some(Scalar::from(1_i32)),
+            max: Some(Scalar::from(1_i32)),
+            null_count: Some(0),
+            nan_count: Some(0),
+            is_exact: true,
+        })],
+    });
+    let (plan, bp, reads, decodes) = element_view(ELEMENTS, evidence)?;
     let scan = Scan::builder(plan, ScanSpec::new(bp), OrderMode::RowOrdered)?
         .with_chunking(Chunking::Aligned { max_rows: 1 })
         .start();

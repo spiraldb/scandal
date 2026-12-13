@@ -299,148 +299,9 @@ impl ElementZones {
     }
 }
 
-/// Tries to prune dead element zones synchronously (`0` waits) across `Plan::Indexed`,
-/// `Plan::Struct`, and `Plan::RowSequence` inside `elem_plan`.
-///
-/// Returns `None` if an `EvidenceSource` requires async stats-segment I/O (`Poll::Pending`).
-pub(crate) fn try_prune_elem_zones_sync(
-    elem_plan: &Plan,
-    elem_rows: &RowSet,
-    elem_conjuncts: &[CompiledConjunct],
-    io: &mut IoCx<'_>,
-    exec_ctx: &mut ExecutionCtx,
-) -> Option<VortexResult<(RowSet, u64)>> {
-    if elem_rows.is_empty() || elem_conjuncts.is_empty() {
-        return Some(Ok((elem_rows.clone(), 0)));
-    }
-    match elem_plan {
-        Plan::Indexed { data, evidence } => {
-            let Some(mut zones) = ElementZones::new(data, None, evidence.zone_bounds(), elem_rows)
-            else {
-                return try_prune_elem_zones_sync(data, elem_rows, elem_conjuncts, io, exec_ctx);
-            };
-            for conj in elem_conjuncts {
-                if let Some(proof) = &conj.falsify_proof {
-                    let mask = match EvidenceEvaluator::eval_compiled_proof_now(
-                        proof,
-                        evidence.as_ref(),
-                        &zones.bounds,
-                        io,
-                        exec_ctx,
-                    )? {
-                        Ok(m) => m,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    zones.falsify(&mask);
-                    if zones.live.iter().all(|live| !live) {
-                        break;
-                    }
-                }
-            }
-            let (cur_rows, pruned_zones) = zones.finish(elem_rows.clone());
-            if cur_rows.is_empty() {
-                return Some(Ok((RowSet::empty(), pruned_zones)));
-            }
-            let (next_rows, sub_pruned) =
-                match try_prune_elem_zones_sync(data, &cur_rows, elem_conjuncts, io, exec_ctx)? {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                };
-            Some(Ok((next_rows, pruned_zones + sub_pruned)))
-        }
-        Plan::Deleted { data, .. } => {
-            try_prune_elem_zones_sync(data, elem_rows, elem_conjuncts, io, exec_ctx)
-        }
-        Plan::Struct { .. } => {
-            let mut cur_rows = elem_rows.clone();
-            let mut pruned_zones = 0_u64;
-            for conj in elem_conjuncts {
-                let (Some((target_path, _)), Some(proof)) =
-                    (&conj.single_path_expr, &conj.single_path_falsify)
-                else {
-                    continue;
-                };
-                let resolved_opt = match resolve_path_in_struct_ref(elem_plan, target_path) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                };
-                let Some((col_plan, any_ancestor_nullable)) = resolved_opt else {
-                    continue;
-                };
-                if any_ancestor_nullable && conj.single_path_null_can_satisfy {
-                    continue;
-                }
-                if let Plan::Indexed { data, evidence } = col_plan.as_ref() {
-                    let Some(mut zones) = ElementZones::new(
-                        data,
-                        Some(elem_plan.row_count()),
-                        evidence.zone_bounds(),
-                        &cur_rows,
-                    ) else {
-                        continue;
-                    };
-                    let mask = match EvidenceEvaluator::eval_compiled_proof_now(
-                        proof,
-                        evidence.as_ref(),
-                        &zones.bounds,
-                        io,
-                        exec_ctx,
-                    )? {
-                        Ok(m) => m,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    zones.falsify(&mask);
-                    let (survivors, count) = zones.finish(cur_rows);
-                    cur_rows = survivors;
-                    pruned_zones += count;
-                    if cur_rows.is_empty() {
-                        return Some(Ok((RowSet::empty(), pruned_zones)));
-                    }
-                }
-            }
-            Some(Ok((cur_rows, pruned_zones)))
-        }
-        Plan::RowSequence(seq) => {
-            let mut survivors = Vec::new();
-            let mut total_pruned = 0;
-            for part in seq.selected(elem_rows) {
-                let part = match part {
-                    Ok(part) => part,
-                    Err(err) => return Some(Err(err)),
-                };
-                let child = match part.materialize(None) {
-                    Ok(child) => child,
-                    Err(err) => return Some(Err(err)),
-                };
-                if child.is_proven_empty() {
-                    continue;
-                }
-                let (rows, pruned) = match try_prune_elem_zones_sync(
-                    &child,
-                    &part.rows,
-                    elem_conjuncts,
-                    io,
-                    exec_ctx,
-                )? {
-                    Ok(result) => result,
-                    Err(err) => return Some(Err(err)),
-                };
-                total_pruned += pruned;
-                survivors.extend(
-                    rows.to_runs_vec()
-                        .into_iter()
-                        .map(|range| part.span.to_parent(range)),
-                );
-            }
-            Some(Ok((RowSet::from_ranges(survivors), total_pruned)))
-        }
-        _ => Some(Ok((elem_rows.clone(), 0))),
-    }
-}
-
-/// Asynchronous counterpart to [`try_prune_elem_zones_sync`] when a `ZonedLayout` stats segment
-/// inside `Plan::List::elements` requires I/O on the first morsel.
-pub(crate) fn prune_elem_zones_async<'a>(
+/// Traverse element evidence once, retaining the same physical position
+/// and query snapshot across both resident and suspended proofs.
+pub(crate) fn prune_elem_zones<'a>(
     elem_plan: &'a Plan,
     elem_rows: RowSet,
     elem_conjuncts: &'a [CompiledConjunct],
@@ -456,8 +317,7 @@ pub(crate) fn prune_elem_zones_async<'a>(
                 let Some(mut zones) =
                     ElementZones::new(data, None, evidence.zone_bounds(), &elem_rows)
                 else {
-                    return prune_elem_zones_async(data, elem_rows, elem_conjuncts, io, exec_ctx)
-                        .await;
+                    return prune_elem_zones(data, elem_rows, elem_conjuncts, io, exec_ctx).await;
                 };
                 for conj in elem_conjuncts {
                     if let Some(proof) = &conj.falsify_proof {
@@ -480,11 +340,11 @@ pub(crate) fn prune_elem_zones_async<'a>(
                     return Ok((RowSet::empty(), pruned_zones));
                 }
                 let (next_rows, sub_pruned) =
-                    prune_elem_zones_async(data, cur_rows, elem_conjuncts, io, exec_ctx).await?;
+                    prune_elem_zones(data, cur_rows, elem_conjuncts, io, exec_ctx).await?;
                 Ok((next_rows, pruned_zones + sub_pruned))
             }
             Plan::Deleted { data, .. } => {
-                prune_elem_zones_async(data, elem_rows, elem_conjuncts, io, exec_ctx).await
+                prune_elem_zones(data, elem_rows, elem_conjuncts, io, exec_ctx).await
             }
             Plan::Struct { .. } => {
                 let mut cur_rows = elem_rows;
@@ -541,8 +401,7 @@ pub(crate) fn prune_elem_zones_async<'a>(
                         continue;
                     }
                     let (rows, pruned) =
-                        prune_elem_zones_async(&child, part.rows, elem_conjuncts, io, exec_ctx)
-                            .await?;
+                        prune_elem_zones(&child, part.rows, elem_conjuncts, io, exec_ctx).await?;
                     total_pruned += pruned;
                     survivors.extend(
                         rows.to_runs_vec()

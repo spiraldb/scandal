@@ -206,7 +206,7 @@ impl Worker {
             |plan, a, io_cx| {
                 Box::pin(async move {
                     let mut exec_ctx = ExecutionCtx::new(a.session.clone());
-                    super::unnest::prune_elem_zones_async(
+                    super::unnest::prune_elem_zones(
                         plan,
                         a.elem_rows.clone(),
                         &a.elem_conjuncts,
