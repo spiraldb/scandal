@@ -20,8 +20,8 @@ use scandal::io::{
 };
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts,
-    Plan, ValueBound, ValueBoundOptions, bound,
+    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, MetadataRequest,
+    NumericalAggregateOpts, Plan, ValueBound, bound,
 };
 use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
 use scandal_parquet::{ParquetFormat, ParquetSession};
@@ -579,12 +579,12 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
     let bytes = data_file()?;
     let dtype = table_dtype(&format, &bytes)?;
     let ask = |file: &IcebergDataFile, func| -> VortexResult<Option<Scalar>> {
-        Ok(file.summarize(&AggRequest::top_field(&dtype, FieldId(0), func)?))
+        Ok(file.exact_summary(&AggRequest::top_field(&dtype, FieldId(0), func)?))
     };
     let min = || Min.bind(NumericalAggregateOpts::default());
     let nulls = || NullCount.bind(AggregateEmptyOptions);
-    let lower = || ValueBound.bind(ValueBoundOptions { upper: false });
-    let upper = || ValueBound.bind(ValueBoundOptions { upper: true });
+    let lower = ValueBound::top_field(&dtype, FieldId(0), false)?;
+    let upper = ValueBound::top_field(&dtype, FieldId(0), true)?;
 
     let plain = IcebergDataFile::new(
         data_spec(&bytes),
@@ -593,7 +593,7 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
         Arc::clone(&format),
     );
     let rows = Scalar::primitive(ROWS as u64, Nullability::NonNullable);
-    assert_eq!(plain.summarize(&AggRequest::row_count()), Some(rows));
+    assert_eq!(plain.exact_summary(&AggRequest::row_count()), Some(rows));
     assert_eq!(
         ask(&plain, min())?,
         Some(Scalar::from(0_i64).into_nullable())
@@ -603,7 +603,7 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
         Some(Scalar::primitive(0_u64, Nullability::NonNullable))
     );
     assert_eq!(
-        ask(&plain, upper())?,
+        plain.value_bound(&upper),
         Some(Scalar::from(ROWS - 1).into_nullable())
     );
 
@@ -614,11 +614,11 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
         dtype.clone(),
         format,
     );
-    assert_eq!(deleted.summarize(&AggRequest::row_count()), None);
+    assert_eq!(deleted.exact_summary(&AggRequest::row_count()), None);
     assert_eq!(ask(&deleted, min())?, None);
     assert_eq!(ask(&deleted, nulls())?, None);
     assert_eq!(
-        ask(&deleted, lower())?,
+        deleted.value_bound(&lower),
         Some(Scalar::from(0_i64).into_nullable())
     );
     Ok(())
@@ -787,7 +787,7 @@ fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
         Min.bind(NumericalAggregateOpts::default()),
     )?;
     let zones = table
-        .zone_aggregates(&[min], ZoneGrain::Reorderable)
+        .zone_aggregates(&[MetadataRequest::Exact(min)], ZoneGrain::Reorderable)
         .ok_or_else(|| vortex_err!("the manifests answer every file"))?;
     assert_eq!(zones.rows.as_slice(), &[ROWS as u64, ROWS as u64]);
     Ok(())

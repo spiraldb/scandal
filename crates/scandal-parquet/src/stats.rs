@@ -44,7 +44,7 @@ use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::plan::{
     AggRequest, ColMask, DynamicExprUpdates, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps,
-    IndexEvidence, IoCx, RowSet, ZoneBounds, ZoneSelection,
+    IndexEvidence, IoCx, MetadataRequest, RowSet, ZoneBounds, ZoneSelection,
 };
 #[cfg(feature = "probe")]
 use scandal::probe::sorted::KeySpanRequest;
@@ -684,7 +684,7 @@ impl ParquetStatsExtractor {
                 });
             }
         }
-        let answers = zones.answer(request.aggregates(), &dtype)?;
+        let answers = zones.answer(request.questions(), &dtype)?;
         let mut ctx = session.create_execution_ctx();
         Ok(request
             .resolve(&answers, plan_rows, order, &mut ctx)?
@@ -1623,11 +1623,15 @@ impl EvidenceSource for ParquetZoneSource {
         }))
     }
 
-    fn visit_bounds(&self, req: &AggRequest, zones: &[usize]) -> Option<Vec<Option<Scalar>>> {
+    fn zone_ranking_hints(
+        &self,
+        req: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
         // Don't build the page partition or run the whole-column Arrow
         // converter just to rank visits. A prior proof can warm either cache.
         let resolved = self.resolved_bounds.get()?;
-        let (leaf, _) = self.resolve_stat_leaf(req.input.as_ref()?).ok()??;
+        let (leaf, _) = self.resolve_stat_leaf(req.input()?).ok()??;
         // A leaf omitted from the cuts could require merging arbitrarily
         // many pages to answer a single hint.
         if self
@@ -1641,7 +1645,7 @@ impl EvidenceSource for ParquetZoneSource {
         if matches!(data, ColumnZoneData::Unavailable) {
             return None;
         }
-        req.visit_bounds(&resolved.bounds, zones, |z| {
+        req.zone_ranking_hints(&resolved.bounds, zones, |z| {
             Self::stats_for_subrange(&data, &resolved.orig_subrange(z)?, self.rg_rows)
         })
     }

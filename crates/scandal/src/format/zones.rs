@@ -10,14 +10,13 @@ use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray, ConstantArray, PrimitiveArray};
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Buffer, BufferAllocatorRef};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::ZoneStats;
-use crate::plan::{AggRequest, AggregateFnRef, DynamicExprUpdates, IsSortedDescending};
+use crate::plan::{DynamicExprUpdates, IsSortedDescending, MetadataRequest};
 
 /// Which zones a [`LazyNode::zone_aggregates`](crate::plan::LazyNode::zone_aggregates) answer
 /// covers.
@@ -37,9 +36,9 @@ pub struct ZoneAnswers {
     /// Rows in each zone; together the zones cover the column's rows.
     pub rows: Buffer<u64>,
     /// One array per request, in request order, each `rows.len()` long and typed as the request's
-    /// [`AggRequest::return_dtype`] made nullable (an all-null bool column for a request with no
+    /// [`MetadataRequest::return_dtype`] made nullable (an all-null bool column for a request with no
     /// result over its input). A zone is null where metadata cannot prove its result.
-    /// Exact for every aggregate except bounds such as [`crate::plan::ValueBound`], which need only hold.
+    /// Exact aggregate results and inclusive bounds occupy distinct [`MetadataRequest`] slots.
     pub columns: Vec<ArrayRef>,
     /// The zones are finer than the format's default scan unit (Parquet pages rather than row
     /// groups), so an ordered scan relying on them must ask for
@@ -52,7 +51,7 @@ impl ZoneAnswers {
     /// Zone starts are implicit prefix sums, so consuming exactly the extent with positive
     /// lengths establishes contiguous coverage. Check each source before concatenating.
     #[must_use]
-    pub fn covers(&self, requests: &[AggRequest], physical_rows: u64) -> bool {
+    pub fn covers(&self, requests: &[MetadataRequest], physical_rows: u64) -> bool {
         if self.columns.len() != requests.len() {
             return false;
         }
@@ -185,14 +184,14 @@ pub struct ZoneAnswerCache {
 }
 
 /// The grain and per-request keys of one [`ZoneAnswerCache`] entry.
-type QuestionSet = (ZoneGrain, Vec<(Option<BoundExpression>, AggregateFnRef)>);
+type QuestionSet = (ZoneGrain, Vec<MetadataRequest>);
 
 impl ZoneAnswerCache {
     /// The cached answers to `requests` at `grain`, computing them with `answer` on first ask.
     /// Unanswerable question sets are cached too.
     pub fn get_or_answer(
         &self,
-        requests: &[AggRequest],
+        requests: &[MetadataRequest],
         grain: ZoneGrain,
         answer: impl FnOnce() -> Option<ZoneAnswers>,
     ) -> Option<ZoneAnswers> {
@@ -200,17 +199,11 @@ impl ZoneAnswerCache {
         // a child b of a. Dynamic snapshots belong to the query planner.
         if requests
             .iter()
-            .any(|r| r.input.as_ref().and_then(DynamicExprUpdates::new).is_some())
+            .any(|r| r.input().and_then(DynamicExprUpdates::new).is_some())
         {
             return None;
         }
-        let key: QuestionSet = (
-            grain,
-            requests
-                .iter()
-                .map(|req| (req.input.clone(), req.func.clone()))
-                .collect(),
-        );
+        let key: QuestionSet = (grain, requests.to_vec());
         if let Some(hit) = self.answers.lock().get(&key) {
             return hit.clone();
         }
@@ -247,7 +240,7 @@ impl FileZones {
     /// This builds the table one zone at a time from scalar statistics: fine for the handful of
     /// zones of a row-group-grained file, but formats with thousands of zones should build each
     /// column straight from their stored statistics instead.
-    pub fn answer(&self, requests: &[AggRequest], dtype: &DType) -> VortexResult<ZoneAnswers> {
+    pub fn answer(&self, requests: &[MetadataRequest], dtype: &DType) -> VortexResult<ZoneAnswers> {
         let columns = requests
             .iter()
             .map(|request| {
@@ -286,7 +279,7 @@ impl FileZone {
     /// Answers `request` from this zone's statistics and proven order, `None` when they cannot
     /// prove it.
     #[must_use]
-    pub fn answer(&self, request: &AggRequest, dtype: &DType) -> Option<Scalar> {
+    pub fn answer(&self, request: &MetadataRequest, dtype: &DType) -> Option<Scalar> {
         // A declared or proven order says nothing about where nulls sit, while `IsSorted` places
         // them first and `IsSortedDescending` last: claim it only when no zone row mixes the two.
         let nulls_placed = matches!(self.stats.null_count, Some(nc) if nc == 0 || nc == self.rows);
@@ -294,12 +287,26 @@ impl FileZone {
             (!strict && nulls_placed && self.sorted_descending == Some(descending))
                 .then(|| Scalar::from(true))
         };
-        if let Some(opts) = request.func.as_opt::<IsSorted>() {
+        if let Some(opts) = request.as_opt::<IsSorted>() {
             return sorted(false, opts.strict);
         }
-        if let Some(opts) = request.func.as_opt::<IsSortedDescending>() {
+        if let Some(opts) = request.as_opt::<IsSortedDescending>() {
             return sorted(true, opts.strict);
         }
-        request.try_satisfy_from_zone_stats(Some(&self.stats), self.rows, Some(dtype))
+        let partial = request.metadata_partial(Some(&self.stats), self.rows, Some(dtype))?;
+        if partial
+            .dtype()
+            .eq_ignore_nullability(&request.return_dtype()?)
+        {
+            return Some(partial);
+        }
+        // Zone tables hold answers, not accumulator states such as SumV2's
+        // struct. A failed finalization leaves just this cell unavailable.
+        let MetadataRequest::Exact(req) = request else {
+            return None;
+        };
+        let mut accumulator = req.func.accumulator(&req.input_dtype()).ok()?;
+        accumulator.combine_partials(&partial).ok()?;
+        accumulator.finish().ok()
     }
 }

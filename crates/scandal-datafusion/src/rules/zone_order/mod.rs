@@ -10,7 +10,7 @@ use arrow_schema::SortOptions;
 use scandal::compile::EvidenceEvaluator;
 use scandal::format::{ZoneAnswers, ZoneGrain};
 use scandal::plan::Plan;
-use scandal::plan::{AggRequest, FieldId, IsSortedDescending};
+use scandal::plan::{FieldId, IsSortedDescending, MetadataRequest};
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -36,7 +36,7 @@ impl ZoneQuestions {
     const ASCENDING: usize = 4;
     const DESCENDING: usize = 5;
 
-    fn requests(dtype: &DType, col: FieldId) -> Option<Vec<AggRequest>> {
+    fn requests(dtype: &DType, col: FieldId) -> Option<Vec<MetadataRequest>> {
         let sorted = IsSortedOptions { strict: false };
         [
             Min.bind(NumericalAggregateOpts::default()),
@@ -47,7 +47,7 @@ impl ZoneQuestions {
             IsSortedDescending.bind(sorted),
         ]
         .into_iter()
-        .map(|func| AggRequest::top_field(dtype, col, func).ok())
+        .map(|func| MetadataRequest::top_field(dtype, col, func).ok())
         .collect()
     }
 }

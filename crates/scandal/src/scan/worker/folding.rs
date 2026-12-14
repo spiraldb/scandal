@@ -79,7 +79,7 @@ impl Worker {
         subtree: &mut PendingSubtree,
         source: &dyn EvidenceSource,
         bounds: &ZoneBounds,
-        decision: &RegionDecision,
+        decision: &PruningResult,
     ) -> VortexResult<Option<Reduction>> {
         let bp = self.planner.request.blueprint();
         let data = &subtree.plan;
@@ -92,7 +92,8 @@ impl Worker {
         if (group.is_none() && !bp.is_aggregate()) || !data.preserves_physical_rows() {
             return Ok(None);
         }
-        let Some(fold) = ZoneFold::selected(bounds, data.row_count(), &decision.rows) else {
+        let Some(fold) = ZoneFold::selected(bounds, data.row_count(), &decision.candidate_rows)
+        else {
             return Ok(None);
         };
         let fold = fold.require_proofs(self.planner.residuals(&subtree.conjunct_satisfaction));
@@ -107,7 +108,7 @@ impl Worker {
             }
             return Ok(None);
         }
-        let live_count = decision.live.count() as u64;
+        let live_count = decision.live_zones.count() as u64;
         let requests = bp.aggregates();
         let demand = &mut subtree.subtree_context.aggregates;
         let mut reduction = None;
@@ -117,7 +118,7 @@ impl Worker {
                 && self
                     .reduction
                     .window()
-                    .is_none_or(|window| window.permits(slot, Some(decision.rows.len())))
+                    .is_none_or(|window| window.permits(slot, Some(decision.candidate_rows.len())))
                 && bp.can_fold_slot(slot)
                 && (self.planner.request.can_reorder_slot(slot)
                     || (demand.needs_whole(slot) && !(selected || decision.restricted)))
@@ -132,8 +133,8 @@ impl Worker {
             let whole_domain = self
                 .reduction_row_count
                 .filter(|&rows| data.row_domain().exact_count() == Some(rows))
-                .map(|_| ZoneSelection::new(bounds.len(), decision.live.clone()));
-            let mut inputs = AggregateInputs::new(requests.len(), demand, &decision.rows);
+                .map(|_| ZoneSelection::new(bounds.len(), decision.live_zones.clone()));
+            let mut inputs = AggregateInputs::new(requests.len(), demand, &decision.candidate_rows);
             for (slot, column) in measures.slots().zip(columns) {
                 if column.iter().any(Option::is_some) {
                     let permission = self.merge_permission(
@@ -152,7 +153,7 @@ impl Worker {
                     .position
                     .at_row(subtree.subtree_context.row_placement.physical().start);
                 self.reduce_ready(&position, None, |state, _| state.fold_partials(&inputs))?;
-                let residual = inputs.split(&decision.rows, demand);
+                let residual = inputs.split(&decision.candidate_rows, demand);
                 folded_count = live_count
                     - crate::kernel::zone_set::ZoneSet::touched(bounds, &residual).count() as u64;
                 reduction = Some(Reduction {

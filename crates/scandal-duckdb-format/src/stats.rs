@@ -181,7 +181,7 @@ impl EvidenceSource for DuckDbRowGroupEvidence {
                 .header()
                 .map_or(DEFAULT_BLOCK_ALLOC_SIZE, |h| h.active_db.block_alloc_size);
             let block_usize = usize::try_from(block_bytes).unwrap_or(usize::MAX);
-            EvidenceCost::IoIndex {
+            EvidenceCost::RequiresIo {
                 estimated_bytes: missing_blocks.len().saturating_mul(block_usize),
             }
         })
@@ -349,12 +349,12 @@ mod tests {
         ));
         let store = Arc::new(MetadataBlockStore::new(4088));
 
-        // With `object_id` attached and block 7 absent from `store`, cost is `IoIndex { 262_144 }`.
+        // With `object_id` attached and block 7 absent from `store`, cost is `RequiresIo { 262_144 }`.
         let ev = DuckDbRowGroupEvidence::new(Arc::clone(&table), Arc::clone(&store), 0)
             .with_object_id(ObjectId(1));
         assert_eq!(
             ev.zone_stat_cost(),
-            Some(EvidenceCost::IoIndex {
+            Some(EvidenceCost::RequiresIo {
                 estimated_bytes: usize::try_from(DEFAULT_BLOCK_ALLOC_SIZE).unwrap_or(0),
             })
         );

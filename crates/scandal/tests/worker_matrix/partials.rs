@@ -235,7 +235,7 @@ impl LazyNode for WindowedFile {
         &ID
     }
 
-    fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
+    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
         if self.sum.is_some() && request.is_row_count() {
             Some(Scalar::from(self.row_count()))
         } else if request.func.is::<SumV2>() {

@@ -2,7 +2,7 @@
 //!
 //! `Worker::poll()` runs only cheap metadata/planning transitions and submits coalescable
 //! I/O up to the adaptive per-worker `SegmentBudget` cap across multiple active pipeline slots
-//! (including `Plan::Lazy` footers, `IoIndex` waves, `Filter -> Project`, and `Plan::List` waves),
+//! (including `Plan::Lazy` footers, `RequiresIo` waves, `Filter -> Project`, and `Plan::List` waves),
 //! handing pure-CPU [`crate::scan::ComputeWork`] units back to the host via [`Step::Compute`].
 
 #![allow(clippy::type_complexity)]
@@ -98,7 +98,7 @@ use super::frontier::{
 use super::steal::StealableSlot;
 
 use super::planner::Planner;
-use super::planner::progress::{EvidenceProgress, RegionDecision};
+use super::planner::progress::{PruningEvidence, PruningResult};
 
 use super::scheduling::turn::RunScheduler;
 

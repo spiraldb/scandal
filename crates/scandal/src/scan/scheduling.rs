@@ -170,7 +170,7 @@ impl EvidencePlan {
         } else if let Some(IndexProbe::Direct(predicate)) = &self.index {
             source.index_cost(predicate)
         } else {
-            Some(EvidenceCost::IoIndex { estimated_bytes })
+            Some(EvidenceCost::RequiresIo { estimated_bytes })
         };
         if let Some(request) = offer.overlap
             && scheduler.read_is_committed(request)
@@ -283,7 +283,7 @@ impl EvidenceAction {
         let estimated_bytes = match cost {
             None => return Self::Skip(EvidenceSkip::Unavailable),
             Some(EvidenceCost::InMemory) => return Self::Probe,
-            Some(EvidenceCost::IoIndex { estimated_bytes }) => estimated_bytes,
+            Some(EvidenceCost::RequiresIo { estimated_bytes }) => estimated_bytes,
         };
         let offer = opportunity();
         match offer.policy {
@@ -323,7 +323,7 @@ mod tests {
     fn overlapping_read_or_useful_work_changes_the_same_remote_decision() {
         let pick = |offer| {
             EvidenceAction::choose(
-                Some(EvidenceCost::IoIndex {
+                Some(EvidenceCost::RequiresIo {
                     estimated_bytes: 32,
                 }),
                 || offer,

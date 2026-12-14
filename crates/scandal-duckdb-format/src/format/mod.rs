@@ -17,7 +17,7 @@ use scandal::compile::{CompiledConjunct, EvidenceEvaluator};
 use scandal::format::FilePlan;
 use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::{AggRequest, EvidenceSource, IoCx};
+use scandal::plan::{AggRequest, EvidenceSource, IoCx, MetadataRequest, ValueBound};
 use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
@@ -239,17 +239,25 @@ impl LazyNode for DuckDbFile {
     }
 
     /// The table's physical rows, deleted tuples included, as its plans and zones address them.
-    /// The rows that survive its committed deletes are what `summarize` answers for `count`.
+    /// The rows that survive its committed deletes are what `exact_summary` answers for `count`.
     fn row_count(&self) -> u64 {
         self.physical_rows
     }
 
-    fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
-        self.summarize_from_statistics(request)
+    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        self.metadata_partial(&MetadataRequest::Exact(request.clone()))
     }
 
-    fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
-        let col = AggRequest::shared_physical_field(requests, self.dtype())?;
+    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
+        self.metadata_partial(&MetadataRequest::Bound(request.clone()))
+    }
+
+    fn zone_aggregates(
+        &self,
+        requests: &[MetadataRequest],
+        grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
+        let col = MetadataRequest::shared_physical_field(requests, self.dtype())?;
         // Every grain is the `RowGroup`: DuckDB keeps no finer statistics.
         self.zone_answers
             .get_or_answer(requests, grain, || self.answer_zones(col, requests))

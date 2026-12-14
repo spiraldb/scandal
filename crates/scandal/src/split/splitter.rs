@@ -532,7 +532,7 @@ impl Splitter {
                     }
                     Plan::Lazy(lazy) => {
                         if lazy
-                            .summarize(&AggRequest::row_count())
+                            .exact_summary(&AggRequest::row_count())
                             .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
                             == Some(0)
                         {
@@ -548,7 +548,7 @@ impl Splitter {
                             Arc::clone(request)
                         };
                         if lazy.prune(&bound.query_for(lazy.dtype()))
-                            == crate::plan::PruneDecision::Prune
+                            == crate::plan::PruneDecision::CannotMatch
                         {
                             changed = true;
                             stats.segments_pruned += 1;

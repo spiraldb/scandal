@@ -14,7 +14,7 @@ use scandal::format::{Directory, ScanSpec, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, LazyNode,
-    NumericalAggregateOpts, Plan, RowSequence, ValueBound, ValueBoundOptions,
+    MetadataRequest, NumericalAggregateOpts, Plan, RowSequence, ValueBound,
 };
 use scandal::scan::{OrderMode, Progress};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -96,7 +96,7 @@ fn write_file(batch: RecordBatch, props: WriterProperties) -> VortexResult<Parqu
 
 fn ask(file: &ParquetFile, col: usize, func: AggregateFnRef) -> Option<Scalar> {
     let request = AggRequest::top_field(file.dtype(), FieldId(col), func).ok()?;
-    file.summarize(&request)
+    file.exact_summary(&request)
 }
 
 fn min() -> AggregateFnRef {
@@ -145,7 +145,7 @@ fn a_single_descendants_nulls_do_not_count_null_structs() -> VortexResult<()> {
         Some(2)
     );
     assert_eq!(ask(&file, 0, null_count()), None);
-    let requests = [AggRequest::top_field(
+    let requests = [MetadataRequest::top_field(
         file.dtype(),
         FieldId(0),
         null_count(),
@@ -181,26 +181,53 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
     let grain = ZoneGrain::Reorderable;
     assert!(file.has_membership_index(FieldId(1)));
     assert!(!file.has_membership_index(FieldId(0)));
-    assert_eq!(file.visit_summary(&a, 2), None);
-    assert_eq!(file.visit_summary(&a, 3), Some(nullable(9_i64)));
-    assert_eq!(file.summarize(&a), Some(nullable(9_i64)));
-    let requests = std::slice::from_ref(&a);
+    assert_eq!(
+        file.ranking_hint(&MetadataRequest::Exact(a.clone()), 2),
+        None
+    );
+    assert_eq!(
+        file.ranking_hint(&MetadataRequest::Exact(a.clone()), 3),
+        Some(nullable(9_i64))
+    );
+    assert_eq!(file.exact_summary(&a), Some(nullable(9_i64)));
+    let upper = ValueBound::top_field(&table, FieldId(1), true)?;
+    assert_eq!(file.value_bound_with_budget(&upper, 2), None);
+    assert_eq!(
+        file.value_bound_with_budget(&upper, 3),
+        Some(nullable(9_i64))
+    );
+    assert_eq!(
+        file.ranking_hint(&MetadataRequest::Bound(upper.clone()), 3),
+        Some(nullable(9_i64))
+    );
+    assert_eq!(
+        file.value_bound(&ValueBound::top_field(&table, FieldId(0), true)?),
+        None
+    );
+    let requests = &[MetadataRequest::Exact(a.clone())];
     assert!(
         file.zone_aggregates(requests, grain)
             .is_some_and(|zones| zones.covers(requests, 6))
     );
     let nullable_parent =
         Directory::resolving(table.as_nullable()).resolve_file(Arc::clone(&physical))?;
-    assert_eq!(nullable_parent.summarize(&a), None);
+    assert_eq!(nullable_parent.exact_summary(&a), None);
+    assert_eq!(nullable_parent.value_bound(&upper), None);
     assert!(!nullable_parent.has_membership_index(FieldId(1)));
     // Even a stale physical request cannot bypass the table's widening.
     for changed in [
         b,
         AggRequest::top_field(physical.dtype(), FieldId(1), max())?,
     ] {
-        assert_eq!(file.summarize(&changed), None);
-        assert_eq!(file.visit_summary(&changed, 3), None);
-        assert!(file.zone_aggregates(&[changed], grain).is_none());
+        assert_eq!(file.exact_summary(&changed), None);
+        assert_eq!(
+            file.ranking_hint(&MetadataRequest::Exact(changed.clone()), 3),
+            None
+        );
+        assert!(
+            file.zone_aggregates(&[MetadataRequest::Exact(changed)], grain)
+                .is_none()
+        );
     }
 
     let layout = directory.opened(physical).into_layout()?;
@@ -233,7 +260,7 @@ fn combines_every_row_group() -> VortexResult<()> {
         Some(Scalar::primitive(0_u64, Nullability::NonNullable))
     );
     assert_eq!(
-        file.summarize(&AggRequest::row_count()),
+        file.exact_summary(&AggRequest::row_count()),
         Some(Scalar::primitive(6_u64, Nullability::NonNullable))
     );
     Ok(())
@@ -273,12 +300,23 @@ fn sparse_group_summaries_follow_requested_ordinals() -> VortexResult<()> {
     let Plan::RowSequence(RowSequence::OnDemand(groups)) = plan.as_ref() else {
         vortex_bail!("expected lazy row groups");
     };
+    let request = MetadataRequest::top_field(file.dtype(), FieldId(1), max())?;
+    assert_eq!(
+        groups.partition_ranking_hints(&request, &[1, usize::MAX, 1]),
+        Some(vec![Some(nullable(8_i32)), None, Some(nullable(8_i32))])
+    );
     // Sequence ordinal 1 skips the all-null group and addresses footer group 2.
-    let ask = |col, func| -> VortexResult<_> {
-        let request = AggRequest::top_field(file.dtype(), FieldId(col), func)?;
+    let rank = |request| -> VortexResult<_> {
         groups
-            .partition_summaries(&request, &[1, 0, 1])
+            .partition_ranking_hints(&request, &[1, 0, 1])
             .ok_or_else(|| vortex_err!("expected group summaries"))
+    };
+    let ask = |col, func| {
+        rank(MetadataRequest::top_field(
+            file.dtype(),
+            FieldId(col),
+            func,
+        )?)
     };
     for (upper, exact, first, last) in [(true, max(), 4_i32, 8_i32), (false, min(), 4, -3)] {
         let expected = vec![
@@ -288,7 +326,11 @@ fn sparse_group_summaries_follow_requested_ordinals() -> VortexResult<()> {
         ];
         assert_eq!(ask(1, exact)?, expected);
         assert_eq!(
-            ask(1, ValueBound.bind(ValueBoundOptions { upper }))?,
+            rank(MetadataRequest::Bound(ValueBound::top_field(
+                file.dtype(),
+                FieldId(1),
+                upper
+            )?))?,
             expected
         );
     }

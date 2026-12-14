@@ -51,7 +51,7 @@ impl EvidenceSource for TwoIndexes {
             self.other_byte
         };
         Some(match target {
-            Some(target) => EvidenceCost::IoIndex {
+            Some(target) => EvidenceCost::RequiresIo {
                 estimated_bytes: target.read.len(),
             },
             None => EvidenceCost::InMemory,
@@ -473,7 +473,7 @@ fn two_keys(host: Host, cheap_first: bool, cheap_matches: bool) -> VortexResult<
         .find_map(|event| match *event {
             EvidenceEvent::Planned {
                 id,
-                index: Some(EvidenceCost::IoIndex { estimated_bytes }),
+                index: Some(EvidenceCost::RequiresIo { estimated_bytes }),
                 ..
             } if estimated_bytes == probe.read.len() => Some(id),
             _ => None,

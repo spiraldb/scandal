@@ -19,7 +19,7 @@ use scandal::compile::Blueprint;
 use scandal::format::{ScanNeeds, ScanSpec, ScanTuning, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
-use scandal::plan::{AggRequest, ColMask, FieldId, IoCx, Plan, RowSequence, bound};
+use scandal::plan::{ColMask, FieldId, IoCx, MetadataRequest, Plan, RowSequence, bound};
 
 use super::ParquetFile;
 use crate::ParquetSession;
@@ -195,13 +195,13 @@ fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
     }
 }
 
-fn min_max(file: &ParquetFile, col: FieldId) -> VortexResult<Vec<AggRequest>> {
+fn min_max(file: &ParquetFile, col: FieldId) -> VortexResult<Vec<MetadataRequest>> {
     [
         Min.bind(NumericalAggregateOpts::default()),
         Max.bind(NumericalAggregateOpts::default()),
     ]
     .into_iter()
-    .map(|func| AggRequest::top_field(file.dtype(), col, func))
+    .map(|func| MetadataRequest::top_field(file.dtype(), col, func))
     .collect()
 }
 

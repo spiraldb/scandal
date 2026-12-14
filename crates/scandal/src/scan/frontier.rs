@@ -715,7 +715,8 @@ mod tests {
         SubtreeContext, SubtreeSelection,
     };
     use crate::plan::{
-        AggRequest, ConstantLeaf, IoCx, LazyLayout, LazyNode, Plan, RowSet, SeekGranularity, root,
+        ConstantLeaf, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, RowSet, SeekGranularity,
+        root,
     };
     use vortex_array::scalar::Scalar;
 
@@ -738,7 +739,7 @@ mod tests {
             LazyLayout::Opaque
         }
 
-        fn visit_summary(&self, _: &AggRequest, _: usize) -> Option<Scalar> {
+        fn ranking_hint(&self, _: &MetadataRequest, _: usize) -> Option<Scalar> {
             self.score.clone()
         }
 

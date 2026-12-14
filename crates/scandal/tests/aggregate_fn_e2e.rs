@@ -1,12 +1,12 @@
 //! End-to-end validation of Vortex v3 open `AggregateFnRef` + `AccumulatorRef` + `Emit::Aggregate`:
-//! 1. 0-I/O zone folding & `LazyNode::summarize` across `COUNT(*)`, `COUNT(col)`, `SUM`/`SumV2`,
+//! 1. 0-I/O zone folding & `LazyNode::exact_summary` across `COUNT(*)`, `COUNT(col)`, `SUM`/`SumV2`,
 //!    `MIN`, `MAX`, and `NULL_COUNT` (asserting 0 leaf reads/decodes on satisfied zones, automatic
 //!    per-zone fallback on uncertain boundary zones, and checked `SUM(Int64)` overflow returning `Err`).
 //! 2. Scalar-expression aggregates (`SUM(a * (100 - b))` and nested `SUM(meta.weight * a)`) via
 //!    `AggRequest::expr`, decoding strictly the referenced `FieldPath`s and issuing 0 physical reads
 //!    on unreferenced nested sub-fields and payload columns.
 //! 3. Custom external `AggregateFnVTable`s (`XorHash` & `SumOfSquares`) executed end-to-end through
-//!    multi-worker `Scan` (`Emit::Aggregate` + `combine_partials` + `LazyNode::summarize` + `merge_from` + `finish`).
+//!    multi-worker `Scan` (`Emit::Aggregate` + `combine_partials` + `LazyNode::exact_summary` + `merge_from` + `finish`).
 
 #![allow(
     clippy::absolute_paths,
@@ -343,7 +343,7 @@ impl LazyNode for SummarizableLazyNode {
         &self.dtype
     }
 
-    fn summarize(&self, req: &AggRequest) -> Option<Scalar> {
+    fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
         if req.is_row_count() {
             return Some(Scalar::primitive(self.row_count, Nullability::NonNullable));
         }
@@ -744,7 +744,7 @@ impl AggregateFnVTable for SumOfSquares {
 
 // ============================================================================
 // Test 1: Built-in Aggregates (`COUNT(*)`, `COUNT(col)`, `SUM`/`SumV2`, `MIN`, `MAX`, `NULL_COUNT`)
-//         0-I/O Zone & `LazyNode::summarize` Folding + Boundary Fallback + Checked Overflow `Err`
+//         0-I/O Zone & `LazyNode::exact_summary` Folding + Boundary Fallback + Checked Overflow `Err`
 // ============================================================================
 
 #[test]
@@ -889,7 +889,7 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     // - Zone 0: `k = [0, 1, 2, 3]`   (falsified by `k >= 4`)
     // - Zone 1: `k = [4, 5, 6, 7]`,  `val = [Some(10), None, Some(20), Some(30)]` (100% satisfied by `k >= 4`!)
     // - Zone 2: `k = [8, 9, 10, 11]`, `val = [None, None, Some(40), Some(50)]`     (100% satisfied by `k >= 4`!)
-    // - Lazy  : `k = [30..34]`,       `val = [Some(100), Some(200), None, Some(300)]` (answered via `LazyNode::summarize`!)
+    // - Lazy  : `k = [30..34]`,       `val = [Some(100), Some(200), None, Some(300)]` (answered via `LazyNode::exact_summary`!)
     let (z0_k, z0_k_r, _) = TrackedLeaf::new(
         obj_z0,
         0,
@@ -992,7 +992,7 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
         evidence: zones,
     });
 
-    // `LazyNode` whose `summarize` folds directly when unfiltered!
+    // `LazyNode` whose `exact_summary` folds directly when unfiltered!
     let (lazy_k, lazy_k_r, _) = TrackedLeaf::new(
         obj_lazy,
         0,
@@ -1088,7 +1088,7 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
         ]
     );
 
-    // Part B: Unfiltered `PartitionList([zoned_plan, lazy_plan])` -> `LazyNode::summarize` folds in 0 expands & 0 I/O!
+    // Part B: Unfiltered `PartitionList([zoned_plan, lazy_plan])` -> `LazyNode::exact_summary` folds in 0 expands & 0 I/O!
     let full_unfiltered =
         Plan::from_partitions(schema_dt.clone(), vec![Arc::clone(&zoned_plan), lazy_plan]);
     let bp_unfiltered = Arc::new(Blueprint::compile_aggregates(None, aggs.clone()));
@@ -1103,7 +1103,7 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     assert_eq!(
         expand_calls.load(Ordering::Relaxed),
         0,
-        "LazyNode::summarize must fold all 6 aggregates without calling expand()!"
+        "LazyNode::exact_summary must fold all 6 aggregates without calling expand()!"
     );
     assert_eq!(
         lazy_k_r.load(Ordering::Relaxed) + lazy_v_r.load(Ordering::Relaxed),

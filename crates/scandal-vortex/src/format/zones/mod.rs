@@ -6,7 +6,7 @@ mod tests;
 
 use scandal::compile::ZoneStats;
 use scandal::format::{FileZone, FileZones, ZoneAnswers};
-use scandal::plan::{AggRequest, FieldId};
+use scandal::plan::{FieldId, MetadataRequest};
 use vortex_array::VortexSessionExecute as _;
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt as _};
@@ -29,9 +29,10 @@ impl VortexFileNode {
     /// or its zones are unknown.
     pub(super) fn answer_zones(
         &self,
-        requests: &[AggRequest],
+        requests: &[MetadataRequest],
     ) -> VortexResult<Option<ZoneAnswers>> {
-        let Some(col) = AggRequest::shared_physical_field(requests, self.footer.layout().dtype())
+        let Some(col) =
+            MetadataRequest::shared_physical_field(requests, self.footer.layout().dtype())
         else {
             return Ok(None);
         };

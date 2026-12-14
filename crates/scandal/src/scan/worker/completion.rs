@@ -79,11 +79,11 @@ impl Worker {
         Ok(progressed)
     }
 
-    pub(super) fn record_evidence(&mut self, decision: &RegionDecision, aggregate: bool) {
-        let pruned = decision.static_pruned + decision.dynamic_pruned;
+    pub(super) fn record_evidence(&mut self, decision: &PruningResult, aggregate: bool) {
+        let pruned = decision.static_zones_pruned + decision.dynamic_zones_pruned;
         if pruned != 0 {
-            self.stats.zones_pruned_static += decision.static_pruned;
-            self.stats.zones_pruned_dynamic += decision.dynamic_pruned;
+            self.stats.zones_pruned_static += decision.static_zones_pruned;
+            self.stats.zones_pruned_dynamic += decision.dynamic_zones_pruned;
             if aggregate {
                 self.stats.zones_folded_zero_io += pruned;
             }
@@ -95,7 +95,7 @@ impl Worker {
         &mut self,
         c_idx: usize,
         bounds: &ZoneBounds,
-        progress: EvidenceProgress,
+        progress: PruningEvidence,
         active_rows: &mut RowSet,
         conjunct_satisfaction: &mut SatisfactionVec,
     ) -> bool {
@@ -104,8 +104,8 @@ impl Worker {
         }
         let decision = progress.finish(bounds, active_rows, conjunct_satisfaction);
         self.record_evidence(&decision, false);
-        *active_rows = decision.rows;
-        if active_rows.is_empty() && decision.dynamic_pruned != 0 {
+        *active_rows = decision.candidate_rows;
+        if active_rows.is_empty() && decision.dynamic_zones_pruned != 0 {
             let generation = self.conjunct_dyn_gen(c_idx);
             self.shared.bindings.ewma.record(c_idx, 0, 100, 0);
             self.shared

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use scandal::format::{ScanNeeds, ScanSpec, ZoneGrain};
 use scandal::plan::{
     self, AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, CompareOperator,
-    FieldPath, NumericalAggregateOpts, ValueBound, ValueBoundOptions, bound,
+    FieldPath, MetadataRequest, NumericalAggregateOpts, ValueBound, bound,
 };
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::count::Count;
@@ -130,12 +130,12 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
     Ok(())
 }
 
-fn agg(dtype: &DType, column: &str, func: AggregateFnRef) -> VortexResult<AggRequest> {
-    AggRequest::column(dtype, &FieldPath::from_name(column), func)
+fn agg(dtype: &DType, column: &str, func: AggregateFnRef) -> VortexResult<MetadataRequest> {
+    AggRequest::column(dtype, &FieldPath::from_name(column), func).map(MetadataRequest::Exact)
 }
 
 /// The statistics requests checked against brute force, with how each folds a zone's values.
-fn stat_requests(dtype: &DType, column: &str) -> VortexResult<Vec<(AggRequest, Stat)>> {
+fn stat_requests(dtype: &DType, column: &str) -> VortexResult<Vec<(MetadataRequest, Stat)>> {
     Ok(vec![
         (
             agg(dtype, column, Min.bind(NumericalAggregateOpts::default()))?,
@@ -154,19 +154,17 @@ fn stat_requests(dtype: &DType, column: &str) -> VortexResult<Vec<(AggRequest, S
             Stat::Count,
         ),
         (
-            agg(
-                dtype,
-                column,
-                ValueBound.bind(ValueBoundOptions { upper: false }),
-            )?,
+            MetadataRequest::Bound(ValueBound {
+                input: col(dtype, column),
+                upper: false,
+            }),
             Stat::Lower,
         ),
         (
-            agg(
-                dtype,
-                column,
-                ValueBound.bind(ValueBoundOptions { upper: true }),
-            )?,
+            MetadataRequest::Bound(ValueBound {
+                input: col(dtype, column),
+                upper: true,
+            }),
             Stat::Upper,
         ),
     ])
@@ -242,7 +240,7 @@ fn summarize_and_zone_aggregates_match_brute_force() -> VortexResult<()> {
         let exact = table == "plain";
         assert_eq!(
             metadata
-                .summarize(&AggRequest::row_count())
+                .exact_summary(&AggRequest::row_count())
                 .and_then(|s| s.as_primitive().as_::<u64>()),
             u64::try_from(rows.len()).ok()
         );
@@ -257,9 +255,18 @@ fn summarize_and_zone_aggregates_match_brute_force() -> VortexResult<()> {
             let requests = stat_requests(&dt, column)?;
             for (request, stat) in &requests {
                 let what = format!("{table}.{column} summary");
-                stat.check(metadata.summarize(request).as_ref(), &values, exact, &what);
+                stat.check(
+                    (match request {
+                        MetadataRequest::Exact(req) => metadata.exact_summary(req),
+                        MetadataRequest::Bound(req) => metadata.value_bound(req),
+                    })
+                    .as_ref(),
+                    &values,
+                    exact,
+                    &what,
+                );
             }
-            let only: Vec<AggRequest> = requests.iter().map(|(r, _)| r.clone()).collect();
+            let only: Vec<MetadataRequest> = requests.iter().map(|(r, _)| r.clone()).collect();
             let zones = metadata
                 .zone_aggregates(&only, ZoneGrain::Finest)
                 .ok_or_else(|| vortex_err!("{table}.{column}: no zone answers"))?;

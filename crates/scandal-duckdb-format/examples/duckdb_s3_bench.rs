@@ -616,7 +616,7 @@ async fn main() -> VortexResult<()> {
         );
         vortex_ensure!(
             m.gets == 0,
-            "Expected 0 S3 GETs on DuckDbLazyTable summarize"
+            "Expected 0 S3 GETs on DuckDbLazyTable exact_summary"
         );
         println!(
             "| {:<34} | {:>9.2} | {:>7} | {:>9.3} | {:<28} |",

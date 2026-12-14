@@ -154,7 +154,7 @@ impl FileDiscovery for Descriptor {
         _: Option<&'a dyn KeepOpened>,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
-        if self.decision == PruneDecision::Prune {
+        if self.decision == PruneDecision::CannotMatch {
             return ready(Err(vortex_err!("opened pruned descriptor"))).boxed();
         }
         let opened: Arc<dyn LazyNode> = Arc::new(QueryRecordingLazyFile {
@@ -185,15 +185,18 @@ fn selected_descriptor(decision: PruneDecision, rows: usize) -> VortexResult<Vec
 
 #[test]
 fn selected_descriptor_prunes_before_required_open() -> VortexResult<()> {
-    assert!(selected_descriptor(PruneDecision::Prune, 4)?.is_empty());
-    assert_eq!(selected_descriptor(PruneDecision::Keep, 4)?, [10, 20, 30]);
+    assert!(selected_descriptor(PruneDecision::CannotMatch, 4)?.is_empty());
+    assert_eq!(
+        selected_descriptor(PruneDecision::MayMatch, 4)?,
+        [10, 20, 30]
+    );
     Ok(())
 }
 
 #[test]
 fn selected_open_preserves_the_entire_physical_extent() {
     for rows in [3, 0] {
-        let error = selected_descriptor(PruneDecision::Keep, rows).unwrap_err();
+        let error = selected_descriptor(PruneDecision::MayMatch, rows).unwrap_err();
         assert!(error.to_string().contains("physical"), "{error}");
     }
 }

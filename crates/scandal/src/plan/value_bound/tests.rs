@@ -1,13 +1,13 @@
 //! Differential tests for [`ValueBound`] against a brute-force oracle.
 
-use vortex_array::aggregate_fn::{Accumulator, AggregateFnVTable, DynAccumulator};
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use super::{ValueBound, ValueBoundOptions};
+use super::ValueBound;
 
 /// Deterministic xorshift64* so the test needs no RNG dependency.
 struct Rng(u64);
@@ -72,11 +72,15 @@ fn chunk_bounds(rng: &mut Rng, len: usize) -> Vec<(usize, usize)> {
 /// Accumulates each chunk in its own accumulator and merges the flushed partials.
 fn run_chunked(chunks: &[ArrayRef], upper: bool, session: &VortexSession) -> VortexResult<Scalar> {
     let dtype = chunks[0].dtype().clone();
-    let options = ValueBoundOptions { upper };
-    let mut merged = Accumulator::try_new(ValueBound, options, dtype.clone())?;
+    let function = ValueBound {
+        input: BoundExpression::new_root(dtype.clone()),
+        upper,
+    }
+    .merge_function();
+    let mut merged = function.accumulator(&dtype)?;
     let mut ctx = session.create_execution_ctx();
     for chunk in chunks {
-        let mut acc = Accumulator::try_new(ValueBound, options, dtype.clone())?;
+        let mut acc = function.accumulator(&dtype)?;
         acc.accumulate(chunk, &mut ctx)?;
         merged.combine_partials(&acc.flush()?)?;
     }
@@ -172,19 +176,5 @@ fn matches_oracle_for_i64_f64_and_utf8_across_null_ratios() -> VortexResult<()> 
             )?;
         }
     }
-    Ok(())
-}
-
-#[test]
-fn options_round_trip_through_serialization() -> VortexResult<()> {
-    let session = VortexSession::empty();
-    for upper in [false, true] {
-        let options = ValueBoundOptions { upper };
-        let bytes = ValueBound.serialize(&options)?.unwrap_or_default();
-        assert_eq!(ValueBound.deserialize(&bytes, &session)?, options);
-        assert_eq!(options.to_string(), format!("upper={upper}"));
-    }
-    assert!(ValueBound.deserialize(&[2], &session).is_err());
-    assert!(ValueBound.deserialize(&[], &session).is_err());
     Ok(())
 }

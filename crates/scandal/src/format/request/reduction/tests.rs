@@ -16,7 +16,7 @@ use vortex_error::VortexResult;
 use super::ScanRequest;
 use crate::compile::Blueprint;
 use crate::format::ScanSpec;
-use crate::plan::{AggRequest, IoCx, LazyLayout, LazyNode, Plan, RowDomain};
+use crate::plan::{AggRequest, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, RowDomain};
 use crate::scan::{OrderMode, Scan};
 
 const INT: DType = DType::Primitive(PType::I32, Nullability::Nullable);
@@ -44,7 +44,7 @@ impl LazyNode for File {
         const { &INT }
     }
 
-    fn bounded_summary(&self, request: &AggRequest, _: usize) -> Option<Scalar> {
+    fn exact_summary_with_budget(&self, request: &AggRequest, _: usize) -> Option<Scalar> {
         assert_eq!(request.input_dtype(), INT);
         let n = if request.func.is::<Min>() {
             -5
@@ -56,7 +56,7 @@ impl LazyNode for File {
         Some(Scalar::from(n))
     }
 
-    fn visit_summary(&self, _: &AggRequest, _: usize) -> Option<Scalar> {
+    fn ranking_hint(&self, _: &MetadataRequest, _: usize) -> Option<Scalar> {
         panic!("an ordering hint is not an exact extremum")
     }
 

@@ -205,7 +205,7 @@ pub(super) fn extract_file_int_bounds(
 }
 
 /// File `file`'s exact `(min, max, null_count)` of integer column `col`, asked through
-/// [`LazyNode::summarize`]; `None` unless all three are answered and both bounds convert.
+/// [`LazyNode::exact_summary`]; `None` unless all three are answered and both bounds convert.
 fn summarize_int_bounds(
     file: &dyn LazyNode,
     col: FieldId,
@@ -213,7 +213,7 @@ fn summarize_int_bounds(
 ) -> Option<(i64, i64, u64)> {
     let ask = |func: AggregateFnRef| {
         let request = AggRequest::top_field(file.dtype(), col, func).ok()?;
-        file.summarize(&request)
+        file.exact_summary(&request)
     };
     let nulls = vx_scalar_u64(&ask(NullCount.bind(AggregateEmptyOptions))?)?;
     let lo = vx_scalar_to_i64(

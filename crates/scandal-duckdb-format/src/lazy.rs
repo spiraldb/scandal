@@ -181,7 +181,7 @@ impl LazyNode for DuckDbLazyRowGroup {
         &self.table.struct_dtype
     }
 
-    fn summarize(&self, req: &AggRequest) -> Option<Scalar> {
+    fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
         if !self.has_deletes && req.is_row_count() {
             return req.try_satisfy_from_zone_stats(None, self.rg_rows, None);
         }
@@ -295,7 +295,7 @@ impl LazyNode for DuckDbLazyTable {
         &self.dtype
     }
 
-    fn summarize(&self, req: &AggRequest) -> Option<Scalar> {
+    fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
         if self.has_no_deletes && req.is_row_count() {
             return req.try_satisfy_from_zone_stats(None, self.row_count, None);
         }

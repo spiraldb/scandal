@@ -1,5 +1,5 @@
 //! Open Vortex v3 pushdown aggregate execution (`AggregateFnRef` + `AccumulatorRef`)
-//! with 0-I/O `EvidenceSource::eval_aggregate` / `LazyNode::summarize` partial folding,
+//! with 0-I/O `EvidenceSource::eval_aggregate` / `LazyNode::exact_summary` partial folding,
 //! automatic per-zone leaf-decode fallback, expression evaluation, and cross-worker merge.
 
 mod checked;
@@ -163,7 +163,7 @@ impl ScanAggState {
         Ok(())
     }
 
-    /// Folds a 0-I/O partial `Scalar` (from `EvidenceSource::eval_aggregate` or `LazyNode::summarize`)
+    /// Folds a 0-I/O partial `Scalar` (from `EvidenceSource::eval_aggregate` or `LazyNode::exact_summary`)
     /// into slot `idx` via `AccumulatorRef::combine_partials`.
     pub fn fold_partial(&mut self, idx: usize, partial: &Scalar) -> VortexResult<()> {
         let Some(slot) = self.slots.get_mut(idx) else {

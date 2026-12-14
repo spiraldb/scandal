@@ -373,9 +373,9 @@ mod tests {
         }
         fn prune(&self, query: &ScanQuery) -> PruneDecision {
             if !query.row_predicates().is_empty() {
-                PruneDecision::Prune
+                PruneDecision::CannotMatch
             } else {
-                PruneDecision::Keep
+                PruneDecision::MayMatch
             }
         }
         fn expand(
@@ -394,13 +394,13 @@ mod tests {
         let empty_q = ScanSpec::new(Arc::new(Blueprint::project_all(&dt, None)))
             .into_request(crate::compile::EvidenceEvaluator::default_session())
             .query_for(&dt);
-        assert_eq!(node.prune(&empty_q), PruneDecision::Keep);
+        assert_eq!(node.prune(&empty_q), PruneDecision::MayMatch);
         let filtered_q = ScanSpec::new(Arc::new(Blueprint::project_all(
             &dt,
             Some(eq(col("id"), lit(1i32)).bind(&dt).unwrap()),
         )))
         .into_request(crate::compile::EvidenceEvaluator::default_session())
         .query_for(&dt);
-        assert_eq!(node.prune(&filtered_q), PruneDecision::Prune);
+        assert_eq!(node.prune(&filtered_q), PruneDecision::CannotMatch);
     }
 }

@@ -65,7 +65,7 @@ pub(crate) struct SubtreeContext {
     /// A ranked span keeps its owner's row origin. Credit only zone starts
     /// within this particular subtree when a dynamic proof advances.
     pub(crate) owner_row_offset: u64,
-    pub(super) hints: Option<Arc<super::run_source::ZoneHints>>,
+    pub(super) zone_ranking: Option<Arc<super::run_source::ZoneRankingSource>>,
     pub(crate) resources: SubtreeResources,
 }
 

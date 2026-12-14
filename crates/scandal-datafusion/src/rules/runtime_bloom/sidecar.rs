@@ -167,7 +167,7 @@ impl VortexZoneBloomIndex {
         })
     }
 
-    /// Reports simulated bitset I/O as [`EvidenceCost::IoIndex`] by default, or
+    /// Reports simulated bitset I/O as [`EvidenceCost::RequiresIo`] by default, or
     /// [`EvidenceCost::InMemory`] (`false`).
     #[must_use]
     pub const fn with_io_roi_gate(mut self, enabled: bool) -> Self {
@@ -325,7 +325,7 @@ impl EvidenceSource for VortexBloomEvidenceSource {
         }
         let filter_bytes = filter_bytes?;
         Some(if self.sidecar.index.simulated_io_cost {
-            EvidenceCost::IoIndex {
+            EvidenceCost::RequiresIo {
                 estimated_bytes: usize::try_from(filter_bytes).unwrap_or(usize::MAX),
             }
         } else {

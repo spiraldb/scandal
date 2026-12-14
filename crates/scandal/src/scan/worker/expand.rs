@@ -226,7 +226,8 @@ impl Worker {
                     !whole || !subtree.subtree_context.zone_rechecks.is_empty(),
                     &subtree.subtree_context.aggregates,
                 );
-                if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
+                if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::CannotMatch
+                {
                     self.shared.output.mark_pruned(range);
                     return Ok(());
                 }
@@ -250,7 +251,7 @@ impl Worker {
         }
         if whole {
             if lazy
-                .summarize(&AggRequest::row_count())
+                .exact_summary(&AggRequest::row_count())
                 .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
                 == Some(0)
             {
@@ -315,7 +316,7 @@ impl Worker {
             !whole || !subtree.subtree_context.zone_rechecks.is_empty(),
             &subtree.subtree_context.aggregates,
         );
-        if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::Prune {
+        if query.is_empty() || lazy.prune(&query) == crate::plan::PruneDecision::CannotMatch {
             self.shared.output.mark_pruned(range);
             return Ok(());
         }

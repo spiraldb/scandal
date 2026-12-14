@@ -9,7 +9,7 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use super::{PrunedZones, ScanRequest, ZoneAnswers, ZoneGrain};
-use crate::plan::{AggRequest, FieldId, IoCx, LazyLayout, LazyNode, Plan, SchemaProjection};
+use crate::plan::{FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, SchemaProjection};
 
 /// A file's expanded plan and what expanding it learned.
 #[derive(Clone, Debug)]
@@ -151,7 +151,11 @@ impl LazyNode for ZonedPlan {
         self.zones.has_membership_index(column)
     }
 
-    fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
+    fn zone_aggregates(
+        &self,
+        requests: &[MetadataRequest],
+        grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
         let answers = self.zones.zone_aggregates(requests, grain)?;
         let rows = answers
             .rows

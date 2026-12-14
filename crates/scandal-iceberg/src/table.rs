@@ -5,7 +5,9 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use scandal::format::{PlanPart, ScanRequest, ZoneAnswers, ZoneGrain};
-use scandal::plan::{AggRequest, FieldId, IoCx, LazyLayout, LazyNode, Plan};
+use scandal::plan::{
+    AggRequest, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, ValueBound,
+};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
@@ -87,24 +89,34 @@ impl LazyNode for IcebergTable {
         &self.dtype
     }
 
-    fn summarize(&self, request: &AggRequest) -> Option<Scalar> {
+    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
         // Even a LIMIT 1 scan checks for an empty root. Never reduce all
         // manifest entries to decide whether to start discovering files.
         if request.is_row_count() {
             return request.try_satisfy_from_zone_stats(None, self.live_rows?, None);
         }
-        self.files.summarize(request)
+        self.files.exact_summary(request)
+    }
+
+    fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
+        self.files.value_bound(request)
     }
 
     fn has_membership_index(&self, column: FieldId) -> bool {
         self.files.has_membership_index(column)
     }
 
-    fn zone_aggregates(&self, requests: &[AggRequest], grain: ZoneGrain) -> Option<ZoneAnswers> {
+    fn zone_aggregates(
+        &self,
+        requests: &[MetadataRequest],
+        grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
+        MetadataRequest::shared_physical_field(requests, self.dtype())?;
         match grain {
             ZoneGrain::Reorderable => ZoneAnswers::concat(
                 self.data_files
                     .iter()
+                    .filter(|file| file.row_count() != 0)
                     .map(|file| file.manifest_zone(requests))
                     .collect::<Option<Vec<_>>>()?,
             )

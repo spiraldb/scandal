@@ -5,7 +5,8 @@ use rustc_hash::FxHashMap;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::format::ZoneAnswers;
 use scandal::plan::{
-    AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, ValueBound, ZoneBounds,
+    AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, MetadataRequest, ValueBound,
+    ZoneBounds,
 };
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -48,12 +49,8 @@ impl ManifestBounds {
         })
     }
 
-    /// Answers `request` from the manifest. With `has_deletes` only [`ValueBound`] is answered:
-    /// the manifest describes the rows before deletion, so its counts and extrema are not exact.
-    pub(super) fn summarize(&self, request: &AggRequest, has_deletes: bool) -> Option<Scalar> {
-        if let Some(opts) = request.func.as_opt::<ValueBound>() {
-            return self.value_bound(request, opts.upper);
-        }
+    /// The manifest describes rows before deletion. Counts and extrema require intact rows.
+    pub(super) fn exact_summary(&self, request: &AggRequest, has_deletes: bool) -> Option<Scalar> {
         if has_deletes {
             return None;
         }
@@ -68,18 +65,23 @@ impl ManifestBounds {
         request.try_satisfy_from_zone_stats(Some(stats), self.row_count, Some(dtype))
     }
 
-    /// A bound on `request`'s column from the manifest's (possibly truncated) min or max.
     /// The answers to `requests` as one zone covering the file, null where the manifest cannot
     /// answer; `None` when a request has no result type.
-    pub(super) fn zone(&self, requests: &[AggRequest], has_deletes: bool) -> Option<ZoneAnswers> {
+    pub(super) fn zone(
+        &self,
+        requests: &[MetadataRequest],
+        has_deletes: bool,
+    ) -> Option<ZoneAnswers> {
         let columns = requests
             .iter()
             .map(|request| {
                 let dtype = request.return_dtype()?.as_nullable();
-                let scalar = self
-                    .summarize(request, has_deletes)
-                    .and_then(|answer| answer.cast(&dtype).ok())
-                    .unwrap_or_else(|| Scalar::null(dtype));
+                let scalar = match request {
+                    MetadataRequest::Exact(req) => self.exact_summary(req, has_deletes),
+                    MetadataRequest::Bound(req) => self.value_bound(req),
+                }
+                .and_then(|answer| answer.cast(&dtype).ok())
+                .unwrap_or_else(|| Scalar::null(dtype));
                 Some(ConstantArray::new(scalar, 1).into_array())
             })
             .collect::<Option<Vec<_>>>()?;
@@ -90,14 +92,9 @@ impl ManifestBounds {
         })
     }
 
-    fn value_bound(&self, request: &AggRequest, upper: bool) -> Option<Scalar> {
-        let (stats, dtype) = self.column(request)?;
-        let return_dtype = dtype.as_nullable();
-        if stats.null_count == Some(self.row_count) {
-            return Some(Scalar::null(return_dtype));
-        }
-        let bound = if upper { &stats.max } else { &stats.min };
-        bound.as_ref()?.cast(&return_dtype).ok()
+    pub(super) fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
+        let field = self.column_index(&request.input)?;
+        request.from_zone_stats(self.columns.get(&field)?, self.row_count)
     }
 
     /// The statistics and table type of `request`'s column, when it aggregates a plain

@@ -9,7 +9,7 @@ impl Worker {
         &mut self,
         subtree: &mut PendingSubtree,
         index: &IndexScope,
-        progress: Option<EvidenceProgress>,
+        progress: Option<PruningEvidence>,
     ) -> VortexResult<bool> {
         let IndexScope {
             source: evidence,
@@ -29,7 +29,7 @@ impl Worker {
             };
             let decision = progress.finish(bounds, rows, &mut subtree.conjunct_satisfaction);
             self.record_evidence(&decision, self.planner.request.blueprint().is_aggregate());
-            if decision.rows.is_empty() {
+            if decision.candidate_rows.is_empty() {
                 self.shared
                     .output
                     .mark_pruned(subtree.subtree_context.row_placement.delivery());
@@ -54,7 +54,7 @@ impl Worker {
                 }
                 subtree.restrict(reduction.residual);
             } else {
-                subtree.restrict(decision.rows);
+                subtree.restrict(decision.candidate_rows);
             }
         }
         if let Some(gens) = generations
@@ -70,7 +70,7 @@ impl Worker {
         if let Some(order) = self.priority_order.as_ref() {
             subtree
                 .subtree_context
-                .offer_order(order, evidence, bounds, total_rows);
+                .offer_zone_ranking(order, evidence, bounds, total_rows);
         }
         Ok(true)
     }

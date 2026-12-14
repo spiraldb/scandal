@@ -1557,7 +1557,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     assert_eq!(
         lazy_drv.object_gets(lazy_oid),
         gets_before_cnt,
-        "DuckDbLazyRowGroup::summarize(COUNT(*)) must issue 0 metadata/data GETs!"
+        "DuckDbLazyRowGroup::exact_summary(COUNT(*)) must issue 0 metadata/data GETs!"
     );
 
     // 2b. Narrow 1-column scan (`SELECT id WHERE id < 500`) expands `DuckDbLazyRowGroup`s ONLY for
@@ -1708,7 +1708,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     assert_eq!(
         tbl_drv.object_gets(tbl_oid),
         0,
-        "DuckDbLazyTable::summarize(COUNT(*)) must issue 0 S3 GETs!"
+        "DuckDbLazyTable::exact_summary(COUNT(*)) must issue 0 S3 GETs!"
     );
 
     // Regression #640.1: `MIN(id)` + `MAX(id)` forces `DuckDbLazyTable::expand` (0 data-block GETs)

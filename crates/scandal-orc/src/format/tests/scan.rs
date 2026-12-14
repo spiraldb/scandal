@@ -7,8 +7,8 @@ use scandal::compile::Blueprint;
 use scandal::format::{Directory, ScanNeeds, ScanSpec, ZoneGrain};
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, NumericalAggregateOpts,
-    bound, col, dynamic,
+    AggregateFnVTableExt, ColMask, CompareOperator, FieldId, MetadataRequest,
+    NumericalAggregateOpts, bound, col, dynamic,
 };
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -110,7 +110,7 @@ fn expanded_zones_cover_retained_strides_in_both_open_modes() -> VortexResult<()
     let fixture = Fixture::new(columns(Nulls::Half))?;
     let file = fixture.open()?;
     let dtype = file.dtype();
-    let minimum = AggRequest::top_field(
+    let minimum = MetadataRequest::top_field(
         dtype,
         FieldId(0),
         Min.bind(NumericalAggregateOpts::default()),
