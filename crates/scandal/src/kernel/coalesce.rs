@@ -1,8 +1,9 @@
-//! Physical read coalescing configuration (`CoalesceConfig`).
+//! Bidirectional positional read grouping and coalescing configuration.
 
 use std::ops::Range;
 
 use smallvec::SmallVec;
+use vortex_buffer::Alignment;
 
 /// Does the union of required members cover every optional byte?
 /// A hint that bridges a gap between two required ranges still adds risk.
@@ -97,9 +98,218 @@ impl CoalesceConfig {
     }
 }
 
+/// One positional range. The scheduler owns placement and eligibility.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Member {
+    pub offset: u64,
+    pub len: u32,
+    pub alignment: Alignment,
+}
+
+impl Member {
+    fn end(self) -> u64 {
+        self.offset.saturating_add(u64::from(self.len))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    start: u64,
+    end: u64,
+    alignment: Alignment,
+    useful: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Right,
+    Left,
+}
+
+impl CoalesceConfig {
+    /// Visit ascending starts >= seed.offset, then descending starts < seed.offset.
+    /// Emit only accepted neighbors in encounter order. The caller owns the seed.
+    pub(crate) fn group<R, L>(
+        self,
+        seed: Member,
+        right: impl FnOnce() -> R,
+        left: impl FnOnce() -> L,
+        eligible: impl FnMut(u64, u32) -> Option<Alignment>,
+        emit: impl FnMut(Member),
+    ) -> Member
+    where
+        R: Iterator<Item = (u64, u32)>,
+        L: Iterator<Item = (u64, u32)>,
+    {
+        let committed = Span {
+            start: seed.offset,
+            end: seed.end(),
+            alignment: seed.alignment,
+            useful: seed.end().saturating_sub(seed.offset),
+        };
+        let mut sweep = Sweep {
+            config: self,
+            committed,
+            pending: Vec::new(),
+            eligible,
+            emit,
+        };
+        // Delay index seeks until we know the seed has room for neighbors.
+        if u64::from(seed.len) < self.max_span_bytes {
+            sweep.grow(Direction::Right, seed.end(), right());
+            sweep.grow(Direction::Left, seed.offset, left());
+        }
+        let committed = sweep.committed;
+        Member {
+            offset: committed.start,
+            len: u32::try_from(committed.end - committed.start).unwrap_or(u32::MAX),
+            alignment: committed.alignment,
+        }
+    }
+}
+
+struct Sweep<F, E> {
+    config: CoalesceConfig,
+    committed: Span,
+    pending: Vec<Member>,
+    eligible: F,
+    emit: E,
+}
+
+impl<F, E> Sweep<F, E>
+where
+    F: FnMut(u64, u32) -> Option<Alignment>,
+    E: FnMut(Member),
+{
+    fn grow(
+        &mut self,
+        direction: Direction,
+        mut frontier: u64,
+        candidates: impl Iterator<Item = (u64, u32)>,
+    ) {
+        let mut tentative = self.committed;
+        for (offset, len) in candidates {
+            let end = offset.saturating_add(u64::from(len));
+            // Distance always uses the last accepted extent. Left ends are not
+            // ordered, but the original policy stops at the first eligible miss.
+            let gap = match direction {
+                Direction::Right => offset.saturating_sub(self.committed.end),
+                Direction::Left => self.committed.start.saturating_sub(end),
+            };
+            if matches!(direction, Direction::Right) && gap > self.config.max_gap_bytes {
+                break;
+            }
+            let Some(alignment) = (self.eligible)(offset, len) else {
+                continue;
+            };
+            if gap > self.config.max_gap_bytes {
+                break;
+            }
+
+            let max_alignment = tentative.alignment.max(alignment);
+            let step = 1u64 << (max_alignment.exponent() as u64).min(62);
+            let start = tentative.start.min(offset) & !(step - 1);
+            let stop = tentative.end.max(end);
+            let span = stop.saturating_sub(start);
+            if span > self.config.max_span_bytes || span > u64::from(u32::MAX) {
+                // A later, shorter or less aligned range may still fit.
+                continue;
+            }
+
+            // The reverse sweep retains the historical conservative estimate.
+            // A long earlier interval receives no credit for filling holes above
+            // the frontier. Alignment padding never counts as useful bytes.
+            let extra = match direction {
+                Direction::Right => end.saturating_sub(offset.max(frontier)),
+                Direction::Left => end.min(frontier).saturating_sub(offset),
+            };
+            frontier = match direction {
+                Direction::Right => frontier.max(end),
+                Direction::Left => frontier.min(offset),
+            };
+            tentative = Span {
+                start,
+                end: stop,
+                alignment: max_alignment,
+                useful: tentative.useful.saturating_add(extra),
+            };
+            let member = Member {
+                offset,
+                len,
+                alignment,
+            };
+            if gap <= self.config.unconditional_gap_bytes
+                || span <= tentative.useful.saturating_mul(2)
+            {
+                self.committed = tentative;
+                if !self.pending.is_empty() {
+                    for skipped in self.pending.drain(..) {
+                        (self.emit)(skipped);
+                    }
+                }
+                (self.emit)(member);
+            } else {
+                self.pending.push(member);
+            }
+        }
+        // No speculative identities or projected coverage cross the seed.
+        self.pending.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::covered_by_demand;
+    use super::{Alignment, CoalesceConfig, Direction, Member, Span, Sweep, covered_by_demand};
+
+    #[test]
+    fn frontier_matches_union_forward_and_never_overcredits_in_reverse() {
+        // Force admission so gaps are independent of the density estimate.
+        // Exhaust all short pairs, including nested spans and duplicate starts.
+        let mut undercounts = 0;
+        for direction in [Direction::Right, Direction::Left] {
+            for a in 0..=8_u64 {
+                for b in a..=8 {
+                    for len_a in 1..=12_u32 {
+                        for len_b in 1..=12_u32 {
+                            let (frontier, ranges) = match direction {
+                                Direction::Right => (10, [(9 + a, len_a), (9 + b, len_b)]),
+                                Direction::Left => (9, [(8 - a, len_a), (8 - b, len_b)]),
+                            };
+                            let mut sweep = Sweep {
+                                config: CoalesceConfig::new(32, 32),
+                                committed: Span {
+                                    start: 9,
+                                    end: 10,
+                                    useful: 1,
+                                    alignment: Alignment::new(1),
+                                },
+                                pending: Vec::new(),
+                                eligible: |_, _| Some(Alignment::new(4)),
+                                emit: |_: Member| {},
+                            };
+                            sweep.grow(direction, frontier, ranges.into_iter());
+                            let union = (0..32)
+                                .filter(|&i| {
+                                    i == 9
+                                        || ranges.iter().any(|&(start, len)| {
+                                            (start..start + u64::from(len)).contains(&i)
+                                        })
+                                })
+                                .count() as u64;
+                            match direction {
+                                Direction::Right => assert_eq!(sweep.committed.useful, union),
+                                Direction::Left => {
+                                    assert!(sweep.committed.useful <= union);
+                                    undercounts += usize::from(sweep.committed.useful < union);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(undercounts > 0);
+    }
 
     #[test]
     fn mixed_membership_matches_individual_bytes() {
