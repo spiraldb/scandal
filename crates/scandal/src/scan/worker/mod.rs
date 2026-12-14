@@ -797,6 +797,7 @@ impl ScanWorker {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let callbacks = CallbackPanicGuard::enter();
             let result = drive(self);
+            self.registration.finish_publication();
             // Offloaded work owns a completion obligation. Only a claimed
             // batch is still ours until the last deferred callback returns.
             if matches!(self.obligation, Obligation::Input) {
@@ -2032,7 +2033,7 @@ impl ScanWorker {
             ComputeTask::Summary(task)
                 if self.has_stale_dynamic_satisfaction(&task.subtree.satisfaction_by_slot) =>
             {
-                self.registration.frontier.publish(task.subtree, None);
+                self.registration.publish(task.subtree, None);
                 return Ok(None);
             }
             ComputeTask::Metadata(task)

@@ -231,7 +231,7 @@ impl ScanWorker {
                 next = gap.end;
                 self.registration.output.mark_pruned(gap);
             }
-            self.registration.frontier.advance_prefix(run, next);
+            self.registration.advance_prefix(run, next);
         }
         // Exact empty seams retire the ordinal. An estimate of zero
         // remains discoverable, including below a known nonempty seam.
@@ -277,7 +277,7 @@ impl ScanWorker {
         if subtree.needs_expansion_permit()
             && self.registration.frontier.max_expansion_permits_per_scan() != usize::MAX
         {
-            self.registration.frontier.publish(subtree, None);
+            self.registration.publish(subtree, None);
         } else {
             self.advance_subtree(subtree, discovery_guard, purpose.lookahead())?;
         }

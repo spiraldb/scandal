@@ -12,7 +12,7 @@
 //!   returning so no parked scan can wait on an unclaimed read.
 //! - If all reads are already in flight on other DuckDB tasks, the scan returns `BLOCKED` without
 //!   tasks (parking the DuckDB task while holding zero threads) and reschedules it via a copy of
-//!   the task's `InterruptState` when the worker's [`Waiter`](scandal::sync::Waiter) fires.
+//!   the task's `InterruptState` when its worker is ready or it is selected to drive reads.
 //! - In DuckDB's synchronous mode (no interrupt state), the calling thread drains formable reads
 //!   and waits on a condvar latch until woken.
 
@@ -40,6 +40,7 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 use scandal::host::{IssuedReads, ReadCompletion};
 use scandal::io::ByteRead;
+use scandal::io::DispatchRegistration;
 use scandal::io::IoScheduler;
 use scandal::io::ObjectSpec;
 use scandal::io::PhysicalRead;
@@ -48,7 +49,7 @@ use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::operator::scan::InlineExecutor;
 use scandal::operator::scan::ScanWorker;
 use scandal::operator::scan::ScanWorkerProgress;
-use scandal::sync::{WaitRegistration, Waiter};
+use scandal::sync::WaitRegistration;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::buffer::BufferHandle;
@@ -252,10 +253,6 @@ impl Latch {
         *self.is_set.lock() = false;
     }
 
-    fn is_set(&self) -> bool {
-        *self.is_set.lock()
-    }
-
     fn wait(&self) {
         let mut is_set = self.is_set.lock();
         while !*is_set {
@@ -269,24 +266,24 @@ impl Latch {
 #[derive(Default)]
 pub struct WorkerWaitState {
     // A parked DuckDB task outlives step_worker. The next drive or task
-    // cancellation retires all three sources together.
-    parked: [Option<WaitRegistration>; 3],
+    // cancellation retires both subscriptions together.
+    parked: Option<(WaitRegistration, DispatchRegistration)>,
     park_waker: Option<Arc<ParkWaker>>,
     latch: Option<(Arc<Latch>, Waker)>,
 }
 
 impl Drop for WorkerWaitState {
     fn drop(&mut self) {
-        self.withdraw();
+        drop(self.withdraw());
     }
 }
 
 impl WorkerWaitState {
-    fn withdraw(&mut self) {
+    fn withdraw(&mut self) -> Option<DispatchRegistration> {
         if let Some(waker) = &self.park_waker {
             waker.withdraw();
         }
-        self.parked = Default::default();
+        self.parked.take().map(|(_, dispatch)| dispatch)
     }
 
     fn park_waker(&mut self) -> (&Arc<ParkWaker>, Waker) {
@@ -435,7 +432,19 @@ impl DuckDbIo {
         wait_state: &mut WorkerWaitState,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
-        wait_state.withdraw();
+        let resumed = wait_state.withdraw();
+        // Selection can race the worker wake. Honor the global dispatch
+        // before the worker can return output, retire or park again.
+        if let Some(dispatch) = resumed {
+            let max = if self.has_remote_objects() {
+                MAX_READ_TASKS
+            } else {
+                1
+            };
+            if let DrainOutcome::Blocked(reads) = self.serve(dispatch.resume(max)) {
+                return reads;
+            }
+        }
         loop {
             match worker.drive(exec_ctx, &mut InlineExecutor) {
                 Ok(ScanWorkerProgress::Compute(_)) => unreachable!("drive executes inline"),
@@ -460,20 +469,15 @@ impl DuckDbIo {
                     let ScanWorkerProgress::Blocked(waiter) = progress else {
                         continue;
                     };
-                    let (progress_waiter, budget_waiter) = Self::driver_waiters(&self.0.scheduler);
-                    let subscribe = |waker: &Waker| {
-                        let worker = waiter.register_scoped(waker.clone())?;
-                        let io = progress_waiter.register_scoped(waker.clone())?;
-                        let memory = match &budget_waiter {
-                            Some(source) => Some(source.register_scoped(waker.clone())?),
-                            None => None,
-                        };
-                        Some([Some(worker), Some(io), memory])
-                    };
+                    // Register before checking globally. Even a format
+                    // session with no worker of its own must be serviced.
                     match waiting {
                         Waiting::Park(task) => {
                             let (park_waker, waker) = wait_state.park_waker();
-                            let Some(registrations) = subscribe(&waker) else {
+                            let Some(worker_wait) = waiter.register_scoped(waker.clone()) else {
+                                continue;
+                            };
+                            let Some(dispatch) = self.0.scheduler.register_dispatch(waker) else {
                                 continue;
                             };
                             if !self.0.has_remote_objects.load(Ordering::Relaxed) {
@@ -484,14 +488,21 @@ impl DuckDbIo {
                                 return reads;
                             }
                             if park_waker.park(task) {
-                                wait_state.parked = registrations;
+                                wait_state.parked = Some((worker_wait, dispatch));
                                 NATIVE_IO_STATS.parked.fetch_add(1, Ordering::Relaxed);
                                 return Polled::Blocked(IoWait::Parked);
                             }
                         }
                         Waiting::Block => {
                             let (latch, waker) = wait_state.latch();
-                            let Some(_registrations) = subscribe(waker) else {
+                            // This thread may occupy the last executor slot.
+                            // It must be able to drain independently of a
+                            // selected task waiting to be scheduled.
+                            let driver = self.0.scheduler.driver_waiter();
+                            let Some(_worker) = waiter.register_scoped(waker.clone()) else {
+                                continue;
+                            };
+                            let Some(_driver) = driver.register_scoped(waker.clone()) else {
                                 continue;
                             };
                             if !self.0.has_remote_objects.load(Ordering::Relaxed) {
@@ -504,28 +515,12 @@ impl DuckDbIo {
                             NATIVE_IO_STATS
                                 .blocked_waits
                                 .fetch_add(1, Ordering::Relaxed);
-                            while !latch.is_set() {
-                                if !self.perform_next_inline() {
-                                    latch.wait();
-                                }
-                            }
+                            latch.wait();
                         }
                     }
                 }
             }
         }
-    }
-
-    // Capture both epochs before sampling demand. New demand wakes the
-    // driver. A refund alone can only unblock existing demand, including
-    // a provisional dispatch that another worker might return to the queue.
-    fn driver_waiters(scheduler: &IoScheduler) -> (Waiter, Option<Waiter>) {
-        let progress = scheduler.driver_waiter();
-        let memory = scheduler
-            .budget()
-            .map(|budget| budget.waiter())
-            .filter(|_| scheduler.needs_driver());
-        (progress, memory)
     }
 
     /// Drains formable reads belonging to `session_id`.
@@ -538,6 +533,10 @@ impl DuckDbIo {
             .0
             .scheduler
             .issue_owned_reads(Some(session_id), MAX_READ_TASKS);
+        self.serve(reads)
+    }
+
+    fn serve<T>(&self, reads: IssuedReads<Arc<IoScheduler>>) -> DrainOutcome<T> {
         if reads.len() == 0 {
             return DrainOutcome::Empty;
         }
@@ -762,7 +761,6 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use super::DuckDbIo;
     use scandal::budget::SegmentBudget;
     use scandal::io::{
         ByteRead, FetchPriority, IoIntent, IoLimits, IoScheduler, ObjectSpec, ReadTarget,
@@ -804,8 +802,7 @@ mod tests {
         let scope = scheduler.scope();
         let mut session = scope.session();
         let held = budget.try_force_acquire(64).unwrap();
-        let (driver, memory) = DuckDbIo::driver_waiters(&scheduler);
-        assert!(memory.is_none());
+        let driver = scheduler.driver_waiter();
         let _ = session.submit(
             ReadTarget::new(object, ByteRead::range(0, 64)),
             IoIntent::Fetch(FetchPriority::Normal),
@@ -813,16 +810,40 @@ mod tests {
         scope.flush(&mut session);
         assert!(driver.has_advanced());
         assert!(scheduler.issue_reads(None, 1).next().is_none());
-        let (_, memory) = DuckDbIo::driver_waiters(&scheduler);
-        let memory = memory.expect("pending read needs memory");
         let task = CountingTask(Arc::default());
         let mut state = WorkerWaitState::default();
         let (park, waker) = state.park_waker();
-        let _registration = memory.register_scoped(waker).expect("stable budget");
+        let registration = scheduler.register_dispatch(waker).expect("stable dispatch");
         assert!(park.park(&task));
         drop(held);
         assert_eq!(task.0.load(Ordering::Acquire), 1);
-        assert!(scheduler.issue_reads(None, 1).next().is_some());
+        assert!(registration.resume(1).next().is_some());
+    }
+
+    #[test]
+    fn worker_wake_does_not_consume_a_racing_dispatch() {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+        let worker = WaitQueue::new();
+        let mut state = WorkerWaitState::default();
+        let task = CountingTask(Arc::default());
+        let (park, waker) = state.park_waker();
+        let worker_wait = worker.waiter().register_scoped(waker.clone()).unwrap();
+        let dispatch = scheduler.register_dispatch(waker).unwrap();
+        assert!(park.park(&task));
+        state.parked = Some((worker_wait, dispatch));
+
+        worker.notify_all();
+        let object = scheduler.register(ObjectSpec::nvme("other-session", Some(64)));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let _ = session.submit(
+            ReadTarget::new(object, ByteRead::range(0, 64)),
+            IoIntent::Fetch(FetchPriority::Normal),
+        );
+        scope.flush(&mut session);
+        assert_eq!(task.0.load(Ordering::Acquire), 1);
+        assert_eq!(state.withdraw().unwrap().resume(1).len(), 1);
+        assert!(state.withdraw().is_none());
     }
 
     #[test]
@@ -838,7 +859,9 @@ mod tests {
         let (park, waker) = state.park_waker();
         let registration = queue.waiter().register_scoped(waker).unwrap();
         assert!(park.park(&task));
-        state.parked[0] = Some(registration);
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
+        let dispatch = scheduler.register_dispatch(Waker::noop().clone()).unwrap();
+        state.parked = Some((registration, dispatch));
         thread::scope(|threads| {
             threads.spawn(|| queue.notify_all());
             gate.0.wait();

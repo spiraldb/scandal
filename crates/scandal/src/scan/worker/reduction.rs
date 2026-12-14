@@ -81,7 +81,7 @@ impl ScanWorker {
                 guard: _guard,
                 ..
             } => {
-                self.registration.frontier.publish(subtree, None);
+                self.registration.publish(subtree, None);
                 Ok(())
             }
             MetadataScope::Fields {
@@ -156,7 +156,7 @@ impl ScanWorker {
                 if let Some(rows) = residual {
                     subtree.restrict(rows, physical_rows);
                 }
-                self.registration.frontier.publish(subtree, None);
+                self.registration.publish(subtree, None);
                 Ok(())
             }
             MetadataScope::Fields {

@@ -60,6 +60,10 @@ pub(super) struct PrefixQueue {
 }
 
 impl PrefixQueue {
+    pub(super) fn has_head(&self) -> bool {
+        !self.heads.is_empty()
+    }
+
     fn push(&mut self, delivery_row_start: u64, work: PrefixWork) {
         self.heads.push(Head {
             delivery_row_start,
@@ -162,19 +166,21 @@ impl Frontier {
 
     /// Derive the next head from the validated current end and any proven
     /// sparse gap. No speculative lookup can strand an unclaimed suffix.
-    pub(crate) fn advance_prefix(&self, run: &Arc<PartitionRun>, delivery_row_start: u64) {
+    pub(crate) fn advance_prefix(&self, run: &Arc<PartitionRun>, delivery_row_start: u64) -> bool {
         let (next, end) = run.cursor.snapshot();
         if next == end {
-            return;
+            return false;
         }
         let mut state = self.state.lock();
-        if !state.closed {
-            state
-                .prefix
-                .push(delivery_row_start, PrefixWork::Run(Arc::clone(run), next));
-            drop(state);
-            let _ = self.waiters.notify_one();
+        if state.closed {
+            return false;
         }
+        state
+            .prefix
+            .push(delivery_row_start, PrefixWork::Run(Arc::clone(run), next));
+        drop(state);
+        let _ = self.waiters.notify_one();
+        true
     }
 }
 

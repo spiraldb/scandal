@@ -235,7 +235,13 @@ Resident describes where evidence lives. A cached proof can be returned immediat
 
 Projection jobs traverse the selected fields, resolve available list mappings and describe physical inputs. The issuer registers the resulting reads and async leaves. A scan can register a direct leaf immediately when `LeafNode::has_fixed_inputs` guarantees constant-time declarations for every nonempty selection. Leave this capability disabled for row-dependent page or segment planning. Probes carry the selected rows and dependency descriptions out of their existing compute jobs.
 
-Scan counts a task against its dispatch window until the issuing worker accepts the result. Return completed work promptly, including when the next step is blocked. A driver that parks under a hard memory limit must observe both `IoScheduler::driver_waiter()` and `SegmentBudget::waiter()` before attempting dispatch. Releasing consumer credit can change an admission decision without publishing a new read.
+Scan counts a task against its dispatch window until the issuing worker accepts the result. Return completed work promptly, including when the next step is blocked.
+
+The scheduler owns the memory wake for reads. When an offer must wait for funding, it restores the work and subscribes to the budget epoch captured before pricing. A concurrent refund makes registration fail and signals the drivers immediately. Releasing unrelated credit does not wake every parked worker.
+
+* An independent pump or a thread that may occupy the last executor slot captures `IoScheduler::driver_waiter()` before draining. This includes notifications when provisional work becomes idle. Keep observing the operator's own waiter for its dependencies.
+* Cooperating tasks such as DuckDB's asynchronous workers register their worker waiter and `IoScheduler::register_dispatch` before the final global drain. Retry on failed registration. Keep both registrations while parked. On reentry call `DispatchRegistration::resume` and serve its reads before returning output, even when a worker notification also fired. A cancelled selection passes the dispatch opportunity to a peer. The host must run or drop selected tasks.
+* A worker publishing a subtree signals one peer immediately. At the end of its turn its registration checks for unclaimed work in the frontier. This covers a retiring peer without broadcasting every completed discovery. Run publication, handoff, admission gates and exhaustion still have their own notifications.
 
 **Scan**
 

@@ -329,9 +329,10 @@ impl IoScheduler {
             }
         }
         // An offer may have missed a release while it was outside the directory.
-        rejected.driver_changed |= restored
-            || (retry_capacity_after_drain && self.in_flight_reads() == 0)
-            || (waiting_for_memory && memory.is_some_and(|w| w.has_advanced()));
+        let refund_raced =
+            waiting_for_memory && memory.is_some_and(|w| !self.drivers.arm_refund(&w));
+        rejected.driver_changed |=
+            restored || refund_raced || (retry_capacity_after_drain && self.in_flight_reads() == 0);
         // Wake once after closing all losing interests. A synchronous retry
         // cannot extend the turn that rejected its predecessor.
         rejected.notify(Some(self));
