@@ -12,7 +12,7 @@ use vortex_error::VortexResult;
 use crate::format::{ExpansionRequest, ScanHints, ScanRequirements};
 use crate::io::{IoLimits, IoScheduler};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{Emit, FieldId, IoCx, LazyLayout, LazyNode, Plan};
+use crate::plan::{Emit, FieldId, IoCx, LazyNode, Plan};
 
 use super::{Scan, ScanOrder, ScanWorkerProgress};
 
@@ -28,10 +28,6 @@ struct PrunedFile {
 }
 
 impl LazyNode for PrunedFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         self.rows
     }

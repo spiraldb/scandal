@@ -22,7 +22,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use scandal::format::{Directory, ExpansionRequest};
-use scandal::plan::{AggRequest, IoCx, LazyLayout, LazyNode, Plan};
+use scandal::plan::{AggRequest, IoCx, LazyNode, Plan};
 use scandal_datafusion::{
     ScandalFormat, ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig,
     ScandalTableProvider, register_scandal_rules,
@@ -110,10 +110,6 @@ const EXPECTED: (i64, i64) = (500, (1500 + 1999) * 500 / 2);
 struct EstimatedTable(Arc<Plan>, DType);
 
 impl LazyNode for EstimatedTable {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn exact_summary(&self, request: &AggRequest) -> Option<vortex_array::scalar::Scalar> {
         self.0.exact_summary(request)
     }

@@ -14,7 +14,7 @@ use crate::format::{ExpandedFile, ExpansionRequest, OrderedScanRequirement, Scan
 use crate::io::{IoLimits, IoScheduler};
 use crate::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use crate::plan::{
-    ConstantLeaf, Emit, FieldId, IoCx, LazyLayout, LazyNode, Plan, RowRestriction, RowSet,
+    ConstantLeaf, Emit, ExpansionScope, FieldId, IoCx, LazyNode, Plan, RowRestriction, RowSet,
 };
 use crate::split::ResolvedDeleteSource;
 
@@ -22,8 +22,8 @@ use crate::split::ResolvedDeleteSource;
 struct OpenedChunk(Piece);
 
 impl LazyNode for OpenedChunk {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::InFile
+    fn expansion_scope(&self) -> ExpansionScope {
+        ExpansionScope::Inherited
     }
     fn estimated_physical_rows(&self) -> u64 {
         self.0.rows

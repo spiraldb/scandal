@@ -57,8 +57,8 @@ use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, ScanWorkerProgres
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
     AggregateFnVTable, AggregateFnVTableExt, BoundExpression, DecodeCx, FieldId, FieldMask,
-    FieldMaskOps, FieldSource, IoCx, LazyLayout, LazyNode, LeafNode, NumericalAggregateOpts, Plan,
-    ReadBuffers, RowSet, ZoneBounds, ZoneSelection, ZoneSource, bound,
+    FieldMaskOps, FieldSource, IoCx, LazyNode, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers,
+    RowSet, ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
 
 // ============================================================================
@@ -333,10 +333,6 @@ struct SummarizableLazyNode {
 }
 
 impl LazyNode for SummarizableLazyNode {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         self.row_count
     }

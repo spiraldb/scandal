@@ -211,7 +211,7 @@ impl ReadyCompute {
 }
 
 pub(super) struct ComputeOutput {
-    pub(super) file_permit: Option<Arc<super::frontier::FilePermit>>,
+    pub(super) expansion_permit: Option<Arc<super::frontier::ExpansionPermit>>,
     pub(crate) outcome: Box<ComputeOutcome>,
 }
 

@@ -842,7 +842,7 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
         Arc::clone(&store.scheduler),
         ScanOrder::Unordered,
     )?
-    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+    .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
     .with_row_limit(1)
     .start();
     let mut worker = scan.worker();
@@ -856,7 +856,7 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
     }
     assert_eq!(rows, 1);
     assert!(store.gets(first) > 0);
-    assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
+    assert_eq!(scan.resource_snapshot().peak_expansion_permits, 1);
     Ok(())
 }
 

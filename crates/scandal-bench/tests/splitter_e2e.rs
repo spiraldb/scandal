@@ -36,8 +36,8 @@ use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggregateFnRef, BoundExpression, ColMask, CompareOperator, DeleteSource, FieldId, FloatOrder,
-    IoCx, LazyLayout, LazyNode, Plan, ScalarCompareMode, ZoneBounds, ZoneSource, and, col,
+    AggregateFnRef, BoundExpression, ColMask, CompareOperator, DeleteSource, ExpansionScope,
+    FieldId, FloatOrder, IoCx, LazyNode, Plan, ScalarCompareMode, ZoneBounds, ZoneSource, and, col,
     compare_with_mode, gt_eq, lit, lt, or,
 };
 use scandal::split::{ExpansionDepth, Split, SplitterProgress, SplitterState};
@@ -831,8 +831,8 @@ struct CountingManifestNode {
 }
 
 impl LazyNode for CountingManifestNode {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Directory
+    fn expansion_scope(&self) -> ExpansionScope {
+        ExpansionScope::Container
     }
 
     fn has_exact_physical_rows(&self) -> bool {
@@ -1107,10 +1107,6 @@ struct TwoRttLazyNode {
 }
 
 impl LazyNode for TwoRttLazyNode {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn has_exact_physical_rows(&self) -> bool {
         true
     }

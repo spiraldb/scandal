@@ -85,7 +85,7 @@ fn drain(scan: &Scan, mut worker: ScanWorker, retire_at: Option<usize>) -> Vorte
             ScanWorkerProgress::Done => {
                 drop(worker);
                 assert!(scan.is_drained()?);
-                assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+                assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
                 assert_eq!(scan.resource_snapshot().scheduler.in_flight_bytes, 0);
                 return Ok(actual);
             }
@@ -118,7 +118,7 @@ fn ordered_handoff(mode: ScanOrder, limit: Option<usize>, replace_peer: bool) ->
     let input = Plan::from_partitions(children[0].dtype().clone(), children);
     let builder =
         Scan::builder_with_scheduler(input.clone(), request(&input), scheduler.clone(), mode)?
-            .with_options(ScanOptions::new().with_target_pending_opens_per_worker(1));
+            .with_options(ScanOptions::new().with_target_pending_expansions_per_worker(1));
     let scan = match limit {
         Some(n) => builder.with_row_limit(n as u64),
         None => builder,
@@ -257,8 +257,8 @@ fn ancestor_seam_survives_wrapped_estimated_zero_until_file_open() -> VortexResu
 #[derive(Debug)]
 struct Chunk(Arc<Plan>);
 impl LazyNode for Chunk {
-    fn layout(&self) -> crate::plan::LazyLayout<'_> {
-        crate::plan::LazyLayout::InFile
+    fn expansion_scope(&self) -> crate::plan::ExpansionScope {
+        crate::plan::ExpansionScope::Inherited
     }
 
     fn estimated_physical_rows(&self) -> u64 {
@@ -292,7 +292,7 @@ fn check_four_rows(mode: ScanOrder, mut rows: Vec<i64>) {
 }
 
 #[test]
-fn nested_chunk_cannot_wait_for_its_own_file_permit() -> VortexResult<()> {
+fn nested_chunk_cannot_wait_for_its_own_expansion_permit() -> VortexResult<()> {
     for mode in [
         ScanOrder::RowOrdered,
         ScanOrder::Reverse,
@@ -314,16 +314,16 @@ fn nested_chunk_cannot_wait_for_its_own_file_permit() -> VortexResult<()> {
         })));
         let scan =
             Scan::builder_with_scheduler(input.clone(), request(&input), scheduler.clone(), mode)?
-                .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+                .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
                 .start();
         let mut worker = scan.worker();
         let ScanWorkerProgress::Blocked(wait) = worker.step()? else {
             panic!("expected pending nested discovery");
         };
-        assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+        assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
         resume_after(wait, || service_reads(&scan));
         check_four_rows(mode, drain(&scan, worker, None)?);
-        assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
+        assert_eq!(scan.resource_snapshot().peak_expansion_permits, 1);
     }
     Ok(())
 }
@@ -343,7 +343,7 @@ fn wrappers_compete_for_the_same_opening_capacity() -> VortexResult<()> {
         let input = Plan::from_partitions(children[0].dtype().clone(), children);
         let scan =
             Scan::builder_with_scheduler(input.clone(), request(&input), scheduler.clone(), mode)?
-                .with_options(ScanOptions::new().with_target_pending_opens_per_worker(2))
+                .with_options(ScanOptions::new().with_target_pending_expansions_per_worker(2))
                 .start();
         let mut worker = scan.worker();
         let mut reads = Vec::new();
@@ -363,7 +363,7 @@ fn wrappers_compete_for_the_same_opening_capacity() -> VortexResult<()> {
 }
 
 #[test]
-fn file_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
+fn expansion_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
     for mode in [
         ScanOrder::Unordered,
         ScanOrder::RowOrdered,
@@ -395,7 +395,7 @@ fn file_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
                 scheduler.clone(),
                 mode,
             )?
-            .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+            .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .start();
             let mut first = scan.worker();
             let mut peer = scan.worker();
@@ -406,7 +406,7 @@ fn file_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
             let mut reads = Vec::new();
             let count = scheduler.take_reads(8, &mut reads);
             assert_eq!(
-                (count, scan.resource_snapshot().active_file_permits),
+                (count, scan.resource_snapshot().active_expansion_permits),
                 (1, 1),
                 "{mode:?} wrapped={wrapped}"
             );
@@ -434,7 +434,7 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
                 mode,
             )?
             .with_options(
-                ScanOptions::new().with_target_pending_opens_per_worker(if handoff {
+                ScanOptions::new().with_target_pending_expansions_per_worker(if handoff {
                     1
                 } else {
                     4

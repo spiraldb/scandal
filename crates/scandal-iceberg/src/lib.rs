@@ -30,8 +30,7 @@ mod tests {
     use scandal::operator::scan::ScanRequest;
     use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
     use scandal::plan::{
-        DecodeCx, DeleteSource, FieldId, IoCx, LazyLayout, LazyNode, LeafNode, Plan, ReadBuffers,
-        RowSet, bound,
+        DecodeCx, DeleteSource, FieldId, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet, bound,
     };
 
     use super::{
@@ -208,10 +207,6 @@ mod tests {
         }
 
         impl LazyNode for RecordingLazyFile {
-            fn layout(&self) -> LazyLayout<'_> {
-                LazyLayout::Opaque
-            }
-
             fn estimated_physical_rows(&self) -> u64 {
                 self.rows
             }

@@ -66,10 +66,10 @@ impl PartitionSequence {
 
     /// Whether visiting this sequence can open files, including through nested runs.
     #[must_use]
-    pub fn may_open_files(&self) -> bool {
+    pub fn may_need_expansion_permit(&self) -> bool {
         match self {
-            Self::Stored(children) => children.may_open_files(),
-            Self::OnDemand(source) => source.may_open_files(),
+            Self::Stored(children) => children.may_need_expansion_permit(),
+            Self::OnDemand(source) => source.may_need_expansion_permit(),
         }
     }
 

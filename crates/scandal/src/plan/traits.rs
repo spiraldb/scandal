@@ -557,6 +557,7 @@ pub struct IoCx<'a> {
     scope: &'a IoScope,
     session: &'a mut IoSession,
     pub(super) task_inputs: Option<&'a Arc<TaskInputs>>,
+    pub(crate) file_metadata_sink: Option<&'a Arc<dyn crate::format::FileMetadataSink>>,
     late_mat_gate: crate::kernel::LateMatCostGate,
 }
 
@@ -568,7 +569,22 @@ impl<'a> IoCx<'a> {
             scope,
             session,
             task_inputs: scope.task_inputs.as_ref(),
+            file_metadata_sink: None,
             late_mat_gate: crate::kernel::LateMatCostGate::new(),
+        }
+    }
+
+    /// Lend the adapter its observer only for the current metadata operation.
+    pub(crate) fn for_metadata<'b>(
+        &'b mut self,
+        sink: Option<&'b Arc<dyn crate::format::FileMetadataSink>>,
+    ) -> IoCx<'b> {
+        IoCx {
+            scope: self.scope,
+            session: self.session,
+            task_inputs: self.task_inputs,
+            late_mat_gate: self.late_mat_gate,
+            file_metadata_sink: sink,
         }
     }
 
@@ -2053,69 +2069,29 @@ pub enum PruneDecision {
     CannotMatch,
 }
 
-/// Open a file's physical metadata independently of request planning.
-/// Only the host's metadata observer crosses this boundary. Filters, deletes
-/// and projections belong to the subsequent expansion, which may use a
-/// newer generation of the request.
-pub trait FileDiscovery: Send + Sync + fmt::Debug {
-    /// Return an opened node in the directory's row domain. It must not ask
-    /// for discovery again. The caller retains the file permit across this step.
-    fn open<'a>(
-        &'a self,
-        keep: Option<&'a dyn crate::format::FileMetadataSink>,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
+/// Request-independent metadata discovery. Loading must preserve the node's
+/// schema, physical row identity and expansion scope. The returned node may
+/// refine an estimate but must not offer another metadata load.
+pub trait MetadataSource: Send + Sync + fmt::Debug {
+    fn load<'a>(&'a self, io: &'a mut IoCx<'_>) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
 }
 
-/// Physical boundary exposed by a lazy operation. Describe only this node,
-/// without opening it or walking its descendants. File ownership is independent
-/// of the number, representation and depth of the partitions it reveals.
-#[derive(Debug, Clone, Copy)]
-pub enum LazyLayout<'a> {
-    /// A self-contained file or opaque operation. Its grant covers the
-    /// entire result, including refinements exposed by later expansion.
-    Opaque,
-    /// One file with a separate, request-independent metadata operation.
-    /// Opening the descriptor continues the same file.
-    Descriptor(&'a dyn FileDiscovery),
-    /// Expansion publishes independently admitted children. An adapter that
-    /// eagerly opens the files itself must instead declare an opaque operation.
-    Directory,
-    /// A directory already in memory in the same physical domain, with all
-    /// restrictions and deletes. Direct expansion without this shortcut is
-    /// opaque, as it may already have opened the files.
-    ResidentDirectory(&'a Arc<Plan>),
-    /// A refinement within a file. Inherits the file's lifetime.
-    InFile,
+/// Which descendants share capacity with a lazy operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExpansionScope {
+    /// Hold a permit through the last descendant. Conservative for eager work.
+    #[default]
+    Independent,
+    /// Refine an enclosing operation without acquiring another permit.
+    Inherited,
+    /// Publish independently admitted children and release provisional capacity.
+    /// Any permit inherited from an ancestor remains in force.
+    Container,
 }
 
-impl LazyLayout<'_> {
-    /// Only an unexpanded file can translate file-relative deletes.
-    pub(crate) fn validate_delete_target(self) -> VortexResult<()> {
-        if !matches!(self, Self::Opaque | Self::Descriptor(_)) {
-            vortex_bail!("file-relative deletes require an unexpanded file root");
-        }
-        Ok(())
-    }
-
-    pub(crate) fn needs_file_permit(self) -> bool {
-        !matches!(self, Self::InFile)
-    }
-
-    pub(crate) fn validate_opened(self) -> VortexResult<()> {
-        if !matches!(self, Self::Opaque) {
-            vortex_bail!("metadata discovery must return a self-contained file");
-        }
-        Ok(())
-    }
-
-    /// Wrappers adapt expansion. Raw metadata and directory shortcuts have
-    /// the wrong schema or coordinates until the wrapper adapts them too.
-    pub(crate) fn wrapped(self) -> Self {
-        match self {
-            Self::Descriptor(_) | Self::ResidentDirectory(_) => Self::Opaque,
-            other => other,
-        }
+impl ExpansionScope {
+    pub(crate) fn needs_expansion_permit(self) -> bool {
+        self != Self::Inherited
     }
 }
 
@@ -2128,8 +2104,28 @@ impl LazyLayout<'_> {
 /// [`Plan::zone_aggregates`]) rather than inspecting footers or manifests. [`Self::expand`]
 /// plans the node for one request's [`ExpansionRequest`], reading what metadata it needs.
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
-    /// The physical boundary of this operation, available before expansion.
-    fn layout(&self) -> LazyLayout<'_>;
+    /// Stable capacity boundary for the ordinary expansion path.
+    fn expansion_scope(&self) -> ExpansionScope {
+        ExpansionScope::Independent
+    }
+
+    /// Optional discovery before request-specific expansion. Loading may suspend.
+    fn metadata_source(&self) -> Option<&dyn MetadataSource> {
+        None
+    }
+
+    /// Already available children in this exact physical domain, including
+    /// schema and visibility. Publishing them releases only provisional capacity.
+    /// Wrappers must adapt the plan or decline this shortcut.
+    fn resident_plan(&self) -> Option<&Arc<Plan>> {
+        None
+    }
+
+    /// Whether this node can translate externally supplied root-relative deletes.
+    /// Capacity ownership alone gives no such guarantee.
+    fn accepts_root_deletes(&self) -> bool {
+        false
+    }
 
     /// Like [`FieldSource::preview_reads`], without expansion. Only return
     /// targets already bound to this scan's host and physical row domain.
@@ -2278,10 +2274,16 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
 /// synchronously and can return a [`LazyNode`] for subsequent I/O.
 /// A directory can expose its children before it knows their physical positions.
 pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
+    /// Opt in only for immutable descriptors reusable across independent
+    /// executions. Every produced partition must bind resources at execution.
+    fn is_reusable_metadata(&self) -> bool {
+        false
+    }
+
     /// Can materializing a child introduce a new file to open? The conservative
     /// default reserves discovery capacity before materialization. Formats
     /// exposing only chunks of an open file can split those chunks directly.
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         true
     }
 
@@ -2329,7 +2331,7 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
     /// allows its metadata to be opened before a runtime request is chosen.
     /// It must retain all schema, visibility and row-domain obligations of
     /// `materialize`. Wrappers that cannot do so leave this unavailable.
-    fn file_descriptor(&self, _ordinal: usize) -> Option<Arc<dyn LazyNode>> {
+    fn partition_descriptor(&self, _ordinal: usize) -> Option<Arc<dyn LazyNode>> {
         None
     }
 

@@ -9,10 +9,10 @@ use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_error::VortexResult;
 
 use super::{CountKept, int};
-use crate::format::{Directory, ExpansionRequest, FileFormat, ScanRequirements};
+use crate::format::{Directory, ExpansionRequest, FileFormat, FileMetadataSink, ScanRequirements};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{FieldId, IoCx, LazyLayout, LazyNode, Plan, RowSet, col, eq, lit};
+use crate::plan::{FieldId, IoCx, LazyNode, Plan, RowSet, col, eq, lit};
 use crate::split::ResolvedDeleteSource;
 
 #[derive(Debug)]
@@ -43,8 +43,8 @@ struct Footer {
 }
 
 impl LazyNode for Footer {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn is_reusable_metadata(&self) -> bool {
@@ -100,14 +100,14 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
         dtype: schema(["b", "a"]),
         expansions: AtomicUsize::new(0),
     });
-    let layout = Directory::resolving(table.clone())
+    let snapshot = Directory::resolving(table.clone())
         .with_unopened_rows(99)
         .unopened(
             ObjectSpec::nvme("f", None),
             Arc::new(Format(footer.clone())),
         )
         .into_snapshot()?;
-    let Plan::Lazy(node) = layout.root().as_ref() else {
+    let Plan::Lazy(node) = snapshot.root().as_ref() else {
         unreachable!("single file")
     };
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
@@ -115,15 +115,16 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
     let kept = Arc::new(CountKept::default());
-    let crate::plan::LazyLayout::Descriptor(descriptor) = node.layout() else {
+    let Some(descriptor) = node.metadata_source() else {
         panic!("deferred file")
     };
+    let sink: Arc<dyn FileMetadataSink> = kept.clone();
     let opened = descriptor
-        .open(Some(kept.as_ref()), &mut io)
+        .load(&mut io.for_metadata(Some(&sink)))
         .now_or_never()
         .expect("resident footer")?;
     assert_eq!(footer.expansions.load(Ordering::Relaxed), 0);
-    assert!(matches!(opened.layout(), crate::plan::LazyLayout::Opaque));
+    assert!(opened.metadata_source().is_none());
     assert_eq!(opened.dtype(), &table);
     let filter = eq(col("a"), lit(8_i64)).bind(&table)?;
     let request = ScanRequest::new(Some(filter), crate::plan::Emit::project_all(&table))

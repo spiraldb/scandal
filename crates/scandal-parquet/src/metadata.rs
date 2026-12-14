@@ -30,7 +30,7 @@ use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
 use scandal::format::ExpansionRequest;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
-use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan};
+use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, LazyNode, Plan};
 
 use super::ParquetFile;
 use super::page_index::{PageIndexLeaves, PageIndexScan};
@@ -1073,8 +1073,8 @@ impl ParquetLazyFileNode {
 }
 
 impl LazyNode for ParquetLazyFileNode {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn has_exact_physical_rows(&self) -> bool {

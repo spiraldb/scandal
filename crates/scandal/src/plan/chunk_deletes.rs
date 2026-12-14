@@ -155,17 +155,13 @@ mod tests {
     use vortex_error::VortexResult;
 
     use crate::format::ExpansionRequest;
-    use crate::plan::{ConstantLeaf, DeleteSource, IoCx, LazyLayout, LazyNode, Plan, RowSet};
+    use crate::plan::{ConstantLeaf, DeleteSource, IoCx, LazyNode, Plan, RowSet};
     use crate::split::ResolvedDeleteSource;
 
     #[derive(Debug)]
     struct DeferredChunk(u64);
 
     impl LazyNode for DeferredChunk {
-        fn layout(&self) -> LazyLayout<'_> {
-            LazyLayout::Opaque
-        }
-
         fn estimated_physical_rows(&self) -> u64 {
             self.0
         }

@@ -73,8 +73,8 @@ struct RankedWindow {
 pub struct PartitionRun {
     pub cursor: Cursor,
     pub ordinal_count: usize,
-    /// At least one child may need a file permit before expansion.
-    pub may_open_files: bool,
+    /// At least one child may need a expansion permit before expansion.
+    pub may_need_expansion_permit: bool,
     pub owned: AtomicBool,
     pub(crate) satisfaction_by_slot: SatisfactionBySlot,
     pub(super) source: RunSource,
@@ -124,14 +124,14 @@ impl PartitionRun {
         subtree_context: SubtreeContext,
         seek_granularity: SeekGranularity,
     ) -> Self {
-        let (count, may_open_files) = match &source {
-            RunSource::Partitions(seq) => (seq.partition_count(), seq.may_open_files()),
+        let (count, may_need_expansion_permit) = match &source {
+            RunSource::Partitions(seq) => (seq.partition_count(), seq.may_need_expansion_permit()),
             RunSource::ZoneSpans { bounds, .. } => (bounds.len(), false),
         };
         Self {
             cursor: Cursor::new(0, count, seek_granularity),
             ordinal_count: count,
-            may_open_files,
+            may_need_expansion_permit,
             owned: AtomicBool::new(false),
             satisfaction_by_slot: SatisfactionBySlot::new(),
             source,
@@ -248,7 +248,7 @@ impl PartitionRun {
     }
 
     /// Called once per successful claim, outside the frontier lock while
-    /// discovery is active. Keep masks, proofs and file permits across windows.
+    /// discovery is active. Keep masks, proofs and expansion permits across windows.
     pub(crate) fn successor(&self, priority: Option<&SubtreeRanking>) -> Option<Self> {
         let window = self.window.as_ref()?;
         if window.tail.is_empty() || window.remaining.fetch_sub(1, Ordering::Relaxed) != 1 {
@@ -500,14 +500,14 @@ impl PartitionRun {
                 Arc::clone(node)
             }
             PartitionSequence::OnDemand(source) => {
-                let node = source.file_descriptor(physical_index)?;
+                let node = source.partition_descriptor(physical_index)?;
                 if node.dtype() != source.dtype() {
                     return None;
                 }
                 node
             }
         };
-        if !matches!(node.layout(), crate::plan::LazyLayout::Descriptor(_)) {
+        if node.metadata_source().is_none() {
             return None;
         }
         // Validate the same seams as demand materialization. Leave an

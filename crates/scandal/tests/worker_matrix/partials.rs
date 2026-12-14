@@ -15,8 +15,7 @@ use scandal::operator::scan::{
     AccumulatorSet, Scan, ScanOptions, ScanOrder, ScanWorkerProgress, WorkerStep,
 };
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, IoCx, LazyLayout, LazyNode, NumericalAggregateOpts, Plan,
-    RowIdLeaf,
+    AggRequest, AggregateFnVTableExt, IoCx, LazyNode, NumericalAggregateOpts, Plan, RowIdLeaf,
 };
 use scandal::plan::{AggregateEmptyOptions, CompareOperator, dynamic};
 use vortex_array::aggregate_fn::fns::all_null::AllNull;
@@ -222,10 +221,6 @@ struct WindowedFile {
 }
 
 impl LazyNode for WindowedFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn has_exact_physical_rows(&self) -> bool {
         true
     }
@@ -303,7 +298,7 @@ fn two_files(opens: [&Arc<AtomicUsize>; 2]) -> Arc<Plan> {
 }
 
 #[test]
-fn suspended_partial_holds_the_file_permit_until_the_last_window() -> VortexResult<()> {
+fn suspended_partial_holds_the_expansion_permit_until_the_last_window() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
         let opens = Arc::new(AtomicUsize::new(0));
         let plan = two_files([&opens, &opens]);
@@ -311,7 +306,7 @@ fn suspended_partial_holds_the_file_permit_until_the_last_window() -> VortexResu
             .with_options(
                 ScanOptions::new()
                     .with_expected_workers(2)
-                    .with_max_active_files_per_scan(1),
+                    .with_max_expansion_permits_per_scan(1),
             )
             .start_partials(NonZeroUsize::MIN)?;
         let mut owner = scan.worker();
@@ -326,14 +321,14 @@ fn suspended_partial_holds_the_file_permit_until_the_last_window() -> VortexResu
             if batches.len() < 3 {
                 assert!(matches!(peer.poll()?, WorkerStep::Blocked(_)));
                 assert_eq!(opens.load(Ordering::Relaxed), 1);
-                assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+                assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
             }
         }
-        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+        assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
         batches
             .extend(host.drive([(owner, Rendezvous::Solo), (peer, Rendezvous::Solo)].into_iter()));
         assert_eq!(opens.load(Ordering::Relaxed), 2);
-        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+        assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
         let output = merge(&scan, &batches, 1)?;
         assert_eq!(output[0], Scalar::from(6_u64));
         assert_eq!(output[1].as_primitive().as_::<u64>(), Some(21));

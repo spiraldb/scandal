@@ -25,9 +25,8 @@ pub struct PreparedScan {
     request: Arc<ScanRequest>,
 }
 
-/// Traversal constraints shared by reusable and already-opened roots. Only
-/// layouts can construct a restartable plan. Existing hosts can also supply
-/// a tree of execution-bound leaves through [`Scan::open_with_scheduler`].
+/// Traversal constraints shared by reusable and already-opened roots.
+/// Execution-bound leaves enter through [`Scan::open_with_scheduler`].
 #[derive(Clone, Debug)]
 pub(super) struct ScanTraversal {
     pub(super) root: Arc<Plan>,
@@ -72,27 +71,50 @@ impl ScanRequest {
     }
 }
 
-impl DirectorySnapshot {
-    /// Bind a request without opening files or reserving host resources.
-    /// Positional order requires exact input boundaries. File-relative deletes
-    /// belong on a single file or its enclosing table node.
+impl Plan {
+    pub(crate) fn require_restartable(&self) -> VortexResult<()> {
+        if !self.is_restartable() {
+            vortex_bail!("preparation requires reusable metadata, found an execution-bound node");
+        }
+        Ok(())
+    }
+
+    /// Prepare a restartable physical root without binding it to a scheduler.
+    /// Use [`DirectorySnapshot::prepare`] to bind file-relative deletes or
+    /// [`Scan::builder`] for an execution-bound root.
     pub fn prepare(
-        &self,
-        mut request: ScanRequest,
-        order_mode: ScanOrder,
+        self: &Arc<Self>,
+        request: ScanRequest,
+        order: ScanOrder,
     ) -> VortexResult<PreparedScan> {
+        if request.deletes.is_some() {
+            vortex_bail!("file-relative deletes require a single file snapshot");
+        }
+        self.require_restartable()?;
+        PreparedScan::bind(Arc::clone(self), request, order)
+    }
+}
+
+impl DirectorySnapshot {
+    /// Bind a request to validated directory metadata. Only this adapter
+    /// knows whether the physical root represents exactly one file.
+    pub fn prepare(&self, request: ScanRequest, order: ScanOrder) -> VortexResult<PreparedScan> {
         if request.deletes.is_some() && self.file_count() != 1 {
             vortex_bail!("file-relative deletes require a single file snapshot");
         }
-        request.validate_root(self.root(), order_mode)?;
-        Ok(PreparedScan {
-            traversal: ScanTraversal::new(Arc::clone(self.root()), order_mode),
-            request: Arc::new(request),
-        })
+        PreparedScan::bind(Arc::clone(self.root()), request, order)
     }
 }
 
 impl PreparedScan {
+    fn bind(root: Arc<Plan>, mut request: ScanRequest, order: ScanOrder) -> VortexResult<Self> {
+        request.validate_root(&root, order)?;
+        Ok(Self {
+            traversal: ScanTraversal::new(root, order),
+            request: Arc::new(request),
+        })
+    }
+
     /// Physical input extent before filters and output limits.
     #[must_use]
     pub fn row_domain(&self) -> RowDomain {
@@ -126,7 +148,7 @@ impl ScanTraversal {
         request: &ExpansionRequest,
         index: Option<Arc<dyn crate::plan::RootIndex>>,
         output: &super::OutputControl,
-        max_active_files_per_scan: usize,
+        max_expansion_permits_per_scan: usize,
     ) -> Arc<Frontier> {
         let program = request.program();
         let reduction = program.is_reduction();
@@ -139,7 +161,7 @@ impl ScanTraversal {
         let frontier = Arc::new(Frontier::for_output(
             output,
             request.requires_ordered_reduction(),
-            max_active_files_per_scan,
+            max_expansion_permits_per_scan,
         ));
         if plan.is_proven_empty() {
             return frontier;

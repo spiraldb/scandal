@@ -1,6 +1,6 @@
 //! Full and filtered scans.
 //!
-//! Pass a [ScanRequest] to [Scan::open] or [crate::format::DirectorySnapshot::prepare].
+//! Pass a [ScanRequest] to [Scan::open] or [crate::Plan::prepare].
 //! Each [PreparedScan::start] creates an execution. All its workers use
 //! [Scan::scheduler]. Both [ScanWorker::step] and [ScanWorker::drive] return
 //! [ScanWorkerProgress]. Use [ScanWorker::poll] and [ScanWorker::complete] only

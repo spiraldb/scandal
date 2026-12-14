@@ -117,7 +117,7 @@ impl PartitionSource for Children {
         Some(self)
     }
 
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         false
     }
 

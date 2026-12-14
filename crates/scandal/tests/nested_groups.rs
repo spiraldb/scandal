@@ -12,7 +12,7 @@
 //! 2. Parallel `MorselNested` execution across multiple uncached nested fields.
 //! 3. Colocated field groups (`FieldSource::field_groups`).
 //! 4. `FieldSource` metadata hints (`object_ids` / `seek_granularity`) avoiding unprojected probes.
-//! 5. Configurable `ScanOptions::target_pending_opens_per_worker`.
+//! 5. Configurable `ScanOptions::target_pending_expansions_per_worker`.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -38,8 +38,8 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     BoundExpression, ColMask, DecodeCx, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldSource,
-    IoCx, LazyLayout, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity,
-    and_collect, col, gt, lit, not_eq,
+    IoCx, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity, and_collect,
+    col, gt, lit, not_eq,
 };
 use scandal::split::WindowedPlan;
 
@@ -624,10 +624,6 @@ struct AsyncLazyFile {
 }
 
 impl LazyNode for AsyncLazyFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn has_exact_physical_rows(&self) -> bool {
         true
     }
@@ -671,7 +667,7 @@ impl LazyNode for AsyncLazyFile {
 }
 
 #[test]
-fn configurable_target_pending_opens_per_worker_overlaps_lazy_opens() -> VortexResult<()> {
+fn configurable_target_pending_expansions_per_worker_overlaps_lazy_opens() -> VortexResult<()> {
     let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let make_plan = |sched: &Arc<IoScheduler>| {
         let children: Vec<Arc<Plan>> = (0..4u64)
@@ -694,7 +690,7 @@ fn configurable_target_pending_opens_per_worker_overlaps_lazy_opens() -> VortexR
 
     let backing = vec![0u8; 8192];
 
-    // Default: target_pending_opens_per_worker == 1 -> first wave opens 1 lazy child.
+    // Default: target_pending_expansions_per_worker == 1 -> first wave opens 1 lazy child.
     let sched_default = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let program1 = Arc::new(ScanProgram::compile(&i32_dt, None, ColMask::all())?);
     let scan_default = Scan::open_with_scheduler(
@@ -706,7 +702,7 @@ fn configurable_target_pending_opens_per_worker_overlaps_lazy_opens() -> VortexR
     let (_, _, waves_default) = drive_scan_sync(&scan_default, &sched_default, &backing)?;
     assert_eq!(waves_default[0], 1);
 
-    // Configured: target_pending_opens_per_worker == 4 -> first wave overlaps multiple lazy opens.
+    // Configured: target_pending_expansions_per_worker == 4 -> first wave overlaps multiple lazy opens.
     let sched_parallel = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let program2 = Arc::new(ScanProgram::compile(&i32_dt, None, ColMask::all())?);
     let scan_parallel = Scan::builder_with_scheduler(
@@ -715,12 +711,12 @@ fn configurable_target_pending_opens_per_worker_overlaps_lazy_opens() -> VortexR
         Arc::clone(&sched_parallel),
         ScanOrder::RowOrdered,
     )?
-    .with_options(ScanOptions::new().with_target_pending_opens_per_worker(4))
+    .with_options(ScanOptions::new().with_target_pending_expansions_per_worker(4))
     .start();
     let (batches, _, waves_parallel) = drive_scan_sync(&scan_parallel, &sched_parallel, &backing)?;
     assert!(
         waves_parallel[0] > 1,
-        "expected > 1 concurrent lazy opens in wave 0 when target_pending_opens_per_worker=4, got {waves_parallel:?}"
+        "expected > 1 concurrent lazy opens in wave 0 when target_pending_expansions_per_worker=4, got {waves_parallel:?}"
     );
     let total_rows: usize = batches.iter().map(ArrayRef::len).sum();
     assert_eq!(total_rows, 64);

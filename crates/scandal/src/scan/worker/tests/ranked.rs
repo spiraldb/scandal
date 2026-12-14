@@ -36,10 +36,6 @@ struct RankedFile {
 }
 
 impl LazyNode for RankedFile {
-    fn layout(&self) -> crate::plan::LazyLayout<'_> {
-        crate::plan::LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         self.declared
     }
@@ -177,7 +173,7 @@ impl PartitionSource for RankedSource {
     fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         self.files
     }
     fn partition_ranking_hints(
@@ -271,7 +267,7 @@ fn ranked_claims_bound_startup_and_visit_unknowns_once_across_windows() -> Vorte
 }
 
 #[test]
-fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
+fn ranked_window_handoff_releases_the_only_expansion_permit() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -318,7 +314,7 @@ fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
         ScanOrder::Unordered,
     )?
-    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+    .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
     .with_subtree_ranking(SubtreeRanking::descending(col("x").bind(&dtype)?))
     .with_expected_workers(2)
     .start();
@@ -326,7 +322,7 @@ fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
     let mut peer = Some(scan.worker());
     let mut rows = Vec::new();
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
-    // Both files are resident. No external completion can unblock a leaked file permit.
+    // Both files are resident. No external completion can unblock a leaked expansion permit.
     for _ in 0..count * 10 {
         match worker.step()? {
             ScanWorkerProgress::Batch(arr) => {
@@ -339,7 +335,7 @@ fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
                 );
                 if rows.len() == window {
                     worker = peer.take().unwrap();
-                    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+                    assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
                 }
             }
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => continue,
@@ -349,8 +345,8 @@ fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
                 assert_eq!(source.built.load(Ordering::Relaxed), count);
                 rows.sort_unstable();
                 assert_eq!(rows, (-1..count as i64).collect::<Vec<_>>());
-                assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
-                assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+                assert_eq!(scan.resource_snapshot().peak_expansion_permits, 1);
+                assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
                 return Ok(());
             }
         }

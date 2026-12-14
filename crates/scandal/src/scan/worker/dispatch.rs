@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
-use super::{OpenStep, PendingNodeTask, ScanWorker, WorkerTask};
+use super::{ExpansionStep, PendingNodeTask, ScanWorker, WorkerTask};
 use crate::kernel::LateMaterializationMode;
 use crate::scan::scheduling::turn::{
     MIN_PENDING_BYTES, PipelineOccupancy, SchedulingDecision, SchedulingPurpose,
@@ -30,12 +30,13 @@ impl ScanWorker {
         let tasks = &mut pipeline.tasks;
         for slot in &self.slots {
             if slot.is_pending() {
-                pipeline.pending_opens += usize::from(slot.counts_as_pending_open());
-                pipeline.pending_metadata_opens += usize::from(matches!(
+                pipeline.pending_expansions += usize::from(slot.counts_as_pending_expansion());
+                pipeline.pending_metadata_loads += usize::from(matches!(
                     slot,
                     WorkerTask::PendingNodeTask {
                         pending: PendingNodeTask::Lazy {
-                            step: OpenStep::RequiredMetadata | OpenStep::SpeculativeMetadata,
+                            step: ExpansionStep::RequiredMetadata
+                                | ExpansionStep::SpeculativeMetadata,
                             ..
                         },
                         ..
@@ -67,7 +68,10 @@ impl ScanWorker {
                     .registration
                     .peers()
                     .max(self.registration.scheduler.active_sessions()),
-            file_slots: self.registration.options.target_pending_opens_per_worker,
+            expansion_slots: self
+                .registration
+                .options
+                .target_pending_expansions_per_worker,
         }
     }
 
@@ -230,7 +234,7 @@ impl ScanWorker {
                     {
                         continue;
                     }
-                    self.discover_child(purpose, decision.file, &mut stop)?
+                    self.discover_child(purpose, decision.expansion, &mut stop)?
                 }
                 WorkSource::SharedRun => {
                     let claim = if self.planner.ordered_reduction {

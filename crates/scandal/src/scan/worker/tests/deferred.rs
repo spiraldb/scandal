@@ -4,6 +4,7 @@ use crate::plan::PartitionSequence;
 use crate::scan::frontier::PartitionRun;
 use crate::scan::{InlineExecutor, ScanWorkerProgress};
 
+mod metadata;
 mod traversal;
 
 /// A directory knows the number of partitions but no physical offsets.
@@ -31,7 +32,7 @@ impl PartitionSource for Deferred {
         self.partition_count
     }
 
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         self.files
     }
 
@@ -173,10 +174,10 @@ fn limit_stops_virtual_directory_after_nested_lazy_discovery() -> VortexResult<(
     let input = Plan::from_partition_source(source.clone());
     let scan = Scan::builder(input.clone(), request(&input), ScanOrder::WorkerOrdered)?
         .with_row_limit(2)
-        .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+        .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
         .start();
     assert_eq!(values(&scan)?, [4, 5]);
-    assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
     Ok(())
 }
 
@@ -346,16 +347,16 @@ fn empty_seams_share_no_opening_rights_with_the_pioneer() -> VortexResult<()> {
         let input = Plan::from_partition_source(source.clone());
         let scan = Scan::builder(input.clone(), request(&input), mode)?
             .with_row_limit(1)
-            .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+            .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .start();
         let mut worker = scan.worker();
         assert!(matches!(worker.step()?, ScanWorkerProgress::Yield));
         assert_eq!(source.materialized.load(Ordering::Relaxed), 0);
-        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+        assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
         drop(worker);
         assert_eq!(values(&scan)?, [7]);
         assert_eq!(source.materialized.load(Ordering::Relaxed), 1);
-        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+        assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
     }
     Ok(())
 }

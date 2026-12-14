@@ -41,7 +41,9 @@ impl ExpandedFile {
         io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         if request.deletes().is_some() {
-            node.layout().validate_delete_target()?;
+            if !node.accepts_root_deletes() {
+                vortex_bail!("file-relative deletes require an unexpanded file root");
+            }
         }
         let expected = if request.requires_positions() {
             if !node.has_exact_physical_rows() {

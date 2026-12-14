@@ -13,7 +13,7 @@ use super::PlanPart;
 use crate::format::{ExpandedFile, ExpansionRequest, SubtreeDemand, ZonePruningCounters};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{IoCx, LazyLayout, LazyNode, PartitionRowIndex, PartitionSource, Plan};
+use crate::plan::{ExpansionScope, IoCx, LazyNode, PartitionRowIndex, PartitionSource, Plan};
 
 mod validation;
 
@@ -29,10 +29,6 @@ struct Piece {
 }
 
 impl LazyNode for Piece {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn has_exact_physical_rows(&self) -> bool {
         self.rows != 0
     }
@@ -87,8 +83,8 @@ impl Pieces {
 }
 
 impl LazyNode for Pieces {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Directory
+    fn expansion_scope(&self) -> ExpansionScope {
+        ExpansionScope::Container
     }
 
     fn estimated_physical_rows(&self) -> u64 {
@@ -311,10 +307,6 @@ fn addressed_children_retain_host_binding_and_absolute_offsets() -> VortexResult
 struct DeferredFile(Piece, Mutex<Option<oneshot::Receiver<()>>>);
 
 impl LazyNode for DeferredFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         100
     }

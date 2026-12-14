@@ -16,7 +16,7 @@ pub(super) enum OrderedReductionOwner {
     #[default]
     Available,
     // Only peers waiting for ownership subscribe here. A metadata open
-    // or a file permit return cannot make a second driver eligible.
+    // or a expansion permit return cannot make a second driver eligible.
     Active(Option<WaitQueue>),
     Paused(AccumulatorSet),
     Finished,

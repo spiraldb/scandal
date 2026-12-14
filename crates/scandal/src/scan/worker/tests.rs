@@ -43,11 +43,11 @@ use crate::plan::ListMapping;
 use crate::plan::{
     AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DecodeCx, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost,
-    Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldSource, IndexEvidence, IoCx,
-    LazyLayout, LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet,
-    ScalarFnExprExt, ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId, UnnestNullHandling,
-    UnnestSpec, ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic, eq, get_item, gt,
-    gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
+    Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldSource, IndexEvidence, IoCx, LazyNode,
+    LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet, ScalarFnExprExt,
+    ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId, UnnestNullHandling, UnnestSpec,
+    ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic, eq, get_item, gt, gt_eq,
+    is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
 use crate::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorkerProgress, WorkerStep};
 
@@ -415,10 +415,6 @@ struct EphemeralDictLazyNode {
 }
 
 impl LazyNode for EphemeralDictLazyNode {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn has_exact_physical_rows(&self) -> bool {
         true
     }
@@ -545,10 +541,6 @@ struct IoBlockingLazy {
 }
 
 impl LazyNode for IoBlockingLazy {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         0
     }
@@ -1014,10 +1006,6 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
     }
 
     impl LazyNode for LazyFile {
-        fn layout(&self) -> LazyLayout<'_> {
-            LazyLayout::Opaque
-        }
-
         fn estimated_physical_rows(&self) -> u64 {
             0
         }
@@ -2211,10 +2199,6 @@ struct QueryRecordingLazyFile {
 }
 
 impl LazyNode for QueryRecordingLazyFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn has_exact_physical_rows(&self) -> bool {
         self.inner.has_exact_physical_rows()
     }
@@ -6158,7 +6142,7 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
 }
 
 #[test]
-fn sole_poller_can_use_last_file_permit_while_other_footers_stall() -> VortexResult<()> {
+fn sole_poller_can_use_last_expansion_permit_while_other_footers_stall() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -6193,8 +6177,8 @@ fn sole_poller_can_use_last_file_permit_while_other_footers_stall() -> VortexRes
             .with_expected_workers(4)
             .map_options(|options| {
                 options
-                    .with_target_pending_opens_per_worker(4)
-                    .with_max_active_files_per_scan(4)
+                    .with_target_pending_expansions_per_worker(4)
+                    .with_max_expansion_permits_per_scan(4)
             })
             .start();
     let mut worker = scan.worker();
@@ -6238,7 +6222,7 @@ fn sole_poller_can_use_last_file_permit_while_other_footers_stall() -> VortexRes
 }
 
 #[test]
-fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
+fn expansion_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -6247,7 +6231,7 @@ fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
         Nullability::NonNullable,
     );
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    // Rebinding a file to a wider table schema cannot waive its file permit.
+    // Rebinding a file to a wider table schema cannot waive its expansion permit.
     let table = DType::Struct(
         StructFields::new(
             FieldNames::from(["x", "added"]),
@@ -6273,8 +6257,8 @@ fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
         Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
             .with_options(
                 crate::scan::ScanOptions::new()
-                    .with_target_pending_opens_per_worker(2)
-                    .with_max_active_files_per_scan(4),
+                    .with_target_pending_expansions_per_worker(2)
+                    .with_max_expansion_permits_per_scan(4),
             )
             .start();
     let mut workers: Vec<_> = (0..8).map(|_| scan.worker()).collect();
@@ -6284,7 +6268,7 @@ fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
     let mut pending = Vec::new();
     scheduler.take_reads(12, &mut pending);
     assert_eq!(pending.len(), 4, "workers must share the four footer slots");
-    assert_eq!(scan.resource_snapshot().active_file_permits, 4);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 4);
 
     let finish = |id| {
         scheduler.complete(
@@ -6328,8 +6312,8 @@ fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
     }
     assert_eq!(scheduler.take_reads(12, &mut pending), 0);
     let drained = scan.resource_snapshot();
-    assert_eq!(drained.active_file_permits, 0);
-    assert_eq!(drained.peak_file_permits, 4);
+    assert_eq!(drained.active_expansion_permits, 0);
+    assert_eq!(drained.peak_expansion_permits, 4);
     assert_eq!(drained.scheduler.in_flight_bytes, 0);
     Ok(())
 }
@@ -6368,7 +6352,7 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
     let scan =
         Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
-            .with_options(crate::scan::ScanOptions::new().with_max_active_files_per_scan(1))
+            .with_options(crate::scan::ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .with_expected_workers(2)
             .with_row_limit(1)
             .start();
@@ -6408,7 +6392,7 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
 }
 
 #[test]
-fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexResult<()> {
+fn expansion_permit_survives_until_last_descendant_compute_is_published() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -6433,7 +6417,7 @@ fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexRe
     let root = Plan::from_partitions(dtype, children);
     let scan =
         Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
-            .with_options(crate::scan::ScanOptions::new().with_max_active_files_per_scan(1))
+            .with_options(crate::scan::ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .start();
     let mut worker = scan.worker();
     let finish = |id| {
@@ -6457,7 +6441,7 @@ fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexRe
     let mut worker = scan.worker();
     assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
     assert_eq!(scheduler.take_reads(2, &mut reads), 0);
-    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
     finish(first.id);
 
     // The host finishes both groups but publishes them out of order.
@@ -6475,13 +6459,13 @@ fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexRe
         ));
     };
     assert_eq!(scheduler.take_reads(2, &mut reads), 0);
-    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
     assert!(!waiter.has_advanced());
 
     assert_eq!(worker.complete(held)?.unwrap().len(), 1);
     assert!(
         waiter.has_advanced(),
-        "exhausted run retained the file permit"
+        "exhausted run retained the expansion permit"
     );
     assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
     assert_eq!(scheduler.take_reads(2, &mut reads), 1);
@@ -6490,8 +6474,8 @@ fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexRe
     finish(reads[0].id);
     assert!(matches!(worker.poll()?, WorkerStep::Done));
     let drained = scan.resource_snapshot();
-    assert_eq!(drained.active_file_permits, 0);
-    assert_eq!(drained.peak_file_permits, 1);
+    assert_eq!(drained.active_expansion_permits, 0);
+    assert_eq!(drained.peak_expansion_permits, 1);
     assert_eq!(drained.scheduler.in_flight_bytes, 0);
     Ok(())
 }

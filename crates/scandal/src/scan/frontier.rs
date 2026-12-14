@@ -1,7 +1,7 @@
 //! Pending subtrees, discovery guards and bisectable partition runs.
 
 mod discovery;
-mod file_permits;
+mod expansion_permits;
 mod ordered_reduction;
 mod subtree;
 pub(crate) use discovery::DiscoveryResult;
@@ -13,7 +13,7 @@ mod prefix;
 mod properties;
 mod run;
 mod run_source;
-pub(crate) use file_permits::FilePermit;
+pub(crate) use expansion_permits::ExpansionPermit;
 pub(in crate::scan) use prefix::PrefixWork;
 pub use run::PartitionRun;
 pub(crate) use subtree::{SourcePosition, SubtreeContext};
@@ -133,7 +133,7 @@ pub(crate) struct SubtreeSelection {
 #[derive(Debug)]
 pub(crate) struct PendingSubtree {
     /// Provisional capacity for this open. Never inherited by children.
-    pub pending_file_permit: Option<Arc<FilePermit>>,
+    pub pending_expansion_permit: Option<Arc<ExpansionPermit>>,
     pub plan: Arc<Plan>,
     pub subtree_context: SubtreeContext,
     pub satisfaction_by_slot: SatisfactionBySlot,
@@ -151,29 +151,29 @@ impl PendingSubtree {
             plan,
             subtree_context,
             satisfaction_by_slot,
-            pending_file_permit: None,
+            pending_expansion_permit: None,
             selection: None,
             cache: None,
         }
     }
 
-    fn needs_file_permit(&self) -> bool {
-        !self.admitted() && self.plan.needs_file_permit()
+    fn needs_expansion_permit(&self) -> bool {
+        !self.admitted() && self.plan.needs_expansion_permit()
     }
 
     fn admitted(&self) -> bool {
-        self.pending_file_permit.is_some() || self.subtree_context.resources.file_permit.is_some()
+        self.pending_expansion_permit.is_some()
+            || self.subtree_context.resources.expansion_permit.is_some()
     }
 
-    /// A directory ends its own open. Only a self-contained operation
-    /// transfers a new reservation to its descendants. Either may be
-    /// nested inside an already admitted file.
-    pub(super) fn opened(&mut self, directory: bool) {
-        if let Some(file_permit) = self.pending_file_permit.take()
-            && !directory
+    /// Commit a provisional permit only to an independent expansion.
+    /// A container may release its own permit, never an ancestor's.
+    pub(super) fn expanded(&mut self, scope: crate::plan::ExpansionScope) {
+        if let Some(expansion_permit) = self.pending_expansion_permit.take()
+            && scope == crate::plan::ExpansionScope::Independent
         {
-            debug_assert!(self.subtree_context.resources.file_permit.is_none());
-            self.subtree_context.resources.file_permit = Some(file_permit);
+            debug_assert!(self.subtree_context.resources.expansion_permit.is_none());
+            self.subtree_context.resources.expansion_permit = Some(expansion_permit);
         }
     }
 
@@ -216,7 +216,7 @@ impl PendingSubtree {
             .row_placement
             .require_physical_row_range()?;
         let count = self.plan.require_exact_physical_rows("terminal morsel")?;
-        debug_assert!(self.pending_file_permit.is_none());
+        debug_assert!(self.pending_expansion_permit.is_none());
         let SubtreeSelection {
             live_rows: rows,
             has_opaque_deletes,
@@ -260,7 +260,7 @@ impl Drop for DiscoveryGuard {
 
 #[derive(Debug)]
 pub(in crate::scan) struct QueuedSubtree {
-    needs_file_permit: bool,
+    needs_expansion_permit: bool,
     rank: Option<SubtreeRank>,
     pub(in crate::scan) subtree: PendingSubtree,
     step: SubtreeStep,
@@ -272,7 +272,7 @@ struct FrontierState {
     prefix: prefix::PrefixQueue,
     discovery: discovery::DiscoveryQueue,
     queued_subtrees: VecDeque<QueuedSubtree>,
-    // Failed speculation owns no file permit. Successful subtrees and existing
+    // Failed speculation owns no expansion permit. Successful subtrees and existing
     // partition runs must be able to satisfy demand before a retry.
     open_retries: VecDeque<QueuedSubtree>,
     runs: Vec<Arc<PartitionRun>>,
@@ -315,7 +315,7 @@ pub struct Frontier {
     state: Mutex<FrontierState>,
     has_discovery: AtomicBool,
     waiters: WaitQueue,
-    file_permits: Arc<file_permits::FilePermitPool>,
+    expansion_permits: Arc<expansion_permits::ExpansionPermitPool>,
     has_returned: AtomicBool,
     has_output: AtomicBool,
 }
@@ -331,7 +331,7 @@ impl Frontier {
     pub(super) fn for_output(
         output: &super::driver::OutputControl,
         sequential: bool,
-        max_active_files_per_scan: usize,
+        max_expansion_permits_per_scan: usize,
     ) -> Self {
         let traversal_mode = if output.order_buffer().is_some() {
             TraversalMode::OrderedOutput
@@ -344,7 +344,7 @@ impl Frontier {
             traversal_mode,
             ..Self::default()
         };
-        frontier.set_max_active_files_per_scan(max_active_files_per_scan);
+        frontier.set_max_expansion_permits_per_scan(max_expansion_permits_per_scan);
         frontier
     }
 
@@ -377,8 +377,8 @@ impl Frontier {
         self.enqueue_subtree(subtree, step, order);
     }
 
-    pub(crate) fn retry_open(&self, mut subtree: PendingSubtree) {
-        subtree.pending_file_permit = None;
+    pub(crate) fn retry_metadata_load(&self, mut subtree: PendingSubtree) {
+        subtree.pending_expansion_permit = None;
         self.enqueue_subtree(subtree, SubtreeStep::RetryOpen, None);
     }
 
@@ -388,24 +388,24 @@ impl Frontier {
         step: SubtreeStep,
         order: Option<&SubtreeRanking>,
     ) {
-        // Score resident metadata before acquiring the lock. Preserve file permit
+        // Score resident metadata before acquiring the lock. Preserve expansion permit
         // precedence even when the best file has no estimate.
         let rank = order.map(|po| po.rank(&subtree.plan));
-        let needs_file_permit = subtree.needs_file_permit();
+        let needs_expansion_permit = subtree.needs_expansion_permit();
         let mut state = self.state.lock();
         if state.closed {
             return;
         }
-        // A live file permit must never wait behind a subtree needing that file permit.
+        // A live expansion permit must never wait behind a subtree needing that expansion permit.
         // When several permits are live, prefer completed opens to retries.
         let admitted = subtree.admitted();
         let selected = subtree.selection.is_some()
-            && (self.max_active_files_per_scan() == usize::MAX || !needs_file_permit);
+            && (self.max_expansion_permits_per_scan() == usize::MAX || !needs_expansion_permit);
         let entry = QueuedSubtree {
             rank,
             step,
             subtree,
-            needs_file_permit,
+            needs_expansion_permit,
         };
         if self.uses_prefix() {
             state.prefix.offer_ready(entry);
@@ -422,7 +422,7 @@ impl Frontier {
                     .iter()
                     .take(SubtreeRanking::WINDOW)
                     .take_while(|other| {
-                        !other.needs_file_permit
+                        !other.needs_expansion_permit
                             && other
                                 .rank
                                 .as_ref()
@@ -462,7 +462,7 @@ impl Frontier {
         run: Arc<PartitionRun>,
         local: bool,
     ) -> Option<Arc<PartitionRun>> {
-        if self.traversal_mode == TraversalMode::Independent && run.may_need_file_permit() {
+        if self.traversal_mode == TraversalMode::Independent && run.may_need_expansion_permit() {
             self.push_discovery(run);
             return None;
         }
@@ -525,11 +525,11 @@ impl Frontier {
         ) {
             return None;
         }
-        let pending_file_permit =
-            self.try_acquire_file_permit(queued_subtree.needs_file_permit, false)?;
+        let pending_expansion_permit =
+            self.try_acquire_expansion_permit(queued_subtree.needs_expansion_permit, false)?;
         let mut subtree = queue.pop_front()?.subtree;
-        if let Some(file_permit) = pending_file_permit {
-            subtree.pending_file_permit = Some(file_permit);
+        if let Some(expansion_permit) = pending_expansion_permit {
+            subtree.pending_expansion_permit = Some(expansion_permit);
         }
         Some((subtree, self.discovery_guard(&mut state)))
     }
@@ -538,14 +538,14 @@ impl Frontier {
         self: &Arc<Self>,
         run: &PartitionRun,
         ordinal: usize,
-    ) -> Option<(Option<Arc<FilePermit>>, DiscoveryGuard)> {
+    ) -> Option<(Option<Arc<ExpansionPermit>>, DiscoveryGuard)> {
         let mut state = self.state.lock();
-        let file_permit = self.try_acquire_file_permit(
+        let expansion_permit = self.try_acquire_expansion_permit(
             self.traversal_mode == TraversalMode::OrderedReduction
-                && run.needs_file_permit(ordinal),
+                && run.needs_expansion_permit(ordinal),
             false,
         )?;
-        Some((file_permit, self.discovery_guard(&mut state)))
+        Some((expansion_permit, self.discovery_guard(&mut state)))
     }
 
     pub(super) fn publishing(self: &Arc<Self>) -> DiscoveryGuard {
@@ -576,7 +576,7 @@ impl Frontier {
         lazy_tier: bool,
     ) -> Option<(Arc<PartitionRun>, bool)> {
         for run in runs.iter() {
-            if run.may_open_files == lazy_tier
+            if run.may_need_expansion_permit == lazy_tier
                 && run.cursor.remaining() > 0
                 && !run.owned.swap(true, Ordering::AcqRel)
             {
@@ -589,7 +589,7 @@ impl Frontier {
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, r)| {
-                    if r.may_open_files != lazy_tier
+                    if r.may_need_expansion_permit != lazy_tier
                         || r.ranked()
                         || r.cursor.granularity() == SeekGranularity::RowGroup
                     {
@@ -613,7 +613,7 @@ impl Frontier {
         }
 
         runs.iter()
-            .find(|r| r.may_open_files == lazy_tier && r.cursor.remaining() > 0)
+            .find(|r| r.may_need_expansion_permit == lazy_tier && r.cursor.remaining() > 0)
             .map(|r| (Arc::clone(r), r.owned.swap(true, Ordering::AcqRel)))
     }
 
@@ -668,7 +668,7 @@ impl Frontier {
         pending
     }
 
-    /// Discard queued references before waking peers. File permit destructors
+    /// Discard queued references before waking peers. Expansion permit destructors
     /// can wake host executors and must run outside the queue lock.
     pub(crate) fn close(&self) {
         let (reduction_owner, discarded) = {
@@ -740,8 +740,7 @@ mod tests {
         SubtreeRanking, SubtreeSelection,
     };
     use crate::plan::{
-        ConstantLeaf, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, RowSet, SeekGranularity,
-        root,
+        ConstantLeaf, IoCx, LazyNode, MetadataRequest, Plan, RowSet, SeekGranularity, root,
     };
     use vortex_array::scalar::Scalar;
 
@@ -760,10 +759,6 @@ mod tests {
     }
 
     impl LazyNode for DummyLazyFile {
-        fn layout(&self) -> LazyLayout<'_> {
-            LazyLayout::Opaque
-        }
-
         fn ranking_hint(&self, _: &MetadataRequest, _: usize) -> Option<Scalar> {
             self.score.clone()
         }
@@ -796,7 +791,7 @@ mod tests {
         let order = SubtreeRanking::descending(root().bind(&dtype)?);
         for cap in [usize::MAX, 5] {
             let frontier = Arc::new(Frontier::new());
-            frontier.set_max_active_files_per_scan(cap);
+            frontier.set_max_expansion_permits_per_scan(cap);
             frontier.publish(
                 PendingSubtree {
                     plan: ConstantLeaf::new(Scalar::from(1_i32), 1).into_plan(),
@@ -810,7 +805,7 @@ mod tests {
                     },
                     satisfaction_by_slot: Default::default(),
                     cache: None,
-                    pending_file_permit: None,
+                    pending_expansion_permit: None,
                     selection: Some(SubtreeSelection {
                         live_rows: RowSet::from_range(0..1),
                         has_opaque_deletes: false,
@@ -840,7 +835,9 @@ mod tests {
                         false,
                     ),
                     resources: super::subtree::SubtreeResources {
-                        file_permit: frontier.try_acquire_file_permit(true, false).unwrap(),
+                        expansion_permit: frontier
+                            .try_acquire_expansion_permit(true, false)
+                            .unwrap(),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -977,7 +974,7 @@ mod tests {
             })
             .collect();
         let frontier = Arc::new(Frontier::new());
-        frontier.set_max_active_files_per_scan(2);
+        frontier.set_max_expansion_permits_per_scan(2);
         frontier.push_discovery(run(children, SeekGranularity::Row));
         let DiscoveryResult::Child(_, 0, held, discovery_guard) = frontier.discover(true) else {
             panic!("first file")
@@ -985,7 +982,7 @@ mod tests {
         drop(discovery_guard);
         for next in 1..100 {
             assert!(frontier.steal_run().is_none());
-            let DiscoveryResult::Child(_, index, _file_permit, discovery_guard) =
+            let DiscoveryResult::Child(_, index, _expansion_permit, discovery_guard) =
                 frontier.discover(true)
             else {
                 panic!("next file")
@@ -998,7 +995,7 @@ mod tests {
         }
         drop(held);
         assert!(frontier.is_exhausted());
-        assert_eq!(frontier.file_permit_counts(), (0, 2));
+        assert_eq!(frontier.expansion_permit_counts(), (0, 2));
     }
 
     #[test]

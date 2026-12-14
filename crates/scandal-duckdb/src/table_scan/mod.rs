@@ -188,8 +188,8 @@ pub(crate) fn table_scan_init_global(
         let budget = io.scheduler().limits().concurrency.max(1);
         builder = builder.map_options(|options| {
             options
-                .with_target_pending_opens_per_worker(budget.min(2))
-                .with_max_active_files_per_scan(budget)
+                .with_target_pending_expansions_per_worker(budget.min(2))
+                .with_max_expansion_permits_per_scan(budget)
         });
     }
     let scan = ScandalTableScan::new(builder.start(), registered, io);

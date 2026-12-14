@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::{DiscoveryGuard, FilePermit, Frontier, PartitionRun};
+use super::{DiscoveryGuard, ExpansionPermit, Frontier, PartitionRun};
 use crate::plan::{LazyNode, PartitionSequence};
 
 #[derive(Debug)]
@@ -84,7 +84,7 @@ pub(crate) struct MetadataOpen {
     pub row_placement: super::RowPlacement,
     pub discovery_guard: DiscoveryGuard,
     pub node: Arc<dyn LazyNode>,
-    pub file_permit: Option<Arc<FilePermit>>,
+    pub expansion_permit: Option<Arc<ExpansionPermit>>,
 }
 
 pub(crate) enum DiscoveryResult {
@@ -93,7 +93,7 @@ pub(crate) enum DiscoveryResult {
     Child(
         Arc<PartitionRun>,
         usize,
-        Option<Arc<FilePermit>>,
+        Option<Arc<ExpansionPermit>>,
         DiscoveryGuard,
     ),
 }
@@ -102,7 +102,7 @@ impl Frontier {
     /// Split only *known* mixed inputs into two lanes. This work runs before
     /// taking the lock. Files alone and opaque sequences need no ordinal array.
     pub(crate) fn push_discovery(&self, run: Arc<PartitionRun>) {
-        debug_assert!(run.may_need_file_permit());
+        debug_assert!(run.may_need_expansion_permit());
         let (first, end) = run.cursor.snapshot();
         let count = end - first;
         if count == 0 {
@@ -110,10 +110,10 @@ impl Frontier {
         }
         let (files, ready) = if let Some(PartitionSequence::Stored(children)) =
             run.source.children()
-            && children.partitions_that_may_open_files() < children.len()
+            && children.partitions_that_may_need_expansion_permits() < children.len()
         {
             let (files, ready): (Vec<_>, Vec<_>) =
-                (first..end).partition(|&i| run.needs_file_permit(i));
+                (first..end).partition(|&i| run.needs_expansion_permit(i));
             (
                 (!files.is_empty()).then(|| RunOrdinals::Selected(files.into_iter())),
                 (!ready.is_empty()).then(|| RunOrdinals::Selected(ready.into_iter())),
@@ -156,7 +156,7 @@ impl Frontier {
     }
 
     /// Inspect a single descriptor without holding the frontier across format
-    /// code. Revalidate its ordinal under the same lock as file permit acquisition.
+    /// code. Revalidate its ordinal under the same lock as expansion permit acquisition.
     /// An unknown descriptor leaves the subtree untouched for demand.
     pub(crate) fn discover_metadata(self: &Arc<Self>) -> Option<MetadataOpen> {
         let (run, ordinal) = {
@@ -176,7 +176,7 @@ impl Frontier {
         if !Arc::ptr_eq(&run, &source.run) || source.ordinals.first() != Some(ordinal) {
             return None;
         }
-        let file_permit = self.try_acquire_file_permit(true, false)?;
+        let expansion_permit = self.try_acquire_expansion_permit(true, false)?;
         DiscoveryQueue::take(&mut state.discovery.files)?;
         state.discovery.unclaimed -= 1;
         let discovery_guard = self.discovery_guard(&mut state);
@@ -188,7 +188,7 @@ impl Frontier {
             row_placement,
             discovery_guard,
             node,
-            file_permit,
+            expansion_permit,
         })
     }
 
@@ -208,10 +208,12 @@ impl Frontier {
         if queue.unclaimed == 0 {
             return DiscoveryResult::Empty;
         }
-        let (lane, file_permit) = if queue.ready_first() {
+        let (lane, expansion_permit) = if queue.ready_first() {
             (&mut queue.ready, None)
-        } else if allow_file && let Some(file_permit) = self.try_acquire_file_permit(true, false) {
-            (&mut queue.files, file_permit)
+        } else if allow_file
+            && let Some(expansion_permit) = self.try_acquire_expansion_permit(true, false)
+        {
+            (&mut queue.files, expansion_permit)
         } else if !queue.ready.is_empty() {
             (&mut queue.ready, None)
         } else {
@@ -225,7 +227,7 @@ impl Frontier {
             self.has_discovery.store(false, Ordering::Release);
         }
         let discovery_guard = self.discovery_guard(&mut state);
-        DiscoveryResult::Child(run, ordinal, file_permit, discovery_guard)
+        DiscoveryResult::Child(run, ordinal, expansion_permit, discovery_guard)
     }
 }
 
@@ -305,7 +307,7 @@ mod tests {
     #[test]
     fn exhausted_split_cursors_hold_neither_file_nor_speculative_scope() {
         let frontier = Frontier::new();
-        frontier.set_max_active_files_per_scan(1);
+        frontier.set_max_expansion_permits_per_scan(1);
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = Arc::new((None, scheduler.scope()));
         let retained = Arc::downgrade(&scope);
@@ -318,8 +320,8 @@ mod tests {
         .with_selection(RowSet::from_indices(vec![0, 1_u64 << 32]), false)
         .unwrap();
         run.subtree_context.resources.speculative = Some(scope);
-        run.subtree_context.resources.file_permit =
-            frontier.try_acquire_file_permit(true, false).unwrap();
+        run.subtree_context.resources.expansion_permit =
+            frontier.try_acquire_expansion_permit(true, false).unwrap();
         let run = run.bind_subtree(None);
         let stolen = run.with_cursor(run.cursor.try_bisect().unwrap());
         let claim = |r: &PartitionRun| {
@@ -328,13 +330,13 @@ mod tests {
         };
         drop(claim(&stolen));
         assert!(retained.upgrade().is_some());
-        assert!(frontier.try_acquire_file_permit(true, false).is_none());
+        assert!(frontier.try_acquire_expansion_permit(true, false).is_none());
         let last = claim(&run);
         assert!(retained.upgrade().is_some());
-        assert!(frontier.try_acquire_file_permit(true, false).is_none());
+        assert!(frontier.try_acquire_expansion_permit(true, false).is_none());
         drop(last);
         assert!(retained.upgrade().is_none());
-        assert_eq!(frontier.file_permit_counts(), (0, 1));
+        assert_eq!(frontier.expansion_permit_counts(), (0, 1));
         drop((run, stolen));
     }
 

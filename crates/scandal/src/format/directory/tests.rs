@@ -12,7 +12,7 @@ use super::{Directory, FileMetadataSink};
 use crate::format::{ExpansionRequest, FileFormat, ScanHints};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{IoCx, LazyLayout, LazyNode, Plan, RowSet};
+use crate::plan::{IoCx, LazyNode, Plan, RowSet};
 use crate::scan::{ScanOrder, ScanWorkerProgress};
 use crate::split::{ResolvedDeleteSource, Splitter, SplitterProgress};
 
@@ -33,8 +33,8 @@ struct StubFile {
 }
 
 impl LazyNode for StubFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn is_reusable_metadata(&self) -> bool {
@@ -194,7 +194,7 @@ fn lazy_partitioning_uses_each_executions_worker_count() -> VortexResult<()> {
 }
 
 #[test]
-fn layout_releases_each_execution_cache_independently() -> VortexResult<()> {
+fn snapshot_releases_each_execution_cache_independently() -> VortexResult<()> {
     let dtype = int(Nullability::NonNullable);
     let format = Arc::new(StubFormat {
         dtype: dtype.clone(),

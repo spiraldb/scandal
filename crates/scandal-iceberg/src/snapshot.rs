@@ -19,7 +19,7 @@ use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::format::ExpansionRequest;
 use scandal::io::ObjectIdentity;
 use scandal::plan::{
-    DeleteSource, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan, RowSet, ZoneBounds, ZoneSource,
+    DeleteSource, FieldMaskOps, IoCx, LazyNode, Plan, RowSet, ZoneBounds, ZoneSource,
 };
 
 /// Iceberg manifest content kind.
@@ -399,10 +399,8 @@ impl IcebergSnapshotNode {
 }
 
 impl LazyNode for IcebergSnapshotNode {
-    fn layout(&self) -> LazyLayout<'_> {
-        // This adapter opens all surviving files inside expand_inner.
-        // Retain capacity for the resulting payloads as a single operation.
-        LazyLayout::Opaque
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn has_exact_physical_rows(&self) -> bool {

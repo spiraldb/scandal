@@ -23,7 +23,7 @@ fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResul
         let predicate = gt(root(), lit(0_i64)).bind(&dtype)?;
         let request = ScanRequest::new(Some(predicate), crate::plan::Emit::project_all(&dtype));
         let scan = Scan::builder(Plan::from_partitions(dtype, parts), request, mode)?
-            .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+            .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .start();
         let mut owner = scan.worker();
         let WorkerStep::Compute(head) = owner.poll()? else {
@@ -152,9 +152,6 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
 #[derive(Debug)]
 struct BusyFile(Arc<Plan>, ReadTarget);
 impl LazyNode for BusyFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
     fn has_exact_physical_rows(&self) -> bool {
         true
     }

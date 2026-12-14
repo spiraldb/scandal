@@ -167,10 +167,13 @@ pub(super) struct UnnestElemZonesTaskArgs {
 /// Only an independent open can race other work without binding a request.
 /// A cache entry belongs to a specific expansion, never to an open.
 #[derive(Debug)]
-enum OpenStep {
+enum ExpansionStep {
     RequiredMetadata,
     SpeculativeMetadata,
-    Expand(Option<super::compute::ResultCacheCandidate>),
+    Expand {
+        scope: crate::plan::ExpansionScope,
+        cache: Option<super::compute::ResultCacheCandidate>,
+    },
 }
 
 #[derive(Debug)]
@@ -183,7 +186,7 @@ enum PendingNodeTask {
     Lazy {
         subtree: PendingSubtree,
         discovery_guard: DiscoveryGuard,
-        step: OpenStep,
+        step: ExpansionStep,
         task: NodeTask<Arc<Plan>>,
     },
     MorselNested {
@@ -340,7 +343,7 @@ impl WorkerTask {
     }
 
     #[inline]
-    fn counts_as_pending_open(&self) -> bool {
+    fn counts_as_pending_expansion(&self) -> bool {
         matches!(
             self,
             Self::PendingNodeTask {
@@ -352,7 +355,7 @@ impl WorkerTask {
             Self::PendingKv {
                 pending,
                 ..
-            } if pending.counts_as_pending_open()
+            } if pending.counts_as_pending_expansion()
         )
     }
 }
@@ -1154,7 +1157,7 @@ impl ScanWorker {
             || (!self.scheduling.saw_payload
                 && !self.registration.frontier.has_discovery()
                 && !self.registration.frontier.has_lazy_prefix()
-                && !self.local_runs.iter().any(|r| r.may_open_files))
+                && !self.local_runs.iter().any(|r| r.may_need_expansion_permit))
         {
             let _ = self.flush_io_if_dirty();
             return Ok(());
@@ -1618,7 +1621,7 @@ impl ScanWorker {
                             Arc::clone(&self.registration.bindings),
                             Arc::clone(window),
                             agg_arr,
-                            result.file_permit,
+                            result.expansion_permit,
                         )?;
                         self.slots.push(WorkerTask::ReadyCompute {
                             work,

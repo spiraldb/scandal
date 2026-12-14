@@ -38,7 +38,7 @@ impl PartitionSource for SkippedRows {
     fn partition_count(&self) -> usize {
         1
     }
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         false
     }
     fn row_index(&self) -> Option<&dyn PartitionRowIndex> {

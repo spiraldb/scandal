@@ -24,8 +24,8 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorker, WorkerStep};
 use scandal::plan::{
-    DecodeCx, IoCx, LazyLayout, LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan,
-    ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource, eq, lit, root,
+    DecodeCx, IoCx, LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers,
+    RowIdLeaf, RowSet, ZoneBounds, ZoneSource, eq, lit, root,
 };
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
@@ -381,10 +381,6 @@ struct File {
 }
 
 impl LazyNode for File {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn has_exact_physical_rows(&self) -> bool {
         true
     }
@@ -414,7 +410,7 @@ impl LazyNode for File {
 }
 
 #[test]
-fn file_permits_follow_pending_data_on_both_hosts() -> VortexResult<()> {
+fn expansion_permits_follow_pending_data_on_both_hosts() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
         for limited in [true, false] {
             let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
@@ -445,7 +441,7 @@ fn file_permits_follow_pending_data_on_both_hosts() -> VortexResult<()> {
             .with_options(
                 ScanOptions::new()
                     .with_expected_workers(4)
-                    .with_max_active_files_per_scan(2),
+                    .with_max_expansion_permits_per_scan(2),
             );
             if limited {
                 builder = builder.with_row_limit(1);
@@ -461,7 +457,7 @@ fn file_permits_follow_pending_data_on_both_hosts() -> VortexResult<()> {
             let mut pending = Vec::new();
             assert_eq!(scheduler.take_reads(4, &mut pending), 2);
             assert_eq!(opens.load(Ordering::Relaxed), 2);
-            assert_eq!(scan.resource_snapshot().active_file_permits, 2);
+            assert_eq!(scan.resource_snapshot().active_expansion_permits, 2);
             let finish = |idx: usize, value: u8| {
                 let read = pending
                     .iter()
@@ -478,8 +474,8 @@ fn file_permits_follow_pending_data_on_both_hosts() -> VortexResult<()> {
                 finish(0, 0);
             }
             let batches = host.drive(workers.into_iter().map(|worker| (worker, Rendezvous::Solo)));
-            assert_eq!(scan.resource_snapshot().active_file_permits, 0);
-            assert_eq!(scan.resource_snapshot().peak_file_permits, 2);
+            assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
+            assert_eq!(scan.resource_snapshot().peak_expansion_permits, 2);
             if limited {
                 // The only match must end the scan before the stalled read returns.
                 finish(0, 0);
@@ -569,7 +565,7 @@ fn ordered_handoff(host: Host, mode: ScanOrder, local: bool) -> VortexResult<()>
     let io = scan.resource_snapshot().scheduler;
     assert_eq!((io.queued_logical_reads, io.queued_logical_bytes), (0, 0));
     assert_eq!((io.in_flight_reads, io.in_flight_bytes), (0, 0));
-    assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
     Ok(())
 }
 
@@ -607,10 +603,6 @@ mod perf;
 struct Unopened;
 
 impl LazyNode for Unopened {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         0
     }

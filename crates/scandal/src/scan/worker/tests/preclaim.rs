@@ -167,10 +167,10 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
             ScanRequest::from(Arc::new(program)),
             ScanOrder::RowOrdered,
         )?
-        .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+        .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
         .start();
         let result = collect_all_batches(&scan);
-        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+        assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
         if invalid_seam {
             let Err(error) = result else {
                 panic!("pruned across a malformed physical boundary");
@@ -241,14 +241,14 @@ fn reverse_update_rechecks_physical_spans_before_opening_uneven_children() -> Vo
         ScanRequest::from(Arc::new(program)),
         ScanOrder::Reverse,
     )?
-    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+    .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
     .with_row_idx_offset(1000)
     .start();
     let (batches, stats) = collect_all_batches(&scan)?;
     assert_eq!(*source.opened.lock(), [3, 2, 0]);
     assert_eq!(stats.dynamic_zones_pruned, 1);
     assert_eq!(zones.evaluations.load(Ordering::Relaxed), 1);
-    assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let mut ids = Vec::new();
     for batch in batches {

@@ -705,7 +705,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     }
                     Self::maybe_tighten_speculative_cutoff(&guard, &inner.limit);
                     // Even below the byte ceiling an advance can unlock
-                    // a file permit, a page continuation or a segment.
+                    // a expansion permit, a page continuation or a segment.
                     true
                 } else {
                     let touches_frontier = delivery_row_range.start <= guard.next_delivery_row;

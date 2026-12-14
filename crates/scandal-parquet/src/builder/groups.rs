@@ -12,8 +12,8 @@ use scandal::format::ExpansionRequest;
 use scandal::format::SubtreeDemand;
 use scandal::io::{FetchPriority, IoIntent, IoRequest};
 use scandal::plan::{
-    FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, PartitionRowIndex, PartitionSource, Plan,
-    ReadPreview, RowRestriction, RowSet,
+    ExpansionScope, FieldId, IoCx, LazyNode, MetadataRequest, PartitionRowIndex, PartitionSource,
+    Plan, ReadPreview, RowRestriction, RowSet,
 };
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -45,7 +45,7 @@ pub(super) struct RowGroups {
 struct GroupSequence(Arc<RowGroups>);
 
 impl PartitionSource for GroupSequence {
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         false
     }
     fn partition_count(&self) -> usize {
@@ -329,8 +329,8 @@ struct PendingPages {
 }
 
 impl LazyNode for PendingPages {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::InFile
+    fn expansion_scope(&self) -> ExpansionScope {
+        ExpansionScope::Inherited
     }
 
     fn estimated_physical_rows(&self) -> u64 {

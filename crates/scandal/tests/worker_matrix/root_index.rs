@@ -10,8 +10,8 @@ use scandal::format::SubtreeDemand;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    BoundExpression, EvidenceCost, IndexEvidence, IoCx, LazyLayout, LazyNode, PartitionSource,
-    Plan, RootIndex, RowIdLeaf, RowSet, SecondaryIndex, eq, lit, root,
+    BoundExpression, EvidenceCost, IndexEvidence, IoCx, LazyNode, PartitionSource, Plan, RootIndex,
+    RowIdLeaf, RowSet, SecondaryIndex, eq, lit, root,
 };
 use scandal::split::ResolvedDeleteSource;
 use vortex_array::ExecutionCtx;
@@ -98,8 +98,8 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
 struct Directory(Arc<Plan>);
 
 impl LazyNode for Directory {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::ResidentDirectory(&self.0)
+    fn resident_plan(&self) -> Option<&Arc<Plan>> {
+        Some(&self.0)
     }
 
     fn estimated_physical_rows(&self) -> u64 {

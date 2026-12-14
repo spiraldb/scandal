@@ -38,7 +38,7 @@ pub(super) struct ActiveKvLookup {
 
 impl ActiveKvLookup {
     #[inline]
-    pub(super) const fn counts_as_pending_open(&self) -> bool {
+    pub(super) const fn counts_as_pending_expansion(&self) -> bool {
         matches!(
             self.continuation,
             KvLookupContinuation::SubtreeResult { .. }
@@ -478,12 +478,16 @@ impl ScanWorker {
                 let Plan::Lazy(lazy) = subtree.plan.as_ref() else {
                     unreachable!()
                 };
+                let scope = lazy.expansion_scope();
                 let task = self.spawn_lazy_task(lazy.clone(), subtree_request);
                 self.poll_pending_node_slot(
                     PendingNodeTask::Lazy {
                         subtree,
                         discovery_guard,
-                        step: super::OpenStep::Expand(Some(meta)),
+                        step: super::ExpansionStep::Expand {
+                            scope,
+                            cache: Some(meta),
+                        },
                         task,
                     },
                     0,

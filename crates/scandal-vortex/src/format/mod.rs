@@ -23,8 +23,8 @@ use scandal::format::ExpandedFile;
 use scandal::format::SubtreeDemand;
 use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
+use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, DeleteSource, FieldId, IoCx, MetadataRequest, ValueBound};
-use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -167,8 +167,8 @@ impl VortexFileNode {
 }
 
 impl LazyNode for VortexFileNode {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn is_reusable_metadata(&self) -> bool {

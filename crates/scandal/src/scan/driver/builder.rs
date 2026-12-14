@@ -270,12 +270,16 @@ impl ScanBuilder {
         } = self;
         execution_config.options.expected_workers =
             execution_config.options.expected_workers.max(1);
-        execution_config.options.target_pending_opens_per_worker = execution_config
+        execution_config
             .options
-            .target_pending_opens_per_worker
+            .target_pending_expansions_per_worker = execution_config
+            .options
+            .target_pending_expansions_per_worker
             .max(1);
-        execution_config.options.max_active_files_per_scan =
-            execution_config.options.max_active_files_per_scan.max(1);
+        execution_config.options.max_expansion_permits_per_scan = execution_config
+            .options
+            .max_expansion_permits_per_scan
+            .max(1);
 
         let session = execution_config
             .session
@@ -387,13 +391,14 @@ impl ExecutionInputs {
             mut execution_config,
         } = self;
         let reduction = request.program().is_reduction();
-        let max_active_files_per_scan = execution_config.options.max_active_files_per_scan;
+        let max_expansion_permits_per_scan =
+            execution_config.options.max_expansion_permits_per_scan;
         let output = OutputControl::new(&traversal, reduction, &scheduler, delivery_row_ends);
         let frontier = traversal.frontier(
             &request,
             execution_config.root_index.take(),
             &output,
-            max_active_files_per_scan,
+            max_expansion_permits_per_scan,
         );
         let mut shared_scan =
             SharedScan::configured(frontier, request, scheduler, output, execution_config);

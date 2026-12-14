@@ -1,6 +1,6 @@
 //! Facts and resources inherited by descendants of a pending subtree.
-use super::{FilePermit, PartitionRun, RowPlacement, ZoneRecheck};
-use crate::plan::{LazyLayout, PartitionSequence, Plan, RootIndex};
+use super::{ExpansionPermit, PartitionRun, RowPlacement, ZoneRecheck};
+use crate::plan::{PartitionSequence, Plan, RootIndex};
 use crate::scan::planner::metadata_aggregates::ResidualAggregateRows;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -75,7 +75,7 @@ pub(crate) struct SubtreeContext {
 /// Ownership moves with execution. A traversal cursor can outlive its shared resources.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SubtreeResources {
-    pub(crate) file_permit: Option<Arc<FilePermit>>,
+    pub(crate) expansion_permit: Option<Arc<ExpansionPermit>>,
     /// Retain a racing filter page only until its subtree is pruned or consumed.
     pub(crate) speculative: Option<Arc<(Option<crate::io::ReadBatch>, crate::io::IoScope)>>,
 }
@@ -107,10 +107,7 @@ impl SubtreeContext {
             | Plan::Deleted { .. } => return,
             Plan::Lazy(node)
                 if !root_deletes
-                    && (matches!(
-                        node.layout(),
-                        LazyLayout::Descriptor(_) | LazyLayout::ResidentDirectory(_)
-                    )) =>
+                    && (node.metadata_source().is_some() || node.resident_plan().is_some()) =>
             {
                 return;
             }
@@ -141,7 +138,7 @@ impl PartitionRun {
         let resources = std::mem::take(&mut self.subtree_context.resources);
         let remaining_children = self.claim_count();
         if remaining_children != 0
-            && (resources.file_permit.is_some() || resources.speculative.is_some())
+            && (resources.expansion_permit.is_some() || resources.speculative.is_some())
         {
             self.shared_resources = Some(Arc::new(Mutex::new(SharedRunResources {
                 remaining_children,
@@ -173,24 +170,24 @@ impl PartitionRun {
         subtree_context
     }
 
-    pub(crate) fn may_need_file_permit(&self) -> bool {
-        self.may_open_files
+    pub(crate) fn may_need_expansion_permit(&self) -> bool {
+        self.may_need_expansion_permit
             && self
                 .shared_resources
                 .as_ref()
-                .is_none_or(|c| c.lock().resources.file_permit.is_none())
+                .is_none_or(|c| c.lock().resources.expansion_permit.is_none())
     }
 
-    pub(super) fn needs_file_permit(&self, ordinal: usize) -> bool {
-        self.may_need_file_permit()
+    pub(super) fn needs_expansion_permit(&self, ordinal: usize) -> bool {
+        self.may_need_expansion_permit()
             && match self.source.children() {
                 None => false,
                 Some(PartitionSequence::Stored(children)) => {
-                    children.needs_file_permit(self.physical_index(ordinal))
+                    children.needs_expansion_permit(self.physical_index(ordinal))
                 }
                 // A sequence may reveal a file only after materialization. Reserve
                 // before advancing its cursor to bound discovery on virtual tables.
-                Some(PartitionSequence::OnDemand(_)) => self.may_open_files,
+                Some(PartitionSequence::OnDemand(_)) => self.may_need_expansion_permit,
             }
     }
 }

@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Weak};
 
-use super::{DiscoveryGuard, FilePermit, Frontier, PartitionRun, QueuedSubtree};
+use super::{DiscoveryGuard, ExpansionPermit, Frontier, PartitionRun, QueuedSubtree};
 use crate::scan::planner::traversal::SubtreeStep;
 
 #[derive(Debug)]
@@ -54,7 +54,7 @@ impl Eq for Head {}
 #[derive(Debug, Default)]
 pub(super) struct PrefixQueue {
     heads: BinaryHeap<Head>,
-    pioneer: Option<(u64, Weak<super::file_permits::FilePermit>)>,
+    pioneer: Option<(u64, Weak<super::expansion_permits::ExpansionPermit>)>,
     serial: u64,
     pub(super) unclaimed: u128,
 }
@@ -106,18 +106,19 @@ impl Frontier {
     pub(in crate::scan) fn take_prefix(
         self: &Arc<Self>,
         admit: impl FnOnce(u64, SubtreeStep, Option<usize>) -> Option<u64>,
-    ) -> Option<(PrefixWork, Option<Arc<FilePermit>>, DiscoveryGuard)> {
+    ) -> Option<(PrefixWork, Option<Arc<ExpansionPermit>>, DiscoveryGuard)> {
         // Keep the pioneer charged through reservation, including the
         // unsuccessful path. Drop the pin only after releasing the mutex.
         let pioneer;
-        let (work, file_permit, discovery_guard) = {
+        let (work, expansion_permit, discovery_guard) = {
             let mut state = self.state.lock();
             let next = state.prefix.heads.peek()?;
             let (needs, ordinal_count) = match &next.work {
-                PrefixWork::Ready(item) => (item.needs_file_permit, None),
-                PrefixWork::Run(run, ordinal) => {
-                    (run.needs_file_permit(*ordinal), Some(run.ordinal_count))
-                }
+                PrefixWork::Ready(item) => (item.needs_expansion_permit, None),
+                PrefixWork::Run(run, ordinal) => (
+                    run.needs_expansion_permit(*ordinal),
+                    Some(run.ordinal_count),
+                ),
             };
             let expected = admit(next.delivery_row_start, next.work.step(), ordinal_count)?;
             // Reserve space for undiscovered work at the ordered head.
@@ -127,24 +128,28 @@ impl Frontier {
                 .pioneer
                 .as_ref()
                 .filter(|(delivery_row_start, _)| *delivery_row_start == expected)
-                .and_then(|(_, file_permit)| file_permit.upgrade());
-            let mut file_permit = self.try_acquire_file_permit(
+                .and_then(|(_, expansion_permit)| expansion_permit.upgrade());
+            let mut expansion_permit = self.try_acquire_expansion_permit(
                 needs,
                 next.delivery_row_start > expected && pioneer.is_none(),
             )?;
             if next.delivery_row_start == expected
-                && let Some(file_permit) = &file_permit
+                && let Some(expansion_permit) = &expansion_permit
             {
-                state.prefix.pioneer = Some((expected, Arc::downgrade(file_permit)));
+                state.prefix.pioneer = Some((expected, Arc::downgrade(expansion_permit)));
             }
             let mut head = state.prefix.heads.pop()?;
             if let PrefixWork::Ready(item) = &mut head.work
-                && let Some(file_permit) = file_permit.take()
+                && let Some(expansion_permit) = expansion_permit.take()
             {
-                item.subtree.pending_file_permit = Some(file_permit);
+                item.subtree.pending_expansion_permit = Some(expansion_permit);
             }
             state.prefix.unclaimed -= 1;
-            (head.work, file_permit, self.discovery_guard(&mut state))
+            (
+                head.work,
+                expansion_permit,
+                self.discovery_guard(&mut state),
+            )
         };
         if let PrefixWork::Run(run, ordinal) = &work {
             // The heap exclusively owns this run. No lookahead or steal is allowed
@@ -152,7 +157,7 @@ impl Frontier {
             let claimed = run.cursor.claim_at(*ordinal);
             debug_assert_eq!(claimed, Some(*ordinal));
         }
-        Some((work, file_permit, discovery_guard))
+        Some((work, expansion_permit, discovery_guard))
     }
 
     /// Derive the next head from the validated current end and any proven
@@ -194,7 +199,7 @@ mod tests {
     struct VirtualChunks;
 
     impl PartitionSource for VirtualChunks {
-        fn may_open_files(&self) -> bool {
+        fn may_need_expansion_permit(&self) -> bool {
             false
         }
 

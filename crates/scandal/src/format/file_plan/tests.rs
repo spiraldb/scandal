@@ -15,8 +15,8 @@ use crate::format::{ExpansionRequest, ScanRequirements, ZoneAnswers, ZoneGrain};
 use crate::io::{IoLimits, IoScheduler};
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    AggRequest, ConstantLeaf, EvidenceView, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest,
-    Plan, RowSet, SchemaProjection,
+    AggRequest, ConstantLeaf, EvidenceView, FieldId, IoCx, LazyNode, MetadataRequest, Plan, RowSet,
+    SchemaProjection,
 };
 use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use crate::split::{ResolvedDeleteSource, WindowedPlan};
@@ -30,8 +30,8 @@ struct Footer {
 }
 
 impl LazyNode for Footer {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn estimated_physical_rows(&self) -> u64 {
@@ -113,7 +113,7 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
     assert!(plan.has_membership_index(FieldId(0)));
     assert!(plan.exact_summary(&AggRequest::row_count()).is_none());
     assert!(!plan.has_lazy_nodes());
-    assert!(!plan.needs_file_permit());
+    assert!(!plan.needs_expansion_permit());
     assert_eq!(plan.work_units(), 2);
     let mut splitter = Scan::splitter(Arc::clone(&plan), 2).with_child_sources(["first", "second"]);
     let crate::split::SplitterProgress::Done(splits) = splitter.step()? else {
@@ -217,7 +217,7 @@ fn projection_rebinds_only_unchanged_columns_and_preserves_real_opens() -> Vorte
         .with_file_zones(&request, || footer(physical.clone()))
         .plan;
     let projected = projection.apply_file(&plan, &request)?;
-    assert!(projected.needs_file_permit());
+    assert!(projected.needs_expansion_permit());
     assert!(projected.has_membership_index(FieldId(1)));
     assert!(!projected.has_membership_index(FieldId(0)));
     let questions = [MetadataRequest::top_field(

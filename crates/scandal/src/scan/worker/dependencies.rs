@@ -26,8 +26,11 @@ impl WorkerDependencies {
     /// A failed optional metadata or prefix claim may instead report the outstanding
     /// feedback or ordered head. Inspect the pool directly for current capacity.
     #[must_use]
-    pub const fn waiting_for_file_capacity(&self) -> bool {
-        matches!(self.stop_reason, Some(SchedulingStopReason::FileCapacity))
+    pub const fn waiting_for_expansion_capacity(&self) -> bool {
+        matches!(
+            self.stop_reason,
+            Some(SchedulingStopReason::ExpansionCapacity)
+        )
     }
 
     #[must_use]

@@ -42,10 +42,10 @@ pub struct ScanOptions {
     ///
     /// Increasing this value allows high-RTT object stores to overlap metadata opens across
     /// multiple lazy files/partitions simultaneously.
-    pub target_pending_opens_per_worker: usize,
+    pub target_pending_expansions_per_worker: usize,
     /// Scan-wide limit on active lazy files in concat runs.
-    /// A file permit covers cache lookup, expansion and all descendant work. Defaults to unlimited.
-    pub max_active_files_per_scan: usize,
+    /// A expansion permit covers cache lookup, expansion and all descendant work. Defaults to unlimited.
+    pub max_expansion_permits_per_scan: usize,
 }
 
 impl PartialEq for ScanOptions {
@@ -60,8 +60,9 @@ impl PartialEq for ScanOptions {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             }
-            && self.target_pending_opens_per_worker == other.target_pending_opens_per_worker
-            && self.max_active_files_per_scan == other.max_active_files_per_scan
+            && self.target_pending_expansions_per_worker
+                == other.target_pending_expansions_per_worker
+            && self.max_expansion_permits_per_scan == other.max_expansion_permits_per_scan
     }
 }
 
@@ -91,8 +92,8 @@ impl ScanOptions {
             late_mat_gate: LateMatCostGate::new(),
             evidence_policy: EvidencePolicy::Adaptive,
             kv_cache: None,
-            target_pending_opens_per_worker: 1,
-            max_active_files_per_scan: usize::MAX,
+            target_pending_expansions_per_worker: 1,
+            max_expansion_permits_per_scan: usize::MAX,
         }
     }
 
@@ -145,15 +146,15 @@ impl ScanOptions {
 
     /// Sets the per-worker target for pending opens (`>= 1`, default `1`).
     #[must_use]
-    pub const fn with_target_pending_opens_per_worker(mut self, target: usize) -> Self {
-        self.target_pending_opens_per_worker = if target == 0 { 1 } else { target };
+    pub const fn with_target_pending_expansions_per_worker(mut self, target: usize) -> Self {
+        self.target_pending_expansions_per_worker = if target == 0 { 1 } else { target };
         self
     }
 
     /// Bounds active lazy files across workers in concat runs (minimum one).
     #[must_use]
-    pub const fn with_max_active_files_per_scan(mut self, limit: usize) -> Self {
-        self.max_active_files_per_scan = if limit == 0 { 1 } else { limit };
+    pub const fn with_max_expansion_permits_per_scan(mut self, limit: usize) -> Self {
+        self.max_expansion_permits_per_scan = if limit == 0 { 1 } else { limit };
         self
     }
 }

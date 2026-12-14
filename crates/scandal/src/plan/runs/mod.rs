@@ -115,8 +115,8 @@ struct SequenceSlice {
 }
 
 impl PartitionSource for SequenceSlice {
-    fn may_open_files(&self) -> bool {
-        self.sequence.may_open_files()
+    fn may_need_expansion_permit(&self) -> bool {
+        self.sequence.may_need_expansion_permit()
     }
 
     fn partition_count(&self) -> usize {

@@ -285,8 +285,8 @@ struct ProjectedPartitions {
 }
 
 impl PartitionSource for ProjectedPartitions {
-    fn may_open_files(&self) -> bool {
-        self.source.may_open_files()
+    fn may_need_expansion_permit(&self) -> bool {
+        self.source.may_need_expansion_permit()
     }
 
     fn partition_count(&self) -> usize {

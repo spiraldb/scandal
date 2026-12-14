@@ -68,8 +68,8 @@ mod kv_cache_e2e_suite {
     use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
     use scandal::plan::{
         AggRequest, BoundExpression, ColMask, DecodeCx, DeleteSource, DynamicExpressionSource,
-        Emit, FieldMask, FieldMaskOps, FieldPath, FieldSource, IoCx, LazyLayout, LazyNode,
-        LeafNode, NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, and, col,
+        Emit, FieldMask, FieldMaskOps, FieldPath, FieldSource, IoCx, LazyNode, LeafNode,
+        NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, and, col,
         dynamic_expression, get_item, lit, lt, root,
     };
     use scandal_tokio::ScanRuntime;
@@ -776,10 +776,6 @@ mod kv_cache_e2e_suite {
     }
 
     impl LazyNode for CountingLazyNode {
-        fn layout(&self) -> LazyLayout<'_> {
-            LazyLayout::Opaque
-        }
-
         fn estimated_physical_rows(&self) -> u64 {
             self.inner.estimated_physical_rows()
         }

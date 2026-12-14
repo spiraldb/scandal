@@ -14,7 +14,7 @@
 //! An engine supplies a root [Plan], an [operator::scan::ScanRequest] and host resources to
 //! [operator::scan::Scan::builder_with_scheduler]. Binding validates the original physical
 //! domain before a worker can discover, compact or publish any rows.
-//! [format::DirectorySnapshot::prepare] accepts the same request for reusable metadata. Each
+//! [Plan::prepare] accepts the same request for reusable metadata. Each
 //! [operator::scan::PreparedScan::start] allocates a fresh execution over the shared root.
 
 #![allow(

@@ -15,7 +15,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use super::{DirectorySnapshot, ExpansionRequest, FileFormat, PlanPart};
 use crate::io::ObjectSpec;
 use crate::plan::{
-    FileDiscovery, IoCx, LazyLayout, LazyNode, PartitionSequence, Plan, SchemaProjection,
+    ExpansionScope, IoCx, LazyNode, MetadataSource, PartitionSequence, Plan, SchemaProjection,
 };
 
 /// Keeps the files a directory opens while the scan runs, so the host can hand them to later
@@ -137,14 +137,10 @@ impl Directory {
 
     /// Freeze a homogeneous snapshot of reusable metadata without opening files.
     pub fn into_snapshot(self) -> VortexResult<DirectorySnapshot> {
-        if self.files.iter().any(|file| !file.is_reusable_metadata()) {
-            vortex_bail!("layout requires reusable metadata, found an execution-bound node");
-        }
         let file_count = self.files.len();
-        Ok(DirectorySnapshot::from_directory(
-            self.into_plan()?,
-            file_count,
-        ))
+        let root = self.into_plan()?;
+        root.require_restartable()?;
+        Ok(DirectorySnapshot::from_directory(root, file_count))
     }
 
     /// Build a direct root, including transient nodes that cannot outlive this execution.
@@ -188,7 +184,7 @@ struct UnopenedFile {
 }
 
 impl UnopenedFile {
-    async fn open_metadata(
+    async fn load_metadata(
         &self,
         sink: Option<&dyn FileMetadataSink>,
         io: &mut IoCx<'_>,
@@ -205,9 +201,15 @@ impl UnopenedFile {
         // how to look up an existing identity on the scheduler.
         io.bind_object(object)?;
         let file = format.open(object, io).await?;
-        file.layout()
-            .validate_opened()
-            .map_err(|err| vortex_err!("{}: {err}", object.identity.location))?;
+        if file.metadata_source().is_some()
+            || file.expansion_scope() != ExpansionScope::Independent
+            || file.resident_plan().is_some()
+        {
+            vortex_bail!(
+                "{}: expected self-contained file metadata",
+                object.identity.location
+            );
+        }
         self.schema
             .resolve(&self.dtype, file, sink.map(|sink| (sink, object)))
             .map_err(|err| vortex_err!("{}: {err}", object.identity.location))
@@ -219,8 +221,11 @@ impl UnopenedFile {
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<Plan>, Option<u64>)> {
         let file = self
-            .open_metadata(request.file_metadata_sink.as_deref(), io)
+            .load_metadata(request.file_metadata_sink.as_deref(), io)
             .await?;
+        if request.deletes().is_some() && !file.accepts_root_deletes() {
+            vortex_bail!("loaded root cannot bind file-relative deletes");
+        }
         // Preserve the original physical extent for consumers collecting
         // placed parts. Open-time pruning can change the expanded length.
         let rows = file
@@ -235,19 +240,19 @@ impl UnopenedFile {
     }
 }
 
-impl FileDiscovery for UnopenedFile {
-    fn open<'a>(
-        &'a self,
-        sink: Option<&'a dyn FileMetadataSink>,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
-        self.open_metadata(sink, io).boxed()
+impl MetadataSource for UnopenedFile {
+    fn load<'a>(&'a self, io: &'a mut IoCx<'_>) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+        self.load_metadata(io.file_metadata_sink.map(Arc::as_ref), io)
+            .boxed()
     }
 }
 
 impl LazyNode for UnopenedFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Descriptor(self)
+    fn metadata_source(&self) -> Option<&dyn MetadataSource> {
+        Some(self)
+    }
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn is_reusable_metadata(&self) -> bool {

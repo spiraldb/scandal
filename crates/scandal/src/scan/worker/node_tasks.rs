@@ -4,7 +4,6 @@ use vortex_error::vortex_bail;
 
 use super::*;
 use crate::format::SubtreeRequest;
-use crate::plan::LazyLayout;
 
 impl ScanWorker {
     pub(super) fn spawn_delete_task(
@@ -26,38 +25,22 @@ impl ScanWorker {
             .is_some_and(|root| Arc::ptr_eq(root, lazy))
     }
 
-    /// A resident directory is available before any projection. Its
-    /// descriptors must describe the same input as the parent.
-    pub(super) fn directory(node: &dyn LazyNode) -> VortexResult<Option<&Arc<Plan>>> {
-        let LazyLayout::ResidentDirectory(files) = node.layout() else {
-            return Ok(None);
-        };
-        if files.dtype() != node.dtype() {
-            vortex_bail!(
-                "directory changed its declared type from {} to {}",
-                node.dtype(),
-                files.dtype()
-            );
-        }
-        Ok(Some(files))
-    }
-
-    pub(super) fn open_metadata(
+    pub(super) fn load_metadata(
         &self,
         lazy: Arc<dyn LazyNode>,
         speculative: bool,
-    ) -> (OpenStep, NodeTask<Arc<Plan>>) {
+    ) -> (ExpansionStep, NodeTask<Arc<Plan>>) {
         // Keep the scope's funding policy paired with the failure path.
         let (step, scope) = if speculative {
             // A declined batch may still have other published slots.
             // Drop just this subtree's remaining interest on completion.
             (
-                OpenStep::SpeculativeMetadata,
+                ExpansionStep::SpeculativeMetadata,
                 Arc::new(self.registration.io_scope.speculative_child()),
             )
         } else {
             (
-                OpenStep::RequiredMetadata,
+                ExpansionStep::RequiredMetadata,
                 Arc::clone(&self.registration.io_scope),
             )
         };
@@ -67,19 +50,24 @@ impl ScanWorker {
             scope,
             |node, sink, io| {
                 Box::pin(async move {
-                    let LazyLayout::Descriptor(source) = node.layout() else {
-                        vortex_bail!("file no longer offers metadata discovery");
+                    let Some(source) = node.metadata_source() else {
+                        vortex_bail!("node no longer offers metadata discovery");
                     };
-                    let file = source.open(sink.as_deref(), io).await?;
-                    if file.dtype() != node.dtype() {
+                    let scope = node.expansion_scope();
+                    let loaded = source.load(&mut io.for_metadata(sink.as_ref())).await?;
+                    if loaded.dtype() != node.dtype() {
                         vortex_bail!(
-                            "opened metadata changed the descriptor type from {} to {}",
+                            "loaded metadata changed the descriptor type from {} to {}",
                             node.dtype(),
-                            file.dtype()
+                            loaded.dtype()
                         );
                     }
-                    file.layout().validate_opened()?;
-                    Ok(Arc::new(Plan::Lazy(file)))
+                    if loaded.metadata_source().is_some() || loaded.expansion_scope() != scope {
+                        vortex_bail!(
+                            "metadata discovery must terminate in the same expansion scope"
+                        );
+                    }
+                    Ok(Arc::new(Plan::Lazy(loaded)))
                 })
             },
         );

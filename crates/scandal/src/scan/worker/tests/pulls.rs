@@ -37,9 +37,6 @@ impl LazyNode for OpenChild {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
     fn estimated_physical_rows(&self) -> u64 {
         1
     }
@@ -368,7 +365,7 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
             assert!(!io.has_pending_io());
             assert_eq!(io.in_flight_bytes(), 0);
             assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
-            assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+            assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
             assert_eq!(scan.is_cancelled(), !resume);
         }
     }

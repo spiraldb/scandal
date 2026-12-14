@@ -20,8 +20,8 @@ use crate::format::SubtreeDemand;
 use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    DeleteSource, IoCx, LazyLayout, LazyNode, PartitionRowIndex, PartitionSource, Plan,
-    PreloadedDeletes, PruneDecision, RowIdLeaf,
+    DeleteSource, IoCx, LazyNode, PartitionRowIndex, PartitionSource, Plan, PreloadedDeletes,
+    PruneDecision, RowIdLeaf,
 };
 
 static DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -72,10 +72,6 @@ enum File {
 }
 
 impl LazyNode for File {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         5
     }
@@ -173,7 +169,7 @@ fn split(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> VortexResult<Splitt
 struct SparseGroups(AtomicUsize);
 
 impl PartitionSource for SparseGroups {
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         false
     }
 

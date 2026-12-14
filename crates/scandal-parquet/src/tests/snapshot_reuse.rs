@@ -89,7 +89,7 @@ fn collect(
 }
 
 #[test]
-fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
+fn opened_snapshot_rebinds_objects_and_isolates_requests() -> VortexResult<()> {
     let bytes = write_file()?;
     let spec = ObjectSpec::new(
         ObjectIdentity::unique("data.parquet"),
@@ -107,7 +107,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         run_sans_io(&opener, &bytes, open)?.0
     };
     let dtype = file.dtype().clone();
-    let layout = Directory::new(dtype.clone())
+    let snapshot = Directory::new(dtype.clone())
         .opened(Arc::new(file))
         .into_snapshot()?;
     let query = |lo: i64, hi: i64, field, order| -> VortexResult<_> {
@@ -118,7 +118,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         );
         let projection = ColMask::from_indices(vec![field]);
         let request = ScanRequest::project_columns(&dtype, Some(filter), projection)?;
-        layout.prepare(request, order)
+        snapshot.prepare(request, order)
     };
     let early = query(3, 35, FieldId(1), ScanOrder::RowOrdered)?;
     let late = query(93, 121, FieldId(0), ScanOrder::RowOrdered)?;
@@ -197,7 +197,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         Some(filter),
         ColMask::from_indices(vec![FieldId(0)]),
     )?;
-    let live = layout.prepare(request, ScanOrder::Unordered)?;
+    let live = snapshot.prepare(request, ScanOrder::Unordered)?;
     for (scheduler, id, cutoff) in [(&a, id_a, 120), (&b, id_b, 10), (&a, id_a, 85)] {
         let scan = live.start(Arc::clone(scheduler));
         limit.store(cutoff, Ordering::Relaxed);
@@ -218,7 +218,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         )),
         early_scan.emit().clone(),
     );
-    let replaced = layout.prepare(replacement, ScanOrder::Unordered)?.start(a);
+    let replaced = snapshot.prepare(replacement, ScanOrder::Unordered)?.start(a);
     for (scan, object, expected) in [
         (
             early_scan,

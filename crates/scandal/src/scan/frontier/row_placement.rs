@@ -131,7 +131,10 @@ impl RowPlacement {
         // An exact parent still places the lazy child until expansion supplies
         // its own extent. Never manufacture positions for a directory with
         // unknown internal seams.
-        if count.is_none() && self.exact_physical_rows().is_some() && plan.lazy_layout().is_some() {
+        if count.is_none()
+            && self.exact_physical_rows().is_some()
+            && plan.expansion_scope().is_some()
+        {
             return Ok(());
         }
         if count == Some(0) {

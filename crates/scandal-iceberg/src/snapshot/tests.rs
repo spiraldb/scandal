@@ -123,7 +123,7 @@ impl LeafNode for PayloadByte {
 }
 
 #[test]
-fn snapshot_file_permit_covers_payload_until_retirement_or_cancel() -> VortexResult<()> {
+fn snapshot_expansion_permit_covers_payload_until_retirement_or_cancel() -> VortexResult<()> {
     for cancel in [false, true] {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
@@ -151,7 +151,7 @@ fn snapshot_file_permit_covers_payload_until_retirement_or_cancel() -> VortexRes
             Arc::clone(&scheduler),
             ScanOrder::Unordered,
         )?
-        .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+        .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
         .start();
         let mut workers = [scan.worker(), scan.worker()];
         let mut seen = Vec::new();
@@ -172,7 +172,7 @@ fn snapshot_file_permit_covers_payload_until_retirement_or_cancel() -> VortexRes
                 pending.extend(reads);
             }
             assert_eq!(pending.len(), 1);
-            assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+            assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
             let read = &pending[0];
             assert!(objects.contains(&read.object) && !seen.contains(&read.object));
             seen.push(read.object);
@@ -181,7 +181,7 @@ fn snapshot_file_permit_covers_payload_until_retirement_or_cancel() -> VortexRes
                 for worker in &mut workers {
                     assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
                 }
-                assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+                assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
             }
             scheduler.complete(
                 read.id,
@@ -205,7 +205,7 @@ fn snapshot_file_permit_covers_payload_until_retirement_or_cancel() -> VortexRes
         scheduler.take_reads(2, &mut extra);
         assert!(extra.is_empty());
         assert_eq!(rows, if cancel { 0 } else { 2 });
-        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+        assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
         assert!(scan.shared_work_exhausted());
     }
     Ok(())

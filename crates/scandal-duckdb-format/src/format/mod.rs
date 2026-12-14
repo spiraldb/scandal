@@ -17,8 +17,8 @@ use scandal::compile::{CompiledConjunct, EvidenceEvaluator};
 use scandal::format::ExpandedFile;
 use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
+use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, IoCx, MetadataRequest, ValueBound, ZoneSource};
-use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -222,8 +222,8 @@ fn falsifies(
 }
 
 impl LazyNode for DuckDbFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn is_reusable_metadata(&self) -> bool {

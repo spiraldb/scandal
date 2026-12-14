@@ -57,6 +57,10 @@ impl DirectorySnapshot {
 }
 
 impl PartitionSource for CatalogPartitions {
+    fn is_reusable_metadata(&self) -> bool {
+        true
+    }
+
     fn partition_count(&self) -> usize {
         self.catalog.file_count()
     }
@@ -65,7 +69,7 @@ impl PartitionSource for CatalogPartitions {
         &self.dtype
     }
 
-    fn file_descriptor(&self, ordinal: usize) -> Option<Arc<dyn LazyNode>> {
+    fn partition_descriptor(&self, ordinal: usize) -> Option<Arc<dyn LazyNode>> {
         Some(self.unopened(ordinal))
     }
 

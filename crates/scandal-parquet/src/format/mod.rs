@@ -19,7 +19,7 @@ use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
 use scandal::plan::{
-    AggRequest, ColMask, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, ValueBound,
+    AggRequest, ColMask, FieldId, IoCx, LazyNode, MetadataRequest, Plan, ValueBound,
 };
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -167,8 +167,8 @@ impl ParquetFile {
 }
 
 impl LazyNode for ParquetFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn is_reusable_metadata(&self) -> bool {

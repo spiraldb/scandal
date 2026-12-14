@@ -92,8 +92,8 @@ async fn static_and_live_filters_share_the_lazy_directory_budget()
         let scan = run.state.scan();
         assert!(Arc::ptr_eq(scan.plan(), source.table().plan()));
         assert_eq!(source.output_partitions, 2);
-        assert_eq!(scan.options().max_active_files_per_scan, 1);
-        assert_eq!(scan.options().target_pending_opens_per_worker, 1);
+        assert_eq!(scan.options().max_expansion_permits_per_scan, 1);
+        assert_eq!(scan.options().target_pending_expansions_per_worker, 1);
         streams.push(futures::stream::select(
             first,
             source.execute(1, ctx.task_ctx())?,
@@ -339,7 +339,7 @@ async fn coalescing_gap_does_not_replan_the_scan() -> Result<(), Box<dyn std::er
         observations.push((
             opened.request.hints().coarse_morsels,
             parts.len(),
-            state.scan().options().max_active_files_per_scan,
+            state.scan().options().max_expansion_permits_per_scan,
         ));
         let batches = collect(plan, ctx.task_ctx()).await?;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);

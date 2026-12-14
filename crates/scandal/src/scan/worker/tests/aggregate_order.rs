@@ -7,6 +7,7 @@ use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 
 use super::*;
+use crate::plan::ExpansionScope;
 use crate::scan::ScanWorker;
 
 #[derive(Debug)]
@@ -508,12 +509,15 @@ fn checked_sum_handoff_preserves_prior_prefix() -> VortexResult<()> {
 #[derive(Debug)]
 struct Manifest(Arc<Plan>, bool);
 impl LazyNode for Manifest {
-    fn layout(&self) -> LazyLayout<'_> {
+    fn expansion_scope(&self) -> ExpansionScope {
         if self.1 {
-            LazyLayout::ResidentDirectory(&self.0)
+            ExpansionScope::Independent
         } else {
-            LazyLayout::Directory
+            ExpansionScope::Container
         }
+    }
+    fn resident_plan(&self) -> Option<&Arc<Plan>> {
+        self.1.then_some(&self.0)
     }
     fn dtype(&self) -> &DType {
         self.0.dtype()
@@ -534,7 +538,7 @@ impl LazyNode for Manifest {
 }
 
 #[test]
-fn nested_directory_cannot_revoke_an_opaque_parent_file_permit() -> VortexResult<()> {
+fn nested_directory_cannot_revoke_an_opaque_parent_expansion_permit() -> VortexResult<()> {
     for resident in [true, false] {
         let opaque = |inner: Arc<Plan>| {
             Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
@@ -555,7 +559,7 @@ fn nested_directory_cannot_revoke_an_opaque_parent_file_permit() -> VortexResult
         ));
         let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
         let scan = Scan::builder(input, request, ScanOrder::RowOrdered)?
-            .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+            .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .start();
         let mut worker = scan.worker();
         let mut values = Vec::new();
@@ -570,14 +574,14 @@ fn nested_directory_cannot_revoke_an_opaque_parent_file_permit() -> VortexResult
             }
         }
         assert_eq!(values, [11, 22, 33]);
-        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
-        assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
+        assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
+        assert_eq!(scan.resource_snapshot().peak_expansion_permits, 1);
     }
     Ok(())
 }
 
 #[test]
-fn checked_sum_inherits_one_file_permit_through_nested_files() -> VortexResult<()> {
+fn checked_sum_inherits_one_expansion_permit_through_nested_files() -> VortexResult<()> {
     let lazy = |inner: Arc<Plan>| {
         Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
             dtype: inner.dtype().clone(),
@@ -591,7 +595,7 @@ fn checked_sum_inherits_one_file_permit_through_nested_files() -> VortexResult<(
         dtype.clone(),
         vec![lazy(singleton(i64::MAX)), lazy(singleton(1))],
     );
-    // An intermediate directory cannot release the opaque parent's file permit.
+    // An intermediate directory cannot release the opaque parent's expansion permit.
     let prefix = Arc::new(Plan::Lazy(Arc::new(Manifest(prefix, false))));
     let manifest = lazy(Plan::from_partitions(dtype.clone(), vec![prefix, suffix]));
     let sum = AggRequest::root(dtype, SumV2.bind(NumericalAggregateOpts::default()));
@@ -601,7 +605,7 @@ fn checked_sum_inherits_one_file_permit_through_nested_files() -> VortexResult<(
         ScanRequest::from(Arc::new(request)),
         ScanOrder::Unordered,
     )?
-    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+    .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
     .start();
     let mut worker = scan.worker();
     for _ in 0..256 {
@@ -609,14 +613,14 @@ fn checked_sum_inherits_one_file_permit_through_nested_files() -> VortexResult<(
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             ScanWorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
             ScanWorkerProgress::Done => {
-                assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
-                assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+                assert_eq!(scan.resource_snapshot().peak_expansion_permits, 1);
+                assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
                 assert_sum_overflow(worker.finish_aggregates());
                 return Ok(());
             }
         }
     }
-    panic!("nested checked sum stalled with a single file permit")
+    panic!("nested checked sum stalled with a single expansion permit")
 }
 
 #[test]

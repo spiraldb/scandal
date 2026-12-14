@@ -74,7 +74,7 @@ impl PartitionSequence {
     fn expand_by_ordinal(&self) -> bool {
         match self {
             Self::Stored(_) => true,
-            Self::OnDemand(source) => source.may_open_files(),
+            Self::OnDemand(source) => source.may_need_expansion_permit(),
         }
     }
 
@@ -165,7 +165,9 @@ impl Plan {
             let Self::Lazy(node) = self else {
                 vortex_bail!("file-relative deletes require an unexpanded file root");
             };
-            node.layout().validate_delete_target()?;
+            if !node.accepts_root_deletes() {
+                vortex_bail!("file-relative deletes require an unexpanded file root");
+            }
         }
         Ok(())
     }

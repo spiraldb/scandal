@@ -74,7 +74,7 @@ fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
                 query(Arc::clone(&cutoff))?,
                 ScanOrder::Unordered,
             )?
-            .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+            .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .start_partials(NonZeroUsize::new(2).expect("positive cap"))?;
             let mut batches = Vec::new();
             let mut producer = scan.worker();
@@ -99,17 +99,17 @@ fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
                 let first = merge(&scan, &batches, 2)?;
                 assert_eq!(first[0], Scalar::from(2_u64));
                 assert_eq!(first[1].as_primitive().as_::<u64>(), Some(3 + 6 * file));
-                assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+                assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
                 cutoff.0.store(after, Ordering::Release);
                 if replace {
                     drop(producer);
-                    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+                    assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
                     producer = scan.worker();
                 }
             }
             batches.extend(host.drive(std::iter::once((producer, Rendezvous::Solo))));
             assert_eq!(counts(), [1, 1]);
-            assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+            assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
             assert!(!scan.has_unclaimed_work());
 
             let output = merge(&scan, &batches, 2)?;

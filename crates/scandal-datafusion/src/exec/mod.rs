@@ -761,8 +761,8 @@ impl ScandalExec {
         .with_session(self.vortex_session.clone())
         .map_options(|options| {
             options
-                .with_target_pending_opens_per_worker(budget)
-                .with_max_active_files_per_scan(budget)
+                .with_target_pending_expansions_per_worker(budget)
+                .with_max_expansion_permits_per_scan(budget)
         });
         if let Some(kv) = self.kv_cache() {
             builder = builder.with_kv_cache(Arc::clone(kv));

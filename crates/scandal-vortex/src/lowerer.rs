@@ -54,7 +54,7 @@ impl PartitionSource for VortexStructSequence {
         true
     }
 
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         false
     }
 
