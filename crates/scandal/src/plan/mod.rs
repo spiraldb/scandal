@@ -31,6 +31,7 @@ mod visibility;
 mod work_units;
 mod zone_selection;
 mod zones;
+pub(crate) use zones::FieldProofs;
 pub use zones::ZoneBinding;
 
 use std::hash::{Hash, Hasher};

@@ -152,7 +152,7 @@ impl ScanWorker {
                         DeleteAction::Fetch => {
                             self.prune_before_io(
                                 data,
-                                &subtree.satisfaction_by_slot,
+                                &mut subtree.satisfaction_by_slot,
                                 &mut selection.live_rows,
                             )?;
                             if selection.live_rows.is_empty() {
@@ -202,7 +202,7 @@ impl ScanWorker {
                         .has_any_dynamic_conjunct()
                         .then(|| self.current_dyn_gens());
                     let acquisition =
-                        self.acquire_subtree_evidence(&subtree, &sources, demand, rows)?;
+                        self.acquire_subtree_evidence(&mut subtree, &sources, demand, rows)?;
                     let subtree_evidence = SubtreeEvidence {
                         physical_rows: rows,
                         zones: sources.zones,

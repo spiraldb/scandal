@@ -150,6 +150,9 @@ impl PartitionRun {
         morsel: &mut Morsel,
         order: &SubtreeRanking,
     ) -> VortexResult<Option<Self>> {
+        if morsel.subtree_context.ranked_span_start.is_some() {
+            return Ok(None);
+        }
         let mut offered = morsel
             .subtree_context
             .zone_ranking
@@ -611,7 +614,7 @@ impl RunChild<'_> {
             .ok_or_else(|| vortex_err!("selected partition has no physical boundaries"))?;
         let (rows, origin) = match self.run.source {
             RunSource::ZoneSpans { .. } => {
-                subtree_context.owner_row_offset = span.parent_row_range().start;
+                subtree_context.ranked_span_start = Some(span.parent_row_range().start);
                 (
                     selection.live_rows.intersect_range(span.parent_row_range()),
                     0,

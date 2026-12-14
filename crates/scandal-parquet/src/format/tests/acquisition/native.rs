@@ -2,6 +2,7 @@
 //! requests that retain physical positions until after splitting.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use bytes::Bytes;
@@ -12,6 +13,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataR
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::compile::ScanProgram;
+use scandal::compile::evidence::ZoneFacts;
 use scandal::format::{ScanRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
@@ -19,8 +21,8 @@ use scandal::operator::scan::{
     EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanRequest, ScanWorkerProgress, SubtreeRanking,
 };
 use scandal::plan::{
-    AggRequest, ColMask, CompareOperator, DeleteSource, Emit, FieldId, IoCx, MetadataRequest, Plan,
-    RowSet, ValueBound, bound, col, dynamic,
+    AggRequest, BoundExpression, ColMask, CompareOperator, DeleteSource, Emit, FieldId, FieldMask,
+    FieldSource, IoCx, MetadataRequest, Plan, RowSet, ValueBound, bound, col, dynamic,
 };
 use scandal::split::WindowedPlan;
 use scandal::{Splitter, SplitterProgress};
@@ -29,6 +31,7 @@ use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
+use vortex_array::dtype::DType;
 use vortex_array::scalar::{Scalar, ScalarValue};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
@@ -413,6 +416,76 @@ fn resident_pages_precede_cold_bloom_and_lazy_deletes() -> VortexResult<()> {
 }
 
 #[test]
+fn proven_surviving_pages_skip_bloom_and_key_payload() -> VortexResult<()> {
+    // A third, mixed page leaves a residual even though the second
+    // page is proven true. The lookup must remain eligible in that case.
+    for mixed in [false, true] {
+        let mut keys = vec![0; 16];
+        keys.extend([50; 16]);
+        if mixed {
+            keys.extend([50; 16]);
+            keys[32] = 0;
+        }
+        let bytes = write_keys(UInt64Array::from(keys), 48)?;
+        let (scheduler, object, file) = open_file(&bytes, ObjectLatencyProfile::in_memory(), true)?;
+        let key = file.metadata().row_group(0).column(0);
+        let bloom = u64::try_from(
+            key.bloom_filter_offset()
+                .ok_or_else(|| vortex_err!("missing Bloom"))?,
+        )?;
+        let (start, len) = key.byte_range();
+        let plan = ParquetPlanBuilder::new(ParquetSession::new(), object)
+            .with_file_len(bytes.len() as u64)
+            .with_target_morsel_rows(None)
+            .with_membership_leaves(vec![0])
+            .build(Arc::clone(file.metadata()))?;
+        let predicate = bound::eq(bound::col("id", plan.dtype().clone()), bound::lit(50_u64));
+        let request = ScanRequest::project_columns(
+            plan.dtype(),
+            Some(predicate),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?;
+        let scan = Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?
+            .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::WaitForEvidence))
+            .start();
+        let trace = Trace::drive(&scan, object, bytes, |_| {})?;
+        let end = if mixed { 48 } else { 32 };
+        assert_eq!(
+            trace.payload,
+            (16..end).filter(|&i| i != 32).collect::<Vec<_>>()
+        );
+        assert_eq!(trace.touches(bloom..bloom + 1), mixed, "{:?}", trace.reads);
+        assert_eq!(
+            trace.touches(start..start + len),
+            mixed,
+            "{:?}",
+            trace.reads
+        );
+        assert_eq!(scan.telemetry().static_zones_pruned, 1);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct RankingFields {
+    fields: Arc<dyn FieldSource>,
+    requests: AtomicUsize,
+}
+
+impl FieldSource for RankingFields {
+    fn dtype(&self) -> &DType {
+        self.fields.dtype()
+    }
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        self.fields.field_plans(masks)
+    }
+    fn cached_field_facts(&self, input: &BoundExpression) -> Option<Arc<ZoneFacts>> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.fields.cached_field_facts(input)
+    }
+}
+
+#[test]
 fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> {
     let file = Fixture::new()?;
     let schema = file.builder().build(Arc::clone(&file.meta))?;
@@ -429,12 +502,19 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
         .with_page_filters(program.conjuncts(), true)
         .build(Arc::clone(&file.meta))?;
     let clipped = WindowedPlan::slice(&plan, 20..100)?;
-    let Plan::Struct { fields, .. } = clipped.as_ref() else {
+    let Plan::Struct { fields, row_count } = clipped.as_ref() else {
         vortex_bail!("expected a clipped struct")
     };
     assert!(fields.resident_field_plan(FieldId(0)).is_none());
+    let observed = Arc::new(RankingFields {
+        fields: Arc::clone(fields),
+        requests: AtomicUsize::new(0),
+    });
     let scan = Scan::builder_with_scheduler(
-        Arc::clone(&clipped),
+        Arc::new(Plan::Struct {
+            row_count: *row_count,
+            fields: Arc::<RankingFields>::clone(&observed),
+        }),
         ScanRequest::project_columns(dtype, None, payload)?,
         Arc::clone(&file.scheduler),
         ScanOrder::Unordered,
@@ -446,6 +526,7 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
         trace.payload,
         (80..100).chain(40..80).chain(20..40).collect::<Vec<_>>()
     );
+    assert_eq!(observed.requests.load(Ordering::Relaxed), 1);
     assert!(fields.resident_field_plan(FieldId(0)).is_none());
     Ok(())
 }

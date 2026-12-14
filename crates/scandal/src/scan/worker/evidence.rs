@@ -7,6 +7,7 @@ use super::alternative::FilterReadRace;
 use super::opportunity::FilterInput;
 use super::*;
 use crate::compile::evidence::ProofBatch;
+use crate::plan::FieldProofs;
 use crate::scan::EvidenceEvent;
 use crate::scan::planner::expansion::EvidenceUse;
 use crate::scan::planner::fields::FieldDemand;
@@ -100,14 +101,34 @@ impl ScanWorker {
         if execution.evaluated_col_evidence.contains(&key) {
             return Ok(true);
         }
-        let Some(binding) = self.planner.evidence_binding(
+        let found = self.apply_field_proofs(
             idx,
-            EvidenceScope::Root,
-            &execution.satisfaction_by_slot,
-        ) else {
+            &mut execution.morsel.plan.field_proofs(),
+            active,
+            &mut execution.satisfaction_by_slot,
+        )?;
+        if found {
+            execution.evaluated_col_evidence.insert(key);
+        }
+        Ok(found)
+    }
+
+    /// A field proof only transfers row selections and static satisfaction
+    /// to its owner. Dynamic snapshots may narrow rows but cannot satisfy.
+    fn apply_field_proofs(
+        &mut self,
+        idx: usize,
+        fields: &mut FieldProofs<'_>,
+        active: &mut RowSet,
+        satisfaction: &mut SatisfactionBySlot,
+    ) -> VortexResult<bool> {
+        let Some(binding) = self
+            .planner
+            .evidence_binding(idx, EvidenceScope::Root, satisfaction)
+        else {
             return Ok(false);
         };
-        let mut fields = execution.morsel.plan.field_proofs();
+        let generation = self.bound_generation(idx);
         let mut found = false;
         for (satisfies, proof) in [(false, binding.falsify), (true, binding.satisfy)] {
             let Some(proof) = proof else { continue };
@@ -130,14 +151,13 @@ impl ScanWorker {
                 Some(&result.bounds),
                 progress,
                 active,
-                &mut execution.satisfaction_by_slot,
+                satisfaction,
             ) {
                 break;
             }
         }
         if found {
-            execution.evaluated_col_evidence.insert(key);
-            FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, idx, active);
+            FieldDemand::promote_partial(satisfaction, idx, active);
         }
         Ok(found)
     }
@@ -363,12 +383,11 @@ impl ScanWorker {
     }
 
     /// Check the already resident child partitions before admitting a
-    /// lookup or a delete read. Carry only surviving physical positions
-    /// across the boundary, never a child ordinal or a satisfaction mask.
+    /// lookup or a delete read. Deletes preserve physical coordinates.
     pub(super) fn prune_before_io(
         &mut self,
         mut plan: &Arc<Plan>,
-        satisfaction: &[ConjunctSatisfaction],
+        satisfaction: &mut SatisfactionBySlot,
         active: &mut RowSet,
     ) -> VortexResult<()> {
         while let Plan::Deleted { data, .. } = plan.as_ref() {
@@ -380,39 +399,21 @@ impl ScanWorker {
         self.refresh_all_dynamic_proofs();
         let mut fields = plan.field_proofs();
         for idx in 0..self.planner.request.program().conjuncts.len() {
-            let Some(binding) =
-                self.planner
-                    .evidence_binding(idx, EvidenceScope::Root, satisfaction)
-            else {
-                continue;
-            };
-            let Some(proof) = binding.falsify else {
-                continue;
-            };
-            let Some(result) = fields.evaluate(&proof, &mut self.exec_ctx)? else {
-                continue;
-            };
-            if result.mask.all_false() {
-                continue;
-            }
-            let mut progress = PruningEvidence::new(result.bounds.len(), 0);
-            progress.falsify(&result.mask, binding.strength);
-            let decision = progress.finish(&result.bounds, active, &mut []);
-            self.record_evidence(
-                &decision,
-                self.planner.request.program().is_scalar_aggregate(),
-            );
-            *active = decision.candidate_rows;
+            self.apply_field_proofs(idx, &mut fields, active, satisfaction)?;
             if active.is_empty() {
-                break;
+                return Ok(());
             }
+        }
+        // A later rejection may leave only rows covered by an earlier proof.
+        for idx in 0..satisfaction.len() {
+            FieldDemand::promote_partial(satisfaction, idx, active);
         }
         Ok(())
     }
 
     pub(super) fn acquire_subtree_evidence(
         &mut self,
-        subtree: &PendingSubtree,
+        subtree: &mut PendingSubtree,
         sources: &Sources,
         demand: EvidenceUse,
         rows: u64,
@@ -469,9 +470,22 @@ impl ScanWorker {
             return Ok(EvidencePoll::Ready(Some(progress)));
         }
         let mut active = subtree.rows(rows).into_owned();
-        self.prune_before_io(&subtree.plan, &subtree.satisfaction_by_slot, &mut active)?;
+        self.prune_before_io(
+            &subtree.plan,
+            &mut subtree.satisfaction_by_slot,
+            &mut active,
+        )?;
         progress.restrict_acquisition(&active, rows);
-        if progress.exhausted_in(bounds) {
+        // Keep the scope of each proof attached even if a competing read
+        // retires an outstanding probe before it returns.
+        subtree.restrict(active, rows);
+        pending.retain(|idx| {
+            !matches!(
+                subtree.satisfaction_by_slot.get(idx),
+                Some(ConjunctSatisfaction::All)
+            )
+        });
+        if pending.is_empty() || progress.exhausted_in(bounds) {
             return Ok(EvidencePoll::Ready(Some(progress)));
         }
         let bytes = pending.bytes();

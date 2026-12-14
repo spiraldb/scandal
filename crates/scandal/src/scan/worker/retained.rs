@@ -149,8 +149,10 @@ impl ScanWorker {
                 recheck.zones.zone_base_row_offset,
                 physical_row_range,
             ) {
-                self.stats.dynamic_zones_pruned +=
-                    window.prune(live_rows, subtree_context.owner_row_offset);
+                self.stats.dynamic_zones_pruned += window.prune(
+                    live_rows,
+                    subtree_context.ranked_span_start.unwrap_or_default(),
+                );
                 if live_rows.is_empty() {
                     break;
                 }

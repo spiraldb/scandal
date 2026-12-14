@@ -98,8 +98,7 @@ impl SubtreeContext {
 }
 
 impl ZoneRankingSource {
-    /// Prefer a warmed physical sort column. A ranked claim revisits its
-    /// owner with a selection confined to one zone and must not rank again.
+    /// Prefer a warmed physical sort column for a terminal owner.
     pub(super) fn for_field(
         plan: &Plan,
         live: &RowSet,

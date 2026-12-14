@@ -65,9 +65,9 @@ pub(crate) struct SubtreeContext {
     /// this child happens to be fully selected.
     pub(crate) request_restricted: bool,
     pub(crate) zone_rechecks: SmallVec<[ZoneRecheck; 1]>,
-    /// A ranked span keeps its owner's row origin. Credit only zone starts
-    /// within this particular subtree when a dynamic proof advances.
-    pub(crate) owner_row_offset: u64,
+    /// A span already consumed its owner's ranking, even at offset zero.
+    /// Credit only zone starts in that span when a dynamic proof advances.
+    pub(crate) ranked_span_start: Option<u64>,
     pub(super) zone_ranking: Option<Arc<super::run_source::ZoneRankingSource>>,
     pub(crate) resources: SubtreeResources,
 }

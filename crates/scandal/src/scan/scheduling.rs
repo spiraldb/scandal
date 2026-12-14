@@ -105,8 +105,6 @@ impl EvidenceBinding {
 #[derive(Default)]
 pub(super) struct EvidenceQueue {
     entries: Vec<(usize, EvidencePlan)>,
-    shared: usize,
-    probes: usize,
 }
 
 impl EvidenceQueue {
@@ -114,15 +112,22 @@ impl EvidenceQueue {
         if plan.index.is_none() && plan.falsify.is_none() && plan.satisfy.is_none() {
             return;
         }
-        self.shared = self.shared.max(plan.zone_bytes.unwrap_or_default());
-        self.probes = self
-            .probes
-            .saturating_add(plan.index_bytes.unwrap_or_default());
         self.entries.push((idx, plan));
     }
 
+    /// Only unissued work can be retired by a newly acquired field proof.
+    pub(super) fn retain(&mut self, mut needed: impl FnMut(usize) -> bool) {
+        self.entries.retain(|(idx, _)| needed(*idx));
+    }
+
     pub(super) fn bytes(&self) -> usize {
-        self.shared.saturating_add(self.probes)
+        let mut shared = 0;
+        let mut probes = 0usize;
+        for (_, plan) in &self.entries {
+            shared = shared.max(plan.zone_bytes.unwrap_or_default());
+            probes = probes.saturating_add(plan.index_bytes.unwrap_or_default());
+        }
+        shared.saturating_add(probes)
     }
 
     pub(super) fn is_empty(&self) -> bool {
