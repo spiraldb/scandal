@@ -37,9 +37,9 @@ use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::Compression;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::compile::ScanProgram;
 use scandal::format::ScanHints;
 use scandal::host::HostIoDriver;
+use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
@@ -49,7 +49,7 @@ use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
     ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
-use scandal_bench::open::expand_program;
+use scandal_bench::open::expand_request;
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledMetrics, ThrottledObjectStore};
 use scandal_parquet::{ParquetFile, ParquetSession};
 use scandal_tokio::ObjectStoreDriver;
@@ -1319,11 +1319,11 @@ fn variant_shredded_arrow_schema() -> Arc<Schema> {
     ]))
 }
 
-fn build_pre_open_program(
+fn build_pre_open_request(
     session: &VortexSession,
     proj_mask: &ColMask,
     mode: QueryMode,
-) -> BenchResult<Option<Arc<ScanProgram>>> {
+) -> BenchResult<Option<ScanRequest>> {
     match mode {
         QueryMode::Project => Ok(None),
         QueryMode::LineitemZeroIoAgg { .. } => {
@@ -1344,7 +1344,10 @@ fn build_pre_open_program(
             ) {
                 aggs.push(r);
             }
-            Ok(Some(Arc::new(ScanProgram::compile_aggregates(None, aggs))))
+            Ok(Some(ScanRequest::new(
+                None,
+                scandal::plan::Emit::scalar_aggregate(aggs),
+            )))
         }
         QueryMode::LineitemFilter => {
             let dt = DatasetGen::lineitem_dtype();
@@ -1358,22 +1361,22 @@ fn build_pre_open_program(
                 ),
             )
             .bind(&dt)?;
-            Ok(Some(Arc::new(ScanProgram::compile(
+            Ok(Some(ScanRequest::project_columns(
                 &dt,
                 Some(flt),
                 proj_mask.clone(),
-            )?)))
+            )?))
         }
         QueryMode::VectorTagLt { max_tag } => {
             let dt = session
                 .arrow()
                 .from_arrow_schema(vector_1536_arrow_schema().as_ref())?;
             let flt = lt(col("tag"), lit(max_tag)).bind(&dt)?;
-            Ok(Some(Arc::new(ScanProgram::compile(
+            Ok(Some(ScanRequest::project_columns(
                 &dt,
                 Some(flt),
                 proj_mask.clone(),
-            )?)))
+            )?))
         }
         QueryMode::VariantTenantFilter {
             target_tenant,
@@ -1387,11 +1390,11 @@ fn build_pre_open_program(
                 eq(col("tenant_id"), lit(target_tenant)),
             )
             .bind(&dt)?;
-            Ok(Some(Arc::new(ScanProgram::compile(
+            Ok(Some(ScanRequest::project_columns(
                 &dt,
                 Some(flt),
                 proj_mask.clone(),
-            )?)))
+            )?))
         }
     }
 }
@@ -1437,7 +1440,7 @@ async fn run_single_scandal_parquet(
     scheduler.register(spec.clone());
 
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let pre_program = build_pre_open_program(session, &proj_mask, mode)?;
+    let pre_request = build_pre_open_request(session, &proj_mask, mode)?;
 
     #[cfg(unix)]
     let local_fd: Option<(Arc<File>, u64)> = match local_path {
@@ -1465,10 +1468,10 @@ async fn run_single_scandal_parquet(
         };
         let open_fut = async {
             let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
-            expand_program(
+            expand_request(
                 &file,
                 session,
-                pre_program,
+                pre_request,
                 proj_mask,
                 ScanHints {
                     target_morsel_rows: morsel_target,
@@ -2048,7 +2051,7 @@ async fn run_single_scandal_vortex(
     scheduler.register(spec.clone());
 
     let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
-    let pre_program = build_pre_open_program(session, &proj_mask, mode)?;
+    let pre_request = build_pre_open_request(session, &proj_mask, mode)?;
 
     #[cfg(unix)]
     let opened_local_fd: Option<Arc<File>> = match local_fs_path {
@@ -2065,10 +2068,10 @@ async fn run_single_scandal_vortex(
             let mut node_io = IoCx::new(&scope, &mut io_sess);
             let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
             // Object storage favours whole zones per morsel over the default target.
-            let (request, plan) = expand_program(
+            let (request, plan) = expand_request(
                 &node,
                 session,
-                pre_program,
+                pre_request,
                 proj_mask,
                 ScanHints {
                     coarse_morsels: is_cloud,

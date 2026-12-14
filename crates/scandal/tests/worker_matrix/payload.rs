@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalRead, PhysicalReadId,
     PhysicalReadResult, ReadTarget,
@@ -11,6 +10,7 @@ use scandal::io::{
 use scandal::kernel::LateMaterializationMode::{self, AlwaysFuseSingleRtt, AlwaysLate};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
+use scandal::plan::Emit;
 use scandal::plan::{
     DecodeCx, FieldMask, FieldMaskOps, FieldSource, LeafNode, Plan, ReadBuffers, RowSet, col, gt,
     lit,
@@ -132,16 +132,16 @@ fn trial(
             )))),
         ],
     });
-    let query = ScanProgram::compile_project(
+    let request = ScanRequest::new(
         Some(gt(col("key"), lit(0_u64)).bind(fields.dtype())?),
-        col("payload").bind(fields.dtype())?,
+        Emit::Project(col("payload").bind(fields.dtype())?),
     );
     let scan = Scan::builder_with_scheduler(
         Arc::new(Plan::Struct {
             row_count: 1,
             fields,
         }),
-        ScanRequest::from(Arc::new(query)),
+        request,
         Arc::clone(&io),
         ScanOrder::RowOrdered,
     )?

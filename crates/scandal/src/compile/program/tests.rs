@@ -1,19 +1,28 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::{ScalarFnId, ScalarFnVTable};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_expr::stats::rewrite::StatsRewriteRule;
+use vortex_expr::stats::session::StatsSessionExt;
 use vortex_expr::{ArrayExprExt, and_collect};
 use vortex_functions::between::Between;
+use vortex_session::VortexSession;
 
 use crate::compile::EvidenceEvaluator;
+use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    ColMask, CompareOperator, FieldId, FloatOrder, ScalarCompareMode, and, bound, col,
-    compare_with_mode, gt_eq, lit, lt_eq, or,
+    ColMask, CompareOperator, FieldId, FieldMask, FieldPath, FloatOrder, ScalarCompareMode, SlotId,
+    and, bound, col, compare_with_mode, gt_eq, lit, lt_eq, or,
 };
 
 use super::ScanProgram;
@@ -395,5 +404,63 @@ fn conjunct_priors_rank_q6_and_q12_tight_before_open_and_multicolumn() -> Vortex
         assert!(program_q12.conjunct_priors[s] < program_q12.conjunct_priors[m]);
     }
 
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ObserveComparison(Arc<AtomicBool>);
+
+impl StatsRewriteRule for ObserveComparison {
+    fn scalar_fn_id(&self) -> ScalarFnId {
+        Compare.id()
+    }
+
+    fn falsify(
+        &self,
+        _: &BoundExpression,
+        _: &VortexSession,
+    ) -> VortexResult<Option<BoundExpression>> {
+        self.0.store(true, Ordering::Relaxed);
+        Ok(None)
+    }
+}
+
+#[test]
+fn session_projections_keep_nested_slots_and_extension_rules() -> VortexResult<()> {
+    let number = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let field = |name: &'static str, dtype| {
+        DType::Struct(
+            StructFields::new(FieldNames::from([name]), vec![dtype]),
+            Nullability::NonNullable,
+        )
+    };
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["id", "user"]),
+            vec![number.clone(), field("address", field("zip", number))],
+        ),
+        Nullability::NonNullable,
+    );
+    let zip_path = FieldPath::from_name("user").push("address").push("zip");
+    let masks = [FieldMask::Exact(zip_path.clone())];
+    let session = VortexSession::empty();
+    let invoked = Arc::new(AtomicBool::new(false));
+    session
+        .stats()
+        .register_rewrite(ObserveComparison(invoked.clone()));
+    let filter = |threshold| gt_eq(col("id"), lit(threshold)).bind(&dtype);
+    let nested =
+        ScanRequest::project_masks_with_session(&dtype, Some(filter(1_i64)?), &masks, &session)?;
+    assert!(invoked.swap(false, Ordering::Relaxed));
+    assert_eq!(nested.program.slot_for_path(&zip_path), Some(SlotId(0)));
+    let columns = ScanRequest::project_columns_with_session(
+        &dtype,
+        Some(filter(2_i64)?),
+        ColMask::from_masks(masks.to_vec()),
+        &session,
+    )?;
+    assert!(invoked.load(Ordering::Relaxed));
+    assert_eq!(columns.decode_columns(), nested.decode_columns());
+    assert_eq!(columns.program.slot_for_path(&zip_path), Some(SlotId(0)));
     Ok(())
 }

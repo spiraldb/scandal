@@ -34,7 +34,6 @@ use std::sync::Arc;
 
 use crate::VortexPlanBuilder;
 use bytes::Bytes;
-use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::operator::scan::ScanRequest;
@@ -184,11 +183,11 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
         bound::col("filter_col", schema_dt.clone()),
         bound::lit(50_i64),
     );
-    let program_unproj = Arc::new(ScanProgram::compile(
+    let request_unproj = ScanRequest::project_columns(
         &schema_dt,
         Some(pred_unproj),
         ColMask::from_indices(vec![FieldId(1)]),
-    )?);
+    )?;
 
     let sched1 = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj1 = sched1.register(ObjectSpec::new(
@@ -207,9 +206,10 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
         let builder = VortexPlanBuilder::new(session.clone(), obj1)
             .with_initial_read_size(256)
             .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
+        let expansion = request_unproj.for_expansion(&session);
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
             Some(vx_bytes.len() as u64),
-            program_unproj.conjuncts(),
+            expansion.open_conjuncts(),
             &mut node_io,
         ));
         let waker = std::task::Waker::noop();
@@ -240,7 +240,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
 
     let scan1 = Scan::builder_with_scheduler(
         plan1,
-        ScanRequest::from(program_unproj),
+        request_unproj,
         Arc::clone(&sched1),
         ScanOrder::RowOrdered,
     )?
@@ -316,11 +316,11 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
         bound::col("filter_col", schema_dt.clone()),
         bound::lit(50_i64),
     );
-    let program_proj = Arc::new(ScanProgram::compile(
+    let request_proj = ScanRequest::project_columns(
         &schema_dt,
         Some(pred_proj),
         ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
-    )?);
+    )?;
 
     let sched2 = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj2 = sched2.register(ObjectSpec::new(
@@ -339,9 +339,10 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
         let builder = VortexPlanBuilder::new(session.clone(), obj2)
             .with_initial_read_size(256)
             .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
+        let expansion = request_proj.for_expansion(&session);
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
             None,
-            program_proj.conjuncts(),
+            expansion.open_conjuncts(),
             &mut node_io,
         ));
         let waker = std::task::Waker::noop();
@@ -363,7 +364,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
 
     let scan2 = Scan::builder_with_scheduler(
         plan2,
-        ScanRequest::from(program_proj),
+        request_proj,
         Arc::clone(&sched2),
         ScanOrder::RowOrdered,
     )?
@@ -517,11 +518,11 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
         scandal::plan::gt_eq(scandal::plan::col("b"), scandal::plan::lit(0_i64)),
     )
     .bind(&schema_dt)?;
-    let program = Arc::new(ScanProgram::compile(
+    let request = ScanRequest::project_columns(
         &schema_dt,
         Some(pred),
         ColMask::from_indices(vec![FieldId(0)]),
-    )?);
+    )?;
 
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj = sched.register(ObjectSpec::new(
@@ -538,9 +539,10 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
         let mut io_sess = scope.session();
         let mut node_io = IoCx::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj);
+        let expansion = request.for_expansion(&session);
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
             Some(vx_bytes.len() as u64),
-            program.conjuncts(),
+            expansion.open_conjuncts(),
             &mut node_io,
         ));
         let waker = std::task::Waker::noop();
@@ -560,14 +562,10 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
         }
     };
 
-    let scan = Scan::builder_with_scheduler(
-        plan,
-        ScanRequest::from(program),
-        Arc::clone(&sched),
-        ScanOrder::RowOrdered,
-    )?
-    .with_session(session.clone())
-    .start();
+    let scan =
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?
+            .with_session(session.clone())
+            .start();
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     loop {

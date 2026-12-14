@@ -7,7 +7,6 @@ use arrow_array::{Int64Array, RecordBatch};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
-use scandal::compile::ScanProgram;
 use scandal::format::Directory;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
@@ -225,14 +224,14 @@ fn opened_snapshot_rebinds_objects_and_isolates_requests() -> VortexResult<()> {
         ParquetSession::new(),
     );
     let filter = bound::gt_eq(bound::col("k", dtype.clone()), bound::lit(99_i64));
-    let program = ScanProgram::compile(
+    let request = ScanRequest::project_columns(
         &dtype,
         Some(filter),
         ColMask::from_indices(vec![FieldId(0)]),
     )?;
     let scan = Scan::open_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(direct))),
-        ScanRequest::from(Arc::new(program)),
+        request,
         Arc::clone(&a),
         ScanOrder::RowOrdered,
     )?;

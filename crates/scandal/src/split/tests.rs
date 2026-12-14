@@ -127,10 +127,11 @@ impl LazyNode for File {
 fn split_pruning_and_expansion_use_one_binding() -> VortexResult<()> {
     let file = Arc::new(Plan::Lazy(Arc::new(File::Predicate)));
     let reject = Arc::new(ScanProgram::project_all(&DTYPE, Some(lit(false))));
-    let request = ScanRequest::from(reject);
+    let request = ScanRequest::from_program(reject);
     let keep = Arc::new(ScanProgram::project_all(&DTYPE, None));
 
-    let mut splitter = Splitter::new(Arc::clone(&file), 1).with_request(ScanRequest::from(keep));
+    let mut splitter =
+        Splitter::new(Arc::clone(&file), 1).with_request(ScanRequest::from_program(keep));
     let SplitterProgress::Done(splits) = splitter.step()? else {
         vortex_bail!("unexpected I/O");
     };
@@ -409,8 +410,8 @@ fn incomplete_evidence_cannot_drop_rows_at_split_time() -> VortexResult<()> {
             RowIdLeaf::new(0, 4).into_plan(),
             Arc::new(Incomplete(ZoneBounds::Ragged(ranges.into()))),
         );
-        let mut splitter =
-            Splitter::new(Arc::new(plan), 1).with_request(ScanRequest::from(Arc::clone(&program)));
+        let mut splitter = Splitter::new(Arc::new(plan), 1)
+            .with_request(ScanRequest::from_program(Arc::clone(&program)));
         let SplitterProgress::Done(parts) = splitter.step()? else {
             vortex_bail!("unexpected I/O")
         };

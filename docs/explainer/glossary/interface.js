@@ -4,7 +4,7 @@ SCANDAL_GLOSSARY.define("interface", {
   "conjunct": { def: "A term joined to other terms by AND. Each can have its own proofs, dependencies and remaining rows to test.",
     where: "contract.html#request", code: "CompiledConjunct" },
   "emit": { def: "The output contract for qualifying rows, such as projected values, group results or aggregate states.",
-    where: "contract.html#request", code: "Emit::{Project, Aggregate, GroupBy, Unnest}" },
+    where: "contract.html#request", code: "Emit::{Project, Aggregate, Unnest}" },
   "plan": { def: "A Plan describes physical data. A PreparedScan binds a request to a snapshot layout. Multiple runs can execute it independently.",
     where: "contract.html#program", code: "operator::scan::PreparedScan" },
   "lowering": { def: "Expressing format metadata as a layout. Lazy regions can expose their children as demand reaches them.",

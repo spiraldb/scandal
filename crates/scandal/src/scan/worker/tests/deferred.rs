@@ -194,7 +194,7 @@ fn count_cannot_skip_an_unplaced_dictionary_codes_domain() {
     let count = ScanProgram::compile_aggregates(None, vec![AggRequest::row_count()]);
     let scan = Scan::open(
         input,
-        ScanRequest::from(Arc::new(count)),
+        ScanRequest::from_program(Arc::new(count)),
         ScanOrder::Unordered,
     )
     .expect("valid scan");
@@ -404,7 +404,7 @@ fn split_preserves_row_addresses_across_omitted_children() -> VortexResult<()> {
     let split = splits.remove(0);
     assert_eq!(split.root_row_range, 0..12);
     assert_eq!(split.estimated_live_rows, 2);
-    let request = ScanRequest::from(Arc::new(program));
+    let request = ScanRequest::from_program(Arc::new(program));
     for (order, expected) in [
         (ScanOrder::RowOrdered, [0, 8]),
         (ScanOrder::Reverse, [8, 0]),

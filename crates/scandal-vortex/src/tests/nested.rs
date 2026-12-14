@@ -19,13 +19,12 @@ use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::list::writer::ListLayoutStrategy;
 use vortex_layout::layouts::table::TableStrategy;
 
-use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::RowSet;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    Emit, Field, FieldMask, FieldMaskOps, Lambda, PartitionSequence, Plan, SlotId,
-    UnnestNullHandling, UnnestSpec, list_transform,
+    Emit, Field, FieldMask, FieldMaskOps, Lambda, PartitionSequence, Plan, UnnestNullHandling,
+    UnnestSpec, list_transform,
 };
 
 use crate::{VortexLowerCx, VortexPlanBuilder, VortexSharedState, WindowSelection};
@@ -138,13 +137,19 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
             segment_map,
         )?;
 
-        let masks = vec![FieldMask::Exact(zip_path.clone())];
-        let program = Arc::new(ScanProgram::compile_masks(plan.dtype(), None, &masks)?);
-        assert_eq!(program.slot_for_path(&zip_path), Some(SlotId(0)));
+        let masks = [FieldMask::Exact(zip_path)];
+        let request = ScanRequest::project_masks(plan.dtype(), None, &masks)?;
+        assert_eq!(
+            request
+                .input_masks()
+                .total_cols
+                .to_field_masks(plan.dtype()),
+            masks
+        );
 
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::from(program),
+            request,
             Arc::clone(&scheduler),
             ScanOrder::RowOrdered,
         )?;

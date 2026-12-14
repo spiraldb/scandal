@@ -23,9 +23,9 @@ use vortex_layout::{
 use vortex_session::VortexSession;
 use vortex_session::registry::{CachedId, ReadContext};
 
-use scandal::compile::ScanProgram;
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
 use scandal::kernel::{LateMaterializationMode, RowSet};
+use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{ListMapping, Plan};
 
@@ -176,9 +176,7 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
     let registry = VortexLowererRegistry::with_builtins();
     let shared_state = Arc::new(VortexSharedState::with_preloaded_segments(preloaded));
     let segment_map: Arc<[SegmentSpec]> = Arc::from(specs);
-    let scan_views = |program: ScanProgram, selection| -> VortexResult<ArrayRef> {
-        let program = Arc::new(program);
-        let request = scandal::operator::scan::ScanRequest::from(program);
+    let scan_views = |request: ScanRequest, selection| -> VortexResult<ArrayRef> {
         let plan = VortexLowerCx::new(
             &registry,
             Arc::new(UnreachableSegmentSource),
@@ -230,7 +228,7 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
     );
     let sparse_rows = RowSet::from_indices(vec![0, 2, 3, 4]);
     let out_arr = scan_views(
-        ScanProgram::compile_masks(&list_dtype, None, &[mask_x])?,
+        ScanRequest::project_masks(&list_dtype, None, &[mask_x])?,
         WindowSelection::Restricted(scandal::RowRestriction::Include(sparse_rows)),
     )?;
     let lv = out_arr.execute::<ListViewArray>(&mut ctx)?;
@@ -257,7 +255,7 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
 
     // Reuse the layout and caches with a different projection over all five rows.
     let full_lv = scan_views(
-        ScanProgram::project_all(&list_dtype, None),
+        ScanRequest::new(None, scandal::plan::Emit::project_all(&list_dtype)),
         WindowSelection::All,
     )?
     .execute::<ListViewArray>(&mut ctx)?;
@@ -366,16 +364,12 @@ fn listview_s3_batches_metadata_and_speculatively_prefetches_elements_in_one_wav
                 ..
             }
         ));
-        let program = Arc::new(ScanProgram::project_all(&list_dtype, None));
-        let scan = Scan::builder_with_scheduler(
-            plan,
-            scandal::operator::scan::ScanRequest::from(program),
-            Arc::clone(&sched),
-            ScanOrder::RowOrdered,
-        )?
-        .with_session(session.clone())
-        .with_late_materialization_mode(mode)
-        .start();
+        let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&list_dtype));
+        let scan =
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?
+                .with_session(session.clone())
+                .with_late_materialization_mode(mode)
+                .start();
         let mut worker = scan.worker();
         let mut waves = Vec::new();
         let mut total_rows = 0usize;

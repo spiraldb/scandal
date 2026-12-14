@@ -127,10 +127,10 @@ fn positive_proofs_price_and_prefetch_only_unresolved_pages() -> VortexResult<()
         });
         let pred = and(gt(col("a"), lit(0_i64)), gt(col("b"), lit(0_i64))).bind(&dtype)?;
         let projection = col(if project_filter { "b" } else { "id" }).bind(&dtype)?;
-        let program = ScanProgram::compile_project(Some(pred), projection);
+        let request = ScanRequest::new(Some(pred), Emit::Project(projection));
         let scan = Scan::builder_with_scheduler(
             root,
-            ScanRequest::from(Arc::new(program)),
+            request,
             Arc::clone(&scheduler),
             ScanOrder::RowOrdered,
         )?

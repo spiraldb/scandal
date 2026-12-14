@@ -28,8 +28,8 @@ use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::compile::ScanProgram;
 use scandal::format::{FileFormat, ScanHints};
+use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
@@ -39,7 +39,7 @@ use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
     ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
-use scandal_bench::open::expand_program;
+use scandal_bench::open::expand_request;
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use vortex::VortexSessionDefault;
@@ -705,10 +705,10 @@ async fn bench_parquet_rs(
     Ok(rows)
 }
 
-fn build_pre_open_program(
+fn build_pre_open_request(
     spec: &QuerySpec,
     proj_mask: &ColMask,
-) -> BenchResult<Option<Arc<ScanProgram>>> {
+) -> BenchResult<Option<ScanRequest>> {
     match spec.filter_kind {
         FilterKind::None => Ok(None),
         FilterKind::LineitemAgg => {
@@ -729,7 +729,10 @@ fn build_pre_open_program(
             ) {
                 aggs.push(r);
             }
-            Ok(Some(Arc::new(ScanProgram::compile_aggregates(None, aggs))))
+            Ok(Some(ScanRequest::new(
+                None,
+                scandal::plan::Emit::scalar_aggregate(aggs),
+            )))
         }
         FilterKind::LineitemShipDiscount => {
             let dt = DatasetGen::lineitem_dtype();
@@ -743,11 +746,11 @@ fn build_pre_open_program(
                 ),
             )
             .bind(&dt)?;
-            Ok(Some(Arc::new(ScanProgram::compile(
+            Ok(Some(ScanRequest::project_columns(
                 &dt,
                 Some(flt),
                 proj_mask.clone(),
-            )?)))
+            )?))
         }
         FilterKind::ClickbenchLikeVortex => {
             let dt = DatasetGen::clickbench_dtype();
@@ -756,11 +759,11 @@ fn build_pre_open_program(
                 like(col("URL"), lit("%vortex%")),
             )
             .bind(&dt)?;
-            Ok(Some(Arc::new(ScanProgram::compile(
+            Ok(Some(ScanRequest::project_columns(
                 &dt,
                 Some(flt),
                 proj_mask.clone(),
-            )?)))
+            )?))
         }
     }
 }
@@ -886,7 +889,7 @@ async fn run_single_scandal_parquet(
     );
 
     let proj_mask = ColMask::from_indices(spec.project_cols.iter().copied().map(FieldId).collect());
-    let pre_program = build_pre_open_program(spec, &proj_mask)?;
+    let pre_request = build_pre_open_request(spec, &proj_mask)?;
 
     #[cfg(unix)]
     let local_fd: Option<(Arc<File>, u64)> = match local_path {
@@ -916,10 +919,10 @@ async fn run_single_scandal_parquet(
         };
         let open_fut = async {
             let node = format.open(&obj_spec, &mut node_io).await?;
-            expand_program(
+            expand_request(
                 node.as_ref(),
                 session,
-                pre_program,
+                pre_request,
                 proj_mask,
                 hints,
                 &mut node_io,

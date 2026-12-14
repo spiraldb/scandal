@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use scandal::compile::{EvidenceEvaluator, ScanProgram};
+use scandal::compile::EvidenceEvaluator;
 use scandal::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, PhysicalReadResult, ReadTarget,
@@ -40,6 +40,7 @@ use scandal::io::{
 use scandal::kernel::CoalesceConfig;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::Emit;
 use scandal::plan::{
     Arity, BoundExpression, ChildName, ColMask, DecodeCx, EvidenceCost, ExecutionArgs, FieldId,
     FieldMask, FieldMaskOps, FieldSource, IndexEvidence, IoCx, LeafNode, NumericOperator, Plan,
@@ -420,7 +421,7 @@ fn external_scalar_fn_in_filter_and_project_with_compound_expr_and_dynamic_sourc
     )
     .bind(&schema_dt)?;
 
-    let program = Arc::new(ScanProgram::compile_project(Some(filter_expr), proj_expr));
+    let request = ScanRequest::new(Some(filter_expr), Emit::Project(proj_expr));
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj = sched.register(ObjectSpec::new(
         ObjectIdentity::named("mem://slice4_expr"),
@@ -442,12 +443,7 @@ fn external_scalar_fn_in_filter_and_project_with_compound_expr_and_dynamic_sourc
         }),
     });
 
-    let scan = Scan::open_with_scheduler(
-        root,
-        ScanRequest::from(program),
-        Arc::clone(&sched),
-        ScanOrder::RowOrdered,
-    )?;
+    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let (batches, _) = drive_scan(&scan, &sched)?;
 
     assert!(flt_calls.load(Ordering::Relaxed) >= 1);
@@ -582,11 +578,11 @@ fn run_indexed_scan_case(
         Nullability::NonNullable,
     );
     let pred = scandal::plan::eq(col("k"), lit(777_i64)).bind(&schema_dt)?;
-    let program = Arc::new(ScanProgram::compile(
+    let request = ScanRequest::project_columns(
         &schema_dt,
         Some(pred),
         ColMask::from_indices(vec![FieldId(1)]),
-    )?);
+    )?;
 
     let sched = Arc::new(IoScheduler::new(limits, None));
     let k_len = est_k_leaf_bytes.max(64);
@@ -629,12 +625,7 @@ fn run_indexed_scan_case(
         index: idx,
     });
 
-    let scan = Scan::open_with_scheduler(
-        root,
-        ScanRequest::from(program),
-        Arc::clone(&sched),
-        ScanOrder::RowOrdered,
-    )?;
+    let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let (batches, phys_ranges) = drive_scan(&scan, &sched)?;
     let k_phys_gets = phys_ranges
         .iter()
@@ -991,14 +982,14 @@ fn multi_child_concat_bare_leaf_and_async_leaf_never_skip_filter_conjuncts() -> 
     });
 
     let pred_concat = gt(col("x"), lit(15_i64)).bind(&struct_dt)?;
-    let program_concat = Arc::new(ScanProgram::compile(
+    let request_concat = ScanRequest::project_columns(
         &struct_dt,
         Some(pred_concat),
         ColMask::from_indices(vec![FieldId(1)]),
-    )?);
+    )?;
     let scan_concat = Scan::open_with_scheduler(
         wrapped_concat,
-        ScanRequest::from(program_concat),
+        request_concat,
         Arc::clone(&sched),
         ScanOrder::RowOrdered,
     )?;
@@ -1027,10 +1018,10 @@ fn multi_child_concat_bare_leaf_and_async_leaf_never_skip_filter_conjuncts() -> 
         PrimitiveArray::from_iter([5_i64, 15, 25, 35]).into_array(),
     );
     let pred_prim = gt(scandal::plan::root(), lit(20_i64)).bind(&prim_dt)?;
-    let program_prim = Arc::new(ScanProgram::project_all(&prim_dt, Some(pred_prim)));
+    let request_prim = ScanRequest::new(Some(pred_prim), Emit::project_all(&prim_dt));
     let scan_prim = Scan::open_with_scheduler(
         bare_prim,
-        ScanRequest::from(program_prim),
+        request_prim,
         Arc::clone(&sched),
         ScanOrder::RowOrdered,
     )?;
@@ -1053,14 +1044,14 @@ fn multi_child_concat_bare_leaf_and_async_leaf_never_skip_filter_conjuncts() -> 
     .into_array();
     let (bare_struct_leaf, _, _) = IoBackedLeaf::new(obj, 320..384, bare_struct_arr);
     let pred_bare_st = gt(col("x"), col("pay")).bind(&struct_dt)?;
-    let program_bare_st = Arc::new(ScanProgram::compile(
+    let request_bare_st = ScanRequest::project_columns(
         &struct_dt,
         Some(pred_bare_st),
         ColMask::from_indices(vec![FieldId(0)]),
-    )?);
+    )?;
     let scan_bare_st = Scan::open_with_scheduler(
         bare_struct_leaf,
-        ScanRequest::from(program_bare_st),
+        request_bare_st,
         Arc::clone(&sched),
         ScanOrder::RowOrdered,
     )?;
@@ -1104,14 +1095,14 @@ fn multi_child_concat_bare_leaf_and_async_leaf_never_skip_filter_conjuncts() -> 
         array: async_leaf_arr,
     })));
     let pred_async_leaf = gt(col("x"), lit(15_i64)).bind(&struct_dt)?;
-    let program_async_leaf = Arc::new(ScanProgram::compile(
+    let request_async_leaf = ScanRequest::project_columns(
         &struct_dt,
         Some(pred_async_leaf),
         ColMask::from_indices(vec![FieldId(1)]),
-    )?);
+    )?;
     let scan_async_leaf = Scan::open_with_scheduler(
         async_leaf_plan,
-        ScanRequest::from(program_async_leaf),
+        request_async_leaf,
         Arc::clone(&sched_async_leaf),
         ScanOrder::RowOrdered,
     )?;
@@ -1139,7 +1130,7 @@ fn multi_child_concat_bare_leaf_and_async_leaf_never_skip_filter_conjuncts() -> 
 fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResult<()> {
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let prim_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
-    let program = Arc::new(ScanProgram::project_all(&prim_dt, None));
+    let request = ScanRequest::new(None, Emit::project_all(&prim_dt));
 
     // 1. Async `DeleteSource` (`Poll::Pending` on poll #1 until `IoScheduler` completes DV fetch,
     //    then returns deleted rows `{1, 3}`) — exercise both single and nested delete wrappers.
@@ -1183,7 +1174,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     });
     let scan_ok = Scan::open_with_scheduler(
         outer_del,
-        ScanRequest::from(Arc::clone(&program)),
+        request.clone(),
         Arc::clone(&sched1),
         ScanOrder::RowOrdered,
     )?;
@@ -1210,7 +1201,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     });
     let scan_fail = Scan::open_with_scheduler(
         fail_plan,
-        ScanRequest::from(Arc::clone(&program)),
+        request.clone(),
         Arc::clone(&sched1),
         ScanOrder::RowOrdered,
     )?;
@@ -1253,12 +1244,8 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
         data: leaf_zero,
         deletes: Arc::new(ZeroIoPendingDeleteSource),
     });
-    let scan_zero = Scan::open_with_scheduler(
-        zero_plan,
-        ScanRequest::from(program),
-        sched_zero,
-        ScanOrder::RowOrdered,
-    )?;
+    let scan_zero =
+        Scan::open_with_scheduler(zero_plan, request, sched_zero, ScanOrder::RowOrdered)?;
     let mut w_zero = scan_zero.worker();
     let err_zero = w_zero
         .step()

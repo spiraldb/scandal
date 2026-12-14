@@ -30,7 +30,7 @@ use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use scandal::compile::{EvidenceEvaluator, ScanProgram};
+use scandal::compile::EvidenceEvaluator;
 use scandal::io::{
     ByteRead, FetchPriority, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectSpec,
     PhysicalReadResult, ReadBatchBuilder, ReadTarget,
@@ -784,10 +784,10 @@ fn configurable_target_pending_expansions_per_worker_overlaps_lazy_opens() -> Vo
 
     // Default: target_pending_expansions_per_worker == 1 -> first wave opens 1 lazy child.
     let sched_default = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let program1 = Arc::new(ScanProgram::compile(&i32_dt, None, ColMask::all())?);
+    let request1 = ScanRequest::project_columns(&i32_dt, None, ColMask::all())?;
     let scan_default = Scan::open_with_scheduler(
         make_plan(&sched_default),
-        ScanRequest::from(program1),
+        request1,
         Arc::clone(&sched_default),
         ScanOrder::RowOrdered,
     )?;
@@ -796,10 +796,10 @@ fn configurable_target_pending_expansions_per_worker_overlaps_lazy_opens() -> Vo
 
     // Configured: target_pending_expansions_per_worker == 4 -> first wave overlaps multiple lazy opens.
     let sched_parallel = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let program2 = Arc::new(ScanProgram::compile(&i32_dt, None, ColMask::all())?);
+    let request2 = ScanRequest::project_columns(&i32_dt, None, ColMask::all())?;
     let scan_parallel = Scan::builder_with_scheduler(
         make_plan(&sched_parallel),
-        ScanRequest::from(program2),
+        request2,
         Arc::clone(&sched_parallel),
         ScanOrder::RowOrdered,
     )?

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use scandal::compile::ScanProgram;
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder};
@@ -46,12 +45,11 @@ fn membership_keeps_original_delete_offsets_and_empty_vectors_do_no_extra_io() -
         let (scheduler, object, file) = cold_file(&bytes, ObjectLatencyProfile::in_memory())?;
         let metadata = Arc::clone(file.metadata());
         let filter = bound::eq(bound::col("id", file.dtype().clone()), bound::lit(PROBE));
-        let program = ScanProgram::compile(
+        let mut request = ScanRequest::project_columns(
             file.dtype(),
             Some(filter),
             ColMask::from_indices(vec![FieldId(1)]),
         )?;
-        let mut request = ScanRequest::from(Arc::new(program));
         let deleted = deletes
             .as_ref()
             .is_some_and(|mask| mask == &RowSet::from_range(67..68));

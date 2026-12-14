@@ -83,7 +83,7 @@ fn view_projection_requests_async_sizes_then_the_selected_element_union() -> Vor
     );
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanRequest::from(Arc::new(request)),
+        ScanRequest::from_program(Arc::new(request)),
         Arc::clone(&io),
         ScanOrder::RowOrdered,
     )?

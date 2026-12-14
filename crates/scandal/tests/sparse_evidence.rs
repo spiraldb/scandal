@@ -13,10 +13,10 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
-use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::Emit;
 use scandal::plan::{
     AggRequest, BoundExpression, DecodeCx, EvidenceCost, IndexEvidence, IoCx, LeafNode, Plan,
     ReadBuffers, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource, lit, lt, root,
@@ -112,13 +112,14 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
                 index: Arc::<SparseFile>::clone(&file),
             });
             let filter = lt(root(), lit(10_u64)).bind(&ID)?;
-            let query = match order {
-                ScanOrder::Unordered => {
-                    ScanProgram::compile_aggregates(Some(filter), vec![AggRequest::row_count()])
-                }
-                _ => ScanProgram::project_all(&ID, Some(filter)),
+            let request = match order {
+                ScanOrder::Unordered => ScanRequest::new(
+                    Some(filter),
+                    Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+                ),
+                _ => ScanRequest::new(Some(filter), Emit::project_all(&ID)),
             };
-            let scan = Scan::open(plan, ScanRequest::from(Arc::new(query)), order)?;
+            let scan = Scan::open(plan, request, order)?;
             let mut ctx = ExecutionCtx::new(scan.session().clone());
             let mut worker = scan.worker();
             let mut values = Vec::new();

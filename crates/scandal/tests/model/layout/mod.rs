@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use scandal::budget::{HostMemoryAccountant, SegmentBudget};
-use scandal::compile::ScanProgram;
 use scandal::io::PhysicalReadResult;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
@@ -24,8 +23,8 @@ use scandal::io::{
 use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanRequest};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, FieldId, IntegerSum, NumericalAggregateOpts, Plan,
-    SumWidth, TotalOrderFloatExtremum, TotalOrderFloatOpts, col, pack,
+    AggRequest, AggregateFnVTableExt, ColMask, Emit, FieldId, IntegerSum, NumericalAggregateOpts,
+    Plan, SumWidth, TotalOrderFloatExtremum, TotalOrderFloatOpts, col, pack,
 };
 use scandal::split::{Splitter, SplitterProgress};
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, sum_v2::SumV2};
@@ -237,23 +236,23 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
     let mask = mask
         .chain(c.projection.iter().map(|&i| FieldId(i + 1)))
         .collect::<Vec<_>>();
-    let (program, aggregates) = match &c.aggregate {
+    let (request, aggregates) = match &c.aggregate {
         None => {
-            let program = if c.address {
+            let request = if c.address {
                 let address = c.ordinal.then(|| ("id".to_owned(), row_address()));
                 let columns = c.projection.iter().map(|&i| (name(i), col(name(i))));
                 let fields = address.into_iter().chain(columns);
                 let project = pack(fields, Nullability::NonNullable).bind(&dtype)?;
-                ScanProgram::compile_project(Some(predicate), project)
+                ScanRequest::new(Some(predicate), Emit::Project(project))
             } else {
-                ScanProgram::compile(&dtype, Some(predicate), ColMask::from_indices(mask))?
+                ScanRequest::project_columns(&dtype, Some(predicate), ColMask::from_indices(mask))?
             };
             let expected = output_dtype(c);
-            let actual = program.expected_output_dtype();
+            let actual = request.expected_output_dtype();
             if actual.as_ref() != Some(&expected) {
                 vortex_bail!("compiled schema {actual:?}, expected {expected}");
             }
-            (program, vec![])
+            (request, vec![])
         }
         Some(a) => {
             let opts = if a.skip_nans {
@@ -298,11 +297,11 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
                 })
                 .collect::<VortexResult<Vec<_>>>()?;
             let filter = a.filtered.then_some(predicate);
-            let mut program = ScanProgram::compile_aggregates(filter, requests.clone());
+            let mut request = ScanRequest::new(filter, Emit::scalar_aggregate(requests.clone()));
             if a.reorderable {
-                program = program.with_reorderable_aggregates(|_| true);
+                request = request.with_reorderable_aggregates(|_| true);
             }
-            (program, requests)
+            (request, requests)
         }
     };
     let order = match c.direction {
@@ -327,7 +326,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
         unplanned: None,
         runs,
         launch: Launch {
-            request: ScanRequest::from(Arc::new(program)),
+            request,
             order,
             options: ScanOptions::new()
                 .with_expected_workers(c.workers)

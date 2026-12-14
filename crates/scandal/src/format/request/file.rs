@@ -189,7 +189,7 @@ mod tests {
             .iter()
             .position(Option::is_some)
             .unwrap();
-        let request = ScanRequest::from(program)
+        let request = ScanRequest::from_program(program)
             .with_requirements(ScanRequirements {
                 dynamic_zone_cols: vec![FieldId(1)],
                 finest_zones: vec![FieldId(0)],
@@ -262,7 +262,7 @@ mod tests {
             ColMask::from_indices(vec![FieldId(1)]),
         )?;
         assert!(program.dyn_updates()[1].is_some());
-        let expansion = ScanRequest::from(Arc::new(program))
+        let expansion = ScanRequest::from_program(Arc::new(program))
             .for_expansion(EvidenceEvaluator::default_session());
         let child = expansion.physical_request(&table, &file, &projection)?;
         let demand = child.demand_for(&file);

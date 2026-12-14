@@ -58,7 +58,6 @@ use vortex_scan::initialize as init_scan;
 use vortex_session::VortexSession;
 
 use scandal::budget::SegmentBudget;
-use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
@@ -691,18 +690,18 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
                 bound::lit(0.03_f64),
             ),
         );
-        let program_flt = Arc::new(ScanProgram::compile(
+        let request_flt = ScanRequest::project_columns(
             &root_dt,
             Some(pred),
             ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
-        )?);
+        )?;
         let pruned_plan = {
             let mut fut = Box::pin(async {
                 let mut node_io = IoCx::new(&open_scope, &mut open_sess);
                 builder
                     .open_pruned_sans_io(
                         Some(file_bytes.len() as u64),
-                        program_flt.conjuncts(),
+                        request_flt.for_expansion(&session).open_conjuncts(),
                         &mut node_io,
                     )
                     .await
@@ -726,7 +725,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         );
         let scan_flt = Scan::open_with_scheduler(
             pruned_plan,
-            ScanRequest::from(program_flt),
+            request_flt,
             Arc::clone(&scheduler),
             ScanOrder::Unordered,
         )?;
@@ -803,7 +802,7 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
         let root_dt = vxf.footer().layout().dtype().clone();
         let pred =
             and(gt_eq(col("k"), lit(8_192_i32)), lt(col("v"), lit(50_i32))).bind(&root_dt)?;
-        let program = ScanProgram::compile(&root_dt, Some(pred), ColMask::all())?;
+        let request = ScanRequest::project_columns(&root_dt, Some(pred), ColMask::all())?;
 
         let mut preloaded = FxHashMap::default();
         for (idx, spec) in vxf.footer().segment_map().iter().enumerate() {
@@ -817,10 +816,11 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
         }
         let decoded = DecodedZoneStatsCache::new();
         let tables = DecodedZoneStatsCache::new();
+        let expansion = request.for_expansion(&session);
         for cache in [&decoded, &tables] {
             let (surviving, sat_cols) = VortexZonePruner::prune_windows_with_satisfiable_cols(
                 vxf.footer(),
-                program.conjuncts(),
+                expansion.open_conjuncts(),
                 &preloaded,
                 Some(cache),
                 obj_id,
@@ -858,7 +858,7 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
             lt(col("v"), lit(50_i32)),
         )
         .bind(&root_dt)?;
-        let reject = ScanProgram::project_all(&root_dt, Some(reject));
+        let reject = ScanRequest::new(Some(reject), scandal::plan::Emit::project_all(&root_dt));
         let first = DecodedZoneStatsCache::new();
         let k = vxf.footer().layout().slot(1)?.expect("k layout");
         let map = k.slot(1)?.expect("k zone map");
@@ -867,7 +867,7 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
         first.insert_with_prebuilt_for_object(obj_id, id, table, stats, columns);
         let (surviving, sat_cols) = VortexZonePruner::prune_windows_with_satisfiable_cols(
             vxf.footer(),
-            reject.conjuncts(),
+            reject.for_expansion(&session).open_conjuncts(),
             &preloaded,
             Some(&first),
             obj_id,

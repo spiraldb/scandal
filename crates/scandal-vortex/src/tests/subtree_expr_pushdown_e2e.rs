@@ -87,7 +87,7 @@ use crate::{
     VortexLayoutLowerer, VortexLazyTableFile, VortexLowerCx, VortexLowererRegistry,
     VortexSharedState, WindowSelection,
 };
-use scandal::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
+use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::format::SubtreeDemand;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult,
@@ -504,7 +504,7 @@ fn ranges_overlap(a: &[Range<u64>], b: &[Range<u64>]) -> bool {
 }
 
 // The custom layout is spliced into an existing file. Give the lazy node
-// its physical metadata only. The same node may serve different ScanPrograms.
+// its physical metadata only. The same node may serve different scan requests.
 fn custom_file(
     layout: &LayoutRef,
     segments: &Arc<[SegmentSpec]>,
@@ -829,10 +829,10 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
         let filter_1b = gt_eq(get_item("val", col("payload")), lit(200_i64)).bind(&root_dtype)?;
         let val_expr = get_item("val", col("payload")).bind(&root_dtype)?;
         let sum_fn = SumV2.bind(NumericalAggregateOpts::default());
-        let program_1b = Arc::new(ScanProgram::compile_aggregates(
+        let request_1b = ScanRequest::new(
             Some(filter_1b),
-            vec![AggRequest::expr(val_expr, sum_fn.clone())],
-        ));
+            scandal::plan::Emit::scalar_aggregate(vec![AggRequest::expr(val_expr, sum_fn.clone())]),
+        );
         let plan_1b = Arc::new(Plan::Lazy(Arc::new(custom_file(
             &custom_root_layout,
             &segment_map,
@@ -841,12 +841,8 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
             obj_id,
         ))));
 
-        let (_, aggs_1b, reads_1b) = run_scan_collect(
-            plan_1b,
-            ScanRequest::from(program_1b),
-            Arc::clone(&scheduler),
-            &file_bytes,
-        )?;
+        let (_, aggs_1b, reads_1b) =
+            run_scan_collect(plan_1b, request_1b, Arc::clone(&scheduler), &file_bytes)?;
         assert_eq!(
             reads_1b.len(),
             1,
@@ -931,10 +927,10 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
         let filter_1d = eq(col("region"), lit("us")).bind(&root_dtype)?;
         let val_expr_1d = get_item("val", col("payload")).bind(&root_dtype)?;
         let sum_fn_1d = SumV2.bind(NumericalAggregateOpts::default());
-        let program_1d = Arc::new(ScanProgram::compile_aggregates(
+        let request_1d = ScanRequest::new(
             Some(filter_1d),
-            vec![AggRequest::expr(val_expr_1d, sum_fn_1d)],
-        ));
+            scandal::plan::Emit::scalar_aggregate(vec![AggRequest::expr(val_expr_1d, sum_fn_1d)]),
+        );
         let plan_1d = Arc::new(Plan::Lazy(Arc::new(custom_file(
             &custom_root_layout,
             &segment_map,
@@ -942,12 +938,8 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
             &session,
             obj_id,
         ))));
-        let (_, aggs_1d, _) = run_scan_collect(
-            plan_1d,
-            ScanRequest::from(program_1d),
-            Arc::clone(&scheduler),
-            &file_bytes,
-        )?;
+        let (_, aggs_1d, _) =
+            run_scan_collect(plan_1d, request_1d, Arc::clone(&scheduler), &file_bytes)?;
         assert_eq!(
             telemetry_opaque.folded_agg_zones.load(Ordering::Relaxed),
             0,

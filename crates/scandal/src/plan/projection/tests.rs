@@ -17,6 +17,7 @@ use super::FieldMaskOps;
 use crate::compile::ScanProgram;
 use crate::io::IoRequest;
 use crate::morsel::ConjunctEwmaTable;
+use crate::operator::scan::ScanRequest;
 use crate::plan::{DecodeCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
 use crate::scan::Morsel;
 use crate::scan::compute::{
@@ -64,7 +65,7 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
     let fixed =
         FixedSizeListArray::try_new(elements.clone(), 3, Validity::NonNullable, 1)?.into_array();
     let fixed_masks = FieldMaskOps::from_field_indices(fixed.dtype(), &[0]);
-    let fixed_request = ScanProgram::compile_masks(fixed.dtype(), None, &fixed_masks)?;
+    let fixed_request = ScanRequest::project_masks(fixed.dtype(), None, &fixed_masks)?;
     let expected = fixed_request
         .expected_output_dtype()
         .expect("bound projection");

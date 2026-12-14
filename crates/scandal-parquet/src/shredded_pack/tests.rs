@@ -27,7 +27,6 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::metadata::pq_err;
 use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
-use scandal::compile::ScanProgram;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
@@ -56,7 +55,7 @@ fn parse_meta_with_index(
 fn scan_parquet_bytes(
     file_bytes: &Bytes,
     version_index: bool,
-    program: Option<Arc<ScanProgram>>,
+    request: Option<ScanRequest>,
 ) -> VortexResult<(Vec<vortex_array::ArrayRef>, Vec<Scalar>, usize)> {
     let file_len = u64::try_from(file_bytes.len()).unwrap_or(0);
     let meta = if version_index {
@@ -85,13 +84,10 @@ fn scan_parquet_bytes(
         .with_file_len(file_len)
         .with_target_morsel_rows(Some(16))
         .build(meta)?;
-    let program = program.unwrap_or_else(|| Arc::new(ScanProgram::project_all(plan.dtype(), None)));
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanRequest::from(program),
-        Arc::clone(&scheduler),
-        ScanOrder::RowOrdered,
-    )?;
+    let request = request
+        .unwrap_or_else(|| ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype())));
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     let mut gets = 0usize;
@@ -379,9 +375,9 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
         ],
         Nullability::NonNullable,
     );
-    let program = Arc::new(ScanProgram::compile_aggregates(
+    let request = ScanRequest::new(
         None,
-        vec![
+        scandal::plan::Emit::scalar_aggregate(vec![
             AggRequest::row_count(),
             AggRequest::top_field(
                 &root_dt,
@@ -393,9 +389,9 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
                 FieldId(0),
                 Max.bind(NumericalAggregateOpts::default()),
             )?,
-        ],
-    ));
-    let (batches, aggs, leaf_gets) = scan_parquet_bytes(&file_bytes, false, Some(program))?;
+        ]),
+    );
+    let (batches, aggs, leaf_gets) = scan_parquet_bytes(&file_bytes, false, Some(request))?;
     assert!(
         batches.is_empty(),
         "Pure aggregate scan must emit 0 data batches"

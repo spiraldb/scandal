@@ -44,7 +44,7 @@ TPC-H Q22 returned the expected seven groups. The first group contained 989 cust
 
 ### A host integration issue the first run caught
 
-In the [initial S3 runs](qualification/before-cache/), DuckDB's native Parquet reader reused remote data across queries. Scandal opened DuckDB handles with the default `NO_CACHING` file flag. The selective warm medians were 42.7 ms native and 439.6 ms Scandal. The [bridge](../crates/scandal-duckdb/cpp/file_system.cpp) now requests DuckDB's remote file cache and passes through Scandal's coalesced ranges, subject to DuckDB settings. The engine owns validation, eviction and the opt-out. The change affects remote opens only.
+In the [initial S3 runs](qualification/before-cache/), DuckDB's native Parquet reader reused remote data across queries. Scandal opened DuckDB handles with the default `NO_CACHING` file flag. The selective warm medians were 42.7 ms native and 439.6 ms Scandal. The [bridge](../crates/scandal-duckdb/adapter/cpp/file_system.cpp) now requests DuckDB's remote file cache and passes through Scandal's coalesced ranges, subject to DuckDB settings. The engine owns validation, eviction and the opt-out. The change affects remote opens only.
 
 In the rerun, the first post-registration selective query took 416 ms native and 478 ms Scandal. Warm medians were 38.2 and 32.6 ms respectively. Disabling DuckDB's external file cache for both readers produced 431.0 and 395.8 ms. The uncached dense scan still lost. These sequential runs saw different network conditions. The [loopback HTTP test](../crates/scandal-duckdb/tests/table_scan_multi_file.rs) isolates cache behavior by counting GETs across scans and replacing a file with a same-size object with a different ETag. The S3 timings themselves have no request trace.
 

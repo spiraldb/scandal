@@ -13,20 +13,11 @@ use vortex_functions::select::{FieldSelection, Select};
 use crate::compile::dict_pushdown::DictPushdownCompiler;
 use crate::compile::mask::ScanMasks;
 use crate::compile::stats_expr::CompiledConjunct;
-use crate::plan::{Emit, Field, FieldId, FieldMask, FieldMaskOps, FieldPath};
+use crate::plan::{Emit, Field, FieldMask, FieldMaskOps, FieldPath};
 
 use super::ScanProgram;
 
 impl ScanProgram {
-    /// Returns `true` if `Plan::Dict` `values` for top-level `field` should be eagerly
-    /// canonicalized via `CanonicalSlots` (i.e. `false` when `field` is only consumed via
-    /// negative-cost safe pushdown projection subexpressions such as `byte_length`).
-    #[inline]
-    #[must_use]
-    pub fn should_canonicalize_dict_field(&self, field: FieldId) -> bool {
-        !self.dict_pushdown_only_cols.contains(&field)
-    }
-
     /// Returns `true` if `Plan::Dict` `values` at `path` should be eagerly canonicalized via
     /// `CanonicalSlots` (`false` when `path` is only consumed via negative-cost safe pushdown
     /// projection subexpressions at any struct nesting depth).
@@ -108,18 +99,18 @@ impl ScanProgram {
     pub(super) fn compute_dict_pushdown_only_paths(
         emit: &Emit,
         conjuncts: &[CompiledConjunct],
-    ) -> (FxHashSet<FieldPath>, FxHashSet<FieldId>) {
+    ) -> FxHashSet<FieldPath> {
         let Emit::Project(proj_expr) = emit else {
-            return (FxHashSet::default(), FxHashSet::default());
+            return FxHashSet::default();
         };
         let Some(root_dt) = Self::find_expr_root_dtype(proj_expr) else {
-            return (FxHashSet::default(), FxHashSet::default());
+            return FxHashSet::default();
         };
         let mut pushable = FxHashSet::default();
         let mut non_pushable = FxHashSet::default();
         Self::collect_dict_path_usage(proj_expr, &mut pushable, &mut non_pushable);
         if pushable.is_empty() {
-            return (FxHashSet::default(), FxHashSet::default());
+            return FxHashSet::default();
         }
         for conj in conjuncts {
             if conj.single_path_expr.is_none() {
@@ -148,24 +139,7 @@ impl ScanProgram {
             }
         }
         pushable.retain(|p| !non_pushable.contains(p));
-        let mut cols = FxHashSet::default();
-        match root_dt {
-            DType::Struct(sf, _) => {
-                for fp in &pushable {
-                    if let [Field::Name(name)] = fp.parts()
-                        && let Some(idx) = sf.find(name)
-                    {
-                        cols.insert(FieldId(idx));
-                    }
-                }
-            }
-            _ => {
-                if pushable.contains(&FieldPath::root()) {
-                    cols.insert(FieldId(0));
-                }
-            }
-        }
-        (pushable, cols)
+        pushable
     }
 
     fn resolve_path_dtype(root_dt: &DType, path: &FieldPath) -> Option<DType> {

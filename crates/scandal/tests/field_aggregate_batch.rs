@@ -15,7 +15,6 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
@@ -257,12 +256,8 @@ fn missing_or_unzoned_sibling_does_not_force_a_covered_column_read() -> VortexRe
                 ],
             }),
         };
-        let query = ScanProgram::compile_aggregates(None, requests);
-        let scan = Scan::open(
-            Arc::new(plan),
-            ScanRequest::from(Arc::new(query)),
-            ScanOrder::Unordered,
-        )?;
+        let request = ScanRequest::new(None, Emit::scalar_aggregate(requests));
+        let scan = Scan::open(Arc::new(plan), request, ScanOrder::Unordered)?;
         let mut worker = scan.worker();
         let ScanWorkerProgress::Compute(binding) = worker.step()? else {
             vortex_bail!("expected field binding");

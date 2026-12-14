@@ -47,13 +47,14 @@ use vortex_expr::{col, get_item, lit, numeric};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use scandal::compile::{ScanProgram, ZoneStats};
+use scandal::compile::ZoneStats;
 use scandal::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::Emit;
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
     AggregateFnVTable, AggregateFnVTableExt, BoundExpression, DecodeCx, FieldId, FieldMask,
@@ -757,14 +758,9 @@ fn streaming_count_star_keeps_the_zero_read_fast_path() -> VortexResult<()> {
         0,
         PrimitiveArray::from_iter(0..4097_u64).into_array(),
     );
-    let query = ScanProgram::compile_aggregates(None, vec![AggRequest::row_count()]);
-    let scan = Scan::builder_with_scheduler(
-        leaf,
-        ScanRequest::from(Arc::new(query)),
-        scheduler,
-        ScanOrder::Unordered,
-    )?
-    .start_partials(NonZeroUsize::MIN)?;
+    let request = ScanRequest::new(None, Emit::scalar_aggregate(vec![AggRequest::row_count()]));
+    let scan = Scan::builder_with_scheduler(leaf, request, scheduler, ScanOrder::Unordered)?
+        .start_partials(NonZeroUsize::MIN)?;
     let consumer = AccumulatorSet::try_new(scan.emit().aggregates())?;
     let (out, _) = drive_reduction(&scan, 1, Some(consumer))?;
     assert_eq!(out, [Scalar::from(4097_u64)]);
@@ -819,11 +815,15 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
         FieldId(0),
         Max.bind(NumericalAggregateOpts::default()),
     )?;
-    let query = ScanProgram::compile_aggregates(
+    let request = ScanRequest::new(
         None,
-        vec![count.clone(), max.clone(), count, AggRequest::row_count()],
+        Emit::scalar_aggregate(vec![
+            count.clone(),
+            max.clone(),
+            count,
+            AggRequest::row_count(),
+        ]),
     );
-    let request = ScanRequest::from(Arc::new(query));
     let builder = || {
         Scan::builder_with_scheduler(
             Arc::clone(&plan),
@@ -859,13 +859,8 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
         FieldId(1),
         SumV2.bind(NumericalAggregateOpts::default()),
     )?;
-    let query = ScanProgram::compile_aggregates(None, vec![sum, max]);
-    let mixed = Scan::open_with_scheduler(
-        plan,
-        ScanRequest::from(Arc::new(query)),
-        scheduler,
-        ScanOrder::Unordered,
-    )?;
+    let request = ScanRequest::new(None, Emit::scalar_aggregate(vec![sum, max]));
+    let mixed = Scan::open_with_scheduler(plan, request, scheduler, ScanOrder::Unordered)?;
     let (result, reads) = drive_aggregate_scan(&mixed, 2)?;
     // Resolving a single slot does not answer the whole lazy node.
     assert_eq!(mixed.telemetry().nodes_answered_from_metadata, 0);
@@ -1052,13 +1047,11 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
 
     // Part A: `WHERE k >= 4` over `zoned_plan` -> Zone 0 pruned, Zones 1 & 2 100% satisfied -> ZERO I/O!
     let pred_aligned = bound::gt_eq(bound::col("k", schema_dt.clone()), bound::lit(4_i64));
-    let program_aligned = Arc::new(ScanProgram::compile_aggregates(
-        Some(pred_aligned),
-        aggs.clone(),
-    ));
+    let request_aligned =
+        ScanRequest::new(Some(pred_aligned), Emit::scalar_aggregate(aggs.clone()));
     let scan_aligned = Scan::open_with_scheduler(
         Arc::clone(&zoned_plan),
-        ScanRequest::from(program_aligned),
+        request_aligned,
         Arc::clone(&scheduler),
         ScanOrder::Unordered,
     )?;
@@ -1097,10 +1090,10 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     // Part B: Unfiltered `PartitionList([zoned_plan, lazy_plan])` -> `LazyNode::exact_summary` folds in 0 expands & 0 I/O!
     let full_unfiltered =
         Plan::from_partitions(schema_dt.clone(), vec![Arc::clone(&zoned_plan), lazy_plan]);
-    let program_unfiltered = Arc::new(ScanProgram::compile_aggregates(None, aggs.clone()));
+    let request_unfiltered = ScanRequest::new(None, Emit::scalar_aggregate(aggs.clone()));
     let scan_unfiltered = Scan::open_with_scheduler(
         full_unfiltered,
-        ScanRequest::from(program_unfiltered),
+        request_unfiltered,
         Arc::clone(&scheduler),
         ScanOrder::Unordered,
     )?;
@@ -1137,10 +1130,10 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     // - Zone 1 (`4..7`) uncertain -> reads ONLY Zone 1 (`k = 6, 7` -> `val = 20, 30`)
     // - Zone 2 (`8..11`) satisfied -> folds in 0 I/O (`val = None, None, 40, 50`)
     let pred_boundary = bound::gt_eq(bound::col("k", schema_dt.clone()), bound::lit(6_i64));
-    let program_boundary = Arc::new(ScanProgram::compile_aggregates(Some(pred_boundary), aggs));
+    let request_boundary = ScanRequest::new(Some(pred_boundary), Emit::scalar_aggregate(aggs));
     let scan_boundary = Scan::open_with_scheduler(
         Arc::clone(&zoned_plan),
-        ScanRequest::from(program_boundary),
+        request_boundary,
         Arc::clone(&scheduler),
         ScanOrder::Unordered,
     )?;
@@ -1179,10 +1172,10 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     let partial = bound::gt_eq(bound::col("k", schema_dt.clone()), bound::lit(10_i64));
     let scan = Scan::open_with_scheduler(
         zoned_plan,
-        ScanRequest::from(Arc::new(ScanProgram::compile_aggregates(
+        ScanRequest::new(
             Some(partial),
-            vec![AggRequest::row_count()],
-        ))),
+            Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+        ),
         scheduler,
         ScanOrder::Unordered,
     )?;
@@ -1312,7 +1305,7 @@ fn expression_aggregate_decodes_only_referenced_paths_with_zero_payload_io() -> 
 
     let request = ScanRequest::new(
         None,
-        scandal::plan::Emit::scalar_aggregate(vec![AggRequest::row_count(), req_net, req_weighted]),
+        Emit::scalar_aggregate(vec![AggRequest::row_count(), req_net, req_weighted]),
     );
     let scan = Scan::open_with_scheduler(concat_plan, request, scheduler, ScanOrder::Unordered)?;
     let (results, _) = drive_aggregate_scan(&scan, 2)?;
@@ -1506,8 +1499,8 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
         )?,
         AggRequest::row_count(),
     ];
-    let request = ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(reqs))
-        .with_reorderable_aggregates(|req| {
+    let request =
+        ScanRequest::new(None, Emit::scalar_aggregate(reqs)).with_reorderable_aggregates(|req| {
             req.func.is::<XorHash>() || req.func.is::<SumOfSquares>()
         });
     let scan = Scan::open_with_scheduler(root, request, scheduler, ScanOrder::Unordered)?;
@@ -1598,7 +1591,7 @@ fn overlapping_field_zones_require_decoding_the_missing_maximum() -> VortexResul
             row_count: 4,
             fields,
         }),
-        ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(vec![max])),
+        ScanRequest::new(None, Emit::scalar_aggregate(vec![max])),
         scheduler,
         ScanOrder::Unordered,
     )?;
@@ -1618,7 +1611,7 @@ fn decoded_measure_failures_surface_on_compute_before_completion() -> VortexResu
             root.dtype().clone(),
             SumOfSquares.bind(AggregateEmptyOptions),
         );
-        let request = ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(vec![measure]))
+        let request = ScanRequest::new(None, Emit::scalar_aggregate(vec![measure]))
             .with_reorderable_aggregates(|_| independent);
         let scan = Scan::open(root, request, ScanOrder::Unordered)?;
         let mut worker = scan.worker();

@@ -55,18 +55,6 @@ impl AggregatePartialPolicy {
 }
 
 impl ScanProgram {
-    /// Permit arbitrary grouping and order of partials for selected measures,
-    /// including mixtures of metadata and decoded rows. The host must accept
-    /// all such evaluation trees under its SQL semantics. Floating-point sums
-    /// can change even between finite, infinite and NaN results. This permission
-    /// does not change the accumulator's width or its handling of empty input.
-    /// Replacing the emit resets the declaration.
-    #[must_use]
-    pub fn with_reorderable_aggregates(mut self, accepts: impl Fn(&AggRequest) -> bool) -> Self {
-        self.set_reorderable_aggregates(accepts);
-        self
-    }
-
     pub(crate) fn set_reorderable_aggregates(&mut self, accepts: impl Fn(&AggRequest) -> bool) {
         let requests = self.emit.aggregates();
         for (policy, req) in self.partials.iter_mut().zip(requests) {
@@ -94,7 +82,6 @@ impl ScanProgram {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use vortex_array::aggregate_fn::combined::PairOptions;
     use vortex_array::aggregate_fn::fns::all_null::AllNull;
     use vortex_array::aggregate_fn::fns::first::First;
@@ -107,7 +94,6 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_expr::root;
 
-    use super::ScanProgram;
     use crate::operator::scan::ScanRequest;
     use crate::plan::{AggRequest, CompareOperator, Emit, dynamic, gt, lit};
 
@@ -123,11 +109,8 @@ mod tests {
                 Sum.bind(opts),
             ),
         ];
-        let ordered = ScanRequest::from(Arc::new(ScanProgram::compile_aggregates(
-            None,
-            measures.clone(),
-        )))
-        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
+        let ordered = ScanRequest::new(None, Emit::scalar_aggregate(measures.clone()))
+            .for_expansion(crate::compile::EvidenceEvaluator::default_session());
         assert!(ordered.can_concatenate_all());
         assert!(!ordered.can_reorder_all());
         assert!(ordered.can_reorder_slot(2));
@@ -140,7 +123,7 @@ mod tests {
                 Sum.bind(opts),
             ),
         ]);
-        let mixed = ScanRequest::from(Arc::new(ScanProgram::compile_aggregates(None, measures)))
+        let mixed = ScanRequest::new(None, Emit::scalar_aggregate(measures))
             .for_expansion(crate::compile::EvidenceEvaluator::default_session());
         assert!(!mixed.can_concatenate_all());
         for slot in 0..7 {
@@ -152,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn declarations_follow_measures_across_filter_changes_only() -> VortexResult<()> {
+    fn declarations_are_local_to_filtered_request_clones() -> VortexResult<()> {
         let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
         let aggs = vec![
             AggRequest::root(dtype.clone(), First.bind(EmptyOptions)),
@@ -167,10 +150,10 @@ mod tests {
                 measures: aggs,
             },
         ] {
-            let program = ScanProgram::compile_emit(None, emit.clone())
+            let base = ScanRequest::new(Some(gt(root(), lit(0_i64)).bind(&dtype)?), emit);
+            let request = base
+                .clone()
                 .with_reorderable_aggregates(|req| req.func.is::<AllNull>())
-                .with_filter(Some(gt(root(), lit(0_i64)).bind(&dtype)?));
-            let request = ScanRequest::from(Arc::new(program.clone()))
                 .for_expansion(crate::compile::EvidenceEvaluator::default_session());
             assert!(!request.can_reorder_all());
             assert!(!request.can_reorder_slot(0));
@@ -178,7 +161,7 @@ mod tests {
             assert!(request.can_reorder_slot(2));
             assert!(!request.can_reorder_slot(3));
             assert!(
-                !ScanRequest::from(Arc::new(program.with_emit(emit)))
+                !base
                     .for_expansion(crate::compile::EvidenceEvaluator::default_session())
                     .can_reorder_slot(2)
             );
@@ -197,21 +180,21 @@ mod tests {
             root(),
         )
         .bind(&dtype)?;
-        let program = ScanProgram::compile_aggregates(
+        let request = ScanRequest::new(
             None,
-            vec![
+            Emit::scalar_aggregate(vec![
                 AggRequest::expr(input, AllNull.bind(EmptyOptions)),
                 AggRequest::row_count(),
-            ],
+            ]),
         )
         .with_reorderable_aggregates(|req| req.func.is::<AllNull>());
         assert!(
-            ScanRequest::from(Arc::new(program.clone()))
+            request
                 .for_expansion(crate::compile::EvidenceEvaluator::default_session())
                 .can_reorder_all()
         );
-        assert!(!program.has_stable_aggregate_input(0));
-        assert!(program.has_stable_aggregate_input(1));
+        assert!(!request.program.has_stable_aggregate_input(0));
+        assert!(request.program.has_stable_aggregate_input(1));
         Ok(())
     }
 }

@@ -58,7 +58,7 @@ mod kv_cache_e2e_suite {
         CacheKey, CanonicalFingerprint, CostBenefitPolicy, KvCache, MemoryKvCache,
         PlanCacheIdentity, ScanKvCache, SecondHitPolicy, encode_aggregate_partials,
     };
-    use scandal::compile::{EvidenceEvaluator, ScanProgram};
+    use scandal::compile::EvidenceEvaluator;
     use scandal::host::HostIoDriver;
     use scandal::io::{
         ByteRead, CoalesceConfig, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler,
@@ -559,11 +559,8 @@ mod kv_cache_e2e_suite {
         ));
 
         let filter: BoundExpression = lt(col("x"), lit(25_i64)).bind(&fixture.dtype)?;
-        let program = Arc::new(ScanProgram::compile(
-            &fixture.dtype,
-            Some(filter),
-            cols_by_name(["a", "c"]),
-        )?);
+        let request =
+            ScanRequest::project_columns(&fixture.dtype, Some(filter), cols_by_name(["a", "c"]))?;
         let opts = ScanOptions::new()
             .with_late_materialization_mode(LateMaterializationMode::AlwaysLate)
             .with_kv_cache(Arc::clone(&kv_cache));
@@ -571,7 +568,7 @@ mod kv_cache_e2e_suite {
         let t0 = Instant::now();
         let cold_scan = Scan::builder_with_scheduler(
             Arc::clone(&fixture.plan),
-            ScanRequest::from(Arc::clone(&program)),
+            request.clone(),
             Arc::clone(&fixture.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -607,7 +604,7 @@ mod kv_cache_e2e_suite {
         fixture.reset_counters();
         let warm_scan = Scan::builder_with_scheduler(
             Arc::clone(&fixture.plan),
-            ScanRequest::from(Arc::clone(&program)),
+            request,
             Arc::clone(&fixture.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -645,14 +642,14 @@ mod kv_cache_e2e_suite {
         let filter: BoundExpression = lt(col("x"), lit(50_i64)).bind(&fixture.dtype)?;
 
         // Query A: SELECT a, b WHERE x < 50
-        let program_a = Arc::new(ScanProgram::compile(
+        let request_a = ScanRequest::project_columns(
             &fixture.dtype,
             Some(filter.clone()),
             cols_by_name(["a", "b"]),
-        )?);
+        )?;
         let scan_a = Scan::builder_with_scheduler(
             Arc::clone(&fixture.plan),
-            ScanRequest::from(program_a),
+            request_a,
             Arc::clone(&fixture.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -668,14 +665,11 @@ mod kv_cache_e2e_suite {
 
         // Query B: SELECT c WHERE x < 50 (different projection -> Tier 2 misses, Tier 1 hits!)
         fixture.reset_counters();
-        let program_b = Arc::new(ScanProgram::compile(
-            &fixture.dtype,
-            Some(filter),
-            cols_by_name(["c"]),
-        )?);
+        let request_b =
+            ScanRequest::project_columns(&fixture.dtype, Some(filter), cols_by_name(["c"]))?;
         let scan_b = Scan::builder_with_scheduler(
             Arc::clone(&fixture.plan),
-            ScanRequest::from(program_b),
+            request_b,
             Arc::clone(&fixture.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -724,14 +718,11 @@ mod kv_cache_e2e_suite {
         // Query A: SELECT c WHERE a < 50 AND b < 20
         let filter_ab: BoundExpression =
             and(lt(col("a"), lit(50_i64)), lt(col("b"), lit(20_i64))).bind(&fixture.dtype)?;
-        let program_a = Arc::new(ScanProgram::compile(
-            &fixture.dtype,
-            Some(filter_ab),
-            cols_by_name(["c"]),
-        )?);
+        let request_a =
+            ScanRequest::project_columns(&fixture.dtype, Some(filter_ab), cols_by_name(["c"]))?;
         let scan_a = Scan::builder_with_scheduler(
             Arc::clone(&fixture.plan),
-            ScanRequest::from(program_a),
+            request_a,
             Arc::clone(&fixture.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -751,14 +742,14 @@ mod kv_cache_e2e_suite {
         // Query B: SELECT c WHERE b < 20 (includes rows where `a >= 50` and `b < 20`!).
         fixture.reset_counters();
         let filter_b: BoundExpression = lt(col("b"), lit(20_i64)).bind(&fixture.dtype)?;
-        let program_b = Arc::new(ScanProgram::compile(
+        let request_b = ScanRequest::project_columns(
             &fixture.dtype,
             Some(filter_b.clone()),
             cols_by_name(["c"]),
-        )?);
+        )?;
         let scan_b = Scan::builder_with_scheduler(
             Arc::clone(&fixture.plan),
-            ScanRequest::from(program_b),
+            request_b,
             Arc::clone(&fixture.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -789,14 +780,11 @@ mod kv_cache_e2e_suite {
         // (`SELECT a WHERE b < 20`) to verify `b < 20` IS now cached and hits with 0 `b` reads!
         kv_cache.drain_writes_for_test().await;
         fixture.reset_counters();
-        let program_c = Arc::new(ScanProgram::compile(
-            &fixture.dtype,
-            Some(filter_b),
-            cols_by_name(["a"]),
-        )?);
+        let request_c =
+            ScanRequest::project_columns(&fixture.dtype, Some(filter_b), cols_by_name(["a"]))?;
         let scan_c = Scan::builder_with_scheduler(
             Arc::clone(&fixture.plan),
-            ScanRequest::from(program_c),
+            request_c,
             Arc::clone(&fixture.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -856,14 +844,9 @@ mod kv_cache_e2e_suite {
                 Min.bind(NumericalAggregateOpts::default()),
             )?,
         ]);
-        let key = CanonicalFingerprint::scan_result_key(
-            &plan_id,
-            std::slice::from_ref(&filter),
-            &ScanProgram::compile_emit(None, emit.clone()),
-            &fixture.dtype,
-        )
-        .ok_or_else(|| vortex_err!("missing aggregate key"))?;
-        let program = Arc::new(ScanProgram::compile_emit(Some(filter), emit));
+        let request = ScanRequest::new(Some(filter), emit);
+        let key = CanonicalFingerprint::scan_result_key(&plan_id, &request, &fixture.dtype)
+            .ok_or_else(|| vortex_err!("missing aggregate key"))?;
         let expands = Arc::new(AtomicUsize::new(0));
         let lazy = Arc::new(Plan::Lazy(Arc::new(CountingLazyNode {
             inner: Arc::clone(&fixture.plan),
@@ -875,7 +858,7 @@ mod kv_cache_e2e_suite {
         let scan = || -> VortexResult<Scan> {
             Ok(Scan::builder_with_scheduler(
                 Arc::clone(&lazy),
-                ScanRequest::from(Arc::clone(&program)),
+                request.clone(),
                 Arc::clone(&fixture.scheduler),
                 ScanOrder::Unordered,
             )?
@@ -942,10 +925,7 @@ mod kv_cache_e2e_suite {
                 Max.bind(NumericalAggregateOpts::default()),
             )?,
         ];
-        let program = Arc::new(ScanProgram::compile_emit(
-            Some(filter),
-            Emit::scalar_aggregate(aggs),
-        ));
+        let request = ScanRequest::new(Some(filter), Emit::scalar_aggregate(aggs));
 
         let backend: Arc<dyn KvCache> = Arc::new(MemoryKvCache::new(32 * 1024 * 1024));
         let kv_cache = Arc::new(ScanKvCache::new(backend));
@@ -956,7 +936,7 @@ mod kv_cache_e2e_suite {
         // Cold run: expands LazyNode and reads filter `x` + agg payload `c`.
         let cold_scan = Scan::builder_with_scheduler(
             Arc::clone(&lazy_plan),
-            ScanRequest::from(Arc::clone(&program)),
+            request.clone(),
             Arc::clone(&fixture.scheduler),
             ScanOrder::Unordered,
         )?
@@ -1007,7 +987,7 @@ mod kv_cache_e2e_suite {
         fixture.reset_counters();
         let warm_scan = Scan::builder_with_scheduler(
             Arc::clone(&lazy_plan),
-            ScanRequest::from(Arc::clone(&program)),
+            request,
             Arc::clone(&fixture.scheduler),
             ScanOrder::Unordered,
         )?
@@ -1033,19 +1013,19 @@ mod kv_cache_e2e_suite {
     #[tokio::test]
     async fn checked_sum_cache_requires_an_unsplit_input() -> VortexResult<()> {
         let fixture = FourColFixture::build(2_000, "etag-sum-domain");
-        let program = Arc::new(ScanProgram::compile_aggregates(
+        let request = ScanRequest::new(
             None,
-            vec![AggRequest::column(
+            Emit::scalar_aggregate(vec![AggRequest::column(
                 &fixture.dtype,
                 &FieldPath::from_name("c"),
                 SumV2.bind(NumericalAggregateOpts::default()),
-            )?],
-        ));
+            )?]),
+        );
         let cache = Arc::new(ScanKvCache::new(Arc::new(MemoryKvCache::new(1 << 20))));
         let run = async |plan| {
             let scan = Scan::builder_with_scheduler(
                 plan,
-                ScanRequest::from(Arc::clone(&program)),
+                request.clone(),
                 Arc::clone(&fixture.scheduler),
                 ScanOrder::Unordered,
             )?
@@ -1160,15 +1140,12 @@ mod kv_cache_e2e_suite {
         let fix_v1 = FourColFixture::build(1_000, "etag-guard-v1");
         let fix_v2 = FourColFixture::build(1_000, "etag-guard-v2");
         let filter: BoundExpression = lt(col("x"), lit(20_i64)).bind(&fix_v1.dtype)?;
-        let program = Arc::new(ScanProgram::compile(
-            &fix_v1.dtype,
-            Some(filter.clone()),
-            cols_by_name(["c"]),
-        )?);
+        let request =
+            ScanRequest::project_columns(&fix_v1.dtype, Some(filter.clone()), cols_by_name(["c"]))?;
 
         let scan_v1 = Scan::builder_with_scheduler(
             Arc::clone(&fix_v1.plan),
-            ScanRequest::from(Arc::clone(&program)),
+            request.clone(),
             Arc::clone(&fix_v1.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1179,7 +1156,7 @@ mod kv_cache_e2e_suite {
 
         let scan_v2 = Scan::builder_with_scheduler(
             Arc::clone(&fix_v2.plan),
-            ScanRequest::from(Arc::clone(&program)),
+            request.clone(),
             Arc::clone(&fix_v2.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1217,7 +1194,7 @@ mod kv_cache_e2e_suite {
         let mut exec_ctx = EvidenceEvaluator::default_session().create_execution_ctx();
         let scan_d1 = Scan::builder_with_scheduler(
             Arc::clone(&plan_del_1),
-            ScanRequest::from(Arc::clone(&program)),
+            request.clone(),
             Arc::clone(&fix_v1.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1234,7 +1211,7 @@ mod kv_cache_e2e_suite {
         fix_v1.reset_counters();
         let scan_d1_warm = Scan::builder_with_scheduler(
             plan_del_1,
-            ScanRequest::from(Arc::clone(&program)),
+            request.clone(),
             Arc::clone(&fix_v1.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1262,7 +1239,7 @@ mod kv_cache_e2e_suite {
             assert!(plan.cache_identity().is_none());
             let scan = Scan::builder_with_scheduler(
                 plan,
-                ScanRequest::from(Arc::clone(&program)),
+                request.clone(),
                 Arc::clone(&fix_v1.scheduler),
                 ScanOrder::RowOrdered,
             )?
@@ -1280,7 +1257,7 @@ mod kv_cache_e2e_suite {
         // Changed delete mask `plan_del_2`: must NOT return stale `d1_cols`!
         let scan_d2 = Scan::builder_with_scheduler(
             plan_del_2,
-            ScanRequest::from(Arc::clone(&program)),
+            request.clone(),
             Arc::clone(&fix_v1.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1313,7 +1290,7 @@ mod kv_cache_e2e_suite {
             .with_kv_cache(Arc::clone(&opaque_kv));
         let scan_opaque = Scan::builder_with_scheduler(
             Arc::clone(&plan_opaque_fresh),
-            ScanRequest::from(Arc::clone(&program)),
+            request.clone(),
             Arc::clone(&fix_opaque.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1331,7 +1308,7 @@ mod kv_cache_e2e_suite {
         fix_opaque.reset_counters();
         let scan_opaque_2 = Scan::builder_with_scheduler(
             plan_opaque_fresh,
-            ScanRequest::from(Arc::clone(&program)),
+            request.clone(),
             Arc::clone(&fix_opaque.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1358,15 +1335,12 @@ mod kv_cache_e2e_suite {
             [col("x")],
         )
         .bind(&fix_v1.dtype)?;
-        let program_dyn = Arc::new(ScanProgram::compile(
-            &fix_v1.dtype,
-            Some(dyn_filter),
-            cols_by_name(["c"]),
-        )?);
+        let request_dyn =
+            ScanRequest::project_columns(&fix_v1.dtype, Some(dyn_filter), cols_by_name(["c"]))?;
         let puts_before_dyn = slow_backend.put_count();
         let scan_dyn1 = Scan::builder_with_scheduler(
             Arc::clone(&fix_v1.plan),
-            ScanRequest::from(Arc::clone(&program_dyn)),
+            request_dyn.clone(),
             Arc::clone(&fix_v1.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1383,7 +1357,7 @@ mod kv_cache_e2e_suite {
         dyn_src.epoch.fetch_add(1, Ordering::AcqRel);
         let scan_dyn2 = Scan::builder_with_scheduler(
             Arc::clone(&fix_v1.plan),
-            ScanRequest::from(program_dyn),
+            request_dyn,
             Arc::clone(&fix_v1.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1409,14 +1383,8 @@ mod kv_cache_e2e_suite {
             .plan
             .cache_identity()
             .ok_or_else(|| vortex_err!("missing cache_identity"))?;
-        let emit_c = Emit::project_fields(&fix_corrupt.dtype, ["c"])?;
-        let res_key = CanonicalFingerprint::scan_result_key(
-            &plan_id,
-            std::slice::from_ref(&filter),
-            &ScanProgram::compile_emit(None, emit_c.clone()),
-            &fix_corrupt.dtype,
-        )
-        .ok_or_else(|| vortex_err!("missing scan_result_key"))?;
+        let res_key = CanonicalFingerprint::scan_result_key(&plan_id, &request, &fix_corrupt.dtype)
+            .ok_or_else(|| vortex_err!("missing scan_result_key"))?;
         let pred_key = CanonicalFingerprint::conjunct_key(&plan_id, &filter, &fix_corrupt.dtype)
             .ok_or_else(|| vortex_err!("missing conjunct_key"))?;
         slow_backend
@@ -1428,7 +1396,7 @@ mod kv_cache_e2e_suite {
 
         let scan_corrupt = Scan::builder_with_scheduler(
             Arc::clone(&fix_corrupt.plan),
-            ScanRequest::from(Arc::clone(&program)),
+            request.clone(),
             Arc::clone(&fix_corrupt.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1457,7 +1425,7 @@ mod kv_cache_e2e_suite {
         // 1st run: policy observes keys for the first time -> skips storing.
         let sh_scan1 = Scan::builder_with_scheduler(
             Arc::clone(&fix_sh.plan),
-            ScanRequest::from(Arc::clone(&program)),
+            request.clone(),
             Arc::clone(&fix_sh.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1475,7 +1443,7 @@ mod kv_cache_e2e_suite {
         fix_sh.reset_counters();
         let sh_scan2 = Scan::builder_with_scheduler(
             Arc::clone(&fix_sh.plan),
-            ScanRequest::from(Arc::clone(&program)),
+            request.clone(),
             Arc::clone(&fix_sh.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1495,7 +1463,7 @@ mod kv_cache_e2e_suite {
         fix_sh.reset_counters();
         let sh_scan3 = Scan::builder_with_scheduler(
             Arc::clone(&fix_sh.plan),
-            ScanRequest::from(program),
+            request,
             Arc::clone(&fix_sh.scheduler),
             ScanOrder::RowOrdered,
         )?
@@ -1626,7 +1594,7 @@ mod kv_cache_e2e_suite {
     fn build_unidentified_single_col_plan(
         obj_id: ObjectId,
         values: &[i64],
-    ) -> (Arc<Plan>, Arc<ScanProgram>) {
+    ) -> (Arc<Plan>, ScanRequest) {
         let col_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
         let struct_dt = DType::struct_([("val", col_dt)], Nullability::NonNullable);
         // `cache_id: None` ensures Tier-1 and Tier-2 are bypassed so reads flow directly through
@@ -1641,8 +1609,8 @@ mod kv_cache_e2e_suite {
             row_count: values.len() as u64,
             fields: table,
         });
-        let program = Arc::new(ScanProgram::project_all(&struct_dt, None));
-        (plan, program)
+        let request = ScanRequest::new(None, Emit::project_all(&struct_dt));
+        (plan, request)
     }
 
     /// Test 6: Tier-0 `ScanRuntime` / `RuntimeIoRouter` block cache + scoped background writer.
@@ -1684,12 +1652,8 @@ mod kv_cache_e2e_suite {
                 versioned_spec.clone(),
                 Arc::clone(&cloud_driver) as Arc<dyn HostIoDriver>,
             );
-            let (plan1, program1) = build_unidentified_single_col_plan(obj1, &expected_vals);
-            let scan1 = rt1.open_scan(
-                plan1,
-                scandal::operator::scan::ScanRequest::from(program1),
-                ScanOrder::RowOrdered,
-            )?;
+            let (plan1, request1) = build_unidentified_single_col_plan(obj1, &expected_vals);
+            let scan1 = rt1.open_scan(plan1, request1, ScanOrder::RowOrdered)?;
             let out1 = drive_runtime_scan_i64(&rt1, &scan1).await?;
             assert_eq!(out1, expected_vals);
             assert!(
@@ -1726,12 +1690,8 @@ mod kv_cache_e2e_suite {
             versioned_spec.clone(),
             Arc::clone(&cloud_driver) as Arc<dyn HostIoDriver>,
         );
-        let (plan2, program2) = build_unidentified_single_col_plan(obj2, &expected_vals);
-        let scan2 = rt2.open_scan(
-            plan2,
-            scandal::operator::scan::ScanRequest::from(program2),
-            ScanOrder::RowOrdered,
-        )?;
+        let (plan2, request2) = build_unidentified_single_col_plan(obj2, &expected_vals);
+        let scan2 = rt2.open_scan(plan2, request2, ScanOrder::RowOrdered)?;
         let out2 = drive_runtime_scan_i64(&rt2, &scan2).await?;
 
         assert_eq!(
@@ -1770,12 +1730,8 @@ mod kv_cache_e2e_suite {
             spec_no_l1.clone(),
             Arc::clone(&pure_cloud) as Arc<dyn HostIoDriver>,
         );
-        let (plan3, program3) = build_unidentified_single_col_plan(obj3, &pure_vals);
-        let scan3 = rt3.open_scan(
-            plan3,
-            scandal::operator::scan::ScanRequest::from(program3),
-            ScanOrder::RowOrdered,
-        )?;
+        let (plan3, request3) = build_unidentified_single_col_plan(obj3, &pure_vals);
+        let scan3 = rt3.open_scan(plan3, request3, ScanOrder::RowOrdered)?;
         let out3 = drive_runtime_scan_i64(&rt3, &scan3).await?;
         assert_eq!(out3, pure_vals);
         assert!(pure_cloud.gets() >= 1);
@@ -1788,12 +1744,8 @@ mod kv_cache_e2e_suite {
             .build();
         let obj4 = rt4
             .register_custom_object(spec_no_l1, Arc::clone(&pure_cloud) as Arc<dyn HostIoDriver>);
-        let (plan4, program4) = build_unidentified_single_col_plan(obj4, &pure_vals);
-        let scan4 = rt4.open_scan(
-            plan4,
-            scandal::operator::scan::ScanRequest::from(program4),
-            ScanOrder::RowOrdered,
-        )?;
+        let (plan4, request4) = build_unidentified_single_col_plan(obj4, &pure_vals);
+        let scan4 = rt4.open_scan(plan4, request4, ScanOrder::RowOrdered)?;
         let out4 = drive_runtime_scan_i64(&rt4, &scan4).await?;
         assert_eq!(
             pure_cloud.gets(),
@@ -1838,12 +1790,8 @@ mod kv_cache_e2e_suite {
             .build();
         let obj5 = rt5.register_object_store_with_spec(os_spec, mem_store, os_path);
         let initial = rt5.scheduler().latency_profile(obj5);
-        let (plan5, program5) = build_unidentified_single_col_plan(obj5, &os_vals);
-        let scan5 = rt5.open_scan(
-            plan5,
-            scandal::operator::scan::ScanRequest::from(program5),
-            ScanOrder::RowOrdered,
-        )?;
+        let (plan5, request5) = build_unidentified_single_col_plan(obj5, &os_vals);
+        let scan5 = rt5.open_scan(plan5, request5, ScanOrder::RowOrdered)?;
         let out5 = drive_runtime_scan_i64(&rt5, &scan5).await?;
         assert_eq!(out5, os_vals);
         // InMemory delivers one chunk. The pump should train RTT while leaving bandwidth alone.

@@ -136,7 +136,7 @@ mod tests {
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
         for preload_deletes in [false, true] {
-            let request = ScanRequest::from(Arc::clone(&program))
+            let request = ScanRequest::from_program(Arc::clone(&program))
                 .with_requirements(ScanRequirements {
                     ordered: Some(OrderedScanRequirement {
                         column: FieldId(0),

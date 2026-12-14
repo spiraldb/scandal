@@ -10,7 +10,6 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::compile::ScanProgram;
 use scandal::format::{IndexProbeCounters, IndexProbeSnapshot, ScanRequirements};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
@@ -308,12 +307,11 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
     let filter = bound::eq(bound::col("id", file.dtype().clone()), bound::lit(PROBE));
-    let program = ScanProgram::compile(
+    let base_request = ScanRequest::project_columns(
         file.dtype(),
         Some(filter),
         ColMask::from_indices(vec![FieldId(1)]),
     )?;
-    let base_request = ScanRequest::from(Arc::new(program));
     let mut request = base_request.for_expansion(&ParquetSession::new());
     let counters = Arc::new(IndexProbeCounters::default());
     if count {
@@ -436,17 +434,17 @@ fn membership_arriving_during_page_index_io_revisits_the_selected_group() -> Vor
         col("id"),
     )
     .bind(file.dtype())?;
-    let program = ScanProgram::compile(
+    let request = ScanRequest::project_columns(
         file.dtype(),
         Some(filter),
         ColMask::from_indices(vec![FieldId(1)]),
     )?
-    .with_skip_unselective_dynamic(false);
-    let counters = Arc::new(IndexProbeCounters::default());
-    let request = ScanRequest::from(Arc::new(program)).with_requirements(ScanRequirements {
+    .with_skip_unselective_dynamic(false)
+    .with_requirements(ScanRequirements {
         dynamic_zone_cols: vec![FieldId(0)],
         ..Default::default()
     });
+    let counters = Arc::new(IndexProbeCounters::default());
     let scan = Scan::builder_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(file))),
         request,
