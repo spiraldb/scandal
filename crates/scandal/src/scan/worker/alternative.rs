@@ -219,7 +219,7 @@ struct Idle<'a> {
     recheck: bool,
 }
 
-impl Worker {
+impl ScanWorker {
     pub(super) fn reconsider_evidence(&mut self) {
         let mut idle = Idle {
             work: &self.shared,

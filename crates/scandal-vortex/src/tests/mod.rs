@@ -65,7 +65,7 @@ use scandal::plan::{
     AggRequest, ColMask, CompareOperator, FieldId, FloatOrder, IoCx, NumericalAggregateOpts, Plan,
     ScalarCompareMode, bound,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 use crate::{
     DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES, DecodedSegmentCache, DecodedZoneStatsCache,
@@ -172,15 +172,15 @@ fn drive_scan_in_memory(
     let mut batches = Vec::new();
     for _ in 0..4096_u64 {
         match worker.step()? {
-            Progress::Batch(arr) => batches.push(arr),
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Batch(arr) => batches.push(arr),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 let pumped = ObjectStoreIoPump::pump_in_memory(&scheduler, file_bytes);
                 if pumped == 0 {
                     vortex_bail!("worker blocked with 0 queued PhysicalReads");
                 }
             }
-            Progress::Done => return Ok(batches),
+            WorkerProgress::Done => return Ok(batches),
         }
     }
     vortex_bail!("Scan did not finish within 4096 steps")
@@ -516,12 +516,12 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         let mut rows = 0usize;
         loop {
             match worker.step()? {
-                Progress::Batch(arr) => rows += arr.len(),
-                Progress::Yield => {}
-                Progress::Blocked(_) => {
+                WorkerProgress::Batch(arr) => rows += arr.len(),
+                WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => {
                     scan_gets += ObjectStoreIoPump::pump_in_memory(&scheduler, &file_bytes);
                 }
-                Progress::Done => break,
+                WorkerProgress::Done => break,
             }
         }
         assert_eq!(rows, 2048);
@@ -660,11 +660,11 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         let mut data_gets = 0usize;
         loop {
             match worker.step()? {
-                Progress::Batch(_) | Progress::Yield => {}
-                Progress::Blocked(_) => {
+                WorkerProgress::Batch(_) | WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => {
                     data_gets += ObjectStoreIoPump::pump_in_memory(&scheduler, &file_bytes);
                 }
-                Progress::Done => break,
+                WorkerProgress::Done => break,
             }
         }
         assert_eq!(
@@ -733,12 +733,12 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         let mut surv_rows = 0usize;
         loop {
             match w_flt.step()? {
-                Progress::Batch(arr) => surv_rows += arr.len(),
-                Progress::Yield => {}
-                Progress::Blocked(_) => {
+                WorkerProgress::Batch(arr) => surv_rows += arr.len(),
+                WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => {
                     let _ = ObjectStoreIoPump::pump_in_memory(&scheduler, &file_bytes);
                 }
-                Progress::Done => break,
+                WorkerProgress::Done => break,
             }
         }
         let expected = (0..n)

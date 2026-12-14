@@ -28,7 +28,7 @@ use scandal::plan::{
     IndexEvidence, IoCx, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowIdLeaf,
     RowSet, ScanQuery, ZoneBounds, col, gt, lit, root,
 };
-use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, Step, Worker};
+use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep};
 use scandal::split::ResolvedDeleteSource;
 use tokio::runtime::Builder;
 use vortex_array::arrays::PrimitiveArray;
@@ -156,7 +156,7 @@ struct Trace {
 }
 
 async fn drive(
-    mut worker: Worker,
+    mut worker: ScanWorker,
     io: Arc<IoScheduler>,
     index: ReadTarget,
     page: ReadTarget,
@@ -167,13 +167,13 @@ async fn drive(
     let mut trace = Trace::default();
     loop {
         match worker.poll()? {
-            Step::Batch(batch) => trace.batches.push(batch),
-            Step::Compute(work) => trace.batches.extend(worker.complete(work.execute()?)?),
-            Step::Done => return Ok(trace),
-            Step::Blocked(mut waiter) => {
+            WorkerStep::Batch(batch) => trace.batches.push(batch),
+            WorkerStep::Compute(work) => trace.batches.extend(worker.complete(work.execute()?)?),
+            WorkerStep::Done => return Ok(trace),
+            WorkerStep::Blocked(mut waiter) => {
                 let mut reads = Vec::new();
                 if repoll_first {
-                    let Step::Blocked(next) = worker.poll()? else {
+                    let WorkerStep::Blocked(next) = worker.poll()? else {
                         panic!("no work ready before first dispatch");
                     };
                     waiter = next;
@@ -184,7 +184,7 @@ async fn drive(
                 trace.stalls += 1;
                 if late && !repoll_first && reads[0].object == index.object {
                     // One more scheduling opportunity while the index is in flight.
-                    let Step::Blocked(next) = worker.poll()? else {
+                    let WorkerStep::Blocked(next) = worker.poll()? else {
                         panic!("no runnable data before either read completes");
                     };
                     waiter = next;

@@ -24,7 +24,7 @@ use scandal::plan::{
     AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, FieldPath, FloatOrder,
     IoCx, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
 };
-use scandal::scan::{OrderMode, Progress, Scan, ScanAggState};
+use scandal::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
 use scandal_duckdb_format::{
     DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
 };
@@ -373,18 +373,18 @@ where
             let mut worker = s.worker();
             loop {
                 match worker.step() {
-                    Ok(Progress::Batch(arr)) => {
+                    Ok(WorkerProgress::Batch(arr)) => {
                         if let Err(e) = fold_c(&mut acc, arr, &mut ctx) {
                             s.cancel();
                             return Err(e);
                         }
                     }
-                    Ok(Progress::Yield) => continue,
-                    Ok(Progress::Blocked(waiter)) => {
+                    Ok(WorkerProgress::Yield) => continue,
+                    Ok(WorkerProgress::Blocked(waiter)) => {
                         p.kick();
                         waiter.wait().await;
                     }
-                    Ok(Progress::Done) => break,
+                    Ok(WorkerProgress::Done) => break,
                     Err(e) => {
                         s.cancel();
                         return Err(e);

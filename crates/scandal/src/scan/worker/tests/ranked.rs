@@ -329,7 +329,7 @@ fn ranked_window_handoff_releases_the_only_file_grant() -> VortexResult<()> {
     // Both files are resident. No external completion can unblock a leaked grant.
     for _ in 0..count * 10 {
         match worker.step()? {
-            Progress::Batch(arr) => {
+            WorkerProgress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut ctx)?;
                 rows.extend_from_slice(
                     st.unmasked_field(0)
@@ -342,8 +342,8 @@ fn ranked_window_handoff_releases_the_only_file_grant() -> VortexResult<()> {
                     assert_eq!(scan.admission().active_file_count, 1);
                 }
             }
-            Progress::Yield | Progress::Blocked(_) => continue,
-            Progress::Done => {
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => continue,
+            WorkerProgress::Done => {
                 assert!(peer.is_none());
                 assert_eq!(source.scored.load(Ordering::Relaxed), count);
                 assert_eq!(source.built.load(Ordering::Relaxed), count);

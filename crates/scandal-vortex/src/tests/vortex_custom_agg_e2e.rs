@@ -30,7 +30,7 @@ use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
     AggregateFnVTable, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, bound,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::aggregate_fn::fns::{
     count::Count, max::Max, min::Min, null_count::NullCount, sum_v2::SumV2,
 };
@@ -348,8 +348,8 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
     let mut worker = scan.worker();
     loop {
         match worker.step()? {
-            Progress::Done => break,
-            Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {}
+            WorkerProgress::Done => break,
+            WorkerProgress::Batch(_) | WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
         }
         let mut prs: Vec<PhysicalRead> = Vec::new();
         scheduler.take_reads(32, &mut prs);

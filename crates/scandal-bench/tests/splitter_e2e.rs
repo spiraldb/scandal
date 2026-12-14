@@ -42,7 +42,7 @@ use scandal::plan::{
     compare_with_mode, gt_eq, lit, lt, or,
 };
 use scandal::split::{LazyExpansion, Split, SplitProgress, SplitState};
-use scandal::{OrderMode, Progress, Scan};
+use scandal::{OrderMode, Scan, WorkerProgress};
 use scandal_bench::open::{full_request, open_planned};
 use scandal_parquet::{ParquetFormat, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
 use scandal_vortex::{VortexFormat, VortexLazyTableFile};
@@ -277,18 +277,18 @@ fn execute_scan_rows(
         let mut any_blocked = false;
         for w in &mut workers {
             match w.step()? {
-                Progress::Batch(arr) => {
+                WorkerProgress::Batch(arr) => {
                     all_done = false;
                     batches.push(arr);
                 }
-                Progress::Yield => {
+                WorkerProgress::Yield => {
                     all_done = false;
                 }
-                Progress::Blocked(_) => {
+                WorkerProgress::Blocked(_) => {
                     all_done = false;
                     any_blocked = true;
                 }
-                Progress::Done => {}
+                WorkerProgress::Done => {}
             }
         }
         if all_done {

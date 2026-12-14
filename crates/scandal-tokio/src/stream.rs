@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use futures::Stream;
 use scandal::host::HostScanTelemetry;
 use scandal::scan::{
-    DriveStep, OrderMode, Scan, ScanAdmission, ScanParticipant, Worker, WorkerExecutor,
+    OrderMode, Scan, ScanAdmission, ScanParticipant, ScanWorker, WorkerExecutor, WorkerProgress,
 };
 use scandal::sync::WaitRegistration;
 use vortex_array::arrays::ChunkedArray;
@@ -37,7 +37,7 @@ const DEFAULT_TARGET_BATCH_ROWS: usize = 8_192;
 #[derive(Debug)]
 enum StreamState {
     Active {
-        worker: Box<Worker>,
+        worker: Box<ScanWorker>,
         _activity: PumpActivity,
     },
     Finished,
@@ -73,7 +73,7 @@ impl fmt::Debug for ScanArrayStream {
 }
 
 impl ScanArrayStream {
-    /// Spawns one partition stream (`1` `Worker`) attached to `scan` and `pump`.
+    /// Spawns one partition stream (`1` `ScanWorker`) attached to `scan` and `pump`.
     #[must_use]
     pub fn new(scan: Arc<Scan>, pump: Arc<SharedIoPump>, dtype: DType) -> Self {
         Self::from_participant(scan.participate(), pump, dtype)
@@ -221,11 +221,11 @@ pub(crate) struct PumpExecutor<'a> {
 impl PumpExecutor<'_> {
     pub(crate) fn drive(
         mut self,
-        worker: &mut Worker,
+        worker: &mut ScanWorker,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<DriveStep> {
+    ) -> VortexResult<WorkerProgress> {
         if *self.remaining == 0 {
-            return Ok(DriveStep::Yield);
+            return Ok(WorkerProgress::Yield);
         }
         let before = *self.remaining;
         let step = worker.drive(ctx, &mut self)?;
@@ -291,7 +291,7 @@ impl Stream for ScanArrayStream {
                 buffered: !this.pending_batches.is_empty(),
             };
             match exec.drive(worker, &mut this.exec_ctx) {
-                Ok(DriveStep::Batch(array)) => {
+                Ok(WorkerProgress::Batch(array)) => {
                     let rows = array.len();
                     if rows == 0 {
                         continue;
@@ -309,7 +309,7 @@ impl Stream for ScanArrayStream {
                         return Poll::Ready(Some(Ok(batch)));
                     }
                 }
-                Ok(DriveStep::Yield) => {
+                Ok(WorkerProgress::Yield) => {
                     // A host can discard next() after a self-wake. No
                     // runnable promise survives the executor turn.
                     worker.pause();
@@ -321,7 +321,7 @@ impl Stream for ScanArrayStream {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
-                Ok(DriveStep::Blocked(waiter)) => {
+                Ok(WorkerProgress::Blocked(waiter)) => {
                     // Withdraw the pull before an inline kick can treat
                     // lookahead as indispensable or resume this worker.
                     if !this.pending_batches.is_empty() {
@@ -342,7 +342,7 @@ impl Stream for ScanArrayStream {
                     this.parked_registration = Some(reg);
                     return Poll::Pending;
                 }
-                Ok(DriveStep::Done) => {
+                Ok(WorkerProgress::Done) => {
                     this.state = StreamState::Finished;
                     if let Some(batch) = this.flush_pending() {
                         return Poll::Ready(Some(Ok(batch)));

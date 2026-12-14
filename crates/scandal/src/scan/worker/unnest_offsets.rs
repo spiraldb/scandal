@@ -14,7 +14,7 @@ pub(super) struct PendingUnnestPage {
     pub(super) buffers: ReadBuffers,
 }
 
-impl Worker {
+impl ScanWorker {
     pub(super) fn resume_unnest_page(&mut self, page: PendingUnnestPage) -> VortexResult<()> {
         let PendingUnnestPage {
             mut execution,

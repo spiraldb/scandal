@@ -11,7 +11,7 @@ use scandal::plan::{
     ConstantLeaf, IoCx, LazyNode, Plan, PreloadedDeletes, RowSequence, RowSet, bound,
 };
 use scandal::plan::{EvalCx, LeafNode, ReadBuffers};
-use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
+use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal::split::WindowedPlan;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -148,7 +148,7 @@ fn snapshot_grant_covers_payload_until_retirement_or_cancel() -> VortexResult<()
             let mut pending = Vec::new();
             for turn in 0..16 {
                 for worker in &mut workers {
-                    if let Progress::Batch(batch) = worker.step()? {
+                    if let WorkerProgress::Batch(batch) = worker.step()? {
                         rows += batch.len();
                     }
                 }
@@ -167,7 +167,7 @@ fn snapshot_grant_covers_payload_until_retirement_or_cancel() -> VortexResult<()
             if cancel {
                 scan.cancel();
                 for worker in &mut workers {
-                    assert!(matches!(worker.step()?, Progress::Done));
+                    assert!(matches!(worker.step()?, WorkerProgress::Done));
                 }
                 assert_eq!(scan.admission().active_file_count, 0);
             }
@@ -184,7 +184,7 @@ fn snapshot_grant_covers_payload_until_retirement_or_cancel() -> VortexResult<()
         }
         for _ in 0..16 {
             for worker in &mut workers {
-                if let Progress::Batch(batch) = worker.step()? {
+                if let WorkerProgress::Batch(batch) = worker.step()? {
                     rows += batch.len();
                 }
             }

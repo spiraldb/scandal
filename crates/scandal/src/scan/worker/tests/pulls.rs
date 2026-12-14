@@ -3,7 +3,7 @@ mod faults;
 mod progress;
 mod shared;
 use super::*;
-use crate::scan::{DriveStep, WorkerExecutor};
+use crate::scan::{WorkerExecutor, WorkerProgress};
 use crate::sync::WaitQueue;
 use crate::{HostMemoryAccountant, SegmentBudget};
 use std::task::{Wake, Waker};
@@ -84,13 +84,13 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
         if buffered {
             assert!(matches!(
                 owner.drive(&mut ctx, &mut Buffered)?,
-                DriveStep::Blocked(_)
+                WorkerProgress::Blocked(_)
             ));
         } else {
-            assert!(matches!(owner.step()?, Progress::Blocked(_)));
+            assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
             owner.pause();
         }
-        assert!(matches!(peer.step()?, Progress::Blocked(_)));
+        assert!(matches!(peer.step()?, WorkerProgress::Blocked(_)));
         for _ in 0..3 {
             assert_eq!(io.issue_reads(None, 1).len(), 0);
             assert_eq!(io.admission().queued_reads, 1);
@@ -98,7 +98,7 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
         drop(owner);
         assert_eq!(io.issue_reads(None, 1).len(), 0);
         assert_eq!(io.admission().queued_reads, 1);
-        let Progress::Blocked(wait) = peer.step()? else {
+        let WorkerProgress::Blocked(wait) = peer.step()? else {
             panic!("lost nested wait")
         };
         if release {
@@ -110,8 +110,8 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
                 None,
             )));
             assert!(wait.has_advanced());
-            assert!(matches!(peer.step()?, Progress::Batch(_)));
-            assert!(matches!(peer.step()?, Progress::Done));
+            assert!(matches!(peer.step()?, WorkerProgress::Batch(_)));
+            assert!(matches!(peer.step()?, WorkerProgress::Done));
         } else {
             assert_eq!(io.issue_reads(None, 1).len(), 0);
             assert!(wait.has_advanced());
@@ -168,7 +168,7 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
         let scan =
             Scan::builder_with_scheduler(root, spec, io.clone(), OrderMode::RowOrdered)?.start();
         let mut worker = scan.worker();
-        assert!(matches!(worker.step()?, Progress::Blocked(_)));
+        assert!(matches!(worker.step()?, WorkerProgress::Blocked(_)));
         let (read, ack) = io
             .issue_reads(Some(worker.session_id()), 1)
             .next()
@@ -181,7 +181,7 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
             ))
         };
         ack.complete(complete());
-        let Progress::Batch(first) = worker.step()? else {
+        let WorkerProgress::Batch(first) = worker.step()? else {
             panic!("expected first output")
         };
         assert_eq!(first.len(), 4);
@@ -206,8 +206,8 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
         );
         ack.complete(complete());
         drop(held);
-        assert!(matches!(worker.step()?,Progress::Batch(a) if a.len()==1));
-        assert!(matches!(worker.step()?, Progress::Done));
+        assert!(matches!(worker.step()?,WorkerProgress::Batch(a) if a.len()==1));
+        assert!(matches!(worker.step()?, WorkerProgress::Done));
         assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
     }
     Ok(())
@@ -274,7 +274,7 @@ fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() 
         .unwrap();
     assert!(matches!(
         worker.drive(&mut ctx, &mut Buffered)?,
-        DriveStep::Blocked(_)
+        WorkerProgress::Blocked(_)
     ));
     assert_eq!(driver.1.load(Ordering::SeqCst), 1);
     assert_eq!(io.admission().queued_reads, 1);
@@ -286,7 +286,7 @@ fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() 
         BufferHandle::new_host(ByteBuffer::full(1, 4)),
         None,
     )));
-    assert!(matches!(worker.step()?, Progress::Done));
+    assert!(matches!(worker.step()?, WorkerProgress::Done));
     assert_eq!(proof.1.load(Ordering::SeqCst), 1);
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(decodes.load(Ordering::SeqCst), 0);
@@ -317,14 +317,14 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
             );
             let pending = scan.participate();
             let mut owner = scan.try_worker(1).unwrap();
-            assert!(matches!(owner.step()?, Progress::Blocked(_)));
+            assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
             assert!(scan.try_worker(1).is_none());
             let dispatch = || io.issue_reads(None, 1).next().expect("missing footer").1;
             let ack = issued.then(dispatch);
             drop(owner);
             for _ in 0..8 {
                 let mut peer = scan.try_worker(1).expect("capacity returned");
-                assert!(matches!(peer.step()?, Progress::Blocked(_)));
+                assert!(matches!(peer.step()?, WorkerProgress::Blocked(_)));
             }
             assert_eq!(io.admission().queued_reads, usize::from(!issued));
             assert_eq!(ceiling.0.load(Ordering::SeqCst), if issued { 4 } else { 0 });
@@ -340,8 +340,8 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
                 )));
             }
             if let Some(worker) = &mut replacement {
-                assert!(matches!(worker.step()?, Progress::Batch(array) if array.len()==1));
-                assert!(matches!(worker.step()?, Progress::Done));
+                assert!(matches!(worker.step()?, WorkerProgress::Batch(array) if array.len()==1));
+                assert!(matches!(worker.step()?, WorkerProgress::Done));
             }
             drop(replacement);
             assert!(!io.has_pending_io());
@@ -370,8 +370,8 @@ fn a_pull_cannot_refuse_detached_payload_until_republished() -> VortexResult<()>
     let scan = Scan::builder_with_scheduler(root, spec, io.clone(), OrderMode::Unordered)?.start();
     let mut left = scan.worker();
     let mut right = scan.worker();
-    assert!(matches!(left.poll()?, Step::Blocked(_)));
-    assert!(matches!(right.poll()?, Step::Blocked(_)));
+    assert!(matches!(left.poll()?, WorkerStep::Blocked(_)));
+    assert!(matches!(right.poll()?, WorkerStep::Blocked(_)));
     assert_eq!(left.shared.deque.len(), 1);
     assert_eq!(right.shared.deque.len(), 1);
     left.pause();

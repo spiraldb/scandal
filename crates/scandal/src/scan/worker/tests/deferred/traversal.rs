@@ -69,17 +69,17 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
     .start();
     let mut owner = scan.worker();
     let mut peer = scan.worker();
-    assert!(matches!(owner.step()?, Progress::Blocked(_)));
+    assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(2, &mut reads), 1);
     assert_eq!(scan.admission().active_file_count, 1);
-    let Progress::Blocked(wait) = peer.step()? else {
+    let WorkerProgress::Blocked(wait) = peer.step()? else {
         panic!("pending selected discovery can still publish work");
     };
     assert!(!wait.has_advanced());
     drop(owner);
     assert!(wait.has_advanced());
-    assert!(matches!(peer.step()?, Progress::Blocked(_)));
+    assert!(matches!(peer.step()?, WorkerProgress::Blocked(_)));
     assert_eq!(scan.admission().active_file_count, 1);
     scheduler.complete(
         reads[0].id,
@@ -92,7 +92,7 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
     let mut actual = Vec::new();
     for _ in 0..32 {
         match peer.step()? {
-            Progress::Batch(batch) => {
+            WorkerProgress::Batch(batch) => {
                 let fields = batch.execute::<StructArray>(&mut ctx)?;
                 let x = fields
                     .unmasked_field(0)
@@ -100,9 +100,9 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
                     .execute::<PrimitiveArray>(&mut ctx)?;
                 actual.extend_from_slice(x.as_slice::<i64>());
             }
-            Progress::Yield => continue,
-            Progress::Blocked(_) => panic!("only read already completed"),
-            Progress::Done => {
+            WorkerProgress::Yield => continue,
+            WorkerProgress::Blocked(_) => panic!("only read already completed"),
+            WorkerProgress::Done => {
                 assert_eq!(actual, [20]);
                 let drained = scan.admission();
                 assert_eq!(drained.active_file_count, 0);
@@ -260,9 +260,9 @@ fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<(
         let mut outcome = None;
         for _ in 0..16 {
             match worker.step() {
-                Ok(Progress::Batch(batch)) => rows += batch.len(),
-                Ok(Progress::Yield) => continue,
-                Ok(Progress::Done) => {
+                Ok(WorkerProgress::Batch(batch)) => rows += batch.len(),
+                Ok(WorkerProgress::Yield) => continue,
+                Ok(WorkerProgress::Done) => {
                     outcome = Some(Ok(rows));
                     break;
                 }
@@ -270,7 +270,7 @@ fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<(
                     outcome = Some(Err(e));
                     break;
                 }
-                Ok(Progress::Blocked(_)) => panic!("no outstanding I/O or peer"),
+                Ok(WorkerProgress::Blocked(_)) => panic!("no outstanding I/O or peer"),
             }
         }
         let outcome = outcome.expect("prefix failed to retire");

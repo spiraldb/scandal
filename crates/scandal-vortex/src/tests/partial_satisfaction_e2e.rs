@@ -39,7 +39,7 @@ use scandal::format::ScanSpec;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray, StructArray};
@@ -251,9 +251,9 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let mut scan1_batches = Vec::new();
     loop {
         match worker1.step()? {
-            Progress::Batch(arr) => scan1_batches.push(arr),
-            Progress::Done => break,
-            Progress::Yield | Progress::Blocked(_) => {}
+            WorkerProgress::Batch(arr) => scan1_batches.push(arr),
+            WorkerProgress::Done => break,
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
         }
         let mut prs: Vec<PhysicalRead> = Vec::new();
         sched1.take_reads(32, &mut prs);
@@ -362,9 +362,9 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let mut scan2_batches = Vec::new();
     loop {
         match worker2.step()? {
-            Progress::Batch(arr) => scan2_batches.push(arr),
-            Progress::Done => break,
-            Progress::Yield | Progress::Blocked(_) => {}
+            WorkerProgress::Batch(arr) => scan2_batches.push(arr),
+            WorkerProgress::Done => break,
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
         }
         let mut prs: Vec<PhysicalRead> = Vec::new();
         sched2.take_reads(32, &mut prs);
@@ -551,9 +551,9 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
-            Progress::Batch(arr) => batches.push(arr),
-            Progress::Done => break,
-            Progress::Yield | Progress::Blocked(_) => {}
+            WorkerProgress::Batch(arr) => batches.push(arr),
+            WorkerProgress::Done => break,
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
         }
         let mut prs: Vec<PhysicalRead> = Vec::new();
         sched.take_reads(32, &mut prs);

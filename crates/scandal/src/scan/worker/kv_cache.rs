@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Sans-IO Tier-1 (`PredicateBitmap`) and Tier-2 (`ScanResult` / `AggregatePartial`) KV cache
-//! state-machine transitions inside [`Worker`].
+//! state-machine transitions inside [`ScanWorker`].
 
 use std::fmt;
 use std::ops::Range;
@@ -29,7 +29,7 @@ use crate::scan::compute::{MorselExecution, PendingResultCacheMeta};
 use crate::scan::frontier::{SourcePosition, SubtreeContext};
 use crate::split::WindowedPlan;
 
-use super::{DiscoveryGuard, PendingNodeTask, PendingSubtree, Worker, WorkerTask};
+use super::{DiscoveryGuard, PendingNodeTask, PendingSubtree, ScanWorker, WorkerTask};
 
 pub(super) struct ActiveKvLookup {
     fut: BoxFuture<'static, Option<ByteBuffer>>,
@@ -76,7 +76,7 @@ pub(super) enum KvLookupContinuation {
     },
 }
 
-impl Worker {
+impl ScanWorker {
     // Both a cache hit and computing a cacheable value on a miss
     // replace consecutive inputs by one partial for the whole tuple.
     // A checked sum may hide intermediate overflow after a prefix. Only

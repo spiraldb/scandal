@@ -18,7 +18,7 @@ use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 use crate::stream::{COMPUTE_PER_TURN, PumpExecutor};
 use scandal::budget::SegmentBudget;
 use scandal::io::{IoScheduler, PhysicalRead, PhysicalReadId, ReadResult};
-use scandal::scan::{DriveStep, Scan, ScanAggState};
+use scandal::scan::{Scan, ScanAggState, WorkerProgress};
 use scandal::sync::Waiter;
 use vortex_array::ExecutionCtx;
 
@@ -290,7 +290,7 @@ impl SharedIoPump {
         PumpActivity(Arc::clone(self))
     }
 
-    /// Drives one `Worker` over `scan` (`Emit::Aggregate`) to completion on this shared pump,
+    /// Drives one `ScanWorker` over `scan` (`Emit::Aggregate`) to completion on this shared pump,
     /// returning its accumulated [`ScanAggState`] with zero Arrow `RecordBatch` materialization.
     /// Reserve the run when constructing the future so a sibling may be
     /// polled and retired before this future first acquires transport.
@@ -321,21 +321,21 @@ impl SharedIoPump {
                 buffered: false,
             };
             match executor.drive(&mut worker, &mut ctx)? {
-                DriveStep::Batch(_) => {
+                WorkerProgress::Batch(_) => {
                     return Err(vortex_err!("Expected an aggregate scan, got a row batch"));
                 }
-                DriveStep::Yield => {
+                WorkerProgress::Yield => {
                     // The executor can retain this future without polling it.
                     worker.pause();
                     self.kick();
                     tokio::task::yield_now().await;
                     remaining = COMPUTE_PER_TURN;
                 }
-                DriveStep::Blocked(waiter) => {
+                WorkerProgress::Blocked(waiter) => {
                     self.kick();
                     waiter.wait().await;
                 }
-                DriveStep::Done => return worker.take_agg_state(),
+                WorkerProgress::Done => return worker.take_agg_state(),
             }
         }
     }

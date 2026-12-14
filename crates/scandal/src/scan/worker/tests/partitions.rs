@@ -99,8 +99,8 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
     .start();
     let mut first = scan.worker();
     let mut second = scan.worker();
-    assert!(matches!(first.step()?, Progress::Blocked(_)));
-    assert!(matches!(second.step()?, Progress::Blocked(_)));
+    assert!(matches!(first.step()?, WorkerProgress::Blocked(_)));
+    assert!(matches!(second.step()?, WorkerProgress::Blocked(_)));
     let mut reads = vec![];
     assert_eq!(scheduler.take_reads(4, &mut reads), 1);
     assert_eq!(manifest.materializations.load(Ordering::Relaxed), 1);
@@ -376,9 +376,9 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
     let mut reads = Vec::new();
     for _ in 0..32 {
         match worker.step()? {
-            Progress::Batch(batch) => rows += batch.len(),
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Batch(batch) => rows += batch.len(),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 scheduler.take_reads(8, &mut reads);
                 for read in reads.drain(..) {
                     assert_eq!(parts.materializations.load(Ordering::Relaxed), 0);
@@ -391,7 +391,7 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
                     );
                 }
             }
-            Progress::Done => {
+            WorkerProgress::Done => {
                 assert_eq!(rows, 1);
                 assert_eq!(decoded.load(Ordering::Relaxed), 1);
                 return Ok(());
@@ -461,7 +461,7 @@ fn a_manifest_grant_cannot_open_every_file_in_a_directory() -> VortexResult<()> 
     .start();
     let mut workers = [scan.worker(), scan.worker()];
     for worker in &mut workers {
-        assert!(matches!(worker.step()?, Progress::Blocked(_)));
+        assert!(matches!(worker.step()?, WorkerProgress::Blocked(_)));
     }
     let mut reads = Vec::new();
     scheduler.take_reads(4, &mut reads);

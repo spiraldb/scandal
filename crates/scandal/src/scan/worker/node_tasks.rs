@@ -6,7 +6,7 @@ use super::*;
 use crate::format::Region;
 use crate::plan::LazyLayout;
 
-impl Worker {
+impl ScanWorker {
     pub(super) fn spawn_delete_task(
         &self,
         deletes: Arc<dyn DeleteSource>,

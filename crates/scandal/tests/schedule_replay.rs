@@ -20,7 +20,7 @@ use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
     RowSet, col, lit, lt,
 };
-use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
+use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::buffer::BufferHandle;
@@ -230,7 +230,7 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
                 scan.cancel();
                 assert!(!scan.has_unclaimed_work());
                 for worker in &mut active {
-                    assert!(matches!(worker.step()?, Progress::Done));
+                    assert!(matches!(worker.step()?, WorkerProgress::Done));
                 }
                 active.clear();
             } else {
@@ -266,7 +266,7 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
             if cancel {
                 assert!(late > 0);
                 assert!(actual.is_empty());
-                assert!(matches!(scan.worker().step()?, Progress::Done));
+                assert!(matches!(scan.worker().step()?, WorkerProgress::Done));
                 trace.passed = true;
                 return Ok(());
             }
@@ -280,7 +280,7 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
         let index = schedule.choose(active.len());
         trace.record('W', index);
         match active[index].step()? {
-            Progress::Batch(batch) => {
+            WorkerProgress::Batch(batch) => {
                 let fields = batch.execute::<StructArray>(&mut ctx)?;
                 let ids = fields
                     .unmasked_field(0)
@@ -288,8 +288,8 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
                     .execute::<PrimitiveArray>(&mut ctx)?;
                 actual.extend_from_slice(ids.as_slice::<u8>());
             }
-            Progress::Yield | Progress::Blocked(_) => {}
-            Progress::Done => {
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            WorkerProgress::Done => {
                 active.swap_remove(index);
             }
         }

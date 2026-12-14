@@ -20,7 +20,7 @@ use scandal::plan::{
     AggRequest, BoundExpression, EvalCx, EvidenceCost, EvidenceSource, IndexEvidence, IoCx,
     LeafNode, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection, lit, lt, root,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 const ID: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
 
@@ -133,12 +133,12 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
             let mut values = Vec::new();
             for turn in 0..128 {
                 match worker.step()? {
-                    Progress::Batch(batch) => values.extend_from_slice(
+                    WorkerProgress::Batch(batch) => values.extend_from_slice(
                         batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>(),
                     ),
-                    Progress::Done => break,
-                    Progress::Yield => {}
-                    Progress::Blocked(_) => vortex_bail!("unexpected I/O"),
+                    WorkerProgress::Done => break,
+                    WorkerProgress::Yield => {}
+                    WorkerProgress::Blocked(_) => vortex_bail!("unexpected I/O"),
                 }
                 assert!(turn < 127);
             }

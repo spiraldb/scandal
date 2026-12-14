@@ -35,7 +35,7 @@ use scandal::format::{FileFormat, OrderedScanHint, ScanNeeds, ScanSpec, ScanTuni
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::plan::{ColMask, FieldId, IoCx};
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::semi_join::{
     ProbeKey, ProbeProgress, SemiJoin, SemiJoinOrderMode, SemiJoinStats, ZoneKeySpans,
 };
@@ -167,13 +167,13 @@ fn measure_full_parquet_scan_io(
 
     loop {
         match worker.step()? {
-            Progress::Batch(b) => rows += b.len(),
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Batch(b) => rows += b.len(),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 let (g, b) = ParquetIoPump::pump_in_memory(&scheduler, file_bytes);
                 total_io.add(g, b);
             }
-            Progress::Done => break,
+            WorkerProgress::Done => break,
         }
     }
     Ok((rows, total_io))

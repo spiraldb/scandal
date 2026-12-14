@@ -60,7 +60,7 @@ pub(super) enum Acquisition {
     Pending { task: EvidenceTask, bytes: usize },
 }
 
-impl Worker {
+impl ScanWorker {
     fn bound_generation(&self, conjunct: usize) -> Option<u64> {
         self.planner
             .proofs

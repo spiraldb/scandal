@@ -26,7 +26,7 @@ use scandal::plan::{
     Emit, Field, FieldMask, FieldMaskOps, Lambda, Plan, RowSequence, SlotId, UnnestNullHandling,
     UnnestSpec, list_transform,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 use crate::{VortexLowerCx, VortexPlanBuilder, VortexSharedState, WindowSelection};
 
@@ -150,9 +150,9 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
 
         for _ in 0..1024_u64 {
             match worker.step()? {
-                Progress::Batch(arr) => batches.push(arr),
-                Progress::Yield => {}
-                Progress::Blocked(_) => {
+                WorkerProgress::Batch(arr) => batches.push(arr),
+                WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => {
                     let mut reads = Vec::new();
                     scheduler.take_reads(64, &mut reads);
                     for rd in reads {
@@ -164,7 +164,7 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
                         scheduler.complete(rd.id, res);
                     }
                 }
-                Progress::Done => break,
+                WorkerProgress::Done => break,
             }
         }
 
@@ -355,7 +355,7 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
                         })?;
                 }
                 match w.step()? {
-                    Progress::Batch(b) => {
+                    WorkerProgress::Batch(b) => {
                         let st = b.as_opt::<Struct>().expect("StructArray batch");
                         assert!(
                             st.unmasked_field(0).is::<List>(),
@@ -365,11 +365,11 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
                         total_rows += b.len();
                         progressed = true;
                     }
-                    Progress::Yield => {
+                    WorkerProgress::Yield => {
                         progressed = true;
                     }
-                    Progress::Blocked(_) => {}
-                    Progress::Done => {
+                    WorkerProgress::Blocked(_) => {}
+                    WorkerProgress::Done => {
                         done[idx] = true;
                         progressed = true;
                     }
@@ -512,14 +512,14 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
         let mut batches = Vec::new();
         loop {
             match worker.step()? {
-                Progress::Batch(b) => batches.push(b),
-                Progress::Yield => {}
-                Progress::Blocked(_) => {
+                WorkerProgress::Batch(b) => batches.push(b),
+                WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => {
                     if ObjectStoreIoPump::pump_in_memory(&scheduler, &file_bytes) == 0 {
                         vortex_bail!("stalled waiting on I/O");
                     }
                 }
-                Progress::Done => break,
+                WorkerProgress::Done => break,
             }
         }
 
@@ -737,9 +737,9 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         let mut batches = Vec::new();
         loop {
             match worker.step()? {
-                Progress::Batch(arr) => batches.push(arr),
-                Progress::Yield => {}
-                Progress::Blocked(_) => {
+                WorkerProgress::Batch(arr) => batches.push(arr),
+                WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => {
                     let mut reads = Vec::new();
                     scheduler.take_reads(64, &mut reads);
                     if reads.is_empty() {
@@ -754,7 +754,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
                         scheduler.complete(rd.id, res);
                     }
                 }
-                Progress::Done => break,
+                WorkerProgress::Done => break,
             }
         }
 
@@ -975,9 +975,9 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         let mut total_rows = 0usize;
         loop {
             match worker.step()? {
-                Progress::Batch(b) => total_rows += b.len(),
-                Progress::Yield => {}
-                Progress::Blocked(_) => {
+                WorkerProgress::Batch(b) => total_rows += b.len(),
+                WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => {
                     let mut reads = Vec::new();
                     scheduler.take_reads(64, &mut reads);
                     if reads.is_empty() {
@@ -995,7 +995,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
                         scheduler.complete(rd.id, res);
                     }
                 }
-                Progress::Done => break,
+                WorkerProgress::Done => break,
             }
         }
 

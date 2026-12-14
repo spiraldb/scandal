@@ -9,7 +9,7 @@ use crate::kernel::zones::ZoneWindow;
 use smallvec::SmallVec;
 use vortex_mask::Mask;
 
-impl Worker {
+impl ScanWorker {
     #[inline]
     pub(super) fn current_dyn_gens(&self) -> SmallVec<[u64; 4]> {
         (0..self.planner.request.blueprint().conjuncts.len())

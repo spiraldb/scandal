@@ -36,7 +36,7 @@ use scandal::plan::{
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectIdentity, ObjectSpec, OrderMode, Plan, Progress, ReadResult, RowSet, Scan,
+    ObjectIdentity, ObjectSpec, OrderMode, Plan, ReadResult, RowSet, Scan, WorkerProgress,
 };
 use scandal_bench::open::open_planned;
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
@@ -955,11 +955,11 @@ async fn run_single_scandal_parquet(
         let mut w = scan.worker();
         loop {
             match w.step()? {
-                Progress::Batch(_) | Progress::Yield => {}
-                Progress::Blocked(_) => {
+                WorkerProgress::Batch(_) | WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => {
                     return Err("expected 0 leaf I/O on 0-I/O lineitem_agg!".into());
                 }
-                Progress::Done => break,
+                WorkerProgress::Done => break,
             }
         }
         let scalars = w.finish_aggregates()?;
@@ -1235,13 +1235,13 @@ fn run_worker_blocking(
         cpu_ns =
             cpu_ns.saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         match step {
-            Progress::Batch(arr) => {
+            WorkerProgress::Batch(arr) => {
                 let arrow = arr.execute_arrow_with_options(None, &export_opts, &mut exec_ctx)?;
                 let rb = RecordBatch::from(arrow.as_struct().clone());
                 arrow_rows = arrow_rows.saturating_add(rb.num_rows());
             }
-            Progress::Yield => {}
-            Progress::Blocked(waiter) => {
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(waiter) => {
                 let block_t0 = Instant::now();
                 #[cfg(unix)]
                 if let Some((file, flen)) = local_fd {
@@ -1266,7 +1266,7 @@ fn run_worker_blocking(
                     u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 );
             }
-            Progress::Done => break,
+            WorkerProgress::Done => break,
         }
     }
     Ok((w.stats().rows_emitted, cpu_ns, wait_ns, arrow_rows))

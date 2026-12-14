@@ -32,8 +32,8 @@ use scandal::plan::{
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Progress,
-    ReadResult, Scan,
+    ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, ReadResult,
+    Scan, WorkerProgress,
 };
 use scandal_bench::open::{open_full, open_planned};
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
@@ -861,13 +861,13 @@ fn run_nvme_worker_blocking(
         cpu_ns =
             cpu_ns.saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         match step {
-            Progress::Batch(arr) => {
+            WorkerProgress::Batch(arr) => {
                 let arrow = arr.execute_arrow(Some(target_field), &mut exec_ctx)?;
                 let rb = RecordBatch::from(arrow.as_struct().clone());
                 arrow_rows = arrow_rows.saturating_add(rb.num_rows());
             }
-            Progress::Yield => {}
-            Progress::Blocked(waiter) => {
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(waiter) => {
                 let block_t0 = Instant::now();
                 inline_reads.clear();
                 scan.scheduler().take_reads(1, &mut inline_reads);
@@ -889,7 +889,7 @@ fn run_nvme_worker_blocking(
                     u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 );
             }
-            Progress::Done => break,
+            WorkerProgress::Done => break,
         }
     }
     Ok((cpu_ns, wait_ns, arrow_rows))
@@ -1046,13 +1046,13 @@ async fn run_scandal_cloud_to_arrow(
                         u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     );
                     match step {
-                        Progress::Batch(arr) => {
+                        WorkerProgress::Batch(arr) => {
                             let arrow = arr.execute_arrow(Some(field_w.as_ref()), &mut exec_ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());
                             arrow_rows = arrow_rows.saturating_add(rb.num_rows());
                         }
-                        Progress::Yield => {}
-                        Progress::Blocked(waiter) => {
+                        WorkerProgress::Yield => {}
+                        WorkerProgress::Blocked(waiter) => {
                             let block_t0 = Instant::now();
                             if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                 std::thread::park();
@@ -1061,7 +1061,7 @@ async fn run_scandal_cloud_to_arrow(
                                 u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                             );
                         }
-                        Progress::Done => break,
+                        WorkerProgress::Done => break,
                     }
                 }
                 Ok((w.stats().rows_emitted, cpu_ns, wait_ns, arrow_rows))
@@ -1672,11 +1672,11 @@ async fn bench_scandal_vortex_filtered_or_agg(
             let mut w = scan.worker();
             loop {
                 match w.step()? {
-                    Progress::Batch(_) | Progress::Yield => {}
-                    Progress::Blocked(_) => {
+                    WorkerProgress::Batch(_) | WorkerProgress::Yield => {}
+                    WorkerProgress::Blocked(_) => {
                         return Err("expected 0 leaf I/O on 0-I/O lineitem_agg!".into());
                     }
-                    Progress::Done => break,
+                    WorkerProgress::Done => break,
                 }
             }
             let scalars = w.finish_aggregates()?;

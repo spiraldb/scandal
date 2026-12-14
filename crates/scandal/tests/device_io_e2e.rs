@@ -1,6 +1,6 @@
 //! End-to-end verification of Vortex v3 Alignment Slice 5:
 //! 1. First-class `MemoryPlacement::{Host, Device(DeviceId)}` propagation from `LeafNode::reads`
-//!    through `Worker` -> `ReadBatch` -> `IoScheduler` -> `HostIoDriver` -> `ReadBuffers` ->
+//!    through `ScanWorker` -> `ReadBatch` -> `IoScheduler` -> `HostIoDriver` -> `ReadBuffers` ->
 //!    `LeafNode::decode` with **zero** host memory bounces (`host_copy_count == 0`).
 //! 2. Strict placement-isolated coalescing (`Host` + `Device(0)` never coalesce; adjacent
 //!    `Device(0)` + `Device(0)` coalesce with zero-copy `DeviceBuffer::slice`; `Device(1)` stays separate).
@@ -60,7 +60,7 @@ use scandal::io::{
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 // ============================================================================
 // Mock GPU `DeviceBuffer` tracking host-bounce count (`copy_to_host*`)
@@ -454,7 +454,7 @@ fn drive_scan(scan: &Scan, driver: &dyn HostIoDriver, nworkers: usize) -> Vortex
         let mut all_done = true;
         for w in &mut workers {
             match w.step()? {
-                Progress::Batch(arr) => {
+                WorkerProgress::Batch(arr) => {
                     all_done = false;
                     if !arr.is_empty() {
                         let st = arr.execute::<StructArray>(&mut exec_ctx)?;
@@ -465,10 +465,10 @@ fn drive_scan(scan: &Scan, driver: &dyn HostIoDriver, nworkers: usize) -> Vortex
                         out_vals.extend_from_slice(col.as_slice::<i64>());
                     }
                 }
-                Progress::Yield | Progress::Blocked(_) => {
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
                     all_done = false;
                 }
-                Progress::Done => {}
+                WorkerProgress::Done => {}
             }
         }
         reads_buf.clear();

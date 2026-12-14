@@ -14,7 +14,7 @@ use scandal::format::ScanSpec;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::LateMaterializationMode;
 use scandal::plan::{ListMapping, PartitionIndex, PartitionSource, Plan, RowIdLeaf, ScanQuery};
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 static ELEMENT_DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
 
@@ -90,10 +90,10 @@ fn read_boundary(
     let mut worker = scan.worker();
     let result = loop {
         match worker.step()? {
-            Progress::Batch(batch) => break batch,
-            Progress::Yield => {}
-            Progress::Blocked(_) => vortex_bail!("row ID elements unexpectedly blocked"),
-            Progress::Done => vortex_bail!("missing selected row"),
+            WorkerProgress::Batch(batch) => break batch,
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => vortex_bail!("row ID elements unexpectedly blocked"),
+            WorkerProgress::Done => vortex_bail!("missing selected row"),
         }
     };
     let list = result.execute::<ListViewArray>(&mut ctx)?;

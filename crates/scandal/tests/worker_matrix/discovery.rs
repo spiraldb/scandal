@@ -16,7 +16,7 @@ use scandal::plan::{
     BoundExpression, CompareOperator, IoCx, LazyLayout, LazyNode, Plan, RowIdLeaf, dynamic, eq,
     lit, root,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions, Step};
+use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerStep};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -136,13 +136,13 @@ async fn hold_first_footer(
     repolls: usize,
 ) -> Vec<ArrayRef> {
     let mut worker = scan.worker();
-    let Step::Blocked(mut waiter) = worker.poll().expect("discover files") else {
+    let WorkerStep::Blocked(mut waiter) = worker.poll().expect("discover files") else {
         panic!("expected pending footers");
     };
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(3, &mut reads), 2, "serialized discovery");
     for _ in 0..repolls {
-        let Step::Blocked(next) = worker.poll().expect("repoll") else {
+        let WorkerStep::Blocked(next) = worker.poll().expect("repoll") else {
             panic!("no footer has completed");
         };
         waiter = next;
@@ -323,7 +323,7 @@ fn metadata_overlaps_large_payload_without_lowering_ahead_of_feedback() -> Vorte
         let scan = dynamic_limit(plan, Arc::clone(&io), Arc::clone(&cutoff))?;
         let mut worker = scan.worker();
         let task = async move {
-            let Step::Blocked(waiter) = worker.poll().expect("start payload") else {
+            let WorkerStep::Blocked(waiter) = worker.poll().expect("start payload") else {
                 panic!("expected payload and footer");
             };
             let mut pending = Vec::new();
@@ -338,7 +338,7 @@ fn metadata_overlaps_large_payload_without_lowering_ahead_of_feedback() -> Vorte
             };
             finish(meta.id, vec![2]);
             waiter.wait().await;
-            let Step::Blocked(waiter) = worker.poll().expect("retain opened file") else {
+            let WorkerStep::Blocked(waiter) = worker.poll().expect("retain opened file") else {
                 panic!("only the first file should be running");
             };
             assert!(first.get().is_some());

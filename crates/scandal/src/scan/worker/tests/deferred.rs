@@ -1,7 +1,7 @@
 use super::*;
 use crate::format::ScanNeeds;
 use crate::plan::RowSequence;
-use crate::scan::{DriveStep, InlineExecutor, PartitionRun};
+use crate::scan::{InlineExecutor, PartitionRun, WorkerProgress};
 
 mod traversal;
 
@@ -251,14 +251,14 @@ fn synchronous_pruning_yields_and_observes_cancellation() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     assert!(matches!(
         worker.drive(&mut ctx, &mut InlineExecutor)?,
-        DriveStep::Yield
+        WorkerProgress::Yield
     ));
     let first_turn = manifest.0.load(Ordering::Relaxed);
     assert!(first_turn > 0);
     scan.cancel();
     assert!(matches!(
         worker.drive(&mut ctx, &mut InlineExecutor)?,
-        DriveStep::Done
+        WorkerProgress::Done
     ));
     assert_eq!(manifest.0.load(Ordering::Relaxed), first_turn);
     Ok(())
@@ -316,7 +316,7 @@ fn empty_seams_share_no_opening_rights_with_the_pioneer() -> VortexResult<()> {
             .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
             .start();
         let mut worker = scan.worker();
-        assert!(matches!(worker.step()?, Progress::Yield));
+        assert!(matches!(worker.step()?, WorkerProgress::Yield));
         assert_eq!(source.materialized.load(Ordering::Relaxed), 0);
         assert_eq!(scan.admission().active_file_count, 0);
         drop(worker);

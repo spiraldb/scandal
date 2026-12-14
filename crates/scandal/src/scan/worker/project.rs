@@ -3,7 +3,7 @@
 use super::*;
 use crate::scan::planner::fields::{FieldDemand, Projection};
 
-impl Worker {
+impl ScanWorker {
     pub(super) fn start_project_phase(
         &mut self,
         mut execution: MorselExecution,

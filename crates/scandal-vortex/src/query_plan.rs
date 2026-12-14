@@ -797,7 +797,7 @@ mod tests {
         AggRequest, AggregateFnVTableExt, ColMask, FieldId, LazyNode, MetadataRequest,
         NumericalAggregateOpts, Plan, RowRestriction, ValueBound,
     };
-    use scandal::scan::{OrderMode, PriorityOrder, Progress, Scan};
+    use scandal::scan::{OrderMode, PriorityOrder, Scan, WorkerProgress};
     use vortex_array::aggregate_fn::fns::min::Min;
     use vortex_array::aggregate_fn::session::AggregateFnSession;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -1013,15 +1013,15 @@ mod tests {
                         continue;
                     }
                     match w.step()? {
-                        Progress::Batch(b) => {
+                        WorkerProgress::Batch(b) => {
                             total_rows += b.len();
                             progressed = true;
                         }
-                        Progress::Yield => {
+                        WorkerProgress::Yield => {
                             progressed = true;
                         }
-                        Progress::Blocked(_) => {}
-                        Progress::Done => {
+                        WorkerProgress::Blocked(_) => {}
+                        WorkerProgress::Done => {
                             done[idx] = true;
                             progressed = true;
                         }
@@ -1146,7 +1146,7 @@ mod tests {
                             continue;
                         }
                         match w.step()? {
-                            Progress::Batch(_) => {
+                            WorkerProgress::Batch(_) => {
                                 batches += 1;
                                 progressed = true;
                                 // Simulate a Top-K cutoff that leaves only the best file.
@@ -1154,11 +1154,11 @@ mod tests {
                                     cutoff.store(limit, Ordering::Release);
                                 }
                             }
-                            Progress::Yield => {
+                            WorkerProgress::Yield => {
                                 progressed = true;
                             }
-                            Progress::Blocked(_) => {}
-                            Progress::Done => {
+                            WorkerProgress::Blocked(_) => {}
+                            WorkerProgress::Done => {
                                 done[idx] = true;
                                 progressed = true;
                             }

@@ -17,7 +17,7 @@ use scandal::io::IoLimits;
 use scandal::scan::Scan;
 use scandal::scan::ScanAggState;
 use scandal::scan::ScanParticipant;
-use scandal::scan::Worker;
+use scandal::scan::ScanWorker;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::error::VortexResult;
@@ -34,7 +34,7 @@ use crate::native_io::WorkerWaitState;
 pub struct V3WorkerHandle {
     // Unsubscribe the host task before worker retirement wakes peers.
     wait_state: WorkerWaitState,
-    worker: Worker,
+    worker: ScanWorker,
     exec_ctx: ExecutionCtx,
     pending_claim: Option<PendingClaim>,
 }
@@ -319,7 +319,7 @@ mod tests {
     use scandal::plan::RowIdLeaf;
     use scandal::scan::OrderMode;
     use scandal::scan::Scan;
-    use scandal::scan::Step;
+    use scandal::scan::WorkerStep;
     use tempfile::NamedTempFile;
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::PrimitiveArray;
@@ -454,7 +454,7 @@ mod tests {
         )?;
         let table = V3TableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
-        let Step::Compute(held) = owner.worker.poll()? else {
+        let WorkerStep::Compute(held) = owner.worker.poll()? else {
             panic!("expected first morsel")
         };
         // Private compute can leave all queues empty before any output.
@@ -495,7 +495,7 @@ mod tests {
         )?;
         let table = V3TableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
-        let Step::Compute(held) = owner.worker.poll()? else {
+        let WorkerStep::Compute(held) = owner.worker.poll()? else {
             panic!("first morsel")
         };
         let mut peer = table.worker();

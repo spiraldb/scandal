@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
-use crate::scan::{DriveStep, InlineExecutor, Scan, Worker};
+use crate::scan::{InlineExecutor, Scan, ScanWorker, WorkerProgress};
 use crate::sync::Waiter;
 
 use super::io_driver::HostIoDriver;
@@ -30,7 +30,7 @@ impl Wake for ThreadParkWaker {
 }
 
 enum WorkerSlot {
-    Active(Box<Worker>),
+    Active(Box<ScanWorker>),
     Done,
 }
 
@@ -107,7 +107,7 @@ impl SyncArrayScanner {
                     continue;
                 };
                 match worker.drive(&mut self.exec_ctx, &mut InlineExecutor) {
-                    Ok(DriveStep::Batch(arr)) => {
+                    Ok(WorkerProgress::Batch(arr)) => {
                         self.rr_cursor = (idx + 1) % num_w;
                         if arr.is_empty() {
                             saw_yield = true;
@@ -121,11 +121,11 @@ impl SyncArrayScanner {
                         self.pending_waiters.clear();
                         return Ok(Some(arr));
                     }
-                    Ok(DriveStep::Yield) => saw_yield = true,
-                    Ok(DriveStep::Blocked(waiter)) => {
+                    Ok(WorkerProgress::Yield) => saw_yield = true,
+                    Ok(WorkerProgress::Blocked(waiter)) => {
                         self.pending_waiters.push(waiter);
                     }
-                    Ok(DriveStep::Done) => {
+                    Ok(WorkerProgress::Done) => {
                         self.workers[idx] = WorkerSlot::Done;
                     }
                     Err(e) => {

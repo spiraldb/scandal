@@ -1,4 +1,4 @@
-//! Driver 1 (`Scan`): `Frontier`, `Worker`, `Step`, `IssuedCompute`, `WorkerStats`, `Progress`.
+//! Driver 1 (`Scan`): `Frontier`, `ScanWorker`, `WorkerStep`, `IssuedCompute`, `WorkerStats`, `WorkerProgress`.
 
 pub mod agg;
 pub mod compute;
@@ -17,13 +17,15 @@ pub(crate) mod unnest;
 pub mod worker;
 
 pub use agg::{ScanAggSlot, ScanAggState};
-pub use compute::{ComputeResult, DriveStep, InlineExecutor, IssuedCompute, Step, WorkerExecutor};
+pub use compute::{
+    ComputeResult, InlineExecutor, IssuedCompute, WorkerExecutor, WorkerProgress, WorkerStep,
+};
 pub use driver::{
-    EvidencePolicy, OrderMode, PriorityOrder, Progress, Scan, ScanAdmission, ScanBuilder,
-    ScanOptions, ScanParticipant, ScanPlan,
+    EvidencePolicy, OrderMode, PriorityOrder, Scan, ScanAdmission, ScanBuilder, ScanOptions,
+    ScanParticipant, ScanPlan,
 };
 pub use frontier::{Frontier, Morsel, PartitionRun, SatisfactionBySlot};
-pub use worker::{Worker, WorkerDependencies, WorkerStats};
+pub use worker::{ScanWorker, WorkerDependencies, WorkerStats};
 
 #[cfg(test)]
 mod request_tests;
@@ -55,7 +57,7 @@ mod tests {
         ReadBuffers, RowSet, ZoneBounds, ZoneSelection,
     };
 
-    use super::{OrderMode, Progress, Scan};
+    use super::{OrderMode, Scan, WorkerProgress};
 
     #[derive(Debug)]
     struct IoLeaf {
@@ -218,15 +220,15 @@ mod tests {
             let mut any_active = false;
             for w in &mut workers {
                 match w.step().expect("worker step") {
-                    Progress::Batch(arr) => {
+                    WorkerProgress::Batch(arr) => {
                         assert!(arr.dtype().is_struct());
                         total_rows += arr.len();
                         any_active = true;
                     }
-                    Progress::Yield | Progress::Blocked(_) => {
+                    WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
                         any_active = true;
                     }
-                    Progress::Done => {}
+                    WorkerProgress::Done => {}
                 }
             }
             phys_reads.clear();
@@ -324,9 +326,9 @@ mod tests {
         let mut phys_reads = Vec::new();
         loop {
             match w.step().expect("step") {
-                Progress::Done => break,
-                Progress::Batch(_) => panic!("pruned zone must not emit batches"),
-                Progress::Yield | Progress::Blocked(_) => {}
+                WorkerProgress::Done => break,
+                WorkerProgress::Batch(_) => panic!("pruned zone must not emit batches"),
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
             }
         }
         scan.scheduler().take_reads(16, &mut phys_reads);
@@ -390,14 +392,14 @@ mod tests {
             let mut any_active = false;
             for w in &mut workers {
                 match w.step().expect("step") {
-                    Progress::Batch(arr) => {
+                    WorkerProgress::Batch(arr) => {
                         total_rows += arr.len();
                         any_active = true;
                     }
-                    Progress::Yield | Progress::Blocked(_) => {
+                    WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
                         any_active = true;
                     }
-                    Progress::Done => {}
+                    WorkerProgress::Done => {}
                 }
             }
             phys_reads.clear();
@@ -536,9 +538,9 @@ mod tests {
         let mut w = scan.worker();
         loop {
             match w.step().expect("step") {
-                Progress::Done => break,
-                Progress::Batch(_) => panic!("0%-match morsel must not emit batches"),
-                Progress::Yield | Progress::Blocked(_) => {}
+                WorkerProgress::Done => break,
+                WorkerProgress::Batch(_) => panic!("0%-match morsel must not emit batches"),
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
             }
         }
         assert_eq!(proj_reads.load(Ordering::Relaxed), 0);
@@ -641,9 +643,9 @@ mod tests {
 
         for _ in 0..32 {
             match w.step().expect("step") {
-                Progress::Batch(arr) => emitted.push(arr),
-                Progress::Done => break,
-                Progress::Yield | Progress::Blocked(_) => {}
+                WorkerProgress::Batch(arr) => emitted.push(arr),
+                WorkerProgress::Done => break,
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
             }
             phys_reads.clear();
             scan.scheduler().take_reads(16, &mut phys_reads);
@@ -715,7 +717,7 @@ mod tests {
                 .expect("valid scan")
                 .with_row_limit(100)
                 .start();
-        let mut workers: Vec<crate::scan::Worker> = (0..4).map(|_| scan.worker()).collect();
+        let mut workers: Vec<crate::scan::ScanWorker> = (0..4).map(|_| scan.worker()).collect();
         let mut phys_reads = Vec::new();
         let mut total_rows = 0usize;
 
@@ -726,12 +728,12 @@ mod tests {
             let mut active = Vec::with_capacity(workers.len());
             for mut w in workers.drain(..) {
                 match w.step().expect("step") {
-                    Progress::Batch(arr) => {
+                    WorkerProgress::Batch(arr) => {
                         total_rows += arr.len();
                         active.push(w);
                     }
-                    Progress::Done => {}
-                    Progress::Yield | Progress::Blocked(_) => active.push(w),
+                    WorkerProgress::Done => {}
+                    WorkerProgress::Yield | WorkerProgress::Blocked(_) => active.push(w),
                 }
             }
             workers = active;
@@ -866,7 +868,7 @@ mod tests {
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         for _ in 0..32 {
-            if matches!(w.step().expect("step"), Progress::Done) {
+            if matches!(w.step().expect("step"), WorkerProgress::Done) {
                 break;
             }
             scheduler.take_reads(16, &mut phys_reads);
@@ -912,7 +914,7 @@ mod tests {
         let mut wb = scan_b.worker();
         let mut reads_b = Vec::new();
         for _ in 0..32 {
-            if matches!(wb.step().expect("step"), Progress::Done) {
+            if matches!(wb.step().expect("step"), WorkerProgress::Done) {
                 break;
             }
             reads_b.clear();
@@ -1038,9 +1040,9 @@ mod tests {
 
         for _ in 0..32_u64 {
             match w.step().expect("step must succeed with projected dtype") {
-                Progress::Batch(arr) => batches.push(arr),
-                Progress::Done => break,
-                Progress::Yield | Progress::Blocked(_) => {}
+                WorkerProgress::Batch(arr) => batches.push(arr),
+                WorkerProgress::Done => break,
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
             }
             phys_reads.clear();
             scheduler.take_reads(16, &mut phys_reads);

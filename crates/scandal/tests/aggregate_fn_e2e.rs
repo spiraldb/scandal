@@ -59,7 +59,7 @@ use scandal::plan::{
     FieldMask, FieldMaskOps, FieldTable, IoCx, LazyLayout, LazyNode, LeafNode,
     NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection, bound,
 };
-use scandal::scan::{OrderMode, Progress, Scan, ScanAggState};
+use scandal::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
 
 // ============================================================================
 // Sans-IO Tracked Test Fixtures
@@ -431,8 +431,8 @@ fn drive_reduction(
                 continue;
             }
             match w.step()? {
-                Progress::Done => done[idx] = true,
-                Progress::Batch(batch) => {
+                WorkerProgress::Done => done[idx] = true,
+                WorkerProgress::Batch(batch) => {
                     let Some(state) = &mut consumer else {
                         vortex_bail!("one-shot aggregate emitted a partial");
                     };
@@ -443,7 +443,7 @@ fn drive_reduction(
                         state.fold_partial(slot, &partial)?;
                     }
                 }
-                Progress::Yield | Progress::Blocked(_) => {}
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
             }
         }
         scratch.clear();

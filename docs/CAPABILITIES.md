@@ -7,7 +7,7 @@ Technical guide to every execution, I/O, pruning, pushdown, and format-integrati
 ## Execution, Scheduling & Memory
 
 ### Sans-IO Execution Core & Work-Stealing
-The scan core in [`crates/scandal`](../crates/scandal) is strictly **sans-IO**: it performs zero syscalls, spawns no background tasks, holds no blocking locks across waits, and does not force a Tokio or async runtime on the host engine. Every format lowers into a concrete `enum Plan` (no manual vtables). `N` host worker threads call `Worker::step()` against a single shared `Scan` frontier, stealing morsels and lookahead work dynamically (`crates/scandal/src/scan/`).
+The scan core in [`crates/scandal`](../crates/scandal) is strictly **sans-IO**: it performs zero syscalls, spawns no background tasks, holds no blocking locks across waits, and does not force a Tokio or async runtime on the host engine. Every format lowers into a concrete `enum Plan` (no manual vtables). `N` host worker threads call `ScanWorker::step()` against a single shared `Scan` frontier, stealing morsels and lookahead work dynamically (`crates/scandal/src/scan/`).
 
 ### Bounded Memory Budgets & Host Pool Accounting
 Rather than unbounded prefetch queues that cause OOMs on wide scans or multi-tenant clusters, every in-flight I/O range and decoded segment is capped by an explicit byte budget (`SegmentBudget`, `crates/scandal/src/budget/`):

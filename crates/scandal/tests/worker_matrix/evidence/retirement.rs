@@ -10,7 +10,7 @@ use scandal::io::{
     ReadTarget,
 };
 use scandal::plan::{Plan, gt, lit, root};
-use scandal::scan::{OrderMode, Scan, Step, Worker};
+use scandal::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -56,7 +56,7 @@ impl Race {
         let scan =
             Scan::open_with_scheduler(plan, request, Arc::clone(&io), OrderMode::RowOrdered)?;
         let mut producer = scan.worker();
-        assert!(matches!(producer.poll()?, Step::Blocked(_)));
+        assert!(matches!(producer.poll()?, WorkerStep::Blocked(_)));
         let scope = io.scope();
         let mut reads = Vec::new();
         let mut peer = scope.session();
@@ -68,7 +68,7 @@ impl Race {
             assert_eq!(io.take_reads(2, &mut reads), 2);
             assert_eq!(io.prefetch_headroom_bytes(), 0);
         }
-        assert!(matches!(producer.poll()?, Step::Blocked(_)));
+        assert!(matches!(producer.poll()?, WorkerStep::Blocked(_)));
         if !shared_page {
             assert_eq!(io.take_reads(2, &mut reads), 2);
         }
@@ -105,14 +105,19 @@ impl Race {
         self.io.complete(id, Ok(ReadResult::new(bytes, None)));
     }
 
-    fn finish(&self, worker: &mut Worker, expected: &[u64], mut retry: bool) -> VortexResult<()> {
+    fn finish(
+        &self,
+        worker: &mut ScanWorker,
+        expected: &[u64],
+        mut retry: bool,
+    ) -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(self.scan.session().clone());
         let mut ids = Vec::new();
         for _ in 0..32 {
             let batch = match worker.poll()? {
-                Step::Batch(batch) => Some(batch),
-                Step::Compute(work) => worker.complete(work.execute()?)?,
-                Step::Blocked(waiter) => {
+                WorkerStep::Batch(batch) => Some(batch),
+                WorkerStep::Compute(work) => worker.complete(work.execute()?)?,
+                WorkerStep::Blocked(waiter) => {
                     let mut reads = Vec::new();
                     if self.io.take_reads(2, &mut reads) == 0 {
                         assert!(waiter.has_advanced(), "waiting for a retired probe");
@@ -127,7 +132,7 @@ impl Race {
                     self.deliver(reads[0].id, 2);
                     continue;
                 }
-                Step::Done => {
+                WorkerStep::Done => {
                     assert!(!retry, "required page was never retried");
                     assert_eq!(ids, expected);
                     assert_eq!(self.io.take_reads(2, &mut Vec::new()), 0);
@@ -148,7 +153,7 @@ fn cancelling_with_a_parked_worker_releases_both_interests_immediately() -> Vort
     for resident in [false, true] {
         let race = Race::start()?;
         let mut worker = race.scan.worker();
-        assert!(matches!(worker.poll()?, Step::Blocked(_)));
+        assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
         if resident {
             race.deliver(race.payload, 2);
             assert_eq!(race.io.admission().retained_bytes, PAGE_BYTES as usize);
@@ -183,7 +188,7 @@ fn page_resolves_residual_after_handoff_without_waiting_for_probe() -> VortexRes
                     id
                 });
                 let mut worker = race.scan.worker();
-                let Step::Blocked(waiter) = worker.poll()? else {
+                let WorkerStep::Blocked(waiter) = worker.poll()? else {
                     panic!("both reads still pending");
                 };
                 assert!(!io.retire_if_unused(race.probe));
@@ -209,7 +214,7 @@ fn page_resolves_residual_after_handoff_without_waiting_for_probe() -> VortexRes
                     io.complete(race.probe, Err(Arc::new(vortex_err!("cancelled probe"))));
                 }
                 assert_eq!(io.in_flight_bytes(), 0);
-                assert!(matches!(worker.poll()?, Step::Done));
+                assert!(matches!(worker.poll()?, WorkerStep::Done));
                 assert_eq!(io.take_reads(2, &mut Vec::new()), 0);
                 Ok(())
             })?;
@@ -227,7 +232,7 @@ fn failed_optional_page_is_retried_only_if_the_proof_requires_data() -> VortexRe
             race.payload,
             Err(Arc::new(vortex_err!("optional page failed"))),
         );
-        assert!(matches!(worker.poll()?, Step::Blocked(_)));
+        assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
         assert_eq!(race.io.take_reads(2, &mut Vec::new()), 0);
         assert!(!race.io.retire_if_unused(race.probe));
         race.deliver(race.probe, u8::from(positive));
@@ -267,7 +272,7 @@ fn a_ready_probe_error_cannot_be_masked_by_a_resident_page() -> VortexResult<()>
 fn a_peer_can_start_the_page_between_pricing_and_dispatch() -> VortexResult<()> {
     let race = Race::start_with_peer(true)?;
     let mut worker = race.scan.worker();
-    let Step::Blocked(waiter) = worker.poll()? else {
+    let WorkerStep::Blocked(waiter) = worker.poll()? else {
         panic!("probe and shared page still pending");
     };
     assert!(!race.io.retire_if_unused(race.payload));

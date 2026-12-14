@@ -4,7 +4,7 @@ use super::evidence::Acquisition;
 use super::*;
 use crate::scan::planner::expansion::ZoneDemand;
 
-impl Worker {
+impl ScanWorker {
     /// Resolve each new physical input once, before it can be published.
     /// A failed speculative open must leave the original descriptor intact.
     pub(super) fn resolve_row_placement(

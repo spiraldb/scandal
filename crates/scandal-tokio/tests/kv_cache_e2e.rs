@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! End-to-end integration tests for Stage 2A pluggable KV cache wiring (`ScanOptions`, `Scan`,
-//! `Worker`, `ScanRuntime`, and `RuntimeIoRouter`):
-//! 1. **Out-of-band 100 ms slow writer**: proves `Worker` never blocks on `KvCache::put` (`< 30 ms`
+//! `ScanWorker`, `ScanRuntime`, and `RuntimeIoRouter`):
+//! 1. **Out-of-band 100 ms slow writer**: proves `ScanWorker` never blocks on `KvCache::put` (`< 30 ms`
 //!    cold scan), then after `drain_writes_for_test()`, warm scan hits Tier 2 with **0 storage reads**.
 //! 2. **Cross-query Tier-1 conjunct bitmap reuse**: Query A (`SELECT a, b WHERE x < 50`) populates
 //!    `PredicateBitmap` for `x < 50`; Query B (`SELECT c WHERE x < 50`) hits Tier 1 with **0 reads
@@ -71,7 +71,7 @@ mod kv_cache_e2e_suite {
         NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, and, col,
         dynamic_expression, get_item, lit, lt, root,
     };
-    use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
+    use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
     use scandal_tokio::ScanRuntime;
     use scandal_tokio::runtime::RuntimeBlockKey;
 
@@ -89,7 +89,7 @@ mod kv_cache_e2e_suite {
     }
 
     /// `KvCache` wrapper adding a configurable delay on `put` (and optional yields on `get`) to
-    /// prove `Worker` never awaits `put` on the scan hot path and polls async `get` cleanly.
+    /// prove `ScanWorker` never awaits `put` on the scan hot path and polls async `get` cleanly.
     #[derive(Debug)]
     struct SlowPutKvCache {
         inner: MemoryKvCache,
@@ -445,17 +445,17 @@ mod kv_cache_e2e_suite {
         loop {
             fixture.pump_pending_reads();
             match worker.step() {
-                Ok(Progress::Batch(arr)) => {
+                Ok(WorkerProgress::Batch(arr)) => {
                     if !arr.is_empty() {
                         batches.push(arr);
                     }
                 }
-                Ok(Progress::Yield) => continue,
-                Ok(Progress::Blocked(waiter)) => {
+                Ok(WorkerProgress::Yield) => continue,
+                Ok(WorkerProgress::Blocked(waiter)) => {
                     fixture.pump_pending_reads();
                     waiter.wait().await;
                 }
-                Ok(Progress::Done) => return Ok(std::mem::take(&mut batches)),
+                Ok(WorkerProgress::Done) => return Ok(std::mem::take(&mut batches)),
                 Err(e) => return Err(e),
             }
         }
@@ -470,12 +470,12 @@ mod kv_cache_e2e_suite {
         loop {
             fixture.pump_pending_reads();
             match worker.step() {
-                Ok(Progress::Batch(_) | Progress::Yield) => continue,
-                Ok(Progress::Blocked(waiter)) => {
+                Ok(WorkerProgress::Batch(_) | WorkerProgress::Yield) => continue,
+                Ok(WorkerProgress::Blocked(waiter)) => {
                     fixture.pump_pending_reads();
                     waiter.wait().await;
                 }
-                Ok(Progress::Done) => return worker.finish_aggregates(),
+                Ok(WorkerProgress::Done) => return worker.finish_aggregates(),
                 Err(e) => return Err(e),
             }
         }
@@ -1545,7 +1545,7 @@ mod kv_cache_e2e_suite {
 
         loop {
             match worker.step() {
-                Ok(Progress::Batch(arr)) => {
+                Ok(WorkerProgress::Batch(arr)) => {
                     if !arr.is_empty() {
                         let st = match arr.execute::<StructArray>(&mut exec_ctx) {
                             Ok(s) => s,
@@ -1562,12 +1562,12 @@ mod kv_cache_e2e_suite {
                         vals.extend_from_slice(col.as_slice::<i64>());
                     }
                 }
-                Ok(Progress::Yield) => continue,
-                Ok(Progress::Blocked(waiter)) => {
+                Ok(WorkerProgress::Yield) => continue,
+                Ok(WorkerProgress::Blocked(waiter)) => {
                     pump.kick();
                     waiter.wait().await;
                 }
-                Ok(Progress::Done) => return Ok(std::mem::take(&mut vals)),
+                Ok(WorkerProgress::Done) => return Ok(std::mem::take(&mut vals)),
                 Err(e) => return Err(e),
             }
         }

@@ -17,7 +17,7 @@ use crate::plan::{
     AggRequest, ConstantLeaf, EvidenceView, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest,
     Plan, RowSet, SchemaProjection,
 };
-use crate::scan::{OrderMode, Progress, Scan};
+use crate::scan::{OrderMode, Scan, WorkerProgress};
 use crate::split::{ResolvedDeleteSource, WindowedPlan};
 
 const KEY: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
@@ -141,9 +141,9 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
     let mut count = 0;
     loop {
         match worker.step()? {
-            Progress::Batch(batch) => count += batch.len(),
-            Progress::Yield | Progress::Blocked(_) => {}
-            Progress::Done => break,
+            WorkerProgress::Batch(batch) => count += batch.len(),
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            WorkerProgress::Done => break,
         }
     }
     assert_eq!(count, 4);

@@ -17,7 +17,7 @@ pub(super) enum FilterInput<'a> {
     Field { data: &'a Plan, can_race: bool },
 }
 
-impl Worker {
+impl ScanWorker {
     // Match the bound input by name and type, not by query ordinal. A bare
     // root, nested access or references to multiple physical fields make
     // the price of one column misleading.

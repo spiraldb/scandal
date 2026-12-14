@@ -14,7 +14,7 @@ use crate::format::{ScanNeeds, ScanRequest, ScanSpec, ScanTuning};
 use crate::io::{IoLimits, IoScheduler};
 use crate::plan::{ColMask, FieldId, IoCx, LazyLayout, LazyNode, Plan};
 
-use super::{OrderMode, Progress, Scan};
+use super::{OrderMode, Scan, WorkerProgress};
 
 /// A file whose metadata prunes all its zones, `static_zones` of them by static conjuncts and
 /// `dynamic_zones` more by dynamic ones, recording the needs and tuning of each request it expands for.
@@ -89,9 +89,9 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
     let mut rows = 0;
     loop {
         match worker.step()? {
-            Progress::Batch(batch) => rows += batch.len(),
-            Progress::Yield | Progress::Blocked(_) => {}
-            Progress::Done => break,
+            WorkerProgress::Batch(batch) => rows += batch.len(),
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            WorkerProgress::Done => break,
         }
     }
 

@@ -27,7 +27,7 @@ use scandal::compile::Blueprint;
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
 use scandal::kernel::{LateMaterializationMode, RowSet};
 use scandal::plan::{ListMapping, Plan};
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 use crate::{
     UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
@@ -209,10 +209,10 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
         let mut batches = Vec::new();
         loop {
             match worker.step()? {
-                Progress::Batch(b) => batches.push(b),
-                Progress::Done => break,
-                Progress::Yield => {}
-                Progress::Blocked(_) => vortex_bail!("preloaded ListView scan blocked"),
+                WorkerProgress::Batch(b) => batches.push(b),
+                WorkerProgress::Done => break,
+                WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => vortex_bail!("preloaded ListView scan blocked"),
             }
         }
         assert_eq!(batches.len(), 1);
@@ -379,10 +379,10 @@ fn listview_s3_batches_metadata_and_speculatively_prefetches_elements_in_one_wav
         let mut reqs = Vec::new();
         loop {
             match worker.step()? {
-                Progress::Batch(b) => total_rows += b.len(),
-                Progress::Done => break,
-                Progress::Yield => {}
-                Progress::Blocked(_) => {
+                WorkerProgress::Batch(b) => total_rows += b.len(),
+                WorkerProgress::Done => break,
+                WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => {
                     reqs.clear();
                     sched.take_reads(64, &mut reqs);
                     if reqs.is_empty() {

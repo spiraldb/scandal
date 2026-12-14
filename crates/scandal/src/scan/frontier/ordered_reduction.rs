@@ -7,7 +7,8 @@ use std::sync::atomic::Ordering;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{Frontier, PartitionRun};
-use crate::scan::{ScanAggState, Step};
+use crate::scan::ScanAggState;
+use crate::scan::compute::WorkerProgress;
 use crate::sync::WaitQueue;
 
 #[derive(Debug, Default)]
@@ -50,26 +51,26 @@ impl WorkerReductionPhase {
         &mut self,
         frontier: &Frontier,
         state: &mut ScanAggState,
-    ) -> Option<Step> {
+    ) -> Option<WorkerProgress> {
         match self {
             Self::Bypass | Self::Independent { .. } | Self::Driving => return None,
             Self::FinalPrefix | Self::Finished { .. } | Self::Collected => {
-                return Some(Step::Done);
+                return Some(WorkerProgress::Done);
             }
             Self::AwaitOwner => {}
         }
         let mut shared = frontier.state.lock();
         if shared.closed || shared.cancelled {
-            return Some(Step::Done);
+            return Some(WorkerProgress::Done);
         }
         match &mut shared.reduction_owner {
             OrderedReductionOwner::Active(queue) => {
                 let waiter = queue.get_or_insert_with(WaitQueue::new).waiter();
-                return Some(Step::Blocked(waiter));
+                return Some(WorkerProgress::Blocked(waiter));
             }
             OrderedReductionOwner::Finished => {
                 *self = Self::Finished { contributed: false };
-                return Some(Step::Done);
+                return Some(WorkerProgress::Done);
             }
             OrderedReductionOwner::Paused(previous) => std::mem::swap(state, previous),
             OrderedReductionOwner::Available => {}

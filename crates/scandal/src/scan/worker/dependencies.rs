@@ -1,6 +1,6 @@
 //! On-demand diagnostics for a blocked driver. No clock or event sink in the poll path.
 
-use super::{PendingNodeTask, Worker, WorkerTask};
+use super::{PendingNodeTask, ScanWorker, WorkerTask};
 use crate::scan::{AdmissionStop, WorkSource};
 
 /// Local dependencies behind the latest poll. Several can be active at once.
@@ -22,7 +22,7 @@ pub struct WorkerDependencies {
     pub admission_stop: Option<AdmissionStop>,
 }
 
-impl Worker {
+impl ScanWorker {
     /// Inspect scheduling dependencies without advancing the worker or polling a future.
     #[must_use]
     pub fn dependencies(&self) -> WorkerDependencies {

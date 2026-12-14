@@ -20,7 +20,7 @@ use scandal::plan::{
     AggRequest, AggregateFnVTableExt, ColMask, FieldId, FieldPath, IoCx, NumericalAggregateOpts,
     Plan, bound,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use scandal_duckdb_format::{
     DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
     DuckDbStatValue, DuckDbStats,
@@ -118,9 +118,9 @@ fn execute_scan_parallel<D: HostIoDriver>(
                     let mut local_batches = Vec::new();
                     loop {
                         match worker.step()? {
-                            Progress::Batch(arr) => local_batches.push(arr),
-                            Progress::Done => break,
-                            Progress::Yield | Progress::Blocked(_) => {
+                            WorkerProgress::Batch(arr) => local_batches.push(arr),
+                            WorkerProgress::Done => break,
+                            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
                                 let _ = drv_ref.drive_sync(sched_ref, 32);
                             }
                         }
@@ -801,8 +801,8 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
     let mut agg_worker = scan_agg.worker();
     loop {
         match agg_worker.step()? {
-            Progress::Done => break,
-            Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {
+            WorkerProgress::Done => break,
+            WorkerProgress::Batch(_) | WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
                 let _ = mem_drv.drive_sync(&sched, 32);
             }
         }
@@ -1543,8 +1543,8 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut cnt_worker = scan_cnt.worker();
     loop {
         match cnt_worker.step()? {
-            Progress::Done => break,
-            Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {
+            WorkerProgress::Done => break,
+            WorkerProgress::Batch(_) | WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
                 let _ = lazy_drv.drive_sync(&lazy_sched, 32);
             }
         }
@@ -1695,8 +1695,8 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut tbl_w = scan_tbl_cnt.worker();
     loop {
         match tbl_w.step()? {
-            Progress::Done => break,
-            Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {
+            WorkerProgress::Done => break,
+            WorkerProgress::Batch(_) | WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
                 let _ = tbl_drv.drive_sync(&tbl_sched, 32);
             }
         }
@@ -1740,8 +1740,8 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut tbl_mm_w = scan_tbl_mm.worker();
     loop {
         match tbl_mm_w.step()? {
-            Progress::Done => break,
-            Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {
+            WorkerProgress::Done => break,
+            WorkerProgress::Batch(_) | WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
                 let _ = tbl_drv.drive_sync(&tbl_sched, 32);
             }
         }
@@ -1827,8 +1827,8 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut sf_w = sf_scan.worker();
     loop {
         match sf_w.step()? {
-            Progress::Done => break,
-            Progress::Batch(_) | Progress::Yield | Progress::Blocked(_) => {
+            WorkerProgress::Done => break,
+            WorkerProgress::Batch(_) | WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
                 let _ = sf_drv.drive_sync(&sf_sched, 32);
             }
         }
@@ -2432,12 +2432,12 @@ fn materialize_passthrough_range(
     let mut all_rows = Vec::new();
     loop {
         match w.step()? {
-            Progress::Batch(arr) => all_rows.extend(decode_merge_test_rows(&arr, ctx)?),
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Batch(arr) => all_rows.extend(decode_merge_test_rows(&arr, ctx)?),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 let _ = drv.drive_sync(sched, 64);
             }
-            Progress::Done => break,
+            WorkerProgress::Done => break,
         }
     }
     let s = usize::try_from(row_range.start).unwrap_or(0);

@@ -93,10 +93,10 @@ fn view_projection_requests_nested_sizes_then_the_selected_element_union() -> Vo
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
-            Progress::Batch(array) => batches.push(array),
-            Progress::Done => break,
-            Progress::Yield => continue,
-            Progress::Blocked(_) => {
+            WorkerProgress::Batch(array) => batches.push(array),
+            WorkerProgress::Done => break,
+            WorkerProgress::Yield => continue,
+            WorkerProgress::Blocked(_) => {
                 let mut reads = Vec::new();
                 assert_eq!(io.take_reads(2, &mut reads), 1);
                 assert_eq!(Some(reads[0].object), expected_io.next());

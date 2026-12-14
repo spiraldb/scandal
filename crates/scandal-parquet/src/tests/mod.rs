@@ -38,7 +38,7 @@ use scandal::plan::{
     FloatOrder, IndexEvidence, IoCx, MetadataRequest, Plan, ReadPreview, RowSequence, RowSet,
     ScalarCompareMode, SeekGranularity, ValueBound, ZoneSelection, bound,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 use crate::metadata::pq_err;
 use crate::pages::decompress::PageRangePlanner;
@@ -637,14 +637,14 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         let mut all_done = true;
         for w in &mut workers {
             match w.step()? {
-                Progress::Batch(arr) => {
+                WorkerProgress::Batch(arr) => {
                     emitted_rows += arr.len();
                     all_done = false;
                 }
-                Progress::Blocked(_) | Progress::Yield => {
+                WorkerProgress::Blocked(_) | WorkerProgress::Yield => {
                     all_done = false;
                 }
-                Progress::Done => {}
+                WorkerProgress::Done => {}
             }
         }
         let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
@@ -707,9 +707,9 @@ fn eager_int96_timestamp_decode() -> VortexResult<()> {
     let mut total = 0usize;
     for _ in 0..16 {
         match worker.step()? {
-            Progress::Batch(arr) => total += arr.len(),
-            Progress::Done => break,
-            Progress::Blocked(_) | Progress::Yield => {
+            WorkerProgress::Batch(arr) => total += arr.len(),
+            WorkerProgress::Done => break,
+            WorkerProgress::Blocked(_) | WorkerProgress::Yield => {
                 let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
             }
         }

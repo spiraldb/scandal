@@ -45,7 +45,7 @@ use scandal::plan::{
     NumericOperator, Plan, ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt,
     ScalarFnId, ScalarFnVTable, ZoneBounds, and, col, gt, lit, numeric, pack,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::AnyColumnar;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -327,9 +327,11 @@ fn drive_scan(
     let mut phys_ranges = Vec::new();
     for _ in 0..4_096 {
         match worker.step()? {
-            Progress::Batch(b) => batches.push(b),
-            Progress::Done => return Ok((batches, phys_ranges)),
-            Progress::Yield | Progress::Blocked(_) => pump_dummy_reads(scheduler, &mut phys_ranges),
+            WorkerProgress::Batch(b) => batches.push(b),
+            WorkerProgress::Done => return Ok((batches, phys_ranges)),
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+                pump_dummy_reads(scheduler, &mut phys_ranges)
+            }
         }
     }
     vortex_bail!("Scan did not terminate within 4096 steps")
@@ -820,7 +822,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
 // ============================================================================
 // `#541` & `#542` Correctness Regressions:
 // 1. Multi-child `Plan::RowSequence`, bare `Plan::Leaf`, and `Plan::Nested` NEVER skip filter conjuncts!
-// 2. Async `DeleteSource::fetch_deleted` (`Poll::Pending` -> `Progress::Blocked`) excludes deleted
+// 2. Async `DeleteSource::fetch_deleted` (`Poll::Pending` -> `WorkerProgress::Blocked`) excludes deleted
 //    rows, and failing / 0-I/O `DeleteSource` fails closed with `Err` and emits 0 rows!
 // 3. `ZoneStats::bind_stat_array` for `IsConstant` preserves 3VL `None` (`NULL`) when unknown!
 // ============================================================================
@@ -1212,9 +1214,9 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     let mut saw_err = false;
     for _ in 1..64_u64 {
         match w_fail.step() {
-            Ok(Progress::Batch(b)) => emitted_before_err += b.len(),
-            Ok(Progress::Done) => break,
-            Ok(Progress::Yield | Progress::Blocked(_)) => {}
+            Ok(WorkerProgress::Batch(b)) => emitted_before_err += b.len(),
+            Ok(WorkerProgress::Done) => break,
+            Ok(WorkerProgress::Yield | WorkerProgress::Blocked(_)) => {}
             Err(e) => {
                 assert!(e.to_string().contains("Puffin DV corrupt footer"));
                 saw_err = true;

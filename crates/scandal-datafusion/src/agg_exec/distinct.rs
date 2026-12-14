@@ -222,7 +222,7 @@ mod tests {
     use scandal::compile::Blueprint;
     use scandal::format::ScanSpec;
     use scandal::plan::{AggRequest, AggregateFnVTableExt, RowIdLeaf};
-    use scandal::scan::{OrderMode, Progress, Scan};
+    use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
     use super::*;
 
@@ -258,7 +258,7 @@ mod tests {
             let mut total = 0;
             loop {
                 match worker.step()? {
-                    Progress::Batch(batch) => {
+                    WorkerProgress::Batch(batch) => {
                         let row = batch.execute_scalar(0, &mut ctx)?;
                         let value = row
                             .as_struct()
@@ -269,8 +269,8 @@ mod tests {
                         total += keys.len();
                         emitted += 1;
                     }
-                    Progress::Yield => {}
-                    Progress::Done => break,
+                    WorkerProgress::Yield => {}
+                    WorkerProgress::Done => break,
                     _ => vortex_bail!("Resident input requested I/O"),
                 }
             }

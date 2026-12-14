@@ -7,7 +7,7 @@ use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 
 use super::*;
-use crate::scan::Worker;
+use crate::scan::ScanWorker;
 
 #[derive(Debug)]
 enum LaterFact {
@@ -93,9 +93,9 @@ impl Siblings {
         let mut completed = Vec::new();
         for _ in 0..256 {
             match worker.step()? {
-                Progress::Yield => {}
-                Progress::Batch(_) => panic!("unexpected batch from scalar reduction"),
-                Progress::Blocked(_) => {
+                WorkerProgress::Yield => {}
+                WorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+                WorkerProgress::Blocked(_) => {
                     self.scheduler.take_reads(2, &mut pending);
                     let expected = completion_order[completed.len()];
                     if completed.is_empty() && expected == self.late {
@@ -114,7 +114,7 @@ impl Siblings {
                         .complete(read.id, Ok(ReadResult::new(buf, None)));
                     completed.push(read.object);
                 }
-                Progress::Done => {
+                WorkerProgress::Done => {
                     assert_eq!(
                         worker.finish_aggregates()?,
                         [
@@ -164,8 +164,8 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
         let mut completed = 0;
         for _ in 0..32 {
             match worker.step()? {
-                Progress::Yield => continue,
-                Progress::Blocked(_) => {
+                WorkerProgress::Yield => continue,
+                WorkerProgress::Blocked(_) => {
                     io.scheduler.take_reads(2, &mut pending);
                     if completed == 0 {
                         assert_eq!(pending.len(), if parallel { 2 } else { 1 });
@@ -192,8 +192,8 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
                         .complete(read.id, Ok(ReadResult::new(buf, None)));
                     completed += 1;
                 }
-                Progress::Batch(_) => panic!("unexpected aggregate batch"),
-                Progress::Done => break,
+                WorkerProgress::Batch(_) => panic!("unexpected aggregate batch"),
+                WorkerProgress::Done => break,
             }
         }
         assert_eq!(completed, 2);
@@ -316,9 +316,9 @@ fn selectors_skip_null_extremes_around_nested_lazy_prefix_and_resident_suffix() 
     let mut worker = scan.worker();
     for _ in 0..256 {
         match worker.step()? {
-            Progress::Yield | Progress::Blocked(_) => {}
-            Progress::Batch(_) => panic!("unexpected batch from scalar reduction"),
-            Progress::Done => {
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            WorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+            WorkerProgress::Done => {
                 assert_eq!(worker.finish_aggregates()?, expected(10));
                 return Ok(());
             }
@@ -336,15 +336,15 @@ fn selectors_survive_reverse_worker_completion_and_registration_order_merge() ->
     // happens to poll first, then stalls while its peer can run the suffix.
     let mut peer = scan.worker();
     let mut owner = scan.worker();
-    let Step::Compute(work) = owner.poll()? else {
+    let WorkerStep::Compute(work) = owner.poll()? else {
         panic!("expected resident prefix computation");
     };
     let mut peer_done = false;
     match peer.poll()? {
-        Step::Compute(suffix) => assert!(peer.complete(suffix.execute()?)?.is_none()),
-        Step::Blocked(_) => {} // Serializing an ordered reduction is also legal.
-        Step::Done => peer_done = true,
-        Step::Batch(_) => panic!("unexpected batch from scalar reduction"),
+        WorkerStep::Compute(suffix) => assert!(peer.complete(suffix.execute()?)?.is_none()),
+        WorkerStep::Blocked(_) => {} // Serializing an ordered reduction is also legal.
+        WorkerStep::Done => peer_done = true,
+        WorkerStep::Batch(_) => panic!("unexpected batch from scalar reduction"),
     }
     assert!(owner.complete(work.execute()?)?.is_none());
     assert_eq!(finish_pair(owner, peer, peer_done)?, expected(4));
@@ -352,8 +352,8 @@ fn selectors_survive_reverse_worker_completion_and_registration_order_merge() ->
 }
 
 fn finish_pair(
-    mut owner: Worker,
-    mut peer: Worker,
+    mut owner: ScanWorker,
+    mut peer: ScanWorker,
     mut peer_done: bool,
 ) -> VortexResult<Vec<Scalar>> {
     let mut owner_done = false;
@@ -361,9 +361,9 @@ fn finish_pair(
         for (worker, done) in [(&mut owner, &mut owner_done), (&mut peer, &mut peer_done)] {
             if !*done {
                 match worker.step()? {
-                    Progress::Yield | Progress::Blocked(_) => {}
-                    Progress::Batch(_) => panic!("unexpected batch from scalar reduction"),
-                    Progress::Done => *done = true,
+                    WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+                    WorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+                    WorkerProgress::Done => *done = true,
                 }
             }
         }
@@ -417,9 +417,9 @@ fn checked_sum_finishes_both_lazy_siblings_before_resident_suffix() -> VortexRes
     let mut worker = scan.worker();
     for _ in 0..256 {
         match worker.step()? {
-            Progress::Yield | Progress::Blocked(_) => {}
-            Progress::Batch(_) => panic!("unexpected batch from scalar reduction"),
-            Progress::Done => {
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            WorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+            WorkerProgress::Done => {
                 assert_sum_overflow(worker.finish_aggregates());
                 return Ok(());
             }
@@ -441,12 +441,12 @@ fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
     let scan = checked_sum_scan(vec![singleton(i64::MAX), singleton(1), singleton(-1)]);
     let mut peer = scan.worker();
     let mut owner = scan.worker();
-    let Step::Compute(first) = owner.poll()? else {
+    let WorkerStep::Compute(first) = owner.poll()? else {
         panic!("expected resident prefix computation");
     };
     for _ in 0..8 {
         let mut idle = scan.worker();
-        let Step::Blocked(wait) = idle.poll()? else {
+        let WorkerStep::Blocked(wait) = idle.poll()? else {
             panic!("checked fold already owned")
         };
         let host = Arc::new(FoldWake::default());
@@ -459,8 +459,8 @@ fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
         );
     }
     // Reducing [1, -1] separately would yield zero and hide MAX + 1.
-    assert!(matches!(owner.poll()?, Step::Blocked(_)));
-    let Step::Blocked(turnover) = peer.poll()? else {
+    assert!(matches!(owner.poll()?, WorkerStep::Blocked(_)));
+    let WorkerStep::Blocked(turnover) = peer.poll()? else {
         panic!("peer overtook outstanding checked sum")
     };
     let host = Arc::new(FoldWake::default());
@@ -481,16 +481,16 @@ fn checked_sum_handoff_preserves_prior_prefix() -> VortexResult<()> {
     let scan = checked_sum_scan(vec![singleton(i64::MAX), singleton(1), singleton(-1)]);
     let mut owner = scan.worker();
     let mut peer = scan.worker();
-    assert!(matches!(owner.step()?, Progress::Yield));
+    assert!(matches!(owner.step()?, WorkerProgress::Yield));
     assert!(owner.take_agg_state().is_err());
     assert!(owner.finish_aggregates().is_err());
-    let Step::Blocked(waiter) = peer.poll()? else {
+    let WorkerStep::Blocked(waiter) = peer.poll()? else {
         panic!("scan still has an owner")
     };
     drop(owner);
     assert!(waiter.has_advanced());
     for _ in 0..32 {
-        if let Progress::Done = peer.step()? {
+        if let WorkerProgress::Done = peer.step()? {
             assert_sum_overflow(peer.finish_aggregates());
             return Ok(());
         }
@@ -555,11 +555,11 @@ fn nested_directory_cannot_revoke_an_opaque_parent_grant() -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(scan.session().clone());
         for _ in 0..32 {
             match worker.step()? {
-                Progress::Done => break,
-                Progress::Batch(batch) => values.extend_from_slice(
+                WorkerProgress::Done => break,
+                WorkerProgress::Batch(batch) => values.extend_from_slice(
                     batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
                 ),
-                Progress::Yield | Progress::Blocked(_) => {}
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
             }
         }
         assert_eq!(values, [11, 22, 33]);
@@ -599,9 +599,9 @@ fn checked_sum_inherits_one_grant_through_nested_files() -> VortexResult<()> {
     let mut worker = scan.worker();
     for _ in 0..256 {
         match worker.step()? {
-            Progress::Yield | Progress::Blocked(_) => {}
-            Progress::Batch(_) => panic!("unexpected batch from scalar reduction"),
-            Progress::Done => {
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            WorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+            WorkerProgress::Done => {
                 assert_eq!(scan.admission().peak_file_count, 1);
                 assert_eq!(scan.admission().active_file_count, 0);
                 assert_sum_overflow(worker.finish_aggregates());
@@ -617,19 +617,19 @@ fn cancellation_wakes_the_compute_owner_and_its_peer() -> VortexResult<()> {
     let scan = checked_sum_scan(vec![singleton(1), singleton(2)]);
     let mut owner = scan.worker();
     let mut peer = scan.worker();
-    let Step::Compute(_first) = owner.poll()? else {
+    let WorkerStep::Compute(_first) = owner.poll()? else {
         panic!("missing first compute")
     };
-    let Step::Blocked(a) = owner.poll()? else {
+    let WorkerStep::Blocked(a) = owner.poll()? else {
         panic!("compute still outstanding")
     };
-    let Step::Blocked(b) = peer.poll()? else {
+    let WorkerStep::Blocked(b) = peer.poll()? else {
         panic!("scan still owned")
     };
     scan.cancel();
     assert!(a.has_advanced() && b.has_advanced());
-    assert!(matches!(peer.poll()?, Step::Done));
-    assert!(matches!(owner.poll()?, Step::Done));
+    assert!(matches!(peer.poll()?, WorkerStep::Done));
+    assert!(matches!(owner.poll()?, WorkerStep::Done));
     Ok(())
 }
 
@@ -649,7 +649,7 @@ fn abandoned_compute_cannot_publish_a_truncated_sum() -> VortexResult<()> {
         .chain([checked_sum_scan(vec![singleton(1), singleton(2)])])
     {
         let mut owner = scan.worker();
-        let Step::Compute(work) = owner.poll()? else {
+        let WorkerStep::Compute(work) = owner.poll()? else {
             panic!("missing computation")
         };
         drop(work);
@@ -667,15 +667,15 @@ fn final_prefix_remains_available_until_collected() -> VortexResult<()> {
     for exhausted in [true, false] {
         for scan in final_sums() {
             let mut owner = scan.worker();
-            assert!(matches!(owner.step()?, Progress::Yield));
+            assert!(matches!(owner.step()?, WorkerProgress::Yield));
             if exhausted {
-                assert!(matches!(owner.poll()?, Step::Done));
+                assert!(matches!(owner.poll()?, WorkerStep::Done));
             }
             drop(owner);
             assert!(scan.has_unclaimed_work());
             assert_eq!(scan.unclaimed_work(), 1);
             let mut replacement = scan.worker();
-            assert!(matches!(replacement.poll()?, Step::Done));
+            assert!(matches!(replacement.poll()?, WorkerStep::Done));
             assert_eq!(
                 replacement.finish_aggregates()?[0]
                     .as_primitive()
@@ -723,10 +723,10 @@ fn failed_compute_invalidates_all_workers() -> VortexResult<()> {
 fn a_partial_cannot_be_taken_before_done_or_twice() -> VortexResult<()> {
     for scan in final_sums() {
         let mut owner = scan.worker();
-        assert!(matches!(owner.step()?, Progress::Yield));
+        assert!(matches!(owner.step()?, WorkerProgress::Yield));
         assert!(owner.take_agg_state().is_err());
         assert!(owner.finish_aggregates().is_err());
-        assert!(matches!(owner.poll()?, Step::Done));
+        assert!(matches!(owner.poll()?, WorkerStep::Done));
         assert_eq!(
             owner.take_agg_state()?.finish()?[0]
                 .as_primitive()
@@ -747,14 +747,14 @@ fn independent_retirement_tracks_every_outstanding_compute() -> VortexResult<()>
         let plan = Plan::from_partitions(prefix.dtype().clone(), vec![prefix, leaf(None, [9, 8])]);
         let scan = selector_scan(plan);
         let mut owner = scan.worker();
-        let Step::Compute(first) = owner.poll()? else {
+        let WorkerStep::Compute(first) = owner.poll()? else {
             panic!("expected prefix compute")
         };
-        let Step::Compute(second) = owner.poll()? else {
+        let WorkerStep::Compute(second) = owner.poll()? else {
             panic!("expected suffix compute")
         };
         assert!(owner.complete(second.execute()?)?.is_none());
-        let Step::Blocked(waiter) = owner.poll()? else {
+        let WorkerStep::Blocked(waiter) = owner.poll()? else {
             panic!("prefix still outstanding")
         };
         if !abandon {
@@ -766,7 +766,7 @@ fn independent_retirement_tracks_every_outstanding_compute() -> VortexResult<()>
         if abandon {
             assert!(replacement.poll().is_err());
         } else {
-            assert!(matches!(replacement.poll()?, Step::Done));
+            assert!(matches!(replacement.poll()?, WorkerStep::Done));
             assert_eq!(replacement.finish_aggregates()?, expected(4));
         }
         assert!(!scan.has_unclaimed_work());
@@ -778,25 +778,25 @@ fn independent_retirement_tracks_every_outstanding_compute() -> VortexResult<()>
 fn cancellation_discards_in_flight_and_returned_partials() -> VortexResult<()> {
     for scan in final_sums() {
         let mut owner = scan.worker();
-        let Step::Compute(_work) = owner.poll()? else {
+        let WorkerStep::Compute(_work) = owner.poll()? else {
             panic!("missing compute")
         };
-        let Step::Blocked(waiter) = owner.poll()? else {
+        let WorkerStep::Blocked(waiter) = owner.poll()? else {
             panic!("compute still outstanding")
         };
         scan.cancel();
         assert!(waiter.has_advanced());
-        assert!(matches!(owner.poll()?, Step::Done));
+        assert!(matches!(owner.poll()?, WorkerStep::Done));
         drop(owner);
         assert!(!scan.has_unclaimed_work());
     }
     for scan in final_sums() {
         let mut owner = scan.worker();
-        assert!(matches!(owner.step()?, Progress::Yield));
+        assert!(matches!(owner.step()?, WorkerProgress::Yield));
         drop(owner);
         scan.cancel();
         assert!(!scan.has_unclaimed_work());
-        assert!(matches!(scan.worker().poll()?, Step::Done));
+        assert!(matches!(scan.worker().poll()?, WorkerStep::Done));
     }
     Ok(())
 }

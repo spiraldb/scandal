@@ -16,7 +16,7 @@ pub(super) struct Reduction {
     pub(super) residual: RowSet,
 }
 
-impl Worker {
+impl ScanWorker {
     /// A missing, deferred or incorrectly shaped answer leaves the exact input
     /// selection to the decode path. Never zip a prefix onto unrelated zones.
     fn resident_partials(

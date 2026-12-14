@@ -97,7 +97,7 @@ use scandal::plan::{
     AggRequest, ConstantLeaf, Emit, EvidenceSource, IoCx, LayoutOutput, Plan, RowSequence,
     ZoneBounds,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 const ZONE_LEN: usize = 64;
 
@@ -538,13 +538,13 @@ fn run_scan_collect(
     let mut read_ranges = Vec::new();
     for _ in 0..4096_u64 {
         match worker.step()? {
-            Progress::Batch(arr) => batches.push(arr),
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Batch(arr) => batches.push(arr),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 let n = pump_reads_recording_ranges(&scheduler, file_bytes, &mut read_ranges);
                 assert!(n > 0, "worker blocked without queued I/O reads");
             }
-            Progress::Done => {
+            WorkerProgress::Done => {
                 let aggs = if is_agg {
                     Some(worker.finish_aggregates()?)
                 } else {
@@ -1676,16 +1676,16 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         let mut reads = Vec::new();
         for _ in 0..4096_u64 {
             match worker.step()? {
-                Progress::Batch(arr) => {
+                WorkerProgress::Batch(arr) => {
                     let p = arr.execute::<PrimitiveArray>(&mut exec_ctx)?;
                     got.extend_from_slice(p.as_slice::<i64>());
                 }
-                Progress::Yield => {}
-                Progress::Blocked(_) => {
+                WorkerProgress::Yield => {}
+                WorkerProgress::Blocked(_) => {
                     let n = pump_reads_recording_ranges(&scheduler, &file_bytes, &mut reads);
                     assert!(n > 0, "blocked with no pending reads");
                 }
-                Progress::Done => break,
+                WorkerProgress::Done => break,
             }
         }
         assert_eq!(got, (0..130_i64).collect::<Vec<_>>());

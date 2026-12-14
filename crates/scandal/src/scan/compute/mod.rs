@@ -1,9 +1,9 @@
-//! Decoupled sans-IO CPU work units (`Step`, `IssuedCompute`, `ComputeResult`) and per-morsel state.
+//! Decoupled sans-IO CPU work units (`WorkerStep`, `IssuedCompute`, `ComputeResult`) and per-morsel state.
 //!
-//! `Worker::poll()` runs only cheap metadata/planning work and I/O submission, returning
+//! `ScanWorker::poll()` runs only cheap metadata/planning work and I/O submission, returning
 //! concrete, `Send`, zero-I/O [`IssuedCompute`] units for the host to execute (typically inline right
 //! after kicking `IoScheduler`, or offloaded to a compute/GPU pool) and feed back via
-//! [`super::Worker::complete`].
+//! [`super::ScanWorker::complete`].
 
 mod decode;
 mod execute;
@@ -69,19 +69,19 @@ pub(crate) use self::rows::{
     subset_positional_mask,
 };
 
-/// Result of one non-blocking planning step (`Worker::poll()`).
+/// Result of one non-blocking planning step (`ScanWorker::poll()`).
 ///
-/// Keeps the host integration surface to 4 arms: `Worker::poll` loops internally over cheap
+/// Keeps the host integration surface to 4 arms: `ScanWorker::poll` loops internally over cheap
 /// metadata transitions and submits I/O up to `SegmentBudget` headroom, returning as soon as
 /// an output `Batch`, a ready pure-CPU `IssuedCompute`, a `Blocked(Waiter)`, or `Done` is reached.
 #[derive(Debug)]
-pub enum Step {
+pub enum WorkerStep {
     /// A ready output batch (e.g., drained from `OrderBuffer` or zero-CPU fast path).
     Batch(ArrayRef),
     /// A ready pure-CPU work unit (`Send`, zero I/O, zero blocking).
     ///
     /// The host kicks `IoScheduler` so newly planned reads are in flight, runs `work.execute()`
-    /// (inline or on a compute/GPU pool), and passes the result to [`super::Worker::complete`].
+    /// (inline or on a compute/GPU pool), and passes the result to [`super::ScanWorker::complete`].
     Compute(IssuedCompute),
     /// All active pipelines are waiting on I/O, `SegmentBudget`, `OrderBuffer`, or `Frontier`.
     Blocked(Waiter),
@@ -89,12 +89,12 @@ pub enum Step {
     Done,
 }
 
-/// Outcome of one host turn in [`super::Worker::drive`].
+/// Shared result of one inline step or a budgeted drive turn.
 ///
-/// Hides [`Step::Compute`] scheduling and `IoScheduler` overlap kicks inside `scandal` so
+/// Hides [`WorkerStep::Compute`] scheduling and `IoScheduler` overlap kicks inside `scandal` so
 /// host engines only handle batches, cooperative yields, I/O waits, and completion.
 #[derive(Debug)]
-pub enum DriveStep {
+pub enum WorkerProgress {
     /// A ready output batch.
     Batch(ArrayRef),
     /// Service queued I/O and resume on another turn. No external wake is promised.
@@ -105,10 +105,10 @@ pub enum DriveStep {
     Done,
 }
 
-/// Minimal host execution hooks for [`super::Worker::drive`].
+/// Minimal host execution hooks for [`super::ScanWorker::drive`].
 ///
-/// Hosts can bound a turn or submit I/O. Use [`super::Worker::poll`] and
-/// [`super::Worker::complete`] directly to offload work to a compute pool.
+/// Hosts can bound a turn or submit I/O. Use [`super::ScanWorker::poll`] and
+/// [`super::ScanWorker::complete`] directly to offload work to a compute pool.
 pub trait WorkerExecutor {
     /// The host can publish already committed rows if the next step
     /// would wait. Lookahead is still allowed, but a refusal to fund it
@@ -118,7 +118,7 @@ pub trait WorkerExecutor {
     }
 
     /// Maximum compute units in one drive call. Dedicated threads can run until
-    /// output or a dependency returns control. Cooperative hosts use a finite budget.
+    /// output or a dependency returns control. Cooperative hosts use a finite budget. A zero budget permits one task.
     fn compute_budget(&self) -> usize {
         usize::MAX
     }
@@ -134,7 +134,7 @@ pub trait WorkerExecutor {
     }
 }
 
-/// Default [`WorkerExecutor`] that runs [`IssuedCompute`] inline with a no-op `kick_io`.
+/// Default inline executor with a no-op `kick_io`.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct InlineExecutor;
 

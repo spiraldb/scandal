@@ -1,7 +1,7 @@
 //! Wave 5 Track C — Phase 3 Host Engine Embedding (`M × N -> M + N`) & `S7` 4-Format Scale Benchmarks:
 //!
 //! 1. **Suite 1 — Host Adapter Zero-Tax Proof** (`lineitem_sf1`, `6,000,000` rows, NVMe `8T` & `16T`):
-//!    `raw_scan` (`Worker::step`) vs `host::RecordBatchStream` (DataFusion async `SendableRecordBatchStream`
+//!    `raw_scan` (`ScanWorker::step`) vs `host::RecordBatchStream` (DataFusion async `SendableRecordBatchStream`
 //!    partition shape) vs `host::SyncPullScanner` (DuckDB `TableFunction` / ClickHouse `ISource` shape)
 //!    across BOTH **Vortex** and **Parquet**.
 //! 2. **Suite 2 — Mid-Scan `DynamicFilter` HashJoin Pushdown** (`lineitem_sf1_orderkey`, `6,000,000` rows,
@@ -53,8 +53,8 @@ use scandal::plan::{
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, Progress, ReadResult, RowSet,
-    Scan, SortOrder, ZoneKeySpan,
+    ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan, Priority, ReadResult, RowSet, Scan,
+    SortOrder, WorkerProgress, ZoneKeySpan,
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::{RecordBatchStream, SyncPullScanner};
@@ -537,7 +537,7 @@ async fn bench_host_shape_nvme(
                             let mut count = 0usize;
                             loop {
                                 match w.step()? {
-                                    Progress::Batch(arr) => {
+                                    WorkerProgress::Batch(arr) => {
                                         let arrow = arr.execute_arrow_with_options(
                                             None,
                                             &export_opts,
@@ -546,8 +546,8 @@ async fn bench_host_shape_nvme(
                                         let rb = RecordBatch::from(arrow.as_struct().clone());
                                         count += rb.num_rows();
                                     }
-                                    Progress::Yield => {}
-                                    Progress::Blocked(waiter) => {
+                                    WorkerProgress::Yield => {}
+                                    WorkerProgress::Blocked(waiter) => {
                                         if drv_w.drive_sync(scan_w.scheduler(), 64) > 0 {
                                             continue;
                                         }
@@ -557,7 +557,7 @@ async fn bench_host_shape_nvme(
                                             std::thread::park_timeout(Duration::from_millis(1));
                                         }
                                     }
-                                    Progress::Done => break,
+                                    WorkerProgress::Done => break,
                                 }
                             }
                             Ok(count)

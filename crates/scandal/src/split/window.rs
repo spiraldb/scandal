@@ -644,7 +644,7 @@ mod tests {
         FieldTable, IoCx, LeafNode, Plan, PreloadedDeletes, ReadBuffers, RowIdLeaf,
         SeekGranularity, ShareId,
     };
-    use crate::scan::{OrderMode, Progress, Scan};
+    use crate::scan::{OrderMode, Scan, WorkerProgress};
 
     use super::{ResolvedDeleteSource, WindowedPlan};
 
@@ -846,13 +846,13 @@ mod tests {
         let mut out = Vec::new();
         loop {
             match worker.step().expect("step") {
-                Progress::Batch(arr) => {
+                WorkerProgress::Batch(arr) => {
                     let prim = arr.execute::<PrimitiveArray>(&mut ctx).expect("prim");
                     out.extend_from_slice(prim.as_slice::<u64>());
                 }
-                Progress::Yield => {}
-                Progress::Done => break,
-                Progress::Blocked(_) => panic!("unexpected block on 0-I/O test plan"),
+                WorkerProgress::Yield => {}
+                WorkerProgress::Done => break,
+                WorkerProgress::Blocked(_) => panic!("unexpected block on 0-I/O test plan"),
             }
         }
         out

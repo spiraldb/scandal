@@ -69,7 +69,7 @@ use scandal::plan::{
     ReadBuffers, RowSet, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
     ScalarFnVTable, ShareId, ZoneBounds, ZoneSelection, and, col, eq, lit, not, pack,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 fn make_exec_ctx() -> ExecutionCtx {
     EvidenceEvaluator::pruning_execution_ctx()
@@ -757,9 +757,9 @@ fn drive_scan_sans_io(
 
     for _ in 0..64 {
         match worker.step()? {
-            Progress::Batch(arr) => batches.push(arr),
-            Progress::Done => break,
-            Progress::Yield | Progress::Blocked(_) => {}
+            WorkerProgress::Batch(arr) => batches.push(arr),
+            WorkerProgress::Done => break,
+            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
         }
         scratch_reads.clear();
         scan.scheduler().take_reads(32, &mut scratch_reads);

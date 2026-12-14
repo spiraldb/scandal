@@ -4,7 +4,7 @@ use vortex_error::vortex_bail;
 
 use super::*;
 
-impl Worker {
+impl ScanWorker {
     pub(super) fn poll_pending_node_slot(
         &mut self,
         mut pending: PendingNodeTask,

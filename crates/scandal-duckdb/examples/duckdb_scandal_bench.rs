@@ -22,7 +22,7 @@ use scandal::kernel::CoalesceConfig;
 use scandal::plan::{
     ColMask, CompareOperator, FieldId, FloatOrder, IoCx, ScalarCompareMode, bound,
 };
-use scandal::scan::{OrderMode, Progress, Scan};
+use scandal::scan::{OrderMode, WorkerProgress, Scan};
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_format::DuckDbDatabase;
 use vortex_array::ExecutionCtx;
@@ -417,14 +417,14 @@ fn run_direct_scandal_vs_duckdb(
         let mut total = 0_i64;
         loop {
             match w.step()? {
-                Progress::Batch(arr) => {
+                WorkerProgress::Batch(arr) => {
                     total +=
                         i64::try_from(arr.len()).map_err(|_| vortex_err!("batch len overflow"))?;
                 }
-                Progress::Yield | Progress::Blocked(_) => {
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
                     let _ = drv.drive_sync(&sched, 32);
                 }
-                Progress::Done => break,
+                WorkerProgress::Done => break,
             }
         }
         Ok(total)
@@ -475,7 +475,7 @@ fn run_direct_scandal_vs_duckdb(
         let mut sum = 0_i64;
         loop {
             match w.step()? {
-                Progress::Batch(arr) => {
+                WorkerProgress::Batch(arr) => {
                     let struct_arr = arr.execute::<StructArray>(&mut exec_ctx)?;
                     let c0 = struct_arr
                         .unmasked_field(0)
@@ -489,10 +489,10 @@ fn run_direct_scandal_vs_duckdb(
                         sum += a + b;
                     }
                 }
-                Progress::Yield | Progress::Blocked(_) => {
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
                     let _ = drv.drive_sync(&sched, 32);
                 }
-                Progress::Done => break,
+                WorkerProgress::Done => break,
             }
         }
         Ok(sum)

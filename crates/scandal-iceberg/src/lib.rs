@@ -32,7 +32,7 @@ mod tests {
         DeleteSource, EvalCx, FieldId, IoCx, LazyLayout, LazyNode, LeafNode, Plan, ReadBuffers,
         RowSet, bound,
     };
-    use scandal::scan::{OrderMode, Progress, Scan};
+    use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
     use super::{
         ChainedDeleteSource, DataFileEntry, DeleteFileIdentity, IcebergSnapshotNode,
@@ -184,12 +184,12 @@ mod tests {
         let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
         loop {
             match w.step()? {
-                Progress::Batch(arr) => {
+                WorkerProgress::Batch(arr) => {
                     let prim = arr.execute::<PrimitiveArray>(&mut ctx)?;
                     got.extend_from_slice(prim.as_slice::<i64>());
                 }
-                Progress::Done => break,
-                Progress::Yield | Progress::Blocked(_) => {}
+                WorkerProgress::Done => break,
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
             }
         }
         assert_eq!(got, vec![0, 2, 4]);

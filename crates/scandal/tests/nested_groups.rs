@@ -40,7 +40,7 @@ use scandal::plan::{
     IoCx, LazyLayout, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity,
     and_collect, col, gt, lit, not_eq,
 };
-use scandal::scan::{OrderMode, Progress, Scan, ScanOptions};
+use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal::split::WindowedPlan;
 
 fn row_indices(rows: &RowSet) -> impl Iterator<Item = u64> + '_ {
@@ -59,9 +59,9 @@ fn drive_scan_sync(
     let mut reqs = Vec::new();
     loop {
         match worker.step()? {
-            Progress::Batch(b) => batches.push(b),
-            Progress::Yield => {}
-            Progress::Blocked(_) => {
+            WorkerProgress::Batch(b) => batches.push(b),
+            WorkerProgress::Yield => {}
+            WorkerProgress::Blocked(_) => {
                 reqs.clear();
                 scheduler.take_reads(usize::MAX, &mut reqs);
                 assert!(
@@ -89,7 +89,7 @@ fn drive_scan_sync(
                     );
                 }
             }
-            Progress::Done => break,
+            WorkerProgress::Done => break,
         }
     }
     Ok((batches, rtt_waves, reads_per_wave))

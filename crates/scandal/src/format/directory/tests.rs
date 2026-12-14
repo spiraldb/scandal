@@ -13,7 +13,7 @@ use crate::compile::Blueprint;
 use crate::format::{FileFormat, ScanRequest, ScanSpec, ScanTuning};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::plan::{IoCx, LazyLayout, LazyNode, Plan, RowSet};
-use crate::scan::{OrderMode, Progress};
+use crate::scan::{OrderMode, WorkerProgress};
 use crate::split::{ResolvedDeleteSource, SplitProgress, Splitter};
 
 /// A format whose files open, with no reads, as `rows` rows of `dtype` that expand to nothing.
@@ -182,7 +182,7 @@ fn lazy_partitioning_uses_each_executions_worker_count() -> VortexResult<()> {
         };
         let mut worker = scan.worker();
         for _ in 0..32 {
-            if !matches!(worker.step()?, Progress::Yield) {
+            if !matches!(worker.step()?, WorkerProgress::Yield) {
                 break;
             }
         }
@@ -218,12 +218,12 @@ fn layout_releases_each_execution_cache_independently() -> VortexResult<()> {
         let mut worker = scan.worker();
         let mut progress = worker.step()?;
         for _ in 0..32 {
-            if !matches!(progress, Progress::Yield) {
+            if !matches!(progress, WorkerProgress::Yield) {
                 break;
             }
             progress = worker.step()?;
         }
-        assert!(matches!(progress, Progress::Done));
+        assert!(matches!(progress, WorkerProgress::Done));
         assert_eq!(kept.0.load(Ordering::Relaxed), 1);
         drop(kept);
         drop(worker);
@@ -380,7 +380,7 @@ fn singleton_catalog_defers_its_descriptor_and_preserves_file_relative_deletes()
         .start();
     assert_eq!(catalog.1.load(Ordering::Relaxed), 0);
     let mut worker = scan.worker();
-    assert!(matches!(worker.step()?, Progress::Done));
+    assert!(matches!(worker.step()?, WorkerProgress::Done));
     assert_eq!(catalog.1.load(Ordering::Relaxed), 1);
     assert_eq!(catalog.0.opened.load(Ordering::Relaxed), 1);
     Ok(())

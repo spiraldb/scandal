@@ -3,7 +3,7 @@
 use super::evidence::IndexScope;
 use super::*;
 
-impl Worker {
+impl ScanWorker {
     /// Continue with this same subtree unless the index retired its span.
     pub(super) fn resolve_index(
         &mut self,

@@ -13,7 +13,7 @@ use scandal::kernel::LateMaterializationMode::{self, AlwaysFuseSingleRtt, Always
 use scandal::plan::{
     EvalCx, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, col, gt, lit,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions, Step};
+use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerStep};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
@@ -154,7 +154,7 @@ fn trial(
         _ => None,
     };
     let batches = host.drive_tasks(std::iter::once(async move {
-        let Step::Blocked(waiter) = worker.poll().expect("request key") else {
+        let WorkerStep::Blocked(waiter) = worker.poll().expect("request key") else {
             panic!("expected key read");
         };
         let mut reads = Vec::new();
@@ -188,12 +188,12 @@ fn trial(
         let mut demanded = false;
         loop {
             match worker.poll() {
-                Ok(Step::Batch(batch)) => batches.push(batch),
-                Ok(Step::Compute(work)) => {
+                Ok(WorkerStep::Batch(batch)) => batches.push(batch),
+                Ok(WorkerStep::Compute(work)) => {
                     let result = work.execute().expect("decode");
                     batches.extend(worker.complete(result).expect("publish"));
                 }
-                Ok(Step::Blocked(waiter)) => {
+                Ok(WorkerStep::Blocked(waiter)) => {
                     assert!(key > 0 && !demanded, "unnecessary payload dependency");
                     assert_eq!(key_decodes.load(Ordering::Relaxed), 1);
                     demanded = true;
@@ -217,7 +217,7 @@ fn trial(
                     );
                     waiter.wait().await;
                 }
-                Ok(Step::Done) => {
+                Ok(WorkerStep::Done) => {
                     assert!(failure.is_none(), "demand failure was lost");
                     break;
                 }

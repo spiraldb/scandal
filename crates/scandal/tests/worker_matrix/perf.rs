@@ -21,7 +21,7 @@ use scandal::plan::{
     ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan,
     ReadBuffers, RowIdLeaf, RowSet, ScanQuery, gt_eq, lit, root,
 };
-use scandal::scan::{OrderMode, Scan, Step, Worker};
+use scandal::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use tokio::runtime::{Builder, Runtime};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
@@ -155,7 +155,7 @@ impl Output {
         Ok(())
     }
 
-    async fn scan(mut worker: Worker, start: Instant, copy: bool) -> VortexResult<Self> {
+    async fn scan(mut worker: ScanWorker, start: Instant, copy: bool) -> VortexResult<Self> {
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mut out = Self {
             copy,
@@ -163,17 +163,17 @@ impl Output {
         };
         loop {
             let batch = match worker.poll()? {
-                Step::Batch(batch) => Some(batch),
-                Step::Compute(work) => {
+                WorkerStep::Batch(batch) => Some(batch),
+                WorkerStep::Compute(work) => {
                     out.computes += 1;
                     worker.complete(work.execute_with(&mut ctx)?)?
                 }
-                Step::Blocked(waiter) => {
+                WorkerStep::Blocked(waiter) => {
                     out.blocked += 1;
                     waiter.wait().await;
                     None
                 }
-                Step::Done => return Ok(out),
+                WorkerStep::Done => return Ok(out),
             };
             if let Some(batch) = batch {
                 out.push(batch, &mut ctx, start)?;

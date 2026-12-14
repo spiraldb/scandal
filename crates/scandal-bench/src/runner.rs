@@ -10,7 +10,7 @@ use futures::future::{Either, select};
 use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
-use scandal::{Progress, Scan};
+use scandal::{Scan, WorkerProgress};
 use vortex::buffer::ByteBuffer;
 use vortex::error::{VortexResult, vortex_err};
 use vortex_array::buffer::BufferHandle;
@@ -120,7 +120,7 @@ impl ScandalRunner {
         #[cfg(unix)]
         if let Some((ref file, file_len)) = local_file {
             // Drain any pre-seeded `IoIntent::Prefetch` / `Demand` reads upfront so sub-ms NVMe
-            // scans hit `EntryState::Held` immediately with 0 `Progress::Blocked` transitions!
+            // scans hit `EntryState::Held` immediately with 0 `WorkerProgress::Blocked` transitions!
             while Self::drive_local(scan.scheduler(), file, file_len, 32) {}
         }
 
@@ -170,8 +170,8 @@ impl ScandalRunner {
                             u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                         );
                         match step {
-                            Progress::Batch(_) | Progress::Yield => {}
-                            Progress::Blocked(waiter) => {
+                            WorkerProgress::Batch(_) | WorkerProgress::Yield => {}
+                            WorkerProgress::Blocked(waiter) => {
                                 let block_t0 = Instant::now();
                                 #[cfg(unix)]
                                 if let Some((ref file, file_len)) = local_c
@@ -192,7 +192,7 @@ impl ScandalRunner {
                                         .unwrap_or(u64::MAX),
                                 );
                             }
-                            Progress::Done => break,
+                            WorkerProgress::Done => break,
                         }
                     }
                     Ok((w.stats().rows_emitted, cpu_ns, wait_ns))
