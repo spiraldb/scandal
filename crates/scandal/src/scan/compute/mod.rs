@@ -239,6 +239,7 @@ pub(crate) struct ComputeBindings {
     pub(crate) ewma: Arc<ConjunctEwmaTable>,
     pub(crate) dictionaries: DictionaryCache,
     pub(crate) row_idx_offset: u64,
+    pub(crate) partial_dictionary_evaluation: bool,
     pub(crate) reverse_rows: bool,
     pub(crate) unnest_max_rows: Option<usize>,
     pub(crate) delivery_row_ends: Option<Arc<[u64]>>,

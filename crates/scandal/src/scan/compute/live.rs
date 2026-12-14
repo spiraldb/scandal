@@ -3,10 +3,12 @@
 
 use vortex_array::dtype::{DType, FieldPath};
 
-use super::col_mask_contains_path;
+use super::{col_mask_contains_path, subset_positional_mask};
 use crate::compile::ScanProgram;
 use crate::compile::program::ResidualConjuncts;
-use crate::plan::{ColMask, FieldId, Plan, SlotId};
+use crate::morsel::ColumnCache;
+use crate::plan::{ColMask, FieldId, Plan, RowSet, SlotId};
+use crate::scan::planner::Selection;
 
 pub(in crate::scan) struct LiveInputs<'a> {
     program: &'a ScanProgram,
@@ -39,7 +41,7 @@ impl<'a> LiveInputs<'a> {
         Some(idx) != self.committing && !self.residuals.covers(idx)
     }
 
-    pub(super) fn field(&self, id: FieldId) -> bool {
+    pub(in crate::scan) fn field(&self, id: FieldId) -> bool {
         // A terminal caches the complete root in one synthetic slot,
         // even if its logical schema is a struct with many fields.
         if self.packed {
@@ -83,6 +85,23 @@ impl<'a> LiveInputs<'a> {
         self.program.conjuncts.iter().enumerate().any(|(idx, c)| {
             self.outstanding(idx) && col_mask_contains_path(&c.filter_cols, path, self.dtype)
         })
+    }
+
+    /// A dictionary result covers only the outstanding rows. Cached
+    /// columns are in live-row coordinates, including any proven islands.
+    pub(in crate::scan) fn apply_scoped_matches(
+        &self,
+        cache: &mut ColumnCache,
+        active: &RowSet,
+        scope: &RowSet,
+        matches: &RowSet,
+    ) -> RowSet {
+        let kept = Selection::survivors(active, scope, matches);
+        if !cache.is_empty() && kept.len() < active.len() {
+            let mask = subset_positional_mask(active, &kept);
+            cache.narrow_rows_live(active, &kept, &mask, |slot| self.slot(slot));
+        }
+        kept
     }
 
     pub(in crate::scan) fn slot(&self, slot: SlotId) -> bool {

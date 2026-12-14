@@ -269,14 +269,17 @@ impl ReadyCompute {
                     && execution.pending_result_cache.is_none()
                 {
                     let mut active_rows = active_rows.clone();
+                    let scope = snapshot
+                        .residuals(&execution.satisfaction_by_slot)
+                        .outstanding(c_idx, &active_rows);
                     let mut codes_reqs = Vec::new();
                     let mut codes_ok = execution
-                        .collect_reads(&program, &codes_plan, &active_rows, &mut codes_reqs)
+                        .collect_reads(&program, &codes_plan, &scope, &mut codes_reqs)
                         .is_ok();
                     if codes_ok {
                         for val_plan in &ancestor_validities {
                             if execution
-                                .collect_reads(&program, val_plan, &active_rows, &mut codes_reqs)
+                                .collect_reads(&program, val_plan, &scope, &mut codes_reqs)
                                 .is_err()
                             {
                                 codes_ok = false;
@@ -1268,6 +1271,15 @@ fn run_sync_filter_loop(
             }
             _ => false,
         }) {
+            break;
+        }
+        // The worker owns scoped dictionary eligibility, including
+        // projection overlap, cached all/none and nullable ancestors.
+        // Hand the cursor back before consuming any input for this step.
+        if next_is_partial
+            && snapshot.bindings.partial_dictionary_evaluation
+            && matches!(next_filter_fields.as_slice(), [(_, child, _)] if matches!(child.as_ref(), Plan::Dict { .. }))
+        {
             break;
         }
         if !next_is_partial

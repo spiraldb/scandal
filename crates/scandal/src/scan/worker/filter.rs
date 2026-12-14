@@ -271,7 +271,7 @@ impl ScanWorker {
                 return Ok(());
             }
 
-            if !is_partial
+            if (!is_partial || self.registration.bindings.partial_dictionary_evaluation)
                 && let [(field, _, _)] = filter_fields.as_slice()
                 && let Some(DictionaryInput {
                     target_path,
@@ -280,9 +280,13 @@ impl ScanWorker {
                     codes_plan,
                     values_plan,
                     share_id,
-                }) = self
-                    .planner
-                    .dictionary_input(&execution, c_idx, *field, &active_rows)?
+                }) = self.planner.dictionary_input(
+                    &execution,
+                    c_idx,
+                    *field,
+                    &active_rows,
+                    is_partial,
+                )?
             {
                 if let Some(cached) = self.lookup_dict_filter_cache(share_id, &values_plan, c_idx) {
                     return self.apply_cached_dict_values_step(
@@ -634,6 +638,17 @@ impl ScanWorker {
             .get(c_idx)
             .and_then(Option::as_ref)
             .is_some();
+        let residual = self.planner.residuals(&execution.satisfaction_by_slot);
+        let scope = residual.outstanding(c_idx, &active_rows);
+        let partial = scope.len() < active_rows.len();
+        let decode_cols = FieldDemand::payload(&program, &execution.morsel);
+        let live = LiveInputs::new(
+            &program,
+            &decode_cols,
+            residual,
+            Some(c_idx),
+            &execution.morsel.plan,
+        );
         if cached.val_mask.true_count() == 0 {
             self.registration.bindings.ewma.record(c_idx, 0, 1_000, 0);
             if is_dyn {
@@ -643,21 +658,24 @@ impl ScanWorker {
                     0,
                 );
             }
+            if partial {
+                let kept = live.apply_scoped_matches(
+                    &mut execution.decode_cache.col_cache,
+                    &active_rows,
+                    &scope,
+                    &RowSet::empty(),
+                );
+                Selection::new(&kept, &mut execution.satisfaction_by_slot).resolve(c_idx, None);
+                return self.advance_filter_step(execution, order, step + 1, kept, buffers);
+            }
             self.prune_morsel(execution);
             return Ok(());
         }
-        let root_dtype = execution.morsel.plan.dtype();
-        let decode_cols = FieldDemand::payload(&program, &execution.morsel);
-        let still_needed =
-            crate::scan::compute::col_mask_contains_path(&decode_cols, &target_path, root_dtype)
-                || LiveInputs::new(
-                    &program,
-                    &decode_cols,
-                    self.planner.residuals(&execution.satisfaction_by_slot),
-                    Some(c_idx),
-                    &execution.morsel.plan,
-                )
-                .filter_path(top_col, &target_path);
+        let still_needed = crate::scan::compute::col_mask_contains_path(
+            &decode_cols,
+            &target_path,
+            execution.morsel.plan.dtype(),
+        ) || live.filter_path(top_col, &target_path);
         if cached.val_mask.all_true()
             && !WindowedPlan::dtype(&codes_plan).is_nullable()
             && ancestor_validities.is_empty()
@@ -682,14 +700,14 @@ impl ScanWorker {
         execution.collect_reads(
             self.planner.request.program(),
             &codes_plan,
-            &active_rows,
+            &scope,
             &mut codes_reqs,
         )?;
         for val_plan in &ancestor_validities {
             execution.collect_reads(
                 self.planner.request.program(),
                 val_plan,
-                &active_rows,
+                &scope,
                 &mut codes_reqs,
             )?;
         }
@@ -700,8 +718,8 @@ impl ScanWorker {
         let kv_store_meta = self.build_filter_bitmap_store_meta(
             &execution,
             c_idx,
-            &active_rows,
-            false,
+            &scope,
+            partial,
             codes_req_bytes,
         );
         let (carried, mut missing_codes) = buffers.prepare_reads(codes_reqs);
@@ -883,11 +901,15 @@ impl ScanWorker {
             });
         }
         if !staged && let Some((codes_plan, ancestor_validities)) = dict_codes {
+            let scope = self
+                .planner
+                .residuals(&execution.satisfaction_by_slot)
+                .outstanding(order[step], active_rows);
             let siblings = extra_filter_raw.len();
             ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
-                execution.collect_reads(program, codes_plan, active_rows, out)?;
+                execution.collect_reads(program, codes_plan, &scope, out)?;
                 for validity in ancestor_validities {
-                    execution.collect_reads(program, validity, active_rows, out)?;
+                    execution.collect_reads(program, validity, &scope, out)?;
                 }
                 Ok(())
             });

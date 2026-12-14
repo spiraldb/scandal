@@ -4,6 +4,9 @@
 //! of the scheduler. The RTT estimate assumes serial rounds with no overlap.
 #![allow(clippy::tests_outside_test_module)]
 #[cfg(feature = "page-trace")]
+#[path = "predicate_work/repeats.rs"]
+mod repeats;
+#[cfg(feature = "page-trace")]
 #[path = "predicate_work/trace.rs"]
 mod trace;
 
@@ -277,6 +280,8 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
     );
     #[cfg(feature = "page-trace")]
     let scan = builder.start();
+    #[cfg(feature = "page-trace")]
+    let mut decodes = repeats::Decodes::default();
     #[cfg(not(feature = "page-trace"))]
     let scan = Scan::open_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
@@ -285,7 +290,13 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
                 #[cfg(feature = "page-trace")]
-                let result = trace.compute(|| work.execute_with(&mut ctx));
+                let result = {
+                    let start = work.delivery_row_start();
+                    let first = trace.pages.len();
+                    let result = trace.compute(|| work.execute_with(&mut ctx));
+                    decodes.record(start, &trace.pages[first..])?;
+                    result
+                };
                 #[cfg(not(feature = "page-trace"))]
                 let result = work.execute_with(&mut ctx);
                 worker.complete(result?)?;
@@ -346,7 +357,12 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
         .map_or_else(|| "NA".to_owned(), |(end, start)| (end - start).to_string());
     drop(worker);
     #[cfg(feature = "page-trace")]
-    trace.report(case, profile.rtt_ns, rows.len());
+    {
+        trace.report(case, profile.rtt_ns, rows.len());
+        if profile.rtt_ns == 30_000_000 {
+            decodes.report(case, &meta, &ranges)?;
+        }
+    }
     drop(scan);
     drop(budget);
     assert_eq!(reservations.current.load(Ordering::Relaxed), 0);
@@ -410,6 +426,10 @@ fn predicate_work() -> VortexResult<()> {
     println!(
         "decode,case,rtt_ns,data_pages,dictionary_pages,page_body_bytes,codec_calls,codec_output_bytes,repeat_pages,repeat_codec_calls,repeated_stored_bytes,scope_rejected,scope_proven,expired,exact_rows,output_rows,cold_bytes,linked_decisions,ambiguous_decodes,unsettled_reads"
     );
+    #[cfg(feature = "page-trace")]
+    println!(
+        "repeat,case,worker,anchor,field,page,offset,first_row,end_row,previous_window,window,reason,stored_bytes,body_bytes,codec_bytes,covering_transfers"
+    );
     for case in [
         Case::Aligned,
         Case::Misaligned,
@@ -426,7 +446,12 @@ fn predicate_work() -> VortexResult<()> {
             ObjectLatencyProfile::in_memory(),
             ObjectLatencyProfile::object_store(),
         ] {
-            trial(case, &bytes, profile)?;
+            if std::env::var("SCANDAL_DELAY_MS").map_or(true, |list| {
+                list.split(',')
+                    .any(|d| d.trim().parse::<u64>() == Ok(profile.rtt_ns / 1_000_000))
+            }) {
+                trial(case, &bytes, profile)?;
+            }
         }
     }
     Ok(())

@@ -8,13 +8,16 @@ use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 
 use super::Planner;
+use super::fields::FieldDemand;
 use crate::compile::{
     CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
 };
 use crate::plan::{
     AsyncLeafNode, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, Plan, RowSet, ShareId,
 };
-use crate::scan::compute::{MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan};
+use crate::scan::compute::{
+    LiveInputs, MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan,
+};
 use crate::split::WindowedPlan;
 
 pub(in crate::scan) enum Evaluation {
@@ -106,12 +109,28 @@ impl Planner {
         idx: usize,
         field: FieldId,
         live: &RowSet,
+        partial: bool,
     ) -> VortexResult<Option<DictionaryInput>> {
         let program = self.request.program();
         let conjunct = &program.conjuncts[idx];
         let Some((path, _)) = &conjunct.single_path_expr else {
             return Ok(None);
         };
+        // Scoped codes cannot serve another consumer of the complete
+        // field. Preserve the shared decode path and dynamic snapshots.
+        if partial
+            && (self.updates.get(idx).is_some_and(Option::is_some)
+                || LiveInputs::new(
+                    program,
+                    &FieldDemand::payload(program, &execution.morsel),
+                    self.residuals(&execution.satisfaction_by_slot),
+                    Some(idx),
+                    &execution.morsel.plan,
+                )
+                .field(field))
+        {
+            return Ok(None);
+        }
         let cache = &execution.decode_cache.col_cache;
         if cache.has(program.slot_for_field_id(field), live)
             || program
@@ -126,6 +145,16 @@ impl Planner {
         let Some((codes, values, share_id)) = peel_dict_plan(&resolved.leaf_plan) else {
             return Ok(None);
         };
+        // Collecting offsets is legal before their values arrive, but
+        // dictionary work decodes directly without a list continuation.
+        if ReadGoal::Decode.needs_stage(&resolved.leaf_plan, &[FieldMask::All])
+            || resolved
+                .ancestor_validities
+                .iter()
+                .any(|plan| ReadGoal::Decode.needs_stage(plan, &[FieldMask::All]))
+        {
+            return Ok(None);
+        }
         let nullable = WindowedPlan::dtype(codes).is_nullable() || resolved.any_ancestor_nullable;
         let eligibility = match conjunct.dict_pushdown_path() {
             DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict) if !nullable => {
