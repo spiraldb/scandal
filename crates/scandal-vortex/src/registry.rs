@@ -289,6 +289,17 @@ impl DecodedSegmentCache {
     where
         F: FnOnce() -> VortexResult<ArrayRef>,
     {
+        self.decode_segment(object_id, segment_id, pin, 0, decode)
+    }
+
+    pub(crate) fn decode_segment(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+        pin: bool,
+        backing_bytes: usize,
+        decode: impl FnOnce() -> VortexResult<ArrayRef>,
+    ) -> VortexResult<ArrayRef> {
         let key = (object_id, segment_id);
         let shard_idx = Self::shard_idx(key);
 
@@ -329,7 +340,7 @@ impl DecodedSegmentCache {
         *slot = Some(decoded.clone());
 
         // Phase 3 (shard lock): admit into a tier and retire the flight before followers resume.
-        let evicted = self.admit_locked(shard_idx, key, &cell, &decoded, pin);
+        let evicted = self.admit_locked(shard_idx, key, &cell, &decoded, pin, backing_bytes);
         drop(slot);
         drop(evicted);
         if self.transient_bytes.load(Ordering::Acquire) > self.transient_budget_bytes {
@@ -385,9 +396,12 @@ impl DecodedSegmentCache {
         cell: &DecodeCell,
         decoded: &ArrayRef,
         pin: bool,
+        backing_bytes: usize,
     ) -> Vec<ArrayRef> {
+        // Codes and other small views may retain the whole detached segment.
         let entry_bytes = usize::try_from(decoded.nbytes())
             .unwrap_or(usize::MAX)
+            .max(backing_bytes)
             .max(1);
         let mut guard = self.shards[shard_idx].inner.write();
         if guard
@@ -1509,6 +1523,18 @@ mod tests {
     use scandal::plan::{PinnedArcKey, Plan, ShareId};
 
     use super::{DecodedSegmentCache, DictCacheKey, VortexSharedState};
+
+    #[test]
+    fn a_small_view_cannot_hide_its_segment_from_either_tier() -> VortexResult<()> {
+        let cache = DecodedSegmentCache::with_budgets(1024, 1024);
+        let data = PrimitiveArray::from_iter(0..4096_i64).into_array();
+        for pin in [true, false] {
+            let view = cache.decode_segment(ObjectId(1), 42, pin, 32768, || data.slice(0..16))?;
+            assert_eq!(view.len(), 16);
+            assert!(cache.get_for_object(ObjectId(1), 42).is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn decoded_segment_cache_caps_pinned_budget_and_falls_back_to_transient() -> VortexResult<()> {
