@@ -19,6 +19,11 @@
 //! - `--query Q1,Q6,CB-Q2` selects SQL labels. CB-SUM and CB-AVG isolate the two measures in CB-Q2.
 //! - `--query CB-FP` exercises parallel reduction with a fractional Float64 sum.
 //! - `--store <nvme|s3|all>` (default `all`). The s3 model uses 30 ms, 100 MiB/s and a 3 MiB burst.
+//! - `--time-registration` separately measures path-only table binding at 30 ms before SQL.
+//!   With `--only hosts --first-batch --store s3 --query H-COUNT`, the registration line
+//!   reports cold discovery. Add its elapsed time and I/O to the fresh-session SQL sample
+//!   for first-use totals. Warm iterations use the same provider. Native ListingTable
+//!   infers schemas from the URL. Scandal receives paths with unknown sizes and revisions.
 //! - `--cached-head` removes modeled HEAD latency in the first-batch simulator
 //! - `--first-batch` runs a separate latency benchmark. Each query starts with a fresh engine
 //!   after table registration. Its first run doubles as warmup for `--iters` warm runs. File
@@ -96,6 +101,7 @@ struct CliArgs {
     store_mode: StoreFilter,
     first_batch: bool,
     cached_head: bool,
+    time_registration: bool,
     baseline_only: bool,
     vx_only: bool,
     engine_filter: Option<Vec<String>>,
@@ -122,6 +128,7 @@ impl CliArgs {
         let mut store_mode = StoreFilter::All;
         let mut first_batch = false;
         let mut cached_head = false;
+        let mut time_registration = false;
         let mut baseline_only = false;
         let mut vx_only = false;
         let mut engine_filter: Option<Vec<String>> = None;
@@ -179,6 +186,10 @@ impl CliArgs {
                     };
                     i += 2;
                 }
+                "--time-registration" => {
+                    time_registration = true;
+                    i += 1;
+                }
                 "--cached-head" => {
                     cached_head = true;
                     i += 1;
@@ -213,6 +224,12 @@ impl CliArgs {
             }
         }
 
+        if time_registration && (!first_batch || store_mode != StoreFilter::S3 || cached_head) {
+            return Err(
+                "--time-registration requires --first-batch --store s3 without --cached-head"
+                    .into(),
+            );
+        }
         if cached_head && !first_batch {
             return Err("--cached-head requires --first-batch".into());
         }
@@ -227,6 +244,7 @@ impl CliArgs {
             store_mode,
             first_batch,
             cached_head,
+            time_registration,
             baseline_only,
             vx_only,
             engine_filter,
@@ -681,6 +699,11 @@ fn main() -> BenchResult {
         }
         host_queries = include_str!("../../../scripts/evidence_hosts.tsv")
             .lines()
+            .chain(
+                include_str!("../../../scripts/evidence_startup.tsv")
+                    .lines()
+                    .filter(|_| args.query_filter.is_some()),
+            )
             .map(|line| {
                 let (id, sql) = line.split_once('\t').ok_or("missing host query label")?;
                 Ok(SqlQuerySpec { id, sql })
@@ -807,16 +830,9 @@ async fn run_suite(
             let mut baseline = None;
             for &variant in variants {
                 let session = VortexSession::default().with_tokio();
-                let eng = build_engine_context(
-                    variant,
-                    backend,
-                    tables,
-                    abs_cache_dir,
-                    &session,
-                    args.partitions,
-                    args.df_pushdown_filters,
-                )
-                .await?;
+                let eng =
+                    build_engine_context(variant, backend, tables, abs_cache_dir, &session, args)
+                        .await?;
                 eng.measure_first_batch(q, backend, args, &mut baseline)
                     .await?;
             }
@@ -826,18 +842,8 @@ async fn run_suite(
 
     let mut engines = Vec::with_capacity(variants.len());
     for &v in variants {
-        engines.push(
-            build_engine_context(
-                v,
-                backend,
-                tables,
-                abs_cache_dir,
-                vx_session,
-                args.partitions,
-                args.df_pushdown_filters,
-            )
-            .await?,
-        );
+        engines
+            .push(build_engine_context(v, backend, tables, abs_cache_dir, vx_session, args).await?);
     }
 
     if backend == StorageBackend::Nvme {
@@ -957,15 +963,14 @@ async fn build_engine_context(
     tables: &[TableFiles],
     abs_cache_dir: &Path,
     vx_session: &VortexSession,
-    partitions: usize,
-    df_pushdown_filters: bool,
+    args: &CliArgs,
 ) -> BenchResult<EngineContext> {
     let mut cfg = SessionConfig::new()
-        .with_target_partitions(partitions)
+        .with_target_partitions(args.partitions)
         .with_collect_statistics(true);
     cfg.options_mut().execution.parquet.enable_page_index = true;
     cfg.options_mut().execution.parquet.pruning = true;
-    cfg.options_mut().execution.parquet.pushdown_filters = df_pushdown_filters;
+    cfg.options_mut().execution.parquet.pushdown_filters = args.df_pushdown_filters;
     cfg.options_mut().execution.parquet.reorder_filters = true;
     cfg.options_mut().execution.parquet.schema_force_view_types = true;
 
@@ -1000,6 +1005,11 @@ async fn build_engine_context(
         None
     };
 
+    let measured_store = throttled_s3.as_ref().filter(|_| args.time_registration);
+    if let Some(s3) = measured_store {
+        s3.reset_steady_state(S3_TTFB);
+    }
+    let start = Instant::now();
     for t in tables {
         match variant {
             EngineVariant::DfParquet => {
@@ -1044,13 +1054,27 @@ async fn build_engine_context(
                     t,
                     abs_cache_dir,
                     throttled_s3.as_ref(),
-                    vx_session,
+                    args.time_registration,
                 )
                 .await?;
             }
         }
     }
 
+    if let Some(s3) = measured_store {
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let io = s3.metrics();
+        println!(
+            "registration store={} engine={} tables={} elapsed_ms={elapsed_ms:.3} heads={} gets={} bytes={} peak={}",
+            backend.label(),
+            variant.label(),
+            tables.len(),
+            io.heads,
+            io.gets,
+            io.bytes,
+            io.max_in_flight,
+        );
+    }
     Ok(EngineContext {
         variant,
         ctx,
@@ -1066,7 +1090,7 @@ async fn register_scandal_table(
     t: &TableFiles,
     abs_cache_dir: &Path,
     throttled_s3: Option<&Arc<BenchS3Store>>,
-    _vx_session: &VortexSession,
+    path_only: bool,
 ) -> BenchResult {
     let (format, ext, file_path) = match variant {
         EngineVariant::ScandalParquet | EngineVariant::ScandalParquetOpt => {
@@ -1095,10 +1119,12 @@ async fn register_scandal_table(
             let entries: Vec<ScandalObjectEntry> = shards
                 .into_iter()
                 .map(|(p, len)| {
-                    Ok(ScandalObjectEntry::with_size(
-                        rel_object_path(&p, abs_cache_dir)?,
-                        len,
-                    ))
+                    let path = rel_object_path(&p, abs_cache_dir)?;
+                    Ok(if path_only {
+                        ScandalObjectEntry::new(path)
+                    } else {
+                        ScandalObjectEntry::with_size(path, len)
+                    })
                 })
                 .collect::<BenchResult<_>>()?;
             ScandalTableProvider::try_from_object_store(
@@ -1185,6 +1211,10 @@ fn print_partition_rows(plan: &dyn ExecutionPlan, depth: usize) {
 // These queries have one source each. Verify the intended operator ran
 // even if a fallback would have produced the same values.
 fn host_metrics(plan: &dyn ExecutionPlan, query: &str) -> BenchResult<String> {
+    // Exact cardinality can let the optimizer eliminate the scan entirely.
+    if query == "H-COUNT" {
+        return Ok(String::new());
+    }
     let mut source = plan;
     while let Some(child) = source.children().into_iter().next() {
         source = child.as_ref();
