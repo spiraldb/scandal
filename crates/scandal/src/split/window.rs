@@ -264,13 +264,19 @@ pub struct WindowedFieldSource {
 
 impl WindowedFieldSource {
     /// Creates a new `WindowedFieldSource` projecting `window` from `fields`.
-    #[must_use]
-    fn new(fields: Arc<dyn FieldSource>, parent_rows: u64, window: Range<u64>) -> Self {
-        Self {
+    pub fn new(
+        fields: Arc<dyn FieldSource>,
+        parent_rows: u64,
+        window: Range<u64>,
+    ) -> VortexResult<Self> {
+        if window.start > window.end || window.end > parent_rows {
+            vortex_bail!("field window {window:?} exceeds {parent_rows} physical rows");
+        }
+        Ok(Self {
             fields,
             parent_rows,
             window,
-        }
+        })
     }
 
     fn slice(&self, field: &Arc<Plan>) -> VortexResult<Arc<Plan>> {
@@ -356,7 +362,11 @@ impl WindowedPlan {
             }),
             Plan::Struct { fields, .. } => Arc::new(Plan::Struct {
                 row_count: win_len,
-                fields: Arc::new(WindowedFieldSource::new(Arc::clone(fields), total, clamped)),
+                fields: Arc::new(WindowedFieldSource::new(
+                    Arc::clone(fields),
+                    total,
+                    clamped,
+                )?),
             }),
             Plan::Leaf(leaf) => Arc::new(Plan::Leaf(Arc::new(WindowedLeaf::new(
                 Arc::clone(leaf),

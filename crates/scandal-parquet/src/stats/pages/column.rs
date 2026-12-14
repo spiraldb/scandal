@@ -13,7 +13,6 @@ use vortex_error::VortexResult;
 
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
-use scandal::format::{ZoneAnswers, ZoneGrain};
 use scandal::plan::{FieldId, MetadataRequest, ZoneBounds, ZoneSource};
 
 use super::{ParquetStatsExtractor, ParquetZoneSource};
@@ -246,16 +245,8 @@ impl ZoneSource for ParquetColumnZoneSource {
         Ok(self.facts(false)?.cloned())
     }
 
-    fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        if grain != ZoneGrain::Finest {
-            return None;
-        }
-        let facts = self.facts(false).ok()??;
-        facts.zone_aggregates(requests, facts.bounds(), facts.bounds().len() > 1)
+    fn requires_fine_zones(&self) -> bool {
+        self.zone_bounds().len() > 1
     }
 
     fn zone_ranking_hints(

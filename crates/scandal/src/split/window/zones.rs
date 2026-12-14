@@ -65,23 +65,40 @@ impl ZoneSource for WindowedZones {
             .clone()
     }
 
+    fn requires_fine_zones(&self) -> bool {
+        self.source.requires_fine_zones()
+    }
+
     fn zone_ranking_hints(
         &self,
         request: &MetadataRequest,
         zones: &[usize],
     ) -> Option<Vec<Option<Scalar>>> {
-        // Ask the source before touching bounds. A cold source must stay cold.
-        self.source.zone_ranking_hints(request, &[0])?;
-        let first = self
-            .source
-            .zone_bounds()
-            .overlapping(self.window.clone())
-            .next()?;
-        let parent = zones
-            .iter()
-            .map(|z| first.checked_add(*z))
-            .collect::<Option<Vec<_>>>()?;
-        self.source.zone_ranking_hints(request, &parent)
+        // Only ask a warm source for its cuts. Remember them so a stack
+        // of windows checks readiness once per level.
+        if self.bounds.get().is_none() {
+            self.source.zone_ranking_hints(request, &[0])?;
+        }
+        let local = self.zone_bounds();
+        let bounds = self.source.zone_bounds();
+        let first = bounds.overlapping(self.window.clone()).next()?;
+        let parent: Vec<_> = zones.iter().map(|z| first.saturating_add(*z)).collect();
+        let mut scores = self.source.zone_ranking_hints(request, &parent)?;
+        if scores.len() != zones.len() {
+            return None;
+        }
+        for ((score, &z), index) in scores.iter_mut().zip(zones).zip(parent) {
+            // A bound still holds over a subrange. A count need not.
+            if z >= local.len()
+                || (matches!(request, MetadataRequest::Exact(_))
+                    && bounds.zone_row_range(index).is_none_or(|span| {
+                        span.start < self.window.start || span.end > self.window.end
+                    }))
+            {
+                *score = None;
+            }
+        }
+        Some(scores)
     }
 
     fn resident_zone_facts(

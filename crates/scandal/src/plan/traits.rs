@@ -2464,6 +2464,12 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         Ok(None)
     }
 
+    /// Whether an ordered scan must explicitly request these physical
+    /// boundaries. Clipping an interval preserves that requirement.
+    fn requires_fine_zones(&self) -> bool {
+        false
+    }
+
     /// Final answers from resident statistics only. By default a partition
     /// can describe its own zones, but only a provider that knows how the
     /// plan reorders them may opt in to [ZoneGrain::Reorderable]. Override
@@ -2477,7 +2483,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
             return None;
         }
         let facts = self.resident_zone_facts(requests.first()?.input()).ok()??;
-        facts.zone_aggregates(requests, &self.zone_bounds(), false)
+        facts.zone_aggregates(requests, &self.zone_bounds(), self.requires_fine_zones())
     }
 
     /// Optional, resident zone ranking hints for a directional bound or null
