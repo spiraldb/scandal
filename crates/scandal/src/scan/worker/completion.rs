@@ -31,40 +31,74 @@ impl ScanWorker {
                 mut execution,
                 order,
                 step,
-                mut active_rows,
+                mut selection,
                 carried_bufs,
                 mut tasks,
             } => {
                 let mut idx = 0;
-                while idx < tasks.len() {
-                    match tasks[idx].task.poll(&mut cx) {
-                        Poll::Pending => idx += 1,
-                        Poll::Ready(result) => {
+                loop {
+                    // Never poll past a result that could reject the remaining
+                    // rows. Keep sibling resources visible until that is known.
+                    let active = match selection {
+                        FieldSelection::Applying(mut task) => {
+                            let Poll::Ready(result) = task.poll(&mut cx) else {
+                                selection = FieldSelection::Applying(task);
+                                break;
+                            };
                             progressed = true;
-                            let done = tasks.swap_remove(idx);
-                            if !self.apply_column_evidence(
-                                done.c_idx,
-                                done.generation,
-                                done.bounds.as_ref(),
-                                result?,
-                                &mut active_rows,
-                                &mut execution.satisfaction_by_slot,
-                            ) {
+                            let rows = result?.publish(self, &mut execution.satisfaction_by_slot);
+                            if rows.is_empty() {
                                 self.prune_morsel(execution);
                                 return Ok(true);
                             }
+                            rows
                         }
+                        FieldSelection::Ready(rows) => rows,
+                    };
+                    if tasks.is_empty() {
+                        self.advance_filter_step(execution, order, step, active, &carried_bufs)?;
+                        return Ok(true);
                     }
-                }
-                if tasks.is_empty() {
-                    self.advance_filter_step(execution, order, step, active_rows, &carried_bufs)?;
-                    return Ok(true);
+                    if idx == tasks.len() {
+                        selection = FieldSelection::Ready(active);
+                        break;
+                    }
+                    let Poll::Ready(result) = tasks[idx].task.poll(&mut cx) else {
+                        idx += 1;
+                        selection = FieldSelection::Ready(active);
+                        continue;
+                    };
+                    progressed = true;
+                    let done = tasks.swap_remove(idx);
+                    let progress = result?;
+                    if progress.unchanged() {
+                        selection = FieldSelection::Ready(active);
+                        continue;
+                    }
+                    let column = ColumnEvidence {
+                        idx: done.c_idx,
+                        generation: done.generation,
+                        bounds: done.bounds,
+                        progress,
+                    };
+                    let slots = std::mem::take(&mut execution.satisfaction_by_slot);
+                    let observe = self.registration.bindings.evidence_observer.is_some();
+                    selection = FieldSelection::Applying(NodeTask::for_worker(
+                        Arc::new(()),
+                        (),
+                        Arc::clone(&self.registration.io_scope),
+                        move |_, _, io| {
+                            Box::pin(io.compute(move |_| {
+                                Ok(AppliedFields::reduce(active, slots, [column], observe))
+                            }))
+                        },
+                    ));
                 }
                 PendingEvidence::Fields {
                     execution,
                     order,
                     step,
-                    active_rows,
+                    selection,
                     carried_bufs,
                     tasks,
                 }
@@ -79,7 +113,7 @@ impl ScanWorker {
                     self.finish_subtree_evidence(
                         subtree,
                         discovery_guard,
-                        &subtree_evidence,
+                        subtree_evidence,
                         result?,
                     )?;
                     return Ok(true);
@@ -97,92 +131,5 @@ impl ScanWorker {
             estimated_bytes,
         });
         Ok(progressed)
-    }
-
-    pub(super) fn record_evidence(&mut self, decision: &PruningResult, aggregate: bool) {
-        let pruned = decision.static_zones_pruned + decision.dynamic_zones_pruned;
-        if pruned != 0 {
-            self.stats.static_zones_pruned += decision.static_zones_pruned;
-            self.stats.dynamic_zones_pruned += decision.dynamic_zones_pruned;
-            if aggregate {
-                self.stats.aggregate_zones_pruned += pruned;
-            }
-            self.flush_telemetry();
-        }
-    }
-
-    /// Only the observer needs a copy of the prior facts. Count a positive
-    /// answer once, restricted to rows still live after this application.
-    pub(super) fn commit_evidence(
-        &self,
-        conjunct: Option<usize>,
-        progress: PruningEvidence,
-        bounds: Option<&ZoneBounds>,
-        active: &RowSet,
-        satisfaction: &mut [ConjunctSatisfaction],
-    ) -> PruningResult {
-        let Some(observer) = &self.registration.bindings.evidence_observer else {
-            return progress.finish(bounds, active, satisfaction);
-        };
-        let prior = satisfaction.to_vec();
-        let result = progress.finish(bounds, active, satisfaction);
-        let live = &result.candidate_rows;
-        let count = |proof: &ConjunctSatisfaction| match proof {
-            ConjunctSatisfaction::None => 0,
-            ConjunctSatisfaction::Partial(rows) => live.intersect(rows).len(),
-            ConjunctSatisfaction::All | ConjunctSatisfaction::AllAtGen(_) => live.len(),
-        };
-        let newly_proven = prior
-            .iter()
-            .zip(satisfaction.iter())
-            .map(|(old, new)| count(new).saturating_sub(count(old)))
-            .sum();
-        observer.start(|id| crate::scan::EvidenceEvent::ScopeApplied {
-            id,
-            conjunct,
-            live_before: active.len(),
-            live_after: live.len(),
-            newly_proven,
-        });
-        result
-    }
-
-    pub(super) fn apply_column_evidence(
-        &mut self,
-        c_idx: usize,
-        generation: Option<u64>,
-        bounds: Option<&ZoneBounds>,
-        progress: PruningEvidence,
-        active_rows: &mut RowSet,
-        satisfaction_by_slot: &mut SatisfactionBySlot,
-    ) -> bool {
-        if progress.unchanged() {
-            return !active_rows.is_empty();
-        }
-        let decision = self.commit_evidence(
-            Some(c_idx),
-            progress,
-            bounds,
-            active_rows,
-            satisfaction_by_slot,
-        );
-        self.record_evidence(
-            &decision,
-            self.planner.request.program().is_scalar_aggregate(),
-        );
-        *active_rows = decision.candidate_rows;
-        // An index can reject every row without any zone partition.
-        // Credit the bound generation only if it is still current.
-        if active_rows.is_empty()
-            && let Some(generation) = generation
-            && generation == self.conjunct_dyn_gen(c_idx)
-        {
-            self.registration.bindings.ewma.record(c_idx, 0, 100, 0);
-            self.registration
-                .bindings
-                .ewma
-                .record_dynamic_selectivity(c_idx, generation, 0);
-        }
-        !active_rows.is_empty()
     }
 }

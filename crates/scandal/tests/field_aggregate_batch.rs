@@ -463,6 +463,15 @@ fn checked_prefix_survives_metadata_handoff_and_malformed_proof_fallback() -> Vo
             };
             owner.complete(partition.execute()?)?;
         }
+        // The physical selection and the coverage proof travel together.
+        // Neither can consume the checked prefix until the issuer has accepted them.
+        let ScanWorkerProgress::Compute(selection) = owner.step()? else {
+            vortex_bail!("expected suffix coverage computation");
+        };
+        let selection = selection.execute()?;
+        assert_eq!(source.calls.load(Ordering::Relaxed), 0);
+        assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
+        owner.complete(selection)?;
         let ScanWorkerProgress::Compute(metadata) = owner.step()? else {
             vortex_bail!("expected suffix metadata computation");
         };

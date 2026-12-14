@@ -11,6 +11,8 @@
 mod tests;
 
 mod admission;
+mod application;
+use application::{AppliedFields, AppliedSubtree, ColumnEvidence};
 mod dependencies;
 mod dispatch;
 pub use dependencies::WorkerDependencies;
@@ -149,10 +151,18 @@ enum PendingEvidence {
         execution: MorselExecution,
         order: Vec<usize>,
         step: usize,
-        active_rows: RowSet,
+        selection: FieldSelection,
         carried_bufs: ReadBuffers,
         tasks: SmallVec<[PreFilterEvidenceTask; 1]>,
     },
+}
+
+// A wave owns exactly one selection. Later siblings cannot apply against
+// stale rows while an earlier result is being intersected.
+#[derive(Debug)]
+enum FieldSelection {
+    Ready(RowSet),
+    Applying(NodeTask<AppliedFields>),
 }
 
 #[derive(Clone, Debug)]

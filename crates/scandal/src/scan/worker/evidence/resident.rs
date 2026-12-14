@@ -18,13 +18,6 @@ pub(super) struct FieldJob {
     strength: ProofStrength,
 }
 
-pub(in crate::scan::worker) struct ColumnEvidence {
-    idx: usize,
-    generation: Option<u64>,
-    bounds: ZoneBounds,
-    progress: PruningEvidence,
-}
-
 impl FieldJob {
     pub(super) fn collect(
         jobs: &mut Vec<Self>,
@@ -71,7 +64,7 @@ impl FieldJob {
             answers.push(ColumnEvidence {
                 idx: job.idx,
                 generation: job.generation,
-                bounds: result.bounds,
+                bounds: Some(result.bounds),
                 progress,
             });
             if exhausted {
@@ -138,31 +131,17 @@ pub(in crate::scan::worker) enum Resident {
         FieldDemand,
         Option<FieldAggregates>,
     ),
-    Fields(FilterWave, Vec<ColumnEvidence>),
-    BeforeIo(BeforeIo, Vec<ColumnEvidence>),
+    Fields(FilterWave, Option<AppliedFields>),
+    BeforeIo(BeforeIo, AppliedFields),
+    Subtree(
+        PendingSubtree,
+        DiscoveryGuard,
+        SubtreeEvidence,
+        AppliedSubtree,
+    ),
 }
 
 impl ScanWorker {
-    pub(super) fn apply_resident_columns(
-        &mut self,
-        columns: Vec<ColumnEvidence>,
-        active: &mut RowSet,
-        satisfaction: &mut SatisfactionBySlot,
-    ) {
-        for column in columns {
-            if !self.apply_column_evidence(
-                column.idx,
-                column.generation,
-                Some(&column.bounds),
-                column.progress,
-                active,
-                satisfaction,
-            ) {
-                break;
-            }
-        }
-    }
-
     pub(in crate::scan::worker) fn poll_resident(
         &mut self,
         bytes: usize,
@@ -204,6 +183,7 @@ impl ScanWorker {
         }
         let session = self.registration.request.session().clone();
         let program = Arc::clone(self.planner.request.program());
+        let observe = self.registration.bindings.evidence_observer.is_some();
         self.poll_resident(filter.buffers.total_bytes(), move |io| {
             Box::pin(async move {
                 // A simple path can decode a page index just like a cross-field
@@ -252,12 +232,20 @@ impl ScanWorker {
                         answers.push(ColumnEvidence {
                             idx: path.c_idx,
                             generation: path.generation,
-                            bounds: bounds.clone(),
+                            bounds: Some(bounds.clone()),
                             progress,
                         });
                     }
                 }
-                Ok(Resident::Fields(filter, answers))
+                if answers.iter().all(|answer| answer.progress.unchanged()) {
+                    return Ok(Resident::Fields(filter, None));
+                }
+                let rows = std::mem::take(&mut filter.active_rows);
+                let slots = std::mem::take(&mut filter.execution.satisfaction_by_slot);
+                let applied = io
+                    .compute(move |_| Ok(AppliedFields::reduce(rows, slots, answers, observe)))
+                    .await?;
+                Ok(Resident::Fields(filter, Some(applied)))
             })
         })
     }
@@ -271,13 +259,15 @@ impl ScanWorker {
                 self.finish_field_aggregates(execution, buffers, demand, fields)
             }
             Resident::Zones(acquisition) => self.check_before_lookup(acquisition),
-            Resident::BeforeIo(next, answers) => self.finish_before_io(next, answers),
+            Resident::BeforeIo(next, answers) => self.finish_before_io(next, Some(answers)),
+            Resident::Subtree(subtree, guard, evidence, applied) => {
+                self.publish_subtree_evidence(subtree, guard, &evidence, Some(applied))
+            }
             Resident::Fields(mut filter, answers) => {
-                self.apply_resident_columns(
-                    answers,
-                    &mut filter.active_rows,
-                    &mut filter.execution.satisfaction_by_slot,
-                );
+                if let Some(applied) = answers {
+                    filter.active_rows =
+                        applied.publish(self, &mut filter.execution.satisfaction_by_slot);
+                }
                 if filter.active_rows.is_empty() {
                     self.prune_morsel(filter.execution);
                     return Ok(());
@@ -309,7 +299,7 @@ impl ScanWorker {
                     execution,
                     order,
                     step,
-                    active_rows,
+                    selection: FieldSelection::Ready(active_rows),
                     carried_bufs: buffers,
                     tasks,
                 },

@@ -1,7 +1,6 @@
 //! A subtree owns its discovery guard across resident evaluation, optional
 //! lookup and delete admission. Each operation runs at most once per binding.
 
-use super::resident::ColumnEvidence;
 use super::*;
 use crate::scan::planner::expansion::EvidenceUse;
 
@@ -197,7 +196,7 @@ impl ScanWorker {
             generations,
         };
         if pending.is_empty() {
-            return self.finish_subtree_evidence(subtree, guard, &evidence, progress);
+            return self.finish_subtree_evidence(subtree, guard, evidence, progress);
         }
         let bytes = pending.bytes();
         let task = self.evidence_task(
@@ -241,7 +240,7 @@ impl ScanWorker {
         }
         let n = self.planner.request.program().conjuncts.len();
         if n == 0 || !matches!(plan.as_ref(), Plan::Struct { .. }) {
-            return self.finish_before_io(next, Vec::new());
+            return self.finish_before_io(next, None);
         }
         self.refresh_all_dynamic_proofs();
         let plan = Arc::clone(plan);
@@ -256,12 +255,19 @@ impl ScanWorker {
             }
         }
         if jobs.is_empty() {
-            return self.finish_before_io(next, Vec::new());
+            return self.finish_before_io(next, None);
         }
+        let observe = self.registration.bindings.evidence_observer.is_some();
+        let (subtree, rows) = next.scope();
+        let active = subtree.rows(rows).into_owned();
+        let slots = std::mem::take(&mut subtree.satisfaction_by_slot);
         self.poll_resident(0, move |io| {
             Box::pin(async move {
                 let answers = io
-                    .compute(move |ctx| FieldJob::evaluate(&plan, jobs, ctx))
+                    .compute(move |ctx| {
+                        let answers = FieldJob::evaluate(&plan, jobs, ctx)?;
+                        Ok(AppliedFields::reduce(active, slots, answers, observe))
+                    })
                     .await?;
                 Ok(Resident::BeforeIo(next, answers))
             })
@@ -271,15 +277,20 @@ impl ScanWorker {
     pub(super) fn finish_before_io(
         &mut self,
         mut next: BeforeIo,
-        answers: Vec<ColumnEvidence>,
+        answers: Option<AppliedFields>,
     ) -> VortexResult<()> {
         let (subtree, rows) = next.scope();
-        let mut active = subtree.rows(rows).into_owned();
-        let satisfaction = &mut subtree.satisfaction_by_slot;
-        self.apply_resident_columns(answers, &mut active, satisfaction);
-        for idx in 0..satisfaction.len() {
-            Selection::new(&active, satisfaction).promote(idx);
-        }
+        let active = match answers {
+            Some(applied) => applied.publish(self, &mut subtree.satisfaction_by_slot),
+            None => {
+                let active = subtree.rows(rows).into_owned();
+                let satisfaction = &mut subtree.satisfaction_by_slot;
+                for idx in 0..satisfaction.len() {
+                    Selection::new(&active, satisfaction).promote(idx);
+                }
+                active
+            }
+        };
         subtree.restrict(active.clone(), rows);
         match next {
             BeforeIo::Delete {
@@ -314,13 +325,52 @@ impl ScanWorker {
 
     pub(in crate::scan::worker) fn finish_subtree_evidence(
         &mut self,
+        mut subtree: PendingSubtree,
+        guard: DiscoveryGuard,
+        evidence: SubtreeEvidence,
+        progress: PruningEvidence,
+    ) -> VortexResult<()> {
+        let program = Arc::clone(self.planner.request.program());
+        if !program.is_aggregate() && progress.unchanged() {
+            return self.publish_subtree_evidence(subtree, guard, &evidence, None);
+        }
+        let aggregate = program
+            .is_aggregate()
+            .then(|| subtree.subtree_context.residual_aggregate_rows.clone());
+        let total = evidence.physical_rows;
+        let bounds = evidence.zones.as_ref().map(|(_, bounds)| bounds.clone());
+        let active = subtree.rows(total).into_owned();
+        let slots = std::mem::take(&mut subtree.satisfaction_by_slot);
+        let observe = self.registration.bindings.evidence_observer.is_some();
+        self.poll_resident(0, move |io| {
+            Box::pin(async move {
+                let applied = io
+                    .compute(move |_| {
+                        Ok(AppliedSubtree::reduce(
+                            aggregate.as_ref().map(|demand| (program.as_ref(), demand)),
+                            progress,
+                            bounds.as_ref(),
+                            total,
+                            &active,
+                            slots,
+                            observe,
+                        ))
+                    })
+                    .await?;
+                Ok(Resident::Subtree(subtree, guard, evidence, applied))
+            })
+        })
+    }
+
+    pub(super) fn publish_subtree_evidence(
+        &mut self,
         subtree: PendingSubtree,
         guard: DiscoveryGuard,
         evidence: &SubtreeEvidence,
-        progress: PruningEvidence,
+        applied: Option<AppliedSubtree>,
     ) -> VortexResult<()> {
         if let Some((subtree, _guard)) =
-            self.apply_subtree_evidence(subtree, guard, evidence, Some(progress))?
+            self.apply_subtree_evidence(subtree, guard, evidence, applied)?
         {
             self.registration.frontier.publish(subtree, None);
         }

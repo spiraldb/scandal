@@ -333,6 +333,7 @@ impl ScanWorker {
                         continue;
                     }
                     waited_for_cold |= plan.deferred_bytes().is_some();
+                    let mut lookup = None;
                     let operation = async {
                         if let (Some(proof), Some(batch)) = (&plan.falsify, &mut batch) {
                             let mask = batch.eval(proof, io, &mut ctx).await?;
@@ -366,14 +367,7 @@ impl ScanWorker {
                                     id: plan.decision_id,
                                 });
                             }
-                            let result = probe
-                                .probe(row_range.clone(), io)
-                                .await?
-                                .within_child(row_range.end);
-                            if let Some(evidence_observer) = evidence_observer {
-                                evidence_observer.finish(plan.decision_id, &result);
-                            }
-                            progress.index(idx, result, plan.strength);
+                            lookup = Some(probe.probe(row_range.clone(), io).await?);
                         }
                         Ok(())
                     };
@@ -386,6 +380,26 @@ impl ScanWorker {
                         }
                     } else {
                         operation.await?;
+                    }
+                    // Settle the race before transferring accumulated proofs.
+                    // Dropping a losing operation cannot undo an earlier proof.
+                    if let Some(answer) = lookup {
+                        let rows = row_range.end;
+                        let id = plan.decision_id;
+                        let observe = evidence_observer.is_some();
+                        let (updated, event) = io
+                            .compute(move |_| {
+                                let answer = answer.within_child(rows);
+                                let event =
+                                    observe.then(|| EvidenceEvent::probe_finished(id, &answer));
+                                progress.index(idx, answer, plan.strength);
+                                Ok((progress, event))
+                            })
+                            .await?;
+                        progress = updated;
+                        if let (Some(observer), Some(event)) = (evidence_observer, event) {
+                            observer.emit(event);
+                        }
                     }
                     if progress.exhausted_in(bounds) {
                         break;
