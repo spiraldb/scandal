@@ -28,7 +28,7 @@ To try this without an engine defect, run the following in a fresh shell.
 
 ```sh
 export SCANDAL_CASE_DIR="$PWD/target/controls"
-SCANDAL_SAVE_CONTROLS=1 cargo test --profile ci --locked -p scandal --test generated_execution controls_detect_and_reduce_a_single_divergence -- --exact
+SCANDAL_SAVE_CONTROLS=1 cargo test --profile ci --locked -p scandal --test generated_execution named::controls_detect_and_reduce_a_single_divergence -- --exact
 SCANDAL_CASE="$SCANDAL_CASE_DIR/17-WrongPayload.json" cargo test --profile ci --locked -p scandal --test generated_execution replay_case -- --exact --nocapture
 ```
 
