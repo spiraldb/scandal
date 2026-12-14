@@ -55,7 +55,15 @@ impl Race {
         let scan =
             Scan::open_with_scheduler(plan, request, Arc::clone(&io), ScanOrder::RowOrdered)?;
         let mut producer = scan.worker();
-        assert!(matches!(producer.step()?, ScanWorkerProgress::Blocked(_)));
+        // Complete pricing jobs, stopping at the first storage wait. The
+        // probe alone must be queued when a peer gets to claim the page.
+        assert!(matches!(
+            super::step_inline(&mut producer)?,
+            ScanWorkerProgress::Blocked(_)
+        ));
+        let priced = io.resource_snapshot();
+        assert_eq!(priced.queued_logical_reads, 1);
+        assert_eq!(priced.queued_logical_bytes, 1);
         let scope = io.scope();
         let mut reads = Vec::new();
         let mut peer = scope.session();
@@ -67,7 +75,10 @@ impl Race {
             assert_eq!(io.take_reads(2, &mut reads), 2);
             assert_eq!(io.prefetch_headroom_bytes(), 0);
         }
-        assert!(matches!(producer.step()?, ScanWorkerProgress::Blocked(_)));
+        assert!(matches!(
+            super::step_inline(&mut producer)?,
+            ScanWorkerProgress::Blocked(_)
+        ));
         if !shared_page {
             assert_eq!(io.take_reads(2, &mut reads), 2);
         }

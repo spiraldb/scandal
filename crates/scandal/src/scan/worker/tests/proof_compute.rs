@@ -325,3 +325,109 @@ fn disjoint_postings_retire_a_blocked_sibling_across_selection_handoff() -> Vort
     assert_eq!(memory.0.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[derive(Debug)]
+struct PricedPage {
+    dtype: DType,
+    driver: ThreadId,
+    target: ReadTarget,
+    previewed: OnceLock<()>,
+}
+
+impl SecondaryIndex for PricedPage {
+    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+        assert_ne!(
+            thread::current().id(),
+            self.driver,
+            "priced index on issuer"
+        );
+        Some(EvidenceCost::RequiresIo { estimated_bytes: 1 })
+    }
+}
+
+impl LeafNode for PricedPage {
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+    fn row_count(&self) -> u64 {
+        1
+    }
+    fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
+        assert_ne!(
+            thread::current().id(),
+            self.driver,
+            "planned page on issuer"
+        );
+        self.previewed.get_or_init(|| ());
+        out.push(IoRequest::new(
+            self.target,
+            IoIntent::Fetch(FetchPriority::Normal),
+        ));
+    }
+    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut DecodeCx<'_>) -> VortexResult<ArrayRef> {
+        panic!("decoded before storage completed")
+    }
+}
+
+#[test]
+fn preview_observes_peer_commitments_added_while_result_is_held() -> VortexResult<()> {
+    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let object = io.register(ObjectSpec::nvme("shared-page", Some(4096)));
+    let page = Arc::new(PricedPage {
+        dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
+        driver: thread::current().id(),
+        target: ReadTarget::new(object, ByteRead::range(0, 4096)),
+        previewed: OnceLock::new(),
+    });
+    let plan = Arc::new(Plan::Indexed {
+        data: Arc::new(Plan::Leaf(page.clone())),
+        index: page.clone(),
+    });
+    let filter = gt(root(), lit(0_i64)).bind(&page.dtype)?;
+    let request = ScanRequest::new(Some(filter), Emit::project_all(&page.dtype));
+    let price = Arc::new(OnceLock::new());
+    let observed = Arc::clone(&price);
+    let scan = Scan::builder_with_scheduler(plan, request, io.clone(), ScanOrder::RowOrdered)?
+        .with_evidence_observer(move |event| {
+            if let EvidenceEvent::Planned {
+                cost_snapshot: Some(cost),
+                ..
+            } = event
+            {
+                observed.get_or_init(|| cost.cold_bytes);
+            }
+        })
+        .start();
+    let mut worker = scan.worker();
+    let scope = io.scope();
+    let mut peer = scope.session();
+    let mut transfer = None;
+    for _ in 0..16 {
+        match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                let result = thread::spawn(move || work.execute()).join().unwrap()?;
+                if page.previewed.get().is_some() && transfer.is_none() {
+                    assert!(price.get().is_none());
+                    assert_eq!(io.resource_snapshot().queued_logical_reads, 0);
+                    let _ = peer.submit(page.target, IoIntent::Fetch(FetchPriority::Normal));
+                    scope.flush(&mut peer);
+                    transfer = io.issue_reads(None, 1).next();
+                }
+                worker.complete(result)?;
+            }
+            ScanWorkerProgress::Blocked(_) => break,
+            ScanWorkerProgress::Yield => continue,
+            other => panic!("unexpected progress before page completion: {other:?}"),
+        }
+    }
+    assert_eq!(price.get(), Some(&0));
+    assert_eq!(io.resource_snapshot().queued_logical_reads, 0);
+    scan.cancel();
+    let (_, ack) = transfer.unwrap();
+    ack.complete(Ok(PhysicalReadResult::new(
+        BufferHandle::new_host(ByteBuffer::zeroed(4096)),
+        None,
+    )));
+    assert_eq!(io.in_flight_bytes(), 0);
+    Ok(())
+}

@@ -2796,8 +2796,10 @@ pub trait SecondaryIndex: Send + Sync + fmt::Debug + 'static {
         Box::pin(async { Ok(IndexEvidence::Unknown) })
     }
 
-    /// Prepares a stateful [`PreparedIndex`] once for `conjunct` (including its pre-normalized
+    /// Prepares a reusable [`PreparedIndex`] for `conjunct` (including its pre-normalized
     /// [`crate::compile::EqSet`]), returning `Some((cost, prepared))` when an index applies.
+    /// The cursor caches one result per source and conjunct. Concurrent misses
+    /// may prepare independently, so callbacks must tolerate redundant calls.
     ///
     /// Returning `None` (the default) falls back to [`Self::index_cost`] + [`Self::eval_index`].
     fn prepare_index(
