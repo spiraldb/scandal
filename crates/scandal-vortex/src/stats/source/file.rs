@@ -19,7 +19,7 @@ use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::plan::{
     AggRequest, Field, FieldMaskOps, IntegerSum, IoCx, MetadataRequest, ResidentAggregates,
-    ZoneBounds, ZoneSelection, ZoneSource,
+    ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
 };
 
 use crate::stats::extract::zone_stats_from_aggregate_stats;
@@ -274,6 +274,27 @@ impl ZoneSource for VortexFileZoneSource {
         let agg = agg.clone();
         let dtype = stat_dtype.clone();
         Box::pin(io.compute(move |_| source.bind_zone_stat_sync(&input, &agg, &dtype)))
+    }
+
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [ZoneStatRequest<'a>],
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+        if requests.is_empty() {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+        let source = self.clone();
+        let slots: Vec<_> = requests
+            .iter()
+            .map(|req| (req.input.clone(), req.agg.clone(), req.stat_dtype.clone()))
+            .collect();
+        Box::pin(io.compute(move |_| {
+            slots
+                .iter()
+                .map(|(input, agg, dtype)| source.bind_zone_stat_sync(input, agg, dtype))
+                .collect()
+        }))
     }
 
     fn resident_aggregates(

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::arrays::StructArray;
 use vortex_array::dtype::DType;
 use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_array::scalar::Scalar;
@@ -24,7 +25,7 @@ use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::ObjectId;
 use scandal::plan::{
     AggRequest, DynamicExprUpdates, EvidenceCost, IoCx, MetadataRequest, ResidentAggregates,
-    ZoneBounds, ZoneSelection, ZoneSource,
+    ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
 };
 
 use crate::registry::{VortexLowerCx, VortexSharedState};
@@ -191,13 +192,11 @@ impl VortexZoneSource {
 impl VortexZoneSource {
     fn bind_stat(
         &self,
-        input: TableInput,
+        table: &StructArray,
+        projected: &mut Option<Vec<Option<ZoneStats>>>,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Some(table) = self.decode_table(input)? else {
-            return Ok(None);
-        };
         let aligned = self.window.aligned();
         if aligned
             && let Some((_, _, prebuilt)) = self
@@ -214,10 +213,15 @@ impl VortexZoneSource {
             return Ok(Some(arr));
         }
         // Dynamic proofs use the same weakened counts as resident proofs.
-        let stats = self.zone_stats()?;
-        let projected = self.window.projected_stats(&stats);
+        let projected = match projected {
+            Some(zones) => zones,
+            None => {
+                let stats = self.zone_stats()?;
+                projected.insert(self.window.projected_stats(&stats))
+            }
+        };
         if let Some(arr) = ZoneStats::bind_stat_array(
-            &projected,
+            projected,
             &self.window.local,
             &self.col_dtype,
             agg,
@@ -227,7 +231,7 @@ impl VortexZoneSource {
         }
         // An arbitrary custom statistic has no subrange projection.
         if aligned
-            && let Some((col, _)) = resolve_zone_stat_column(&table, &self.aggregate_fns, agg)?
+            && let Some((col, _)) = resolve_zone_stat_column(table, &self.aggregate_fns, agg)?
         {
             return align_stat_dtype(col.slice(self.window.ordinals.clone())?, stat_dtype)
                 .map(Some);
@@ -317,17 +321,51 @@ impl ZoneSource for VortexZoneSource {
         stat_dtype: &'a DType,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        if !self.describes(input) {
-            return Box::pin(async { Ok(None) });
+        Box::pin(async move {
+            let request = ZoneStatRequest {
+                input,
+                agg,
+                stat_dtype,
+            };
+            Ok(self.bind_zone_stats(&[request], io).await?.pop().flatten())
+        })
+    }
+
+    fn bind_zone_stats<'a>(
+        &'a self,
+        requests: &'a [ZoneStatRequest<'a>],
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+        let slots: Vec<_> = requests
+            .iter()
+            .map(|req| {
+                self.describes(req.input)
+                    .then(|| (req.agg.clone(), req.stat_dtype.clone()))
+            })
+            .collect();
+        if slots.iter().all(Option::is_none) {
+            return Box::pin(async move { Ok(vec![None; slots.len()]) });
         }
         let staged = self.prepare_table(self.resident_table(), io);
         let source = self.clone();
-        let agg = agg.clone();
-        let stat_dtype = stat_dtype.clone();
         Box::pin(async move {
             let input = staged.resolve().await?;
-            io.compute(move |_| source.bind_stat(input, &agg, &stat_dtype))
-                .await
+            io.compute(move |_| {
+                let Some(table) = source.decode_table(input)? else {
+                    return Ok(vec![None; slots.len()]);
+                };
+                let mut projected = None;
+                slots
+                    .into_iter()
+                    .map(|slot| match slot {
+                        Some((agg, dtype)) => {
+                            source.bind_stat(&table, &mut projected, &agg, &dtype)
+                        }
+                        None => Ok(None),
+                    })
+                    .collect()
+            })
+            .await
         })
     }
 

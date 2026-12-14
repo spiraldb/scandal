@@ -33,6 +33,8 @@ use vortex_session::registry::ReadContext;
 use super::{VortexZoneSource, ZoneWindow};
 use crate::registry::VortexSharedState;
 
+mod batch;
+
 fn evaluate(
     stored: ArrayRef,
     root: &AggRequest,

@@ -10,6 +10,8 @@ use object_store::{ObjectStore, ObjectStoreExt};
 #[cfg(test)]
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::page_index::offset_index::PageLocation;
+use scandal::kernel::ZoneGallop;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::session::DTypeSession;
@@ -514,12 +516,16 @@ impl ParquetPlanBuilder {
             }
         }
 
+        let Some(configured_target) = self.target_morsel_rows.filter(|&rows| rows > 0) else {
+            return base_runs();
+        };
+
         // Align cuts to the heaviest demanded multi-page leaf to avoid decoding
         // its pages twice. Resident indexes for unused leaves must not affect
         // the anchor, nested fanout or byte budget.
         let count = projected_leaves.map_or(num_cols, <[usize]>::len);
         let mut projected_uncompressed_bytes = 0_u64;
-        let mut best_multi: Option<(i64, Arc<[Range<u64>]>)> = None;
+        let mut best_multi: Option<(i64, &[PageLocation])> = None;
         let mut max_col_values = rg_rows;
         for i in 0..count {
             let c = projected_leaves.map_or(i, |leaves| leaves[i]);
@@ -537,16 +543,12 @@ impl ParquetPlanBuilder {
                 if col_vals > max_col_values {
                     max_col_values = col_vals;
                 }
-                if let Some(ranges) = ParquetStatsExtractor::compute_page_row_ranges(oi, rg_rows)
-                    && ranges.len() > 1
+                let weight = column.uncompressed_size().max(column.compressed_size());
+                if oi.page_locations().len() > 1
+                    && best_multi.is_none_or(|(best, _)| weight > best)
+                    && let Some(starts) = ParquetStatsExtractor::page_starts(oi, rg_rows)
                 {
-                    let weight = column.uncompressed_size().max(column.compressed_size());
-                    if best_multi
-                        .as_ref()
-                        .is_none_or(|(best_w, _)| weight > *best_w)
-                    {
-                        best_multi = Some((weight, ranges));
-                    }
+                    best_multi = Some((weight, starts));
                 }
             }
         }
@@ -555,12 +557,6 @@ impl ParquetPlanBuilder {
             return base_runs;
         };
 
-        let Some(configured_target) = self.target_morsel_rows else {
-            return base_runs;
-        };
-        if configured_target == 0 {
-            return base_runs;
-        }
         const TARGET_MORSEL_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024;
         let fanout = (max_col_values / rg_rows.max(1)).max(1);
         let target_rgs = self.expected_workers.clamp(16, 64);
@@ -597,19 +593,39 @@ impl ParquetPlanBuilder {
             }
         };
 
-        let mut windows = Vec::new();
+        Self::split_runs(base_runs, pages, effective_target)
+    }
+
+    fn split_runs(
+        base_runs: Vec<Range<u64>>,
+        pages: &[PageLocation],
+        effective_target: u64,
+    ) -> Vec<Range<u64>> {
+        if base_runs
+            .iter()
+            .all(|r| r.end.saturating_sub(r.start) <= effective_target)
+        {
+            return base_runs;
+        }
+        let mut windows = Vec::with_capacity(base_runs.len());
+        let mut first = 0;
         for run in base_runs {
             if run.end.saturating_sub(run.start) <= effective_target {
                 windows.push(run);
                 continue;
             }
             let mut cur_start = run.start;
-            for p in pages.iter() {
-                let cut = p.end;
-                if cut > cur_start
-                    && cut < run.end
-                    && cut.saturating_sub(cur_start) >= effective_target
-                {
+            // Each internal page start is the preceding page's end.
+            // Skip pruned gaps without scanning the whole index per run.
+            first = ZoneGallop::partition_point_from(first, pages.len(), |i| {
+                pages[i].first_row_index.cast_unsigned() <= run.start
+            });
+            for page in &pages[first..] {
+                let cut = page.first_row_index.cast_unsigned();
+                if cut >= run.end {
+                    break;
+                }
+                if cut - cur_start >= effective_target {
                     windows.push(cur_start..cut);
                     cur_start = cut;
                 }
