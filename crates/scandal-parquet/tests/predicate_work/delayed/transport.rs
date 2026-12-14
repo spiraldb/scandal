@@ -42,7 +42,10 @@ pub(super) fn pump(
     let mut busy_since = start;
     let mut link_free = start;
     loop {
+        // Snapshot both epochs before dispatch. A worker ending its turn can
+        // unblock a hard-limit decision without submitting another read.
         let waiter = scheduler.driver_waiter();
+        let memory = budget.waiter();
         let finished = run.finished.load(Ordering::Acquire);
         if !finished {
             for (read, ack) in scheduler.issue_reads(None, usize::MAX) {
@@ -95,7 +98,9 @@ pub(super) fn pump(
             stats.cpu = elapsed_cpu(cpu);
             return Ok(stats);
         }
-        if let Some(_registration) = waiter.register_scoped(waker.clone()) {
+        if let Some(_registration) = waiter.register_scoped(waker.clone())
+            && let Some(_memory) = memory.register_scoped(waker.clone())
+        {
             match pending.front() {
                 Some((due, ..)) => {
                     thread::park_timeout(due.saturating_duration_since(Instant::now()))

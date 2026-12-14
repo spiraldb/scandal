@@ -11,33 +11,13 @@ impl ScanWorker {
         mut subtree: PendingSubtree,
         guard: DiscoveryGuard,
         subtree_evidence: &SubtreeEvidence,
-        progress: Option<PruningEvidence>,
+        applied: Option<AppliedSubtree>,
     ) -> VortexResult<Option<(PendingSubtree, DiscoveryGuard)>> {
         let mut work = None;
         let zones = subtree_evidence.zones.as_ref();
-        let bounds = zones.map(|(_, bounds)| bounds);
         let total_rows = subtree_evidence.physical_rows;
-        if let Some(progress) = progress
-            && (self.planner.request.program().is_aggregate() || !progress.unchanged())
-        {
-            let whole;
-            let rows = if let Some(selected) = &subtree.selection {
-                &selected.live_rows
-            } else {
-                whole = RowSet::from_range(0..total_rows);
-                &whole
-            };
-            let decision = self.commit_evidence(
-                None,
-                progress,
-                bounds,
-                rows,
-                &mut subtree.satisfaction_by_slot,
-            );
-            self.record_evidence(
-                &decision,
-                self.planner.request.program().is_scalar_aggregate(),
-            );
+        if let Some(applied) = applied {
+            let (decision, coverage) = applied.publish(self, &mut subtree);
             if decision.candidate_rows.is_empty() {
                 self.registration.output.mark_pruned(
                     subtree
@@ -47,8 +27,11 @@ impl ScanWorker {
                 );
                 return Ok(None);
             }
-            if let Some((evidence, bounds)) = zones {
-                work = self.subtree_facts(&mut subtree, evidence, bounds, &decision, total_rows)?;
+            if let Some((evidence, _)) = zones
+                && let Some(coverage) = coverage
+            {
+                work =
+                    self.subtree_facts(&mut subtree, evidence, total_rows, &decision, coverage)?;
             }
             subtree.restrict(decision.candidate_rows, total_rows);
         }

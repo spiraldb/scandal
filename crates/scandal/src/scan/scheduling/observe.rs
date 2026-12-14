@@ -161,17 +161,19 @@ impl EvidenceObserver {
         self.emit(event(id));
         id
     }
+}
 
+impl EvidenceEvent {
     #[cold]
-    pub(in crate::scan) fn finish(&self, id: u64, result: &IndexEvidence) {
+    pub(in crate::scan) fn probe_finished(id: u64, result: &IndexEvidence) -> Self {
         let rows = match result {
             IndexEvidence::Unknown => None,
             IndexEvidence::Candidates(rows) | IndexEvidence::Exact(rows) => Some(rows.len()),
         };
-        self.emit(EvidenceEvent::ProbeFinished {
+        Self::ProbeFinished {
             id,
             rows,
             exact: matches!(result, IndexEvidence::Exact(_)),
-        });
+        }
     }
 }
