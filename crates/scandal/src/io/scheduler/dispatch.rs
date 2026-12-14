@@ -1,6 +1,6 @@
 //! Physical read formation (`IoScheduler::take_reads`), budget reservation, and coalescing fallback.
 
-use crate::sync::Callbacks;
+use crate::sync::CallbackPanicGuard;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -77,8 +77,8 @@ impl IoScheduler {
         {
             return 0;
         }
-        let _callbacks = Callbacks::enter();
-        let _activity = self.activity();
+        let _callbacks = CallbackPanicGuard::enter();
+        let _formation = self.read_formation_guard();
 
         let start_len = out.len();
 
@@ -164,7 +164,7 @@ impl IoScheduler {
                     // host was pricing an earlier wave. Revalidate below.
                     let metered = budget.accountant().is_some();
                     let required = if metered {
-                        offer.required_by(&stripe_demand, session_filter)
+                        offer.required_subscriber(&stripe_demand, session_filter)
                     } else {
                         None
                     };
@@ -183,10 +183,10 @@ impl IoScheduler {
                     };
                     let mut protected = None;
                     if matches!(decision, ReadFunding::Denied(_))
-                        && let Some((_, sponsor)) = &required
+                        && let Some((_, subscriber)) = &required
                         && offer.seed.key.1.is_host()
                     {
-                        let driver = sponsor
+                        let driver = subscriber
                             .pull()
                             .map(|(batch, wait)| (self, session_filter, batch, wait));
                         let (released, owner) = budget.reclaim_unclaimed(driver, || {
@@ -219,7 +219,7 @@ impl IoScheduler {
                         break;
                     }
                     if metered && matches!(decision, ReadFunding::Denied(_) | ReadFunding::Wait) {
-                        let current = offer.required_by(&stripe_demand, session_filter);
+                        let current = offer.required_subscriber(&stripe_demand, session_filter);
                         let changed = match (&required, &current) {
                             (Some((_, a)), Some((_, b))) => !a.same_pull(b),
                             (None, None) => false,
@@ -227,17 +227,17 @@ impl IoScheduler {
                         };
                         if changed {
                             // A new pull may have kicked the driver while
-                            // its ticket was temporarily off the queue.
+                            // its seed key was temporarily off the queue.
                             restored |= offer.seed.restore(&mut stripe_demand);
                             invalidated.insert((object, sub_idx));
                             break;
                         }
                         // A scoped drain cannot settle another session's
                         // refusal. A global driver may have parked while
-                        // this offer held the only visible ticket.
+                        // this offer held the only visible seed key.
                         handoff = session_filter.is_some()
                             && current.is_none()
-                            && offer.required_by(&stripe_demand, None).is_some();
+                            && offer.required_subscriber(&stripe_demand, None).is_some();
                         if matches!(decision, ReadFunding::Denied(_)) {
                             refusing = current
                                 .filter(|(_, s)| {
@@ -261,7 +261,7 @@ impl IoScheduler {
                         // Other placements or smaller requests may still fit.
                         // Restore immediately for a competing driver, but
                         // advance this turn past the blocked operation.
-                        after = Some(offer.seed.ticket());
+                        after = Some(offer.seed.seed_key());
                         restored |= offer.seed.restore(&mut stripe_demand) && handoff;
                         continue;
                     }

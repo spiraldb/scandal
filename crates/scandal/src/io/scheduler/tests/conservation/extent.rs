@@ -5,7 +5,7 @@ use crate::cache::{
     CacheKey, CacheNamespace, CacheWriteJob, CacheWritePayload, CacheWriteSink, KvCacheStats,
 };
 use crate::io::ReadBatch;
-use crate::plan::IoCx;
+use crate::plan::NodeIo;
 use vortex_array::{IntoArray, arrays::PrimitiveArray, validity::Validity};
 use vortex_session::VortexSession;
 
@@ -75,7 +75,7 @@ fn short_prefix_still_serves_a_covered_late_join_through_aligned_admission() {
         FetchPriority::Normal,
     );
     scope.flush(&mut session);
-    let mut cx = IoCx::new(&scope, &mut session);
+    let mut cx = NodeIo::new(&scope, &mut session);
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 8);
     let align = Alignment::new(16);
@@ -114,7 +114,7 @@ fn an_inbox_cannot_inherit_inflated_backing_from_a_cache_hit() {
         let mut b = ReadBatchBuilder::default();
         b.add_fetch_retained(first, slab);
         b.add_fetch_retained(second, true);
-        let mut warm = IoCx::new(&scope, &mut session).submit_batch(b, FetchPriority::Normal);
+        let mut warm = NodeIo::new(&scope, &mut session).submit_batch(b, FetchPriority::Normal);
         let (read, ack) = io.issue_reads(None, 1).next().unwrap();
         assert_eq!(read.read.len(), 8);
         ack.complete(Ok(ledger.read(8)));
@@ -174,7 +174,7 @@ fn a_format_can_keep_its_first_result_while_reading_the_second() {
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
     let scope = io.scope();
     let mut session = scope.session();
-    let mut cx = IoCx::new(&scope, &mut session);
+    let mut cx = NodeIo::new(&scope, &mut session);
     let file = io.register(ObjectSpec::object_storage("format", Some(8)));
     let mut b = ReadBatchBuilder::default();
     b.add_fetch(ReadTarget::new(file, ByteRead::range(0, 4)));

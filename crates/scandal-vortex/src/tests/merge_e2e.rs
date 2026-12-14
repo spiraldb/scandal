@@ -78,7 +78,7 @@ use scandal::operator::merge::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx, Plan};
+use scandal::plan::{ColMask, FieldId, NodeIo, Plan};
 
 const ZONE_ROWS: usize = 512;
 
@@ -223,8 +223,8 @@ fn open_vortex_runs_on_shared_scheduler(
             .with_initial_read_size(512)
             .with_target_morsel_rows(None);
         let mut fut = Box::pin(async {
-            let mut io_cx = IoCx::new(&scope, &mut io_sess);
-            builder.open_run(&mut io_cx).await
+            let mut node_io = NodeIo::new(&scope, &mut io_sess);
+            builder.open_run(&mut node_io).await
         });
         let run = vx_block_on(|_h| async {
             loop {

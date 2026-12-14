@@ -17,8 +17,8 @@ use crate::ScanRequest;
 use crate::compile::ZoneStats;
 use crate::io::IoRequest;
 use crate::plan::{
-    Emit, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
-    ShareId, ZoneBounds, ZoneSelection, ZoneSource,
+    Emit, FieldMask, FieldMaskOps, FieldTable, LeafDecodeContext, LeafNode, NodeIo, Plan,
+    ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use crate::scan::{Scan, ScanOrder, WorkerProgress};
 
@@ -56,7 +56,7 @@ impl LeafNode for PanicLeaf {
         &self,
         _rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         panic!("PanicLeaf::decode must never be called on 0-I/O fast path");
     }
@@ -82,7 +82,7 @@ impl LeafNode for InMemLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if rows.len() == self.row_count() {
             return Ok(self.arr.clone());
@@ -113,7 +113,7 @@ impl ZoneSource for ColZoneEvidence {
         _input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let opts: Vec<Option<ZoneStats>> = self.zones.iter().cloned().map(Some).collect();
         let res = ZoneStats::bind_stat_array(&opts, &self.bounds, &self.col_dtype, agg, stat_dtype);
@@ -124,7 +124,7 @@ impl ZoneSource for ColZoneEvidence {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let mut out = Vec::with_capacity(live_zones.selected_count());
         for z in live_zones.ordinals() {

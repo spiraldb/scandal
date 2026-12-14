@@ -12,9 +12,9 @@ use crate::io::FetchPriority;
 use crate::io::scheduler::{IoScheduler, PendingNotifications};
 use crate::io::scope::{FetchPolicy, IoScope, ScopeId};
 use crate::io::session::{IoSession, SessionRoute, StagedReads};
-use crate::sync::{Callbacks, WaitQueue, WaitRegistration, Waiter};
+use crate::sync::{CallbackPanicGuard, WaitQueue, WaitRegistration, Waiter};
 
-use super::unclaimed::Claim;
+use super::unclaimed::BatchClaimResult;
 use super::{BatchSink, PlacedBuffer, ReadBatch, ReadBatchBuilder, ReadBatchStep};
 use crate::budget::segment_budget::InputWait;
 
@@ -158,14 +158,14 @@ impl<'scope> FormatBatch<'scope> {
             }
             return ReadBatchStep::Blocked(waiter);
         }
-        let _callbacks = Callbacks::enter();
-        let _turn = replay.budget.consumer_turn();
+        let _callbacks = CallbackPanicGuard::enter();
+        let _turn = replay.budget.input_progress_guard();
         replay.disarm();
         let mut submits = StagedReads::default();
         match self.batch.claim_into(replay.route.id, &mut submits) {
             Err(err) => ReadBatchStep::Ready(Err(Arc::new(err))),
-            Ok(Claim::Ready(entries, _)) => ReadBatchStep::Ready(Ok(entries)),
-            Ok(Claim::Restaged { batch, .. }) => {
+            Ok(BatchClaimResult::Ready(entries, _)) => ReadBatchStep::Ready(Ok(entries)),
+            Ok(BatchClaimResult::Restaged { batch, .. }) => {
                 self.batch = batch;
                 let waiter = replay.arm(&self.batch);
                 replay.scheduler().publish(

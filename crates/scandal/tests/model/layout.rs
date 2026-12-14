@@ -17,9 +17,9 @@ use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder};
 use scandal::plan::{
-    BoundExpression, ColMask, DeleteSource, EvalCx, Expression, FieldId, FieldMask, FieldMaskOps,
-    FieldTable, LeafNode, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSource, and, col,
-    gt_eq, is_null, lit, lt, or,
+    BoundExpression, ColMask, DeleteSource, Expression, FieldId, FieldMask, FieldMaskOps,
+    FieldTable, LeafDecodeContext, LeafNode, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds,
+    ZoneSource, and, col, gt_eq, is_null, lit, lt, or,
 };
 use scandal::split::ResolvedDeleteSource;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -71,7 +71,7 @@ impl LeafNode for Page {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let mut selected = Vec::new();
         if !rows.is_empty() {

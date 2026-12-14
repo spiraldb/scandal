@@ -13,7 +13,7 @@ use parking_lot::{Mutex, RwLock};
 use crate::sync::{WaitQueue, WaitRegistration, Waiter};
 
 use super::compute::ReadyCompute;
-use super::driver::{DeferredTurn, OrderedBatch};
+use super::driver::{DeferredInputProgressGuard, OrderedBatch};
 use super::scheduling::turn::MIN_PENDING_BYTES;
 use super::worker::PendingMorselReads;
 use crate::budget::segment_budget::InputWait;
@@ -52,22 +52,22 @@ pub(crate) struct DequeSummary {
 }
 
 /// A completed read remains pending until claimed. Only the slot variant
-/// determines its admission charge, so wakeups never need to update totals.
-enum Charge {
+/// determines its admission weight, so wakeups never need to update totals.
+enum TaskWeight {
     Pending(usize),
     Unlock(usize),
     Emit(usize),
 }
 
 impl StealableTask {
-    fn charge(&self) -> Charge {
+    fn weight(&self) -> TaskWeight {
         match self {
-            Self::PendingMorselReads { est_bytes, .. } => Charge::Pending(*est_bytes),
+            Self::PendingMorselReads { est_bytes, .. } => TaskWeight::Pending(*est_bytes),
             Self::ReadyCompute { work, est_bytes } if work.unlocks_io() => {
-                Charge::Unlock(*est_bytes)
+                TaskWeight::Unlock(*est_bytes)
             }
             Self::ReadyCompute { est_bytes, .. } | Self::BenchDummy { est_bytes } => {
-                Charge::Emit(*est_bytes)
+                TaskWeight::Emit(*est_bytes)
             }
         }
     }
@@ -76,7 +76,7 @@ impl StealableTask {
 /// Keep exact sums until snapshot time so a removal can undo saturation.
 /// At most usize::MAX slots each contribute at most usize::MAX bytes.
 #[derive(Debug, Default)]
-struct Totals {
+struct DequeTotals {
     pending: usize,
     unlock: usize,
     emit: usize,
@@ -84,27 +84,27 @@ struct Totals {
     ready_bytes: u128,
 }
 
-impl Totals {
-    fn counters(&mut self, charge: Charge) -> (&mut usize, &mut u128, u128) {
-        match charge {
-            Charge::Pending(bytes) => (
+impl DequeTotals {
+    fn counters(&mut self, weight: TaskWeight) -> (&mut usize, &mut u128, u128) {
+        match weight {
+            TaskWeight::Pending(bytes) => (
                 &mut self.pending,
                 &mut self.pending_bytes,
                 bytes.max(MIN_PENDING_BYTES) as u128,
             ),
-            Charge::Unlock(bytes) => (&mut self.unlock, &mut self.ready_bytes, bytes as u128),
-            Charge::Emit(bytes) => (&mut self.emit, &mut self.ready_bytes, bytes as u128),
+            TaskWeight::Unlock(bytes) => (&mut self.unlock, &mut self.ready_bytes, bytes as u128),
+            TaskWeight::Emit(bytes) => (&mut self.emit, &mut self.ready_bytes, bytes as u128),
         }
     }
 
-    fn add(&mut self, charge: Charge) {
-        let (count, total, bytes) = self.counters(charge);
+    fn add(&mut self, weight: TaskWeight) {
+        let (count, total, bytes) = self.counters(weight);
         *count += 1;
         *total += bytes;
     }
 
-    fn remove(&mut self, charge: Charge) {
-        let (count, total, bytes) = self.counters(charge);
+    fn remove(&mut self, weight: TaskWeight) {
+        let (count, total, bytes) = self.counters(weight);
         *count -= 1;
         *total -= bytes;
     }
@@ -125,9 +125,9 @@ impl Totals {
 struct DequeState {
     // Held only across a cooperative yield whose last runnable task
     // can be stolen. The last thief takes it before releasing the queue.
-    deferred: Option<Arc<DeferredTurn>>,
+    deferred: Option<Arc<DeferredInputProgressGuard>>,
     slots: VecDeque<StealableTask>,
-    totals: Totals,
+    totals: DequeTotals,
 }
 
 impl DequeState {
@@ -137,7 +137,7 @@ impl DequeState {
 
     fn remove(&mut self, index: usize) -> Option<StealableTask> {
         let slot = self.slots.remove(index)?;
-        self.totals.remove(slot.charge());
+        self.totals.remove(slot.weight());
         Some(slot)
     }
 }
@@ -151,7 +151,7 @@ pub(crate) struct WorkerDeque {
 }
 
 impl WorkerDeque {
-    pub(super) fn defer_queued(&self, input: Arc<DeferredTurn>) -> bool {
+    pub(super) fn defer_queued(&self, input: Arc<DeferredInputProgressGuard>) -> bool {
         let mut state = self.state.lock();
         if !state.has_compute() {
             return false;
@@ -186,7 +186,7 @@ impl WorkerDeque {
         let notify_now = {
             let cache = (shared_input && self.pool.order.is_none()).then(|| self.pool.pulls.lock());
             let mut guard = self.state.lock();
-            guard.totals.add(slot.charge());
+            guard.totals.add(slot.weight());
             guard.slots.push_back(slot);
             self.len.fetch_add(1, Ordering::Release);
             self.pool.total_len.fetch_add(1, Ordering::AcqRel);
@@ -306,7 +306,7 @@ impl WorkerDeque {
                     work
                 }
                 other => {
-                    guard.totals.add(other.charge());
+                    guard.totals.add(other.weight());
                     guard.slots.push_front(other);
                     return None;
                 }
@@ -343,7 +343,7 @@ impl WorkerDeque {
     /// 3. Completed `PendingMorselReads` (`batch.is_ready() == true`) — bytes already in RAM
     ///
     /// Never steals an in-flight `PendingMorselReads` that is still waiting for I/O.
-    fn try_steal_ready(&self) -> Option<(StealableTask, Option<Arc<DeferredTurn>>)> {
+    fn try_steal_ready(&self) -> Option<(StealableTask, Option<Arc<DeferredInputProgressGuard>>)> {
         if self.len.load(Ordering::Relaxed) == 0 {
             return None;
         }
@@ -406,7 +406,7 @@ impl WorkerDeque {
                 *cache = Weak::new();
             }
             let items: Vec<StealableTask> = guard.slots.drain(..).collect();
-            guard.totals = Totals::default();
+            guard.totals = DequeTotals::default();
             self.len.store(0, Ordering::Release);
             items
         };
@@ -424,13 +424,13 @@ impl WorkerDeque {
 
 /// Scan-wide registry of per-worker stealable [`WorkerDeque`]s.
 #[derive(Debug, Default)]
-pub(super) struct Members {
+pub(super) struct WorkerRegistry {
     pub(super) deques: Vec<Arc<WorkerDeque>>,
     /// None preserves replacement workers on a self-managed Scan.
-    pub(super) reservations: Option<usize>,
+    pub(super) lease_count: Option<usize>,
 }
 
-impl Members {
+impl WorkerRegistry {
     pub(super) fn remove(&mut self, deque: &Arc<WorkerDeque>) {
         let pos = self
             .deques
@@ -445,7 +445,7 @@ impl Members {
 pub(crate) struct StealPool {
     pub(super) metered: bool,
     order: Option<Arc<OrderBuffer<OrderedBatch>>>,
-    pub(super) members: RwLock<Members>,
+    pub(super) registry: RwLock<WorkerRegistry>,
     // A single pass registers an unordered pull group until publication,
     // handoff or denial changes its scope. Lock order is cache, membership,
     // deque, wave, group. No callbacks or notifications under these locks.
@@ -461,7 +461,7 @@ impl StealPool {
         Arc::new(Self {
             metered,
             order: order.filter(|_| metered),
-            members: RwLock::default(),
+            registry: RwLock::default(),
             pulls: Mutex::default(),
             total_len: AtomicUsize::new(0),
             wake_queue,
@@ -474,17 +474,17 @@ impl StealPool {
             state: Mutex::new(DequeState {
                 deferred: None,
                 slots: VecDeque::with_capacity(4),
-                totals: Totals::default(),
+                totals: DequeTotals::default(),
             }),
             len: AtomicUsize::new(0),
             pool: Arc::clone(self),
         });
-        let mut members = self.members.write();
-        let index = members.deques.len();
+        let mut registry = self.registry.write();
+        let index = registry.deques.len();
         if index >= cap {
             return None;
         }
-        members.deques.push(Arc::clone(&deque));
+        registry.deques.push(Arc::clone(&deque));
         Some((index, deque))
     }
 
@@ -496,7 +496,7 @@ impl StealPool {
 
     fn unregister(&self, deque: &Arc<WorkerDeque>) {
         deque.clear();
-        self.members.write().remove(deque);
+        self.registry.write().remove(deque);
     }
 
     /// Total number of stealable slots across all active workers (lock-free).
@@ -548,8 +548,8 @@ impl StealPool {
         if self.total_len() == 0 {
             return false;
         }
-        let members = self.members.read();
-        let deques = &members.deques;
+        let registry = self.registry.read();
+        let deques = &registry.deques;
         for (idx, peer) in deques.iter().enumerate() {
             if !Arc::ptr_eq(peer, my_deque) && peer.has_any_ready() {
                 *victim_hint = idx;
@@ -587,7 +587,7 @@ impl StealPool {
         }
         let group = cache.as_ref().map(|_| ParkedPulls::new(wait));
         let mut armed = false;
-        for deque in self.members.read().deques.iter().filter(|d| !d.is_empty()) {
+        for deque in self.registry.read().deques.iter().filter(|d| !d.is_empty()) {
             let state = deque.state.lock();
             for slot in &state.slots {
                 if let StealableTask::PendingMorselReads { pending, .. } = slot
@@ -622,8 +622,8 @@ impl StealPool {
         if self.total_len.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let members = self.members.read();
-        let n = members.deques.len();
+        let registry = self.registry.read();
+        let n = registry.deques.len();
         if n <= 1 {
             return None;
         }
@@ -632,14 +632,14 @@ impl StealPool {
         let probes = n.min(MAX_STEAL_PROBES);
         for offset in 0..probes {
             let idx = (start + offset) % n;
-            let peer = &members.deques[idx];
+            let peer = &registry.deques[idx];
             if Arc::ptr_eq(peer, my_deque) || peer.len.load(Ordering::Relaxed) == 0 {
                 continue;
             }
             if let Some((stolen, released)) = peer.try_steal_ready() {
                 *victim_hint = (idx + 1) % n;
                 // The final removal may synchronously retire a worker.
-                drop(members);
+                drop(registry);
                 self.dec_total(1);
                 drop(released);
                 return Some(stolen);

@@ -1,6 +1,6 @@
 //! Physical read completion (`IoScheduler::complete`), Detach-on-Retain slicing, and scope cleanup.
 
-use crate::sync::Callbacks;
+use crate::sync::CallbackPanicGuard;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -88,7 +88,7 @@ impl IoScheduler {
     fn complete_retired(&self, id: PhysicalReadId, result: SharedVortexResult<PhysicalReadResult>) {
         let reservation = self.retired_reads.lock().remove(&id);
         let _ack = reservation.map(|r| r.acknowledge(self, None));
-        let _ = Callbacks::invoke(|| drop(result));
+        let _ = CallbackPanicGuard::invoke(|| drop(result));
     }
 
     // Only the current generation can have dispatchable seeds. A release
@@ -140,8 +140,8 @@ impl IoScheduler {
 
         // Keep `has_pending_io()` true across slicing + completion delivery so no concurrent
         // worker observes `in_flight_reads == 0` before its batch/inbox waiter has been woken.
-        let _callbacks = Callbacks::enter();
-        let _activity = self.activity();
+        let _callbacks = CallbackPanicGuard::enter();
+        let _formation = self.read_formation_guard();
 
         let Some(shard) = self.shard(object_id) else {
             self.complete_retired(id, result);
@@ -150,9 +150,9 @@ impl IoScheduler {
 
         let stripe = &shard.sub_shards[sub_idx];
         // Measuring a device buffer invokes host code.
-        let measured = result
-            .as_ref()
-            .map_or(Some(0), |read| Callbacks::invoke(|| read.bytes.len()));
+        let measured = result.as_ref().map_or(Some(0), |read| {
+            CallbackPanicGuard::invoke(|| read.bytes.len())
+        });
         let len = measured.unwrap_or_default();
         let device_result = result.as_ref().ok().map(|read| read.bytes.is_on_device());
         let (group, interest, conflict, invalid) = {
@@ -258,7 +258,7 @@ impl IoScheduler {
             if stripe_demand.retired {
                 drop(stripe_demand);
                 drop(retention);
-                let _ = Callbacks::invoke(|| drop((retired, result)));
+                let _ = CallbackPanicGuard::invoke(|| drop((retired, result)));
                 return 0;
             }
 
@@ -329,14 +329,14 @@ impl IoScheduler {
         drop(retention);
         drop(superseded);
         let notifications = fanout.settle(self, group.physical_read, len, result);
-        let _ = Callbacks::invoke(|| drop(retired));
+        let _ = CallbackPanicGuard::invoke(|| drop(retired));
         drop(ack);
         // A synchronous wake can immediately consume the final alias.
         // Bridge the transition with runnable interest, so no producer
         // copy survives into the consumer's wake.
         let _handoff = publication
             .as_ref()
-            .and_then(|_| self.budget()?.consumer_turn());
+            .and_then(|_| self.budget()?.input_progress_guard());
         drop(publication);
         notifications.notify(Some(self));
         len
@@ -418,7 +418,7 @@ impl IoScheduler {
             }
             return self.delivery_slice(buffer, 0..host.len(), alignment, false);
         }
-        Callbacks::invoke(|| {
+        CallbackPanicGuard::invoke(|| {
             if buffer.is_aligned_to(alignment) {
                 Ok(buffer.clone())
             } else {
@@ -526,7 +526,7 @@ impl IoScheduler {
             if range.len() == parent_len {
                 return Ok(parent.clone());
             }
-            return Callbacks::invoke(|| parent.slice(range))
+            return CallbackPanicGuard::invoke(|| parent.slice(range))
                 .ok_or_else(|| Arc::new(vortex_err!("device slice failed")));
         }
         if matches!(usage, SliceUse::Shared) {

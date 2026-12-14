@@ -19,9 +19,9 @@ use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
-    LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection,
-    ZoneSource, lit,
+    AggRequest, AggregateFnVTableExt, FieldId, FieldMask, FieldMaskOps, FieldTable,
+    LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
+    ZoneBounds, ZoneSelection, ZoneSource, lit,
 };
 
 #[derive(Debug)]
@@ -57,7 +57,12 @@ impl LeafNode for Column {
         assert!(self.min.is_none(), "covered column requested for I/O");
     }
 
-    fn decode(&self, rows: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        rows: &RowSet,
+        _: &ReadBuffers,
+        _: &mut LeafDecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         assert!(self.min.is_none(), "covered column decoded");
         self.decoded
             .lock()
@@ -81,7 +86,7 @@ impl ZoneSource for Column {
         &'a self,
         requests: &'a [AggRequest],
         zones: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
             self.batches.fetch_add(1, Ordering::Relaxed);

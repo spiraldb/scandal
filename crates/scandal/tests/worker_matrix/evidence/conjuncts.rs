@@ -17,7 +17,7 @@ use scandal::operator::scan::{
 };
 use scandal::plan::{
     BoundExpression, EvidenceCost, FieldId, FieldMask, FieldMaskOps, FieldTable, IndexEvidence,
-    IoCx, Plan, RowSet, SecondaryIndex, and, col, gt, lit, not_eq, root,
+    NodeIo, Plan, RowSet, SecondaryIndex, and, col, gt, lit, not_eq, root,
 };
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
@@ -57,7 +57,7 @@ impl SecondaryIndex for TwoIndexes {
         &'a self,
         predicate: &'a BoundExpression,
         rows: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         let positive = predicate == &self.positive;
         let target = if positive {

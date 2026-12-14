@@ -3,11 +3,13 @@
 
 use std::sync::{Arc, Weak};
 
-use crate::sync::Callbacks;
+use crate::sync::CallbackPanicGuard;
 use bytes::Bytes;
 use vortex_buffer::{Alignment, ByteBuffer};
 
-use super::{CachedPermit, HostMemoryAccountant, Pool, SegmentBudgetInner, SegmentPermit};
+use super::{
+    ActiveBytesPermit, HostMemoryAccountant, Pool, ResidentBytesPermit, SegmentBudgetInner,
+};
 
 pub(super) struct HostPool {
     pub(super) pool: Pool,
@@ -44,20 +46,20 @@ impl Drop for HostPool {
 
 // Drop the actual allocation before its charge, including on a foreign
 // thread long after the originating execution has gone away.
-struct Backing {
+struct HostBufferOwner {
     bytes: ByteBuffer,
-    credit: Option<Credit>,
+    credit: Option<BackingBytesPermit>,
 }
 
-struct Credit {
+struct BackingBytesPermit {
     host: Arc<HostPool>,
     budget: Weak<SegmentBudgetInner>,
     bytes: usize,
 }
 
-impl Drop for Credit {
+impl Drop for BackingBytesPermit {
     fn drop(&mut self) {
-        let _callbacks = Callbacks::enter();
+        let _callbacks = CallbackPanicGuard::enter();
         self.host.release(self.bytes, true);
         if let Some(inner) = self.budget.upgrade() {
             let _ = inner.queue.notify_all();
@@ -65,23 +67,23 @@ impl Drop for Credit {
     }
 }
 
-impl Drop for Backing {
+impl Drop for HostBufferOwner {
     fn drop(&mut self) {
         // A foreign owner can re-enter admission from its destructor.
         // Keep this refund visible until both allocation and credit go.
-        let _callbacks = Callbacks::enter();
+        let _callbacks = CallbackPanicGuard::enter();
         let budget = self.credit.as_ref().and_then(|c| c.budget.upgrade());
         let _turn = budget.map(|inner| {
             inner.host.pool.begin_turn();
-            super::ConsumerTurn(inner)
+            super::InputProgressGuard(inner)
         });
         let _credit = self.credit.take();
         let bytes = std::mem::take(&mut self.bytes);
-        let _ = Callbacks::invoke(|| drop(bytes));
+        let _ = CallbackPanicGuard::invoke(|| drop(bytes));
     }
 }
 
-impl AsRef<[u8]> for Backing {
+impl AsRef<[u8]> for HostBufferOwner {
     fn as_ref(&self) -> &[u8] {
         self.bytes.as_slice()
     }
@@ -92,7 +94,7 @@ impl AsRef<[u8]> for Backing {
 pub(crate) fn guard_host(bytes: ByteBuffer) -> ByteBuffer {
     let alignment = bytes.alignment();
     ByteBuffer::from_bytes_aligned(
-        Bytes::from_owner(Backing {
+        Bytes::from_owner(HostBufferOwner {
             bytes,
             credit: None,
         }),
@@ -100,13 +102,13 @@ pub(crate) fn guard_host(bytes: ByteBuffer) -> ByteBuffer {
     )
 }
 
-impl Backing {
+impl HostBufferOwner {
     fn attach(bytes: ByteBuffer, inner: &Arc<SegmentBudgetInner>, charge: usize) -> ByteBuffer {
         debug_assert!(!bytes.is_empty() && bytes.len() <= charge);
         let alignment = bytes.alignment();
         let owner = Self {
             bytes,
-            credit: Some(Credit {
+            credit: Some(BackingBytesPermit {
                 host: Arc::clone(&inner.host),
                 budget: Arc::downgrade(inner),
                 bytes: charge,
@@ -119,13 +121,13 @@ impl Backing {
 /// Hold one alias until fan-out has settled all failures. A synchronous
 /// consumer can drop every other alias before completion returns.
 #[must_use]
-pub(crate) struct Publication {
+pub(crate) struct PublicationGuard {
     pin: Option<ByteBuffer>,
     inner: Arc<SegmentBudgetInner>,
     bytes: usize,
 }
 
-impl Drop for Publication {
+impl Drop for PublicationGuard {
     fn drop(&mut self) {
         self.inner.host.pool.publish(self.bytes);
         drop(self.pin.take());
@@ -156,12 +158,12 @@ pub(crate) fn import_host(
     )
 }
 
-impl SegmentPermit {
-    pub(crate) fn publish(mut self, bytes: ByteBuffer) -> (ByteBuffer, Publication) {
+impl ActiveBytesPermit {
+    pub(crate) fn publish(mut self, bytes: ByteBuffer) -> (ByteBuffer, PublicationGuard) {
         debug_assert!(self.placement.is_host());
         let charge = std::mem::take(&mut self.bytes);
-        let buffer = Backing::attach(bytes, &self.inner, charge);
-        let publication = Publication {
+        let buffer = HostBufferOwner::attach(bytes, &self.inner, charge);
+        let publication = PublicationGuard {
             pin: Some(buffer.clone()),
             inner: Arc::clone(&self.inner),
             bytes: charge,
@@ -170,7 +172,7 @@ impl SegmentPermit {
     }
 }
 
-impl CachedPermit {
+impl ResidentBytesPermit {
     /// Attach a grant to an independently owned cache payload. Import
     /// shared, oversized or foreign views into the reserved allocation.
     /// The grant counts payload bytes. Vortex alignment padding is separate.
@@ -188,6 +190,6 @@ impl CachedPermit {
 
     pub(crate) fn attach(mut self, bytes: ByteBuffer) -> ByteBuffer {
         debug_assert!(self.placement.is_host());
-        Backing::attach(bytes, &self.inner, std::mem::take(&mut self.bytes))
+        HostBufferOwner::attach(bytes, &self.inner, std::mem::take(&mut self.bytes))
     }
 }

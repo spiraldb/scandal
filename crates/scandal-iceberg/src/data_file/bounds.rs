@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::format::ZoneAnswers;
 use scandal::plan::{
-    AggRequest, FieldId, FieldMaskOps, IoCx, MetadataRequest, ValueBound, ZoneBounds, ZoneSource,
+    AggRequest, FieldId, FieldMaskOps, MetadataRequest, NodeIo, ValueBound, ZoneBounds, ZoneSource,
 };
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -32,7 +32,7 @@ pub(super) struct ManifestBounds {
 
 impl ManifestBounds {
     /// Whether any of `conjuncts` proves that no row of the file matches.
-    pub(super) fn prunes(&self, conjuncts: &[CompiledConjunct], io: &mut IoCx<'_>) -> bool {
+    pub(super) fn prunes(&self, conjuncts: &[CompiledConjunct], io: &mut NodeIo<'_>) -> bool {
         if self.columns.is_empty() || self.row_count == 0 {
             return false;
         }
@@ -123,7 +123,7 @@ impl ZoneSource for ManifestBounds {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         let stats = self
             .column_index(input)

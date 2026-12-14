@@ -37,9 +37,9 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
 use scandal::plan::{
-    BoundExpression, ColMask, EvalCx, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldTable,
-    IoCx, LazyLayout, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity,
-    and_collect, col, gt, lit, not_eq,
+    BoundExpression, ColMask, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldTable, LazyLayout,
+    LazyNode, LeafDecodeContext, LeafNode, NestedNode, NodeIo, Plan, ReadBuffers, RowSet,
+    SeekGranularity, and_collect, col, gt, lit, not_eq,
 };
 use scandal::split::WindowedPlan;
 
@@ -118,7 +118,7 @@ impl LeafNode for CountingLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decode_calls.fetch_add(1, Ordering::Relaxed);
         self.decoded_rows
@@ -152,7 +152,7 @@ impl NestedNode for FilterableNestedNode {
         &'a self,
         rows: &'a RowSet,
         _masks: &'a [FieldMask],
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         self.execute_calls.fetch_add(1, Ordering::Relaxed);
         let out: Vec<i32> = row_indices(rows)
@@ -167,7 +167,7 @@ impl NestedNode for FilterableNestedNode {
         &'a self,
         rows: &'a RowSet,
         _predicate: &'a BoundExpression,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
         self.eval_filter_calls.fetch_add(1, Ordering::Relaxed);
         let threshold = self.threshold?;
@@ -298,7 +298,7 @@ impl NestedNode for AsyncIoNestedNode {
         &'a self,
         rows: &'a RowSet,
         _masks: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         let len = usize::try_from(rows.len()).unwrap();
         let target = ReadTarget::new(
@@ -407,7 +407,7 @@ impl LeafNode for PackedGroupLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decode_calls.fetch_add(1, Ordering::Relaxed);
         let a: Vec<i32> = row_indices(rows)
@@ -639,7 +639,7 @@ impl LazyNode for AsyncLazyFile {
     fn expand<'a>(
         &'a self,
         _request: &'a scandal::format::ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let target = ReadTarget::new(
             self.object,

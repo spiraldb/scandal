@@ -18,12 +18,12 @@ thread_local! {
 /// A synchronous, thread-bound operation. Neither this guard nor a borrow
 /// of its state crosses an await. No lock is held over a client callback.
 #[must_use]
-pub(crate) struct Callbacks {
+pub(crate) struct CallbackPanicGuard {
     outer: bool,
     _local: PhantomData<Rc<()>>,
 }
 
-impl Callbacks {
+impl CallbackPanicGuard {
     pub(crate) fn enter() -> Self {
         Self {
             outer: !ACTIVE.replace(true),
@@ -46,7 +46,7 @@ impl Callbacks {
     }
 }
 
-impl Drop for Callbacks {
+impl Drop for CallbackPanicGuard {
     fn drop(&mut self) {
         if self.outer {
             ACTIVE.set(false);

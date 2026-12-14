@@ -17,7 +17,9 @@ use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, Obj
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
+use scandal::plan::{
+    ColMask, CompareOperator, FieldId, LazyNode, NodeIo, Plan, bound, col, dynamic,
+};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -262,7 +264,7 @@ fn open_file(
     let object = scheduler.register(spec.clone());
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let loader = ParquetMetadataLoader::new(object, len).with_tail_prefetch(0);
     let (metadata, _, _) = run_sans_io(&scheduler, bytes, loader.load_footer(&mut io))?;
     assert!(metadata.page_index().is_none());
@@ -291,7 +293,7 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
     assert_eq!(metadata.num_row_groups(), 2);
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let filter = bound::eq(bound::col("id", file.dtype().clone()), bound::lit(PROBE));
     let program = ScanProgram::compile(
         file.dtype(),

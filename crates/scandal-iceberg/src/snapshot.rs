@@ -19,7 +19,7 @@ use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::format::ExpansionRequest;
 use scandal::io::ObjectIdentity;
 use scandal::plan::{
-    DeleteSource, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan, RowSet, ZoneBounds, ZoneSource,
+    DeleteSource, FieldMaskOps, LazyLayout, LazyNode, NodeIo, Plan, RowSet, ZoneBounds, ZoneSource,
 };
 
 /// Iceberg manifest content kind.
@@ -88,7 +88,7 @@ impl DeleteSource for ValidatedDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         let data_row_count = self.data_row_count;
         Box::pin(async move {
@@ -149,7 +149,7 @@ impl DeleteSource for ChainedDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         if let Some(pre) = &self.preloaded_union {
             let out = surviving.intersect(pre);
@@ -162,7 +162,7 @@ impl DeleteSource for ChainedDeleteSource {
             for src in &self.sources {
                 let scope = parent.child();
                 let mut sess = scope.session();
-                let mut sub_io = IoCx::new(&scope, &mut sess);
+                let mut sub_io = NodeIo::new(&scope, &mut sess);
                 let del = src.fetch_deleted(&surv, &mut sub_io).await?;
                 combined = combined.union(&del);
             }
@@ -209,7 +209,7 @@ impl ZoneSource for DataFileKeyEvidence {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let Some(fp) = FieldMaskOps::pure_field_path(input) else {
             return Box::pin(async { Ok(None) });
@@ -261,7 +261,7 @@ impl IcebergSnapshotNode {
         &self,
         entry: &DataFileEntry,
         filters: &[scandal::compile::CompiledConjunct],
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> bool {
         if filters.is_empty() || (entry.min_key.is_none() && entry.max_key.is_none()) {
             return false;
@@ -318,7 +318,7 @@ impl IcebergSnapshotNode {
     async fn expand_inner(
         &self,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Arc<Plan>> {
         // Phase 1: Inspect DELETES / EqualityDeletes manifests first (`R7`).
         if self.manifests.contains(&ManifestContent::EqualityDeletes) {
@@ -420,7 +420,7 @@ impl LazyNode for IcebergSnapshotNode {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(self.expand_inner(request, io))
     }

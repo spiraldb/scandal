@@ -63,8 +63,8 @@ use scandal::io::{
 };
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
-    AggRequest, ColMask, CompareOperator, FieldId, FloatOrder, IoCx, NumericalAggregateOpts, Plan,
-    ScalarCompareMode, bound,
+    AggRequest, ColMask, CompareOperator, FieldId, FloatOrder, NodeIo, NumericalAggregateOpts,
+    Plan, ScalarCompareMode, bound,
 };
 
 use crate::{
@@ -479,8 +479,8 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         let mut open_gets = 0usize;
         let plan = {
             let mut open_fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
-                builder.open_sans_io(None, &mut io_cx).await
+                let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
+                builder.open_sans_io(None, &mut node_io).await
             });
             loop {
                 let poll_res = poll_fn(|cx| match open_fut.as_mut().poll(cx) {
@@ -546,7 +546,7 @@ fn reserved_footer_reads_release_each_extent_before_the_next_one() -> VortexResu
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let session_id = sess.id();
-            let mut io = IoCx::new(&scope, &mut sess);
+            let mut io = NodeIo::new(&scope, &mut sess);
             let mut open = Box::pin(crate::open_footer_sans_io(
                 id,
                 Some(len),
@@ -609,9 +609,9 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         let mut open_sess = open_scope.session();
         let plan = {
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
+                let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
                 builder
-                    .open_sans_io(Some(file_bytes.len() as u64), &mut io_cx)
+                    .open_sans_io(Some(file_bytes.len() as u64), &mut node_io)
                     .await
             });
             loop {
@@ -685,12 +685,12 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         )?);
         let pruned_plan = {
             let mut fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
+                let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
                 builder
                     .open_pruned_sans_io(
                         Some(file_bytes.len() as u64),
                         program_flt.conjuncts(),
-                        &mut io_cx,
+                        &mut node_io,
                     )
                     .await
             });
@@ -777,7 +777,7 @@ fn uniform_prebuilt_zone_pruner_tracks_per_column_satisfiable_cols() -> VortexRe
         ));
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
-        let mut io_cx = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = NodeIo::new(&scope, &mut io_sess);
 
         // Filter: `k >= 8192 AND v < 50`:
         // - `k >= 8192` falsifies zone 0 (`[0..8192)`) and SATISFIES zones 1 & 2 -> `FieldId(0)` IS satisfiable!
@@ -808,7 +808,7 @@ fn uniform_prebuilt_zone_pruner_tracks_per_column_satisfiable_cols() -> VortexRe
                 Some(&z_cache),
                 obj_id,
                 &session,
-                &mut io_cx,
+                &mut node_io,
             )
             .await?;
             assert_eq!(surviving, vec![8_192..24_576]);

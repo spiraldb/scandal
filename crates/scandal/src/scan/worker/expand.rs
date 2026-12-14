@@ -1,6 +1,6 @@
 //! All subtrees, including selections, use the same wrapper traversal.
 //! A pending operation keeps its discovery guard until publication or retirement.
-use super::evidence::{Acquisition, Sources, SubtreeEvidence};
+use super::evidence::{EvidencePoll, Sources, SubtreeEvidence};
 use super::*;
 use crate::scan::planner::expansion::EvidenceUse;
 
@@ -195,7 +195,7 @@ impl ScanWorker {
                         generations,
                     };
                     match acquisition {
-                        Acquisition::Ready(progress) => {
+                        EvidencePoll::Ready(progress) => {
                             if !self.apply_subtree_evidence(&mut subtree, &evidence, progress)? {
                                 return Ok(());
                             }
@@ -204,7 +204,7 @@ impl ScanWorker {
                                 return Ok(());
                             }
                         }
-                        Acquisition::Pending { task, bytes } => {
+                        EvidencePoll::Pending { task, bytes } => {
                             self.poll_pending_evidence_slot(
                                 PendingEvidence::Subtree {
                                     subtree,

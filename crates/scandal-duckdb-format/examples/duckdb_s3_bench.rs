@@ -22,7 +22,7 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, FieldPath, FloatOrder,
-    IoCx, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
+    NodeIo, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
 };
 use scandal_duckdb_format::{
     DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
@@ -257,9 +257,11 @@ async fn drive_open_on_pump(
 ) -> VortexResult<DuckDbDatabase> {
     let scope = scheduler.scope();
     let mut sess = scope.session();
-    let mut io_cx = IoCx::new(&scope, &mut sess);
+    let mut node_io = NodeIo::new(&scope, &mut sess);
     let mut fut = Box::pin(DuckDbDatabase::open_with_options(
-        object_id, options, &mut io_cx,
+        object_id,
+        options,
+        &mut node_io,
     ));
     poll_fn(|cx| match fut.as_mut().poll(cx) {
         Poll::Ready(res) => Poll::Ready(res),

@@ -59,7 +59,7 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
-    ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
+    ColMask, FieldId, FieldTable, LeafDecodeContext, LeafNode, NodeIo, Plan, ReadBuffers, RowSet,
 };
 
 // ============================================================================
@@ -340,7 +340,7 @@ impl LeafNode for PlacedI64Leaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let target = self.target();
         let Some(handle) = bufs.get_placed(&target, self.placement) else {
@@ -800,7 +800,7 @@ mod tests {
         b.add_fetch(a);
         b.add_fetch_placed(a, MemoryPlacement::Device(device));
         b.add_fetch(a);
-        let mut cx = IoCx::new(&scope, &mut session);
+        let mut cx = NodeIo::new(&scope, &mut session);
         let mut batch = cx.submit_batch(b, FetchPriority::Normal);
         let drive = |count| {
             let reads = io.issue_reads(None, count);

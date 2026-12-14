@@ -9,7 +9,7 @@ use scandal::format::LayoutHints;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
-    AggregateFnVTableExt, ColMask, FieldId, IoCx, LazyNode, MetadataRequest,
+    AggregateFnVTableExt, ColMask, FieldId, LazyNode, MetadataRequest, NodeIo,
     NumericalAggregateOpts, Plan, PreloadedDeletes, RowSequence, RowSet, ValueBound, bound,
 };
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -63,7 +63,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let (file, _, _) = run_sans_io(
         &scheduler,
         &bytes,

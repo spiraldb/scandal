@@ -109,7 +109,7 @@ impl<V> ResidentEntry<V> {
     }
 }
 
-struct S3FifoInner<K, V> {
+struct S3FifoShardState<K, V> {
     data_cap_bytes: usize,
     small_target_bytes: usize,
     pinned_cap_bytes: usize,
@@ -134,7 +134,7 @@ struct S3FifoInner<K, V> {
     main_evictions: u64,
 }
 
-impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
+impl<K: Clone + Eq + Hash, V: Clone> S3FifoShardState<K, V> {
     fn new(data_cap_bytes: usize, pinned_cap_bytes: usize, max_ghost_entries: usize) -> Self {
         // S3-FIFO canonical split: 10% Small probationary FIFO, 90% Main protected FIFO.
         let small_target_bytes = (data_cap_bytes / 10).max(1);
@@ -467,7 +467,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoInner<K, V> {
 
 #[repr(align(64))]
 struct S3FifoShard<K, V> {
-    inner: RwLock<S3FifoInner<K, V>>,
+    state: RwLock<S3FifoShardState<K, V>>,
 }
 
 /// Thread-safe sharded `S3-FIFO` cache with a protected pinned metadata/dictionary tier.
@@ -489,7 +489,10 @@ impl<K, V> Drop for S3FifoCache<K, V> {
     fn drop(&mut self) {
         // The weak pressure index can no longer see these entries.
         // Protect the entire drain, including inline refund callbacks.
-        let _refunds = self.budget.as_ref().and_then(SegmentBudget::consumer_turn);
+        let _refunds = self
+            .budget
+            .as_ref()
+            .and_then(SegmentBudget::input_progress_guard);
         drop(std::mem::take(&mut self.shards));
     }
 }
@@ -559,7 +562,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         let per_shard_ghost = (max_ghost_entries / shards_pow2).max(64);
         let shards = (0..shards_pow2)
             .map(|index| S3FifoShard {
-                inner: RwLock::new(S3FifoInner::new(
+                state: RwLock::new(S3FifoShardState::new(
                     share(data_cap_bytes, index),
                     share(pinned_cap_bytes, index),
                     per_shard_ghost,
@@ -588,20 +591,20 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     /// Looks up a resident entry in its owning shard.
     #[must_use]
     pub fn get(&self, key: &K) -> Option<V> {
-        self.shards[self.shard_idx(key)].inner.read().get(key)
+        self.shards[self.shard_idx(key)].state.read().get(key)
     }
 
     /// Non-mutating membership check that does not alter `hits`, `misses`, or frequency counters.
     #[must_use]
     pub fn contains(&self, key: &K) -> bool {
-        self.shards[self.shard_idx(key)].inner.read().contains(key)
+        self.shards[self.shard_idx(key)].state.read().contains(key)
     }
 
     /// Looks up `key`, incrementing `hits` and `freq` on hit without incrementing `misses` on miss.
     #[must_use]
     pub fn get_if_present(&self, key: &K) -> Option<V> {
         self.shards[self.shard_idx(key)]
-            .inner
+            .state
             .read()
             .get_if_present(key)
     }
@@ -611,9 +614,12 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         if self.is_disabled() {
             return false;
         }
-        let _refunds = self.budget.as_ref().and_then(SegmentBudget::consumer_turn);
+        let _refunds = self
+            .budget
+            .as_ref()
+            .and_then(SegmentBudget::input_progress_guard);
         let mut retired = Retired::new();
-        let inserted = self.shards[self.shard_idx(&key)].inner.write().insert(
+        let inserted = self.shards[self.shard_idx(&key)].state.write().insert(
             key,
             value,
             weight_bytes,
@@ -637,7 +643,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         }
         let mut consumed = Vec::new();
         if self.shard_mask == 0 {
-            let guard = self.shards[0].inner.read();
+            let guard = self.shards[0].state.read();
             for (k, meta) in items {
                 if let Some(v) = guard.get(&k) {
                     hits_out.push((k, v));
@@ -658,7 +664,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             if bucket.is_empty() {
                 continue;
             }
-            let guard = self.shards[s].inner.read();
+            let guard = self.shards[s].state.read();
             for (k, meta) in bucket {
                 if let Some(v) = guard.get(&k) {
                     hits_out.push((k, v));
@@ -692,9 +698,12 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     }
 
     fn insert_in_shard(&self, index: usize, items: Vec<(K, V, usize, CacheTier)>) {
-        let _refunds = self.budget.as_ref().and_then(SegmentBudget::consumer_turn);
+        let _refunds = self
+            .budget
+            .as_ref()
+            .and_then(SegmentBudget::input_progress_guard);
         let mut retired = Retired::new();
-        let mut guard = self.shards[index].inner.write();
+        let mut guard = self.shards[index].state.write();
         for (key, value, weight, tier) in items {
             guard.insert(key, value, weight, tier, &mut retired);
         }
@@ -708,10 +717,13 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     /// Clears all resident and ghost entries across all shards, returning total removed index weight.
     pub fn clear_reclaimed(&self) -> usize {
         let mut total = 0usize;
-        let _refunds = self.budget.as_ref().and_then(SegmentBudget::consumer_turn);
+        let _refunds = self
+            .budget
+            .as_ref()
+            .and_then(SegmentBudget::input_progress_guard);
         let mut retired = Retired::new();
         for s in &self.shards {
-            total = total.saturating_add(s.inner.write().clear(&mut retired));
+            total = total.saturating_add(s.state.write().clear(&mut retired));
         }
 
         total
@@ -722,7 +734,10 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
         if target_bytes == 0 {
             return 0;
         }
-        let _refunds = self.budget.as_ref().and_then(SegmentBudget::consumer_turn);
+        let _refunds = self
+            .budget
+            .as_ref()
+            .and_then(SegmentBudget::input_progress_guard);
         let mut retired = Retired::new();
         let mut remaining = target_bytes;
         let mut reclaimed = 0usize;
@@ -730,7 +745,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
             if remaining == 0 {
                 break;
             }
-            let freed = s.inner.write().evict_up_to(remaining, &mut retired);
+            let freed = s.state.write().evict_up_to(remaining, &mut retired);
             reclaimed = reclaimed.saturating_add(freed);
             remaining = remaining.saturating_sub(freed);
         }
@@ -743,7 +758,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     pub fn resident_bytes(&self) -> usize {
         let mut total = 0usize;
         for s in &self.shards {
-            total = total.saturating_add(s.inner.read().resident_bytes());
+            total = total.saturating_add(s.state.read().resident_bytes());
         }
         total
     }
@@ -753,7 +768,7 @@ impl<K: Clone + Eq + Hash, V: Clone> S3FifoCache<K, V> {
     pub fn stats(&self) -> S3FifoStats {
         let mut out = S3FifoStats::default();
         for s in &self.shards {
-            let st = s.inner.read().stats();
+            let st = s.state.read().stats();
             out.hits += st.hits;
             out.misses += st.misses;
             out.ghost_hits += st.ghost_hits;
@@ -790,7 +805,7 @@ where
     }
 
     /// Reserve the backing for an item before materializing it.
-    pub fn reserve_item(&self, bytes: usize) -> Option<super::CachedPermit> {
+    pub fn reserve_item(&self, bytes: usize) -> Option<super::ResidentBytesPermit> {
         self.budget.as_ref()?.try_reserve_cached_external(bytes)
     }
 }
@@ -827,7 +842,7 @@ mod tests {
     impl Drop for Released {
         fn drop(&mut self) {
             let cache = self.cache.upgrade().expect("live index");
-            assert!(cache.shards[0].inner.try_write().is_some());
+            assert!(cache.shards[0].state.try_write().is_some());
             self.drops.fetch_add(1, Ordering::Relaxed);
         }
     }

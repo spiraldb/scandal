@@ -1,6 +1,6 @@
 //! Explicit state-machine enums for list reading.
 
-use crate::budget::SegmentPermit;
+use crate::budget::ActiveBytesPermit;
 use crate::plan::RowSet;
 
 /// Execution phase of `ListPack` (`Plan::Nested`), ensuring offsets permit is dropped before `NeedElements`.
@@ -9,7 +9,7 @@ pub enum ListReadState {
     /// Need to read parent list offsets for `parent_rows`, holding `offsets_permit`.
     NeedOffsets {
         parent_rows: RowSet,
-        offsets_permit: Option<SegmentPermit>,
+        offsets_permit: Option<ActiveBytesPermit>,
     },
     /// Offsets decoded and permit dropped; need to read element range `elem_rows`.
     NeedElements {

@@ -46,7 +46,7 @@ use scandal::operator::probe::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, RowSequence};
+use scandal::plan::{ColMask, FieldId, LazyNode, NodeIo, Plan, RowSequence};
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::open::{full_request, open_full, open_planned};
 use scandal_parquet::{ParquetFile, ParquetFormat, ParquetSession, ParquetStatsExtractor};
@@ -427,12 +427,12 @@ async fn open_vortex_probe_plan(
     let spec = registered_spec(scheduler, obj_id)?;
     let format = VortexFormat::new(session.clone());
     let fut = async {
-        let mut io_cx = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = NodeIo::new(&scope, &mut io_sess);
         let hints = LayoutHints {
             target_morsel_rows: Some(BLOCK_ROWS),
             ..LayoutHints::default()
         };
-        let (_, plan) = open_full(&format, &spec, hints, &mut io_cx).await?;
+        let (_, plan) = open_full(&format, &spec, hints, &mut node_io).await?;
         Ok(plan)
     };
     drive_io_future(fut, scheduler, driver).await
@@ -457,7 +457,7 @@ async fn open_parquet_probe_plan(
     let spec = registered_spec(scheduler, obj_id)?;
     let format = ParquetFormat::new(session.clone());
     let fut = async {
-        let mut io_cx = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = NodeIo::new(&scope, &mut io_sess);
         let (_, plan) = open_planned(
             &format,
             &spec,
@@ -473,7 +473,7 @@ async fn open_parquet_probe_plan(
                     ),
                 )
             },
-            &mut io_cx,
+            &mut node_io,
         )
         .await?;
         Ok(plan)
@@ -725,12 +725,12 @@ async fn bench_full_scan_single_pass(
         let spec = registered_spec(&scheduler, obj_id)?;
         let format = VortexFormat::new(session.clone());
         let fut = async {
-            let mut io_cx = IoCx::new(&keep_scope, &mut io_sess);
+            let mut node_io = NodeIo::new(&keep_scope, &mut io_sess);
             let hints = LayoutHints {
                 target_morsel_rows: if is_cloud { None } else { Some(16_384) },
                 ..LayoutHints::default()
             };
-            let (_, plan) = open_full(&format, &spec, hints, &mut io_cx).await?;
+            let (_, plan) = open_full(&format, &spec, hints, &mut node_io).await?;
             Ok(plan)
         };
         drive_io_future(fut, &scheduler, driver.as_ref()).await?
@@ -739,12 +739,12 @@ async fn bench_full_scan_single_pass(
         let spec = registered_spec(&scheduler, obj_id)?;
         let format = ParquetFormat::new(session.clone());
         let fut = async {
-            let mut io_cx = IoCx::new(&keep_scope, &mut io_sess);
+            let mut node_io = NodeIo::new(&keep_scope, &mut io_sess);
             let (_, plan) = open_planned(
                 &format,
                 &spec,
                 |dtype| ScanRequest::project_columns(dtype, None, proj_mask.clone()),
-                &mut io_cx,
+                &mut node_io,
             )
             .await?;
             Ok(plan)
@@ -1174,15 +1174,15 @@ async fn bench_sorted_probe_mode(
             let spec = registered_spec(&scheduler, obj_id)?;
             let (footer, plan) = drive_io_future(
                 async {
-                    let mut io_cx = IoCx::new(&scope, &mut io_sess);
-                    let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
+                    let mut node_io = NodeIo::new(&scope, &mut io_sess);
+                    let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
                     let request = full_request(node.dtype())?
                         .with_hints(LayoutHints {
                             target_morsel_rows: Some(BLOCK_ROWS),
                             ..LayoutHints::default()
                         })
                         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-                    let plan = node.expand(&request, &mut io_cx).await?;
+                    let plan = node.expand(&request, &mut node_io).await?;
                     Ok((node.footer().clone(), plan))
                 },
                 &scheduler,
@@ -1196,7 +1196,7 @@ async fn bench_sorted_probe_mode(
                 FieldId(0),
                 obj_id,
                 session,
-                &mut IoCx::new(&scope, &mut z_sess),
+                &mut NodeIo::new(&scope, &mut z_sess),
             )? {
                 let handle = loop {
                     match pending_zone_read.batch.poll() {
@@ -1221,8 +1221,8 @@ async fn bench_sorted_probe_mode(
             let spec = registered_spec(&scheduler, obj_id)?;
             drive_io_future(
                 async {
-                    let mut io_cx = IoCx::new(&scope, &mut io_sess);
-                    let file = ParquetFile::open(&spec, session.clone(), &mut io_cx).await?;
+                    let mut node_io = NodeIo::new(&scope, &mut io_sess);
+                    let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
                     let spans =
                         ParquetStatsExtractor::extract_sorted_probe_spans_for_row_groups::<i64>(
                             file.metadata(),
@@ -1244,7 +1244,7 @@ async fn bench_sorted_probe_mode(
                                 ..LayoutRequirements::default()
                             })
                             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-                    let plan = file.expand(&expansion, &mut io_cx).await?;
+                    let plan = file.expand(&expansion, &mut node_io).await?;
                     Ok((plan, spans))
                 },
                 &scheduler,

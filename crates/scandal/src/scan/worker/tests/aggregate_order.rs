@@ -27,7 +27,7 @@ impl ZoneSource for LaterFact {
         &'a self,
         request: &'a AggRequest,
         zones: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let partial = match self {
             Self::Selectors if request.func.is::<First>() => {
@@ -525,7 +525,7 @@ impl LazyNode for Manifest {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.0.clone())).boxed()
     }

@@ -46,7 +46,7 @@ use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::operator::probe::KeySpanRequest;
 use scandal::plan::{
     AggRequest, ColMask, DynamicExprUpdates, EvidenceCost, FieldId, FieldMaskOps, IndexEvidence,
-    IoCx, MetadataRequest, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource,
+    MetadataRequest, NodeIo, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 use super::bloom::ParquetBloomStore;
@@ -1424,7 +1424,7 @@ impl ParquetZoneSource {
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = sched.scope();
         let mut io_sess = scope.session();
-        let mut io_cx = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = NodeIo::new(&scope, &mut io_sess);
         let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
         let bounds = self.bounds_ref();
         let nzones = bounds.len();
@@ -1437,7 +1437,7 @@ impl ParquetZoneSource {
                 proof,
                 self,
                 bounds,
-                &mut io_cx,
+                &mut node_io,
                 &mut exec_ctx,
             ) else {
                 continue;
@@ -1520,7 +1520,7 @@ impl ZoneSource for ParquetRowGroupEvidence {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let Some(path) = FieldMaskOps::pure_field_path(input) else {
             return Box::pin(async { Ok(None) });
@@ -1557,7 +1557,7 @@ impl SecondaryIndex for ParquetZoneSource {
         &'a self,
         conjunct: &'a BoundExpression,
         _row_range: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
             if !self
@@ -1608,7 +1608,7 @@ impl ZoneSource for ParquetZoneSource {
         &'a self,
         proof: &'a BoundExpression,
         bounds: &'a ZoneBounds,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
         ctx: &'a mut ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
         if DynamicExprUpdates::new(proof).is_some() {
@@ -1679,7 +1679,7 @@ impl ZoneSource for ParquetZoneSource {
         &'a self,
         req: &'a AggRequest,
         zones: &'a ZoneSelection,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             let n = zones.selected_count();
@@ -1818,7 +1818,7 @@ impl ZoneSource for ParquetColumnZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let data = match self.parent.get_or_extract_column(self.col) {
             Ok(d) => d,
@@ -1863,7 +1863,7 @@ mod tests {
     use vortex_error::{VortexResult, vortex_err};
 
     use scandal::io::{IoLimits, IoScheduler, ObjectId};
-    use scandal::plan::{AggRequest, FieldId, IoCx, ZoneSelection, ZoneSource};
+    use scandal::plan::{AggRequest, FieldId, NodeIo, ZoneSelection, ZoneSource};
 
     use super::{MAX_PROJECTED_CELLS, ParquetZoneSource};
     use crate::metadata::pq_err;
@@ -1899,7 +1899,7 @@ mod tests {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = scheduler.scope();
         let mut io_session = scope.session();
-        let mut io = IoCx::new(&scope, &mut io_session);
+        let mut io = NodeIo::new(&scope, &mut io_session);
         for cuts in [3, MAX_PROJECTED_CELLS] {
             // Skip alternating rows on page one and retain all of page two.
             let mut windows: Vec<_> = (0..8192_u64)

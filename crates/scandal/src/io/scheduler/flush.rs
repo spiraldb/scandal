@@ -1,7 +1,7 @@
 //! Swap-buffer `IoSession` flush, `DemandEntryState::Held` & `gap_slabs` zero-I/O hits, and seed promotion.
 
 use crate::io::read_batch::unclaimed::Extent;
-use crate::sync::Callbacks;
+use crate::sync::CallbackPanicGuard;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -42,7 +42,7 @@ impl IoScheduler {
 
         // A release can refund host credit before the first new request.
         // Finish both halves of the swap before propagating a client panic.
-        let _callbacks = Callbacks::enter();
+        let _callbacks = CallbackPanicGuard::enter();
         mem::swap(&mut session.submits, &mut session.flushing);
         mem::swap(&mut session.releases, &mut session.releasing);
 
@@ -194,7 +194,7 @@ impl IoScheduler {
                         let subscriber = |sink| FetchSubscriber {
                             priority: seed_priority,
                             extent,
-                            live: super::LiveFetch::acquire(&self.pending_fetches),
+                            live: super::PendingFetchGuard::acquire(&self.pending_fetches),
                             alignment: req_align,
                             session_id,
                             scope_id,
@@ -304,7 +304,7 @@ impl IoScheduler {
                                 DemandEntryState::Wanted { seed_key } => {
                                     if is_fetch {
                                         // A driver can be parked on an idle worker
-                                        // even though this exact ticket is queued.
+                                        // even though this exact seed key is queued.
                                         dispatch_changed |= seed_priority
                                             .is_some_and(|priority| priority.is_required());
                                         entry

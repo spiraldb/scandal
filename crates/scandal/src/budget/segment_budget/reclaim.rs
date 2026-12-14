@@ -2,7 +2,7 @@
 //! references, and the backing grant alone proves what can be refunded.
 use super::{Denied, ReservationPolicy, SegmentBudget};
 use crate::io::MemoryPlacement;
-use crate::sync::Callbacks;
+use crate::sync::CallbackPanicGuard;
 use std::sync::{Arc, Weak};
 
 pub(crate) trait Reclaimable: Send + Sync + 'static {
@@ -50,7 +50,8 @@ impl SegmentBudget {
             let mut target = bytes;
             while remaining != 0 {
                 let removed =
-                    Callbacks::invoke(|| cache.evict(self, target.min(remaining))).unwrap_or(0);
+                    CallbackPanicGuard::invoke(|| cache.evict(self, target.min(remaining)))
+                        .unwrap_or(0);
                 // Even an empty index may have raced a concurrent retirement.
                 result = acquire();
                 if matches!(result, Ok(true)) {

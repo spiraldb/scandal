@@ -25,7 +25,7 @@ use super::worker::ScanWorker;
 mod builder;
 mod options;
 mod participation;
-pub use participation::ScanParticipant;
+pub use participation::ScanLease;
 pub(super) use participation::WorkerRegistration;
 mod plan;
 mod segments;
@@ -36,7 +36,7 @@ pub use builder::ScanBuilder;
 pub use options::{EvidencePolicy, ScanOptions};
 pub use plan::PreparedScan;
 use plan::ScanTraversal;
-pub(super) use shared_scan::{DeferredTurn, SharedScan};
+pub(super) use shared_scan::{DeferredInputProgressGuard, SharedScan};
 
 mod priority;
 pub(super) use priority::SubtreeRank;

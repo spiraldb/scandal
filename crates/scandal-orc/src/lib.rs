@@ -35,7 +35,7 @@ mod tests {
         ReadBatchBuilder,
     };
     use scandal::plan::{
-        AggRequest, CompareOperator, FieldId, FloatOrder, IoCx, ScalarCompareMode, ZoneBounds,
+        AggRequest, CompareOperator, FieldId, FloatOrder, NodeIo, ScalarCompareMode, ZoneBounds,
         ZoneSelection, ZoneSource, bound,
     };
 
@@ -111,7 +111,7 @@ mod tests {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         let zones = ZoneSelection::from_iter([false, true, false, true]);
         let counts = source
             .eval_aggregate(&AggRequest::row_count(), &zones, &mut io)
@@ -172,7 +172,7 @@ mod tests {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut io_sess = scope.session();
-        let mut io_cx = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = NodeIo::new(&scope, &mut io_sess);
         let table = DType::struct_(
             [("other", DType::Primitive(PType::F64, Nullability::Nullable))],
             Nullability::NonNullable,
@@ -180,7 +180,7 @@ mod tests {
         let unrelated = AggRequest::top_field(&table, FieldId(0), NullCount.bind(EmptyOptions))?;
         let selected = ZoneSelection::from_iter([false, true]);
         let answer = zs
-            .eval_aggregate(&unrelated, &selected, &mut io_cx)
+            .eval_aggregate(&unrelated, &selected, &mut node_io)
             .now_or_never()
             .ok_or_else(|| vortex_err!("resident statistics"))??;
         assert_eq!(answer, [None]);
@@ -189,7 +189,7 @@ mod tests {
             &falsify,
             &zs,
             &zs.zone_bounds(),
-            &mut io_cx,
+            &mut node_io,
             &mut exec_ctx,
         )
         .ok_or_else(|| vortex_err!("expected ready proof"))??;
@@ -260,13 +260,13 @@ mod tests {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut io_sess = scope.session();
-        let mut io_cx = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = NodeIo::new(&scope, &mut io_sess);
         let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mask = EvidenceEvaluator::eval_proof_now(
             &falsify,
             &zs,
             &zs.zone_bounds(),
-            &mut io_cx,
+            &mut node_io,
             &mut exec_ctx,
         )
         .ok_or_else(|| vortex_err!("expected ready proof"))??;

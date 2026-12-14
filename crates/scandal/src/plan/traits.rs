@@ -553,14 +553,14 @@ impl From<FieldPathSet> for ColMask {
 
 /// Plan-facing I/O context passed to async plug-in methods.
 #[derive(Debug)]
-pub struct IoCx<'a> {
+pub struct NodeIo<'a> {
     scope: &'a IoScope,
     session: &'a mut IoSession,
     pub(super) task_inputs: Option<&'a Arc<TaskInputs>>,
     late_mat_gate: crate::kernel::LateMatCostGate,
 }
 
-impl<'a> IoCx<'a> {
+impl<'a> NodeIo<'a> {
     /// Borrow the issuing scope and its session for a format operation.
     #[must_use]
     pub fn new(scope: &'a IoScope, session: &'a mut IoSession) -> Self {
@@ -1062,13 +1062,13 @@ impl ReadBuffers {
 
 /// Plan-facing evaluation context passed to `LeafNode::decode`.
 #[derive(Debug)]
-pub struct EvalCx<'a> {
+pub struct LeafDecodeContext<'a> {
     canonical_slots: &'a CanonicalSlots,
     col_cache: &'a mut ColumnCache,
 }
 
-impl<'a> EvalCx<'a> {
-    /// Creates a new `EvalCx` with shared `CanonicalSlots` and morsel-local `ColumnCache`.
+impl<'a> LeafDecodeContext<'a> {
+    /// Creates a new `LeafDecodeContext` with shared `CanonicalSlots` and morsel-local `ColumnCache`.
     #[must_use]
     pub fn new(canonical_slots: &'a CanonicalSlots, col_cache: &'a mut ColumnCache) -> Self {
         Self {
@@ -2006,7 +2006,7 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut EvalCx<'_>,
+        cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef>;
     /// Optional compressed/sorted key probe returning surviving row ordinals within this leaf.
     fn probe_sorted(
@@ -2055,7 +2055,7 @@ pub trait FileDiscovery: Send + Sync + fmt::Debug {
     fn open<'a>(
         &'a self,
         keep: Option<&'a dyn crate::format::FileMetadataSink>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
 }
 
@@ -2222,7 +2222,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>>;
 
     /// Locates the independently expandable pieces containing physical `rows` without I/O.
@@ -2246,7 +2246,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn expand_parts<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
         Box::pin(crate::format::expand_whole(self, request, io))
     }
@@ -2369,7 +2369,7 @@ pub trait PreparedIndex: Send + Sync + fmt::Debug + 'static {
     fn eval<'a>(
         &'a self,
         row_range: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>>;
 }
 
@@ -2431,7 +2431,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         Box::pin(async move {
             let Some(facts) = self.resident_zone_facts(Some(input))? else {
@@ -2457,7 +2457,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     fn bind_zone_stats<'a>(
         &'a self,
         requests: &'a [ZoneStatRequest<'a>],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         Box::pin(async move {
             let mut out = Vec::with_capacity(requests.len());
@@ -2488,7 +2488,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         &'a self,
         _proof: &'a BoundExpression,
         _bounds: &'a ZoneBounds,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
         _ctx: &'a mut vortex_array::ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<vortex_mask::Mask>>>> {
         None
@@ -2502,7 +2502,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             let Some(facts) = self.resident_zone_facts(req.input.as_ref())? else {
@@ -2523,7 +2523,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         &'a self,
         reqs: &'a [AggRequest],
         live_zones: &'a ZoneSelection,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
             let mut out = Vec::with_capacity(reqs.len());
@@ -2565,7 +2565,7 @@ pub trait SecondaryIndex: Send + Sync + fmt::Debug + 'static {
         &'a self,
         _conjunct: &'a BoundExpression,
         _row_range: Range<u64>,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async { Ok(IndexEvidence::Unknown) })
     }
@@ -2662,7 +2662,7 @@ pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
         &'a self,
         rows: &'a RowSet,
         masks: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>>;
 
     /// Optional early payload filtering hook for nested formats.
@@ -2677,7 +2677,7 @@ pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
         &'a self,
         _rows: &'a RowSet,
         _predicate: &'a BoundExpression,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
         None
     }
@@ -2703,7 +2703,7 @@ pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>>;
     /// Optional 32-byte digest identifying this stored visibility mask for KV cache keys.
     ///

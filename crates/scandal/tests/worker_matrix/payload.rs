@@ -12,7 +12,8 @@ use scandal::kernel::LateMaterializationMode::{self, AlwaysFuseSingleRtt, Always
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerStep};
 use scandal::plan::{
-    EvalCx, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, col, gt, lit,
+    FieldMask, FieldMaskOps, FieldTable, LeafDecodeContext, LeafNode, Plan, ReadBuffers, RowSet,
+    col, gt, lit,
 };
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -47,7 +48,7 @@ impl LeafNode for CountedPage {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut EvalCx<'_>,
+        cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.1.fetch_add(1, Ordering::Relaxed);
         self.0.decode(rows, bufs, cx)

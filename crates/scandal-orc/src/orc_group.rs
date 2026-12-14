@@ -7,7 +7,7 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use scandal::plan::{FieldMask, IoCx, NestedNode, RowSet};
+use scandal::plan::{FieldMask, NestedNode, NodeIo, RowSet};
 
 use super::block_cache::OrcBlockCache;
 use super::stats::ORC_ROW_INDEX_STRIDE;
@@ -57,7 +57,7 @@ impl NestedNode for OrcGroup {
         &self,
         _rows: &RowSet,
         _masks: &[FieldMask],
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
         Box::pin(async move {
             vortex_error::vortex_bail!("OrcGroup::execute requires wired ORC stream decoder")

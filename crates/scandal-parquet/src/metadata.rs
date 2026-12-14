@@ -30,7 +30,7 @@ use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
 use scandal::format::ExpansionRequest;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
-use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan};
+use scandal::plan::{ColMask, FieldId, FieldMaskOps, LazyLayout, LazyNode, NodeIo, Plan};
 
 use super::ParquetFile;
 use super::page_index::{PageIndexLeaves, PageIndexScan};
@@ -597,12 +597,12 @@ impl ParquetRangeSlicer {
         Ok(Bytes::from(assembled))
     }
 
-    /// Drives an async batch fetch of `ranges` through `IoScheduler` (`IoCx` sans-IO coroutine).
+    /// Drives an async batch fetch of `ranges` through `IoScheduler` (`NodeIo` sans-IO coroutine).
     pub async fn fetch_ranges(
         object_id: ObjectId,
         ranges: &[Range<u64>],
         priority: FetchPriority,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Vec<Bytes>> {
         let targets = Self::build_targets(object_id, ranges)?;
         if targets.is_empty() {
@@ -658,7 +658,7 @@ impl ParquetMetadataLoader {
     /// When the scheduler doesn't know the length, one suffix read of
     /// [`Self::DEFAULT_TAIL_PREFETCH`] bytes resolves it, and those bytes become the footer tail,
     /// so the footer still costs a single round trip.
-    pub async fn resolve(object_id: ObjectId, io: &mut IoCx<'_>) -> VortexResult<Self> {
+    pub async fn resolve(object_id: ObjectId, io: &mut NodeIo<'_>) -> VortexResult<Self> {
         if let Some(len) = io.scheduler().object_len(object_id) {
             return Ok(Self::new(object_id, len));
         }
@@ -705,14 +705,14 @@ impl ParquetMetadataLoader {
     }
 
     /// Phase 1: Loads `ParquetMetaData` with `PageIndexPolicy::Skip` (zero page-index I/O).
-    pub async fn load_footer(&self, io: &mut IoCx<'_>) -> VortexResult<Arc<ParquetMetaData>> {
+    pub async fn load_footer(&self, io: &mut NodeIo<'_>) -> VortexResult<Arc<ParquetMetaData>> {
         let (meta, _tail) = self.load_footer_with_tail(io).await?;
         Ok(meta)
     }
 
     pub(crate) async fn load_footer_with_tail(
         &self,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, Option<(Range<u64>, Bytes)>)> {
         let mut decoder = ParquetMetaDataPushDecoder::try_new(self.file_len)
             .map_err(pq_err)?
@@ -768,7 +768,7 @@ impl ParquetMetadataLoader {
         surviving_row_groups: &[usize],
         filter_leaves: &[usize],
         offset_leaves: &[usize],
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
         self.load_page_indexes_with_tail(
             metadata,
@@ -788,7 +788,7 @@ impl ParquetMetadataLoader {
         filter_leaves: &[usize],
         offset_leaves: &[usize],
         cached_tail: Option<&(Range<u64>, Bytes)>,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
         if surviving_row_groups.is_empty() || (filter_leaves.is_empty() && offset_leaves.is_empty())
         {
@@ -860,7 +860,7 @@ impl ParquetMetadataLoader {
         cols: &ColMask,
         conjuncts: &[CompiledConjunct],
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         self.load_pruned_with_options(cols, conjuncts, true, session, io)
             .await
@@ -874,7 +874,7 @@ impl ParquetMetadataLoader {
         conjuncts: &[CompiledConjunct],
         load_offset_index: bool,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         self.load_pruned_with_extra_cols(cols, conjuncts, &[], load_offset_index, session, io)
             .await
@@ -889,7 +889,7 @@ impl ParquetMetadataLoader {
         extra_indexed_cols: &[FieldId],
         load_offset_index: bool,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         let (base_meta, cached_tail) = self.load_footer_with_tail(io).await?;
         self.load_pruned_from_footer(
@@ -917,7 +917,7 @@ impl ParquetMetadataLoader {
         extra_indexed_cols: &[FieldId],
         load_offset_index: bool,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         let schema_map =
             ParquetSchemaMap::for_scan(&base_meta, cols, conjuncts, extra_indexed_cols, session)?;
@@ -1093,12 +1093,12 @@ impl LazyNode for ParquetLazyFileNode {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let scope = io.child_scope();
             let mut session = scope.session();
-            let mut io = IoCx::new(&scope, &mut session);
+            let mut io = NodeIo::new(&scope, &mut session);
             let resolved;
             let loader = match &self.loader {
                 Some(loader) => loader,

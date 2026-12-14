@@ -668,7 +668,7 @@ impl Splitter {
                                 Arc::clone(lazy),
                                 bound,
                                 scheduler,
-                                |node, q, io_cx| node.expand(q, io_cx),
+                                |node, q, node_io| node.expand(q, node_io),
                             );
                             next.push(FrontierSlot::ExpandingLazy { seg, task });
                         }
@@ -887,8 +887,8 @@ impl Splitter {
             return;
         };
         let surviving = seg.live_rows();
-        let task = NodeTask::new(del_src, surviving, scheduler, |ds, surv, io_cx| {
-            ds.fetch_deleted(surv, io_cx)
+        let task = NodeTask::new(del_src, surviving, scheduler, |ds, surv, node_io| {
+            ds.fetch_deleted(surv, node_io)
         });
         next.push(FrontierSlot::FetchingDeletes { seg, data, task });
     }

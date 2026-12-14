@@ -37,8 +37,8 @@ use scandal::io::{
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
-    ColMask, CompareOperator, EvalCx, FieldId, FieldMask, FieldPath, FloatOrder, IoCx, LeafNode,
-    NestedNode, ReadBuffers, RowSet, ScalarCompareMode, bound,
+    ColMask, CompareOperator, FieldId, FieldMask, FieldPath, FloatOrder, LeafDecodeContext,
+    LeafNode, NestedNode, NodeIo, ReadBuffers, RowSet, ScalarCompareMode, bound,
 };
 
 use crate::metadata::pq_err;
@@ -134,7 +134,7 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
         Some(file_len),
     ));
 
-    // 1. Verify `S4`: Decode all 50 struct sub-leaves sequentially across one `EvalCx` (`ColumnCache`),
+    // 1. Verify `S4`: Decode all 50 struct sub-leaves sequentially across one `LeafDecodeContext` (`ColumnCache`),
     //    confirming Dremel offsets/sizes decode ONCE (`misses == 1`) and hit cache 49 times (`hits == 49`)!
     let nested_dtype = session
         .arrow()
@@ -155,7 +155,7 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
 
     let canonical_slots = CanonicalSlots::new();
     let mut col_cache = ColumnCache::new();
-    let mut eval_cx = EvalCx::new(&canonical_slots, &mut col_cache);
+    let mut decode_ctx = LeafDecodeContext::new(&canonical_slots, &mut col_cache);
     let sel_rows = RowSet::from_ranges([10..25, 140..155]);
 
     let mut sub_decoded = Vec::with_capacity(50);
@@ -173,7 +173,7 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
             }
         }
         let bufs = ReadBuffers::from_entries(entries);
-        let arr = sub_leaf.decode(&sel_rows, &bufs, &mut eval_cx)?;
+        let arr = sub_leaf.decode(&sel_rows, &bufs, &mut decode_ctx)?;
         assert_eq!(arr.len(), 30);
         sub_decoded.push((format!("f_{sub_idx}"), arr));
     }
@@ -191,16 +191,16 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
     let reassembled = ShreddedPack::reassemble_shared_list_struct(sub_decoded)?;
     assert_eq!(reassembled.len(), 30);
 
-    // Also test `NestedNode::execute` projecting ONLY K=2 of 50 sub-fields via `IoCx`!
+    // Also test `NestedNode::execute` projecting ONLY K=2 of 50 sub-fields via `NodeIo`!
     let scope = scheduler.scope();
     let mut io_sess = scope.session();
-    let mut io_cx = IoCx::new(&scope, &mut io_sess);
+    let mut node_io = NodeIo::new(&scope, &mut io_sess);
     let sub_masks = ColMask::from_indices(vec![FieldId(0), FieldId(49)])
         .to_field_masks(NestedNode::dtype(&pack_50));
     let (proj_arr, _, bytes_2_of_50) = run_sans_io(
         &scheduler,
         &file_bytes,
-        pack_50.execute(&sel_rows, &sub_masks, &mut io_cx),
+        pack_50.execute(&sel_rows, &sub_masks, &mut node_io),
     )?;
     assert_eq!(proj_arr.len(), 30);
     assert!(
@@ -451,7 +451,7 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
         Some(filter),
         ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
     )?);
-    let mut io_cx = IoCx::new(&scope, &mut io_sess);
+    let mut node_io = NodeIo::new(&scope, &mut io_sess);
     let (plan, _, _) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -461,7 +461,7 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
                 file_len,
                 &program.masks().total_cols,
                 program.conjuncts(),
-                &mut io_cx,
+                &mut node_io,
             ),
     )?;
 

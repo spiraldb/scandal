@@ -16,7 +16,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{Stream, TryStreamExt, stream};
 use parking_lot::Mutex;
 use scandal::host::HostScanTelemetry;
-use scandal::operator::scan::{Scan, ScanParticipant, ScanResourceSnapshot};
+use scandal::operator::scan::{Scan, ScanLease, ScanResourceSnapshot};
 use scandal_tokio::{IoPumpMetrics, ScanArrayStream};
 use vortex_array::{ExecutionCtx, dtype::DType};
 
@@ -96,13 +96,13 @@ impl Metrics {
 
 pub(crate) struct SharedScanState {
     // Keep the run resumable across poll gaps and release interests before routes.
-    participant: ScanParticipant,
+    resume_lease: ScanLease,
     pub(crate) io: TableIo,
 }
 
 impl SharedScanState {
     pub(crate) fn scan(&self) -> &Arc<Scan> {
-        self.participant.scan()
+        self.resume_lease.scan()
     }
 
     pub(crate) fn arrays(&self, dtype: DType) -> ScanArrayStream {
@@ -111,7 +111,7 @@ impl SharedScanState {
 
     pub(crate) fn new(scan: Arc<Scan>, io: TableIo) -> Self {
         Self {
-            participant: scan.participate(),
+            resume_lease: scan.acquire_lease(),
             io,
         }
     }

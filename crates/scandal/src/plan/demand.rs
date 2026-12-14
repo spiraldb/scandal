@@ -1148,7 +1148,7 @@ mod tests {
             &self,
             _rows: &crate::plan::RowSet,
             _bufs: &crate::plan::ReadBuffers,
-            _cx: &mut crate::plan::EvalCx<'_>,
+            _cx: &mut crate::plan::LeafDecodeContext<'_>,
         ) -> VortexResult<vortex_array::ArrayRef> {
             vortex_error::vortex_bail!("stub")
         }

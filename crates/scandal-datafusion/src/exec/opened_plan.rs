@@ -9,7 +9,7 @@ use crate::provider::{drive_with_pump, vortex_to_df_err};
 #[cfg(test)]
 use scandal::format::ExpansionRequest;
 #[cfg(test)]
-use scandal::plan::{IoCx, Plan};
+use scandal::plan::{NodeIo, Plan};
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ impl OpenedPlan {
     pub(crate) async fn expanded_parts(&self) -> DFResult<Vec<Arc<Plan>>> {
         let scope = self.io.scope();
         let mut session = scope.session();
-        let mut cx = IoCx::new(&scope, &mut session);
+        let mut cx = NodeIo::new(&scope, &mut session);
         drive_with_pump(
             self.root.expand_file_plans(&self.request, &mut cx, 1),
             &self.io.pump,

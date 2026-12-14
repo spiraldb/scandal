@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::budget::segment_budget::{Publication, guard_host, import_host};
-use crate::budget::{CachedPermit, SegmentPermit};
+use crate::budget::segment_budget::{PublicationGuard, guard_host, import_host};
+use crate::budget::{ActiveBytesPermit, ResidentBytesPermit};
 use crate::io::object::{ObjectId, ObjectIdentity};
 use crate::io::types::PhysicalReadResult;
 use crate::sync::WaitQueue;
@@ -106,36 +106,36 @@ impl ReadSlots {
 /// The optional memory grant is acquired before the scheduler counters. A
 /// failed admission returns it to the caller for rollback outside demand locks.
 #[must_use]
-pub(super) struct ReadCharge {
+pub(super) struct TransferCharge {
     pub(super) bytes: usize,
-    pub(super) permit: Option<SegmentPermit>,
+    pub(super) permit: Option<ActiveBytesPermit>,
 }
 
 /// Owned by exactly one live group or retired read. No reference back to the
 /// scheduler, shard, session, or consumers is required.
 #[must_use]
-pub(super) struct ReadReservation {
+pub(super) struct PhysicalReadReservation {
     slots: Arc<ReadSlots>,
-    charge: ReadCharge,
+    charge: TransferCharge,
 }
 
 /// Once removed from the in-flight table the reservation is owned by
 /// the acknowledgement, including while destructors and wakes can unwind.
-pub(super) struct Acknowledging<'a> {
+pub(super) struct ReadReleaseGuard<'a> {
     device_wake: Option<WaitQueue>,
     scheduler: &'a IoScheduler,
     live: Option<&'a Arc<ObjectShard>>,
     slots: Arc<ReadSlots>,
-    charge: ReadCharge,
+    charge: TransferCharge,
 }
 
-impl ReadReservation {
+impl PhysicalReadReservation {
     pub(super) fn acknowledge<'a>(
         self,
         scheduler: &'a IoScheduler,
         live: Option<&'a Arc<ObjectShard>>,
-    ) -> Acknowledging<'a> {
-        Acknowledging {
+    ) -> ReadReleaseGuard<'a> {
+        ReadReleaseGuard {
             device_wake: None,
             scheduler,
             live,
@@ -145,10 +145,10 @@ impl ReadReservation {
     }
 }
 
-impl Acknowledging<'_> {
+impl ReadReleaseGuard<'_> {
     /// A device cache keeps the original transfer grant. The queue
     /// notification is delayed until acknowledgement leaves the lock.
-    pub(super) fn retain_device(&mut self, slot: &mut Option<CachedPermit>) -> bool {
+    pub(super) fn retain_device(&mut self, slot: &mut Option<ResidentBytesPermit>) -> bool {
         let Some(transfer) = self.charge.permit.as_mut() else {
             return self.scheduler.budget().is_none();
         };
@@ -165,7 +165,7 @@ impl Acknowledging<'_> {
         read: &mut PhysicalReadResult,
         alignment: Alignment,
         retired: &mut Option<PhysicalReadResult>,
-    ) -> Option<Publication> {
+    ) -> Option<PublicationGuard> {
         let bytes = read.bytes.as_host_opt()?;
         if let Some(permit) = self.charge.permit.take_if(|_| !bytes.is_empty()) {
             let raw =
@@ -185,7 +185,7 @@ impl Acknowledging<'_> {
     }
 }
 
-impl Drop for Acknowledging<'_> {
+impl Drop for ReadReleaseGuard<'_> {
     fn drop(&mut self) {
         self.scheduler
             .in_flight_bytes
@@ -208,12 +208,12 @@ impl Drop for Acknowledging<'_> {
 /// guard until the larger operation stops, including on cancellation.
 /// The original acknowledgement continues to own the slot and base bytes.
 #[must_use]
-pub struct ReadExpansion<'a> {
+pub struct ExtraReadBytesPermit<'a> {
     scheduler: &'a IoScheduler,
     extra: usize,
 }
 
-impl Drop for ReadExpansion<'_> {
+impl Drop for ExtraReadBytesPermit<'_> {
     fn drop(&mut self) {
         let old = self
             .scheduler
@@ -229,11 +229,11 @@ impl IoScheduler {
     /// Admit an optional increase in transfer size. The caller separately
     /// owns storage for the larger response. Expansion cannot borrow
     /// past the window or consume another concurrency slot.
-    pub fn try_expand_read(&self, extra: usize) -> Option<ReadExpansion<'_>> {
+    pub fn try_expand_read(&self, extra: usize) -> Option<ExtraReadBytesPermit<'_>> {
         if extra == 0 || !self.reserve_window(extra, false) {
             return None;
         }
-        Some(ReadExpansion {
+        Some(ExtraReadBytesPermit {
             scheduler: self,
             extra,
         })
@@ -262,9 +262,9 @@ impl IoScheduler {
     pub(super) fn try_admit_read(
         &self,
         shard: &ObjectShard,
-        charge: ReadCharge,
+        charge: TransferCharge,
         can_borrow_bytes: bool,
-    ) -> Result<ReadReservation, ReadCharge> {
+    ) -> Result<PhysicalReadReservation, TransferCharge> {
         let bytes = charge.bytes;
         let reads = &self.in_flight_reads.0;
         let previous = if self.limits.concurrency == usize::MAX {
@@ -286,7 +286,7 @@ impl IoScheduler {
         }
 
         if shard.slots.acquire(shard) {
-            return Ok(ReadReservation {
+            return Ok(PhysicalReadReservation {
                 slots: Arc::clone(&shard.slots),
                 charge,
             });

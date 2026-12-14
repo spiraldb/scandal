@@ -30,8 +30,8 @@ mod tests {
     use scandal::operator::scan::ScanRequest;
     use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
     use scandal::plan::{
-        DeleteSource, EvalCx, FieldId, IoCx, LazyLayout, LazyNode, LeafNode, Plan, ReadBuffers,
-        RowSet, bound,
+        DeleteSource, FieldId, LazyLayout, LazyNode, LeafDecodeContext, LeafNode, NodeIo, Plan,
+        ReadBuffers, RowSet, bound,
     };
 
     use super::{
@@ -67,7 +67,7 @@ mod tests {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
 
         // Sparse 0.1%: 1 delete in 1000 rows
         let sparse_calls = Arc::new(AtomicUsize::new(0));
@@ -92,7 +92,7 @@ mod tests {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
 
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let dummy_plan =
@@ -158,7 +158,7 @@ mod tests {
                 &self,
                 rows: &RowSet,
                 _bufs: &ReadBuffers,
-                _cx: &mut EvalCx<'_>,
+                _cx: &mut LeafDecodeContext<'_>,
             ) -> VortexResult<ArrayRef> {
                 let mut out = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
                 for r in rows.to_runs_vec() {
@@ -223,7 +223,7 @@ mod tests {
             fn expand<'a>(
                 &'a self,
                 request: &'a scandal::format::ExpansionRequest,
-                _io: &'a mut IoCx<'_>,
+                _io: &'a mut NodeIo<'_>,
             ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
                 assert_eq!(request.requirements().finest_zones, [FieldId(0)]);
                 assert_eq!(request.hints().expected_workers, 7);
@@ -254,7 +254,7 @@ mod tests {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
 
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let filter = bound::gt(bound::root(dtype.clone()), bound::lit(50_i64));
@@ -480,7 +480,7 @@ mod tests {
                 &self,
                 _rows: &RowSet,
                 _bufs: &ReadBuffers,
-                _cx: &mut EvalCx<'_>,
+                _cx: &mut LeafDecodeContext<'_>,
             ) -> VortexResult<ArrayRef> {
                 vortex_bail!("unused in metadata test")
             }
@@ -499,7 +499,7 @@ mod tests {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = NodeIo::new(&scope, &mut session);
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let base_leaf = Arc::new(Plan::Leaf(Arc::new(IdentLeaf {
             rows: 100,

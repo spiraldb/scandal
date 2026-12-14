@@ -22,9 +22,9 @@ use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, SubtreeRanking, WorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, BoundExpression, EvalCx, EvidenceCost, IndexEvidence, IoCx,
-    LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, SecondaryIndex, ZoneBounds,
-    ZoneSelection, ZoneSource, lit, lt, root,
+    AggRequest, AggregateFnVTableExt, BoundExpression, EvidenceCost, IndexEvidence,
+    LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
+    SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource, lit, lt, root,
 };
 use scandal::split::ResolvedDeleteSource;
 
@@ -45,7 +45,12 @@ impl LeafNode for Values {
 
     fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
 
-    fn decode(&self, rows: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        rows: &RowSet,
+        _: &ReadBuffers,
+        _: &mut LeafDecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         let mask = rows
             .slice_to_mask(0..self.row_count())
             .ok_or_else(|| vortex_err!("empty decode"))?;
@@ -70,7 +75,7 @@ impl ZoneSource for LessThanTen {
         &'a self,
         req: &'a AggRequest,
         zones: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             assert!(req.func.is::<SumV2>());
@@ -177,7 +182,7 @@ impl ZoneSource for LaterFirst {
         &'a self,
         request: &'a AggRequest,
         selected: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         assert!(request.func.is::<First>());
         Box::pin(async move {
@@ -234,7 +239,7 @@ impl ZoneSource for LaterSums {
         &'a self,
         req: &'a AggRequest,
         selected: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             if req.func.is::<Min>() || req.func.is::<Max>() {
@@ -312,7 +317,7 @@ impl SecondaryIndex for LessThanTen {
         &'a self,
         _: &'a BoundExpression,
         span: Range<u64>,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
             let hits = RowSet::from_ranges([0..4, 7..8, 10..12]);

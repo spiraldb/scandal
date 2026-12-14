@@ -223,7 +223,7 @@ impl IoScheduler {
     /// those parked on object slots. Orphaned transfers own their own ack.
     #[must_use]
     pub fn needs_driver(&self) -> bool {
-        // A drain publishes its Activity before removing a seed, and
+        // A drain publishes its ReadFormationGuard before removing a seed, and
         // republishes any restored seed before retirement. Sample under
         // the schedule lock to include both sides of that handoff.
         let schedule = self.ready_stripes.schedule.lock();

@@ -16,7 +16,7 @@ use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, SortKeyColumn, SortOrd
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::test_rows::TestRow;
 use crate::plan::{
-    ColMask, DeleteSource, FieldId, IoCx, PartitionRowIndex, PartitionSource, Plan, RowSet,
+    ColMask, DeleteSource, FieldId, NodeIo, PartitionRowIndex, PartitionSource, Plan, RowSet,
 };
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
@@ -72,7 +72,7 @@ impl DeleteSource for DeleteAll {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         async move { Ok(surviving.clone()) }.boxed()
     }

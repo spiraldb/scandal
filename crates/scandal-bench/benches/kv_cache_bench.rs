@@ -35,7 +35,7 @@ use scandal::host::HostIoDriver;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    AggRequest, BoundExpression, Emit, IoCx, NumericalAggregateOpts, col, lit, lt,
+    AggRequest, BoundExpression, Emit, NodeIo, NumericalAggregateOpts, col, lit, lt,
 };
 use scandal::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal_bench::ThrottledObjectStore;
@@ -207,8 +207,8 @@ fn open_file_plan(
     driver.register_file(obj_id, path)?;
     let scope = sched.scope();
     let mut io_session = scope.session();
-    let mut io_cx = IoCx::new(&scope, &mut io_session);
-    let mut fut = format.open(&spec, &mut io_cx);
+    let mut node_io = NodeIo::new(&scope, &mut io_session);
+    let mut fut = format.open(&spec, &mut node_io);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let node = loop {
         match fut.as_mut().poll(&mut cx) {

@@ -21,7 +21,7 @@ use scandal::format::ZoneAnswers;
 use scandal::io::{ByteRead, FetchPriority, IoScheduler, ObjectId, ReadBatch, ReadTarget};
 use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
 use scandal::operator::probe::{KeySpanRequest, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
-use scandal::plan::{ColMask, FieldId, IoCx, MetadataRequest};
+use scandal::plan::{ColMask, FieldId, MetadataRequest, NodeIo};
 
 /// Resolved Vortex `ZonedLayout` statistics segment descriptor (`slot(1)`) without an active `ReadBatch`,
 /// scoped to `[base_row .. base_row + row_count)`.
@@ -150,7 +150,7 @@ impl VortexKeySpans {
         key_col: FieldId,
         object_id: ObjectId,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Option<PendingVortexZoneRead>> {
         let Some(spec) = Self::resolve_spec(footer, key_col, object_id, session)? else {
             return Ok(None);

@@ -2,7 +2,7 @@ use super::IoScheduler;
 use super::demand::{DeferredCacheDrops, FetchSubscriber, ResponsesByBatch, ResponsesBySession};
 use crate::io::session::{CompletionSink, SessionId};
 use crate::io::types::IoResponse;
-use crate::sync::Callbacks;
+use crate::sync::CallbackPanicGuard;
 use crate::sync::WaitQueue;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -124,7 +124,7 @@ impl PendingNotifications {
     }
 
     pub(in crate::io) fn finish(mut self, scheduler: Option<&IoScheduler>) {
-        let _callbacks = Callbacks::enter();
+        let _callbacks = CallbackPanicGuard::enter();
         self.drain(scheduler);
         self.notify(scheduler);
     }

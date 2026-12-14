@@ -22,7 +22,7 @@ use scandal::operator::scan::{AccumulatorSet, Scan, WorkerProgress};
 use scandal::sync::Waiter;
 use vortex_array::ExecutionCtx;
 
-use scandal::host::{HostIoDriver, ReadAck};
+use scandal::host::{HostIoDriver, ReadCompletion};
 
 const MAX_PUMP_DRAIN_BATCH: usize = 64;
 /// `PhysicalRead`s dequeued per `IoScheduler::take_reads` call on the inline path, amortising
@@ -167,12 +167,12 @@ struct ActiveBgWorker {
 /// Installed before spawning so even cancellation before the first poll clears
 /// the registration. A host runtime may shut down while other scans still use
 /// the scheduler from another runtime.
-struct GenerationGuard {
+struct PumpGenerationGuard {
     pump: Weak<SharedIoPump>,
     stop: Arc<AtomicBool>,
 }
 
-impl Drop for GenerationGuard {
+impl Drop for PumpGenerationGuard {
     fn drop(&mut self) {
         let Some(pump) = self.pump.upgrade() else {
             return;
@@ -282,12 +282,12 @@ impl SharedIoPump {
     }
 
     /// Serialize new transport activity with the generation's idle check.
-    pub(crate) fn acquire_activity(self: &Arc<Self>) -> PumpActivity {
+    pub(crate) fn acquire_activity(self: &Arc<Self>) -> PumpActivityGuard {
         let _guard = self.bg.lock();
         self.telemetry
             .active_partitions
             .fetch_add(1, Ordering::AcqRel);
-        PumpActivity(Arc::clone(self))
+        PumpActivityGuard(Arc::clone(self))
     }
 
     /// Drives one `ScanWorker` over `scan` (`Emit::Aggregate`) to completion on this shared pump,
@@ -298,13 +298,13 @@ impl SharedIoPump {
         self: &Arc<Self>,
         scan: Arc<Scan>,
     ) -> impl Future<Output = VortexResult<AccumulatorSet>> + Send + 'static {
-        let participant = scan.participate();
+        let resume_lease = scan.acquire_lease();
         let pump = Arc::clone(self);
         async move {
             let _activity = pump.acquire_activity();
-            let result = pump.drive_partial(participant.scan()).await;
+            let result = pump.drive_partial(resume_lease.scan()).await;
             if result.is_err() {
-                participant.scan().cancel();
+                resume_lease.scan().cancel();
             }
             result
         }
@@ -475,7 +475,7 @@ impl SharedIoPump {
         // A shutting-down runtime can drop the future synchronously in spawn.
         // Publish the generation first and never spawn under the lifecycle lock.
         let task = handle.spawn(run_pump_loop(
-            GenerationGuard {
+            PumpGenerationGuard {
                 pump: Arc::downgrade(self),
                 stop: Arc::clone(&stop),
             },
@@ -582,12 +582,12 @@ fn fallback_runtime() -> VortexResult<&'static tokio::runtime::Runtime> {
 // Drop order matters on abort. Finish the host operation before allowing
 // the last task to retire this pump generation.
 struct PumpRead {
-    ack: ReadAck,
+    ack: ReadCompletion,
     task: PumpTask,
 }
 
 impl PumpRead {
-    fn new(ack: ReadAck, telemetry: &Arc<SharedPumpTelemetry>) -> Self {
+    fn new(ack: ReadCompletion, telemetry: &Arc<SharedPumpTelemetry>) -> Self {
         telemetry.physical_gets.fetch_add(1, Ordering::Relaxed);
         let active = telemetry.tasks.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = telemetry
@@ -668,13 +668,13 @@ impl Drop for AbortOnDrop {
 }
 
 async fn run_pump_loop(
-    generation: GenerationGuard,
+    generation: PumpGenerationGuard,
     sched: Arc<IoScheduler>,
     driver: Arc<dyn HostIoDriver>,
     telem: Arc<SharedPumpTelemetry>,
     notify: Arc<Notify>,
 ) {
-    let GenerationGuard { pump, stop } = &generation;
+    let PumpGenerationGuard { pump, stop } = &generation;
     let mut spawned = AbortOnDrop(Vec::new());
     let mut orphan_epoch = 0;
     let mut next_prune = MAX_PUMP_DRAIN_BATCH;
@@ -787,9 +787,9 @@ async fn run_pump_loop(
 
 /// Holds the transport alive independently of any one scan.
 #[derive(Debug)]
-pub(crate) struct PumpActivity(Arc<SharedIoPump>);
+pub(crate) struct PumpActivityGuard(Arc<SharedIoPump>);
 
-impl Drop for PumpActivity {
+impl Drop for PumpActivityGuard {
     fn drop(&mut self) {
         let prev = self
             .0
@@ -1087,7 +1087,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn last_participant_can_hand_an_issued_read_to_a_new_scan() -> VortexResult<()> {
+    async fn last_lease_can_hand_an_issued_read_to_a_new_scan() -> VortexResult<()> {
         for fallback in [false, true] {
             let scheduler = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
             let object = scheduler.register(ObjectSpec::nvme("handoff", Some(64)));
@@ -1147,8 +1147,8 @@ mod tests {
             // Start another read, then release its final scope after both
             // participants have departed. The driver will never complete it itself.
             let scan = scan_on(&scheduler)?;
-            let participant = scan.participate();
-            let sibling = scan.participate();
+            let resume_lease = scan.acquire_lease();
+            let sibling = scan.acquire_lease();
             let unrelated = pump.acquire_activity();
             let metadata = pump.acquire_activity();
             let scope = scheduler.scope();
@@ -1156,7 +1156,7 @@ mod tests {
             timeout(Duration::from_secs(2), driver.started.notified())
                 .await
                 .map_err(|e| vortex_err!("next read did not start: {e}"))?;
-            drop(participant);
+            drop(resume_lease);
             assert!(!scan.is_cancelled());
             drop(sibling);
             assert!(scan.is_cancelled());

@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
-use super::{InputWait, Pull};
+use super::{InputWait, PullSnapshot};
 
 #[derive(Debug)]
 pub(crate) struct ParkedPulls(Mutex<Group>);
@@ -59,22 +59,22 @@ impl Group {
     }
 }
 
-pub(super) enum Sponsors {
-    One(Pull),
+pub(super) enum PullDependency {
+    One(PullSnapshot),
     Shared {
         group: Arc<ParkedPulls>,
         yielded: u64,
     },
 }
 
-impl Sponsors {
+impl PullDependency {
     pub(super) fn new(
         wait: &Arc<InputWait>,
         group: Option<&Arc<ParkedPulls>>,
         yielded: u64,
     ) -> Self {
         match group {
-            None => Self::One(Pull {
+            None => Self::One(PullSnapshot {
                 wait: Arc::downgrade(wait),
                 yielded,
             }),
@@ -98,10 +98,10 @@ impl Sponsors {
         }
     }
 
-    pub(super) fn first_pending(&self) -> Option<Pull> {
+    pub(super) fn first_pending(&self) -> Option<PullSnapshot> {
         match self {
             Self::One(pull) => pending(&pull.wait, |_| true).then(|| pull.clone()),
-            Self::Shared { group, yielded } => Some(Pull {
+            Self::Shared { group, yielded } => Some(PullSnapshot {
                 wait: group.0.lock().first(false)?.clone(),
                 yielded: *yielded,
             }),

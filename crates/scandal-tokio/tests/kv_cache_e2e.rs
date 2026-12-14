@@ -67,10 +67,10 @@ mod kv_cache_e2e_suite {
     use scandal::kernel::LateMaterializationMode;
     use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
     use scandal::plan::{
-        AggRequest, BoundExpression, ColMask, DeleteSource, DynamicExpressionSource, Emit, EvalCx,
-        FieldMask, FieldMaskOps, FieldPath, FieldTable, IoCx, LazyLayout, LazyNode, LeafNode,
-        NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, and, col,
-        dynamic_expression, get_item, lit, lt, root,
+        AggRequest, BoundExpression, ColMask, DeleteSource, DynamicExpressionSource, Emit,
+        FieldMask, FieldMaskOps, FieldPath, FieldTable, LazyLayout, LazyNode, LeafDecodeContext,
+        LeafNode, NodeIo, NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, and,
+        col, dynamic_expression, get_item, lit, lt, root,
     };
     use scandal_tokio::ScanRuntime;
     use scandal_tokio::runtime::RuntimeBlockKey;
@@ -220,7 +220,7 @@ mod kv_cache_e2e_suite {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut EvalCx<'_>,
+            _cx: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             if rows.is_empty() {
                 return Ok(PrimitiveArray::empty::<i64>(Nullability::NonNullable).into_array());
@@ -790,7 +790,7 @@ mod kv_cache_e2e_suite {
         fn expand<'a>(
             &'a self,
             _request: &'a scandal::format::ExpansionRequest,
-            _io: &'a mut IoCx<'_>,
+            _io: &'a mut NodeIo<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             self.expand_calls.fetch_add(1, Ordering::AcqRel);
             let plan = Arc::clone(&self.inner);
@@ -1067,7 +1067,7 @@ mod kv_cache_e2e_suite {
         fn fetch_deleted(
             &self,
             _live_rows: &RowSet,
-            _io: &mut IoCx<'_>,
+            _io: &mut NodeIo<'_>,
         ) -> BoxFuture<'_, VortexResult<RowSet>> {
             let ex = self.excluded.clone();
             Box::pin(async move { Ok(ex) })

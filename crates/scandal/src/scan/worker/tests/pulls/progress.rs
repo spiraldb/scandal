@@ -270,7 +270,7 @@ impl NestedNode for NestedExport {
         &'a self,
         _: &'a RowSet,
         _: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             let bufs = io.fetch([self.0.0]).await?;
@@ -334,7 +334,7 @@ fn final_worker_retires_progress_only_after_returned_payload_is_refunded() -> Vo
         let scan = Arc::new(
             Scan::builder_with_scheduler(root, request, io.clone(), ScanOrder::Unordered)?.start(),
         );
-        let participant = scan.participate();
+        let resume_lease = scan.acquire_lease();
         let mut owner = scan.worker();
         assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
@@ -353,7 +353,7 @@ fn final_worker_retires_progress_only_after_returned_payload_is_refunded() -> Vo
             panic!("live input")
         };
         if managed {
-            drop(participant);
+            drop(resume_lease);
             let _reg = wait.register_scoped(Waker::from(observer.clone())).unwrap();
             drop(owner);
         } else {
@@ -365,7 +365,7 @@ fn final_worker_retires_progress_only_after_returned_payload_is_refunded() -> Vo
                 .unwrap();
             drop(owner);
             let _reg = wait.register_scoped(Waker::from(observer.clone())).unwrap();
-            drop(participant);
+            drop(resume_lease);
             drop(pending);
         }
         assert_eq!(observer.1.load(Ordering::SeqCst), 1);
@@ -447,7 +447,7 @@ fn a_dormant_partition_owns_the_remaining_ordered_cuts() -> VortexResult<()> {
             Scan::builder_with_scheduler(root, request, io.clone(), ScanOrder::RowOrdered)?
                 .start_segmented_output([1, 2, 1].into_iter())?,
         );
-        let pending = scan.participate();
+        let pending = scan.acquire_lease();
         let mut first = scan.worker();
         assert!(matches!(first.step()?, WorkerProgress::Blocked(_)));
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();

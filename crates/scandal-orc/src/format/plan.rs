@@ -10,7 +10,7 @@ use scandal::format::{
 };
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, FieldMaskOps, IoCx, MetadataRequest, Plan, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, FieldMaskOps, MetadataRequest, NodeIo, Plan, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
@@ -29,7 +29,7 @@ impl OrcFile {
         &self,
         object: ObjectId,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> ExpandedFile {
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let block_cache = Arc::new(OrcBlockCache::new());
@@ -154,7 +154,7 @@ impl StrideEvidence {
     fn refutes(
         &self,
         conjuncts: &[CompiledConjunct],
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
         ctx: &mut ExecutionCtx,
     ) -> bool {
         let bounds = self.zone_bounds();
@@ -188,7 +188,7 @@ impl ZoneSource for StrideEvidence {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let res = match self.column_stats(input) {
             Some(stats) => ZoneStats::bind_stat_array(
@@ -207,7 +207,7 @@ impl ZoneSource for StrideEvidence {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         if live_zones.zone_count() != self.zone_bounds().len() {
             let n = live_zones.selected_count();

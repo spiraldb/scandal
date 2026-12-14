@@ -569,7 +569,7 @@ impl RandomProbe {
                                     z_src,
                                     (req, mask),
                                     Arc::new(self.io_scope.child()),
-                                    |z, (rq, mk), io_cx| z.eval_aggregate(rq, mk, io_cx),
+                                    |z, (rq, mk), node_io| z.eval_aggregate(rq, mk, node_io),
                                 );
                                 self.phase = RandomProbePhase::ResolvingZoneBounds {
                                     pending_wave,

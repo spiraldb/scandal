@@ -17,24 +17,24 @@ pub type PlanRun = (Arc<Plan>, Range<u64>);
 impl Plan {
     /// Keep partial child reads fallible until the consumer materializes them.
     pub(crate) fn sequence_window(
-        inner: &Arc<dyn PartitionSource>,
+        sequence: &Arc<dyn PartitionSource>,
         rows: Range<u64>,
     ) -> VortexResult<Arc<Self>> {
         if rows.is_empty() {
             return Ok(Arc::new(Self::Empty {
-                dtype: inner.dtype().clone(),
+                dtype: sequence.dtype().clone(),
             }));
         }
-        let inner = RowSequence::OnDemand(Arc::clone(inner));
+        let sequence = RowSequence::OnDemand(Arc::clone(sequence));
         let locate = |row| {
-            inner
+            sequence
                 .child_index_at_row(row)
                 .ok_or_else(|| vortex_err!("no partition covers physical row {row}"))
         };
         let start = locate(rows.start)?;
         let end = locate(rows.end - 1)?;
         Ok(Self::from_partition_source(Arc::new(SequenceSlice {
-            inner,
+            sequence,
             children: start..end + 1,
             span: RowSpan::new(rows),
         })))
@@ -94,7 +94,7 @@ impl Plan {
                     },
                     RowSequence::OnDemand(seq) => {
                         Self::from_partition_source(Arc::new(SequenceSlice {
-                            inner: RowSequence::OnDemand(Arc::clone(seq)),
+                            sequence: RowSequence::OnDemand(Arc::clone(seq)),
                             children: group,
                             span: RowSpan::new(rows.clone()),
                         }))
@@ -109,14 +109,14 @@ impl Plan {
 /// A contiguous range of another sequence's children, rebased to start at row 0.
 #[derive(Debug)]
 struct SequenceSlice {
-    inner: RowSequence,
+    sequence: RowSequence,
     children: Range<usize>,
     span: RowSpan,
 }
 
 impl PartitionSource for SequenceSlice {
     fn may_open_files(&self) -> bool {
-        self.inner.may_open_files()
+        self.sequence.may_open_files()
     }
 
     fn partition_count(&self) -> usize {
@@ -124,20 +124,20 @@ impl PartitionSource for SequenceSlice {
     }
 
     fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
-        self.inner
+        self.sequence
             .domain()
             .exact_rows()
             .map(|_| self as &dyn PartitionRowIndex)
     }
 
     fn dtype(&self) -> &DType {
-        self.inner.dtype()
+        self.sequence.dtype()
     }
 
     fn materialize(&self, idx: usize, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         let index = self.children.start + idx;
-        let span = self.inner.partition_span(index)?;
-        let child = self.inner.materialize(index, demand)?;
+        let span = self.sequence.partition_span(index)?;
+        let child = self.sequence.materialize(index, demand)?;
         let local = span.to_local(self.span.parent_row_range());
         if local == (0..span.row_count()) {
             return Ok(child);
@@ -153,7 +153,7 @@ impl PartitionRowIndex for SequenceSlice {
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {
         let range = self
-            .inner
+            .sequence
             .estimated_parent_row_range(self.children.start + idx);
         self.span.to_local(range)
     }

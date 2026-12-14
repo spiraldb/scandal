@@ -50,9 +50,9 @@ use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, EvalCx, FetchPriority, FieldId, FieldTable, IoCx, IoIntent,
-    IoLimits, IoRequest, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec,
-    PhysicalReadResult, Plan, ReadBuffers, ReadHint, ReadTarget, RowSet,
+    ByteRead, CoalesceConfig, ColMask, FetchPriority, FieldId, FieldTable, IoIntent, IoLimits,
+    IoRequest, IoScheduler, LeafDecodeContext, LeafNode, NodeIo, ObjectId, ObjectIdentity,
+    ObjectSpec, PhysicalReadResult, Plan, ReadBuffers, ReadHint, ReadTarget, RowSet,
 };
 use scandal_bench::open::open_planned;
 use scandal_bench::{
@@ -108,7 +108,7 @@ impl LeafNode for CloudColumnLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let byte_len = u32::try_from(self.rows * 4).unwrap_or(u32::MAX);
         let target = ReadTarget::new(self.object, ByteRead::range(self.offset, byte_len));
@@ -1045,7 +1045,7 @@ async fn run_scandal_parquet_once(
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
     let plan = {
-        let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
+        let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
         let format = ParquetFormat::new(session.clone());
         let open_fut = async {
             let (_, plan) = open_planned(
@@ -1061,7 +1061,7 @@ async fn run_scandal_parquet_once(
                         ..LayoutHints::default()
                     }))
                 },
-                &mut io_cx,
+                &mut node_io,
             )
             .await?;
             Ok(plan)
@@ -1111,9 +1111,9 @@ async fn run_scandal_vortex_once(
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
     let (footer, program, plan) = {
-        let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
+        let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
         let open_fut = async {
-            let node = VortexFileNode::open(&obj_spec, session.clone(), &mut io_cx).await?;
+            let node = VortexFileNode::open(&obj_spec, session.clone(), &mut node_io).await?;
             let program = match pre_program {
                 Some(program) => program,
                 None => Arc::new(ScanProgram::compile(node.dtype(), None, proj_mask)?),
@@ -1122,7 +1122,7 @@ async fn run_scandal_vortex_once(
                 .expand(
                     &ScanRequest::from(Arc::clone(&program))
                         .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
-                    &mut io_cx,
+                    &mut node_io,
                 )
                 .await?;
             Ok((node.footer().clone(), program, plan))

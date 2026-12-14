@@ -15,7 +15,7 @@ use scandal::host::HostIoDriver;
 use scandal::io::IoScheduler;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::ColMask;
-use scandal::{IoCx, Plan};
+use scandal::{NodeIo, Plan};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_tokio::ScanRuntime;
 use scandal_tokio::runtime::ObjectLease;
@@ -92,7 +92,7 @@ impl ScandalTable {
         let scheduler = self.runtime.scheduler();
         let scope = scheduler.scope();
         let mut io_session = scope.session();
-        let mut io = IoCx::new(&scope, &mut io_session);
+        let mut io = NodeIo::new(&scope, &mut io_session);
         drive_future_sync(scheduler, self.io_driver.as_ref(), async {
             let request = ScanRequest::project_columns(self.plan.dtype(), None, projection)?
                 .with_requirements(LayoutRequirements {
@@ -119,11 +119,11 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
     let scope = scheduler.scope();
     let mut io_session = scope.session();
     let plan = {
-        let mut io_cx = IoCx::new(&scope, &mut io_session);
+        let mut node_io = NodeIo::new(&scope, &mut io_session);
         let node = drive_future_sync(
             scheduler,
             io_driver.as_ref(),
-            format.open(&spec, &mut io_cx),
+            format.open(&spec, &mut node_io),
         )?;
         Arc::new(Plan::Lazy(node))
     };

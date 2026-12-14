@@ -59,10 +59,10 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ArrayExprExt,
-    BoundExpression, CastLeaf, ColMask, ConstantEvidenceSource, ConstantLeaf, DeleteSource, EvalCx,
-    FieldId, FieldMapping, FieldMaskOps, FieldPath, FieldTable, IoCx, LeafNode, NumericOperator,
-    Plan, ReadBuffers, RemapFieldTable, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
-    and, col, eq, gt, gt_eq, is_null, like, lit, not, numeric, root,
+    BoundExpression, CastLeaf, ColMask, ConstantEvidenceSource, ConstantLeaf, DeleteSource,
+    FieldId, FieldMapping, FieldMaskOps, FieldPath, FieldTable, LeafDecodeContext, LeafNode,
+    NodeIo, NumericOperator, Plan, ReadBuffers, RemapFieldTable, RowSet, ShareId, ZoneBounds,
+    ZoneSelection, ZoneSource, and, col, eq, gt, gt_eq, is_null, like, lit, not, numeric, root,
 };
 
 fn make_exec_ctx() -> ExecutionCtx {
@@ -150,7 +150,7 @@ impl LeafNode for CountingLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut EvalCx<'_>,
+        cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decode_count.fetch_add(1, Ordering::Relaxed);
         self.inner.decode(rows, bufs, cx)
@@ -216,7 +216,7 @@ impl LeafNode for MemArrayLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if let Some((obj_id, ref range, _)) = self.obj
             && !rows.is_empty()
@@ -297,7 +297,7 @@ impl ZoneSource for MultiZoneStatsSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1) {
             return Box::pin(async { Ok(None) });
@@ -330,7 +330,7 @@ impl DeleteSource for StaticDeleteMask {
     fn fetch_deleted(
         &self,
         _surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         let rs = self.0.clone();
         Box::pin(async move { Ok(rs) })
@@ -407,7 +407,7 @@ fn partition_null_counts_require_the_same_physical_column() -> VortexResult<()> 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let mask = ZoneSelection::all(1);
     let mut answer = |req: AggRequest| {
         evidence
@@ -1244,9 +1244,9 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut io_cx = IoCx::new(&scope, &mut sess);
+        let mut node_io = NodeIo::new(&scope, &mut sess);
         let mut ctx = make_exec_ctx();
-        EvidenceEvaluator::eval_proof_now(proof, &src, &src.bounds, &mut io_cx, &mut ctx)
+        EvidenceEvaluator::eval_proof_now(proof, &src, &src.bounds, &mut node_io, &mut ctx)
             .expect("ready")
             .expect("ok")
             .value(0)

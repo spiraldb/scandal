@@ -8,7 +8,7 @@ use scandal::compile::MembershipClause;
 use scandal::format::ExpandedFile;
 use scandal::format::ExpansionRequest;
 use scandal::io::{ObjectId, ObjectIdentity};
-use scandal::plan::{ColMask, FieldMask, FieldPath, IoCx};
+use scandal::plan::{ColMask, FieldMask, FieldPath, NodeIo};
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
@@ -24,7 +24,7 @@ impl ParquetFile {
     pub(crate) async fn plan_file(
         &self,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<ExpandedFile> {
         let object = io.bind_object(&self.object)?;
         self.plan_bound(object, request, io, None).await
@@ -35,7 +35,7 @@ impl ParquetFile {
         &self,
         object: ObjectId,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
         identity: Option<ObjectIdentity>,
     ) -> VortexResult<ExpandedFile> {
         let builder = self
@@ -165,7 +165,7 @@ impl ParquetFile {
         builder: ParquetPlanBuilder,
         object: ObjectId,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<(ExpandedFile, Option<Self>)> {
         let prune = request.allows_open_pruning();
         let has_open_dyn = prune && request.has_open_dynamic_conjuncts();

@@ -37,7 +37,7 @@ use scandal::plan::{
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
+    ByteRead, CoalesceConfig, ColMask, FieldId, IoIntent, IoLimits, IoRequest, IoScheduler, NodeIo,
     ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
 use scandal_bench::open::open_planned;
@@ -902,7 +902,7 @@ async fn run_single_scandal_parquet(
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
     let plan = {
-        let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
+        let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
         let morsel_target = if is_agg {
             None
         } else if is_local && file_len < (2 << 20) {
@@ -926,7 +926,7 @@ async fn run_single_scandal_parquet(
                     };
                     Ok(ScanRequest::from(program).with_hints(hints))
                 },
-                &mut io_cx,
+                &mut node_io,
             )
             .await?;
             Ok(plan)

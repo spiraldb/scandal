@@ -5,7 +5,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::{FrontierSlot, PlanSegment, Splitter, SplitterStats};
 use crate::kernel::RowSet;
-use crate::plan::{DeleteSource, IoCx, Plan, RowIdLeaf};
+use crate::plan::{DeleteSource, NodeIo, Plan, RowIdLeaf};
 use crate::split::SplitterProgress;
 
 #[derive(Debug)]
@@ -15,7 +15,7 @@ impl DeleteSource for Positions {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move { Ok(surviving.intersect(&self.0)) })
     }

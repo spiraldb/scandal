@@ -95,7 +95,7 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
         self.execute_read(pr)
     }
 
-    /// Transport only. Retain the corresponding [`super::ReadAck`] tokens
+    /// Transport only. Retain the corresponding [`super::ReadCompletion`] tokens
     /// until each result or until the stream has stopped the operations.
     /// Submits a batch of popped [`PhysicalRead`]s together and yields each `(PhysicalReadId, result)`
     /// as soon as it completes (avoiding per-read async task spawns when the underlying storage

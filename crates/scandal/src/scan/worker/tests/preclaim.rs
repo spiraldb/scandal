@@ -110,7 +110,7 @@ impl ZoneSource for CountedIndex {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         dtype: &'a DType,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         self.stats.bind_zone_stat(input, agg, dtype, io)
     }

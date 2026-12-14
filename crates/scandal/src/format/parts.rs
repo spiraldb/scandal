@@ -15,7 +15,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::ExpansionRequest;
-use crate::plan::{IoCx, LazyNode, Plan, RowSequence, RowSet, RowSpan};
+use crate::plan::{LazyNode, NodeIo, Plan, RowSequence, RowSet, RowSpan};
 
 /// The plan of one piece of a node's rows, as [`LazyNode::expand_parts`] planned it.
 #[derive(Clone, Debug)]
@@ -91,7 +91,7 @@ impl RowSequence {
     async fn open_files(
         &self,
         request: &ExpansionRequest,
-        io: &IoCx<'_>,
+        io: &NodeIo<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<Arc<Plan>>> {
         stream::iter(self.files(request)?)
@@ -102,7 +102,7 @@ impl RowSequence {
                 };
                 let scope = io.child_scope();
                 let mut session = scope.session();
-                let mut child_io = IoCx::new(&scope, &mut session);
+                let mut child_io = NodeIo::new(&scope, &mut session);
                 node.expand(request, &mut child_io).await
             })
             .buffered(concurrency.max(1))
@@ -168,7 +168,7 @@ impl Plan {
     pub async fn expand_parts(
         self: &Arc<Self>,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
         if request.requires_positions() && !self.has_exact_physical_rows() {
@@ -201,7 +201,7 @@ impl Plan {
         self: &Arc<Self>,
         rows: &[u64],
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
         if request.deletes().is_some() {
@@ -242,7 +242,7 @@ impl Plan {
     pub async fn expand_file_plans(
         self: &Arc<Self>,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<Arc<Self>>> {
         if request.requires_positions() {
@@ -266,7 +266,7 @@ impl Plan {
     pub async fn expand_files(
         self: &Arc<Self>,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
         concurrency: usize,
     ) -> VortexResult<Arc<Self>> {
         if request.requires_positions() {
@@ -292,7 +292,7 @@ impl Plan {
 async fn expand_children(
     children: impl Iterator<Item = VortexResult<(Arc<Plan>, Option<RowSpan>)>>,
     request: &ExpansionRequest,
-    io: &IoCx<'_>,
+    io: &NodeIo<'_>,
     concurrency: usize,
 ) -> VortexResult<Vec<PlanPart>> {
     let expanded = stream::iter(children)
@@ -306,7 +306,7 @@ async fn expand_children(
                 Plan::Lazy(node) => {
                     let scope = io.child_scope();
                     let mut session = scope.session();
-                    node.expand_parts(request, &mut IoCx::new(&scope, &mut session))
+                    node.expand_parts(request, &mut NodeIo::new(&scope, &mut session))
                         .await?
                 }
                 _ => {
@@ -353,7 +353,7 @@ async fn expand_children(
 pub(crate) async fn expand_whole<N: LazyNode + ?Sized>(
     node: &N,
     request: &ExpansionRequest,
-    io: &mut IoCx<'_>,
+    io: &mut NodeIo<'_>,
 ) -> VortexResult<Vec<PlanPart>> {
     if !node.has_exact_physical_rows() {
         vortex_bail!("an estimated node must establish its physical extent in expand_parts");

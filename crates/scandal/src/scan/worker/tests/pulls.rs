@@ -49,12 +49,12 @@ impl LazyNode for OpenChild {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let child = io.child_scope();
             let mut session = child.session();
-            IoCx::new(&child, &mut session).fetch([self.1]).await?;
+            NodeIo::new(&child, &mut session).fetch([self.1]).await?;
             Ok(self.0.clone())
         })
     }
@@ -142,7 +142,12 @@ impl LeafNode for Export {
             IoIntent::Fetch(FetchPriority::Normal),
         ));
     }
-    fn decode(&self, _: &RowSet, bufs: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        _: &RowSet,
+        bufs: &ReadBuffers,
+        _: &mut LeafDecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         let bytes = bufs.get(&self.0).unwrap().as_host().clone();
         Ok(PrimitiveArray::new(bytes, Validity::NonNullable).into_array())
     }
@@ -229,7 +234,7 @@ impl ZoneSource for ColdZone {
         &'a self,
         _: &'a BoundExpression,
         _: &'a ZoneBounds,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
         _: &'a mut ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
         Some(Box::pin(async move {
@@ -326,7 +331,7 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
                 Scan::builder_with_scheduler(plan, request, io.clone(), ScanOrder::Unordered)?
                     .start(),
             );
-            let pending = scan.participate();
+            let pending = scan.acquire_lease();
             let mut owner = scan.try_worker(1).unwrap();
             assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
             assert!(scan.try_worker(1).is_none());

@@ -26,7 +26,7 @@ impl LazyNode for SelectedGroups {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.0.expand_values(io, self.1)
     }
@@ -142,7 +142,7 @@ impl LazyNode for Descriptor {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         panic!("expanded descriptor without discovery")
     }
@@ -152,7 +152,7 @@ impl FileDiscovery for Descriptor {
     fn open<'a>(
         &'a self,
         _: Option<&'a dyn FileMetadataSink>,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         if self.decision == PruneDecision::CannotMatch {
             return ready(Err(vortex_err!("opened pruned descriptor"))).boxed();

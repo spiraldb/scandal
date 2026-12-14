@@ -11,7 +11,7 @@ use vortex_error::{SharedVortexResult, VortexError, VortexResult, vortex_err};
 use crate::budget::SegmentBudget;
 use crate::sync::{WaitQueue, Waiter};
 
-use super::scheduler::{IoScheduler, PendingNotifications, ReadAhead};
+use super::scheduler::{IoScheduler, PendingNotifications, ReadAheadLease};
 use super::session::{IoSession, StagedReads};
 use super::types::{FetchPriority, IoIntent, IoRequest, MemoryPlacement, ReadTarget};
 
@@ -29,8 +29,8 @@ pub struct ReadBatch(Arc<BatchState>);
 pub(crate) struct BatchSink(Weak<BatchState>);
 
 pub(crate) mod unclaimed;
-use unclaimed::Binding;
-pub(super) use unclaimed::RequiredBy;
+use unclaimed::BatchReplay;
+pub(super) use unclaimed::DemandOrigin;
 
 impl BatchSink {
     pub(super) fn is_live(&self) -> bool {
@@ -39,15 +39,15 @@ impl BatchSink {
             .is_some_and(|batch| matches!(batch.wave.lock().output, ReadBatchOutcome::Slots(_)))
     }
 
-    pub(super) fn required_by(&self) -> Option<RequiredBy> {
+    pub(super) fn demand_origin(&self) -> Option<DemandOrigin> {
         let batch = self.0.upgrade()?;
         let wave = batch.wave.lock();
         let ReadBatchOutcome::Slots(slots) = &wave.output else {
             return None;
         };
         match &wave.consumer {
-            Consumer::Replay(worker) => worker.required_by(slots),
-            Consumer::Direct(_) => Some(RequiredBy::Direct),
+            Consumer::Replay(worker) => worker.demand_origin(slots),
+            Consumer::Direct(_) => Some(DemandOrigin::Direct),
         }
     }
 
@@ -102,7 +102,7 @@ enum ReadBatchOutcome {
 
 enum Consumer {
     Direct(Option<SegmentBudget>),
-    Replay(Binding),
+    Replay(BatchReplay),
 }
 
 impl Consumer {
@@ -119,7 +119,7 @@ struct ReadBatchWave {
     // next wave early, before it is dependent on any of those reads.
     consumer: Consumer,
     output: ReadBatchOutcome,
-    hints: Option<ReadAhead>,
+    hints: Option<ReadAheadLease>,
 }
 
 impl ReadBatchWave {
@@ -374,7 +374,7 @@ impl ReadBatch {
 
     /// Install sibling interest while the session still has exclusive
     /// access to its staging buffer.
-    pub(crate) fn with_hints(self, hints: Option<ReadAhead>) -> Self {
+    pub(crate) fn with_hints(self, hints: Option<ReadAheadLease>) -> Self {
         self.0.wave.lock().hints = hints;
         self
     }

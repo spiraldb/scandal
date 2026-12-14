@@ -30,9 +30,9 @@ use scandal::operator::scan::{
     EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorker, WorkerStep,
 };
 use scandal::plan::{
-    BoundExpression, EvalCx, EvidenceCost, FieldId, FieldMask, FieldTable, IndexEvidence, IoCx,
-    LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowIdLeaf, RowSet,
-    SecondaryIndex, col, gt, lit, root,
+    BoundExpression, EvidenceCost, FieldId, FieldMask, FieldTable, IndexEvidence,
+    LeafDecodeContext, LeafNode, NodeIo, PartitionRowIndex, PartitionSource, Plan, ReadBuffers,
+    RowIdLeaf, RowSet, SecondaryIndex, col, gt, lit, root,
 };
 use scandal::split::ResolvedDeleteSource;
 use tokio::runtime::Builder;
@@ -74,7 +74,7 @@ impl LeafNode for Page {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut EvalCx<'_>,
+        cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         self.data.decode(rows, bufs, cx)
@@ -94,7 +94,7 @@ impl SecondaryIndex for PositiveIndex {
         &'a self,
         _: &'a BoundExpression,
         rows: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
             let buffers = io.fetch([self.0]).await?;

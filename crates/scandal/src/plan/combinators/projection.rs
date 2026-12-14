@@ -13,8 +13,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::compile::mask::rebind_bound_expr_to_dtype;
 use crate::format::LayoutDemand;
 use crate::plan::{
-    BoundExpression, EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence, IoCx,
-    MetadataRequest, PartitionRowIndex, PartitionSource, Plan, RowSequence, SecondaryIndex,
+    BoundExpression, EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence,
+    MetadataRequest, NodeIo, PartitionRowIndex, PartitionSource, Plan, RowSequence, SecondaryIndex,
 };
 
 use super::{CastLeaf, FieldMapping, RemapFieldTable};
@@ -156,7 +156,7 @@ impl SchemaProjection {
                 Ok(Arc::new(Plan::Lazy(self.project_node(Arc::clone(node)))))
             }
             Plan::Struct { row_count, fields } => Ok(RemapFieldTable {
-                inner: Arc::clone(fields),
+                physical_fields: Arc::clone(fields),
                 row_count: *row_count,
                 table_dtype: self.table.clone(),
                 mappings: self
@@ -269,7 +269,7 @@ impl SecondaryIndex for ProjectedIndex {
         &'a self,
         predicate: &'a BoundExpression,
         rows: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         if !self.compatible(predicate) {
             return Box::pin(async { Ok(IndexEvidence::Unknown) });

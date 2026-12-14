@@ -12,7 +12,7 @@ pub mod telemetry;
 pub mod vortex_io;
 
 pub use io_driver::{HostIoBatchStream, HostIoDriver, LocalFileDriver, MemoryObjectDriver};
-pub use issued::{IssuedReads, ReadAck};
+pub use issued::{IssuedReads, ReadCompletion};
 pub use sync_scanner::SyncArrayScanner;
 pub use telemetry::HostScanTelemetry;
 #[cfg(feature = "vortex-io")]

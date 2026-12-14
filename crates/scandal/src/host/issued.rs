@@ -13,7 +13,7 @@ use crate::io::{IoScheduler, PhysicalRead, PhysicalReadId, PhysicalReadResult, S
 /// before starting all reads. Each item transfers its acknowledgement to
 /// the host operation. Use [`IoScheduler::issue_reads`] for a borrowed batch or
 /// [`IoScheduler::issue_owned_reads`] for independent tasks.
-pub type IssuedReads<S> = std::vec::IntoIter<(PhysicalRead, ReadAck<S>)>;
+pub type IssuedReads<S> = std::vec::IntoIter<(PhysicalRead, ReadCompletion<S>)>;
 
 impl IoScheduler {
     /// Issue a structured batch. Keep all operations within this borrow.
@@ -41,7 +41,7 @@ fn issue<S: Deref<Target = IoScheduler> + Clone>(
 ) -> IssuedReads<S> {
     let mut reads = Vec::new();
     scheduler.take_reads_inner(session, max, &mut reads, |read| {
-        let ack = ReadAck {
+        let ack = ReadCompletion {
             scheduler: scheduler.clone(),
             id: Some(read.id),
         };
@@ -56,12 +56,12 @@ fn issue<S: Deref<Target = IoScheduler> + Clone>(
 /// Dropping the token acknowledges cancellation. For detached work, move
 /// the token into that work. Dropping its join handle cannot stop it.
 #[must_use]
-pub struct ReadAck<S: Deref<Target = IoScheduler> = Arc<IoScheduler>> {
+pub struct ReadCompletion<S: Deref<Target = IoScheduler> = Arc<IoScheduler>> {
     scheduler: S,
     id: Option<PhysicalReadId>,
 }
 
-impl<S: Deref<Target = IoScheduler>> ReadAck<S> {
+impl<S: Deref<Target = IoScheduler>> ReadCompletion<S> {
     /// The scheduler that supplied the read, for observations and cancellation.
     pub fn scheduler(&self) -> &IoScheduler {
         &self.scheduler
@@ -84,7 +84,7 @@ impl<S: Deref<Target = IoScheduler>> ReadAck<S> {
     }
 }
 
-impl<S: Deref<Target = IoScheduler>> Drop for ReadAck<S> {
+impl<S: Deref<Target = IoScheduler>> Drop for ReadCompletion<S> {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
             cancel(&self.scheduler, id);

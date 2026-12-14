@@ -21,7 +21,7 @@ pub use compute::{
     ComputeResult, InlineExecutor, IssuedCompute, WorkerExecutor, WorkerProgress, WorkerStep,
 };
 pub use driver::{
-    EvidencePolicy, PreparedScan, Scan, ScanBuilder, ScanOptions, ScanOrder, ScanParticipant,
+    EvidencePolicy, PreparedScan, Scan, ScanBuilder, ScanLease, ScanOptions, ScanOrder,
     ScanResourceSnapshot, SubtreeRanking,
 };
 pub use frontier::{Frontier, Morsel, PartitionRun, SatisfactionBySlot};
@@ -52,9 +52,9 @@ mod tests {
         PhysicalReadResult, ReadTarget,
     };
     use crate::plan::{
-        AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColMask, EvalCx,
-        FieldId, FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
-        ZoneBounds, ZoneSelection, ZoneSource,
+        AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColMask, FieldId,
+        FieldTable, LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts, Plan, ReadBuffers,
+        RowSet, ZoneBounds, ZoneSelection, ZoneSource,
     };
 
     use super::{Scan, ScanOrder, WorkerProgress};
@@ -94,7 +94,7 @@ mod tests {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut EvalCx<'_>,
+            _cx: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget {
                 object: self.object,
@@ -281,7 +281,7 @@ mod tests {
                 _input: &BoundExpression,
                 agg: &AggregateFnRef,
                 stat_dtype: &DType,
-                _io: &mut IoCx<'_>,
+                _io: &mut NodeIo<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
                 let st = ZoneStats {
                     min: Some(Scalar::from(10_i32)),
@@ -301,7 +301,7 @@ mod tests {
                 &self,
                 _req: &AggRequest,
                 selected: &ZoneSelection,
-                _io: &mut IoCx<'_>,
+                _io: &mut NodeIo<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
                 std::future::ready(Ok(vec![None; selected.selected_count()])).boxed()
             }
@@ -488,7 +488,7 @@ mod tests {
                 &self,
                 rows: &RowSet,
                 _bufs: &ReadBuffers,
-                _cx: &mut EvalCx<'_>,
+                _cx: &mut LeafDecodeContext<'_>,
             ) -> VortexResult<ArrayRef> {
                 let n = usize::try_from(rows.len()).unwrap_or(0);
                 Ok(PrimitiveArray::from_iter(std::iter::repeat_n(self.val, n)).into_array())
@@ -792,7 +792,7 @@ mod tests {
                 _input: &BoundExpression,
                 _agg: &AggregateFnRef,
                 _stat_dtype: &DType,
-                _io: &mut IoCx<'_>,
+                _io: &mut NodeIo<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
                 ready(Ok(None)).boxed()
             }
@@ -800,7 +800,7 @@ mod tests {
                 &self,
                 req: &AggRequest,
                 selected: &ZoneSelection,
-                _io: &mut IoCx<'_>,
+                _io: &mut NodeIo<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
                 let s0 = if req.is_row_count() || req.func.is::<Count>() {
                     Some(Scalar::primitive(500_u64, Nullability::NonNullable))
@@ -960,7 +960,7 @@ mod tests {
                 _input: &BoundExpression,
                 _agg: &AggregateFnRef,
                 _stat_dtype: &DType,
-                _io: &mut IoCx<'_>,
+                _io: &mut NodeIo<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
                 futures::future::ready(Ok(None)).boxed()
             }
@@ -968,7 +968,7 @@ mod tests {
                 &self,
                 _req: &AggRequest,
                 selected: &ZoneSelection,
-                _io: &mut IoCx<'_>,
+                _io: &mut NodeIo<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
                 futures::future::ready(Ok(vec![None; selected.selected_count()])).boxed()
             }

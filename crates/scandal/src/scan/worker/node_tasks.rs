@@ -16,7 +16,7 @@ impl ScanWorker {
             deletes,
             live_rows,
             Arc::new(self.registration.io_scope.child()),
-            |del, rows, io_cx| del.fetch_deleted(rows, io_cx),
+            |del, rows, node_io| del.fetch_deleted(rows, node_io),
         )
     }
 
@@ -99,9 +99,9 @@ impl ScanWorker {
             lazy,
             request,
             Arc::clone(&self.registration.io_scope),
-            |node, q, io_cx| {
+            |node, q, node_io| {
                 Box::pin(async move {
-                    let plan = node.expand(q, io_cx).await?;
+                    let plan = node.expand(q, node_io).await?;
                     if !plan.is_proven_empty() && !q.accepts_expansion(node.dtype(), plan.dtype()) {
                         vortex_bail!(
                             "expanded root changed its declared type from {} to {}",
@@ -126,9 +126,9 @@ impl ScanWorker {
             nested,
             (rows, masks),
             Arc::clone(&self.registration.io_scope),
-            move |node, (r, m), io_cx| {
-                io_cx.set_late_mat_gate(gate);
-                node.execute(r, m, io_cx)
+            move |node, (r, m), node_io| {
+                node_io.set_late_mat_gate(gate);
+                node.execute(r, m, node_io)
             },
         )
     }
@@ -158,10 +158,10 @@ impl ScanWorker {
             nested,
             (rows, predicate),
             Arc::clone(&self.registration.io_scope),
-            move |node, (r, pred), io_cx| {
-                io_cx.set_late_mat_gate(gate);
+            move |node, (r, pred), node_io| {
+                node_io.set_late_mat_gate(gate);
                 Box::pin(async move {
-                    match node.eval_filter(r, pred, io_cx) {
+                    match node.eval_filter(r, pred, node_io) {
                         None => Ok(None),
                         Some(task) => task.await.map(Some),
                     }
@@ -214,14 +214,14 @@ impl ScanWorker {
             elem_plan,
             args,
             Arc::new(self.registration.io_scope.child()),
-            |plan, a, io_cx| {
+            |plan, a, node_io| {
                 Box::pin(async move {
                     let mut exec_ctx = ExecutionCtx::new(a.session.clone());
                     super::unnest::prune_elem_zones(
                         plan,
                         a.elem_rows.clone(),
                         &a.elem_conjuncts,
-                        io_cx,
+                        node_io,
                         &mut exec_ctx,
                     )
                     .await

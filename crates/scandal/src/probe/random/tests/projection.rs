@@ -18,8 +18,8 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
 
 use crate::plan::{
-    ColMask, EvalCx, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable, LeafNode,
-    Plan, ReadBuffers, RowSet,
+    ColMask, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable, LeafDecodeContext,
+    LeafNode, Plan, ReadBuffers, RowSet,
 };
 use crate::probe::random::{
     CompositeKey, KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave,
@@ -48,7 +48,7 @@ impl LeafNode for Packed {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut EvalCx<'_>,
+        _: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if let Some(target) = self.1 {
             assert!(bufs.get(&target).is_some());

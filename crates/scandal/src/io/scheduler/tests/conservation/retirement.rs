@@ -30,7 +30,7 @@ fn equal_priority_direct_join_reactivates_a_dormant_ticket() {
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
     ack.complete(Ok(ledger.read(8)));
     assert!(budget.reclaim_unclaimed(None, || false).0);
-    let crate::io::read_batch::unclaimed::Claim::Restaged { batch, .. } =
+    let crate::io::read_batch::unclaimed::BatchClaimResult::Restaged { batch, .. } =
         wave.claim(&mut session).unwrap()
     else {
         panic!("not restaged")
@@ -249,7 +249,7 @@ fn a_worker_claim_during_eviction_invalidates_the_previous_refusal() {
     let cache = Arc::new(move || {
         if let Some((batch, mut session)) = queued.lock().take() {
             let io = driver.upgrade().unwrap();
-            let turn = io.budget().unwrap().consumer_turn();
+            let turn = io.budget().unwrap().input_progress_guard();
             let result = batch.claim(&mut session).unwrap();
             *inflight.lock() = Some((result, turn));
         }
@@ -314,7 +314,7 @@ fn alternating_completions_allow_claim_without_pinning_an_abandoned_pull() {
         complete();
         complete();
         let retry = |batch: ReadBatch, session: &mut crate::io::IoSession| {
-            let crate::io::read_batch::unclaimed::Claim::Restaged { batch, .. } =
+            let crate::io::read_batch::unclaimed::BatchClaimResult::Restaged { batch, .. } =
                 batch.claim(session).unwrap()
             else {
                 panic!("expected replay")
@@ -340,14 +340,14 @@ fn alternating_completions_allow_claim_without_pinning_an_abandoned_pull() {
         if !abandon {
             assert!(matches!(
                 first.take().unwrap().claim(&mut session).unwrap(),
-                crate::io::read_batch::unclaimed::Claim::Ready(..)
+                crate::io::read_batch::unclaimed::BatchClaimResult::Ready(..)
             ));
         }
         let _b = arm(&second);
         complete();
         assert!(matches!(
             second.claim(&mut session).unwrap(),
-            crate::io::read_batch::unclaimed::Claim::Ready(..)
+            crate::io::read_batch::unclaimed::BatchClaimResult::Ready(..)
         ));
         assert_eq!(ledger.charged(), 0);
         drop(first);

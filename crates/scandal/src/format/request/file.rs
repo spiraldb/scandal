@@ -8,7 +8,7 @@ use vortex_error::{VortexResult, vortex_err};
 
 use super::{ExpansionRequest, OpenPredicates};
 use crate::compile::ScanMasks;
-use crate::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, SchemaProjection};
+use crate::plan::{ColMask, FieldId, LazyNode, NodeIo, Plan, SchemaProjection};
 
 impl ExpansionRequest {
     /// An expansion preserves its declared schema, including the ordinals of
@@ -44,7 +44,7 @@ impl ExpansionRequest {
         &self,
         table: &DType,
         file: &Arc<dyn LazyNode>,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let Some(projection) = SchemaProjection::try_new(table, file.dtype())? else {
             if self.can_answer_from_metadata(file.as_ref()) {
@@ -61,7 +61,7 @@ impl ExpansionRequest {
         &self,
         file: &Arc<dyn LazyNode>,
         projection: &Arc<SchemaProjection>,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let request = self.physical_request(projection.table_dtype(), file.dtype(), projection)?;
         let plan = file.expand(&request, io).await?;

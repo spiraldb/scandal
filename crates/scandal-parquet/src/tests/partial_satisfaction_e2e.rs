@@ -34,7 +34,7 @@ use scandal::io::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx, bound};
+use scandal::plan::{ColMask, FieldId, NodeIo, bound};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -189,7 +189,7 @@ mod tests {
         let plan1 = {
             let scope = sched1.scope();
             let mut open_sess = scope.session();
-            let mut io_cx = IoCx::new(&scope, &mut open_sess);
+            let mut node_io = NodeIo::new(&scope, &mut open_sess);
             // Build conjunct over `{ filter_col: i64, payload_col: i64 }`:
             let probe_dt = vortex_array::dtype::DType::Struct(
                 vortex_array::dtype::StructFields::new(
@@ -222,7 +222,12 @@ mod tests {
             drive_open(
                 &sched1,
                 &pq_bytes,
-                builder.open_pruned(file_len, &needed_all, program_probe.conjuncts(), &mut io_cx),
+                builder.open_pruned(
+                    file_len,
+                    &needed_all,
+                    program_probe.conjuncts(),
+                    &mut node_io,
+                ),
             )?
         };
 
@@ -318,14 +323,14 @@ mod tests {
         let plan2 = {
             let scope = sched2.scope();
             let mut open_sess = scope.session();
-            let mut io_cx = IoCx::new(&scope, &mut open_sess);
+            let mut node_io = NodeIo::new(&scope, &mut open_sess);
             let builder = ParquetPlanBuilder::new(pq_session2, obj2)
                 .with_tail_prefetch(512)
                 .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
             drive_open(
                 &sched2,
                 &pq_bytes,
-                builder.open_pruned(file_len, &needed_all, program2.conjuncts(), &mut io_cx),
+                builder.open_pruned(file_len, &needed_all, program2.conjuncts(), &mut node_io),
             )?
         };
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use scandal::io::{IoScheduler, ObjectId, ObjectSpec};
 use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
 use scandal::operator::probe::{KeySpanReadPlan, ZoneKeySpans};
-use scandal::plan::{FieldId, IoCx, Plan};
+use scandal::plan::{FieldId, NodeIo, Plan};
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_file::Footer;
@@ -31,7 +31,7 @@ impl VortexRun {
         object: &ObjectSpec,
         session: VortexSession,
         target_morsel_rows: Option<u64>,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Self> {
         let id = io.bind_object(object)?;
         VortexPlanBuilder::new(session, id)
@@ -120,7 +120,7 @@ impl VortexRun {
 }
 
 impl VortexPlanBuilder {
-    pub(crate) async fn open_run(self, io: &mut IoCx<'_>) -> VortexResult<VortexRun> {
+    pub(crate) async fn open_run(self, io: &mut NodeIo<'_>) -> VortexResult<VortexRun> {
         let scheduler = Arc::clone(io.scheduler());
         let (footer, plan) = self
             .open_sans_io(scheduler.object_len(self.object_id), io)

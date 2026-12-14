@@ -19,7 +19,7 @@ impl IndexProbe {
     fn probe<'a>(
         &'a self,
         rows: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         match self {
             Self::Direct(source, predicate) => source.eval_index(predicate, rows, io),
@@ -55,7 +55,7 @@ impl EvidenceTask {
     }
 }
 
-pub(super) enum Acquisition {
+pub(super) enum EvidencePoll {
     Ready(Option<PruningEvidence>),
     Pending { task: EvidenceTask, bytes: usize },
 }
@@ -283,7 +283,7 @@ impl ScanWorker {
         batch: &mut ProofBatch<'_>,
         progress: &mut PruningEvidence,
     ) -> VortexResult<()> {
-        let mut io = IoCx::new(&self.registration.io_scope, &mut self.io_session);
+        let mut io = NodeIo::new(&self.registration.io_scope, &mut self.io_session);
         if let Some(proof) = &binding.falsify
             && let Some(mask) = batch.eval_now(proof, &mut io, &mut self.exec_ctx)
         {
@@ -305,13 +305,13 @@ impl ScanWorker {
         subtree: &PendingSubtree,
         sources: &Sources,
         demand: EvidenceUse,
-    ) -> VortexResult<Acquisition> {
+    ) -> VortexResult<EvidencePoll> {
         let bounds = sources.bounds();
         let zone_count = bounds.map_or(0, ZoneBounds::len);
         if demand != EvidenceUse::Evaluate {
             // Pure projection needs neither a rejection vector nor a live
             // mask. Ranking can consult a sparse subset of the facts later.
-            return Ok(Acquisition::Ready(
+            return Ok(EvidencePoll::Ready(
                 (bounds.is_some() && self.planner.request.program().is_reduction()).then(|| {
                     PruningEvidence::new(zone_count, self.planner.request.program().conjuncts.len())
                 }),
@@ -346,7 +346,7 @@ impl ScanWorker {
             {
                 self.consume_resident_proofs(idx, &mut binding, batch, &mut progress)?;
                 if progress.exhausted() {
-                    return Ok(Acquisition::Ready(Some(progress)));
+                    return Ok(EvidencePoll::Ready(Some(progress)));
                 }
                 if progress.proven(idx) {
                     continue;
@@ -356,11 +356,11 @@ impl ScanWorker {
             pending.push(idx, plan);
         }
         if pending.is_empty() {
-            return Ok(Acquisition::Ready(Some(progress)));
+            return Ok(EvidencePoll::Ready(Some(progress)));
         }
         progress.restrict_acquisition(&subtree.rows(), data.estimated_physical_rows());
         if progress.exhausted_in(bounds) {
-            return Ok(Acquisition::Ready(Some(progress)));
+            return Ok(EvidencePoll::Ready(Some(progress)));
         }
         let bytes = pending.bytes();
         let pending = pending.into_ordered();
@@ -370,7 +370,7 @@ impl ScanWorker {
             pending,
             progress,
         );
-        Ok(Acquisition::Pending { task, bytes })
+        Ok(EvidencePoll::Pending { task, bytes })
     }
 
     fn evidence_task(

@@ -159,7 +159,7 @@ mod tests {
     use crate::format::LayoutDemand;
     use crate::io::{MetadataCache, ObjectIdentity};
     use crate::plan::{
-        EvidenceCost, IndexEvidence, IoCx, LazyLayout, LazyNode, Plan, PreparedIndex,
+        EvidenceCost, IndexEvidence, LazyLayout, LazyNode, NodeIo, Plan, PreparedIndex,
         PruneDecision, SecondaryIndex, col, eq, in_list, lit, or,
     };
 
@@ -304,7 +304,7 @@ mod tests {
         fn eval(
             &self,
             _row_range: Range<u64>,
-            _io: &mut IoCx<'_>,
+            _io: &mut NodeIo<'_>,
         ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
             self.eval_calls.fetch_add(1, Ordering::Relaxed);
             Box::pin(async { Ok(IndexEvidence::Unknown) })
@@ -375,7 +375,7 @@ mod tests {
         fn expand(
             &self,
             _request: &crate::format::ExpansionRequest,
-            _io: &mut IoCx<'_>,
+            _io: &mut NodeIo<'_>,
         ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
             panic!("expand must not be called when prune() returns Prune");
         }

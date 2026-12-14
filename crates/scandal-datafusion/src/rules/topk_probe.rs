@@ -48,7 +48,7 @@ use scandal::operator::probe::{
     RandomProbe, RandomProbeBatch, RandomProbeProgress, RandomProbeWave, RowAddress,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{ColMask, FieldPath, IoCx};
+use scandal::plan::{ColMask, FieldPath, NodeIo};
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 
@@ -801,7 +801,7 @@ async fn plan_for_row_addresses(
         .for_expansion(source.vortex_session());
     let scope = host.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let concurrency = source.config().lazy_footer_concurrency;
     drive_with_pump(
         plan.expand_addressed_parts(rows, &request, &mut io, concurrency),

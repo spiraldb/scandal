@@ -1,6 +1,6 @@
 //! Run the actual format boundary against a hard host ceiling.
 use super::*;
-use crate::plan::IoCx;
+use crate::plan::NodeIo;
 use std::sync::Barrier;
 
 fn key(io: &IoScheduler, name: &str, bytes: u32) -> ReadTarget {
@@ -23,7 +23,7 @@ fn reclaimed_metadata_preserves_session_slot_order_and_scope_generation() {
         let a = key(&io, "a", 3);
         let b = key(&io, "b", 5);
         let mut metadata =
-            IoCx::new(&scope, &mut session).submit_fetch([b, a, b], FetchPriority::Pioneer);
+            NodeIo::new(&scope, &mut session).submit_fetch([b, a, b], FetchPriority::Pioneer);
         let ReadBatchStep::Blocked(initial) = metadata.poll() else {
             panic!("initial input")
         };
@@ -50,7 +50,7 @@ fn reclaimed_metadata_preserves_session_slot_order_and_scope_generation() {
         if clear {
             scope.clear();
         }
-        let mut peer = IoCx::new(&scope, &mut driver).submit_fetch([a], FetchPriority::Normal);
+        let mut peer = NodeIo::new(&scope, &mut driver).submit_fetch([a], FetchPriority::Normal);
         let ReadBatchStep::Blocked(retry) = metadata.poll() else {
             panic!("replacement must publish before returning")
         };
@@ -90,7 +90,7 @@ fn abandoned_format_replay_withdraws_unissued_and_preserves_inflight_credit() {
         let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget)));
         let scope = io.scope();
         let mut session = scope.session();
-        let mut cx = IoCx::new(&scope, &mut session);
+        let mut cx = NodeIo::new(&scope, &mut session);
         let mut one = cx.submit_fetch([key(&io, "footer", 8)], FetchPriority::Pioneer);
         let mut two = cx.submit_fetch([key(&io, "evidence", 8)], FetchPriority::Normal);
         for _ in 0..2 {
@@ -122,7 +122,7 @@ fn all_contenders_parked_before_a_denial_yield_to_the_same_complete_retry() {
     let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget)));
     let scope = io.scope();
     let mut session = scope.session();
-    let mut cx = IoCx::new(&scope, &mut session);
+    let mut cx = NodeIo::new(&scope, &mut session);
     let mut a = cx.submit_fetch([key(&io, "a", 8)], FetchPriority::Normal);
     let mut b = cx.submit_fetch([key(&io, "b", 8)], FetchPriority::Normal);
     let complete = || {
@@ -171,7 +171,7 @@ fn a_reentrant_driver_observes_refunds_before_the_first_withdrawal() {
     ));
     let scope = io.scope();
     let mut session = scope.session();
-    let mut cx = IoCx::new(&scope, &mut session);
+    let mut cx = NodeIo::new(&scope, &mut session);
     let complete = |bytes| {
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
         ack.complete(Ok(ledger.read(bytes)));
@@ -215,7 +215,7 @@ fn retiring_a_format_wait_between_delivery_and_notification_never_loses_the_wake
         let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget.clone())));
         let scope = io.scope();
         let mut session = scope.session();
-        let mut batch = IoCx::new(&scope, &mut session)
+        let mut batch = NodeIo::new(&scope, &mut session)
             .submit_fetch([key(&io, "footer", 8)], FetchPriority::Normal);
         let ReadBatchStep::Blocked(old) = batch.poll() else {
             panic!("missing wait")
@@ -251,7 +251,7 @@ fn round_robin_pulls_claim_every_retry_before_other_consumers_can_displace_it() 
         let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget)));
         let scope = io.scope();
         let mut session = scope.session();
-        let mut cx = IoCx::new(&scope, &mut session);
+        let mut cx = NodeIo::new(&scope, &mut session);
         let drain = || {
             if let Some((_, ack)) = io.issue_reads(None, 1).next() {
                 ack.complete(Ok(ledger.read(8)));
@@ -304,7 +304,7 @@ fn skewed_polls_cannot_reissue_the_same_logical_reads_forever() {
         let io = Arc::new(IoScheduler::new(IoLimits::new(8, 1), Some(budget)));
         let scope = io.scope();
         let mut session = scope.session();
-        let mut cx = IoCx::new(&scope, &mut session);
+        let mut cx = NodeIo::new(&scope, &mut session);
         let drain = || {
             if let Some((_, ack)) = io.issue_reads(None, 1).next() {
                 ack.complete(Ok(ledger.read(8)));
@@ -369,7 +369,7 @@ fn reclaim_stops_when_the_actual_transfer_is_funded() {
     let peer = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(budget)));
     let scope = io.scope();
     let mut session = scope.session();
-    let mut cx = IoCx::new(&scope, &mut session);
+    let mut cx = NodeIo::new(&scope, &mut session);
     let mut inputs = (0..8)
         .map(|i| cx.submit_fetch([key(&io, &format!("input{i}"), 1)], FetchPriority::Normal))
         .collect::<Vec<_>>();

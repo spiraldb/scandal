@@ -13,8 +13,8 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use scandal::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
 use scandal::plan::{
-    DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
-    ReadBuffers, RowSet, SeekGranularity, SortOrder,
+    DeleteSource, FieldMask, FieldMaskOps, FieldTable, KeySlice, LeafDecodeContext, LeafNode,
+    NodeIo, Plan, ReadBuffers, RowSet, SeekGranularity, SortOrder,
 };
 
 use crate::catalog::{
@@ -49,7 +49,7 @@ impl DeleteSource for DuckDbDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         let out = self.deleted_rows.intersect(surviving);
         Box::pin(async move { Ok(out) })
@@ -243,7 +243,7 @@ impl LeafNode for DuckDbColumnLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let block_map = self.build_block_payload_map(rows, bufs)?;
         DuckDbColumnDecoder::decode_column(&self.col, &self.segments, &block_map, rows)
@@ -367,7 +367,7 @@ pub struct DuckDbDatabase {
 
 impl DuckDbDatabase {
     /// Open with eager column discovery and the default read policy.
-    pub async fn open(object_id: ObjectId, io: &mut IoCx<'_>) -> VortexResult<Self> {
+    pub async fn open(object_id: ObjectId, io: &mut NodeIo<'_>) -> VortexResult<Self> {
         Self::open_with_options(object_id, DuckDbOpenOptions::new(), io).await
     }
 

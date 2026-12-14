@@ -52,8 +52,8 @@ mod runtime_suite {
     };
     use scandal::operator::scan::{Scan, ScanOrder};
     use scandal::plan::{
-        ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
-        ReadBuffers, RowIdLeaf, RowSet, col, lit, lt, root,
+        ColMask, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafDecodeContext, LeafNode, NodeIo,
+        Plan, ReadBuffers, RowIdLeaf, RowSet, col, lit, lt, root,
     };
     use scandal::{HostMemoryAccountant, SegmentBudget};
     use scandal_tokio::ScanRuntime;
@@ -283,7 +283,7 @@ mod runtime_suite {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut EvalCx<'_>,
+            _cx: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let len = u32::try_from(self.rows * 8).unwrap_or(u32::MAX);
             let target = ReadTarget::new(
@@ -762,7 +762,7 @@ mod runtime_suite {
         let scope = sched.scope();
         let mut sess = scope.session();
         let mut format_session = scope.session();
-        let mut cx = IoCx::new(&scope, &mut format_session);
+        let mut cx = NodeIo::new(&scope, &mut format_session);
         let mut wave = cx.submit_fetch(
             [0, 1, 2].map(|i| ReadTarget::new(obj, ByteRead::range(i * 16 * 1024, 16 * 1024))),
             FetchPriority::Normal,
@@ -1142,7 +1142,7 @@ mod runtime_suite {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _: &mut EvalCx<'_>,
+            _: &mut LeafDecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let mut requests = Vec::new();
             self.reads(rows, &mut requests);
@@ -2093,7 +2093,7 @@ mod runtime_suite {
                 &self,
                 rows: &RowSet,
                 _bufs: &ReadBuffers,
-                _cx: &mut EvalCx<'_>,
+                _cx: &mut LeafDecodeContext<'_>,
             ) -> VortexResult<ArrayRef> {
                 let mut out = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
                 for range in rows.to_runs_vec() {
@@ -2414,7 +2414,7 @@ mod runtime_suite {
             assert_eq!(accountant.underflows(), 0);
 
             // (d2) Re-populate warm blocks and drop `ScanRuntime` WITHOUT calling `clear_caches()` ->
-            // `S3FifoInner::drop` must shrink `HostMemoryAccountant` to exact `0 B`!
+            // `S3FifoShardState::drop` must shrink `HostMemoryAccountant` to exact `0 B`!
             let (plan_a3, program_a3) =
                 SingleI64Table::build_morsel_plan(obj_a, MORSELS_A, ROWS_PER_MORSEL);
             let out_a3 = drain_scan_values(&runtime, plan_a3, program_a3, 2).await?;

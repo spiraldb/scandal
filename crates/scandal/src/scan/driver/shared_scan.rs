@@ -3,8 +3,8 @@
 //! futures until completion, handoff or drop. The scheduler accounts for I/O
 //! grants and retained bytes through the execution's scope.
 
-use crate::budget::segment_budget::ConsumerTurn;
-use crate::sync::Callbacks;
+use crate::budget::segment_budget::InputProgressGuard;
+use crate::sync::CallbackPanicGuard;
 use parking_lot::Mutex;
 use std::sync::{Arc, OnceLock, Weak};
 use vortex_error::VortexError;
@@ -44,11 +44,11 @@ enum ScanStopReason {
 /// A suspended compute consumer can still return host memory. The pool
 /// needs only one such promise per run. Bytes remain owned by their actual
 /// buffers, even when closing input revokes the promise.
-pub(in crate::scan) struct DeferredTurn(Mutex<Option<ConsumerTurn>>);
+pub(in crate::scan) struct DeferredInputProgressGuard(Mutex<Option<InputProgressGuard>>);
 
-impl std::fmt::Debug for DeferredTurn {
+impl std::fmt::Debug for DeferredInputProgressGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DeferredTurn")
+        f.write_str("DeferredInputProgressGuard")
     }
 }
 
@@ -62,7 +62,7 @@ pub(in crate::scan) struct SharedScan {
     pub(in crate::scan) bindings: Arc<ComputeBindings>,
     pub(in crate::scan) telemetry: Arc<SharedScanTelemetry>,
     stop_reason: OnceLock<Mutex<ScanStopReason>>,
-    deferred: Mutex<Weak<DeferredTurn>>,
+    deferred: Mutex<Weak<DeferredInputProgressGuard>>,
     pub(in crate::scan) options: ScanOptions,
     pub(in crate::scan) output: OutputControl,
     pub(in crate::scan) request: Arc<ExpansionRequest>,
@@ -71,7 +71,10 @@ pub(in crate::scan) struct SharedScan {
 impl SharedScan {
     /// Serialize publication with terminal cleanup. No late handoff can
     /// install a consumer after the terminal sweep has passed.
-    pub(in crate::scan) fn defer(&self, turn: ConsumerTurn) -> Option<Arc<DeferredTurn>> {
+    pub(in crate::scan) fn defer(
+        &self,
+        turn: InputProgressGuard,
+    ) -> Option<Arc<DeferredInputProgressGuard>> {
         let mut deferred = self.deferred.lock();
         if self.stop_reason.get().is_some() {
             return None;
@@ -79,7 +82,7 @@ impl SharedScan {
         if let Some(active) = deferred.upgrade() {
             return Some(active);
         }
-        let active = Arc::new(DeferredTurn(Mutex::new(Some(turn))));
+        let active = Arc::new(DeferredInputProgressGuard(Mutex::new(Some(turn))));
         *deferred = Arc::downgrade(&active);
         Some(active)
     }
@@ -87,8 +90,11 @@ impl SharedScan {
     // Keep the pool from declaring a hard refusal during reentrant wakes
     // between withdrawal of demand and the last synchronous refund.
     fn close_input(&self, discard_output: bool) {
-        let _callbacks = Callbacks::enter();
-        let _cleanup = self.scheduler.budget().and_then(|b| b.consumer_turn());
+        let _callbacks = CallbackPanicGuard::enter();
+        let _cleanup = self
+            .scheduler
+            .budget()
+            .and_then(|b| b.input_progress_guard());
         debug_assert!(self.stop_reason.get().is_some());
         let active = std::mem::take(&mut *self.deferred.lock()).upgrade();
         if let Some(active) = active {
@@ -111,7 +117,7 @@ impl SharedScan {
 
     pub(in crate::scan) fn peers(&self) -> usize {
         self.steal_pool
-            .members
+            .registry
             .read()
             .deques
             .len()

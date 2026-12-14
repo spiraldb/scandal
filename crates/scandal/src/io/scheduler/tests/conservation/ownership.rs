@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
-use crate::host::ReadAck;
+use crate::host::ReadCompletion;
 use crate::io::{IoRequest, IoResourceSnapshot, IoScope, PhysicalReadId, ReadBatch};
 
 mod cases;
@@ -136,7 +136,7 @@ struct Run {
     targets: [[ReadTarget; 2]; 2],
     scopes: BTreeMap<Slot, IoScope>,
     batches: BTreeMap<Slot, ReadBatch>,
-    acks: BTreeMap<(usize, u64), ReadAck>,
+    acks: BTreeMap<(usize, u64), ReadCompletion>,
     views: BTreeMap<Alias, ByteBuffer>,
 }
 

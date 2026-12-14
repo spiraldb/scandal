@@ -32,9 +32,9 @@ pub(crate) use projection::SchemaProjection;
 
 use super::Plan;
 use super::traits::{
-    AggRequest, AggregateFnRef, BoundExpression, EvalCx, Field, FieldId, FieldMask, FieldMaskOps,
-    FieldPath, FieldTable, IoCx, IoRequest, LeafNode, ReadBuffers, ReadPreview, RowSet,
-    SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, AggregateFnRef, BoundExpression, Field, FieldId, FieldMask, FieldMaskOps,
+    FieldPath, FieldTable, IoRequest, LeafDecodeContext, LeafNode, NodeIo, ReadBuffers,
+    ReadPreview, RowSet, SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 // ============================================================================
@@ -95,7 +95,7 @@ impl LeafNode for ConstantLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let len = usize::try_from(rows.len())
             .map_err(|_| vortex_err!("ConstantLeaf RowSet length overflow: {}", rows.len()))?;
@@ -168,7 +168,7 @@ impl ZoneSource for ConstantEvidenceSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if self.row_count == 0 {
             return ready(Ok(None)).boxed();
@@ -197,7 +197,7 @@ impl ZoneSource for ConstantEvidenceSource {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         if live_zones.zone_count() != self.zone_bounds().len() || !live_zones.contains(0) {
             return ready(Ok(vec![None; live_zones.selected_count()])).boxed();
@@ -340,7 +340,7 @@ impl LeafNode for RowIdLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut EvalCx<'_>,
+        _cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let len = usize::try_from(rows.len())
             .map_err(|_| vortex_err!("RowIdLeaf RowSet length overflow: {}", rows.len()))?;
@@ -419,16 +419,16 @@ impl LeafNode for RowIdLeaf {
 /// or `NonNullable -> Nullable`).
 #[derive(Clone, Debug)]
 pub struct CastLeaf {
-    inner: Arc<dyn LeafNode>,
+    input: Arc<dyn LeafNode>,
     target_dtype: DType,
 }
 
 impl CastLeaf {
-    /// Wraps `inner` to cast decoded arrays into `target_dtype`.
+    /// Wraps `input` to cast decoded arrays into `target_dtype`.
     #[must_use]
-    pub fn new(inner: Arc<dyn LeafNode>, target_dtype: DType) -> Self {
+    pub fn new(input: Arc<dyn LeafNode>, target_dtype: DType) -> Self {
         Self {
-            inner,
+            input,
             target_dtype,
         }
     }
@@ -449,7 +449,7 @@ impl CastLeaf {
 
 impl LeafNode for CastLeaf {
     fn row_count(&self) -> u64 {
-        self.inner.row_count()
+        self.input.row_count()
     }
 
     fn dtype(&self) -> &DType {
@@ -457,20 +457,20 @@ impl LeafNode for CastLeaf {
     }
 
     fn seekable_granularity(&self) -> SeekGranularity {
-        self.inner.seekable_granularity()
+        self.input.seekable_granularity()
     }
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        self.inner.reads(rows, out);
+        self.input.reads(rows, out);
     }
 
     fn decode(
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut EvalCx<'_>,
+        cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
-        let arr = self.inner.decode(rows, bufs, cx)?;
+        let arr = self.input.decode(rows, bufs, cx)?;
         if arr.dtype() == &self.target_dtype {
             Ok(arr)
         } else {
@@ -497,7 +497,7 @@ pub enum FieldMapping {
 /// demand for ONLY projected/filtered columns.
 #[derive(Clone, Debug)]
 pub struct RemapFieldTable {
-    inner: Arc<dyn FieldTable>,
+    physical_fields: Arc<dyn FieldTable>,
     row_count: u64,
     table_dtype: DType,
     mappings: Arc<[FieldMapping]>,
@@ -506,7 +506,7 @@ pub struct RemapFieldTable {
 impl RemapFieldTable {
     /// Creates a [`RemapFieldTable`] for `table_dtype` (`DType::Struct`) and per-field `mappings`.
     pub fn new(
-        inner: Arc<dyn FieldTable>,
+        physical_fields: Arc<dyn FieldTable>,
         row_count: u64,
         table_dtype: DType,
         mappings: Vec<FieldMapping>,
@@ -525,7 +525,7 @@ impl RemapFieldTable {
             );
         }
         Ok(Self {
-            inner,
+            physical_fields,
             row_count,
             table_dtype,
             mappings: Arc::from(mappings),
@@ -543,7 +543,7 @@ impl RemapFieldTable {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            return FieldMaskOps::from_field_indices(self.inner.dtype(), &indices);
+            return FieldMaskOps::from_field_indices(self.physical_fields.dtype(), &indices);
         }
         masks
             .iter()
@@ -559,7 +559,7 @@ impl RemapFieldTable {
                     return None;
                 };
                 let physical = self
-                    .inner
+                    .physical_fields
                     .dtype()
                     .as_struct_fields_opt()?
                     .field_name(id.0)?;
@@ -601,7 +601,7 @@ impl FieldTable for RemapFieldTable {
         }
         match self.mappings.get(field.0)? {
             // A cast changes the decoded values, but reads the same physical rows.
-            FieldMapping::Physical(id) => self.inner.preview_reads(*id, row_count, rows),
+            FieldMapping::Physical(id) => self.physical_fields.preview_reads(*id, row_count, rows),
             FieldMapping::Constant(_) | FieldMapping::RowId { .. } => {
                 Some(ReadPreview::Exact(Vec::new()))
             }
@@ -614,11 +614,14 @@ impl FieldTable for RemapFieldTable {
         };
         let requested = FieldMaskOps::resolve_struct_indices(&self.table_dtype, masks);
 
-        let inner_masks = self.physical_masks(masks, &requested);
-        let phys_plans: FxHashMap<usize, Arc<Plan>> = if inner_masks.is_empty() {
+        let physical_masks = self.physical_masks(masks, &requested);
+        let phys_plans: FxHashMap<usize, Arc<Plan>> = if physical_masks.is_empty() {
             FxHashMap::default()
         } else {
-            self.inner.fields(&inner_masks)?.into_iter().collect()
+            self.physical_fields
+                .fields(&physical_masks)?
+                .into_iter()
+                .collect()
         };
 
         let mut out = Vec::with_capacity(requested.len());
@@ -629,16 +632,13 @@ impl FieldTable for RemapFieldTable {
             let plan = match &self.mappings[t_idx] {
                 FieldMapping::Physical(src_id) => {
                     let src_plan = phys_plans.get(&src_id.0).ok_or_else(|| {
-                        vortex_err!(
-                            "RemapFieldTable inner FieldTable missing physical {:?}",
-                            src_id
-                        )
+                        vortex_err!("RemapFieldTable missing physical field {:?}", src_id)
                     })?;
                     // A format can lower only the requested nested subfields. Keep
                     // that projected type when the declared field is unchanged.
                     if target_dt.is_nested()
                         && self
-                            .inner
+                            .physical_fields
                             .dtype()
                             .as_struct_fields_opt()
                             .and_then(|fields| fields.field_by_index(src_id.0))
@@ -668,14 +668,14 @@ impl FieldTable for RemapFieldTable {
     }
 
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
-        self.inner.validity()
+        self.physical_fields.validity()
     }
 
     fn object_ids(&self) -> Option<Vec<crate::io::ObjectId>> {
-        self.inner.object_ids()
+        self.physical_fields.object_ids()
     }
 
     fn seek_granularity(&self) -> Option<SeekGranularity> {
-        self.inner.seek_granularity()
+        self.physical_fields.seek_granularity()
     }
 }

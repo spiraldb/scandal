@@ -24,7 +24,7 @@ use rustc_hash::FxHashMap;
 
 use crate::SharedIoPump;
 use crate::object_store_driver::ObjectRevision;
-use crate::shared_pump::PumpActivity;
+use crate::shared_pump::PumpActivityGuard;
 use scandal::budget::{S3FifoStats, SegmentBudget};
 use scandal::cache::{CacheWriterGuard, ScanKvCache};
 use scandal::host::HostIoDriver;
@@ -54,13 +54,13 @@ pub const DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES: usize = 256 * 1024;
 
 /// RAII activity guard keeping [`ScanRuntime`]'s shared [`SharedIoPump`] active across
 /// concurrent metadata/footer inspections while sibling scan partitions start and finish.
-pub struct RuntimeIoGuard {
-    _lease: PumpActivity,
+pub struct RuntimePumpGuard {
+    _lease: PumpActivityGuard,
 }
 
-impl fmt::Debug for RuntimeIoGuard {
+impl fmt::Debug for RuntimePumpGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RuntimeIoGuard").finish()
+        f.debug_struct("RuntimePumpGuard").finish()
     }
 }
 
@@ -303,11 +303,11 @@ impl ScanRuntime {
         self.io_limits
     }
 
-    /// Acquires an RAII [`RuntimeIoGuard`] keeping the shared [`SharedIoPump`] active during
+    /// Acquires an RAII [`RuntimePumpGuard`] keeping the shared [`SharedIoPump`] active during
     /// metadata/footer discovery even when sibling scan streams finish concurrently.
     #[must_use]
-    pub fn acquire_io_guard(&self) -> RuntimeIoGuard {
-        RuntimeIoGuard {
+    pub fn acquire_io_guard(&self) -> RuntimePumpGuard {
+        RuntimePumpGuard {
             _lease: self.pump.acquire_activity(),
         }
     }

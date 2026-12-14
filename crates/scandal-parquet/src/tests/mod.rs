@@ -36,7 +36,7 @@ use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentit
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, ColMask, CompareOperator, FieldId, FieldMask, FieldMaskOps, FloatOrder,
-    IndexEvidence, IoCx, MetadataRequest, Plan, ReadPreview, RowSequence, RowSet,
+    IndexEvidence, MetadataRequest, NodeIo, Plan, ReadPreview, RowSequence, RowSet,
     ScalarCompareMode, SecondaryIndex, SeekGranularity, ValueBound, ZoneSelection, ZoneSource,
     bound,
 };
@@ -134,11 +134,11 @@ fn two_phase_metadata_prunes_row_groups_and_skips_unneeded_page_indexes() -> Vor
     let program = ScanProgram::compile(&root_dt, Some(pred), proj_cols.clone())?;
 
     let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
-    let mut io_cx = IoCx::new(&scope, &mut io_sess);
+    let mut node_io = NodeIo::new(&scope, &mut io_sess);
     let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
         &scheduler,
         &file_bytes,
-        loader.load_pruned(&proj_cols, program.conjuncts(), &session, &mut io_cx),
+        loader.load_pruned(&proj_cols, program.conjuncts(), &session, &mut node_io),
     )?;
 
     assert_eq!(
@@ -441,11 +441,11 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
 
     // `tiny == 25` sits INSIDE min..max `[10, 30]`, so min/max CANNOT prune it — ONLY 2-RTT `ArrowSbbf` prunes it!
     let eq_absent = bound::eq(bound::col("tiny", root_dt.clone()), bound::lit(25_i8));
-    let mut io_cx = IoCx::new(&scope, &mut io_sess);
+    let mut node_io = NodeIo::new(&scope, &mut io_sess);
     let (answer, gets, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        zone_src.eval_index(&eq_absent, 0..3, &mut io_cx),
+        zone_src.eval_index(&eq_absent, 0..3, &mut node_io),
     )?;
     assert_eq!(
         answer,
@@ -464,11 +464,11 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
         bound::col("flt", root_dt),
         bound::lit(0.0_f64),
     );
-    let mut io_cx2 = IoCx::new(&scope, &mut io_sess);
+    let mut node_io2 = NodeIo::new(&scope, &mut io_sess);
     let (answer, gets, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        zone_src.eval_index(&eq_pos_zero, 0..3, &mut io_cx2),
+        zone_src.eval_index(&eq_pos_zero, 0..3, &mut node_io2),
     )?;
     assert_eq!(gets, 1, "A known filter length needs only one read");
     assert_eq!(
@@ -916,7 +916,7 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     );
     let scope = scheduler.scope();
     let mut session_io = scope.session();
-    let mut io = IoCx::new(&scope, &mut session_io);
+    let mut io = NodeIo::new(&scope, &mut session_io);
     let one = ZoneSelection::all(1);
     let (full, _, _) = run_sans_io(
         &scheduler,

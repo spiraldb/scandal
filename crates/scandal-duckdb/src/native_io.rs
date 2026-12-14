@@ -38,7 +38,7 @@ use std::thread::ThreadId;
 
 use parking_lot::Condvar;
 use parking_lot::Mutex;
-use scandal::host::{IssuedReads, ReadAck};
+use scandal::host::{IssuedReads, ReadCompletion};
 use scandal::io::ByteRead;
 use scandal::io::IoScheduler;
 use scandal::io::ObjectId;
@@ -601,7 +601,7 @@ impl DuckDbIo {
     }
 
     /// Performs `read` and completes it. A reader that panics fails the read.
-    fn perform(&self, (read, ack): (PhysicalRead, ReadAck)) {
+    fn perform(&self, (read, ack): (PhysicalRead, ReadCompletion)) {
         if cfg!(test) {
             NATIVE_IO_STATS.reads.fetch_add(1, Ordering::Relaxed);
         }
@@ -622,7 +622,7 @@ impl DuckDbIo {
 /// One read for DuckDB to run. Dropped without running, it fails the read, so no fetch of it
 /// waits forever.
 pub(crate) struct DuckDbReadTask {
-    read: Option<(PhysicalRead, ReadAck)>,
+    read: Option<(PhysicalRead, ReadCompletion)>,
     io: DuckDbIo,
     /// The thread that stepped the worker and formed the read.
     origin: ThreadId,

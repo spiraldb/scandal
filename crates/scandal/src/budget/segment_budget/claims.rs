@@ -10,7 +10,7 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::io::{DeviceId, MemoryPlacement};
 
-use super::{CachedPermit, HostMemoryAccountant, SegmentBudget};
+use super::{HostMemoryAccountant, ResidentBytesPermit, SegmentBudget};
 
 const HOST: MemoryPlacement = MemoryPlacement::Host;
 const DEVICE: MemoryPlacement = MemoryPlacement::Device(DeviceId(7));
@@ -65,8 +65,8 @@ fn competing_claims_share_capacity_and_only_one_transfer_can_overshoot() {
 
 #[derive(Debug, Default)]
 struct Reentrant {
-    grow_victim: Mutex<Option<CachedPermit>>,
-    shrink_victim: Mutex<Option<CachedPermit>>,
+    grow_victim: Mutex<Option<ResidentBytesPermit>>,
+    shrink_victim: Mutex<Option<ResidentBytesPermit>>,
     used: AtomicUsize,
 }
 

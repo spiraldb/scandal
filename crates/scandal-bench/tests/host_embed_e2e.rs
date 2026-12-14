@@ -86,7 +86,7 @@ fn open_plan_sync(
         .ok_or_else(|| vortex_error::vortex_err!("object {obj_id:?} is not registered"))?;
     let scope = scheduler.scope();
     let mut io_session = scope.session();
-    let mut io_cx = scandal::plan::IoCx::new(&scope, &mut io_session);
+    let mut node_io = scandal::plan::NodeIo::new(&scope, &mut io_session);
     let mut fut = Box::pin(open_planned(
         format,
         &spec,
@@ -95,7 +95,7 @@ fn open_plan_sync(
                 .with_requirements(requirements)
                 .with_hints(hints))
         },
-        &mut io_cx,
+        &mut node_io,
     ));
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
@@ -122,8 +122,8 @@ async fn open_plan_async(
         .ok_or_else(|| vortex_error::vortex_err!("object {obj_id:?} is not registered"))?;
     let scope = scheduler.scope();
     let mut io_session = scope.session();
-    let mut io_cx = scandal::plan::IoCx::new(&scope, &mut io_session);
-    let mut fut = Box::pin(open_full(format, &spec, hints, &mut io_cx));
+    let mut node_io = scandal::plan::NodeIo::new(&scope, &mut io_session);
+    let mut fut = Box::pin(open_full(format, &spec, hints, &mut node_io));
     loop {
         let polled = {
             let waker = std::task::Waker::noop();
@@ -992,7 +992,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
             &self,
             rows: &scandal::plan::RowSet,
             _bufs: &scandal::plan::ReadBuffers,
-            _cx: &mut scandal::plan::EvalCx<'_>,
+            _cx: &mut scandal::plan::LeafDecodeContext<'_>,
         ) -> VortexResult<vortex_array::ArrayRef> {
             let len = self.0.len() as u64;
             if rows.len() == len {

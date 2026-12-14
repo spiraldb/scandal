@@ -1,23 +1,23 @@
 use std::sync::Arc;
 use std::task::{Wake, Waker};
 
-use super::{Charge, DequeSummary, MIN_PENDING_BYTES, StealPool, StealableTask, Totals};
+use super::{DequeSummary, DequeTotals, MIN_PENDING_BYTES, StealPool, StealableTask, TaskWeight};
 
-fn rescan(charges: &[Charge]) -> DequeSummary {
+fn rescan(weights: &[TaskWeight]) -> DequeSummary {
     let mut summary = DequeSummary::default();
-    for charge in charges {
-        match *charge {
-            Charge::Pending(bytes) => {
+    for weight in weights {
+        match *weight {
+            TaskWeight::Pending(bytes) => {
                 summary.pending_count += 1;
                 summary.pending_bytes = summary
                     .pending_bytes
                     .saturating_add(bytes.max(MIN_PENDING_BYTES));
             }
-            Charge::Emit(bytes) | Charge::Unlock(bytes) => {
+            TaskWeight::Emit(bytes) | TaskWeight::Unlock(bytes) => {
                 summary.ready_count += 1;
                 summary.ready_bytes = summary.ready_bytes.saturating_add(bytes);
-                summary.has_ready_emit |= matches!(charge, Charge::Emit(_));
-                summary.has_ready_unlock |= matches!(charge, Charge::Unlock(_));
+                summary.has_ready_emit |= matches!(weight, TaskWeight::Emit(_));
+                summary.has_ready_unlock |= matches!(weight, TaskWeight::Unlock(_));
             }
         }
     }
@@ -26,10 +26,10 @@ fn rescan(charges: &[Charge]) -> DequeSummary {
 
 #[test]
 fn mixed_slot_removals_undo_saturation_and_clear_only_the_last_ready_flag() {
-    let mut totals = Totals::default();
+    let mut totals = DequeTotals::default();
     let mut slots = Vec::new();
     for bytes in [0, 1, 4095, 4096, 4097, usize::MAX, usize::MAX, 73] {
-        for make in [Charge::Pending, Charge::Unlock, Charge::Emit] {
+        for make in [TaskWeight::Pending, TaskWeight::Unlock, TaskWeight::Emit] {
             totals.add(make(bytes));
             slots.push(make(bytes));
             assert_eq!(totals.summary(), rescan(&slots));
@@ -51,7 +51,7 @@ fn owner_pops_peer_thefts_and_handoffs_match_fifo_rescan() {
     for wave in 0..16 {
         for est_bytes in [usize::MAX, wave, 0, 1000] {
             owner.push_back(StealableTask::BenchDummy { est_bytes });
-            slots.push(Charge::Emit(est_bytes));
+            slots.push(TaskWeight::Emit(est_bytes));
             assert_eq!(owner.summary(), rescan(&slots));
         }
         assert!(pool.try_steal(&peer, &mut hint).is_some());
@@ -105,7 +105,7 @@ struct RetireOnWake(Arc<StealPool>);
 impl Wake for RetireOnWake {
     fn wake(self: Arc<Self>) {
         assert!(
-            self.0.members.try_write().is_some(),
+            self.0.registry.try_write().is_some(),
             "worker retirement would deadlock"
         );
         assert_eq!(self.0.total_len(), 0);

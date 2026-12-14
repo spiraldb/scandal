@@ -167,7 +167,7 @@ impl LazyNode for BusyFile {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let mut batch = io.submit_fetch([self.1], FetchPriority::Normal);
         let mut polls = 0;

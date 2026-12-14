@@ -9,7 +9,7 @@ pub mod segment_cache;
 
 pub use s3_fifo::{CacheTier, PinnedKind, S3FifoCache, S3FifoStats};
 pub use segment_budget::{
-    BudgetAcquire, BudgetIntent, CachedPermit, HostMemoryAccountant, PioneerGuard, PioneerKey,
-    SegmentBudget, SegmentPermit,
+    ActiveBytesPermit, BudgetAcquire, BudgetIntent, HostMemoryAccountant, PioneerKey,
+    PioneerRegistration, ResidentBytesPermit, SegmentBudget,
 };
 pub use segment_cache::DetachPolicy;

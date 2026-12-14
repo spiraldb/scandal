@@ -5,11 +5,11 @@ use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 
-use super::super::reservation::Acknowledging;
-use crate::budget::{CachedPermit, DetachPolicy};
+use super::super::reservation::ReadReleaseGuard;
+use crate::budget::{DetachPolicy, ResidentBytesPermit};
 use crate::io::scope::ScopeId;
 use crate::io::types::{ByteRead, MemoryPlacement, PhysicalReadResult};
-use crate::sync::Callbacks;
+use crate::sync::CallbackPanicGuard;
 
 use super::super::demand::{
     CoalescedSlab, DeferredCacheDrops, DemandEntry, DemandEntryState, DemandKey, FetchSubscriber,
@@ -128,7 +128,7 @@ impl Interest {
                 .slices
                 .into_iter()
                 .find(|(i, _)| member_keys[*i].0 == physical)
-                && let Some(alignment) = Callbacks::invoke(|| parent.alignment())
+                && let Some(alignment) = CallbackPanicGuard::invoke(|| parent.alignment())
             {
                 retention.held.push((
                     index,
@@ -143,8 +143,8 @@ impl Interest {
             return retention;
         }
         if let Some((offset, end)) = self.slab
-            && let Some(grant) =
-                Grant::acquire(scheduler, parent.len(), MemoryPlacement::Host, funded)
+            && let Some(funding) =
+                RetentionFunding::acquire(scheduler, parent.len(), MemoryPlacement::Host, funded)
         {
             retention.gap = self.gap.then(Gap::default);
             retention.slab = Some(CoalescedSlab {
@@ -152,13 +152,13 @@ impl Interest {
                 placement: MemoryPlacement::Host,
                 offset,
                 end,
-                buffer: if grant.0.is_some() {
+                buffer: if funding.0.is_some() {
                     BufferHandle::new_host(parent.as_host().detach())
                 } else {
                     parent.clone()
                 },
                 owners: Default::default(),
-                _permit: grant.0,
+                _permit: funding.0,
             });
             return retention;
         }
@@ -178,7 +178,7 @@ impl Interest {
                 && scheduler
                     .budget()
                     .is_some_and(|b| b.can_cache_segment(parent.len()));
-            if let Some(mut grant) = Grant::acquire(scheduler, len, placement, shared)
+            if let Some(mut funding) = RetentionFunding::acquire(scheduler, len, placement, shared)
                 && let Ok(buffer) = scheduler.slice_member(
                     parent,
                     parent.len(),
@@ -193,7 +193,7 @@ impl Interest {
                 )
             {
                 let buffer = if funded
-                    && let Some(permit) = grant.0.take()
+                    && let Some(permit) = funding.0.take()
                     && let Some(bytes) = buffer.as_host_opt()
                 {
                     BufferHandle::new_host(permit.attach(bytes.clone()))
@@ -206,7 +206,7 @@ impl Interest {
                         backing: if shared { physical.len() } else { len },
                         alignment: buffer.alignment(),
                         buffer,
-                        _permit: grant.0,
+                        _permit: funding.0,
                     }),
                 ));
             }
@@ -217,9 +217,9 @@ impl Interest {
 
 /// An absent permit means an already paid alias or unlimited caching.
 /// A failed acquisition yields no grant.
-struct Grant(Option<CachedPermit>);
+struct RetentionFunding(Option<ResidentBytesPermit>);
 
-impl Grant {
+impl RetentionFunding {
     fn acquire(
         scheduler: &IoScheduler,
         len: usize,
@@ -286,7 +286,7 @@ impl Retention {
         &mut self,
         index: usize,
         entry: &mut DemandEntry,
-        ack: &mut Acknowledging<'_>,
+        ack: &mut ReadReleaseGuard<'_>,
     ) -> bool {
         while self
             .held

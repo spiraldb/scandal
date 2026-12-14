@@ -17,7 +17,7 @@ use crate::host::MemoryObjectDriver;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{SortOrder, ZoneKeySpan};
 use crate::plan::{
-    ColMask, ConstantLeaf, DeleteSource, FieldId, IoCx, PartitionRowIndex, PartitionSource, Plan,
+    ColMask, ConstantLeaf, DeleteSource, FieldId, NodeIo, PartitionRowIndex, PartitionSource, Plan,
     RowSet, ShareId,
 };
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
@@ -146,7 +146,7 @@ impl DeleteSource for Unresolved {
     fn fetch_deleted<'a>(
         &'a self,
         _: &'a RowSet,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         unreachable!("opening a sorted probe cannot issue delete I/O")
     }

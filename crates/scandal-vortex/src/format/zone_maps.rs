@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadTarget};
-use scandal::plan::{FieldId, IoCx};
+use scandal::plan::{FieldId, NodeIo};
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -43,7 +43,7 @@ impl VortexFileNode {
         &self,
         col: FieldId,
         object: ObjectId,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<Option<ZoneStatColumn>> {
         if let Some(cached) = self.zone_bounds.read().get(&col) {
             return Ok(cached.clone());
@@ -223,7 +223,7 @@ impl VortexFileNode {
         footer: &Footer,
         object: ObjectId,
         tail: Option<FooterTail>,
-        io: &mut IoCx<'_>,
+        io: &mut NodeIo<'_>,
     ) -> VortexResult<FxHashMap<u32, BufferHandle>> {
         let mut segments = FxHashMap::default();
         let mut wanted = Vec::new();

@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Wake, Waker};
 
 use scandal::Waiter;
-use scandal::host::ReadAck;
+use scandal::host::ReadCompletion;
 use scandal::io::{ByteRead, PhysicalReadResult};
 use scandal::operator::scan::{
-    ComputeResult, IssuedCompute, ScanParticipant, ScanWorker, WorkerProgress, WorkerStep,
+    ComputeResult, IssuedCompute, ScanLease, ScanWorker, WorkerProgress, WorkerStep,
 };
 use scandal::sync::WaitRegistration;
 use serde::{Deserialize, Serialize};
@@ -73,7 +73,7 @@ struct Actor {
 struct Read {
     offset: usize,
     bytes: usize,
-    ack: ReadAck,
+    ack: ReadCompletion,
 }
 
 enum Task {
@@ -88,7 +88,7 @@ pub(super) struct Host<'a> {
     actors: BTreeMap<usize, Actor>,
     reads: BTreeMap<usize, Read>,
     engine: Engine,
-    _participant: ScanParticipant,
+    _resume_lease: ScanLease,
     ctx: ExecutionCtx,
     output: Vec<Output>,
     next_park: usize,
@@ -108,7 +108,7 @@ impl<'a> Host<'a> {
                 "virtual object exceeds byte cap",
             ));
         }
-        let participant = engine.scan.participate();
+        let resume_lease = engine.scan.acquire_lease();
         let actors = (0..case.workers)
             .map(|id| {
                 (
@@ -128,7 +128,7 @@ impl<'a> Host<'a> {
             tasks: BTreeMap::new(),
             next_ticket: 0,
             engine,
-            _participant: participant,
+            _resume_lease: resume_lease,
             ctx,
             output: vec![],
             next_park: 0,

@@ -11,7 +11,7 @@ use vortex_error::VortexResult;
 
 use scandal::cache::{CanonicalFingerprint, PlanCacheIdentity};
 use scandal::io::ObjectIdentity;
-use scandal::plan::{DeleteSource, IoCx, RowSet};
+use scandal::plan::{DeleteSource, NodeIo, RowSet};
 
 /// Physical storage identity of an Iceberg v2 positional-delete file or v3 Puffin Deletion Vector blob.
 ///
@@ -159,7 +159,7 @@ impl DeleteSource for PosDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        _io: &mut NodeIo<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         self.fetch_calls.fetch_add(1, Ordering::Relaxed);
         let mut deleted = Vec::new();

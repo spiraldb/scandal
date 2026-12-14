@@ -24,8 +24,8 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorker, WorkerStep};
 use scandal::plan::{
-    EvalCx, IoCx, LazyLayout, LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan,
-    ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource, eq, lit, root,
+    LazyLayout, LazyNode, LeafDecodeContext, LeafNode, NodeIo, PartitionRowIndex, PartitionSource,
+    Plan, ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource, eq, lit, root,
 };
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
@@ -363,7 +363,7 @@ impl LeafNode for DataPage {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut EvalCx<'_>,
+        _: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let ids = rows
             .to_runs_vec()
@@ -400,7 +400,7 @@ impl LazyNode for File {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         // Assign pages in open order, independent of how workers split the run.
         let i = self.opens.fetch_add(1, Ordering::Relaxed);
@@ -621,7 +621,7 @@ impl LazyNode for Unopened {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut NodeIo<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async { Ok(RowIdLeaf::new(7, 2).into_plan()) })
     }

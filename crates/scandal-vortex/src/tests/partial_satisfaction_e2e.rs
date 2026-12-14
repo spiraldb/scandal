@@ -39,7 +39,7 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx, bound};
+use scandal::plan::{ColMask, FieldId, NodeIo, bound};
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray, StructArray};
@@ -203,14 +203,14 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let (footer1, plan1) = {
         let scope = sched1.scope();
         let mut io_sess = scope.session();
-        let mut io_cx = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = NodeIo::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj1)
             .with_initial_read_size(256)
             .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
             Some(vx_bytes.len() as u64),
             program_unproj.conjuncts(),
-            &mut io_cx,
+            &mut node_io,
         ));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -326,14 +326,15 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let (_, plan2) = {
         let scope = sched2.scope();
         let mut io_sess = scope.session();
-        let mut io_cx = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = NodeIo::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj2)
             .with_initial_read_size(256)
             .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
-        let mut fut =
-            std::pin::pin!(
-                builder.open_pruned_sans_io(None, program_proj.conjuncts(), &mut io_cx,)
-            );
+        let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
+            None,
+            program_proj.conjuncts(),
+            &mut node_io,
+        ));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {
@@ -517,12 +518,12 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
     let (_, plan) = {
         let scope = sched.scope();
         let mut io_sess = scope.session();
-        let mut io_cx = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = NodeIo::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj);
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
             Some(vx_bytes.len() as u64),
             program.conjuncts(),
-            &mut io_cx,
+            &mut node_io,
         ));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

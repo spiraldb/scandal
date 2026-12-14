@@ -33,7 +33,7 @@ use scandal::plan::{
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult,
+    ByteRead, ColMask, FieldId, IoLimits, IoScheduler, NodeIo, ObjectSpec, PhysicalReadResult,
 };
 use scandal_bench::open::{open_full, open_planned};
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
@@ -693,8 +693,8 @@ async fn measure_scandal_vortex_median(
             let scope = scheduler.scope();
             let mut io_sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scope, &mut io_sess);
-                open_full(&format, &spec, hints, &mut io_cx).await
+                let mut node_io = NodeIo::new(&scope, &mut io_sess);
+                open_full(&format, &spec, hints, &mut node_io).await
             });
             let (node, plan) = loop {
                 let drv_waiter = scheduler.driver_waiter();
@@ -1627,12 +1627,12 @@ async fn bench_scandal_vortex_filtered_or_agg(
             let scope = scheduler.scope();
             let mut io_sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut io_cx = IoCx::new(&scope, &mut io_sess);
+                let mut node_io = NodeIo::new(&scope, &mut io_sess);
                 open_planned(
                     &format,
                     &spec,
                     |_| Ok(request.clone().with_hints(hints)),
-                    &mut io_cx,
+                    &mut node_io,
                 )
                 .await
             });

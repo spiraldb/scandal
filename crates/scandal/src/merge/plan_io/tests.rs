@@ -8,7 +8,7 @@ use vortex_error::{VortexResult, vortex_ensure};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::ListMapping;
 use crate::plan::combinators::ConstantLeaf;
-use crate::plan::{ColMask, EvalCx, IoRequest, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::plan::{ColMask, IoRequest, LeafDecodeContext, LeafNode, Plan, ReadBuffers, RowSet};
 
 use super::MergePlanIo;
 
@@ -45,7 +45,7 @@ impl LeafNode for RequestedRows {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut EvalCx<'_>,
+        cx: &mut LeafDecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         vortex_ensure!(
             self.requested

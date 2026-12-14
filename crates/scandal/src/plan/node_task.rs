@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use futures::task::{ArcWake, waker_ref};
 use vortex_error::{VortexResult, vortex_err};
 
-use super::IoCx;
+use super::NodeIo;
 use crate::budget::segment_budget::InputWait;
 use crate::io::read_batch::TaskInputs;
 use crate::io::{IoScheduler, IoScope};
@@ -65,7 +65,11 @@ impl<Out: Send + 'static> NodeTask<Out> {
     where
         T: ?Sized + Send + Sync + 'static,
         Arg: Send + Sync + 'static,
-        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
+        F: for<'a, 's> FnOnce(
+                &'a T,
+                &'a Arg,
+                &'a mut NodeIo<'s>,
+            ) -> BoxFuture<'a, VortexResult<Out>>
             + Send
             + 'static,
     {
@@ -81,7 +85,11 @@ impl<Out: Send + 'static> NodeTask<Out> {
     where
         T: ?Sized + Send + Sync + 'static,
         Arg: Send + Sync + 'static,
-        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
+        F: for<'a, 's> FnOnce(
+                &'a T,
+                &'a Arg,
+                &'a mut NodeIo<'s>,
+            ) -> BoxFuture<'a, VortexResult<Out>>
             + Send
             + 'static,
     {
@@ -97,7 +105,11 @@ impl<Out: Send + 'static> NodeTask<Out> {
     where
         T: ?Sized + Send + Sync + 'static,
         Arg: Send + Sync + 'static,
-        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
+        F: for<'a, 's> FnOnce(
+                &'a T,
+                &'a Arg,
+                &'a mut NodeIo<'s>,
+            ) -> BoxFuture<'a, VortexResult<Out>>
             + Send
             + 'static,
     {
@@ -125,7 +137,11 @@ impl<Out: Send + 'static> NodeTask<Out> {
     where
         T: ?Sized + Send + Sync + 'static,
         Arg: Send + Sync + 'static,
-        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
+        F: for<'a, 's> FnOnce(
+                &'a T,
+                &'a Arg,
+                &'a mut NodeIo<'s>,
+            ) -> BoxFuture<'a, VortexResult<Out>>
             + Send
             + 'static,
     {
@@ -133,7 +149,7 @@ impl<Out: Send + 'static> NodeTask<Out> {
         let flushed_fetches = session.flushed_fetches_counter();
         let task = inputs.clone();
         let future = Box::pin(async move {
-            let mut io = IoCx::new(&scope, &mut session);
+            let mut io = NodeIo::new(&scope, &mut session);
             if task.is_some() {
                 io.task_inputs = task.as_ref();
             }
@@ -282,7 +298,7 @@ mod tests {
                 Box::pin(async move {
                     let child = io.child_scope();
                     let mut session = child.session();
-                    let mut nested = crate::plan::IoCx::new(&child, &mut session);
+                    let mut nested = crate::plan::NodeIo::new(&child, &mut session);
                     nested
                         .fetch([ReadTarget::new(*object, ByteRead::range(0, 8))])
                         .await?;

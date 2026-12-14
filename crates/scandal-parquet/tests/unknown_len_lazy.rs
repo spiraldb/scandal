@@ -15,7 +15,7 @@ use parquet::schema::types::ColumnPath;
 use scandal::format::{ExpansionRequest, LayoutRequirements};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{FieldMask, FieldPath, IoCx, LazyNode, Plan, col, eq, gt_eq, lit};
+use scandal::plan::{FieldMask, FieldPath, LazyNode, NodeIo, Plan, col, eq, gt_eq, lit};
 use scandal_parquet::{ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -85,7 +85,7 @@ fn expand_query(
 ) -> VortexResult<(Arc<Plan>, usize)> {
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = NodeIo::new(&scope, &mut session);
     let mut fut = node.expand(&request, &mut io);
     let mut cx = Context::from_waker(Waker::noop());
     let mut reads = 0;

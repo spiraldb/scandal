@@ -16,30 +16,30 @@ use crate::budget::SegmentBudget;
 use crate::budget::segment_budget::InputWait;
 use crate::io::IoSession;
 use crate::io::scheduler::IoScheduler;
-use crate::io::scheduler::ReadAhead;
+use crate::io::scheduler::ReadAheadLease;
 use crate::io::session::{SessionId, StagedReads};
 
 mod pulls;
 pub(crate) use pulls::ParkedPulls;
-use pulls::Sponsors;
+use pulls::PullDependency;
 
 /// A host refusal belongs only to the pull which encountered it.
 /// Holding this witness cannot prolong the wait or keep a consumer alive.
 #[derive(Clone)]
-pub(in crate::io) enum RequiredBy {
+pub(in crate::io) enum DemandOrigin {
     Direct,
-    Pull(Pull, Option<u64>),
+    Pull(PullSnapshot, Option<u64>),
 }
 
 /// Registration snapshots only the denials this particular batch has
 /// seen before the worker parked. Concurrent drains cannot advance it.
 #[derive(Clone)]
-pub(in crate::io) struct Pull {
+pub(in crate::io) struct PullSnapshot {
     wait: Weak<InputWait>,
     yielded: u64,
 }
 
-impl RequiredBy {
+impl DemandOrigin {
     pub(in crate::io) fn same_pull(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Direct, Self::Direct) => true,
@@ -52,28 +52,28 @@ impl RequiredBy {
 /// Each index belongs to the pool whose grants these waves can return.
 /// It never owns the wave, its buffers or a worker.
 #[derive(Default)]
-pub(crate) struct Unclaimed {
+pub(crate) struct UnclaimedBatchIndex {
     waves: Mutex<BTreeMap<u64, Weak<BatchState>>>,
     round: AtomicU64,
 }
 
-struct Registration {
+struct UnclaimedBatchRegistration {
     budget: SegmentBudget,
     key: u64,
 }
 
-impl Drop for Registration {
+impl Drop for UnclaimedBatchRegistration {
     fn drop(&mut self) {
         self.budget.unclaimed().waves.lock().remove(&self.key);
     }
 }
 
-pub(super) struct Binding {
+pub(super) struct BatchReplay {
     // Only a consumer actually parked on this operation can justify
     // refusing it. No waiter or worker is kept alive by a dependency.
-    waits: SmallVec<[Sponsors; 1]>,
-    registration: Registration,
-    retry: Option<Retry>,
+    waits: SmallVec<[PullDependency; 1]>,
+    registration: UnclaimedBatchRegistration,
+    retry: Option<BatchRetry>,
     // Last completed-input denial observed by this batch. Older
     // parked workers cannot spend the next pull's right to proceed.
     yielded: u64,
@@ -81,13 +81,13 @@ pub(super) struct Binding {
 
 /// Only a claim can spend a retry. Neither a worker change, a driver
 /// pass, nor another slot lost from the same wave starts a new attempt.
-struct Retry {
+struct BatchRetry {
     session: SessionId,
     attempt: u8,
     cutoff: Option<u64>,
 }
 
-impl Retry {
+impl BatchRetry {
     // A paused consumer cannot permanently reserve memory. Conversely,
     // adversarially interleaved pulls can always displace a completed
     // wave. Bound physical work even in that case.
@@ -111,7 +111,7 @@ impl Retry {
     // Each later attempt gives the consumer one more pull to claim its
     // result. Number these opportunities in a single budget-wide order,
     // so a challenger only needs one watermark across all completed waves.
-    fn yield_until(&mut self, index: &Unclaimed, pull: &Pull) -> Option<u64> {
+    fn yield_until(&mut self, index: &UnclaimedBatchIndex, pull: &PullSnapshot) -> Option<u64> {
         let turns = u64::from(self.attempt);
         let end = *self
             .cutoff
@@ -120,7 +120,7 @@ impl Retry {
     }
 }
 
-impl Binding {
+impl BatchReplay {
     pub(super) fn budget(&self) -> &SegmentBudget {
         &self.registration.budget
     }
@@ -138,9 +138,9 @@ impl Binding {
         .then_some(self.registration.key)
     }
 
-    pub(super) fn required_by(&self, slots: &[ReadBatchSlot]) -> Option<RequiredBy> {
-        let pull = self.waits.iter().find_map(Sponsors::first_pending)?;
-        Some(RequiredBy::Pull(pull, self.partial(slots)))
+    pub(super) fn demand_origin(&self, slots: &[ReadBatchSlot]) -> Option<DemandOrigin> {
+        let pull = self.waits.iter().find_map(PullDependency::first_pending)?;
+        Some(DemandOrigin::Pull(pull, self.partial(slots)))
     }
 }
 
@@ -152,8 +152,8 @@ impl BatchSink {
             && cutoff > owner.yielded
         {
             // Later registrations must snapshot the new watermark.
-            for sponsors in &owner.waits {
-                sponsors.seal();
+            for dependencies in &owner.waits {
+                dependencies.seal();
             }
             owner.yielded = cutoff;
         }
@@ -166,7 +166,7 @@ impl SegmentBudget {
     /// No balance is held for unfinished requests.
     pub(in crate::io) fn reclaim_unclaimed(
         &self,
-        driver: Option<(&IoScheduler, Option<SessionId>, &BatchSink, &Pull)>,
+        driver: Option<(&IoScheduler, Option<SessionId>, &BatchSink, &PullSnapshot)>,
         mut funded: impl FnMut() -> bool,
     ) -> (bool, Option<BatchSink>) {
         let candidates: Vec<_> = self.unclaimed().waves.lock().values().cloned().collect();
@@ -205,7 +205,7 @@ impl SegmentBudget {
                     if protected.is_none()
                         && std::ptr::eq(batch.scheduler.as_ptr(), io)
                         && session.is_none_or(|s| s == retry.session)
-                        && owner.waits.iter().any(Sponsors::protect_progress)
+                        && owner.waits.iter().any(PullDependency::protect_progress)
                     {
                         protected = Some(BatchSink(weak));
                         continue;
@@ -222,7 +222,7 @@ impl SegmentBudget {
                     && req.placement().is_host()
                 {
                     if refund.is_none() {
-                        refund = self.consumer_turn();
+                        refund = self.input_progress_guard();
                     }
                     let req = *req;
                     retired.push(std::mem::replace(slot, ReadBatchSlot::Reclaimed(req)));
@@ -248,8 +248,8 @@ impl SegmentBudget {
     }
 }
 
-pub(crate) enum Claim {
-    Ready(Vec<PlacedBuffer>, Option<ReadAhead>),
+pub(crate) enum BatchClaimResult {
+    Ready(Vec<PlacedBuffer>, Option<ReadAheadLease>),
     Restaged {
         batch: ReadBatch,
         retained: usize,
@@ -271,7 +271,9 @@ impl BatchState {
             return false;
         }
         owner.waits.retain(|p| p.retain_active());
-        owner.waits.push(Sponsors::new(wait, group, owner.yielded));
+        owner
+            .waits
+            .push(PullDependency::new(wait, group, owner.yielded));
         true
     }
 }
@@ -293,7 +295,7 @@ impl ReadBatch {
         self.bind(None);
     }
 
-    fn bind(&self, retry: Option<Retry>) {
+    fn bind(&self, retry: Option<BatchRetry>) {
         let mut wave = self.0.wave.lock();
         let Consumer::Direct(Some(budget)) =
             std::mem::replace(&mut wave.consumer, Consumer::Direct(None))
@@ -306,8 +308,8 @@ impl ReadBatch {
             waves.insert(key, Arc::downgrade(&self.0));
             key
         };
-        let registration = Registration { budget, key };
-        wave.consumer = Consumer::Replay(Binding {
+        let registration = UnclaimedBatchRegistration { budget, key };
+        wave.consumer = Consumer::Replay(BatchReplay {
             waits: SmallVec::new(),
             registration,
             retry,
@@ -318,7 +320,7 @@ impl ReadBatch {
     /// A failed transfer always wins. If one host slot was lost, a
     /// surviving sibling may pin the same oversized allocation. Return all
     /// host aliases and reissue the exact set together. Device inputs stay.
-    pub(crate) fn claim(self, session: &mut IoSession) -> VortexResult<Claim> {
+    pub(crate) fn claim(self, session: &mut IoSession) -> VortexResult<BatchClaimResult> {
         self.claim_into(session.id(), &mut session.submits)
     }
 
@@ -326,7 +328,7 @@ impl ReadBatch {
         &self,
         id: SessionId,
         submits: &mut StagedReads,
-    ) -> VortexResult<Claim> {
+    ) -> VortexResult<BatchClaimResult> {
         debug_assert!(self.is_ready());
         let mut wave = self.0.wave.lock();
         let mut slots = wave.take_slots().map_err(|e| vortex_err!("{e}"))?;
@@ -346,12 +348,12 @@ impl ReadBatch {
                     ((req.target, req.placement()), buf)
                 })
                 .collect();
-            return Ok(Claim::Ready(delivered, hints));
+            return Ok(BatchClaimResult::Ready(delivered, hints));
         }
         let Consumer::Replay(binding) = consumer else {
             return Err(vortex_err!("reclaimed public batch"));
         };
-        let retry = Retry::next(binding.retry, id)?;
+        let retry = BatchRetry::next(binding.retry, id)?;
         let mut bytes = 0u64;
         let mut retained = 0usize;
         for slot in &mut slots {
@@ -376,7 +378,7 @@ impl ReadBatch {
         )
         .with_hints(hints);
         batch.bind(Some(retry));
-        Ok(Claim::Restaged {
+        Ok(BatchClaimResult::Restaged {
             batch,
             retained,
             bytes,
