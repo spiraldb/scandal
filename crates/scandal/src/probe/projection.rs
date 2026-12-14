@@ -16,7 +16,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::io::{IoRequest, IoScope, IoSession};
 use crate::morsel::CanonicalSlots;
 use crate::plan::{ColMask, FieldId, FieldMask, LeafNode, Plan, ReadBuffers, RowSet};
-use crate::scan::compute::{DecodeCache, DecodeInputCollector, PendingNestedNode, PlanPath};
+use crate::scan::compute::{DecodeCache, DecodeInputCollector, PendingAsyncLeaf, PlanPath};
 use crate::sync::Waiter;
 
 use self::deferred::Deferred;
@@ -43,7 +43,7 @@ struct ProjectionDecode {
 #[derive(Default)]
 struct Dependencies {
     lists: bool,
-    nested: Vec<PendingNestedNode>,
+    async_leaves: Vec<PendingAsyncLeaf>,
 }
 
 struct Inputs<F> {
@@ -55,8 +55,8 @@ impl<F: FnMut(&dyn LeafNode, &RowSet, &PlanPath)> DecodeInputCollector for Input
     fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, path: &PlanPath) {
         (self.leaf)(leaf, rows, path);
     }
-    fn nested(&mut self, node: impl FnOnce() -> PendingNestedNode) {
-        self.dependencies.nested.push(node());
+    fn async_leaf(&mut self, node: impl FnOnce() -> PendingAsyncLeaf) {
+        self.dependencies.async_leaves.push(node());
     }
     fn unresolved_list(&mut self) {
         self.dependencies.lists = true;
@@ -137,7 +137,7 @@ impl ProjectionBatch {
             };
             reads.collect(leaf, rows, path.in_dictionary());
         })?;
-        if deps.lists || !deps.nested.is_empty() {
+        if deps.lists || !deps.async_leaves.is_empty() {
             self.staged.get_or_insert_with(Box::default).schedule(
                 index,
                 &mut selection,
@@ -159,7 +159,7 @@ impl ProjectionBatch {
         let ordinary = self.reads.poll(cache, scope, session, submitted)?;
         if let Some(staged) = &mut self.staged {
             let epoch = staged.waiter();
-            staged.poll_nested(&mut self.selections, submitted)?;
+            staged.poll_async_leaves(&mut self.selections, submitted)?;
             if staged.reads.can_reuse() {
                 staged.reads.reuse(&self.reads.buffers);
             }
@@ -168,7 +168,7 @@ impl ProjectionBatch {
                 return Ok(ProjectionPoll::Format(job));
             }
             if list.is_none() && !staged.dirty.is_empty() {
-                // A nested sibling or a flat column can still have outstanding I/O.
+                // An async leaf or a sibling with declared reads can still have outstanding I/O.
                 // Leave the futures, registrations and pending reads here.
                 return Ok(ProjectionPoll::Lists(ListResolution {
                     selections: mem::take(&mut self.selections),

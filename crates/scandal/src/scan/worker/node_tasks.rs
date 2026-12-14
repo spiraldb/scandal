@@ -103,15 +103,15 @@ impl ScanWorker {
         )
     }
 
-    fn spawn_nested_task(
+    fn spawn_async_leaf_task(
         &self,
-        nested: Arc<dyn NestedNode>,
+        async_leaf: Arc<dyn AsyncLeafNode>,
         rows: RowSet,
         masks: Vec<FieldMask>,
     ) -> NodeTask<ArrayRef> {
         let gate = self.registration.options.late_mat_gate;
         NodeTask::for_worker(
-            nested,
+            async_leaf,
             (rows, masks),
             Arc::clone(&self.registration.io_scope),
             move |node, (r, m), node_io| {
@@ -121,29 +121,29 @@ impl ScanWorker {
         )
     }
 
-    fn spawn_nested_tasks(
+    fn spawn_async_leaf_tasks(
         &self,
-        uncached_nested: Vec<PendingNestedNode>,
-    ) -> Vec<(NestedCacheKey, NodeTask<ArrayRef>)> {
-        uncached_nested
+        uncached_async_leaves: Vec<PendingAsyncLeaf>,
+    ) -> Vec<(AsyncLeafCacheKey, NodeTask<ArrayRef>)> {
+        uncached_async_leaves
             .into_iter()
-            .map(|(path, rows, masks, node)| {
-                let task =
-                    self.spawn_nested_task(Arc::clone(node.arc()), rows.clone(), masks.clone());
-                ((path, rows, masks), task)
+            .map(|(key, node)| {
+                let (_, rows, masks) = &key;
+                let task = self.spawn_async_leaf_task(node, rows.clone(), masks.clone());
+                (key, task)
             })
             .collect()
     }
 
-    pub(super) fn spawn_nested_filter_task(
+    pub(super) fn spawn_async_leaf_filter_task(
         &self,
-        nested: Arc<dyn NestedNode>,
+        async_leaf: Arc<dyn AsyncLeafNode>,
         rows: RowSet,
         predicate: BoundExpression,
     ) -> NodeTask<Option<RowSet>> {
         let gate = self.registration.options.late_mat_gate;
         NodeTask::for_worker(
-            nested,
+            async_leaf,
             (rows, predicate),
             Arc::clone(&self.registration.io_scope),
             move |node, (r, pred), node_io| {
@@ -158,22 +158,16 @@ impl ScanWorker {
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
-    pub(super) fn apply_nested_filter(
+    pub(super) fn apply_async_leaf_filter(
         &mut self,
         execution: &mut MorselExecution,
         c_idx: usize,
         generation: Option<u64>,
         active_rows: &RowSet,
         eval_rows: &RowSet,
-        is_partial: bool,
         matched: RowSet,
     ) -> RowSet {
-        let next_active = if is_partial {
-            Selection::survivors(active_rows, eval_rows, &matched)
-        } else {
-            matched.intersect(active_rows)
-        };
+        let next_active = Selection::survivors(active_rows, eval_rows, &matched);
         self.registration.bindings.ewma.record(
             c_idx,
             next_active.len(),
@@ -216,19 +210,19 @@ impl ScanWorker {
         )
     }
 
-    /// A nested operation can unlock another stage of discovery. Resume
+    /// An async leaf can unlock another stage of discovery. Resume
     /// the same phase as a completed physical read and recheck its inputs.
-    pub(super) fn submit_nested(
+    pub(super) fn submit_async_leaves(
         &mut self,
         execution: MorselExecution,
         buffers: &ReadBuffers,
-        uncached: Vec<PendingNestedNode>,
+        uncached: Vec<PendingAsyncLeaf>,
         resume_point: MorselResumePoint,
     ) -> VortexResult<()> {
-        let pending = PendingNodeTask::MorselNested {
+        let pending = PendingNodeTask::AsyncLeafReads {
             execution,
             carried_bufs: buffers.clone(),
-            tasks: self.spawn_nested_tasks(uncached),
+            tasks: self.spawn_async_leaf_tasks(uncached),
             resume_point,
         };
         self.poll_pending_node_slot(pending, buffers.total_bytes())?;
@@ -266,9 +260,9 @@ impl WorkerTask {
             Self::PendingNodeTask { pending, .. } => match pending {
                 PendingNodeTask::Delete { task, .. } => visit(&task.resources),
                 PendingNodeTask::Lazy { task, .. } => visit(&task.resources),
-                PendingNodeTask::NestedFilter { task, .. } => visit(&task.resources),
+                PendingNodeTask::AsyncLeafFilter { task, .. } => visit(&task.resources),
                 PendingNodeTask::UnnestElemZones { task, .. } => visit(&task.resources),
-                PendingNodeTask::MorselNested { tasks, .. } => {
+                PendingNodeTask::AsyncLeafReads { tasks, .. } => {
                     tasks.iter().find_map(|(_, task)| visit(&task.resources))
                 }
             },

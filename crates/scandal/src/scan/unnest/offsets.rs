@@ -32,7 +32,7 @@ pub(crate) struct UnnestListTarget {
 /// `Plan::Struct` hops and peeling `Plan::Zoned` wrappers).
 ///
 /// Returns `Ok(None)` when `list_path` resolves to `Plan::Leaf`, `Plan::Concat`,
-/// or `Plan::Nested`, which cleanly take the array-level fallback path.
+/// or `Plan::AsyncLeaf`, which cleanly take the array-level fallback path.
 pub(crate) fn try_resolve_unnest_list_target(
     plan: &Arc<Plan>,
     list_path: &FieldPath,

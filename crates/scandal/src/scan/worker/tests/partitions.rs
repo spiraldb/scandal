@@ -222,9 +222,9 @@ fn singleton_survivor_seeks_directly_to_virtual_tail() -> VortexResult<()> {
 }
 
 #[derive(Debug)]
-struct NestedPartitions(ArrayRef, bool);
+struct AsyncLeafPartitions(ArrayRef, bool);
 
-impl PartitionSource for NestedPartitions {
+impl PartitionSource for AsyncLeafPartitions {
     fn partition_count(&self) -> usize {
         2
     }
@@ -242,11 +242,11 @@ impl PartitionSource for NestedPartitions {
             }));
         }
         let array = self.0.slice(index * 2..index * 2 + 2)?;
-        Ok(Arc::new(Plan::Nested(Arc::new(FreshNestedNode(array)))))
+        Ok(Arc::new(Plan::AsyncLeaf(Arc::new(FreshAsyncLeaf(array)))))
     }
 }
 
-impl PartitionRowIndex for NestedPartitions {
+impl PartitionRowIndex for AsyncLeafPartitions {
     fn row_count(&self) -> u64 {
         4
     }
@@ -258,8 +258,8 @@ impl PartitionRowIndex for NestedPartitions {
 }
 
 #[test]
-fn nested_filter_dependencies_survive_on_demand_partitioning() -> VortexResult<()> {
-    let parts = Arc::new(NestedPartitions(
+fn async_leaf_filter_dependencies_survive_on_demand_partitioning() -> VortexResult<()> {
+    let parts = Arc::new(AsyncLeafPartitions(
         PrimitiveArray::from_iter([100_i64, 200, 200, 300]).into_array(),
         false,
     ));
@@ -302,7 +302,7 @@ fn nested_filter_dependencies_survive_on_demand_partitioning() -> VortexResult<(
 
 #[test]
 fn projected_field_cannot_compact_away_parent_positions() -> VortexResult<()> {
-    let parts = Arc::new(NestedPartitions(
+    let parts = Arc::new(AsyncLeafPartitions(
         PrimitiveArray::from_iter([100_i64, 200, 200, 300]).into_array(),
         true,
     ));

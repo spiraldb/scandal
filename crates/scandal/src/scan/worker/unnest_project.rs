@@ -43,7 +43,7 @@ impl ScanWorker {
 
         if ReadGoal::Collect.needs_stage(&target.elements, &cu.masks.elem_filter_masks) {
             let mut uncached = Vec::new();
-            execution.collect_uncached_nested_nodes(
+            execution.collect_uncached_async_leaves(
                 self.planner.request.program(),
                 &target.elements,
                 &elem_rows,
@@ -52,7 +52,7 @@ impl ScanWorker {
                 &mut uncached,
             )?;
             if !uncached.is_empty() {
-                return self.submit_nested(
+                return self.submit_async_leaves(
                     execution,
                     &carried,
                     uncached,
@@ -173,34 +173,34 @@ impl ScanWorker {
             }
         }
 
-        let mut uncached_nested = Vec::new();
+        let mut uncached_async_leaves = Vec::new();
         if !cu.masks.parent_masks.is_empty() && !final_plan.surviving_parent_rows.is_empty() {
-            execution.collect_uncached_nested_nodes(
+            execution.collect_uncached_async_leaves(
                 self.planner.request.program(),
                 &execution.morsel.plan,
                 &final_plan.surviving_parent_rows,
                 &cu.masks.parent_masks,
                 true,
-                &mut uncached_nested,
+                &mut uncached_async_leaves,
             )?;
         }
         if !cu.masks.elem_remaining_project_masks.is_empty()
             && !final_plan.final_elem_rows.is_empty()
         {
-            execution.collect_uncached_nested_nodes(
+            execution.collect_uncached_async_leaves(
                 self.planner.request.program(),
                 &target.elements,
                 &final_plan.final_elem_rows,
                 &cu.masks.elem_remaining_project_masks,
                 false,
-                &mut uncached_nested,
+                &mut uncached_async_leaves,
             )?;
         }
-        if !uncached_nested.is_empty() {
-            return self.submit_nested(
+        if !uncached_async_leaves.is_empty() {
+            return self.submit_async_leaves(
                 execution,
                 buffers,
-                uncached_nested,
+                uncached_async_leaves,
                 MorselResumePoint::UnnestProject { target, final_plan },
             );
         }

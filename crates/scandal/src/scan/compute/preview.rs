@@ -123,7 +123,7 @@ impl Preview {
                 let all = RowSet::from_range(0..elements.row_domain().exact_rows()?);
                 self.visit(elements, &all, &step_list_element_masks(masks))?;
             }
-            Plan::Nested(_) | Plan::Lazy(_) => return None,
+            Plan::AsyncLeaf(_) | Plan::Lazy(_) => return None,
         }
         Some(())
     }

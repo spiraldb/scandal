@@ -10,7 +10,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::WindowedPlan;
 use crate::format::ExpansionRequest;
-use crate::plan::{ExpansionScope, FieldMask, IoCx, LazyNode, NestedNode, Plan, RowSet};
+use crate::plan::{AsyncLeafNode, ExpansionScope, FieldMask, IoCx, LazyNode, Plan, RowSet};
 
 #[derive(Debug)]
 pub(super) struct Window<T: ?Sized> {
@@ -18,7 +18,7 @@ pub(super) struct Window<T: ?Sized> {
     pub(super) rows: Range<u64>,
 }
 
-impl NestedNode for Window<dyn NestedNode> {
+impl AsyncLeafNode for Window<dyn AsyncLeafNode> {
     fn dtype(&self) -> &DType {
         self.inner.dtype()
     }

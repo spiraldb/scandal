@@ -1,4 +1,4 @@
-//! Sans-IO `ShreddedPack` (`NestedNode` & `LeafNode`) for Parquet nested, repeated,
+//! Sans-IO `ShreddedPack` (`LeafNode`) for Parquet nested, repeated,
 //! `FixedSizeList`, `Map`, and `Variant` columns (`R5`, `S1`, `S3`, `S4`, `S5`), powered by
 //! `parquet::arrow::array_reader::ArrayReaderBuilder` (via `ParquetRecordBatchReader::try_new_with_row_groups`).
 //!
@@ -19,31 +19,24 @@ mod tests;
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use arrow_schema::{DataType, Field, Fields, SchemaRef};
-use bytes::Bytes;
-use futures::future::BoxFuture;
+use arrow_schema::{DataType, Field, SchemaRef};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReader};
 use parquet::file::metadata::ParquetMetaData;
 use vortex_array::arrays::list::{ListArrayExt, ListArraySlotsExt};
-use vortex_array::arrays::listview::{ListViewArrayExt, ListViewArraySlotsExt};
-use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{
-    ConstantArray, List, ListArray, ListView, ListViewArray, Struct, StructArray,
-};
+use vortex_array::arrays::{ConstantArray, List, ListArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, IntoArray};
-use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId};
 use scandal::morsel::ColumnCache;
 use scandal::plan::{
-    DecodeCx, FieldId, FieldMask, IoCx, LeafNode, NestedNode, Plan, ReadBuffers, RowSet,
-    SeekGranularity,
+    DecodeCx, FieldId, FieldMask, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
 };
 
 use super::chunk::slice_range_pairs_from_read_buffers;
@@ -51,12 +44,12 @@ use super::metadata::{ParquetRangeSlicer, pq_err};
 use super::pages::decompress::{PageRangePlanner, SparseChunkReader};
 use page_io::{SparseRowGroup, plan_multi_leaf_ranges};
 use schema::{
-    CompiledNestedField, build_row_selection, count_arrow_leaves, empty_nested_array,
-    import_arrow_to_vortex,
+    CompiledNestedField, build_row_selection, empty_nested_array, import_arrow_to_vortex,
 };
 
-/// Shared tag base in `ColumnCache::get_shared`/`insert_shared` for Dremel list shells (`S4`).
-const DREMEL_CACHE_TAG_BASE: u64 = 0xD1E3_E100_0000_0000;
+/// Each pack reserves adjacent offsets and validity tags. Only projections
+/// and clones of that pack share its object, row group, window and root.
+static NEXT_SHELL_TAG: AtomicU64 = AtomicU64::new(0xD1E3_E100_0000_0000);
 
 /// Telemetry counters verifying `S4` Dremel `ColumnCache` sharing across nested struct leaves.
 #[derive(Debug, Default)]
@@ -82,8 +75,8 @@ impl DremelCacheStats {
 struct ShellCacheCtx<'a> {
     col_cache: &'a mut ColumnCache,
     rows: &'a RowSet,
-    offsets_tag: u64,
-    validity_tag: u64,
+    tag: u64,
+    session: &'a VortexSession,
     stats: &'a DremelCacheStats,
 }
 
@@ -96,9 +89,9 @@ pub struct ShreddedPack {
     row_group_idx: usize,
     rg_rows: u64,
     window_range: Range<u64>,
-    root_field_id: FieldId,
+    shell_tag: u64,
     leaf_range: Range<usize>,
-    sub_field_leaf_ranges: Arc<[Range<usize>]>,
+    subfield_count: usize,
     metadata: Arc<ParquetMetaData>,
     full_arrow_schema: SchemaRef,
     compiled_root: Result<Arc<CompiledNestedField>, Arc<VortexError>>,
@@ -128,8 +121,7 @@ impl ShreddedPack {
         let metadata = Arc::clone(arrow_meta.metadata());
         let full_arrow_schema = Arc::clone(arrow_meta.schema());
         let parquet_schema = metadata.file_metadata().schema_descr();
-        let sub_field_leaf_ranges =
-            Self::compute_subfield_leaf_ranges(arrow_field.data_type(), &leaf_range);
+        let subfield_count = Self::subfield_count(arrow_field.data_type());
         let compiled_root = CompiledNestedField::compile_root(
             parquet_schema,
             full_arrow_schema.fields(),
@@ -147,9 +139,9 @@ impl ShreddedPack {
             row_group_idx,
             rg_rows,
             window_range,
-            root_field_id,
+            shell_tag: NEXT_SHELL_TAG.fetch_add(2, Ordering::Relaxed),
             leaf_range,
-            sub_field_leaf_ranges,
+            subfield_count,
             metadata,
             full_arrow_schema,
             compiled_root,
@@ -174,25 +166,14 @@ impl ShreddedPack {
         self
     }
 
-    /// Wraps this `ShreddedPack` directly into `Plan::Nested`.
-    #[must_use]
-    pub fn into_nested_plan(self) -> Arc<Plan> {
-        Arc::new(Plan::Nested(Arc::new(self)))
-    }
-
     /// Creates a sub-leaf `LeafNode` for child `sub_field_idx` inside a `List<Struct<...>>` or
     /// `Struct<...>` column, sharing this `ShreddedPack`'s Dremel topology cache key (`S4`)!
     pub fn subfield_leaf(&self, sub_field_idx: usize) -> VortexResult<ShreddedSubFieldLeaf> {
-        let sub_leaves_range = self
-            .sub_field_leaf_ranges
-            .get(sub_field_idx)
-            .cloned()
-            .ok_or_else(|| {
-                vortex_err!(
-                    "Nested sub-field {sub_field_idx} out of bounds ({})",
-                    self.sub_field_leaf_ranges.len()
-                )
-            })?;
+        vortex_ensure!(
+            sub_field_idx < self.subfield_count,
+            "Nested sub-field {sub_field_idx} out of bounds ({})",
+            self.subfield_count
+        );
         let root_node = self.root_compiled()?;
         let parquet_schema = self.metadata.file_metadata().schema_descr();
         let projected = root_node.project_subfields(
@@ -204,7 +185,6 @@ impl ShreddedPack {
         )?;
         Ok(ShreddedSubFieldLeaf {
             pack: self.clone(),
-            sub_leaves: Arc::from_iter(sub_leaves_range),
             projected: Arc::new(projected),
         })
     }
@@ -215,11 +195,15 @@ impl ShreddedPack {
         if masks.iter().any(FieldMask::matches_all) {
             return Ok(Arc::new(Plan::Leaf(Arc::new(self))));
         }
-        let projected = self.resolve_projected(masks)?;
-        let sub_leaves = Arc::clone(&projected.leaves);
+        let projected = Arc::new(self.root_compiled()?.project_masks(
+            self.metadata.file_metadata().schema_descr(),
+            self.full_arrow_schema.fields(),
+            self.leaf_range.start,
+            masks,
+            &self.session,
+        )?);
         Ok(Arc::new(Plan::Leaf(Arc::new(ShreddedSubFieldLeaf {
             pack: self,
-            sub_leaves,
             projected,
         }))))
     }
@@ -244,72 +228,6 @@ impl ShreddedPack {
         )
     }
 
-    /// Reassembles multiple decoded sub-fields of a `List<Struct<f_0 .. f_{M-1}>>` sharing the
-    /// Dremel list shell (`offsets` + `validity`) from `ColumnCache` into a single `List<Struct<...>>` (`S4`).
-    pub fn reassemble_shared_list_struct(
-        sub_lists: Vec<(String, ArrayRef)>,
-    ) -> VortexResult<ArrayRef> {
-        if sub_lists.is_empty() {
-            vortex_bail!("Cannot reassemble empty sub_lists");
-        }
-        let mut names = Vec::with_capacity(sub_lists.len());
-        let mut elem_cols = Vec::with_capacity(sub_lists.len());
-        let mut shared_list: Option<(ArrayRef, Validity)> = None;
-        let mut shared_lv: Option<(ArrayRef, ArrayRef, Validity)> = None;
-
-        for (name, arr) in sub_lists {
-            if let Some(list_arr) = arr.as_opt::<List>() {
-                if shared_list.is_none() {
-                    shared_list = Some((list_arr.offsets().clone(), list_arr.list_validity()));
-                }
-                let elements = list_arr.elements();
-                let inner_col = match elements.as_opt::<Struct>() {
-                    Some(st) => st.unmasked_field(0).clone(),
-                    None => elements.clone(),
-                };
-                names.push(name);
-                elem_cols.push(inner_col);
-                continue;
-            }
-            let lv = arr
-                .as_opt::<ListView>()
-                .ok_or_else(|| vortex_err!("Expected List/ListViewArray for sub-field {name}"))?;
-            if shared_lv.is_none() {
-                shared_lv = Some((
-                    lv.offsets().clone(),
-                    lv.sizes().clone(),
-                    lv.listview_validity(),
-                ));
-            }
-            let elements = lv.elements();
-            let inner_col = match elements.as_opt::<Struct>() {
-                Some(st) => st.unmasked_field(0).clone(),
-                None => elements.clone(),
-            };
-            names.push(name);
-            elem_cols.push(inner_col);
-        }
-
-        let elem_len = elem_cols.first().map_or(0, ArrayRef::len);
-        let field_names: FieldNames = names.into_iter().collect();
-        let elem_struct =
-            StructArray::try_new(field_names, elem_cols, elem_len, Validity::NonNullable)?
-                .into_array();
-
-        if let Some((offsets, list_validity)) = shared_list {
-            // SAFETY: `offsets` and `list_validity` come directly from the validated sibling `ListArray`,
-            // whose element count equals `elem_len == elem_struct.len()`.
-            let rebuilt = unsafe { ListArray::new_unchecked(elem_struct, offsets, list_validity) };
-            return Ok(rebuilt.into_array());
-        }
-        let (offsets, sizes, list_validity) =
-            shared_lv.ok_or_else(|| vortex_err!("Missing list shell"))?;
-        // SAFETY: `offsets`, `sizes`, and `list_validity` come directly from the validated sibling `ListViewArray`.
-        let rebuilt =
-            unsafe { ListViewArray::new_unchecked(elem_struct, offsets, sizes, list_validity) };
-        Ok(rebuilt.into_array())
-    }
-
     fn root_compiled(&self) -> VortexResult<&Arc<CompiledNestedField>> {
         match &self.compiled_root {
             Ok(node) => Ok(node),
@@ -317,27 +235,25 @@ impl ShreddedPack {
         }
     }
 
-    fn resolve_projected(&self, masks: &[FieldMask]) -> VortexResult<Arc<CompiledNestedField>> {
-        let root_node = self.root_compiled()?;
-        if masks.iter().any(FieldMask::matches_all) || matches!(self.dtype, DType::Extension(_)) {
-            return Ok(Arc::clone(root_node));
+    fn field_reads(&self, field: &CompiledNestedField, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        if let Ok(ranges) = self.planned_ranges(rows, &field.leaves)
+            && let Ok(targets) = ParquetRangeSlicer::build_targets(self.object_id, &ranges)
+        {
+            for target in targets {
+                out.push(IoRequest::new(
+                    target,
+                    IoIntent::Fetch(FetchPriority::Normal),
+                ));
+            }
         }
-        let parquet_schema = self.metadata.file_metadata().schema_descr();
-        Ok(Arc::new(root_node.project_masks(
-            parquet_schema,
-            self.full_arrow_schema.fields(),
-            self.leaf_range.start,
-            masks,
-            &self.session,
-        )?))
     }
 
-    fn decode_from_slices(
+    fn decode_field(
         &self,
-        rows: &RowSet,
         compiled: &CompiledNestedField,
-        slices: &[(Range<u64>, Bytes)],
-        col_cache: Option<&mut ColumnCache>,
+        rows: &RowSet,
+        bufs: &ReadBuffers,
+        cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let rg_runs = PageRangePlanner::to_rg_row_runs(rows, &self.window_range, self.rg_rows);
         let expected_parents: usize = rg_runs
@@ -371,7 +287,9 @@ impl ShreddedPack {
 
         let rg_rows_usize = usize::try_from(self.rg_rows)
             .map_err(|e| vortex_err!("RowGroup row count overflow: {e}"))?;
-        let sparse_reader = Arc::new(SparseChunkReader::from_slices(self.file_len, slices)?);
+        let needed = self.planned_ranges(rows, &compiled.leaves)?;
+        let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
+        let sparse_reader = Arc::new(SparseChunkReader::from_slices(self.file_len, &slices)?);
         let rg = SparseRowGroup {
             metadata: &self.metadata,
             row_group_idx: self.row_group_idx,
@@ -421,17 +339,12 @@ impl ShreddedPack {
 
         // Share outer `ListArray` shell (`offsets` + `validity`) in `ColumnCache` when this root
         // column has multiple struct sub-fields (`S4` `List<Struct<50>>`)!
-        if !self.sub_field_leaf_ranges.is_empty()
-            && let Some(cc) = col_cache
-        {
-            let root_tag = (self.row_group_idx as u64)
-                .wrapping_mul(1_000_003)
-                .wrapping_add((self.root_field_id.0 as u64).wrapping_mul(3));
+        if self.subfield_count > 0 {
             let cache_ctx = ShellCacheCtx {
-                col_cache: cc,
+                col_cache: cx.col_cache_mut(),
                 rows,
-                offsets_tag: DREMEL_CACHE_TAG_BASE.wrapping_add(root_tag),
-                validity_tag: DREMEL_CACHE_TAG_BASE.wrapping_add(root_tag + 1),
+                tag: self.shell_tag,
+                session: &self.session,
                 stats: &self.cache_stats,
             };
             return apply_shared_list_shell(imported, cache_ctx);
@@ -440,33 +353,18 @@ impl ShreddedPack {
         Ok(imported)
     }
 
-    fn compute_subfield_leaf_ranges(
-        dt: &DataType,
-        leaf_range: &Range<usize>,
-    ) -> Arc<[Range<usize>]> {
-        let struct_fields: Option<&Fields> = match dt {
-            DataType::Struct(fields) => Some(fields),
+    fn subfield_count(dt: &DataType) -> usize {
+        let item = match dt {
             DataType::List(elem)
             | DataType::LargeList(elem)
             | DataType::ListView(elem)
-            | DataType::LargeListView(elem) => match elem.data_type() {
-                DataType::Struct(fields) => Some(fields),
-                _ => None,
-            },
-            _ => None,
+            | DataType::LargeListView(elem) => elem.data_type(),
+            _ => dt,
         };
-        let Some(fields) = struct_fields else {
-            return Arc::from([]);
-        };
-        let mut ranges = Vec::with_capacity(fields.len());
-        let mut cur = leaf_range.start;
-        for f in fields {
-            let cnt = count_arrow_leaves(f.data_type());
-            let end = (cur + cnt).min(leaf_range.end);
-            ranges.push(cur..end);
-            cur = end;
+        match item {
+            DataType::Struct(fields) => fields.len(),
+            _ => 0,
         }
-        Arc::from(ranges)
     }
 }
 
@@ -480,7 +378,7 @@ fn apply_shared_list_shell(
     let nullable = imported.dtype().is_nullable();
     if let Some(cached_offsets) = cache_ctx
         .col_cache
-        .get_shared(cache_ctx.offsets_tag, cache_ctx.rows)
+        .get_shared(cache_ctx.tag, cache_ctx.rows)
         .cloned()
     {
         cache_ctx.stats.hits.fetch_add(1, Ordering::Relaxed);
@@ -488,7 +386,7 @@ fn apply_shared_list_shell(
             Validity::NonNullable
         } else if let Some(val_arr) = cache_ctx
             .col_cache
-            .get_shared(cache_ctx.validity_tag, cache_ctx.rows)
+            .get_shared(cache_ctx.tag + 1, cache_ctx.rows)
             .cloned()
         {
             if val_arr
@@ -504,26 +402,28 @@ fn apply_shared_list_shell(
             Validity::AllValid
         };
         let elements = list_arr.elements().clone();
-        // SAFETY: `cached_offsets` and `list_validity` were cached from the identical Dremel list
-        // topology of sibling leaf 0 for this `(row_group_idx, root_field_id, RowSet)` and cover
-        // `0..elements.len()`.
-        let shared = unsafe { ListArray::new_unchecked(elements, cached_offsets, list_validity) };
+        // ColumnCache also accepts tags supplied by other format code.
+        // Validate the shell before attaching it to this leaf's elements.
+        let shared = ListArray::try_new(
+            elements,
+            cached_offsets,
+            list_validity,
+            &mut ExecutionCtx::new(cache_ctx.session.clone()),
+        )?;
         return Ok(shared.into_array());
     }
 
     cache_ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
     cache_ctx.col_cache.insert_shared(
-        cache_ctx.offsets_tag,
+        cache_ctx.tag,
         cache_ctx.rows.clone(),
         list_arr.offsets().clone(),
     );
     match list_arr.list_validity() {
         Validity::Array(val_arr) => {
-            cache_ctx.col_cache.insert_shared(
-                cache_ctx.validity_tag,
-                cache_ctx.rows.clone(),
-                val_arr,
-            );
+            cache_ctx
+                .col_cache
+                .insert_shared(cache_ctx.tag + 1, cache_ctx.rows.clone(), val_arr);
         }
         Validity::AllInvalid => {
             let sentinel = ConstantArray::new(
@@ -531,63 +431,13 @@ fn apply_shared_list_shell(
                 list_arr.len(),
             )
             .into_array();
-            cache_ctx.col_cache.insert_shared(
-                cache_ctx.validity_tag,
-                cache_ctx.rows.clone(),
-                sentinel,
-            );
+            cache_ctx
+                .col_cache
+                .insert_shared(cache_ctx.tag + 1, cache_ctx.rows.clone(), sentinel);
         }
         Validity::NonNullable | Validity::AllValid => {}
     }
     Ok(imported)
-}
-
-impl NestedNode for ShreddedPack {
-    fn row_count(&self) -> u64 {
-        self.window_range
-            .end
-            .saturating_sub(self.window_range.start)
-    }
-
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn execute<'a>(
-        &'a self,
-        rows: &'a RowSet,
-        masks: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
-        let rows = rows.clone();
-        // Stage reads before returning so the caller can drive I/O before polling this future.
-        let prep = self.resolve_projected(masks).and_then(|proj| {
-            let needed = self.planned_ranges(&rows, &proj.leaves)?;
-            let targets = ParquetRangeSlicer::build_targets(self.object_id, &needed)?;
-            let batch = if targets.is_empty() {
-                None
-            } else {
-                let fetch = io.submit_fetch(targets.iter().copied(), FetchPriority::Normal);
-                Some((fetch, targets))
-            };
-            Ok((proj, needed, batch))
-        });
-
-        Box::pin(async move {
-            let (proj, needed, maybe_batch) = prep?;
-            let Some((batch, targets)) = maybe_batch else {
-                return self.decode_from_slices(&rows, &proj, &[], None);
-            };
-            let handles = batch.wait().await?;
-            let entries: Vec<_> = targets.into_iter().zip(handles).collect();
-            let mut slices = Vec::with_capacity(needed.len());
-            for r in &needed {
-                let bytes = ParquetRangeSlicer::slice_exact(r, &entries)?;
-                slices.push((r.clone(), bytes));
-            }
-            self.decode_from_slices(&rows, &proj, &slices, None)
-        })
-    }
 }
 
 impl LeafNode for ShreddedPack {
@@ -610,16 +460,8 @@ impl LeafNode for ShreddedPack {
     }
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        let leaves: Vec<usize> = self.leaf_range.clone().collect();
-        if let Ok(ranges) = self.planned_ranges(rows, &leaves)
-            && let Ok(targets) = ParquetRangeSlicer::build_targets(self.object_id, &ranges)
-        {
-            for target in targets {
-                out.push(IoRequest::new(
-                    target,
-                    IoIntent::Fetch(FetchPriority::Normal),
-                ));
-            }
+        if let Ok(root) = &self.compiled_root {
+            self.field_reads(root, rows, out);
         }
     }
 
@@ -629,10 +471,7 @@ impl LeafNode for ShreddedPack {
         bufs: &ReadBuffers,
         cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
-        let root_node = self.root_compiled()?;
-        let needed = self.planned_ranges(rows, &root_node.leaves)?;
-        let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
-        self.decode_from_slices(rows, root_node, &slices, Some(cx.col_cache_mut()))
+        self.decode_field(self.root_compiled()?, rows, bufs, cx)
     }
 }
 
@@ -642,13 +481,12 @@ impl LeafNode for ShreddedPack {
 #[derive(Debug)]
 pub struct ShreddedSubFieldLeaf {
     pack: ShreddedPack,
-    sub_leaves: Arc<[usize]>,
     projected: Arc<CompiledNestedField>,
 }
 
 impl LeafNode for ShreddedSubFieldLeaf {
     fn row_count(&self) -> u64 {
-        LeafNode::row_count(&self.pack)
+        self.pack.row_count()
     }
 
     fn dtype(&self) -> &DType {
@@ -660,16 +498,7 @@ impl LeafNode for ShreddedSubFieldLeaf {
     }
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
-        if let Ok(ranges) = self.pack.planned_ranges(rows, &self.sub_leaves)
-            && let Ok(targets) = ParquetRangeSlicer::build_targets(self.pack.object_id, &ranges)
-        {
-            for target in targets {
-                out.push(IoRequest::new(
-                    target,
-                    IoIntent::Fetch(FetchPriority::Normal),
-                ));
-            }
-        }
+        self.pack.field_reads(&self.projected, rows, out);
     }
 
     fn decode(
@@ -678,9 +507,6 @@ impl LeafNode for ShreddedSubFieldLeaf {
         bufs: &ReadBuffers,
         cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
-        let needed = self.pack.planned_ranges(rows, &self.sub_leaves)?;
-        let slices = slice_range_pairs_from_read_buffers(self.pack.object_id, &needed, bufs)?;
-        self.pack
-            .decode_from_slices(rows, &self.projected, &slices, Some(cx.col_cache_mut()))
+        self.pack.decode_field(&self.projected, rows, bufs, cx)
     }
 }

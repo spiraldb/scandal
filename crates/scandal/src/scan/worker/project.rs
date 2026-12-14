@@ -185,20 +185,20 @@ impl ScanWorker {
             }
         }
 
-        let mut uncached_nested = Vec::new();
-        execution.collect_uncached_nested_nodes(
+        let mut uncached_async_leaves = Vec::new();
+        execution.collect_uncached_async_leaves(
             self.planner.request.program(),
             &execution.morsel.plan,
             &execution.morsel.live_rows,
             &masks,
             true,
-            &mut uncached_nested,
+            &mut uncached_async_leaves,
         )?;
-        if !uncached_nested.is_empty() {
-            return self.submit_nested(
+        if !uncached_async_leaves.is_empty() {
+            return self.submit_async_leaves(
                 execution,
                 buffers,
-                uncached_nested,
+                uncached_async_leaves,
                 MorselResumePoint::Project(input),
             );
         }
@@ -257,20 +257,20 @@ impl ScanWorker {
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         let val_rows = values_plan.dictionary_value_rows()?;
-        let mut uncached_nested = Vec::new();
-        execution.collect_uncached_nested_nodes(
+        let mut uncached_async_leaves = Vec::new();
+        execution.collect_uncached_async_leaves(
             self.planner.request.program(),
             &values_plan,
             &val_rows,
             &[FieldMask::All],
             false,
-            &mut uncached_nested,
+            &mut uncached_async_leaves,
         )?;
-        if !uncached_nested.is_empty() {
-            return self.submit_nested(
+        if !uncached_async_leaves.is_empty() {
+            return self.submit_async_leaves(
                 execution,
                 buffers,
-                uncached_nested,
+                uncached_async_leaves,
                 MorselResumePoint::DistinctDictValues {
                     values_plan,
                     key_dtype,

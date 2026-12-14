@@ -8,8 +8,8 @@
 )]
 
 //! Focused tests for:
-//! 1. Nested early payload filtering (`NestedNode::eval_filter`).
-//! 2. Parallel `MorselNested` execution across multiple uncached nested fields.
+//! 1. Early async leaf payload filtering (`AsyncLeafNode::eval_filter`).
+//! 2. Parallel `AsyncLeafReads` execution across multiple uncached async leaves.
 //! 3. Colocated field groups (`FieldSource::field_groups`).
 //! 4. `FieldSource` metadata hints (`object_ids` / `seek_granularity`) avoiding unprojected probes.
 //! 5. Configurable `ScanOptions::target_pending_expansions_per_worker`.
@@ -19,8 +19,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
+use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{PrimitiveArray, StructArray};
+use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::validity::Validity;
@@ -29,7 +30,7 @@ use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use scandal::compile::ScanProgram;
+use scandal::compile::{EvidenceEvaluator, ScanProgram};
 use scandal::io::{
     ByteRead, FetchPriority, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectSpec,
     PhysicalReadResult, ReadBatchBuilder, ReadTarget,
@@ -37,9 +38,9 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    BoundExpression, ColMask, DecodeCx, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldSource,
-    IoCx, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity, and_collect,
-    col, gt, lit, not_eq,
+    ArrayExprExt, AsyncLeafNode, BoundExpression, ColMask, DecodeCx, FieldGroup, FieldId,
+    FieldMask, FieldMaskOps, FieldSource, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet,
+    SeekGranularity, ShareId, and_collect, col, gt, lit, not_eq, root,
 };
 use scandal::split::WindowedPlan;
 
@@ -138,16 +139,23 @@ impl LeafNode for CountingLeaf {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FilterMode {
+    Immediate,
+    Suspended,
+    Unsupported,
+}
+
 #[derive(Debug)]
-struct FilterableNestedNode {
+struct FilterableAsyncLeaf {
     values: Vec<i32>,
     dtype: DType,
-    threshold: Option<i32>,
+    mode: FilterMode,
     eval_filter_calls: Arc<AtomicUsize>,
     execute_calls: Arc<AtomicUsize>,
 }
 
-impl NestedNode for FilterableNestedNode {
+impl AsyncLeafNode for FilterableAsyncLeaf {
     fn row_count(&self) -> u64 {
         self.values.len() as u64
     }
@@ -160,13 +168,18 @@ impl NestedNode for FilterableNestedNode {
         &'a self,
         rows: &'a RowSet,
         _masks: &'a [FieldMask],
-        _io: &'a mut IoCx<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         self.execute_calls.fetch_add(1, Ordering::Relaxed);
         let out: Vec<i32> = row_indices(rows)
             .map(|r| self.values[usize::try_from(r).unwrap()])
             .collect();
         Box::pin(async move {
+            if matches!(self.mode, FilterMode::Suspended) {
+                let mut work = Box::pin(io.compute(|_| Ok(())));
+                assert!(futures::poll!(&mut work).is_pending());
+                work.await?;
+            }
             Ok(PrimitiveArray::new(Buffer::from(out), Validity::NonNullable).into_array())
         })
     }
@@ -174,16 +187,40 @@ impl NestedNode for FilterableNestedNode {
     fn eval_filter<'a>(
         &'a self,
         rows: &'a RowSet,
-        _predicate: &'a BoundExpression,
-        _io: &'a mut IoCx<'_>,
+        predicate: &'a BoundExpression,
+        io: &'a mut IoCx<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
         self.eval_filter_calls.fetch_add(1, Ordering::Relaxed);
-        let threshold = self.threshold?;
-        let matched: Vec<Range<u64>> = row_indices(rows)
-            .filter(|&r| self.values[usize::try_from(r).unwrap()] > threshold)
-            .map(|r| r..(r + 1))
-            .collect();
-        Some(Box::pin(async move { Ok(RowSet::from_ranges(matched)) }))
+        if matches!(self.mode, FilterMode::Unsupported) {
+            return None;
+        }
+        let rows = rows.clone();
+        let values = self.values.clone();
+        let predicate = predicate.clone();
+        let evaluate = move |ctx: &mut ExecutionCtx| {
+            let input: Vec<_> = row_indices(&rows)
+                .map(|r| values[usize::try_from(r).unwrap()])
+                .collect();
+            let mask = PrimitiveArray::new(Buffer::from(input), Validity::NonNullable)
+                .into_array()
+                .apply_bound(&predicate)?
+                .execute::<BoolArray>(ctx)?
+                .to_mask_fill_null_false(ctx)?;
+            Ok(RowSet::from_sorted_unique_indices(
+                row_indices(&rows)
+                    .enumerate()
+                    .filter_map(|(i, row)| mask.value(i).then_some(row))
+                    .collect(),
+            ))
+        };
+        Some(Box::pin(async move {
+            if matches!(self.mode, FilterMode::Immediate) {
+                return evaluate(&mut EvidenceEvaluator::pruning_execution_ctx());
+            }
+            let mut work = Box::pin(io.compute(evaluate));
+            assert!(futures::poll!(&mut work).is_pending());
+            work.await
+        }))
     }
 }
 
@@ -208,16 +245,21 @@ impl FieldSource for SimpleFieldSource {
 }
 
 #[test]
-fn nested_early_filter_avoids_decoding_sibling_columns_for_rejected_rows() -> VortexResult<()> {
-    check_nested_filter(Some(94))
+fn async_leaf_early_filter_avoids_decoding_sibling_columns_for_rejected_rows() -> VortexResult<()> {
+    check_async_leaf_filter(FilterMode::Immediate)
 }
 
 #[test]
-fn long_unsupported_nested_conjunction_stays_in_the_residual() -> VortexResult<()> {
-    check_nested_filter(None)
+fn suspended_async_leaf_filter_resumes_before_decoding_siblings() -> VortexResult<()> {
+    check_async_leaf_filter(FilterMode::Suspended)
 }
 
-fn check_nested_filter(threshold: Option<i32>) -> VortexResult<()> {
+#[test]
+fn long_unsupported_async_leaf_conjunction_stays_in_the_residual() -> VortexResult<()> {
+    check_async_leaf_filter(FilterMode::Unsupported)
+}
+
+fn check_async_leaf_filter(mode: FilterMode) -> VortexResult<()> {
     let n = 100usize;
     let a_vals: Vec<i32> = (0..n as i32).collect();
     let b_vals: Vec<i32> = (0..n as i32).map(|v| v * 10).collect();
@@ -228,10 +270,10 @@ fn check_nested_filter(threshold: Option<i32>) -> VortexResult<()> {
     let b_decoded_rows = Arc::new(AtomicUsize::new(0));
 
     let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
-    let nested_a = Arc::new(Plan::Nested(Arc::new(FilterableNestedNode {
+    let async_leaf_a = Arc::new(Plan::AsyncLeaf(Arc::new(FilterableAsyncLeaf {
         values: a_vals,
         dtype: i32_dt.clone(),
-        threshold,
+        mode,
         eval_filter_calls: Arc::clone(&eval_filter_calls),
         execute_calls: Arc::clone(&execute_calls),
     })));
@@ -250,14 +292,14 @@ fn check_nested_filter(threshold: Option<i32>) -> VortexResult<()> {
         row_count: n as u64,
         fields: Arc::new(SimpleFieldSource {
             dtype: struct_dt.clone(),
-            cols: vec![nested_a, leaf_b],
+            cols: vec![async_leaf_a, leaf_b],
         }),
     });
 
     // Use distinct exclusions so interval fusion cannot collapse the long conjunction.
-    let (predicate, expected_calls) = match threshold {
-        Some(value) => (gt(col("a"), lit(value)), 1),
-        None => (
+    let (predicate, expected_calls) = match mode {
+        FilterMode::Immediate | FilterMode::Suspended => (gt(col("a"), lit(94i32)), 1),
+        FilterMode::Unsupported => (
             and_collect((0..95i32).map(|value| not_eq(col("a"), lit(value)))).unwrap(),
             95,
         ),
@@ -273,7 +315,7 @@ fn check_nested_filter(threshold: Option<i32>) -> VortexResult<()> {
     let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
 
     assert_eq!(eval_filter_calls.load(Ordering::Relaxed), expected_calls);
-    if threshold.is_some() {
+    if !matches!(mode, FilterMode::Unsupported) {
         assert_eq!(execute_calls.load(Ordering::Relaxed), 0);
         assert_eq!(b_decoded_rows.load(Ordering::Relaxed), 5);
     } else {
@@ -284,8 +326,49 @@ fn check_nested_filter(threshold: Option<i32>) -> VortexResult<()> {
     Ok(())
 }
 
+#[test]
+fn root_dictionary_filter_waits_for_suspended_codes_or_values() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    for async_codes in [false, true] {
+        let leaf = |values, suspended: bool| {
+            if suspended {
+                Arc::new(Plan::AsyncLeaf(Arc::new(FilterableAsyncLeaf {
+                    values,
+                    dtype: dtype.clone(),
+                    mode: FilterMode::Suspended,
+                    eval_filter_calls: Arc::default(),
+                    execute_calls: Arc::default(),
+                })))
+            } else {
+                Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+                    values,
+                    dtype: dtype.clone(),
+                    decode_calls: Arc::default(),
+                    decoded_rows: Arc::default(),
+                })))
+            }
+        };
+        let codes = leaf(vec![2, 0, 1, 2, 0], async_codes);
+        let values = leaf(vec![10, 20, 30], !async_codes);
+        let plan = Arc::new(Plan::dict(codes, values, false, ShareId(1)));
+        let filter = gt(root(), lit(15i32)).bind(&dtype)?;
+        let request = ScanRequest::project_columns(&dtype, Some(filter), ColMask::all())?;
+        let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+        let scan =
+            Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
+        let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let mut actual = Vec::new();
+        for batch in batches {
+            actual.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>());
+        }
+        assert_eq!(actual, [30, 20, 30], "async_codes={async_codes}");
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
-struct AsyncIoNestedNode {
+struct FetchingAsyncLeaf {
     row_count: u64,
     dtype: DType,
     object: ObjectId,
@@ -293,7 +376,7 @@ struct AsyncIoNestedNode {
     fill_value: i32,
 }
 
-impl NestedNode for AsyncIoNestedNode {
+impl AsyncLeafNode for FetchingAsyncLeaf {
     fn row_count(&self) -> u64 {
         self.row_count
     }
@@ -331,29 +414,38 @@ impl NestedNode for AsyncIoNestedNode {
 }
 
 #[test]
-fn morsel_nested_overlaps_io_across_multiple_nested_fields() -> VortexResult<()> {
+fn morsel_overlaps_io_across_async_leaves() -> VortexResult<()> {
     let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let obj0 = sched.register(ObjectSpec::object_storage("test://nested-0", Some(4096)));
-    let obj1 = sched.register(ObjectSpec::object_storage("test://nested-1", Some(4096)));
-    let obj2 = sched.register(ObjectSpec::object_storage("test://nested-2", Some(4096)));
+    let obj0 = sched.register(ObjectSpec::object_storage(
+        "test://async-leaf-0",
+        Some(4096),
+    ));
+    let obj1 = sched.register(ObjectSpec::object_storage(
+        "test://async-leaf-1",
+        Some(4096),
+    ));
+    let obj2 = sched.register(ObjectSpec::object_storage(
+        "test://async-leaf-2",
+        Some(4096),
+    ));
 
-    // Three independent nested fields on distinct objects so they don't coalesce into 1 GET.
-    let n0 = Arc::new(Plan::Nested(Arc::new(AsyncIoNestedNode {
+    // Three independent async leaves on distinct objects so they don't coalesce into 1 GET.
+    let n0 = Arc::new(Plan::AsyncLeaf(Arc::new(FetchingAsyncLeaf {
         row_count: 8,
         dtype: i32_dt.clone(),
         object: obj0,
         byte_range: 0..8,
         fill_value: 1,
     })));
-    let n1 = Arc::new(Plan::Nested(Arc::new(AsyncIoNestedNode {
+    let n1 = Arc::new(Plan::AsyncLeaf(Arc::new(FetchingAsyncLeaf {
         row_count: 8,
         dtype: i32_dt.clone(),
         object: obj1,
         byte_range: 1024..1032,
         fill_value: 2,
     })));
-    let n2 = Arc::new(Plan::Nested(Arc::new(AsyncIoNestedNode {
+    let n2 = Arc::new(Plan::AsyncLeaf(Arc::new(FetchingAsyncLeaf {
         row_count: 8,
         dtype: i32_dt.clone(),
         object: obj2,
@@ -383,7 +475,7 @@ fn morsel_nested_overlaps_io_across_multiple_nested_fields() -> VortexResult<()>
 
     assert_eq!(
         rtt_waves, 1,
-        "all 3 independent NestedNodes must overlap their I/O in 1 RTT wave, got {rtt_waves} waves ({reads_per_wave:?})"
+        "all 3 independent AsyncLeafNodes must overlap their I/O in 1 RTT wave, got {rtt_waves} waves ({reads_per_wave:?})"
     );
     assert_eq!(reads_per_wave, vec![3]);
     let total_rows: usize = batches.iter().map(ArrayRef::len).sum();

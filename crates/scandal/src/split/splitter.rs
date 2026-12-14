@@ -894,7 +894,7 @@ impl Splitter {
                     | Plan::Leaf(_)
                     | Plan::Dict { .. }
                     | Plan::List { .. }
-                    | Plan::Nested(_) => {
+                    | Plan::AsyncLeaf(_) => {
                         Self::finalize_or_fetch_deletes(seg, scheduler, &mut next, &mut changed);
                     }
                 }
@@ -1214,7 +1214,7 @@ impl Splitter {
 
     fn has_opaque_window(plan: &Plan) -> bool {
         match plan {
-            Plan::Lazy(_) | Plan::Nested(_) => true,
+            Plan::Lazy(_) | Plan::AsyncLeaf(_) => true,
             Plan::Selected { data, .. }
             | Plan::Deleted { data, .. }
             | Plan::Zoned { data, .. }

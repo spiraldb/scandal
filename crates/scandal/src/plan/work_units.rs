@@ -21,7 +21,7 @@ impl Plan {
             Self::Struct { .. }
             | Self::List { .. }
             | Self::Dict { .. }
-            | Self::Nested(_)
+            | Self::AsyncLeaf(_)
             | Self::Leaf(_) => usize::from(!self.is_proven_empty()),
         }
     }
@@ -43,7 +43,7 @@ impl Plan {
             Self::Struct { .. }
             | Self::List { .. }
             | Self::Dict { .. }
-            | Self::Nested(_)
+            | Self::AsyncLeaf(_)
             | Self::Leaf(_)
             | Self::Empty { .. } => false,
         }

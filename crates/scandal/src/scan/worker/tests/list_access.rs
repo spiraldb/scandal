@@ -1,9 +1,9 @@
 use super::*;
-use crate::plan::{NestedNode, RowIdLeaf};
+use crate::plan::{AsyncLeafNode, RowIdLeaf};
 
 #[derive(Debug)]
 struct RecordedColumn {
-    data: FreshNestedNode,
+    data: FreshAsyncLeaf,
     target: ReadTarget,
     requests: Mutex<Vec<Range<u64>>>,
 }
@@ -11,14 +11,14 @@ struct RecordedColumn {
 impl RecordedColumn {
     fn new(object: ObjectId, values: impl IntoIterator<Item = u64>) -> Arc<Self> {
         Arc::new(Self {
-            data: FreshNestedNode(PrimitiveArray::from_iter(values).into_array()),
+            data: FreshAsyncLeaf(PrimitiveArray::from_iter(values).into_array()),
             requests: Mutex::default(),
             target: ReadTarget::new(object, ByteRead::range(0, 1)),
         })
     }
 }
 
-impl NestedNode for RecordedColumn {
+impl AsyncLeafNode for RecordedColumn {
     fn row_count(&self) -> u64 {
         self.data.row_count()
     }
@@ -42,7 +42,7 @@ impl NestedNode for RecordedColumn {
 }
 
 #[test]
-fn view_projection_requests_nested_sizes_then_the_selected_element_union() -> VortexResult<()> {
+fn view_projection_requests_async_sizes_then_the_selected_element_union() -> VortexResult<()> {
     // Parent 1 alone references the gap. Parents 2 and 3 overlap and precede
     // parent 0 physically, so a sorted read still needs logical reconstruction.
     let io = Arc::new(IoScheduler::default());
@@ -57,9 +57,9 @@ fn view_projection_requests_nested_sizes_then_the_selected_element_union() -> Vo
         dtype: DType::List(item.clone(), Nullability::NonNullable),
         mapping: ListMapping::Views {
             offsets: TrackingLeaf::new(offsets).0,
-            sizes: Arc::new(Plan::Nested(sizes.clone())),
+            sizes: Arc::new(Plan::AsyncLeaf(sizes.clone())),
         },
-        elements: Arc::new(Plan::Nested(elements.clone())),
+        elements: Arc::new(Plan::AsyncLeaf(elements.clone())),
         validity: None,
     });
     let ids = RowIdLeaf::new(0, 5).into_plan();

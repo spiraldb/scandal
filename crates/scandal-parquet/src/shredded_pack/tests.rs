@@ -17,9 +17,12 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Compression;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataPushDecoder};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use vortex_array::arrays::{ListArray, PrimitiveArray};
 use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
 use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_arrow::ExecuteArrowExt;
+use vortex_buffer::Buffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::metadata::pq_err;
@@ -769,11 +772,8 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
 
 #[test]
 fn shared_list_shell_preserves_all_invalid_validity_on_sibling_hit() -> VortexResult<()> {
-    use vortex_array::arrays::{ListArray, PrimitiveArray};
-    use vortex_array::validity::Validity;
-    use vortex_buffer::Buffer;
-
-    let mut ctx = vortex_array::ExecutionCtx::new(vortex_session::VortexSession::empty());
+    let session = ParquetSession::new();
+    let mut ctx = session.create_execution_ctx();
     let elements =
         PrimitiveArray::new(Buffer::from(Vec::<i32>::new()), Validity::NonNullable).into_array();
     let offsets =
@@ -796,8 +796,8 @@ fn shared_list_shell_preserves_all_invalid_validity_on_sibling_hit() -> VortexRe
         super::ShellCacheCtx {
             col_cache: &mut col_cache,
             rows: &rows,
-            offsets_tag: 1,
-            validity_tag: 2,
+            tag: 1,
+            session: &session,
             stats: &stats,
         },
     )?;
@@ -806,8 +806,8 @@ fn shared_list_shell_preserves_all_invalid_validity_on_sibling_hit() -> VortexRe
         super::ShellCacheCtx {
             col_cache: &mut col_cache,
             rows: &rows,
-            offsets_tag: 1,
-            validity_tag: 2,
+            tag: 1,
+            session: &session,
             stats: &stats,
         },
     )?;

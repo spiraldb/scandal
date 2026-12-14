@@ -494,7 +494,7 @@ impl WindowedPlan {
                 inner: Arc::clone(node),
                 rows: clamped,
             }))),
-            Plan::Nested(node) => Arc::new(Plan::Nested(Arc::new(deferred::Window {
+            Plan::AsyncLeaf(node) => Arc::new(Plan::AsyncLeaf(Arc::new(deferred::Window {
                 inner: Arc::clone(node),
                 rows: clamped,
             }))),
@@ -554,7 +554,7 @@ impl WindowedPlan {
                 SeekGranularity::Row
             }
             Plan::List { mapping, .. } => Self::seek_granularity(mapping.offsets()),
-            Plan::Lazy(_) | Plan::Nested(_) => SeekGranularity::RowGroup,
+            Plan::Lazy(_) | Plan::AsyncLeaf(_) => SeekGranularity::RowGroup,
             Plan::Empty { .. } => SeekGranularity::Row,
         }
     }
@@ -676,7 +676,7 @@ impl WindowedPlan {
                         .is_none_or(|p| Self::visit_objects(p, found))
                     && Self::visit_objects(elements, found)
             }
-            Plan::Lazy(_) | Plan::Nested(_) => true,
+            Plan::Lazy(_) | Plan::AsyncLeaf(_) => true,
         }
     }
 }

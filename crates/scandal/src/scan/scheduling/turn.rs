@@ -316,7 +316,7 @@ impl WorkerScheduler {
         // The shared byte check already covers all retained work. Only
         // constrain the number of payloads here. An unobserved filter
         // gets the current subtree and one successor before feedback.
-        // Pending morsel evidence, cache and nested work may turn into
+        // Pending evidence, cache lookups and async leaves may turn into
         // payload without another claim. Metadata opens have a separate allowance.
         debug_assert!(pipeline.pending_expansions <= pipeline.tasks.pending_count);
         let pending = pipeline.tasks.pending_count - pipeline.pending_expansions;

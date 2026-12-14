@@ -66,9 +66,9 @@ use crate::io::{FetchPriority, IoIntent, IoRequest, IoSession, ReadBatch, ReadHi
 use crate::kernel::ObjectLatencyProfile;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
-    AggRequest, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost, FieldId, FieldMask,
-    FieldMaskOps, FieldPath, IndexEvidence, IoCx, LazyNode, NestedNode, NodeTask, Plan,
-    ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, AsyncLeafNode, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost, FieldId,
+    FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx, LazyNode, NodeTask, Plan, ReadBuffers,
+    RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use crate::scan::AccumulatorSet;
 use crate::scan::agg::PartialWindow;
@@ -80,9 +80,9 @@ use crate::split::WindowedPlan;
 use crate::sync::{OrderBuffer, OrderedStep, WaitQueue, WaitRegistration, Waiter};
 
 use super::compute::{
-    CachedDictFilter, ComputeIssuer, ComputeOutcome, ComputeOutput, ComputeResult, ComputeSnapshot,
-    DecodedOutput, DictValuesKey, MorselExecution, MorselOperation, NestedCacheKey,
-    PendingNestedNode, PlanPath, ReadGoal, ReadyCompute, ScanWorkerProgress, WorkerExecutor,
+    AsyncLeafCacheKey, CachedDictFilter, ComputeIssuer, ComputeOutcome, ComputeOutput,
+    ComputeResult, ComputeSnapshot, DecodedOutput, DictValuesKey, MorselExecution, MorselOperation,
+    PendingAsyncLeaf, PlanPath, ReadGoal, ReadyCompute, ScanWorkerProgress, WorkerExecutor,
     col_mask_contains_path, masks_for_plan, resolve_path_in_plan,
 };
 use super::driver::{OutputControl, SharedScan, SubtreeRanking, WorkerRegistration};
@@ -187,20 +187,19 @@ enum PendingNodeTask {
         step: ExpansionStep,
         task: NodeTask<Arc<Plan>>,
     },
-    MorselNested {
+    AsyncLeafReads {
         execution: MorselExecution,
         carried_bufs: ReadBuffers,
-        tasks: Vec<(NestedCacheKey, NodeTask<ArrayRef>)>,
+        tasks: Vec<(AsyncLeafCacheKey, NodeTask<ArrayRef>)>,
         resume_point: MorselResumePoint,
     },
-    NestedFilter {
+    AsyncLeafFilter {
         generation: Option<u64>,
         execution: MorselExecution,
         order: Vec<usize>,
         step: usize,
         active_rows: RowSet,
         eval_rows: RowSet,
-        is_partial: bool,
         carried_bufs: ReadBuffers,
         task: NodeTask<Option<RowSet>>,
     },

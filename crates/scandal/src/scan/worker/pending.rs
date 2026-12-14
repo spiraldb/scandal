@@ -138,7 +138,7 @@ impl ScanWorker {
                     return Ok(true);
                 }
             },
-            PendingNodeTask::MorselNested {
+            PendingNodeTask::AsyncLeafReads {
                 execution, tasks, ..
             } => {
                 let mut i = 0;
@@ -147,7 +147,7 @@ impl ScanWorker {
                         Poll::Ready(Err(e)) => return Err(e),
                         Poll::Ready(Ok(arr)) => {
                             let (key, _) = tasks.swap_remove(i);
-                            execution.decode_cache.insert_nested(key, arr);
+                            execution.decode_cache.insert_async_leaf(key, arr);
                         }
                         Poll::Pending => {
                             i += 1;
@@ -155,7 +155,7 @@ impl ScanWorker {
                     }
                 }
                 if tasks.is_empty() {
-                    let PendingNodeTask::MorselNested {
+                    let PendingNodeTask::AsyncLeafReads {
                         execution,
                         carried_bufs,
                         resume_point,
@@ -168,7 +168,7 @@ impl ScanWorker {
                     return Ok(true);
                 }
             }
-            PendingNodeTask::NestedFilter { task, .. } => {
+            PendingNodeTask::AsyncLeafFilter { task, .. } => {
                 let Poll::Ready(outcome) = task.poll(&mut cx)? else {
                     self.slots.push(WorkerTask::PendingNodeTask {
                         pending,
@@ -176,14 +176,13 @@ impl ScanWorker {
                     });
                     return Ok(false);
                 };
-                let PendingNodeTask::NestedFilter {
+                let PendingNodeTask::AsyncLeafFilter {
                     generation,
                     mut execution,
                     order,
                     step,
                     active_rows,
                     eval_rows,
-                    is_partial,
                     carried_bufs,
                     ..
                 } = pending
@@ -192,13 +191,12 @@ impl ScanWorker {
                 };
                 let c_idx = order[step];
                 let next_active = if let Some(matched) = outcome {
-                    self.apply_nested_filter(
+                    self.apply_async_leaf_filter(
                         &mut execution,
                         c_idx,
                         generation,
                         &active_rows,
                         &eval_rows,
-                        is_partial,
                         matched,
                     )
                 } else {
