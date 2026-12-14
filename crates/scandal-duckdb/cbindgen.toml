@@ -17,6 +17,8 @@ header = """
 
 #include "duckdb.h"
 #include "file_system.h"
+#include "extension.h"
+#include "adapter.h"
 """
 
 trailer = """

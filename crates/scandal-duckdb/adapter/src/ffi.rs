@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use std::ffi::c_char;
+use std::ffi::c_void;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::ptr;
+
+use crate::convert::can_push_expression;
+use crate::cpp;
+use crate::duckdb::AggregatePushdownInput;
+use crate::duckdb::BindResult;
+use crate::duckdb::Data;
+use crate::duckdb::DataChunk;
+use crate::duckdb::DuckdbStringMap;
+use crate::duckdb::Expression;
+use crate::duckdb::LogicalType;
+use crate::duckdb::TableInitInput;
+use crate::duckdb::try_or;
+use crate::duckdb::try_or_else;
+use crate::duckdb::try_or_null;
+use crate::native_io::DuckDbReadTask;
+use crate::native_io::DuckDbTask;
+use crate::native_io::IoWait;
+use crate::native_io::Waiting;
+use crate::native_io::panic_message;
+use crate::table_function::BindState;
+use crate::table_function::Cardinality;
+use crate::table_function::cardinality;
+use crate::table_function::deserialize;
+use crate::table_function::pushdown_complex_filter;
+use crate::table_function::pushdown_projection_aggregates;
+use crate::table_function::pushdown_projection_expression;
+use crate::table_function::serialize;
+use crate::table_function::to_string;
+use crate::table_scan::TableBindState;
+use crate::table_scan::TableGlobalState;
+use crate::table_scan::TableLocalState;
+use crate::table_scan::table_scan_bind;
+use crate::table_scan::table_scan_init_global;
+use crate::table_scan::table_scan_init_local;
+use crate::table_scan::table_scan_scan;
+use vortex::error::VortexExpect;
+use vortex::error::VortexResult;
+use vortex::error::vortex_err;
+
+use crate::TableScan;
+use crate::native_io::ReaderScan;
+#[unsafe(no_mangle)]
+unsafe extern "C-unwind" fn duckdb_table_function_to_string(
+    bind: *const c_void,
+    map: cpp::duckdb_vx_string_map,
+) {
+    let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
+    let map = unsafe { DuckdbStringMap::borrow_mut(map) };
+    to_string(bind, map);
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C-unwind" fn duckdb_table_function_pushdown_complex_filter(
+    bind: *mut c_void,
+    expr: cpp::duckdb_vx_expr,
+    error: *mut cpp::duckdb_vx_error,
+) -> bool {
+    let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
+    let expr = unsafe { Expression::borrow(expr) };
+    try_or(unsafe { &mut *error }, || {
+        pushdown_complex_filter(bind, expr)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C-unwind" fn duckdb_table_function_pushdown_projection_expression(
+    bind: *mut c_void,
+    expr: cpp::duckdb_vx_expr,
+    column_id: usize,
+    error: *mut cpp::duckdb_vx_error,
+) -> bool {
+    let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
+    let expr = unsafe { Expression::borrow(expr) };
+    try_or(unsafe { &mut *error }, || {
+        pushdown_projection_expression(bind, expr, column_id)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_projection_aggregates(
+    bind: *mut c_void,
+    input: cpp::duckdb_vx_agg_input,
+    error: *mut cpp::duckdb_vx_error,
+) -> bool {
+    let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
+    let input = unsafe { AggregatePushdownInput::borrow(input) };
+    try_or(unsafe { &mut *error }, || {
+        pushdown_projection_aggregates(bind, input)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_expression(
+    expr: cpp::duckdb_vx_expr,
+) -> bool {
+    can_push_expression(unsafe { Expression::borrow(expr) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_function_cardinality(
+    bind: *const c_void,
+    file_count: u64,
+    stats: *mut cpp::duckdb_vx_node_statistics,
+) {
+    let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
+    let stats = unsafe { stats.as_mut() }.vortex_expect("null pointer");
+
+    match cardinality(bind, file_count) {
+        Cardinality::Exact(c) => {
+            stats.has_estimated_cardinality = true;
+            stats.estimated_cardinality = c as _;
+            stats.has_max_cardinality = true;
+            stats.max_cardinality = c as _;
+        }
+        Cardinality::Estimate(c) => {
+            stats.has_estimated_cardinality = true;
+            stats.estimated_cardinality = c as _;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_function_serialize(
+    bind: *const c_void,
+    state_out: *mut *const u8,
+    state_len_out: *mut usize,
+    error_out: *mut cpp::duckdb_vx_error,
+) -> cpp::duckdb_vx_data {
+    let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
+    try_or_null(unsafe { &mut *error_out }, || {
+        let state = Box::new(serialize(bind)?);
+        unsafe {
+            state_out.write(state.as_ptr());
+            state_len_out.write(state.len());
+        }
+        Ok(Data::from(state).as_ptr())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_function_deserialize(
+    bind: *mut c_void,
+    state: *const u8,
+    state_len: usize,
+    types: *const cpp::duckdb_logical_type,
+    types_len: usize,
+    error_out: *mut cpp::duckdb_vx_error,
+) -> bool {
+    let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
+    let state = unsafe { std::slice::from_raw_parts(state, state_len) };
+    // A table scan without projection expressions supplies an empty C++ vector,
+    // whose data pointer may be null even though Rust requires a non-null slice.
+    let types = if types_len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(types, types_len) }
+    }
+    .iter()
+    .map(|ffi_type| unsafe { LogicalType::borrow(*ffi_type) })
+    .collect::<Vec<_>>();
+    try_or(unsafe { &mut *error_out }, || {
+        deserialize(bind, state, &types)?;
+        Ok(true)
+    })
+}
+
+pub unsafe fn push_io_task(tasks: cpp::duckdb_vx_async_tasks, task: DuckDbReadTask, io_size: u64) {
+    let task = Box::into_raw(Box::new(task));
+    unsafe { cpp::duckdb_vx_async_tasks_push(tasks, task.cast(), io_size) };
+}
+
+/// Runs a task that [`duckdb_reader_scan`] pushed. A failed read fails the scans waiting on it,
+/// not the task. A panic fails the task, and so the query, through `error`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_io_task_execute(
+    task: *mut c_void,
+    error: *mut cpp::duckdb_vx_error,
+) {
+    let task = unsafe { task.cast::<DuckDbReadTask>().as_mut() }.vortex_expect("null pointer");
+    // A panic must not unwind into DuckDB, which aborts the process on a foreign exception.
+    match catch_unwind(AssertUnwindSafe(|| task.execute())) {
+        Ok(()) => unsafe { error.write(ptr::null_mut()) },
+        Err(panic) => {
+            let msg = format!("a Vortex read task panicked: {}", panic_message(&*panic));
+            unsafe { error.write(cpp::duckdb_vx_error_create(msg.as_ptr().cast(), msg.len())) };
+        }
+    }
+}
+
+/// Frees a task that [`duckdb_reader_scan`] pushed. A read that never ran fails.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_io_task_free(task: *mut c_void) {
+    drop(unsafe { Box::from_raw(task.cast::<DuckDbReadTask>()) });
+}
+
+/// Reads `count` UTF-8 strings given as parallel pointer and length arrays.
+///
+/// # Safety
+/// `ptrs` and `lens` must each hold `count` entries, each a valid string of that length.
+unsafe fn utf8_strings(
+    ptrs: *const *const c_char,
+    lens: *const usize,
+    count: usize,
+) -> VortexResult<Vec<String>> {
+    (0..count)
+        .map(|idx| {
+            let ptr = unsafe { *ptrs.add(idx) };
+            let len = unsafe { *lens.add(idx) };
+            let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+            str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|_| vortex_err!("invalid utf-8 table scan argument"))
+        })
+        .collect()
+}
+
+/// Binds a table scan using the factory `duckdb_vx_register_table_scan` was
+/// given, over `paths`, with the function's extra `VARCHAR` arguments in `args`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
+    format: *const c_void,
+    client_context: cpp::duckdb_client_context,
+    paths: *const *const c_char,
+    path_lens: *const usize,
+    path_count: usize,
+    args: *const *const c_char,
+    arg_lens: *const usize,
+    arg_count: usize,
+    result: cpp::duckdb_bind_result,
+    error: *mut cpp::duckdb_vx_error,
+) -> cpp::duckdb_vx_data {
+    // SAFETY: DuckDB retains its registration throughout this call.
+    let format = unsafe { &*format.cast::<TableScan>() };
+    let result = unsafe { BindResult::borrow_mut(result) };
+    try_or_null(unsafe { &mut *error }, || {
+        let paths = unsafe { utf8_strings(paths, path_lens, path_count) }?;
+        let args = unsafe { utf8_strings(args, arg_lens, arg_count) }?;
+        let bind = table_scan_bind(format, client_context, paths, args, result)?;
+        Ok(Data::from(Box::new(bind)).as_ptr())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_bind_state(table: *mut c_void) -> *mut c_void {
+    let table = unsafe { table.cast::<TableBindState>().as_mut() }.vortex_expect("null pointer");
+    (&raw mut table.bind).cast()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_bind_clone(
+    table: *const c_void,
+) -> cpp::duckdb_vx_data {
+    let table = unsafe { table.cast::<TableBindState>().as_ref() }.vortex_expect("null pointer");
+    Data::from(Box::new(table.clone())).as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_file_count(table: *const c_void) -> u64 {
+    let table = unsafe { table.cast::<TableBindState>().as_ref() }.vortex_expect("null pointer");
+    table.file_count()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_init_global(
+    table: *const c_void,
+    input: *const cpp::duckdb_vx_tfunc_init_input,
+    error: *mut cpp::duckdb_vx_error,
+) -> cpp::duckdb_vx_data {
+    let table = unsafe { table.cast::<TableBindState>().as_ref() }.vortex_expect("null pointer");
+    let input = unsafe { TableInitInput::new(&*input) };
+    try_or_null(unsafe { &mut *error }, || {
+        let global = table_scan_init_global(table, &input)?;
+        Ok(Data::from(Box::new(global)).as_ptr())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_max_threads(global: *const c_void) -> cpp::idx_t {
+    let global =
+        unsafe { global.cast::<TableGlobalState>().as_ref() }.vortex_expect("null pointer");
+    global.max_threads()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_progress(global: *const c_void) -> f64 {
+    let global =
+        unsafe { global.cast::<TableGlobalState>().as_ref() }.vortex_expect("null pointer");
+    global.progress()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_init_local(
+    global: *const c_void,
+    error: *mut cpp::duckdb_vx_error,
+) -> cpp::duckdb_vx_data {
+    let global =
+        unsafe { global.cast::<TableGlobalState>().as_ref() }.vortex_expect("null pointer");
+    try_or_null(unsafe { &mut *error }, || {
+        Ok(Data::from(Box::new(table_scan_init_local(global))).as_ptr())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_scan(
+    global: *const c_void,
+    local: *mut c_void,
+    chunk: cpp::duckdb_data_chunk,
+    tasks: cpp::duckdb_vx_async_tasks,
+    interrupt: cpp::duckdb_vx_interrupt,
+    error: *mut cpp::duckdb_vx_error,
+) -> cpp::duckdb_vx_scan_status {
+    let global =
+        unsafe { global.cast::<TableGlobalState>().as_ref() }.vortex_expect("null pointer");
+    let local = unsafe { local.cast::<TableLocalState>().as_mut() }.vortex_expect("null pointer");
+    let chunk = unsafe { DataChunk::borrow_mut(chunk) };
+    // SAFETY: `interrupt` is borrowed from the calling DuckDB task for the duration of this call.
+    let task = unsafe { DuckDbTask::from_raw(interrupt) };
+    let waiting = match &task {
+        Some(task) => Waiting::Park(task),
+        None => Waiting::Block,
+    };
+    let error = unsafe { &mut *error };
+    let status = try_or_else(
+        error,
+        cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_FINISHED,
+        || {
+            let scan = table_scan_scan(global, local, chunk, waiting)?;
+            Ok(match scan {
+                ReaderScan::Finished => cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_FINISHED,
+                ReaderScan::HaveMoreOutput => {
+                    cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_HAVE_MORE_OUTPUT
+                }
+                ReaderScan::Blocked(IoWait::Reads(reads)) => {
+                    for read in reads {
+                        let io_size = read.io_size();
+                        unsafe { push_io_task(tasks, read, io_size) };
+                    }
+                    cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_BLOCKED_ON_READS
+                }
+                ReaderScan::Blocked(IoWait::Parked) => {
+                    cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_PARKED
+                }
+            })
+        },
+    );
+    if !error.is_null() {
+        global.cancel();
+    }
+    status
+}

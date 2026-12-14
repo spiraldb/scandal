@@ -310,7 +310,7 @@ fn custom_readers_of_one_database_have_separate_metadata() -> VortexResult<()> {
         let format = scandal_duckdb_format::DuckDbFormat::table(name);
         db.register_table_scan(
             &format!("scan_{name}"),
-            scandal_duckdb::TableFormat::Custom(Arc::new(format)),
+            scandal_duckdb::TableScan::reader("duckdb", Arc::new(format)),
         )?;
         let actual = rows(&conn, &format!("SELECT id FROM scan_{name}('{path}')"))?;
         assert_eq!(actual.len(), if name == "a" { 1 } else { 2 });
@@ -582,6 +582,17 @@ fn table_scans_over_http_match_native() -> VortexResult<()> {
             .map_err(|e| vortex_err!("{e}"))?
             .len();
         assert_eq!(*size.get_or_insert(bytes), bytes);
+        if value == 17 {
+            conn.query(&format!(
+                "PREPARE replaced AS SELECT x FROM scandal_parquet('{url}') WHERE x >= 20 LIMIT 1"
+            ))?;
+        }
+        let actual = rows(&conn, "EXECUTE replaced")?;
+        let expected = rows(
+            &conn,
+            &format!("SELECT {value}::INTEGER WHERE {value} >= 20"),
+        )?;
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
         let actual = rows(
             &conn,
             &format!("SELECT x FROM scandal_parquet('{url}') LIMIT 1"),
@@ -605,6 +616,28 @@ fn table_scans_over_http_match_native() -> VortexResult<()> {
         warm < uncached,
         "warm GETs {warm}, uncached GETs {uncached}"
     );
+    Ok(())
+}
+
+#[test]
+fn prepared_count_reopens_empty_and_nonempty_files() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    let path = dir.path().join("changing.parquet");
+    let path = path.display();
+    for (iteration, count) in [0, 19, 0, 7].into_iter().enumerate() {
+        conn.query(&format!(
+            "COPY (SELECT * FROM range({count})) TO '{path}' (FORMAT parquet)"
+        ))?;
+        if iteration == 0 {
+            conn.query(&format!(
+                "PREPARE q AS SELECT COUNT(*) FROM scandal_parquet('{path}')"
+            ))?;
+        }
+        assert!(matches!(rows(&conn, "EXECUTE q")?[0][0], ExtractedValue::BigInt(n) if n == count));
+    }
     Ok(())
 }
 

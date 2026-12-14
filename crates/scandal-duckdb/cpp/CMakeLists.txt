@@ -25,19 +25,19 @@ endif()
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wpedantic -Werror")
 
 # The symlink points to target/duckdb-source-vX.Y.Z which contains duckdb-X.Y.Z/
-file(GLOB DUCKDB_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/../duckdb/duckdb-*")
+file(GLOB DUCKDB_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/../adapter/duckdb/duckdb-*")
 if(DUCKDB_DIRS)
     list(GET DUCKDB_DIRS 0 DUCKDB_DIR)
     set(DUCKDB_INCLUDE "${DUCKDB_DIR}/src/include")
     message(STATUS "Found DuckDB include: ${DUCKDB_INCLUDE}")
 else()
     message(FATAL_ERROR
-        "DuckDB source not found at ../duckdb/duckdb-*\n"
+        "DuckDB source not found at ../adapter/duckdb/duckdb-*\n"
         "Run 'cargo build -p vortex-duckdb' first to download DuckDB"
     )
 endif()
 
-include_directories(include ../include)
+include_directories(include ../include ../adapter/cpp/include ../adapter/include)
 include_directories(SYSTEM ${DUCKDB_INCLUDE})
 
 file(GLOB DUCKDB_THIRD_PARTY_INCLUDES "${DUCKDB_DIR}/third_party/*/include")
@@ -46,5 +46,5 @@ foreach(THIRD_PARTY_INCLUDE ${DUCKDB_THIRD_PARTY_INCLUDES})
 endforeach()
 
 # Auto-discover C++ source files
-file(GLOB CPP_SOURCES "*.cpp")
+file(GLOB CPP_SOURCES "*.cpp" "../adapter/cpp/*.cpp")
 add_library(vortex ${CPP_SOURCES})

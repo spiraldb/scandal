@@ -12,35 +12,23 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use scandal::budget::SegmentBudget;
-use scandal::io::IoLimits;
-use scandal::operator::scan::AccumulatorSet;
-use scandal::operator::scan::Scan;
-use scandal::operator::scan::ScanLease;
-use scandal::operator::scan::ScanWorker;
-use vortex::array::ArrayRef;
-use vortex::array::ExecutionCtx;
+use crate::native_io::{DuckDbIo, Polled, RegisteredObject, Waiting};
+use scandal::operator::scan::{AccumulatorSet, Scan, ScanLease};
+use scandal_duckdb_adapter::extension::scan_v3::ScandalWorker as Worker;
+pub(crate) use scandal_duckdb_adapter::extension::scan_v3::is_remote_path;
+#[cfg(test)]
+use scandal_duckdb_adapter::extension::scan_v3::{
+    ScandalTableScan, default_io_limits, default_segment_budget,
+};
+use vortex::array::{ArrayRef, ExecutionCtx};
 use vortex::error::VortexResult;
 
-use crate::formats::release_thread_caches;
-use crate::native_io::DuckDbIo;
-use crate::native_io::Polled;
-use crate::native_io::RegisteredObject;
-use crate::native_io::Waiting;
-use crate::native_io::WorkerWaitState;
-
-/// A joined V3 worker handle that releases its worker start permit on first step or
-/// drop so extra DuckDB threads stop joining as soon as all frontier units are covered.
 pub struct ScandalWorker {
-    // Unsubscribe the host task before worker retirement wakes peers.
-    wait_state: WorkerWaitState,
-    worker: ScanWorker,
-    exec_ctx: ExecutionCtx,
+    worker: Worker,
     worker_start_permit: Option<WorkerStartPermit>,
 }
 
 impl ScandalWorker {
-    /// Takes this worker's accumulated `Emit::Aggregate` state when the scan finishes.
     pub(crate) fn take_accumulators(&mut self) -> VortexResult<AccumulatorSet> {
         self.worker.take_accumulators()
     }
@@ -68,40 +56,9 @@ impl Drop for WorkerStartPermit {
     }
 }
 
-/// Minimum default per-request segment memory budget (`128 MiB`).
-const MIN_DEFAULT_SEGMENT_BUDGET_BYTES: usize = 128 * 1024 * 1024;
-
-/// Per-thread segment memory budget scaling (`32 MiB` per DuckDB worker thread).
-const PER_THREAD_SEGMENT_BUDGET_BYTES: usize = 32 * 1024 * 1024;
-
-/// Returns `true` when `path` addresses a remote object store or HTTP endpoint (`s3://`, `gs://`,
-/// `http://`, `https://`, `az://`, `abfs://`, etc.) rather than a local filesystem path.
-pub(crate) fn is_remote_path(path: &str) -> bool {
-    match path.split_once("://") {
-        Some((scheme, _)) => !scheme.eq_ignore_ascii_case("file"),
-        None => false,
-    }
-}
-
-/// Default per-request [`SegmentBudget`] capacity scaled with DuckDB's configured `max_threads`.
-pub(crate) fn default_segment_budget(max_threads: usize) -> SegmentBudget {
-    let bytes = MIN_DEFAULT_SEGMENT_BUDGET_BYTES
-        .max(max_threads.saturating_mul(PER_THREAD_SEGMENT_BUDGET_BYTES));
-    SegmentBudget::new(bytes)
-}
-
-/// Default [`IoLimits`] for local NVMe vs remote object storage when unset on `SESSION`.
-pub(crate) fn default_io_limits(is_remote: bool) -> IoLimits {
-    if is_remote {
-        IoLimits::object_storage()
-    } else {
-        IoLimits::nvme()
-    }
-}
-
 /// One file's V3 scan, shared cooperatively across DuckDB worker threads scanning the file and
 /// reading through the request's [`DuckDbIo`] (`FileSystem` + DuckDB async tasks).
-pub(crate) struct ScandalFileScan {
+pub struct ScandalFileScan {
     resume_lease: ScanLease,
     io: DuckDbIo,
     _registered_object: Option<RegisteredObject>,
@@ -116,7 +73,7 @@ pub(crate) struct ScandalFileScan {
 impl ScandalFileScan {
     /// DuckDB asks for worker admission before the first poll. The scan
     /// supplies an initial estimate and reports actual ready work thereafter.
-    pub(crate) fn new(
+    pub fn new(
         scan: Scan,
         io: DuckDbIo,
         registered_object: Option<RegisteredObject>,
@@ -139,7 +96,7 @@ impl ScandalFileScan {
 
     /// Admit workers against the estimate during discovery, then against
     /// available work less claims that have not yet reached their first poll.
-    pub(crate) fn try_join_worker(&self) -> Option<ScandalWorker> {
+    pub fn try_join_worker(&self) -> Option<ScandalWorker> {
         let scan = self.resume_lease.scan();
         if self.total_rows == 0 || scan.shared_work_exhausted() {
             return None;
@@ -163,15 +120,16 @@ impl ScandalFileScan {
         let worker_start_permit =
             WorkerStartPermit::reserve(&self.workers_awaiting_first_poll, available)?;
         Some(ScandalWorker {
-            worker: scan.try_worker(worker_cap)?,
-            exec_ctx: ExecutionCtx::new(scan.session().clone()),
-            wait_state: WorkerWaitState::default(),
+            worker: Worker::new(
+                scan.try_worker(worker_cap)?,
+                ExecutionCtx::new(scan.session().clone()),
+            ),
             worker_start_permit: Some(worker_start_permit),
         })
     }
 
     /// Approximate progress percentage for DuckDB's progress bar.
-    pub(crate) fn progress(&self) -> f64 {
+    pub fn progress(&self) -> f64 {
         if self.total_rows == 0 || self.resume_lease.scan().is_drained().unwrap_or(false) {
             return 100.0;
         }
@@ -184,17 +142,12 @@ impl ScandalFileScan {
 
     /// Steps `handle`'s worker synchronously until it produces the next Vortex [`ArrayRef`] batch,
     /// finishes, errors, or blocks on DuckDB async I/O tasks / task parking.
-    pub(crate) fn next_array(
+    pub fn next_array(
         &self,
         handle: &mut ScandalWorker,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
-        let polled = self.io.step_worker(
-            &mut handle.worker,
-            &mut handle.exec_ctx,
-            &mut handle.wait_state,
-            waiting,
-        );
+        let polled = handle.worker.next_array(&self.io, waiting);
         handle.worker_start_permit = None;
         match &polled {
             Polled::Ready(Some(Ok(array))) => {
@@ -202,93 +155,9 @@ impl ScandalFileScan {
                 self.rows_emitted
                     .fetch_add(array.len() as u64, Ordering::Relaxed);
             }
-            Polled::Ready(None) => {
-                release_thread_caches();
-            }
-            Polled::Ready(Some(Err(_))) | Polled::Blocked(_) => {}
+            Polled::Ready(None | Some(Err(_))) | Polled::Blocked(_) => {}
         }
         polled
-    }
-}
-
-/// One multi-file table scan backed by a single `scandal` [`Scan`] over `Plan::Concat` of
-/// lazy per-file nodes, reading metadata and data through DuckDB's [`DuckDbIo`].
-pub(crate) struct ScandalTableScan {
-    resume_lease: ScanLease,
-    io: DuckDbIo,
-    _registered_objects: Vec<RegisteredObject>,
-    initial_units: usize,
-    completed_batches: AtomicUsize,
-    max_progress_bps: AtomicUsize,
-}
-
-impl ScandalTableScan {
-    /// Hold the resources that must outlive all worker handles.
-    pub(crate) fn new(scan: Scan, registered_objects: Vec<RegisteredObject>, io: DuckDbIo) -> Self {
-        let initial_units = scan.initial_work_units_hint().max(1);
-        Self {
-            resume_lease: Arc::new(scan).acquire_lease(),
-            io,
-            _registered_objects: registered_objects,
-            initial_units,
-            completed_batches: AtomicUsize::new(0),
-            max_progress_bps: AtomicUsize::new(0),
-        }
-    }
-
-    /// Creates a new work-stealing [`ScandalWorker`] attached to this table-wide scan.
-    pub(crate) fn worker(&self) -> ScandalWorker {
-        ScandalWorker {
-            worker: self.resume_lease.scan().worker(),
-            worker_start_permit: None,
-            exec_ctx: ExecutionCtx::new(self.resume_lease.scan().session().clone()),
-            wait_state: WorkerWaitState::default(),
-        }
-    }
-
-    /// Steps `worker` synchronously until it yields the next Vortex [`ArrayRef`] batch, finishes,
-    /// errors, or blocks on DuckDB async I/O tasks / task parking.
-    pub(crate) fn next_array(
-        &self,
-        worker: &mut ScandalWorker,
-        waiting: Waiting<'_>,
-    ) -> Polled<VortexResult<ArrayRef>> {
-        let polled = self.io.step_worker(
-            &mut worker.worker,
-            &mut worker.exec_ctx,
-            &mut worker.wait_state,
-            waiting,
-        );
-        if matches!(&polled, Polled::Ready(Some(Ok(_)))) {
-            self.completed_batches.fetch_add(1, Ordering::Relaxed);
-        }
-        polled
-    }
-
-    pub(crate) fn is_drained(&self) -> VortexResult<bool> {
-        self.resume_lease.scan().is_drained()
-    }
-
-    pub(crate) fn cancel(&self) {
-        self.resume_lease.scan().cancel();
-    }
-
-    /// Only a fully drained run can publish 100%. An idle peer can
-    /// reach EOF while another worker still owns private computation.
-    pub(crate) fn progress(&self) -> f64 {
-        if self.is_drained().unwrap_or(false) {
-            self.max_progress_bps.store(10_000, Ordering::Relaxed);
-            return 100.0;
-        }
-        let completed = self.completed_batches.load(Ordering::Relaxed);
-        let total = self.initial_units.max(completed.saturating_add(1));
-        let bps_u128 = ((completed as u128).saturating_mul(10_000) / (total as u128)).min(9_999);
-        let bps = usize::try_from(bps_u128).unwrap_or(9_999);
-        let high_water = self
-            .max_progress_bps
-            .fetch_max(bps, Ordering::Relaxed)
-            .max(bps);
-        (high_water as f64) / 100.0
     }
 }
 
@@ -357,7 +226,7 @@ mod tests {
     use crate::native_io::read_with;
     use crate::scan_request::FileRows;
     use crate::table_function::optimize_and_bind;
-    use crate::table_scan::TableFiles;
+    use scandal::format::Directory;
 
     struct LocalFileReader;
 
@@ -365,10 +234,12 @@ mod tests {
         fn read(
             &self,
             _object_id: scandal::io::ObjectId,
-            location: &str,
+            identity: &scandal::io::ObjectIdentity,
             read: ByteRead,
         ) -> VortexResult<PhysicalReadResult> {
+            let location = identity.location.as_ref();
             read_with(
+                &SESSION,
                 read,
                 || Ok(fs::metadata(location)?.len()),
                 |buf, offset| {
@@ -454,7 +325,7 @@ mod tests {
         )?;
         let table = ScandalTableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
-        let WorkerStep::Compute(held) = owner.worker.poll()? else {
+        let WorkerStep::Compute(held) = owner.worker_mut().poll()? else {
             panic!("expected first morsel")
         };
         // Private compute can leave all queues empty before any output.
@@ -473,7 +344,10 @@ mod tests {
             table.next_array(&mut replacement, Waiting::Park(&counter)),
             Polled::Blocked(IoWait::Parked)
         ));
-        assert_eq!(owner.worker.complete(held.execute()?)?.unwrap().len(), 1);
+        assert_eq!(
+            owner.worker_mut().complete(held.execute()?)?.unwrap().len(),
+            1
+        );
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);
         assert!(matches!(
             table.next_array(&mut replacement, Waiting::Block),
@@ -495,7 +369,7 @@ mod tests {
         )?;
         let table = ScandalTableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
-        let WorkerStep::Compute(held) = owner.worker.poll()? else {
+        let WorkerStep::Compute(held) = owner.worker_mut().poll()? else {
             panic!("first morsel")
         };
         let mut peer = table.worker();
@@ -506,7 +380,10 @@ mod tests {
         drop(peer);
         assert!(!table.is_drained()?);
         assert!(table.progress() < 100.0);
-        assert_eq!(owner.worker.complete(held.execute()?)?.unwrap().len(), 1);
+        assert_eq!(
+            owner.worker_mut().complete(held.execute()?)?.unwrap().len(),
+            1
+        );
         drop(owner);
         assert!(table.is_drained()?);
         assert!((table.progress() - 100.0).abs() < f64::EPSILON);
@@ -661,13 +538,18 @@ mod tests {
         let request = request(None, projection, 4);
         let io = test_duckdb_io(4);
         let format = ScandalFormat::Vortex.file_format(&[], false).unwrap();
-        let table =
-            Arc::new(TableFiles::bind(format, Arc::from("progress-test"), &paths[0], &io).unwrap());
+
         let registered: Vec<RegisteredObject> = paths
             .iter()
             .map(|path| io.register_object(ObjectSpec::nvme(path.as_ref(), None)))
             .collect();
-        let snapshot = table.snapshot(&paths).unwrap();
+        let snapshot = paths
+            .iter()
+            .fold(Directory::new(dtype.clone()), |directory, path| {
+                directory.unopened(ObjectSpec::nvme(path.as_ref(), None), Arc::clone(&format))
+            })
+            .into_snapshot()
+            .unwrap();
         assert_eq!(snapshot.dtype(), &dtype);
         assert!(snapshot.root().row_domain().exact_rows().is_none());
         let table_scan = ScandalTableScan::new(
@@ -675,7 +557,6 @@ mod tests {
                 .prepare(request, ScanOrder::Unordered)
                 .unwrap()
                 .builder(Arc::clone(io.scheduler()))
-                .with_file_metadata_sink(Arc::<TableFiles>::clone(&table))
                 .with_session(SESSION.clone())
                 .start(),
             registered,
@@ -720,15 +601,7 @@ mod tests {
         );
         drop(worker);
         assert!((table_scan.progress() - 100.0).abs() < f64::EPSILON);
-        // Only the next snapshot sees the file opened by this execution.
         assert!(snapshot.root().row_domain().exact_rows().is_none());
-        assert!(
-            table
-                .snapshot(&paths)
-                .unwrap()
-                .root()
-                .row_domain().exact_rows().is_some()
-        );
     }
 
     #[test]

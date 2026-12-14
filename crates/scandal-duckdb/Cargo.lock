@@ -3941,15 +3941,12 @@ dependencies = [
 name = "scandal-duckdb"
 version = "0.1.0"
 dependencies = [
- "allocator-api2",
  "anyhow",
- "arc-swap",
  "arrow-array",
  "arrow-schema",
  "async-fs",
  "async-lock",
  "bindgen",
- "bitvec",
  "bytes",
  "cbindgen",
  "cc",
@@ -3957,19 +3954,16 @@ dependencies = [
  "custom-labels",
  "futures",
  "geo-types",
- "itertools 0.14.0",
  "mimalloc",
  "num-traits",
  "object_store",
  "parking_lot",
  "parquet",
- "paste",
- "prost",
- "reqwest",
  "rstest",
  "rustc-hash",
  "scandal",
  "scandal-duckdb",
+ "scandal-duckdb-adapter",
  "scandal-duckdb-format",
  "scandal-parquet",
  "scandal-vortex",
@@ -3982,9 +3976,7 @@ dependencies = [
  "vortex",
  "vortex-array",
  "vortex-arrow",
- "vortex-buffer",
  "vortex-error",
- "vortex-expr",
  "vortex-file",
  "vortex-io",
  "vortex-sequence",
@@ -3993,7 +3985,47 @@ dependencies = [
  "vortex-temporal",
  "vortex-utils",
  "wkb",
+]
+
+[[package]]
+name = "scandal-duckdb-adapter"
+version = "0.1.0"
+dependencies = [
+ "allocator-api2",
+ "arc-swap",
+ "bindgen",
+ "bitvec",
+ "cbindgen",
+ "cc",
+ "geo-types",
+ "itertools 0.14.0",
+ "num-traits",
+ "parking_lot",
+ "paste",
+ "prost",
+ "reqwest",
+ "rstest",
+ "scandal",
+ "static_assertions",
+ "tracing",
+ "vortex",
+ "vortex-array",
+ "vortex-spatial",
+ "vortex-utils",
+ "wkb",
  "zip",
+]
+
+[[package]]
+name = "scandal-duckdb-consumer"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "scandal",
+ "scandal-duckdb-adapter",
+ "tempfile",
+ "vortex-array",
+ "vortex-error",
 ]
 
 [[package]]

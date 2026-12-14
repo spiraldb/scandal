@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+#include "data.hpp"
+#include "error.hpp"
+#include "scan_state.hpp"
+#include "expr.h"
+#include "table_function.h"
+#include "adapter.h"
+
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/enums/file_glob_options.hpp"
+#include "duckdb/common/identifier.hpp"
+#include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/logging/logger.hpp"
+#include "duckdb/main/capi/capi_internal.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+
+namespace {
+
+// DuckDB's catalog and bound function copies share ownership of the Rust factory.
+struct TableScanInfo final : TableFunctionInfo {
+    TableScanInfo(string name_p, const char *extension_p, shared_ptr<CData> registration_p)
+        : name(std::move(name_p)), lists_files(extension_p != nullptr),
+          extension(extension_p ? extension_p : ""), registration(std::move(registration_p)) {
+    }
+
+    string name;
+    bool lists_files;
+    string extension;
+    shared_ptr<CData> registration;
+};
+
+// Keep the physical schema from before any pushdowns (e.g. unnest changes the output type).
+struct TableScanSource {
+    vector<string> files;
+    vector<string> args;
+    vector<LogicalType> types;
+    vector<string> names;
+};
+
+struct TableScanBindData final : TableFunctionData {
+    TableScanBindData(unique_ptr<CData> ffi_table_p, shared_ptr<const TableScanSource> source_p)
+        : ffi_table(std::move(ffi_table_p)), source(std::move(source_p)) {
+        ffi_bind = duckdb_table_scan_bind_state(ffi_table->DataPtr());
+    }
+
+    unique_ptr<FunctionData> Copy() const override {
+        const duckdb_vx_data copy = duckdb_table_scan_bind_clone(ffi_table->DataPtr());
+        return make_uniq<TableScanBindData>(unique_ptr<CData>(reinterpret_cast<CData *>(copy)), source);
+    }
+
+    bool Equals(const FunctionData &other) const override {
+        return ffi_table.get() == other.Cast<TableScanBindData>().ffi_table.get();
+    }
+
+    /// The table's bind state: its files, and the scan bind state below.
+    unique_ptr<CData> ffi_table;
+    /// The scan bind state inside `ffi_table`, which the shared pushdowns take.
+    void *ffi_bind = nullptr;
+    shared_ptr<const TableScanSource> source;
+};
+
+struct TableScanGlobalState final : GlobalTableFunctionState {
+    idx_t MaxThreads() const override {
+        return max_threads;
+    }
+
+    unique_ptr<CData> ffi_global;
+    idx_t max_threads = 1;
+};
+
+struct TableScanLocalState final : LocalTableFunctionState {
+    unique_ptr<CData> ffi_local;
+};
+
+void *GetFfiBind(const FunctionData *bind_data) {
+    return bind_data->Cast<TableScanBindData>().ffi_bind;
+}
+
+unique_ptr<TableScanBindData> BindSource(ClientContext &context,
+                                        const TableScanInfo &info,
+                                        vector<string> files,
+                                        vector<string> arg_values,
+                                        vector<LogicalType> &return_types,
+                                        vector<Identifier> &names) {
+    vector<const char *> paths;
+    vector<size_t> path_lens;
+    paths.reserve(files.size());
+    path_lens.reserve(files.size());
+    for (const string &file : files) {
+        paths.push_back(file.data());
+        path_lens.push_back(file.size());
+    }
+
+    vector<const char *> args;
+    vector<size_t> arg_lens;
+    for (const string &arg : arg_values) {
+        args.push_back(arg.data());
+        arg_lens.push_back(arg.size());
+    }
+
+    VortexBindResult result = {return_types, names};
+    duckdb_vx_error error = nullptr;
+    const duckdb_vx_data ffi_table = duckdb_table_scan_bind(info.registration->DataPtr(),
+                                                            reinterpret_cast<duckdb_client_context>(&context),
+                                                            paths.data(),
+                                                            path_lens.data(),
+                                                            paths.size(),
+                                                            args.data(),
+                                                            arg_lens.data(),
+                                                            args.size(),
+                                                            reinterpret_cast<duckdb_bind_result>(&result),
+                                                            &error);
+    if (error) {
+        throw BinderException(IntoErrString(error));
+    }
+    unique_ptr<CData> table(reinterpret_cast<CData *>(ffi_table));
+    auto source = make_shared_ptr<TableScanSource>();
+    source->files = std::move(files);
+    source->args = std::move(arg_values);
+    source->types = return_types;
+    source->names = IdentifiersToStrings(names);
+    return make_uniq<TableScanBindData>(std::move(table), std::move(source));
+}
+
+unique_ptr<FunctionData> TableScanBind(ClientContext &context,
+                                       TableFunctionBindInput &input,
+                                       vector<LogicalType> &return_types,
+                                       vector<Identifier> &names) {
+    const TableScanInfo &info = input.info->Cast<TableScanInfo>();
+    vector<string> files;
+    if (info.lists_files) {
+        auto reader = MultiFileReader::CreateDefault(info.name);
+        auto list = reader->CreateFileList(context, input.inputs.at(0),
+                                           FileGlobInput(FileGlobOptions::DISALLOW_EMPTY, info.extension));
+        for (const auto &file : list->GetAllFiles()) {
+            files.push_back(file.path);
+        }
+    }
+    vector<string> arg_values;
+    for (idx_t idx = info.lists_files ? 1 : 0; idx < input.inputs.size(); idx++) {
+        if (input.inputs[idx].IsNull()) {
+            throw BinderException("%s: argument %llu must not be NULL", info.name, idx + 1);
+        }
+        arg_values.push_back(StringValue::Get(input.inputs[idx]));
+    }
+    return BindSource(context, info, std::move(files), std::move(arg_values), return_types, names);
+}
+
+// DuckDB identifies common subplans by serialization. The arguments alone lose complex
+// predicates removed from DuckDB's plan and can merge scans with different filters.
+void TableScanSerialize(Serializer &serializer, const optional_ptr<FunctionData> data,
+                        const BoundTableFunction &) {
+    if (!dynamic_cast<BinarySerializer *>(&serializer)) {
+        throw SerializationException("Scandal table scan needs a binary serializer");
+    }
+    const auto &bind = data->Cast<TableScanBindData>();
+    serializer.WriteProperty(100, "files", bind.source->files);
+    serializer.WriteProperty(101, "args", bind.source->args);
+    serializer.WriteProperty(102, "types", bind.source->types);
+    serializer.WriteProperty(103, "names", bind.source->names);
+    serialize_scan_state(serializer, bind.ffi_bind);
+}
+
+unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
+    if (!dynamic_cast<BinaryDeserializer *>(&deserializer)) {
+        throw SerializationException("Scandal table scan needs a binary deserializer");
+    }
+    auto &context = deserializer.Get<ClientContext &>();
+    const auto &info = function.function_info->Cast<TableScanInfo>();
+    auto files = deserializer.ReadProperty<vector<string>>(100, "files");
+    auto args = deserializer.ReadProperty<vector<string>>(101, "args");
+    auto expected_types = deserializer.ReadProperty<vector<LogicalType>>(102, "types");
+    auto expected_names = deserializer.ReadProperty<vector<string>>(103, "names");
+    auto state = deserializer.ReadProperty<string>(104, "vortex_state");
+    vector<LogicalType> types;
+    vector<Identifier> names;
+    auto bind = BindSource(context, info, std::move(files), std::move(args), types, names);
+    if (bind->source->types != expected_types || bind->source->names != expected_names) {
+        throw SerializationException("Scandal table schema changed since the scan was bound");
+    }
+    // Table scans have no projection-expression pushdown. Let Rust reconstruct the
+    // unnest element type from the schema instead of passing its physical list type.
+    vector<LogicalType> projected_types;
+    deserialize_scan_state(bind->ffi_bind, state, projected_types);
+    return bind;
+}
+
+unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
+                                                         TableFunctionInitInput &input) {
+    const TableScanBindData &bind = input.bind_data->Cast<TableScanBindData>();
+
+    vector<idx_t> column_ids(input.column_ids.begin(), input.column_ids.end());
+    const bool prunes_columns =
+        !input.projection_ids.empty() && input.projection_ids.size() != column_ids.size();
+    duckdb_vx_tfunc_init_input ffi_input = {
+        .bind_data = bind.ffi_bind,
+        .column_ids = column_ids.data(),
+        .column_ids_count = column_ids.size(),
+        .projection_ids = prunes_columns ? input.projection_ids.data() : nullptr,
+        .projection_ids_count = prunes_columns ? input.projection_ids.size() : 0,
+        .filters = reinterpret_cast<duckdb_vx_table_filter_set>(input.filters.get()),
+        .client_context = reinterpret_cast<duckdb_client_context>(&context),
+        .max_threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads()),
+    };
+
+    duckdb_vx_error error = nullptr;
+    const duckdb_vx_data ffi_global =
+        duckdb_table_scan_init_global(bind.ffi_table->DataPtr(), &ffi_input, &error);
+    if (error) {
+        throw BinderException(IntoErrString(error));
+    }
+    auto result = make_uniq<TableScanGlobalState>();
+    result->ffi_global = unique_ptr<CData>(reinterpret_cast<CData *>(ffi_global));
+    result->max_threads = duckdb_table_scan_max_threads(result->ffi_global->DataPtr());
+    return result;
+}
+
+unique_ptr<LocalTableFunctionState> TableScanInitLocal(ExecutionContext &,
+                                                       TableFunctionInitInput &,
+                                                       GlobalTableFunctionState *global_state) {
+    const TableScanGlobalState &global = global_state->Cast<TableScanGlobalState>();
+    duckdb_vx_error error = nullptr;
+    const duckdb_vx_data ffi_local = duckdb_table_scan_init_local(global.ffi_global->DataPtr(), &error);
+    if (error) {
+        throw InvalidInputException(IntoErrString(error));
+    }
+    auto result = make_uniq<TableScanLocalState>();
+    result->ffi_local = unique_ptr<CData>(reinterpret_cast<CData *>(ffi_local));
+    return result;
+}
+
+void TableScanFunction(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+    const TableScanGlobalState &global = input.global_state->Cast<TableScanGlobalState>();
+    TableScanLocalState &local = input.local_state->Cast<TableScanLocalState>();
+    // A synchronous scan must not return BLOCKED without tasks, so it waits on its thread.
+    const bool can_park = input.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR &&
+                          input.interrupt_state && input.interrupt_state->CanCallback();
+    const InterruptState *parkable_task = can_park ? input.interrupt_state.get() : nullptr;
+
+    while (true) {
+        duckdb_vx_error error = nullptr;
+        vector<unique_ptr<AsyncTask>> tasks;
+        const duckdb_vx_scan_status status = duckdb_table_scan_scan(
+            global.ffi_global->DataPtr(),
+            local.ffi_local->DataPtr(),
+            reinterpret_cast<duckdb_data_chunk>(&output),
+            reinterpret_cast<duckdb_vx_async_tasks>(&tasks),
+            reinterpret_cast<duckdb_vx_interrupt>(const_cast<InterruptState *>(parkable_task)),
+            &error);
+        if (error) {
+            throw InvalidInputException(IntoErrString(error));
+        }
+        switch (status) {
+        case DUCKDB_VX_SCAN_FINISHED:
+            input.async_result = SourceResultType::FINISHED;
+            return;
+        case DUCKDB_VX_SCAN_HAVE_MORE_OUTPUT:
+            if (output.size() > 0) {
+                input.async_result = SourceResultType::HAVE_MORE_OUTPUT;
+                return;
+            }
+            break;
+        case DUCKDB_VX_SCAN_BLOCKED_ON_READS: {
+            AsyncResult blocked(std::move(tasks), TaskSchedulerType::ASYNC);
+            if (input.HandleBlocked(blocked)) {
+                return;
+            }
+            break;
+        }
+        case DUCKDB_VX_SCAN_PARKED: {
+            AsyncResult parked;
+            parked = AsyncResultType::BLOCKED;
+            if (input.HandleBlocked(parked)) {
+                return;
+            }
+            break;
+        }
+        default:
+            throw InternalException("unknown Scandal scan status");
+        }
+    }
+}
+
+void TableScanPushdownComplexFilter(ClientContext &,
+                                    LogicalGet &,
+                                    FunctionData *bind_data,
+                                    vector<unique_ptr<Expression>> &filters) {
+    void *const ffi_bind = GetFfiBind(bind_data);
+    duckdb_vx_error error = nullptr;
+    for (auto iter = filters.begin(); iter != filters.end();) {
+        const bool pushed =
+            duckdb_table_function_pushdown_complex_filter(ffi_bind,
+                                                          reinterpret_cast<duckdb_vx_expr>(iter->get()),
+                                                          &error);
+        if (error) {
+            throw BinderException(IntoErrString(error));
+        }
+        iter = pushed ? filters.erase(iter) : std::next(iter);
+    }
+}
+
+unique_ptr<NodeStatistics> TableScanCardinality(ClientContext &, const FunctionData *bind_data) {
+    const TableScanBindData &bind = bind_data->Cast<TableScanBindData>();
+    duckdb_vx_node_statistics stats = {};
+    duckdb_table_function_cardinality(bind.ffi_bind,
+                                      duckdb_table_scan_file_count(bind.ffi_table->DataPtr()),
+                                      &stats);
+    auto out = make_uniq<NodeStatistics>();
+    out->has_estimated_cardinality = stats.has_estimated_cardinality;
+    out->estimated_cardinality = stats.estimated_cardinality;
+    out->has_max_cardinality = stats.has_max_cardinality;
+    out->max_cardinality = stats.max_cardinality;
+    return out;
+}
+
+double
+TableScanProgress(ClientContext &, const FunctionData *, const GlobalTableFunctionState *global_state) {
+    const TableScanGlobalState &global = global_state->Cast<TableScanGlobalState>();
+    return duckdb_table_scan_progress(global.ffi_global->DataPtr());
+}
+
+InsertionOrderPreservingMap<string> TableScanToString(TableFunctionToStringInput &input) {
+    InsertionOrderPreservingMap<string> result;
+    duckdb_table_function_to_string(GetFfiBind(input.bind_data.get()),
+                                    reinterpret_cast<duckdb_vx_string_map>(&result));
+    result["Function"] = input.table_function.function_info->Cast<TableScanInfo>().name;
+    return result;
+}
+
+virtual_column_map_t TableScanVirtualColumns(ClientContext &, optional_ptr<FunctionData>) {
+    virtual_column_map_t result;
+    result.insert({COLUMN_IDENTIFIER_EMPTY, TableColumn(Identifier(""), LogicalType::BOOLEAN)});
+    return result;
+}
+
+TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_args,
+                            vector<LogicalType> arguments, bool replayable) {
+    for (idx_t idx = 0; idx < extra_args; idx++) {
+        arguments.emplace_back(LogicalType::VARCHAR);
+    }
+    TableFunction fn(Identifier(info->name), std::move(arguments), TableScanFunction, TableScanBind);
+    fn.function_info = info;
+    fn.init_global = TableScanInitGlobal;
+    fn.init_local = TableScanInitLocal;
+    fn.projection_pushdown = true;
+    fn.filter_pushdown = true;
+    fn.filter_prune = true;
+    fn.pushdown_expression = [](auto &, const auto &, Expression &expression) {
+        return duckdb_table_function_pushdown_expression(reinterpret_cast<duckdb_vx_expr>(&expression));
+    };
+    fn.pushdown_complex_filter = TableScanPushdownComplexFilter;
+    fn.cardinality = TableScanCardinality;
+    fn.table_scan_progress = TableScanProgress;
+    fn.to_string = TableScanToString;
+    if (replayable) {
+        fn.serialize = TableScanSerialize;
+        fn.deserialize = TableScanDeserialize;
+    }
+    fn.get_virtual_columns = TableScanVirtualColumns;
+
+    return fn;
+}
+
+} // namespace
+
+bool is_table_scan(const BoundTableFunction &function) {
+    return function.function == TableScanFunction;
+}
+
+void *table_scan_ffi_bind(const FunctionData *bind_data) {
+    return GetFfiBind(bind_data);
+}
+
+extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
+                                                      const char *name,
+                                                      const char *extension,
+                                                      duckdb_vx_data registration,
+                                                      idx_t extra_args,
+                                                      bool replayable) {
+    D_ASSERT(ffi_db && name && registration);
+    const DatabaseWrapper &wrapper = *reinterpret_cast<DatabaseWrapper *>(ffi_db);
+    DatabaseInstance &db = *wrapper.database->instance;
+    try {
+        shared_ptr<CData> owner(reinterpret_cast<CData *>(registration));
+        auto info = make_shared_ptr<TableScanInfo>(name, extension, std::move(owner));
+        TableFunctionSet functions {Identifier(name)};
+        if (info->lists_files) {
+            functions.AddFunction(MakeTableScan(info, extra_args, {LogicalType::VARCHAR}, replayable));
+            functions.AddFunction(MakeTableScan(info, extra_args, {LogicalType::LIST(LogicalType::VARCHAR)}, replayable));
+        } else {
+            functions.AddFunction(MakeTableScan(info, extra_args, {}, false));
+        }
+        auto &catalog = Catalog::GetSystemCatalog(db);
+        auto transaction = CatalogTransaction::GetSystemTransaction(db);
+        CreateTableFunctionInfo create(std::move(functions));
+        catalog.CreateFunction(transaction, create);
+        return DuckDBSuccess;
+    } catch (const std::exception &e) {
+        DUCKDB_LOG_ERROR(db, "Failed to create the " + string(name) + " function: " + ErrorData(e).Message());
+        return DuckDBError;
+    }
+}

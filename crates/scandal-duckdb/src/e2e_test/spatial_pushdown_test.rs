@@ -19,6 +19,7 @@ use vortex_spatial::extension::Point;
 use vortex_spatial::extension::SpatialMetadata;
 
 use super::load_spatial;
+use crate::DatabaseExt;
 use crate::RUNTIME;
 use crate::SESSION;
 use crate::cpp::duckdb_string_t;
