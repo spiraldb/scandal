@@ -9,7 +9,7 @@ use scandal::Waiter;
 use scandal::host::ReadCompletion;
 use scandal::io::{ByteRead, PhysicalReadResult};
 use scandal::operator::scan::{
-    ComputeResult, IssuedCompute, ScanLease, ScanWorker, ScanWorkerProgress, WorkerStep,
+    ComputeResult, ComputeWork, ScanLease, ScanWorker, ScanWorkerProgress,
 };
 use scandal::sync::WaitRegistration;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Observed {
     Batch(usize),
-    Compute { ticket: usize, row: u64 },
+    Compute { ticket: usize, row: Option<u64> },
     Yield,
     Blocked(usize),
     Done,
@@ -77,7 +77,7 @@ struct Read {
 }
 
 enum Task {
-    Issued(IssuedCompute),
+    Issued(ComputeWork),
     Executed(ComputeResult),
 }
 
@@ -196,11 +196,12 @@ impl<'a> Host<'a> {
             Action::Poll(id) => {
                 let actor = self.actors.get_mut(&id).expect("enabled actor");
                 let step = if self.case.schedule.offload {
-                    match actor.worker.poll()? {
-                        WorkerStep::Done => ScanWorkerProgress::Done,
-                        WorkerStep::Blocked(wait) => ScanWorkerProgress::Blocked(wait),
-                        WorkerStep::Batch(batch) => ScanWorkerProgress::Batch(batch),
-                        WorkerStep::Compute(work) => {
+                    match actor.worker.step()? {
+                        progress @ (ScanWorkerProgress::Done
+                        | ScanWorkerProgress::Yield
+                        | ScanWorkerProgress::Blocked(_)
+                        | ScanWorkerProgress::Batch(_)) => progress,
+                        ScanWorkerProgress::Compute(work) => {
                             if self.cancelled {
                                 return Err(Finding::new(
                                     Kind::Engine,
@@ -215,7 +216,7 @@ impl<'a> Host<'a> {
                         }
                     }
                 } else {
-                    actor.worker.step()?
+                    actor.worker.step_inline()?
                 };
                 if self.cancelled && !matches!(step, ScanWorkerProgress::Done) {
                     return Err(Finding::new(
@@ -224,6 +225,7 @@ impl<'a> Host<'a> {
                     ));
                 }
                 match step {
+                    ScanWorkerProgress::Compute(_) => unreachable!("handled by dispatch"),
                     ScanWorkerProgress::Done => {
                         // Only Done releases speculation. LIMIT may still owe
                         // committed slices even when input has already closed.
@@ -259,10 +261,8 @@ impl<'a> Host<'a> {
                 // A return may publish while parked. Keep the registration
                 // live until the worker's own wake is delivered.
                 let actor = self.actors.get_mut(&issuer).expect("live issuer");
-                match actor.worker.complete(result)? {
-                    Some(batch) => self.publish(batch),
-                    None => Ok(Observed::Ok),
-                }
+                actor.worker.complete(result)?;
+                Ok(Observed::Ok)
             }
             Action::Register(id, park) => {
                 let actor = self.actors.get_mut(&id).expect("enabled actor");

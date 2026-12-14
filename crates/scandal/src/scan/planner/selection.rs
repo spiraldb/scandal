@@ -87,7 +87,7 @@ mod tests {
             rows_per_zone: 4,
             row_count: 24,
         };
-        let mut a = PruningEvidence::new(6, 2);
+        let mut a = PruningEvidence::new(6);
         a.falsify(
             &Mask::from_iter([true, false, false, true, true, true]),
             ProofStrength::Static,
@@ -100,7 +100,7 @@ mod tests {
         let live = a
             .finish(&bounds, &RowSet::from_range(0..24), &mut proofs)
             .candidate_rows;
-        let mut b = PruningEvidence::new(4, 2);
+        let mut b = PruningEvidence::new(4);
         for zone in [0, 3] {
             b.satisfy(
                 1,

@@ -2,39 +2,41 @@
 
 #![allow(clippy::type_complexity)]
 
+mod compute;
+
 use std::collections::VecDeque;
+use std::mem;
+use std::ops::ControlFlow;
 use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_array::dtype::DType;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{IoLimits, IoScheduler, IoScope, IoSession};
-use crate::kernel::{
-    CompositeKeySpec, CompressedProbe, ProbeKey, RowKey, SortDirection, SortOrder, SortedNullSpan,
-    ZoneKeySpan,
-};
+use crate::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortDirection, SortOrder, ZoneKeySpan};
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColMask, FieldId, FieldMaskOps, KeySlice, Plan, RowSet};
+use crate::operator::{ComputeResult, SerialCompute};
+use crate::plan::{ColMask, FieldId, FieldMaskOps, Plan, ReadBuffers, RowSet};
 use crate::probe::ProbeCache;
-use crate::probe::projection::{ProjectionBatch, ProjectionId, logical_keys};
+use crate::probe::projection::{
+    ListResolution, ProjectionBatch, ProjectionId, ProjectionPoll, ReadyProjection,
+};
 use crate::probe::sorted::key_spans::{KeySpanReadPlan, PendingKeySpanReads};
 
+use self::compute::{SortedKeys, SortedRuns};
 use super::file_cursor::{FileCursor, SortedFileState};
 use super::key_stream::KeyStream;
 use super::state::{
     MatchMode, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };
-use super::wave_keys::WaveKeys;
 
 const DEFAULT_KEY_ORDERED_WAVE_KEYS: usize = 64;
 
 #[derive(Debug)]
 struct ChunkProbeTask {
-    projection_id: ProjectionId,
     file_idx: usize,
     chunk_idx: usize,
     key_bytes: Bytes,
@@ -55,6 +57,84 @@ struct SortedPayloadProjection {
     plan: Arc<Plan>,
 }
 
+enum SortedOutput<K> {
+    Spans(UpdatedRuns<K>),
+    Candidates(UpdatedRuns<K>, Vec<ChunkProbeTask>),
+    Matches(UpdatedRuns<K>, Vec<MatchedChunk>, ReadBuffers),
+    Format(crate::plan::FormatReply),
+    Lists(ListResolution),
+    Batch(ArrayRef, Option<Remaining>),
+}
+
+#[derive(Debug)]
+struct Remaining {
+    chunks: VecDeque<SortedPayloadProjection>,
+    wave: ReadyProjection,
+}
+
+/// Cursor and counters remain observable while the next wave updates
+/// its owned gallop state. Only accepting that result advances them.
+#[derive(Debug)]
+struct Published<K> {
+    cursor: FileCursor,
+    key: Option<K>,
+    total_zones: usize,
+    zones_probed: usize,
+    zones_skipped: usize,
+}
+
+struct UpdatedRuns<K> {
+    runs: SortedRuns<K>,
+    published: Published<K>,
+}
+
+impl<K: ProbeKey> SortedRuns<K> {
+    fn updated(self, order: SortOrder) -> UpdatedRuns<K> {
+        UpdatedRuns {
+            published: Published::capture(&self.files, order),
+            runs: self,
+        }
+    }
+}
+
+impl<K: ProbeKey> Published<K> {
+    fn capture(files: &[SortedFileState<K>], order: SortOrder) -> Self {
+        let mut cursor = FileCursor::default();
+        // One exhausted or unbounded run invalidates the global key hint.
+        let mut key: Option<&K> = None;
+        let mut total_zones = 0;
+        let mut zones_probed = 0;
+        let mut zones_skipped = 0;
+        for (index, file) in files.iter().enumerate() {
+            if index == 0 || file.cursor().seek_row_hint < cursor.seek_row_hint {
+                cursor = file.cursor();
+            }
+            if index == 0 {
+                key = file.next_unscanned_min_key();
+            } else if let Some(best) = key {
+                key = file.next_unscanned_min_key().map(|next| {
+                    if next.cmp_lower(best, order).is_lt() {
+                        next
+                    } else {
+                        best
+                    }
+                });
+            }
+            total_zones += file.num_zones();
+            let (probed, skipped) = file.zone_counts(false);
+            zones_probed += probed;
+            zones_skipped += skipped;
+        }
+        Self {
+            cursor,
+            key: key.cloned(),
+            total_zones,
+            zones_probed,
+            zones_skipped,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum SortedProbePhase<K> {
     NeedInput,
@@ -64,18 +144,25 @@ enum SortedProbePhase<K> {
     Probing,
     LoadingKeySpans(PendingKeySpanReads<K>),
     FetchingKeys {
-        tasks: Vec<ChunkProbeTask>,
+        tasks: Vec<(ProjectionId, ChunkProbeTask)>,
         wave: ProjectionBatch,
     },
     FetchingPayload {
         matches: Vec<SortedPayloadProjection>,
         wave: ProjectionBatch,
     },
-    DecodingMatches {
-        remaining: VecDeque<SortedPayloadProjection>,
-        wave: ProjectionBatch,
-    },
-    OrderedBatch(ArrayRef),
+    DecodingMatches(Remaining),
+    Batch(ArrayRef, Option<Remaining>),
+    DecodingSpans,
+    Computing,
+    WaveComplete,
+}
+
+#[derive(Debug, PartialEq)]
+enum Setup {
+    Configurable,
+    ReadingSpans,
+    Locked,
 }
 
 /// Sorted key-stream probe driver (`MatchMode::Include` semi-join & `MatchMode::Exclude` anti-join)
@@ -83,9 +170,11 @@ enum SortedProbePhase<K> {
 #[derive(Debug)]
 pub struct SortedProbe<K = i64> {
     plan: Arc<Plan>,
-    files: Vec<SortedFileState<K>>,
+    runs: SortedRuns<K>,
+    published: Published<K>,
+    compute: SerialCompute<SortedOutput<K>>,
     open_error: Option<VortexError>,
-    metadata_locked: bool,
+    setup: Setup,
     key_col: FieldId,
     composite_spec: Option<CompositeKeySpec>,
     proj_cols: ColMask,
@@ -95,12 +184,9 @@ pub struct SortedProbe<K = i64> {
     max_wave_keys: usize,
     keys: KeyStream<K>,
     phase: SortedProbePhase<K>,
-    exclude_emitted_upto: Vec<usize>,
-    exclude_matched: Vec<Vec<RowSet>>,
     io_scope: IoScope,
     io_session: IoSession,
-    canonical_slots: CanonicalSlots,
-    exec_ctx: ExecutionCtx,
+    canonical_slots: Arc<CanonicalSlots>,
     cache: ProbeCache,
     key_io_requests: usize,
     payload_io_requests: usize,
@@ -271,9 +357,15 @@ impl<K: ProbeKey> SortedProbe<K> {
         };
         Self {
             plan: root_plan,
-            files,
+            published: Published::capture(&files, order),
+            runs: SortedRuns {
+                files,
+                exclude_emitted_upto,
+                exclude_matched,
+            },
+            compute: SerialCompute::default(),
             open_error,
-            metadata_locked: false,
+            setup: Setup::Configurable,
             key_col,
             composite_spec: None,
             proj_cols,
@@ -283,13 +375,10 @@ impl<K: ProbeKey> SortedProbe<K> {
             max_wave_keys,
             keys: KeyStream::with_order(order),
             phase: SortedProbePhase::NeedInput,
-            exclude_emitted_upto,
-            exclude_matched,
             cache: ProbeCache::for_scheduler(&scheduler),
             io_scope,
             io_session,
-            canonical_slots: CanonicalSlots::new(),
-            exec_ctx: ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone()),
+            canonical_slots: Arc::default(),
             key_io_requests: 0,
             payload_io_requests: 0,
             key_runs_probed: 0,
@@ -301,7 +390,10 @@ impl<K: ProbeKey> SortedProbe<K> {
     /// Metadata cannot replace an outstanding wave or change an active cursor.
     #[must_use]
     pub fn with_key_span_read_plan(mut self, read_plan: KeySpanReadPlan<K>) -> Self {
-        if self.metadata_locked || self.open_error.is_some() || self.files.is_empty() {
+        if self.setup != Setup::Configurable
+            || self.open_error.is_some()
+            || self.runs.files.is_empty()
+        {
             return self;
         }
         match PendingKeySpanReads::submit(
@@ -314,7 +406,7 @@ impl<K: ProbeKey> SortedProbe<K> {
             &mut self.key_io_requests,
         ) {
             Ok(Some(wave)) => {
-                self.metadata_locked = true;
+                self.setup = Setup::ReadingSpans;
                 self.phase = SortedProbePhase::LoadingKeySpans(wave);
             }
             Ok(None) => {}
@@ -324,9 +416,13 @@ impl<K: ProbeKey> SortedProbe<K> {
     }
 
     /// Sets [`MatchMode`] (`MatchMode::Include` semi-join vs `MatchMode::Exclude` anti-join complement).
+    /// The first step freezes this choice for all outstanding and future waves.
+    /// Later calls leave it unchanged.
     #[must_use]
     pub const fn with_match_mode(mut self, mode: MatchMode) -> Self {
-        self.match_mode = mode;
+        if !matches!(self.setup, Setup::Locked) {
+            self.match_mode = mode;
+        }
         self
     }
 
@@ -339,10 +435,11 @@ impl<K: ProbeKey> SortedProbe<K> {
     /// Attaches explicit `(row_range, ZoneKeySpan<K>)` zone bounds to run `0`.
     #[must_use]
     pub fn with_zone_spans(mut self, spans: Vec<(Range<u64>, ZoneKeySpan<K>)>) -> Self {
-        if !self.metadata_locked
-            && let Some(first) = self.files.first_mut()
+        if self.setup == Setup::Configurable
+            && let Some(first) = self.runs.files.first_mut()
         {
             first.install_zone_spans(&spans);
+            self.published = Published::capture(&self.runs.files, self.order);
         }
         self
     }
@@ -380,45 +477,31 @@ impl<K: ProbeKey> SortedProbe<K> {
     #[must_use]
     pub const fn state(&self) -> SortedProbeState {
         match self.phase {
-            SortedProbePhase::LoadingKeySpans(_) => SortedProbeState::LoadingZones,
+            SortedProbePhase::LoadingKeySpans(_) | SortedProbePhase::DecodingSpans => {
+                SortedProbeState::LoadingZones
+            }
             SortedProbePhase::NeedInput => SortedProbeState::NeedInput,
             SortedProbePhase::Done | SortedProbePhase::Aborted => SortedProbeState::Done,
             SortedProbePhase::Probing
             | SortedProbePhase::FetchingKeys { .. }
             | SortedProbePhase::FetchingPayload { .. }
-            | SortedProbePhase::DecodingMatches { .. }
-            | SortedProbePhase::OrderedBatch(_) => SortedProbeState::Probing,
+            | SortedProbePhase::DecodingMatches(_)
+            | SortedProbePhase::Computing
+            | SortedProbePhase::WaveComplete
+            | SortedProbePhase::Batch(..) => SortedProbeState::Probing,
         }
     }
 
     /// Returns the global `FileCursor` (`min` `seek_row_hint` across all sorted runs).
     #[must_use]
-    pub fn cursor(&self) -> FileCursor {
-        self.files
-            .iter()
-            .map(SortedFileState::cursor)
-            .min_by_key(|cursor| cursor.seek_row_hint)
-            .unwrap_or_default()
+    pub const fn cursor(&self) -> FileCursor {
+        self.published.cursor
     }
 
     /// Global minimum unscanned zone `min` key across all active `FileCursor`s (`R9`).
     #[must_use]
-    pub fn seek_key_hint(&self) -> Option<&K> {
-        let mut best: Option<&K> = None;
-        for f in &self.files {
-            let k = f.next_unscanned_min_key()?;
-            best = Some(match best {
-                None => k,
-                Some(cur) => {
-                    if k.cmp_lower(cur, self.order).is_lt() {
-                        k
-                    } else {
-                        cur
-                    }
-                }
-            });
-        }
-        best
+    pub const fn seek_key_hint(&self) -> Option<&K> {
+        self.published.key.as_ref()
     }
 
     /// Returns the root `Plan`.
@@ -436,20 +519,15 @@ impl<K: ProbeKey> SortedProbe<K> {
     /// Snapshot of `SortedProbe` zone-skip, RLE key deduplication, and 2-phase I/O telemetry.
     #[must_use]
     pub fn stats(&self) -> SortedProbeStats {
-        let done = matches!(self.phase, SortedProbePhase::Done);
-        let mut total_zones = 0usize;
-        let mut zones_probed = 0usize;
-        let mut zones_skipped = 0usize;
-        for f in &self.files {
-            total_zones += f.num_zones();
-            let (p, s) = f.zone_counts(done);
-            zones_probed += p;
-            zones_skipped += s;
-        }
+        let published = &self.published;
         SortedProbeStats {
-            total_zones,
-            zones_probed,
-            zones_skipped,
+            total_zones: published.total_zones,
+            zones_probed: published.zones_probed,
+            zones_skipped: if matches!(self.phase, SortedProbePhase::Done) {
+                published.total_zones - published.zones_probed
+            } else {
+                published.zones_skipped
+            },
             key_io_requests: self.key_io_requests,
             payload_io_requests: self.payload_io_requests,
             key_runs_probed: self.key_runs_probed,
@@ -461,10 +539,11 @@ impl<K: ProbeKey> SortedProbe<K> {
     fn has_unsealed_exclude_chunks(&self) -> bool {
         self.match_mode == MatchMode::Exclude
             && self
+                .runs
                 .files
                 .iter()
                 .enumerate()
-                .any(|(fi, f)| self.exclude_emitted_upto[fi] < f.num_zones())
+                .any(|(fi, f)| self.runs.exclude_emitted_upto[fi] < f.num_zones())
     }
 
     /// Advances the `SortedProbe` state machine by one sans-IO step.
@@ -477,19 +556,113 @@ impl<K: ProbeKey> SortedProbe<K> {
 
     fn abort(&mut self) {
         self.phase = SortedProbePhase::Aborted;
-        self.metadata_locked = true;
+        self.setup = Setup::Locked;
         self.keys.abort();
+        self.compute.wake_on_abort();
         self.io_scope.clear();
         debug_assert!(self.keys.is_done());
     }
 
+    /// Return one result to its issuer. Batches are published on the next step.
+    pub fn complete(&mut self, result: ComputeResult) -> VortexResult<()> {
+        let _callbacks = crate::sync::CallbackPanicGuard::enter();
+        let output = self.compute.accept(result)?;
+        if matches!(self.phase, SortedProbePhase::Aborted) {
+            vortex_bail!("sorted probe aborted during computation");
+        }
+        self.resume(output).inspect_err(|_| self.abort())
+    }
+
+    fn publish(&mut self, updated: UpdatedRuns<K>) {
+        self.published = updated.published;
+        self.runs = updated.runs;
+    }
+
+    fn resume(&mut self, output: SortedOutput<K>) -> VortexResult<()> {
+        match output {
+            SortedOutput::Spans(runs) => {
+                self.publish(runs);
+                self.phase = SortedProbePhase::Probing;
+            }
+            SortedOutput::Candidates(runs, candidates) => {
+                self.publish(runs);
+                if candidates.is_empty() && self.match_mode == MatchMode::Include {
+                    self.phase = SortedProbePhase::WaveComplete;
+                    return Ok(());
+                }
+                let mask = self.key_mask();
+                let mut tasks = Vec::with_capacity(candidates.len());
+                let mut wave = ProjectionBatch::default();
+                for task in candidates {
+                    let chunk = &self.runs.files[task.file_idx].chunks()[task.chunk_idx];
+                    let rows = RowSet::from_range(0..chunk.row_count());
+                    let projection_id = wave.bind(&chunk.plan, &rows, &mask, &self.io_scope)?;
+                    tasks.push((projection_id, task));
+                }
+                self.phase = SortedProbePhase::FetchingKeys { tasks, wave };
+            }
+            SortedOutput::Matches(runs, matches, keys) => {
+                self.publish(runs);
+                self.phase = SortedProbePhase::WaveComplete;
+                self.bind_payload(matches, keys)?;
+            }
+            SortedOutput::Format(reply) => {
+                reply.deliver();
+                return Ok(());
+            }
+            SortedOutput::Lists(lists) => {
+                let wave = match &mut self.phase {
+                    SortedProbePhase::FetchingKeys { wave, .. }
+                    | SortedProbePhase::FetchingPayload { wave, .. } => wave,
+                    _ => vortex_bail!("missing sorted probe projection"),
+                };
+                wave.resume_lists(lists, &self.io_scope)?;
+            }
+            SortedOutput::Batch(batch, rest) => self.phase = SortedProbePhase::Batch(batch, rest),
+        }
+        Ok(())
+    }
+
+    fn poll_wave(
+        &mut self,
+        wave: &mut ProjectionBatch,
+        keys: bool,
+    ) -> VortexResult<Option<SortedProbeProgress>> {
+        let submitted = if keys {
+            &mut self.key_io_requests
+        } else {
+            &mut self.payload_io_requests
+        };
+        Ok(
+            match wave.poll(&self.cache, &self.io_scope, &mut self.io_session, submitted)? {
+                ProjectionPoll::Ready => None,
+                ProjectionPoll::Format(job) => Some(SortedProbeProgress::Compute(
+                    self.compute
+                        .issue(move |ctx| Ok(SortedOutput::Format(job.run(ctx)))),
+                )),
+                ProjectionPoll::Blocked(waiter) => Some(SortedProbeProgress::Blocked(waiter)),
+                ProjectionPoll::Lists(lists) => {
+                    let slots = Arc::clone(&self.canonical_slots);
+                    Some(SortedProbeProgress::Compute(self.compute.issue(
+                        move |ctx| lists.resolve(&slots, ctx).map(SortedOutput::Lists),
+                    )))
+                }
+            },
+        )
+    }
+
     fn advance(&mut self) -> VortexResult<SortedProbeProgress> {
-        self.metadata_locked = true;
+        self.setup = Setup::Locked;
         if let Some(error) = self.open_error.take() {
             return Err(error);
         }
+        if !matches!(self.phase, SortedProbePhase::Aborted)
+            && let Some(waiter) = self.compute.blocked()?
+        {
+            return Ok(SortedProbeProgress::Blocked(waiter));
+        }
         loop {
-            match std::mem::replace(&mut self.phase, SortedProbePhase::Probing) {
+            match mem::replace(&mut self.phase, SortedProbePhase::Probing) {
                 end @ (SortedProbePhase::Done | SortedProbePhase::Aborted) => {
                     self.phase = end;
                     return Ok(SortedProbeProgress::Done);
@@ -498,51 +671,51 @@ impl<K: ProbeKey> SortedProbe<K> {
                     self.phase = SortedProbePhase::NeedInput;
                     return Ok(SortedProbeProgress::NeedInput);
                 }
+                SortedProbePhase::Computing | SortedProbePhase::DecodingSpans => {
+                    vortex_bail!("missing sorted probe computation")
+                }
                 SortedProbePhase::LoadingKeySpans(mut meta) => {
-                    if let Some(waiter) = meta.poll(self.order, |index, spans| {
-                        self.files[index].install_zone_spans(&spans);
-                        Ok(())
-                    })? {
-                        self.phase = SortedProbePhase::LoadingKeySpans(meta);
-                        return Ok(SortedProbeProgress::Blocked(waiter));
-                    }
-                    // Loading metadata has not consumed a key wave.
-                    continue;
-                }
-                SortedProbePhase::DecodingMatches {
-                    mut remaining,
-                    mut wave,
-                } => {
-                    while let Some(m) = remaining.pop_front() {
-                        let arr = wave.decode(
-                            m.projection_id,
-                            &self.canonical_slots,
-                            &mut self.exec_ctx,
-                        )?;
-                        let n = u64::try_from(arr.len()).unwrap_or(0);
-                        if n > 0 {
-                            self.rows_matched = self.rows_matched.saturating_add(n);
-                            if !remaining.is_empty() {
-                                self.phase = SortedProbePhase::DecodingMatches { remaining, wave };
-                            } else {
-                                self.finish_wave();
-                            }
-                            return Ok(SortedProbeProgress::Batch(arr));
+                    let inputs = match meta.poll()? {
+                        ControlFlow::Break(waiter) => {
+                            self.phase = SortedProbePhase::LoadingKeySpans(meta);
+                            return Ok(SortedProbeProgress::Blocked(waiter));
                         }
-                    }
-                    self.finish_wave();
+                        ControlFlow::Continue(inputs) => inputs,
+                    };
+                    let mut runs = mem::take(&mut self.runs);
+                    let order = self.order;
+                    self.phase = SortedProbePhase::DecodingSpans;
+                    return Ok(SortedProbeProgress::Compute(self.compute.issue(
+                        move |_| {
+                            for (index, spans) in inputs.decode(order)? {
+                                runs.files[index].install_zone_spans(&spans);
+                            }
+                            Ok(SortedOutput::Spans(runs.updated(order)))
+                        },
+                    )));
                 }
-                SortedProbePhase::OrderedBatch(batch) => {
-                    self.finish_wave();
-                    return Ok(SortedProbeProgress::Batch(batch));
+                SortedProbePhase::WaveComplete => {
+                    if self.keys.has_pending() {
+                        return Ok(SortedProbeProgress::Yield);
+                    }
+                }
+                SortedProbePhase::Batch(batch, rest) => {
+                    if let Some(rest) = rest {
+                        self.phase = SortedProbePhase::DecodingMatches(rest);
+                    } else {
+                        self.finish_wave();
+                    }
+                    if !batch.is_empty() {
+                        self.rows_matched = self.rows_matched.saturating_add(batch.len() as u64);
+                        return Ok(SortedProbeProgress::Batch(batch));
+                    }
                 }
                 SortedProbePhase::Probing => {
-                    let wave_runs = self.keys.drain_wave(self.max_wave_keys);
-                    if wave_runs.is_empty() {
+                    let wave = self.keys.drain_wave(self.max_wave_keys);
+                    if wave.is_empty() {
                         if self.keys.is_done() {
                             if self.has_unsealed_exclude_chunks() {
-                                self.evaluate_key_tasks(Vec::new(), ProjectionBatch::default())?;
-                                continue;
+                                return Ok(self.match_keys(Vec::new(), ReadyProjection::default()));
                             }
                             self.phase = SortedProbePhase::Done;
                             return Ok(SortedProbeProgress::Done);
@@ -550,91 +723,92 @@ impl<K: ProbeKey> SortedProbe<K> {
                         self.phase = SortedProbePhase::NeedInput;
                         return Ok(SortedProbeProgress::NeedInput);
                     }
-                    self.key_runs_probed += wave_runs.len();
-
-                    let key_col_mask = self.key_mask();
-                    let is_composite = self.composite_spec.is_some();
-                    let mut encoding = WaveKeys::new(&wave_runs);
-                    let mut tasks = Vec::new();
-                    let mut wave = ProjectionBatch::default();
-                    for (file_idx, file_state) in self.files.iter_mut().enumerate() {
-                        let candidate_chunks = file_state.probe_wave(&wave_runs);
-                        for (chunk_idx, key_indices) in candidate_chunks {
-                            let chunk = &file_state.chunks()[chunk_idx];
-                            let chunk_plan = &chunk.plan;
-                            let field;
-                            let dtype = if !is_composite && chunk_plan.dtype().is_struct() {
-                                field = chunk_plan
-                                    .dtype()
-                                    .as_struct_fields_opt()
-                                    .and_then(|fields| fields.field_by_index(self.key_col.0))
-                                    .ok_or_else(|| {
-                                        vortex_err!("missing sorted key column {}", self.key_col.0)
-                                    })?;
-                                &field
-                            } else {
-                                chunk_plan.dtype()
-                            };
-                            let (key_bytes, key_count) = encoding.encode(key_indices, dtype)?;
-                            if key_count == 0 {
-                                continue;
-                            }
-                            let all_rows = RowSet::from_range(0..chunk.row_count());
-                            let projection_id =
-                                wave.bind(chunk_plan, &all_rows, &key_col_mask, &self.io_scope)?;
-                            tasks.push(ChunkProbeTask {
-                                projection_id,
-                                file_idx,
-                                chunk_idx,
-                                key_bytes,
-                                key_count,
-                            });
-                        }
-                    }
-
-                    if tasks.is_empty() {
-                        if self.match_mode == MatchMode::Exclude {
-                            self.evaluate_key_tasks(Vec::new(), ProjectionBatch::default())?;
-                        }
-                    } else {
-                        self.phase = SortedProbePhase::FetchingKeys { tasks, wave };
-                    }
+                    self.key_runs_probed += wave.len();
+                    let mut runs = mem::take(&mut self.runs);
+                    let order = self.order;
+                    let key_col = self.key_col;
+                    let composite = self.composite_spec.is_some();
+                    self.phase = SortedProbePhase::Computing;
+                    return Ok(SortedProbeProgress::Compute(self.compute.issue(
+                        move |_| {
+                            let tasks = runs.candidates(&wave, key_col, composite)?;
+                            Ok(SortedOutput::Candidates(runs.updated(order), tasks))
+                        },
+                    )));
                 }
                 SortedProbePhase::FetchingKeys { tasks, mut wave } => {
-                    if let Some(waiter) = wave.poll(
-                        &self.cache,
-                        &self.io_scope,
-                        &mut self.io_session,
-                        &mut self.key_io_requests,
-                        &self.canonical_slots,
-                        &mut self.exec_ctx,
-                    )? {
+                    if let Some(progress) = self.poll_wave(&mut wave, true)? {
                         self.phase = SortedProbePhase::FetchingKeys { tasks, wave };
-                        return Ok(SortedProbeProgress::Blocked(waiter));
+                        return Ok(progress);
                     }
-                    self.evaluate_key_tasks(tasks, wave)?;
+                    return Ok(self.match_keys(tasks, wave.into_ready()));
                 }
                 SortedProbePhase::FetchingPayload { matches, mut wave } => {
-                    if let Some(waiter) = wave.poll(
-                        &self.cache,
-                        &self.io_scope,
-                        &mut self.io_session,
-                        &mut self.payload_io_requests,
-                        &self.canonical_slots,
-                        &mut self.exec_ctx,
-                    )? {
+                    if let Some(progress) = self.poll_wave(&mut wave, false)? {
                         self.phase = SortedProbePhase::FetchingPayload { matches, wave };
-                        return Ok(SortedProbeProgress::Blocked(waiter));
+                        return Ok(progress);
                     }
-                    self.materialize_matches(matches, wave)?;
+                    let wave = wave.into_ready();
+                    if matches.first().is_some_and(|m| m.order_key.is_some()) {
+                        let keys = self.sorted_keys();
+                        self.phase = SortedProbePhase::Computing;
+                        return Ok(SortedProbeProgress::Compute(self.compute.issue(
+                            move |ctx| {
+                                let batch = keys.materialize_matches::<K>(matches, wave, ctx)?;
+                                Ok(SortedOutput::Batch(batch, None))
+                            },
+                        )));
+                    }
+                    self.phase = SortedProbePhase::DecodingMatches(Remaining {
+                        chunks: matches.into(),
+                        wave,
+                    });
+                }
+                SortedProbePhase::DecodingMatches(mut remaining) => {
+                    let slots = Arc::clone(&self.canonical_slots);
+                    self.phase = SortedProbePhase::Computing;
+                    return Ok(SortedProbeProgress::Compute(self.compute.issue(
+                        move |ctx| {
+                            let next = remaining
+                                .chunks
+                                .pop_front()
+                                .ok_or_else(|| vortex_err!("missing sorted projection"))?;
+                            let batch = remaining.wave.decode(next.projection_id, &slots, ctx)?;
+                            let rest = (!remaining.chunks.is_empty()).then_some(remaining);
+                            Ok(SortedOutput::Batch(batch, rest))
+                        },
+                    )));
                 }
             }
-            // Returning to Probing completes a wave, including one resumed
-            // after I/O. A held key alone needs input, not another turn.
-            if matches!(self.phase, SortedProbePhase::Probing) && self.keys.has_pending() {
-                return Ok(SortedProbeProgress::Yield);
-            }
         }
+    }
+
+    fn sorted_keys(&self) -> SortedKeys {
+        SortedKeys {
+            key_col: self.key_col,
+            composite_spec: self.composite_spec.clone(),
+            order: self.order,
+            canonical_slots: Arc::clone(&self.canonical_slots),
+        }
+    }
+
+    fn match_keys(
+        &mut self,
+        tasks: Vec<(ProjectionId, ChunkProbeTask)>,
+        wave: ReadyProjection,
+    ) -> SortedProbeProgress {
+        let mut runs = mem::take(&mut self.runs);
+        let keys = self.sorted_keys();
+        let order = self.order;
+        let mode = self.match_mode;
+        let ordered = self.order_mode == SortedProbeOrderMode::KeyOrdered;
+        let done = self.keys.is_done();
+        self.phase = SortedProbePhase::Computing;
+        SortedProbeProgress::Compute(self.compute.issue(move |ctx| {
+            let (matches, buffers) =
+                runs.evaluate_key_tasks(tasks, wave, keys, mode, ordered, done, ctx)?;
+            Ok(SortedOutput::Matches(runs.updated(order), matches, buffers))
+        }))
     }
 
     /// The encoder may still hold the last equal-key run. A closed anti-join
@@ -663,120 +837,7 @@ impl<K: ProbeKey> SortedProbe<K> {
         .then(|| self.key_mask())
     }
 
-    fn evaluate_key_tasks(
-        &mut self,
-        tasks: Vec<ChunkProbeTask>,
-        mut wave: ProjectionBatch,
-    ) -> VortexResult<()> {
-        let mut matches = Vec::new();
-        match self.match_mode {
-            MatchMode::Include => {
-                for task in tasks {
-                    let chunk_plan =
-                        Arc::clone(&self.files[task.file_idx].chunks()[task.chunk_idx].plan);
-                    let preloaded_del = self.files[task.file_idx].chunks()[task.chunk_idx]
-                        .preloaded_deleted
-                        .clone();
-                    let key_slice = KeySlice {
-                        data: &task.key_bytes,
-                        len: task.key_count,
-                    };
-                    let mut matched = self.probe_chunk_plan(
-                        &chunk_plan,
-                        &key_slice,
-                        &mut wave,
-                        task.projection_id,
-                    )?;
-                    if let Some(rows) =
-                        &self.files[task.file_idx].chunks()[task.chunk_idx].candidates
-                    {
-                        matched = matched.intersect(rows);
-                    }
-                    if !preloaded_del.is_empty() {
-                        matched = matched.difference(&preloaded_del);
-                    }
-                    if matched.is_empty() {
-                        continue;
-                    }
-                    self.files[task.file_idx].record_matches(task.chunk_idx, &matched);
-
-                    matches.push(MatchedChunk {
-                        file_idx: task.file_idx,
-                        chunk_idx: task.chunk_idx,
-                        matched,
-                    });
-                }
-            }
-            MatchMode::Exclude => {
-                for task in tasks {
-                    let chunk_plan =
-                        Arc::clone(&self.files[task.file_idx].chunks()[task.chunk_idx].plan);
-                    let key_slice = KeySlice {
-                        data: &task.key_bytes,
-                        len: task.key_count,
-                    };
-                    let matched = self.probe_chunk_plan(
-                        &chunk_plan,
-                        &key_slice,
-                        &mut wave,
-                        task.projection_id,
-                    )?;
-                    if !matched.is_empty() {
-                        self.files[task.file_idx].record_matches(task.chunk_idx, &matched);
-                        let cur = &mut self.exclude_matched[task.file_idx][task.chunk_idx];
-                        *cur = cur.union(&matched);
-                    }
-                }
-
-                let stream_done = self.keys.is_done();
-                // A sealed zone can still follow survivors in another run's
-                // open zone. Until we have a cross-run frontier, merge these
-                // complements together once the final probe wave completes.
-                if !stream_done
-                    && self.order_mode == SortedProbeOrderMode::KeyOrdered
-                    && self.files.len() > 1
-                {
-                    return Ok(());
-                }
-                for file_idx in 0..self.files.len() {
-                    let num_zones = self.files[file_idx].num_zones();
-                    let seal_end = if stream_done {
-                        num_zones
-                    } else {
-                        self.files[file_idx].cursor().zone_idx.min(num_zones)
-                    };
-                    let start = self.exclude_emitted_upto[file_idx];
-                    if seal_end <= start {
-                        continue;
-                    }
-                    for chunk_idx in start..seal_end {
-                        let chunk = &self.files[file_idx].chunks()[chunk_idx];
-                        let preloaded_del = &chunk.preloaded_deleted;
-                        let chunk_rows = chunk.row_count();
-                        let excluded =
-                            std::mem::take(&mut self.exclude_matched[file_idx][chunk_idx]);
-                        let candidates = chunk
-                            .candidates
-                            .clone()
-                            .unwrap_or_else(|| RowSet::from_range(0..chunk_rows));
-                        let mut surviving = candidates.difference(&excluded);
-                        if !preloaded_del.is_empty() {
-                            surviving = surviving.difference(preloaded_del);
-                        }
-                        if surviving.is_empty() {
-                            continue;
-                        }
-                        matches.push(MatchedChunk {
-                            file_idx,
-                            chunk_idx,
-                            matched: surviving,
-                        });
-                    }
-                    self.exclude_emitted_upto[file_idx] = seal_end;
-                }
-            }
-        }
-
+    fn bind_payload(&mut self, matches: Vec<MatchedChunk>, keys: ReadBuffers) -> VortexResult<()> {
         if matches.is_empty() {
             return Ok(());
         }
@@ -786,11 +847,10 @@ impl<K: ProbeKey> SortedProbe<K> {
         let ordered = ordering.is_some();
         let order_keys =
             ordering.filter(|mask| !self.proj_cols.is_all() && *mask != self.proj_cols);
-        let keys = wave.into_buffers();
         let mut wave = ProjectionBatch::default();
         let mut payloads = Vec::with_capacity(matches.len());
         for m in matches {
-            let plan = &self.files[m.file_idx].chunks()[m.chunk_idx].plan;
+            let plan = &self.runs.files[m.file_idx].chunks()[m.chunk_idx].plan;
             let projection_id = wave.bind(plan, &m.matched, &self.proj_cols, &self.io_scope)?;
             let order_key = if let Some(keys) = &order_keys {
                 Some(wave.bind(plan, &m.matched, keys, &self.io_scope)?)
@@ -809,100 +869,5 @@ impl<K: ProbeKey> SortedProbe<K> {
             wave,
         };
         Ok(())
-    }
-
-    fn materialize_matches(
-        &mut self,
-        matches: Vec<SortedPayloadProjection>,
-        mut wave: ProjectionBatch,
-    ) -> VortexResult<()> {
-        if matches.first().is_none_or(|m| m.order_key.is_none()) {
-            self.phase = SortedProbePhase::DecodingMatches {
-                remaining: VecDeque::from(matches),
-                wave,
-            };
-            return Ok(());
-        }
-        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
-        let mut keys = Vec::with_capacity(matches.len());
-        let mut batches = Vec::with_capacity(matches.len());
-        for m in matches {
-            let payload = wave.decode(m.projection_id, &self.canonical_slots, &mut ctx)?;
-            let key_batch = match m.order_key {
-                Some(key) if key != m.projection_id => {
-                    wave.decode(key, &self.canonical_slots, &mut ctx)?
-                }
-                _ => payload.clone(),
-            };
-            keys.push(self.key_columns(key_batch, &m.plan, &mut ctx)?);
-            batches.push(payload);
-        }
-
-        let indices = crate::kernel::ordered_rows::merge_positions::<K>(
-            &keys,
-            self.composite_spec.as_ref(),
-            self.order,
-            &mut ctx,
-        )?;
-        let dtype = batches[0].dtype().clone();
-        let sorted = ChunkedArray::try_new(batches, dtype)?
-            .into_array()
-            .take(PrimitiveArray::from_iter(indices).into_array())?
-            .execute::<Canonical>(&mut ctx)?
-            .into_array();
-        self.rows_matched += sorted.len() as u64;
-        self.phase = SortedProbePhase::OrderedBatch(sorted);
-        Ok(())
-    }
-
-    fn key_columns(
-        &self,
-        batch: ArrayRef,
-        plan: &Plan,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Vec<ArrayRef>> {
-        match &self.composite_spec {
-            Some(spec) => logical_keys(batch, plan, spec.columns().iter().map(|k| k.field), ctx),
-            None => logical_keys(batch, plan, [self.key_col], ctx),
-        }
-    }
-
-    fn probe_values(&self, values: ArrayRef, keys: &KeySlice<'_>) -> VortexResult<RowSet> {
-        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
-        let nulls = SortedNullSpan {
-            row_count: values.len(),
-            null_count: values
-                .validity()?
-                .execute_mask(values.len(), &mut ctx)?
-                .false_count(),
-        };
-        let array = values.execute::<Canonical>(&mut ctx)?;
-        CompressedProbe::probe_array(&array, nulls, keys, self.order, &mut ctx)
-    }
-
-    fn probe_chunk_plan(
-        &self,
-        plan: &Plan,
-        keys: &KeySlice<'_>,
-        wave: &mut ProjectionBatch,
-        projection_id: ProjectionId,
-    ) -> VortexResult<RowSet> {
-        if self.composite_spec.is_none()
-            && let Some(search) = wave.search(projection_id, self.key_col)?
-            && let Some(result) = search.probe(keys, &self.order)?
-        {
-            return Ok(result);
-        }
-        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
-        let batch = wave.decode(projection_id, &self.canonical_slots, &mut ctx)?;
-        let mut columns = self.key_columns(batch, plan, &mut ctx)?;
-        if let Some(spec) = &self.composite_spec {
-            spec.probe_sorted(&columns, &keys.decode_bytes()?, &mut ctx)
-        } else {
-            let values = columns
-                .pop()
-                .ok_or_else(|| vortex_err!("missing sorted key"))?;
-            self.probe_values(values, keys)
-        }
     }
 }

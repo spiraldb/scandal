@@ -57,6 +57,7 @@ impl ScanWorker {
             ..WorkerDependencies::default()
         };
         for slot in &self.slots {
+            result.ready_compute_count += slot.queued_format_jobs();
             match slot {
                 WorkerTask::AwaitHead(_) => result.nested_count += 1,
                 WorkerTask::ReadyCompute { .. } => result.ready_compute_count += 1,

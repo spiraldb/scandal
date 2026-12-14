@@ -160,6 +160,10 @@ impl Fixture {
         let mut batches = Vec::new();
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(batch) => batches.push(batch),
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}

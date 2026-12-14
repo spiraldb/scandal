@@ -164,8 +164,8 @@ fn invalid_partition_fails_before_emitting_any_run() -> VortexResult<()> {
             let mut probe = SortedProbe::<i64>::new(Arc::clone(&plan)).with_match_mode(mode);
             probe.push_input(&[0, 2])?;
             probe.finish_input();
-            assert!(probe.step().is_err());
-            assert!(matches!(probe.step()?, SortedProbeProgress::Done));
+            assert!(probe.step_inline().is_err());
+            assert!(matches!(probe.step_inline()?, SortedProbeProgress::Done));
         }
     }
     Ok(())
@@ -230,7 +230,7 @@ fn wide_keys_probe_narrow_dictionary_without_truncating() -> VortexResult<()> {
     let mut wrong = SortedProbe::<String>::new(Arc::clone(&plan));
     wrong.push_input(&[String::new()])?;
     wrong.finish_input();
-    assert!(wrong.step().is_err());
+    assert!(wrong.step_inline().is_err());
 
     let outside = (1_i64 << 32) + 7;
     for (keys, expected) in [(vec![outside], 0), (vec![i64::MIN, 7, outside], 4)] {
@@ -379,11 +379,20 @@ fn ordered_runs_compare_dates_by_days() -> VortexResult<()> {
 fn seek_row_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
     let mut probe = SortedProbe::<i64>::new(leaf(&[1, 3, 9]));
     probe.push_input(&[3, 4])?;
-    assert!(matches!(probe.step()?, SortedProbeProgress::Batch(_)));
-    assert!(matches!(probe.step()?, SortedProbeProgress::NeedInput));
+    assert!(matches!(
+        probe.step_inline()?,
+        SortedProbeProgress::Batch(_)
+    ));
+    assert!(matches!(
+        probe.step_inline()?,
+        SortedProbeProgress::NeedInput
+    ));
     assert_eq!(probe.cursor().seek_row_hint, 2);
     probe.push_input(&[6])?;
-    assert!(matches!(probe.step()?, SortedProbeProgress::NeedInput));
+    assert!(matches!(
+        probe.step_inline()?,
+        SortedProbeProgress::NeedInput
+    ));
     assert_eq!(probe.cursor().seek_row_hint, 2);
 
     let data = Pairs(vec![Some(leaf(&[1, 2])), Some(leaf(&[8, 9]))]).into_plan();
@@ -408,11 +417,14 @@ fn seek_row_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
             ),
         ]);
     probe.push_input(&[4, 5])?;
-    let SortedProbeProgress::Batch(rows) = probe.step()? else {
+    let SortedProbeProgress::Batch(rows) = probe.step_inline()? else {
         return Err(vortex_err!("a gap should seal the earlier zone"));
     };
     assert_eq!(rows.len(), 2);
-    assert!(matches!(probe.step()?, SortedProbeProgress::NeedInput));
+    assert!(matches!(
+        probe.step_inline()?,
+        SortedProbeProgress::NeedInput
+    ));
     assert_eq!(probe.cursor().seek_row_hint, 2);
     assert_eq!(probe.seek_key_hint(), Some(&8));
     Ok(())
@@ -423,16 +435,25 @@ fn exact_match_retires_unindexed_chunks_after_split_duplicate_run() -> VortexRes
     let data = Pairs(vec![Some(leaf(&[1, 2])), Some(leaf(&[2, 9]))]).into_plan();
     let mut probe = SortedProbe::<i64>::new(data);
     probe.push_input(&[2])?;
-    assert!(matches!(probe.step()?, SortedProbeProgress::NeedInput));
+    assert!(matches!(
+        probe.step_inline()?,
+        SortedProbeProgress::NeedInput
+    ));
     probe.push_input(&[2, 9])?;
     for _ in 0..2 {
-        assert!(matches!(probe.step()?, SortedProbeProgress::Batch(_)));
+        assert!(matches!(
+            probe.step_inline()?,
+            SortedProbeProgress::Batch(_)
+        ));
     }
     assert_eq!(probe.cursor().zone_idx, 1);
     probe.finish_input();
-    assert!(matches!(probe.step()?, SortedProbeProgress::Batch(_)));
+    assert!(matches!(
+        probe.step_inline()?,
+        SortedProbeProgress::Batch(_)
+    ));
     assert_eq!(probe.cursor().zone_idx, 2);
-    assert!(matches!(probe.step()?, SortedProbeProgress::Done));
+    assert!(matches!(probe.step_inline()?, SortedProbeProgress::Done));
     Ok(())
 }
 
@@ -515,7 +536,7 @@ fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
     assert_eq!(probe.stats(), before, "unvisited zones were never skipped");
     assert!(probe.push_input(&[4]).is_err());
     probe.finish_input();
-    assert!(matches!(probe.step()?, SortedProbeProgress::Done));
+    assert!(matches!(probe.step_inline()?, SortedProbeProgress::Done));
     assert_eq!(
         probe.stats(),
         before,
@@ -532,6 +553,6 @@ fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
     )
     .with_match_mode(MatchMode::Exclude);
     missing.finish_input();
-    assert!(missing.step().is_err());
+    assert!(missing.step_inline().is_err());
     Ok(())
 }

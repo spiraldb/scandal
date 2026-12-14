@@ -13,7 +13,9 @@ use vortex_error::VortexResult;
 
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
-use scandal::plan::{FieldId, MetadataRequest, ZoneBounds, ZoneSource};
+use scandal::plan::{
+    AggRequest, FieldId, MetadataRequest, ResidentAggregates, ZoneBounds, ZoneSelection, ZoneSource,
+};
 
 use super::{ParquetStatsExtractor, ParquetZoneSource};
 
@@ -243,6 +245,14 @@ impl ZoneSource for ParquetColumnZoneSource {
             return Ok(None);
         }
         Ok(self.facts(false)?.cloned())
+    }
+
+    fn resident_aggregates(
+        self: Arc<Self>,
+        requests: &[AggRequest],
+        live: &ZoneSelection,
+    ) -> Option<ResidentAggregates> {
+        Some(ZoneFacts::aggregate_job(self, requests, live))
     }
 
     fn requires_fine_zones(&self) -> bool {

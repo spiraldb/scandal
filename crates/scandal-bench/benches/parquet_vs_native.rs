@@ -952,6 +952,10 @@ async fn run_single_scandal_parquet(
         let mut w = scan.worker();
         loop {
             match w.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    w.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
                 ScanWorkerProgress::Blocked(_) => {
                     return Err("expected 0 leaf I/O on 0-I/O lineitem_agg!".into());
@@ -1227,10 +1231,11 @@ fn run_worker_blocking(
     let mut wait_ns = 0_u64;
     loop {
         let step_t0 = Instant::now();
-        let step = w.step()?;
+        let step = w.step_inline()?;
         cpu_ns =
             cpu_ns.saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         match step {
+            ScanWorkerProgress::Compute(_) => unreachable!("inline step executes compute"),
             ScanWorkerProgress::Batch(arr) => {
                 let arrow = arr.execute_arrow_with_options(None, &export_opts, &mut exec_ctx)?;
                 let rb = RecordBatch::from(arrow.as_struct().clone());

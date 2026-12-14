@@ -12,7 +12,7 @@ use crate::plan::{
     DeleteSource, PartitionSequence, Plan, RowSet, RowSpan, SelectedPartition, ZoneSource,
 };
 
-use super::{ChunkDesc, ChunkRequest, RandomProbe, RandomProbeWave, ResolvedWave, RowCoordinates};
+use super::{ChunkDesc, ChunkRequest, RandomProbeWave, ResolvedWave, RowCoordinates};
 
 #[derive(Debug)]
 struct ResolvedSpan {
@@ -241,37 +241,37 @@ impl FileEntry {
     }
 }
 
-impl RandomProbe {
-    fn file_address(&self, addr: RowCoordinates) -> Option<(usize, u64)> {
+impl FileEntry {
+    fn file_address(files: &[Self], total_rows: u64, addr: RowCoordinates) -> Option<(usize, u64)> {
         match addr {
             RowCoordinates::File {
                 file_index,
                 row_in_file,
             } => {
                 let index = usize::try_from(file_index).ok()?;
-                (row_in_file < self.files.get(index)?.row_count).then_some((index, row_in_file))
+                (row_in_file < files.get(index)?.row_count).then_some((index, row_in_file))
             }
             RowCoordinates::Global { row_in_table } => {
-                if row_in_table >= self.total_rows {
+                if row_in_table >= total_rows {
                     return None;
                 }
                 // The first exclusive end beyond this row skips any empty files.
-                let index = self
-                    .files
-                    .partition_point(|f| f.global_row_start + f.row_count <= row_in_table);
-                Some((index, row_in_table - self.files[index].global_row_start))
+                let index =
+                    files.partition_point(|f| f.global_row_start + f.row_count <= row_in_table);
+                Some((index, row_in_table - files[index].global_row_start))
             }
         }
     }
 
     pub(super) fn resolve_wave_chunks(
-        &mut self,
+        files: &mut [Self],
+        total_rows: u64,
         wave: RandomProbeWave,
     ) -> VortexResult<ResolvedWave> {
         let addresses = match wave {
             RandomProbeWave::RowIds(addresses) => addresses,
             RandomProbeWave::Keys(keys) => {
-                for file in &mut self.files {
+                for file in files {
                     file.resolve_all()?;
                 }
                 return Ok(ResolvedWave::Keys(keys.into()));
@@ -280,14 +280,14 @@ impl RandomProbe {
         let wave_len = addresses.len();
         let mut by_file: FxHashMap<usize, Vec<(u64, u32)>> = FxHashMap::default();
         for (index, address) in (0..=u32::MAX).zip(addresses) {
-            if let Some((file, row)) = self.file_address(address.into()) {
+            if let Some((file, row)) = Self::file_address(files, total_rows, address.into()) {
                 by_file.entry(file).or_default().push((row, index));
             }
         }
 
         let mut requests = Vec::with_capacity(wave_len);
         for (file_idx, rows) in by_file {
-            let file = &mut self.files[file_idx];
+            let file = &mut files[file_idx];
             if !file.complete {
                 let misses = rows
                     .iter()

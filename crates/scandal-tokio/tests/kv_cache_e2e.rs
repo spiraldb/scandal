@@ -65,7 +65,7 @@ mod kv_cache_e2e_suite {
         ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadResult, ReadTarget,
     };
     use scandal::kernel::LateMaterializationMode;
-    use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
+    use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorker, ScanWorkerProgress};
     use scandal::plan::{
         AggRequest, BoundExpression, ColMask, DecodeCx, DeleteSource, DynamicExpressionSource,
         Emit, FieldMask, FieldMaskOps, FieldPath, FieldSource, IoCx, LazyNode, LeafNode,
@@ -440,16 +440,48 @@ mod kv_cache_e2e_suite {
         }
     }
 
+    // These scans each have one cache candidate and no independent work.
+    // A decoded hit may neither publish nor unlock payload reads until accepted.
+    async fn complete_cache_hit(scan: &Scan) -> VortexResult<ScanWorker> {
+        let mut worker = scan.worker();
+        let result = loop {
+            let progress = worker.step()?;
+            assert!(!scan.scheduler().has_formable_io());
+            match progress {
+                ScanWorkerProgress::Compute(work) => break work.execute()?,
+                ScanWorkerProgress::Yield => continue,
+                ScanWorkerProgress::Blocked(waiter) => waiter.wait().await,
+                other => return Err(vortex_err!("expected cache compute, got {other:?}")),
+            }
+        };
+        let pending = worker.step()?;
+        assert!(!scan.scheduler().has_formable_io());
+        worker.complete(result)?;
+        match pending {
+            ScanWorkerProgress::Blocked(waiter) => assert!(waiter.has_advanced()),
+            ScanWorkerProgress::Yield => {}
+            other => return Err(vortex_err!("published before cache completion: {other:?}")),
+        }
+        Ok(worker)
+    }
+
     async fn run_scan_batches(
         fixture: &FourColFixture,
         scan: &Scan,
     ) -> VortexResult<Vec<ArrayRef>> {
-        let mut worker = scan.worker();
+        drain_batches(fixture, scan.worker()).await
+    }
+
+    async fn drain_batches(
+        fixture: &FourColFixture,
+        mut worker: ScanWorker,
+    ) -> VortexResult<Vec<ArrayRef>> {
         let mut batches = Vec::new();
 
         loop {
             fixture.pump_pending_reads();
-            match worker.step() {
+            match worker.step_inline() {
+                Ok(ScanWorkerProgress::Compute(_)) => unreachable!("inline execution"),
                 Ok(ScanWorkerProgress::Batch(arr)) => {
                     if !arr.is_empty() {
                         batches.push(arr);
@@ -470,11 +502,17 @@ mod kv_cache_e2e_suite {
         fixture: &FourColFixture,
         scan: &Scan,
     ) -> VortexResult<Vec<Scalar>> {
-        let mut worker = scan.worker();
+        drain_aggregates(fixture, scan.worker()).await
+    }
 
+    async fn drain_aggregates(
+        fixture: &FourColFixture,
+        mut worker: ScanWorker,
+    ) -> VortexResult<Vec<Scalar>> {
         loop {
             fixture.pump_pending_reads();
-            match worker.step() {
+            match worker.step_inline() {
+                Ok(ScanWorkerProgress::Compute(_)) => unreachable!("inline execution"),
                 Ok(ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield) => continue,
                 Ok(ScanWorkerProgress::Blocked(waiter)) => {
                     fixture.pump_pending_reads();
@@ -575,7 +613,8 @@ mod kv_cache_e2e_suite {
         )?
         .with_options(opts)
         .start();
-        let warm_batches = run_scan_batches(&fixture, &warm_scan).await?;
+        let worker = complete_cache_hit(&warm_scan).await?;
+        let warm_batches = drain_batches(&fixture, worker).await?;
         let warm_cols = collect_struct_cols_i64(&warm_batches, 2, &mut exec_ctx)?;
 
         assert_eq!(
@@ -642,7 +681,8 @@ mod kv_cache_e2e_suite {
         )?
         .with_options(opts)
         .start();
-        let batches_b = run_scan_batches(&fixture, &scan_b).await?;
+        let worker = complete_cache_hit(&scan_b).await?;
+        let batches_b = drain_batches(&fixture, worker).await?;
         let cols_b = collect_struct_cols_i64(&batches_b, 1, &mut exec_ctx)?;
 
         assert_eq!(
@@ -973,7 +1013,8 @@ mod kv_cache_e2e_suite {
         )?
         .with_options(opts)
         .start();
-        let warm_scalars = run_scan_aggregates(&fixture, &warm_scan).await?;
+        let worker = complete_cache_hit(&warm_scan).await?;
+        let warm_scalars = drain_aggregates(&fixture, worker).await?;
 
         assert_eq!(
             expand_calls.load(Ordering::Acquire),
@@ -1552,7 +1593,8 @@ mod kv_cache_e2e_suite {
         let mut vals = Vec::new();
 
         loop {
-            match worker.step() {
+            match worker.step_inline() {
+                Ok(ScanWorkerProgress::Compute(_)) => unreachable!("inline execution"),
                 Ok(ScanWorkerProgress::Batch(arr)) => {
                     if !arr.is_empty() {
                         let st = match arr.execute::<StructArray>(&mut exec_ctx) {

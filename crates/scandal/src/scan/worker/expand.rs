@@ -1,6 +1,6 @@
 //! All subtrees, including selections, use the same wrapper traversal.
 //! A pending operation keeps its discovery guard until publication or retirement.
-use super::evidence::{EvidencePoll, Sources, SubtreeEvidence};
+use super::evidence::{Sources, SubtreeEvidence};
 use super::*;
 use crate::scan::planner::expansion::EvidenceUse;
 
@@ -44,7 +44,7 @@ impl ScanWorker {
     pub(super) fn advance_subtree(
         &mut self,
         mut subtree: PendingSubtree,
-        discovery_guard: DiscoveryGuard,
+        mut discovery_guard: DiscoveryGuard,
         ahead: bool,
     ) -> VortexResult<()> {
         self.ensure_satisfaction_len(&mut subtree.satisfaction_by_slot);
@@ -57,6 +57,10 @@ impl ScanWorker {
             self.registration.telemetry.mark_cancelled_early();
             self.registration.output.retire_if_placed(range);
             return Ok(());
+        }
+        if let Some(missing) = self.missing_proofs(&subtree.subtree_context) {
+            return self
+                .schedule_recheck(missing, Recheck::Subtree(subtree, discovery_guard, ahead));
         }
         if !self.recheck_subtree(&mut subtree.subtree_context, &mut subtree.selection)? {
             self.registration.output.retire_if_placed(range);
@@ -150,90 +154,66 @@ impl ScanWorker {
                             selection.live_rows = rows;
                         }
                         DeleteAction::Fetch => {
-                            self.prune_before_io(
-                                data,
-                                &mut subtree.satisfaction_by_slot,
-                                &mut selection.live_rows,
-                            )?;
-                            if selection.live_rows.is_empty() {
-                                self.registration.output.retire_if_placed(range);
-                                return Ok(());
-                            }
-                            let task = self.spawn_delete_task(
+                            return self.check_before_delete(
+                                subtree,
+                                discovery_guard,
+                                count,
                                 Arc::clone(deletes),
-                                selection.live_rows.clone(),
                             );
-                            self.poll_pending_node_slot(
-                                PendingNodeTask::Delete {
-                                    subtree,
-                                    discovery_guard,
-                                    task,
-                                },
-                                0,
-                            )?;
-                            return Ok(());
                         }
                     }
                 }
-                Plan::Zoned { .. } | Plan::Indexed { .. } => {
-                    let (sources, data) = Sources::gather(&subtree.plan, domain.exact_rows());
-                    subtree.plan = data;
-                    let Some(rows) = domain.exact_rows() else {
-                        continue;
-                    };
+                Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => {
+                    // Empty domains (including ordered spans) were retired above.
+                    let dynamic = self.planner.has_any_dynamic_conjunct();
+                    let aggregate = self.planner.request.program().is_aggregate();
                     let demand = EvidenceUse::choose(
-                        rows,
-                        sources.available(),
-                        self.registration.output.order_buffer().is_some(),
+                        domain.exact_rows(),
+                        aggregate || dynamic || self.subtree_ranking.is_some(),
                         || self.has_unsatisfied_conjuncts(&subtree.satisfaction_by_slot),
                     );
-                    match demand {
-                        EvidenceUse::Descend => continue,
-                        EvidenceUse::Prune => {
-                            self.registration.output.retire_if_placed(range);
-                            return Ok(());
+                    let Some(rows) = domain
+                        .exact_rows()
+                        .filter(|_| demand != EvidenceUse::Descend)
+                    else {
+                        subtree.plan = data.clone();
+                        continue;
+                    };
+                    let generations = dynamic.then(|| self.current_dyn_gens());
+                    let known = Sources::known(&subtree.plan, rows);
+                    let (sources, data) = match known {
+                        Some(pair) if demand == EvidenceUse::PartitionOnly => pair,
+                        other => {
+                            return self.acquire_subtree_evidence(
+                                subtree,
+                                discovery_guard,
+                                other,
+                                rows,
+                                generations,
+                                demand,
+                            );
                         }
-                        EvidenceUse::Evaluate | EvidenceUse::AggregatesOnly => {}
-                    }
-                    // Capture the generation before binding. Only chosen lookups
-                    // belong in the task. Completion needs just the zone partition.
-                    let generations = self
-                        .planner
-                        .has_any_dynamic_conjunct()
-                        .then(|| self.current_dyn_gens());
-                    let acquisition =
-                        self.acquire_subtree_evidence(&mut subtree, &sources, demand, rows)?;
-                    let subtree_evidence = SubtreeEvidence {
+                    };
+                    subtree.plan = data;
+                    let progress = sources
+                        .zones
+                        .as_ref()
+                        .filter(|_| aggregate)
+                        .map(|(_, bounds)| PruningEvidence::new(bounds.len()));
+                    let evidence = SubtreeEvidence {
                         physical_rows: rows,
                         zones: sources.zones,
                         generations,
                     };
-                    match acquisition {
-                        EvidencePoll::Ready(progress) => {
-                            if !self.apply_subtree_evidence(
-                                &mut subtree,
-                                &subtree_evidence,
-                                progress,
-                            )? {
-                                return Ok(());
-                            }
-                            if !self.ready_batches.is_empty() {
-                                self.registration.frontier.publish(subtree, None);
-                                return Ok(());
-                            }
-                        }
-                        EvidencePoll::Pending { task, bytes } => {
-                            self.poll_pending_evidence_slot(
-                                PendingEvidence::Subtree {
-                                    subtree,
-                                    subtree_evidence,
-                                    discovery_guard,
-                                    task,
-                                },
-                                bytes,
-                            )?;
-                            return Ok(());
-                        }
+                    let Some(next) =
+                        self.apply_subtree_evidence(subtree, discovery_guard, &evidence, progress)?
+                    else {
+                        return Ok(());
+                    };
+                    (subtree, discovery_guard) = next;
+                    if !self.ready_batches.is_empty() {
+                        self.registration.frontier.publish(subtree, None);
+                        return Ok(());
                     }
                 }
                 Plan::Lazy(_) if !admitted_expansion => break,
@@ -306,7 +286,7 @@ impl ScanWorker {
 
                 return Ok(());
             }
-            let demand = &mut subtree.subtree_context.residual_aggregate_rows;
+            let demand = &subtree.subtree_context.residual_aggregate_rows;
             if let Some(requests) = self.planner.request.summary_requests(
                 self.planner.residuals(&subtree.satisfaction_by_slot),
                 pending_deletes,
@@ -316,8 +296,7 @@ impl ScanWorker {
                     .filter_map(|slot| {
                         if demand.needs_whole(slot)
                             && self
-                                .reduction
-                                .window()
+                                .partial_window()
                                 .is_none_or(|window| window.permits(slot, physical_rows))
                         {
                             self.planner
@@ -335,26 +314,16 @@ impl ScanWorker {
                 if summaries.len() != requests.len() && self.planner.has_any_dynamic_conjunct() {
                     summaries.clear();
                 }
-                let count = requests.len();
                 if !summaries.is_empty() {
-                    let position = subtree
-                        .subtree_context
-                        .position
-                        .at_row(range.as_ref().map_or(0, |rows| rows.start));
-                    self.reduce_ready(&position, None, |state, _| {
-                        for (slot, partial) in summaries {
-                            state.merge_partial(slot, &partial)?;
-                            demand.consume_whole(slot, count);
-                        }
-                        Ok(())
-                    })?;
-                }
-                let complete = !(0..count).any(|slot| demand.outstanding(slot));
-                if complete {
-                    self.stats.nodes_answered_from_metadata += 1;
-                    self.flush_telemetry();
-                    self.registration.output.retire_if_placed(range);
-
+                    self.push_ready_compute(
+                        ReadyCompute::summary(
+                            Arc::clone(&self.registration.bindings),
+                            subtree,
+                            discovery_guard,
+                            summaries,
+                        ),
+                        0,
+                    );
                     return Ok(());
                 }
             }

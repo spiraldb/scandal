@@ -7,7 +7,7 @@ use futures::future::BoxFuture;
 use scandal::format::SubtreeDemand;
 use scandal::format::{Directory, FileFormat};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget};
-use scandal::operator::scan::WorkerStep;
+use scandal::operator::scan::ScanWorkerProgress;
 use scandal::plan::{IoCx, LazyNode, PartitionSource, Plan};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
@@ -96,7 +96,8 @@ fn dynamic_limit_only_reports_discovery_errors_on_demand() -> VortexResult<()> {
             let scan = dynamic_limit(plan, Arc::clone(&io), Arc::new(AtomicU64::new(2)))?;
             let mut worker = scan.worker();
             let task = async move {
-                let WorkerStep::Blocked(waiter) = worker.poll().expect("speculation is optional")
+                let ScanWorkerProgress::Blocked(waiter) =
+                    worker.step().expect("speculation is optional")
                 else {
                     panic!("expected the first page");
                 };
@@ -113,15 +114,14 @@ fn dynamic_limit_only_reports_discovery_errors_on_demand() -> VortexResult<()> {
                     return batches;
                 }
                 let error = loop {
-                    match worker.poll() {
-                        Ok(WorkerStep::Compute(work)) => {
+                    match worker.step() {
+                        Ok(ScanWorkerProgress::Compute(work)) => {
                             match worker.complete(work.execute().expect("filter")) {
-                                Ok(None) => {}
-                                Ok(Some(_)) => panic!("unexpected row"),
+                                Ok(()) => {}
                                 Err(error) => break error,
                             }
                         }
-                        Ok(WorkerStep::Blocked(waiter)) => waiter.wait().await,
+                        Ok(ScanWorkerProgress::Blocked(waiter)) => waiter.wait().await,
                         Ok(_) => panic!("missing demanded footer error"),
                         Err(error) => break error,
                     }
@@ -170,14 +170,15 @@ fn failed_speculation_waits_for_the_demanded_footer() -> VortexResult<()> {
             let task = async move {
                 // A failed speculative open is not a ready file. Repeated polls
                 // must not retry it as the first available source of rows.
-                let WorkerStep::Blocked(_) = worker.poll().expect("start discovery") else {
+                let ScanWorkerProgress::Blocked(_) = worker.step().expect("start discovery") else {
                     panic!("expected pending footer");
                 };
                 let mut reads = Vec::new();
                 assert_eq!(io.take_reads(2, &mut reads), 1);
                 assert_eq!(reads[0].object, object);
                 assert_eq!(broken.0.load(Ordering::Relaxed), 1);
-                let WorkerStep::Blocked(waiter) = worker.poll().expect("retain pending footer")
+                let ScanWorkerProgress::Blocked(waiter) =
+                    worker.step().expect("retain pending footer")
                 else {
                     panic!("no footer has completed successfully");
                 };

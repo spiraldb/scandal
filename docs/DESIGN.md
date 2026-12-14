@@ -179,12 +179,13 @@ At every `LeafNode`, `rows.slice_to_mask(chunk_lo..chunk_hi)` skips disjoint chu
 
 ### 2.3 Driving the operators
 
-Use `scandal::operator::scan::{Scan, ScanRequest, ScanOrder, ScanWorker, ScanWorkerProgress, WorkerStep}`. The [README](../README.md#prepare-a-scan) shows reusable preparation. `Scan::open(plan, request, order)?` and `Scan::builder(plan, request, order)?` accept the same request directly. Use `scan.scheduler()` for its workers. Both probes and merge expose their own scheduler.
+Use `scandal::operator::scan::{Scan, ScanRequest, ScanOrder, ScanWorker, ScanWorkerProgress}`. The [README](../README.md#prepare-a-scan) shows reusable preparation. `Scan::open(plan, request, order)?` and `Scan::builder(plan, request, order)?` accept the same request directly. Use `scan.scheduler()` for its workers. Both probes and merge expose their own scheduler.
 
 Call `step()?` on the worker, probe or merge. Propagate errors independently of exhaustion. `stats()` samples the operation without advancing it.
 
 | Progress | What the host must do |
 | --- | --- |
+| `Compute(work)` | Submit pending reads. Run `work.execute_with(&mut ctx)` locally or on a CPU pool. Return each success to the issuer with `complete(result)?` and step again. See below for errors. |
 | `Batch(batch)` | Consume the batch and keep driving. Service queued I/O even when output is ready. An empty result can carry a request mapping. |
 | `Yield` | Service queued reads and schedule another turn. No external wake is promised. |
 | `Blocked(waiter)` | Drive I/O, then register a wake with `waiter.register_scoped(waker)`. Hold the registration while suspended. Retry immediately on an advanced epoch. Include the host’s other wake sources. |
@@ -192,7 +193,17 @@ Call `step()?` on the worker, probe or merge. Propagate errors independently of 
 | `NeedInput` (both probes) | Supply input, suspend on the upstream source or close submission. |
 | `PassthroughZone { source_idx, plan, source_row_range }` (merge) | Check source identity, projection and schema before copying the original physical interval. |
 
-**Scan.** `ScanWorker::step` executes inline. `drive(ctx, executor)` reuses a host execution context and supports bounded turns and I/O kicks before computation. Both return `ScanWorkerProgress`. `ScanOrder` governs output. `SubtreeRanking` only prioritizes work. A `ZoneRankingHint` cannot establish an `OrderedScanRequirement`. For offload, use `poll` and match `WorkerStep`, which has `Batch`, `Compute(IssuedCompute)`, `Blocked` and `Done`. Submit queued reads before executing the computation. Pass its `ComputeResult` back to the issuing worker via `complete` and consume any returned batch. Call `pause` before relinquishing a runnable pull. A scalar aggregate host takes `worker.take_accumulators()?` once after `Done`. Streamed partials arrive as batches.
+**Where work runs**
+
+All four operators return the same movable `scandal::operator::ComputeWork` inside their own progress enums. Host wrappers decide which thread advances an operator, issues physical reads or executes a CPU task. The host must keep servicing completions while an operator is blocked. Scan can issue independent work and accept results out of order. A probe or merge waits for its dependent task before continuing. A dropped required task or result prevents successful completion.
+
+If scan work fails, step the issuing worker again. The worker reports the failure unless LIMIT closed input first. In that case, drain the committed output. Propagating the task error immediately can discard this output. Probe and merge task errors are terminal.
+
+A format can stage reads through `IoCx` and then await `io.compute(move |ctx| ...)`. The closure owns its inputs. It cannot borrow the driver, issue reads or block. The suspended format operation retains its I/O session. The issuer delivers the result after accepting completion. This preserves the format’s error and cache policy. Direct format calls and split planning run the closure inline.
+
+**Scan**
+
+`drive(ctx, executor)` runs compute inline using a reusable context and a turn budget. It kicks the host I/O driver before computation and when returning output. `ScanOrder` governs output. `SubtreeRanking` only prioritizes work. A `ZoneRankingHint` cannot establish an `OrderedScanRequirement`. Call `pause` before relinquishing a runnable pull. A scalar aggregate host takes `worker.take_accumulators()?` once after `Done`. Streamed partials arrive as batches.
 
 A sorted probe yields between key waves when the current wave has no output and the next is ready. A held trailing key instead needs another input or end of input. The wave size controls deduplicated key count. It gives no wall-clock bound. Only successful exhaustion credits the untouched suffix as skipped.
 
@@ -203,6 +214,10 @@ use scandal::operator::probe::RandomProbeProgress as P;
 
 loop {
     match probe.step()? {
+        P::Compute(work) => {
+            host.submit_pending_reads()?;
+            probe.complete(work.execute_with(&mut ctx)?)?;
+        }
         P::Batch(batch) => host.consume(batch)?,
         P::NeedInput => match host.next_input()? {
             Some(input) => probe.push_input(input)?,
@@ -255,7 +270,7 @@ Input can arrive before the first step. `finish_input()` rejects later submissio
 
 A proven-empty root needs no work. A nonempty `PartitionSequence` starts as a `PartitionRun`. For other roots the frontier queues a `PendingSubtree` containing its plan, subtree context, predicate proofs and optional selection. A selection can cover every row and still carry earlier folds or opaque deletes. The worker follows one path through directories, indexes, masks and lazy expansion. A `Morsel` pairs the terminal plan with its live physical rows. The worker creates `MorselExecution` only for payload execution. `PendingMorselReads` holds the execution and a `MorselResumePoint` while a read batch is outstanding. Scan and probe both use `DecodeCache` for columns, nested arrays and resolved lists.
 
-A `ReadyCompute` carries a `MorselTask` or an `AggregatePartialTask`. The former owns a per-dispatch `ComputeSnapshot`, the execution, read buffers and a `MorselOperation`. Workers can transfer ready tasks. Only handing an `IssuedCompute` to the host creates a completion obligation. Its `ComputeCompletion` travels with the local `ComputeOutput` in the `ComputeResult` returned to the issuing worker.
+Scan work includes morsel evaluation, aggregate processing and format kernels. A `MorselTask` owns a per-dispatch `ComputeSnapshot`, the execution, read buffers and a `MorselOperation`. Workers can transfer ready tasks. Only handing a `ComputeWork` to the host creates a completion obligation. Its `ComputeCompletion` travels with the local `ComputeOutput` in the `ComputeResult` returned to the issuing worker.
 
 A `DiscoveryGuard` keeps publication possible during discovery and handoff. `WorkerScheduler` evaluates a `SchedulingTurn` using pipeline occupancy, headroom and file capacity. `target_pending_expansions_per_worker` guides overlap. `max_expansion_permits_per_scan` controls the shared `ExpansionPermitPool`. Many descendants can share one `Arc<ExpansionPermit>` through the last dependent task. A failed speculative open returns its permit and leaves a demand retry. A metadata completion reenters scheduling.
 
@@ -273,7 +288,7 @@ Leave work sizing, including dynamic resizing, to a separate experiment. Compare
 
 ### Compute ownership and delivery
 
-Internal work can move between workers until dispatch. At handoff to the host a worker issues a unique ticket. Executing the work moves its ticket into the result. Only the issuing worker can accept it. A worker cannot finish while required tickets are outstanding. An independent reduction can pipeline several computations. An ordered reduction must wait for its prefix. A host can use `ScanWorker::poll` and `complete` for offload or `drive` and the `before_compute` hook for inline execution. Losing a required ticket or retiring its issuer fails the execution and wakes peers. Explicit cancellation and a satisfied LIMIT permit discarding unnecessary work. The host bounds the number and working set of computations it takes. A worker owns its queue registrations for one park, including waits for an ordered reduction. Claims and retries consume a bounded turn so that even a self-waking format returns control to the I/O driver. A retiring worker holds the frontier open across transfer, including synchronous wakeups during deque removal.
+Internal work can move between workers until dispatch. At handoff to the host a worker issues a unique ticket. Executing the work moves its ticket into the result. Only the issuing worker can accept it. A worker cannot finish while required tickets are outstanding. An independent reduction can pipeline several computations. An ordered reduction must wait for its prefix. A host can use `ScanWorker::step` and `complete` for offload or `drive` and the `before_compute` hook for inline execution. Losing a required ticket or retiring its issuer fails the execution and wakes peers. Explicit cancellation and a satisfied LIMIT permit discarding unnecessary work. The host bounds the number and working set of computations it takes. A worker owns its queue registrations for one park, including waits for an ordered reduction. Claims and retries consume a bounded turn so that even a self-waking format returns control to the I/O driver. A retiring worker holds the frontier open across transfer, including synchronous wakeups during deque removal.
 
 Every worker and computation uses the same execution bindings. The execution owns dictionary values, evaluations and masks. Cancellation, failure or input closure seals cache publication before removing entries. A late decode can finish with private values. An input error cannot discard an ordered prefix that already covers LIMIT. Coverage stops at a gap or an unfinished page unless its available rows suffice.
 
@@ -400,7 +415,7 @@ During scalar aggregation, `aggregate_zones_pruned` counts evidence rejections, 
 
 | ID | Sev | Domain | Verified Failure Mode (`vortex-data/vortex` refs) | Hardened Zero-Format-Change Fix |
 |---|---|---|---|---|
-| **R1** | **FATAL** | Concurrency | Worker 2 hitting `FlightTable`, empty `Frontier`, or budget stall has 0 local reads → ClickHouse hangs; DuckDB `native_io.rs` sleeps in `10ms` `Latch` loop; bolted `KeyStream` bloats `Scan`. | Shared Core + 3 access patterns (`Scan` `WorkerStep`/`ScanWorkerProgress`, `SortedProbe` `SortedProbeProgress`, `Merge` `MergeProgress`); waiter-refcounted `FlightTable` (`vortex-io/src/segments/slot.rs:88`); epoch-checked `Waiter::register_scoped(waker)`. |
+| **R1** | **FATAL** | Concurrency | Worker 2 hitting `FlightTable`, empty `Frontier`, or budget stall has 0 local reads → ClickHouse hangs; DuckDB `native_io.rs` sleeps in `10ms` `Latch` loop; bolted `KeyStream` bloats `Scan`. | Shared Core + 3 access patterns (`Scan` `ScanWorkerProgress`, `SortedProbe` `SortedProbeProgress`, `Merge` `MergeProgress`); waiter-refcounted `FlightTable` (`vortex-io/src/segments/slot.rs:88`); epoch-checked `Waiter::register_scoped(waker)`. |
 | **R2** | **FATAL** | Concurrency | Dense `seq: u64` breaks in `RowOrdered` under out-of-order lazy discovery, 0-row pruned morsels lacking tombstones, micro-subdivision, and premature `RowLimit` decrements. | Key `OrderBuffer` by `Range<u64>`; publish empty intervals only for proven skips, decrement `RowLimit` strictly at `next_delivery_row`. |
 | **R3** | **FATAL** | Budget | Budgeting arbitrary decompressed `ArrayRef`s (`CORE_2026_08_3` lacks uncompressed sizes — `vortex-file/src/tests.rs:1897`) creates cross-pool deadlocks; `32 × 4 MiB` per-worker floors deadlock small budgets. | **Relaxed Segment-Only `SegmentBudget`** (`active_bytes` + `resident_bytes`); Pioneer priority and speculative ceilings limit competition under pressure; `Chunking::Aligned { max_rows }` caps huge runs. |
 | **R4** | **FATAL** | Memory | Verified in `vortex-io/src/segments/read/request.rs:214`, `vortex-buffer/src/buffer.rs:490`, `vortex-cuda/src/device_buffer.rs:48`, unbounded `vortex-duckdb/src/exporter/cache.rs:19-33`, & `DemandEntryState::Held` (`#12594`): retaining a 4 KiB slice pins 16 MiB! | **Detach-on-Retain** (`slice.len() * 4 < backing.capacity()`) before retaining in `DemandEntryState::Held`, `SegmentCache`, or LRU-capped host caches; compact `VarBinView < 50%`. |
@@ -417,7 +432,7 @@ During scalar aggregation, `aggregate_zones_pruned` counts evidence rejections, 
 | **R15** | **HIGH** | Concurrency | Two split atomics lose steals/double-claim; flat 2-bit zone grid breaks misaligned Parquet `ColumnIndex` pages. | Pack `(claimed_idx: u32, end_idx: u32)` in **ONE `AtomicU64` `Cursor` CAS** (Loom-verified); per-conjunct `RowSet` `Evidence`. |
 | **R16** | **HIGH** | Outputs | Missing uncompressed sizes in `CORE_2026_08_3` allow 100 KiB `RunEnd`/Zstd compression bombs to allocate 655 MiB during export. | Slice compressed `ArrayRef`s to `Chunking::Aligned { max_rows }` (inspecting `RunEnd`/page headers) *before* canonicalization/export. |
 | **R18** | **HIGH** | Formats | Parquet chunks switch dict→plain mid-chunk; mapping Parquet `DELTA_BINARY_PACKED` onto FastLanes `DeltaArray` is structurally wrong. | Lower Parquet to `Plan::Dict` only when `encoding_stats` proves 100% dict; eagerly decode `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`, `INT96`, BE-Decimal, nullable `PLAIN`. |
-| **R19** | **MEDIUM** | I/O | `StripeDemand` FIFO lets prefetches starve Pioneer; `Instant::now()` inside core breaks deterministic tests. | Key `SeedQueue` by `(DispatchPriority::{Pioneer, Demand, Speculative}, seq)`; keep clocks out of the core (explicit host timestamps, declarative `ObjectLatencyProfile`s; `ScanWorker::poll`/`step` take no time argument); reuse `CoalesceConfig` + `IoLimits`. |
+| **R19** | **MEDIUM** | I/O | `StripeDemand` FIFO lets prefetches starve Pioneer; `Instant::now()` inside core breaks deterministic tests. | Key `SeedQueue` by `(DispatchPriority::{Pioneer, Demand, Speculative}, seq)`; keep clocks out of the core (explicit host timestamps, declarative `ObjectLatencyProfile`s; `ScanWorker::step` takes no time argument); reuse `CoalesceConfig` + `IoLimits`. |
 | **R20** | **MEDIUM** | State/RAII | Loose `bool`+`Option` flags hide illegal coroutine transitions; dropping `ScanWorker` mid-morsel leaks permits & hangs `RowOrdered`. | Enforce explicit `enum` state machines (`MorselResumePoint`, `WorkerTask`, `SortedProbeState`, `MergeState`); `ScanWorker::Drop` frees permits, `FlightTable` waiters, `IoScope`, and `Morsel`s. |
 
 ---

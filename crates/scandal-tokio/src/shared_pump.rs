@@ -343,6 +343,7 @@ impl SharedIoPump {
                 buffered: false,
             };
             match executor.drive(&mut worker, &mut ctx)? {
+                ScanWorkerProgress::Compute(_) => unreachable!("drive executes inline"),
                 ScanWorkerProgress::Batch(_) => {
                     return Err(vortex_err!("Expected an aggregate scan, got a row batch"));
                 }

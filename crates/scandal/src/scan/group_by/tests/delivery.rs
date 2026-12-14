@@ -56,6 +56,10 @@ fn repeated_keys_merge_states_before_finalization() -> VortexResult<()> {
     let mut batches = 0;
     loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(batch) => {
                 assert_eq!(batch.dtype(), &expected);
                 batches += 1;

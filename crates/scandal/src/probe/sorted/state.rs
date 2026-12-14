@@ -1,8 +1,9 @@
-//! Explicit state machines, `MatchMode`, ordering mode, stats, and 5-arm `SortedProbeProgress`
+//! Explicit state machines, `MatchMode`, ordering mode, stats, and `SortedProbeProgress`
 //! for sorted key-stream probing (`SortedProbe`).
 
 use vortex_array::ArrayRef;
 
+use crate::operator::ComputeWork;
 use crate::scan::ScanOrder;
 use crate::sync::Waiter;
 
@@ -53,9 +54,11 @@ pub enum SortedProbeState {
     Done,
 }
 
-/// 5-arm progress result from [`super::SortedProbe::step`].
+/// progress result from [`super::SortedProbe::step`].
 #[derive(Debug)]
 pub enum SortedProbeProgress {
+    /// Execute this CPU task and return its result to the issuing probe.
+    Compute(ComputeWork),
     /// A ready output batch.
     Batch(ArrayRef),
     /// Service queued I/O and resume on another turn. No external wake is promised.

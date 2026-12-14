@@ -124,6 +124,10 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
             let mut values = Vec::new();
             for turn in 0..128 {
                 match worker.step()? {
+                    ScanWorkerProgress::Compute(work) => {
+                        worker.complete(work.execute()?)?;
+                        continue;
+                    }
                     ScanWorkerProgress::Batch(batch) => values.extend_from_slice(
                         batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>(),
                     ),

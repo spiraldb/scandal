@@ -138,12 +138,12 @@ fn disjoint_prefixes_pass_through_before_overlapping_keys_merge() -> VortexResul
         );
         for source in [1, 0] {
             assert!(matches!(
-                merge.step()?,
+                merge.step_inline()?,
                 MergeProgress::PassthroughZone { source_idx, source_row_range, .. }
                     if source_idx == source && source_row_range == (0..1)
             ));
         }
-        let MergeProgress::Batch(batch) = merge.step()? else {
+        let MergeProgress::Batch(batch) = merge.step_inline()? else {
             vortex_error::vortex_bail!("Expected merged keys after disjoint prefixes");
         };
         assert_eq!(
@@ -215,7 +215,7 @@ fn sparse_merge_preserves_physical_deletes_across_pruned_partitions() -> VortexR
         DuplicateKeyPolicy::KeepAll,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
     );
-    let MergeProgress::Batch(batch) = merge.step()? else {
+    let MergeProgress::Batch(batch) = merge.step_inline()? else {
         vortex_error::vortex_bail!("Expected merged keys across pruned partitions");
     };
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
@@ -273,7 +273,7 @@ fn leading_bound_must_include_full_keys_with_the_same_prefix() -> VortexResult<(
             duplicate_key_policy,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         );
-        let MergeProgress::Batch(batch) = merge.step()? else {
+        let MergeProgress::Batch(batch) = merge.step_inline()? else {
             vortex_error::vortex_bail!("A leading-key tie must compare the full keys");
         };
         let pairs = batch.execute::<StructArray>(&mut ctx)?;
@@ -324,7 +324,7 @@ fn hidden_key_does_not_supersede_visible_key_or_determine_order() -> VortexResul
             duplicate_key_policy,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         );
-        let MergeProgress::Batch(batch) = merge.step()? else {
+        let MergeProgress::Batch(batch) = merge.step_inline()? else {
             vortex_error::vortex_bail!("Expected merged nullable pairs");
         };
         assert_eq!(batch.len(), 2);
@@ -368,7 +368,7 @@ fn composite_winners_filter_parent_validity_in_local_coordinates() -> VortexResu
         DuplicateKeyPolicy::LastWriteWins,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
     );
-    let MergeProgress::Batch(batch) = merge.step()? else {
+    let MergeProgress::Batch(batch) = merge.step_inline()? else {
         vortex_error::vortex_bail!("Expected merged composite keys");
     };
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
@@ -433,7 +433,7 @@ fn combine_excludes_hidden_payloads_but_keeps_one_all_null_row() -> VortexResult
                     DuplicateKeyPolicy::Combine,
                     scheduler,
                 );
-                (merge.step()?, merge.stats())
+                (merge.step_inline()?, merge.stats())
             } else {
                 let mut merge = Merge::<i64>::open_runs(
                     runs.into_iter().map(|run| (run, None)).collect(),
@@ -443,7 +443,7 @@ fn combine_excludes_hidden_payloads_but_keeps_one_all_null_row() -> VortexResult
                     DuplicateKeyPolicy::Combine,
                     scheduler,
                 );
-                (merge.step()?, merge.stats())
+                (merge.step_inline()?, merge.stats())
             };
             let MergeProgress::Batch(batch) = progress else {
                 vortex_error::vortex_bail!("Expected combined null keys");
@@ -602,7 +602,7 @@ fn disjoint_projected_zones_emit_the_projected_schema() -> VortexResult<()> {
         DuplicateKeyPolicy::KeepAll,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
     );
-    let MergeProgress::Batch(batch) = merge.step()? else {
+    let MergeProgress::Batch(batch) = merge.step_inline()? else {
         panic!("projected run bypassed schema binding")
     };
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());

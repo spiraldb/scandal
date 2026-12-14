@@ -9,7 +9,9 @@ use futures::future::BoxFuture;
 use futures::task::{ArcWake, waker_ref};
 use vortex_error::{VortexResult, vortex_err};
 
-use super::IoCx;
+#[cfg(feature = "probe")]
+use super::FormatJob;
+use super::{FormatQueue, IoCx};
 use crate::budget::segment_budget::InputWait;
 use crate::io::read_batch::TaskInputs;
 use crate::io::{IoScheduler, IoScope};
@@ -40,11 +42,24 @@ impl ArcWake for TaskWake {
 pub(crate) struct NodeTask<Out> {
     // A stale format waker cannot retain a retired worker.
     parent: Option<Arc<Waker>>,
-    inputs: Option<Arc<TaskInputs>>,
+    pub(crate) resources: NodeResources,
     future: Option<BoxFuture<'static, VortexResult<Out>>>,
 
     // Probe reports this count as a metric. Only the current poll can authorize a wait.
     flushed_fetches: Arc<AtomicUsize>,
+}
+
+pub(crate) struct NodeResources {
+    pub(crate) compute: Option<Arc<FormatQueue>>,
+    inputs: Option<Arc<TaskInputs>>,
+}
+
+impl NodeResources {
+    pub(crate) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
+        self.inputs
+            .as_ref()
+            .is_some_and(|inputs| inputs.sponsor(wait))
+    }
 }
 
 impl<Out> fmt::Debug for NodeTask<Out> {
@@ -85,7 +100,26 @@ impl<Out: Send + 'static> NodeTask<Out> {
             + Send
             + 'static,
     {
-        Self::build(owner, arg, scope, None, start)
+        Self::build(owner, arg, scope, None, None, start)
+    }
+
+    // Probes issue compute, but have no scan registration to sponsor
+    // memory waits. Their format reads retain standalone sponsorship.
+    #[cfg(feature = "probe")]
+    pub(crate) fn for_probe<T, Arg, F>(
+        owner: Arc<T>,
+        arg: Arg,
+        scope: Arc<IoScope>,
+        start: F,
+    ) -> Self
+    where
+        T: ?Sized + Send + Sync + 'static,
+        Arg: Send + Sync + 'static,
+        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
+            + Send
+            + 'static,
+    {
+        Self::build(owner, arg, scope, None, Some(Arc::default()), start)
     }
 
     pub(crate) fn for_worker<T, Arg, F>(
@@ -106,13 +140,12 @@ impl<Out: Send + 'static> NodeTask<Out> {
             .budget()
             .filter(|b| b.accountant().is_some())
             .map(|_| Arc::new(TaskInputs::default()));
-        Self::build(owner, arg, scope, inputs, start)
+        Self::build(owner, arg, scope, inputs, Some(Arc::default()), start)
     }
 
-    pub(crate) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
-        self.inputs
-            .as_ref()
-            .is_some_and(|inputs| inputs.sponsor(wait))
+    #[cfg(feature = "probe")]
+    pub(crate) fn take_compute(&self) -> Option<FormatJob> {
+        self.resources.compute.as_ref()?.take()
     }
 
     fn build<T, Arg, F>(
@@ -120,6 +153,7 @@ impl<Out: Send + 'static> NodeTask<Out> {
         arg: Arg,
         scope: Arc<IoScope>,
         inputs: Option<Arc<TaskInputs>>,
+        compute: Option<Arc<FormatQueue>>,
         start: F,
     ) -> Self
     where
@@ -132,8 +166,12 @@ impl<Out: Send + 'static> NodeTask<Out> {
         let mut session = scope.session();
         let flushed_fetches = session.flushed_fetches_counter();
         let task = inputs.clone();
+        let port = compute.as_ref().map(Arc::downgrade);
         let future = Box::pin(async move {
             let mut io = IoCx::new(&scope, &mut session);
+            if let Some(port) = port {
+                io.dispatch = super::FormatDispatch::Operator(port);
+            }
             if task.is_some() {
                 io.task_inputs = task.as_ref();
             }
@@ -141,7 +179,7 @@ impl<Out: Send + 'static> NodeTask<Out> {
         });
         Self {
             parent: None,
-            inputs,
+            resources: NodeResources { compute, inputs },
             future: Some(future),
             flushed_fetches,
         }
@@ -158,6 +196,9 @@ impl<Out: Send + 'static> NodeTask<Out> {
         // A previous wake can still be returning while this poll runs.
         // Only a registration made for this poll can authorize parking.
         self.parent = None;
+        if let Some(queue) = &self.resources.compute {
+            queue.before_poll();
+        }
         let parent = Arc::new(cx.waker().clone());
         let mut signal = Arc::new(TaskWake {
             parent: Arc::downgrade(&parent),

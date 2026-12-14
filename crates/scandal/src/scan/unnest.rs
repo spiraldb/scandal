@@ -15,7 +15,7 @@ use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::runend::{RunEndArrayExt, RunEndArraySlotsExt};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{
-    BoolArray, ConstantArray, DictArray, Filter, PrimitiveArray, RunEnd, Slice, StructArray,
+    BoolArray, ConstantArray, DictArray, Filter, PrimitiveArray, RunEnd, StructArray,
 };
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Field, FieldMask, FieldNames, FieldPath, Nullability, PType};
@@ -34,6 +34,7 @@ use crate::compile::{
 use crate::io::IoRequest;
 use crate::plan::{
     ColMask, FieldId, FieldMaskOps, IoCx, Plan, ReadBuffers, RowSet, UnnestSpec, ZoneBounds,
+    ZoneSource,
 };
 
 use super::compute::{
@@ -259,8 +260,23 @@ struct ElementZones {
 }
 
 impl ElementZones {
-    fn new(data: &Plan, enclosing: Option<u64>, bounds: ZoneBounds, rows: &RowSet) -> Option<Self> {
-        let count = data.row_domain().exact_rows()?;
+    async fn bind(
+        data: &Plan,
+        enclosing: Option<u64>,
+        source: &Arc<dyn ZoneSource>,
+        rows: &RowSet,
+        io: &IoCx<'_>,
+    ) -> VortexResult<Option<Self>> {
+        let Some(count) = data.row_domain().exact_rows() else {
+            return Ok(None);
+        };
+        let source = Arc::clone(source);
+        let rows = rows.clone();
+        io.compute(move |_| Ok(Self::new(count, enclosing, source.zone_bounds(), &rows)))
+            .await
+    }
+
+    fn new(count: u64, enclosing: Option<u64>, bounds: ZoneBounds, rows: &RowSet) -> Option<Self> {
         if !bounds.covers(count) || enclosing.is_some_and(|n| n != count) {
             return None;
         }
@@ -326,7 +342,7 @@ pub(crate) fn prune_elem_zones<'a>(
                     return prune_elem_zones(data, elem_rows, elem_conjuncts, io, exec_ctx).await;
                 };
                 let Some(mut zones) =
-                    ElementZones::new(data, None, evidence.zone_bounds(), &elem_rows)
+                    ElementZones::bind(data, None, evidence, &elem_rows, io).await?
                 else {
                     return prune_elem_zones(data, elem_rows, elem_conjuncts, io, exec_ctx).await;
                 };
@@ -377,12 +393,15 @@ pub(crate) fn prune_elem_zones<'a>(
                         continue;
                     }
                     if let Some((data, evidence)) = col_plan.zone_partition() {
-                        let Some(mut zones) = ElementZones::new(
+                        let Some(mut zones) = ElementZones::bind(
                             data,
                             Some(elem_plan.require_exact_physical_rows("element zones")?),
-                            evidence.zone_bounds(),
+                            evidence,
                             &cur_rows,
-                        ) else {
+                            io,
+                        )
+                        .await?
+                        else {
                             continue;
                         };
                         let mask = EvidenceEvaluator::eval_compiled_proof(
@@ -469,6 +488,9 @@ pub(crate) fn eval_unnest_elem_filter(
     buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<UnnestFinalPlan>> {
+    if cu.elem_conjuncts.is_empty() {
+        return build_unnest_final_plan(offsets_plan, elem_rows, None, true);
+    }
     let mut cur_elem_rows = elem_rows;
     let mut elem_arr = if cur_elem_rows.is_empty() || cu.masks.elem_filter_masks.is_empty() {
         StructArray::try_new(
@@ -544,7 +566,7 @@ pub(crate) fn eval_unnest_elem_filter(
 /// Intersect ordered disjoint spans with surviving runs in a linear pass.
 /// Reordered or overlapping views gather survivors by their rank in the
 /// deduplicated physical page, preserving each logical occurrence.
-pub(crate) fn build_unnest_final_plan(
+fn build_unnest_final_plan(
     offsets_plan: &UnnestOffsetsPlan,
     final_elem_rows: RowSet,
     cached_filtered_elem: Option<ArrayRef>,
@@ -1541,71 +1563,6 @@ fn materialize_taken_child(
         return Ok(stepped);
     }
     Ok(taken.execute::<Canonical>(ctx)?.into_array())
-}
-
-struct NonSliceNonScalarFn;
-
-impl Matcher for NonSliceNonScalarFn {
-    type Match<'a> = &'a ArrayRef;
-
-    #[inline]
-    fn matches(array: &ArrayRef) -> bool {
-        !array.is::<Slice>() && !array.is::<vortex_array::arrays::scalar_fn::AnyScalarFn>()
-    }
-
-    #[inline]
-    fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
-        Self::matches(array).then_some(array)
-    }
-}
-
-/// Sub-slices an emitted unnested batch according to [`crate::plan::Chunking`] while executing
-/// outer `SliceArray` wrappers into direct `StructArray` / `RunEndArray` / `ConstantArray` /
-/// `DictArray` / canonical representations.
-pub(crate) fn slice_unnest_batch(
-    arr: &ArrayRef,
-    range: Range<usize>,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    let sliced = arr.slice(range)?;
-    materialize_slice_preserving_encodings(sliced, ctx)
-}
-
-fn materialize_slice_preserving_encodings(
-    arr: ArrayRef,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    let arr = if !NonSliceNonScalarFn::matches(&arr) {
-        arr.execute_until::<NonSliceNonScalarFn>(ctx)?
-    } else {
-        arr
-    };
-    if let Some(st) = arr.as_opt::<vortex_array::arrays::Struct>() {
-        let names = st.names().clone();
-        let len = arr.len();
-        let validity = st.struct_validity();
-        let mut fields = Vec::with_capacity(st.struct_fields().nfields());
-        for f in st.iter_unmasked_fields() {
-            fields.push(materialize_slice_preserving_encodings(f.clone(), ctx)?);
-        }
-        return Ok(StructArray::try_new(names, fields, len, validity)?.into_array());
-    }
-    if let Some(re) = arr.as_opt::<RunEnd>() {
-        let ends = materialize_slice_preserving_encodings(re.ends().clone(), ctx)?;
-        let values = materialize_slice_preserving_encodings(re.values().clone(), ctx)?;
-        if ends.len() == re.ends().len() && values.len() == re.values().len() {
-            // SAFETY: `ends`, `values`, `offset`, and `len` preserve the RunEndArray invariants.
-            return Ok(
-                unsafe { RunEnd::new_unchecked(ends, values, re.offset(), re.len()) }.into_array(),
-            );
-        }
-        return RunEnd::try_new(ends, values, ctx).map(IntoArray::into_array);
-    }
-    if let Some(dict) = arr.as_opt::<vortex_array::arrays::Dict>() {
-        let codes = materialize_slice_preserving_encodings(dict.codes().clone(), ctx)?;
-        return Ok(DictArray::try_new(codes, dict.values().clone())?.into_array());
-    }
-    Ok(arr)
 }
 
 // ---------------------------------------------------------------------------

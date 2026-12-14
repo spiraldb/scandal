@@ -107,6 +107,7 @@ impl SyncArrayScanner {
                     continue;
                 };
                 match worker.drive(&mut self.exec_ctx, &mut InlineExecutor) {
+                    Ok(ScanWorkerProgress::Compute(_)) => unreachable!("drive executes inline"),
                     Ok(ScanWorkerProgress::Batch(arr)) => {
                         self.rr_cursor = (idx + 1) % num_w;
                         if arr.is_empty() {

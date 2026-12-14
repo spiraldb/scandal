@@ -282,6 +282,10 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
         let index = schedule.choose(active.len());
         trace.record('W', index);
         match active[index].step()? {
+            ScanWorkerProgress::Compute(work) => {
+                active[index].complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(batch) => {
                 let fields = batch.execute::<StructArray>(&mut ctx)?;
                 let ids = fields

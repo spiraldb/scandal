@@ -348,6 +348,10 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
     let mut worker = scan.worker();
     loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Batch(_)
             | ScanWorkerProgress::Yield

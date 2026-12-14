@@ -208,6 +208,10 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
         let mut batches = Vec::new();
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(b) => batches.push(b),
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Yield => {}
@@ -378,6 +382,10 @@ fn listview_s3_batches_metadata_and_speculatively_prefetches_elements_in_one_wav
         let mut reqs = Vec::new();
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(b) => total_rows += b.len(),
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Yield => {}

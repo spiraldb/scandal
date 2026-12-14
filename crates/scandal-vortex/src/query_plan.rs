@@ -745,24 +745,28 @@ impl LazyNode for VortexLazyTableFile {
             return Box::pin(async move { Ok(Arc::new(Plan::Empty { dtype })) });
         }
         let expected_workers = request.hints().expected_workers;
-        if let Some(footer) = self.cached_footer.clone() {
-            return Box::pin(async move {
-                self.lower_opened_footer(&footer, FxHashMap::default(), demand, expected_workers)
-            });
-        }
         Box::pin(async move {
-            let (footer, preloaded) = open_footer_sans_io(
-                self.object_id,
-                self.known_file_size,
-                None,
-                &self.session,
-                io,
-            )
-            .await?;
-            if let Some(hook) = &self.on_footer {
-                hook(&footer);
-            }
-            self.lower_opened_footer(&footer, preloaded, demand, expected_workers)
+            let mut file = self.clone();
+            let (footer, preloaded) = if let Some(footer) = file.cached_footer.take() {
+                (footer, FxHashMap::default())
+            } else {
+                let opened = open_footer_sans_io(
+                    file.object_id,
+                    file.known_file_size,
+                    None,
+                    &file.session,
+                    io,
+                )
+                .await?;
+                if let Some(hook) = &file.on_footer {
+                    hook(&opened.0);
+                }
+                opened
+            };
+            io.compute(move |_| {
+                file.lower_opened_footer(&footer, preloaded, demand, expected_workers)
+            })
+            .await
         })
     }
 }
@@ -1159,6 +1163,10 @@ mod tests {
                         continue;
                     }
                     match w.step()? {
+                        ScanWorkerProgress::Compute(work) => {
+                            w.complete(work.execute()?)?;
+                            progressed = true;
+                        }
                         ScanWorkerProgress::Batch(b) => {
                             total_rows += b.len();
                             progressed = true;
@@ -1292,6 +1300,10 @@ mod tests {
                             continue;
                         }
                         match w.step()? {
+                            ScanWorkerProgress::Compute(work) => {
+                                w.complete(work.execute()?)?;
+                                progressed = true;
+                            }
                             ScanWorkerProgress::Batch(_) => {
                                 batches += 1;
                                 progressed = true;

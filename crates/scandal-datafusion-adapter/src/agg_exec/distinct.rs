@@ -258,6 +258,10 @@ mod tests {
             let mut total = 0;
             loop {
                 match worker.step()? {
+                    ScanWorkerProgress::Compute(work) => {
+                        worker.complete(work.execute()?)?;
+                        continue;
+                    }
                     ScanWorkerProgress::Batch(batch) => {
                         let row = batch.execute_scalar(0, &mut ctx)?;
                         let value = row

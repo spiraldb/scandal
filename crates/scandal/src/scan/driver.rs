@@ -117,9 +117,13 @@ impl OutputControl {
 
     #[inline]
     pub(crate) fn has_row_limit(&self) -> bool {
+        self.initial_limit().is_some()
+    }
+
+    fn initial_limit(&self) -> Option<u64> {
         match self {
-            Self::RowOrdered { buffer, .. } => buffer.row_limit().initial_limit().is_some(),
-            Self::Unordered { limit, remaining } => limit.is_some() || remaining.is_some(),
+            Self::RowOrdered { buffer, .. } => buffer.row_limit().initial_limit(),
+            Self::Unordered { limit, .. } => limit.as_ref()?.initial_limit(),
         }
     }
 

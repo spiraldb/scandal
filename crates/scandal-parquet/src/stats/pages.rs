@@ -296,6 +296,10 @@ impl SecondaryIndex for ParquetZoneSource {
 }
 
 impl ZoneSource for ParquetZoneSource {
+    fn known_zone_bounds(&self) -> Option<ZoneBounds> {
+        Some(self.zone_bounds())
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
         let rows = self.rows();
         ZoneBounds::Fixed {

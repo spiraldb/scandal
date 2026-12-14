@@ -90,6 +90,10 @@ fn read_boundary(
     let mut worker = scan.worker();
     let result = loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(batch) => break batch,
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => vortex_bail!("row ID elements unexpectedly blocked"),

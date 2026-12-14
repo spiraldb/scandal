@@ -437,6 +437,10 @@ async fn read_with_scandal_vortex(
     let mut rows = Vec::new();
     loop {
         match w.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                w.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => rows.extend(decode_compact_rows(&arr, &mut ctx)?),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {

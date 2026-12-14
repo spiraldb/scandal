@@ -129,7 +129,7 @@ impl AggregateInputs {
     pub(in crate::scan) fn offer(
         &mut self,
         slot: usize,
-        coverage: &ZoneAggregateCoverage<'_>,
+        coverage: &ZoneAggregateCoverage,
         column: Vec<Option<Scalar>>,
         merge_strategy: PartialMergeStrategy,
     ) {

@@ -1,0 +1,323 @@
+//! Inspect one source at a time. Only completed proofs leave their binding.
+//! A cold source remains a candidate until the worker prices the residual.
+
+use rustc_hash::FxHashSet;
+
+use super::subtree::{BeforeIo, SubtreeAcquisition};
+use super::*;
+use crate::compile::evidence::CompiledProof;
+use crate::scan::planner::ProofStrength;
+use crate::scan::planner::fields::FieldDemand;
+use crate::scan::planner::metadata_aggregates::FieldAggregates;
+
+pub(super) struct FieldJob {
+    idx: usize,
+    generation: Option<u64>,
+    proof: Arc<CompiledProof>,
+    satisfies: bool,
+    strength: ProofStrength,
+}
+
+pub(in crate::scan::worker) struct ColumnEvidence {
+    idx: usize,
+    generation: Option<u64>,
+    bounds: ZoneBounds,
+    progress: PruningEvidence,
+}
+
+impl FieldJob {
+    pub(super) fn collect(
+        jobs: &mut Vec<Self>,
+        idx: usize,
+        generation: Option<u64>,
+        binding: EvidenceBinding,
+    ) {
+        for (satisfies, proof) in [(false, binding.falsify), (true, binding.satisfy)] {
+            if let Some(proof) = proof {
+                jobs.push(Self {
+                    idx,
+                    generation,
+                    proof,
+                    satisfies,
+                    strength: binding.strength,
+                });
+            }
+        }
+    }
+
+    pub(super) fn evaluate(
+        plan: &Plan,
+        jobs: Vec<Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Vec<ColumnEvidence>> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A field source can decode a whole statistics table. Resolve it
+        // here and share hits and misses only within this plan snapshot.
+        let mut fields = plan.field_proofs();
+        let mut answers = Vec::new();
+        for job in jobs {
+            let Some(result) = fields.evaluate(&job.proof, ctx)? else {
+                continue;
+            };
+            let mut progress = PruningEvidence::new(result.bounds.len());
+            if job.satisfies {
+                progress.satisfy(job.idx, result.mask, job.strength);
+            } else {
+                progress.falsify(&result.mask, job.strength);
+            }
+            let exhausted = progress.exhausted();
+            answers.push(ColumnEvidence {
+                idx: job.idx,
+                generation: job.generation,
+                bounds: result.bounds,
+                progress,
+            });
+            if exhausted {
+                break;
+            }
+        }
+        Ok(answers)
+    }
+}
+
+impl EvidenceBinding {
+    pub(super) async fn consume_resident(
+        &mut self,
+        idx: usize,
+        batch: &mut ProofBatch<'_>,
+        progress: &mut PruningEvidence,
+        io: &mut IoCx<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        if let Some(proof) = &self.falsify
+            && let Some(mask) = batch.eval_resident(proof, io, ctx).await?
+        {
+            progress.falsify(&mask, self.strength);
+            self.falsify = None;
+        }
+        if !progress.exhausted()
+            && let Some(proof) = &self.satisfy
+            && let Some(mask) = batch.eval_resident(proof, io, ctx).await?
+        {
+            progress.satisfy(idx, mask, self.strength);
+            self.satisfy = None;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(in crate::scan::worker) struct FieldWave {
+    pub(super) fields: Vec<FieldJob>,
+    pub(super) pending: Vec<PathCandidate>,
+    pub(super) paths: Vec<DeferredPath>,
+}
+
+impl FieldWave {
+    pub(in crate::scan::worker) fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.pending.is_empty() && self.paths.is_empty()
+    }
+}
+
+pub(in crate::scan::worker) struct FilterWave {
+    execution: MorselExecution,
+    order: Vec<usize>,
+    step: usize,
+    active_rows: RowSet,
+    buffers: ReadBuffers,
+    paths: Vec<DeferredPath>,
+}
+
+pub(in crate::scan::worker) enum Resident {
+    Zones(SubtreeAcquisition),
+    Aggregates(
+        MorselExecution,
+        ReadBuffers,
+        FieldDemand,
+        Option<FieldAggregates>,
+    ),
+    Fields(FilterWave, Vec<ColumnEvidence>),
+    BeforeIo(BeforeIo, Vec<ColumnEvidence>),
+}
+
+impl ScanWorker {
+    pub(super) fn apply_resident_columns(
+        &mut self,
+        columns: Vec<ColumnEvidence>,
+        active: &mut RowSet,
+        satisfaction: &mut SatisfactionBySlot,
+    ) {
+        for column in columns {
+            if !self.apply_column_evidence(
+                column.idx,
+                column.generation,
+                Some(&column.bounds),
+                column.progress,
+                active,
+                satisfaction,
+            ) {
+                break;
+            }
+        }
+    }
+
+    pub(in crate::scan::worker) fn poll_resident(
+        &mut self,
+        bytes: usize,
+        run: impl for<'a, 's> FnOnce(&'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Resident>>
+        + Send
+        + 'static,
+    ) -> VortexResult<()> {
+        let scope = Arc::clone(&self.registration.io_scope);
+        let task = NodeTask::for_worker(Arc::new(()), (), scope, move |_, _, io| run(io));
+        self.poll_pending_evidence_slot(PendingEvidence::Resident(task), bytes)?;
+        Ok(())
+    }
+
+    pub(in crate::scan::worker) fn start_field_wave(
+        &mut self,
+        wave: FieldWave,
+        execution: MorselExecution,
+        order: Vec<usize>,
+        step: usize,
+        active_rows: RowSet,
+        buffers: ReadBuffers,
+    ) -> VortexResult<()> {
+        let filter = FilterWave {
+            execution,
+            order,
+            step,
+            active_rows,
+            buffers,
+            paths: wave.paths,
+        };
+        let needs_binding = !wave.fields.is_empty() || !wave.pending.is_empty();
+        if !needs_binding
+            && !filter
+                .paths
+                .iter()
+                .any(|p| p.zones == Some(EvidenceCost::InMemory))
+        {
+            return self.finish_field_wave(filter);
+        }
+        let session = self.registration.request.session().clone();
+        let program = Arc::clone(self.planner.request.program());
+        self.poll_resident(filter.buffers.total_bytes(), move |io| {
+            Box::pin(async move {
+                // A simple path can decode a page index just like a cross-field
+                // proof. Resolve both in one CPU turn, in predicate order.
+                let (mut filter, mut answers) = if needs_binding {
+                    io.compute(move |ctx| {
+                        let mut filter = filter;
+                        let answers =
+                            FieldJob::evaluate(&filter.execution.morsel.plan, wave.fields, ctx)?;
+                        if !wave.pending.is_empty()
+                            && !answers.last().is_some_and(|a| a.progress.exhausted())
+                        {
+                            let answered: FxHashSet<_> = answers.iter().map(|a| a.idx).collect();
+                            for candidate in wave.pending {
+                                if !answered.contains(&candidate.idx)
+                                    && let Some(path) =
+                                        candidate.resolve(&program, &filter.execution)?
+                                {
+                                    filter.paths.push(path);
+                                }
+                            }
+                        }
+                        Ok((filter, answers))
+                    })
+                    .await?
+                } else {
+                    (filter, Vec::new())
+                };
+                let mut ctx = ExecutionCtx::new(session);
+                for path in &mut filter.paths {
+                    if answers.last().is_some_and(|a| a.progress.exhausted()) {
+                        break;
+                    }
+                    if path.zones == Some(EvidenceCost::InMemory)
+                        && let Some((source, bounds)) = &path.sources.zones
+                    {
+                        let mut progress = PruningEvidence::new(bounds.len());
+                        let mut batch = ProofBatch::new(
+                            source.as_ref(),
+                            bounds,
+                            path.binding.falsify.is_some() && path.binding.satisfy.is_some(),
+                        );
+                        path.binding
+                            .consume_resident(path.c_idx, &mut batch, &mut progress, io, &mut ctx)
+                            .await?;
+                        answers.push(ColumnEvidence {
+                            idx: path.c_idx,
+                            generation: path.generation,
+                            bounds: bounds.clone(),
+                            progress,
+                        });
+                    }
+                }
+                Ok(Resident::Fields(filter, answers))
+            })
+        })
+    }
+
+    pub(in crate::scan::worker) fn resume_resident(
+        &mut self,
+        result: Resident,
+    ) -> VortexResult<()> {
+        match result {
+            Resident::Aggregates(execution, buffers, demand, fields) => {
+                self.finish_field_aggregates(execution, buffers, demand, fields)
+            }
+            Resident::Zones(acquisition) => self.check_before_lookup(acquisition),
+            Resident::BeforeIo(next, answers) => self.finish_before_io(next, answers),
+            Resident::Fields(mut filter, answers) => {
+                self.apply_resident_columns(
+                    answers,
+                    &mut filter.active_rows,
+                    &mut filter.execution.satisfaction_by_slot,
+                );
+                if filter.active_rows.is_empty() {
+                    self.prune_morsel(filter.execution);
+                    return Ok(());
+                }
+                if self.revalidate_satisfaction(&mut filter.execution.satisfaction_by_slot) {
+                    filter.execution.morsel.live_rows = filter.active_rows;
+                    return self
+                        .rerun_invalidated_dynamic_filter(filter.execution, &filter.buffers);
+                }
+                self.finish_field_wave(filter)
+            }
+        }
+    }
+
+    fn finish_field_wave(&mut self, wave: FilterWave) -> VortexResult<()> {
+        let FilterWave {
+            mut execution,
+            order,
+            step,
+            active_rows,
+            buffers,
+            paths,
+        } = wave;
+        if let Some((tasks, bytes)) = self.spawn_path_evidence(paths, &mut execution, &active_rows)
+        {
+            let bytes = bytes.saturating_add(buffers.total_bytes());
+            self.poll_pending_evidence_slot(
+                PendingEvidence::Fields {
+                    execution,
+                    order,
+                    step,
+                    active_rows,
+                    carried_bufs: buffers,
+                    tasks,
+                },
+                bytes,
+            )?;
+            Ok(())
+        } else {
+            self.advance_filter_step(execution, order, step, active_rows, &buffers)
+        }
+    }
+}

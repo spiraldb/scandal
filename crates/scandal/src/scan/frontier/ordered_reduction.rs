@@ -89,12 +89,6 @@ impl WorkerReductionPhase {
         Ok(())
     }
 
-    pub(in crate::scan) fn contributed(&mut self) {
-        if let Self::Independent { contributed, .. } = self {
-            *contributed = true;
-        }
-    }
-
     pub(in crate::scan) fn finish(&mut self, frontier: &Frontier) {
         match *self {
             Self::Independent { contributed } => *self = Self::Finished { contributed },

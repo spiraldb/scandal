@@ -98,7 +98,7 @@ mod tests {
             .expect("push_input");
         probe.finish_input();
 
-        let RandomProbeProgress::Batch(res) = probe.step().expect("step") else {
+        let RandomProbeProgress::Batch(res) = probe.step_inline().expect("step") else {
             panic!("expected Batch");
         };
         assert_eq!(res.wave_len, 5);
@@ -113,7 +113,7 @@ mod tests {
         let prim = res.batch.execute::<PrimitiveArray>(&mut ctx).expect("prim");
         assert_eq!(prim.as_slice::<i64>(), &[500, 200, 500, 100]);
         assert!(matches!(
-            probe.step().expect("done"),
+            probe.step_inline().expect("done"),
             RandomProbeProgress::Done
         ));
     }
@@ -233,7 +233,8 @@ mod tests {
             .expect("push wave");
         probe.finish_input();
 
-        let RandomProbeProgress::Blocked(waiter) = probe.step().expect("start delete read") else {
+        let RandomProbeProgress::Blocked(waiter) = probe.step_inline().expect("start delete read")
+        else {
             panic!("expected pending delete read");
         };
         let mut reads = Vec::new();
@@ -247,7 +248,7 @@ mod tests {
         assert!(host.0.load(Ordering::Acquire));
         assert!(waiter.has_advanced());
 
-        let RandomProbeProgress::Batch(batch) = probe.step().expect("resume probe") else {
+        let RandomProbeProgress::Batch(batch) = probe.step_inline().expect("resume probe") else {
             panic!("expected batch");
         };
         assert_eq!(batch.request_indices, [0, 2, 4]);
@@ -328,14 +329,14 @@ mod tests {
             .push_input(RandomProbeWave::from_row_ids(vec![RowAddress::global(3)]))
             .expect("push point");
         assert!(matches!(
-            probe.step().expect("point"),
+            probe.step_inline().expect("point"),
             RandomProbeProgress::Batch(_)
         ));
         probe
             .push_input(RandomProbeWave::from_scalar_keys([30_i64, 10_i64]))
             .expect("push");
         probe.finish_input();
-        let RandomProbeProgress::Batch(batch) = probe.step().expect("step") else {
+        let RandomProbeProgress::Batch(batch) = probe.step_inline().expect("step") else {
             panic!("expected Batch");
         };
         assert_eq!(batch.request_indices, vec![0, 1]);
@@ -378,7 +379,7 @@ mod tests {
             .expect("push_input");
         probe.finish_input();
 
-        let RandomProbeProgress::Batch(res) = probe.step().expect("step") else {
+        let RandomProbeProgress::Batch(res) = probe.step_inline().expect("step") else {
             panic!("expected Batch");
         };
         assert_eq!(init_calls.load(Ordering::SeqCst), 0);
@@ -436,7 +437,7 @@ mod tests {
             .expect("push key wave");
         key_probe.finish_input();
 
-        let RandomProbeProgress::Batch(kres) = key_probe.step().expect("key step") else {
+        let RandomProbeProgress::Batch(kres) = key_probe.step_inline().expect("key step") else {
             panic!("expected key Batch");
         };
         assert_eq!(mixed_init_calls.load(Ordering::SeqCst), 0);

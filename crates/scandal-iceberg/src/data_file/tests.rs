@@ -155,6 +155,10 @@ impl Store {
         let mut columns = std::array::from_fn(|_| Vec::new());
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(batch) => {
                     let batch = batch.execute::<StructArray>(&mut ctx)?;
                     for (index, values) in columns.iter_mut().enumerate() {
@@ -522,6 +526,7 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
             dtype.clone(),
             Arc::clone(&format),
         );
+        let cached = Arc::clone(&file.deletion_vector);
         let mut request = ScanRequest::new(
             None,
             scandal::plan::Emit::scalar_aggregate(vec![AggRequest::row_count()]),
@@ -545,12 +550,25 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
             ScanOrder::Unordered,
         )?;
         let mut worker = scan.worker();
+        let mut accepted_after_read = false;
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    let result = work.execute()?;
+                    if lazy && store.gets(dv_obj) != 0 && !accepted_after_read {
+                        // Executing the parse cannot publish into a cache shared by other scans.
+                        assert!(cached.get().is_none());
+                        accepted_after_read = true;
+                    }
+                    worker.complete(result)?;
+                }
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => store.pump(),
                 ScanWorkerProgress::Batch(_) => vortex_bail!("unexpected batch in aggregate scan"),
             }
+        }
+        if lazy && !external {
+            assert!(accepted_after_read && cached.get().is_some());
         }
         let count = worker.take_accumulators()?.finish()?;
         assert_eq!(
@@ -858,6 +876,10 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
     let mut rows = 0;
     loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(batch) => rows += batch.len(),
             ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => store.pump(),
             ScanWorkerProgress::Done => break,

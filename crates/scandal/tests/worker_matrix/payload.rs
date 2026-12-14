@@ -10,7 +10,7 @@ use scandal::io::{
 };
 use scandal::kernel::LateMaterializationMode::{self, AlwaysFuseSingleRtt, AlwaysLate};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerStep};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     DecodeCx, FieldMask, FieldMaskOps, FieldSource, LeafNode, Plan, ReadBuffers, RowSet, col, gt,
     lit,
@@ -155,7 +155,7 @@ fn trial(
         _ => None,
     };
     let batches = host.drive_tasks(std::iter::once(async move {
-        let WorkerStep::Blocked(waiter) = worker.poll().expect("request key") else {
+        let ScanWorkerProgress::Blocked(waiter) = worker.step().expect("request key") else {
             panic!("expected key read");
         };
         let mut reads = Vec::new();
@@ -191,13 +191,14 @@ fn trial(
         let mut batches = Vec::new();
         let mut demanded = false;
         loop {
-            match worker.poll() {
-                Ok(WorkerStep::Batch(batch)) => batches.push(batch),
-                Ok(WorkerStep::Compute(work)) => {
+            match worker.step() {
+                Ok(ScanWorkerProgress::Yield) => continue,
+                Ok(ScanWorkerProgress::Batch(batch)) => batches.push(batch),
+                Ok(ScanWorkerProgress::Compute(work)) => {
                     let result = work.execute().expect("decode");
-                    batches.extend(worker.complete(result).expect("publish"));
+                    worker.complete(result).expect("publish");
                 }
-                Ok(WorkerStep::Blocked(waiter)) => {
+                Ok(ScanWorkerProgress::Blocked(waiter)) => {
                     assert!(key > 0 && !demanded, "unnecessary payload dependency");
                     assert_eq!(key_decodes.load(Ordering::Relaxed), 1);
                     demanded = true;
@@ -221,7 +222,7 @@ fn trial(
                     );
                     waiter.wait().await;
                 }
-                Ok(WorkerStep::Done) => {
+                Ok(ScanWorkerProgress::Done) => {
                     assert!(failure.is_none(), "demand failure was lost");
                     break;
                 }

@@ -21,6 +21,7 @@ mod tests {
     mod composite;
     mod nullable;
     mod partitions;
+    mod publication;
     mod staged;
 
     use std::sync::Arc;
@@ -173,6 +174,10 @@ mod tests {
         let mut batches = Vec::new();
         loop {
             match probe.step()? {
+                SortedProbeProgress::Compute(work) => {
+                    driver.drive_sync(scheduler, 64);
+                    probe.complete(work.execute()?)?;
+                }
                 SortedProbeProgress::Batch(b) => batches.push(b),
                 SortedProbeProgress::Yield => {}
                 SortedProbeProgress::Blocked(_) => {
@@ -212,17 +217,20 @@ mod tests {
         )
         .with_max_wave_keys(1);
         probe.push_input(&[1_i64, 2, 3])?;
-        let SortedProbeProgress::Blocked(waiter) = probe.step()? else {
+        let SortedProbeProgress::Blocked(waiter) = probe.step_inline()? else {
             panic!("first key wave needs its page");
         };
         assert_eq!(driver.drive_sync(&scheduler, 1), 1);
         assert!(waiter.has_advanced());
         // One miss is complete. The next key is runnable without another wake.
-        assert!(matches!(probe.step()?, SortedProbeProgress::Yield));
+        assert!(matches!(probe.step_inline()?, SortedProbeProgress::Yield));
         assert_eq!(probe.stats().key_runs_probed, 1);
         assert_eq!(probe.stats().rows_matched, 0);
         // No yield before an input boundary. The terminal key is still held.
-        assert!(matches!(probe.step()?, SortedProbeProgress::NeedInput));
+        assert!(matches!(
+            probe.step_inline()?,
+            SortedProbeProgress::NeedInput
+        ));
         assert_eq!(probe.stats().key_runs_probed, 2);
         probe.push_input(&[3])?;
         probe.finish_input();
@@ -244,7 +252,7 @@ mod tests {
         let mut sorted_probe: SortedProbe<i64> = SortedProbe::new(plan);
 
         assert!(matches!(
-            sorted_probe.step().expect("step"),
+            sorted_probe.step_inline().expect("step"),
             SortedProbeProgress::NeedInput
         ));
         assert_eq!(sorted_probe.cursor().seek_row_hint, 0);
@@ -252,7 +260,7 @@ mod tests {
         sorted_probe.push_input(&[20, 30]).expect("push");
         sorted_probe.finish_input();
 
-        match sorted_probe.step().expect("step") {
+        match sorted_probe.step_inline().expect("step") {
             SortedProbeProgress::Batch(arr) => {
                 let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
                 let prim = arr.execute::<PrimitiveArray>(&mut ctx).expect("prim");
@@ -261,7 +269,7 @@ mod tests {
             other => panic!("expected Batch, got {other:?}"),
         }
         assert!(matches!(
-            sorted_probe.step().expect("step"),
+            sorted_probe.step_inline().expect("step"),
             SortedProbeProgress::Done
         ));
     }

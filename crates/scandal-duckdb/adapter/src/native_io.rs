@@ -438,6 +438,7 @@ impl DuckDbIo {
         wait_state.withdraw();
         loop {
             match worker.drive(exec_ctx, &mut InlineExecutor) {
+                Ok(ScanWorkerProgress::Compute(_)) => unreachable!("drive executes inline"),
                 Ok(ScanWorkerProgress::Batch(array)) => return Polled::Ready(Some(Ok(array))),
                 Ok(ScanWorkerProgress::Done) => return Polled::Ready(None),
                 Err(err) => return Polled::Ready(Some(Err(err))),

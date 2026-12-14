@@ -38,7 +38,7 @@ fn cancellation_is_local_even_on_a_single_shared_transfer() -> VortexResult<()> 
             let mut workers = scans.each_ref().map(|scan| scan.worker());
             let mut waits = Vec::new();
             for worker in &mut workers {
-                let ScanWorkerProgress::Blocked(wait) = worker.step()? else {
+                let ScanWorkerProgress::Blocked(wait) = worker.step_inline()? else {
                     panic!("input must block")
                 };
                 let bell = Arc::new(Notice::default());
@@ -60,7 +60,10 @@ fn cancellation_is_local_even_on_a_single_shared_transfer() -> VortexResult<()> 
             let pending = after_issue.then(issue);
             scans[victim].cancel();
             assert!(runnable(victim));
-            assert!(matches!(workers[victim].step()?, ScanWorkerProgress::Done));
+            assert!(matches!(
+                workers[victim].step_inline()?,
+                ScanWorkerProgress::Done
+            ));
             assert_eq!(
                 ceiling.0.load(Ordering::SeqCst),
                 if after_issue { 4 } else { 0 }
@@ -78,13 +81,13 @@ fn cancellation_is_local_even_on_a_single_shared_transfer() -> VortexResult<()> 
             assert!(runnable(1 - victim));
             drop(waits);
             let peer = &mut workers[1 - victim];
-            let ScanWorkerProgress::Batch(batch) = peer.step()? else {
+            let ScanWorkerProgress::Batch(batch) = peer.step_inline()? else {
                 panic!("missing survivor")
             };
             let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
             let alias = batch.execute::<PrimitiveArray>(&mut ctx)?;
             assert_eq!(alias.as_slice::<u8>(), &values);
-            assert!(matches!(peer.step()?, ScanWorkerProgress::Done));
+            assert!(matches!(peer.step_inline()?, ScanWorkerProgress::Done));
             drop(workers);
             assert!(scans[1 - victim].is_drained()?);
             assert!(scans[victim].is_drained().is_err());

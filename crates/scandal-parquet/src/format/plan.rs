@@ -13,11 +13,27 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use super::PageRefinement;
+use super::page_indexes::PageIndexed;
 use super::{ParquetFile, dict_pushdown_cols};
 use crate::{ParquetBloomStore, ParquetPlanBuilder, ParquetStatsExtractor};
 
 /// Rows per page-index zone assumed when a planning prunes pages rather than whole row groups.
 const ROWS_PER_PRUNED_ZONE: u64 = 65_536;
+
+/// Footer decisions retained across a batched page-index read.
+struct GroupPlan {
+    builder: ParquetPlanBuilder,
+    groups: Vec<usize>,
+    complete: bool,
+    static_zones_pruned: u64,
+    dynamic_zones_pruned: u64,
+    dynamic_page_rows: Option<u64>,
+}
+
+enum GroupPlanning {
+    Ready(ExpandedFile),
+    ReadPages(Box<(GroupPlan, PageRefinement)>),
+}
 
 impl ParquetFile {
     /// Plans this query's scan of the file, registering it on `io`'s scheduler.
@@ -38,16 +54,30 @@ impl ParquetFile {
         io: &mut IoCx<'_>,
         identity: Option<ObjectIdentity>,
     ) -> VortexResult<ExpandedFile> {
-        let builder = self
-            .builder(object, request)
-            .with_object_identity_opt(identity.or_else(|| io.scheduler().object_identity(object)));
-        let (file_plan, zones) = self.plan_groups(builder, object, request, io).await?;
-        // Row groups are lowered in file order. Page pruning can still reduce
-        // the extent, which with_file_zones checks after lowering.
-        Ok(match zones {
-            Some(file) => file_plan.with_file_zones(request, || Arc::new(file)),
-            None => file_plan,
-        })
+        let identity = identity.or_else(|| io.scheduler().object_identity(object));
+        let file = self.clone();
+        let snapshot = request.clone();
+        let planning = io
+            .compute(move |_| {
+                let builder = file
+                    .builder(object, &snapshot)
+                    .with_object_identity_opt(identity);
+                file.plan_groups(builder, &snapshot)
+            })
+            .await?;
+        match planning {
+            GroupPlanning::Ready(file) => Ok(file),
+            GroupPlanning::ReadPages(pending) => {
+                let (plan, pages) = *pending;
+                let indexed = pages
+                    .read(object, &self.metadata, &self.schema_map, &plan.groups, io)
+                    .await?;
+                let file = self.clone();
+                let snapshot = request.clone();
+                io.compute(move |_| file.lower_groups(plan, &snapshot, indexed))
+                    .await
+            }
+        }
     }
 
     fn builder(&self, object: ObjectId, request: &ExpansionRequest) -> ParquetPlanBuilder {
@@ -136,37 +166,12 @@ impl ParquetFile {
         leaves
     }
 
-    /// Unless an independent probe can avoid the read, let the existing
-    /// batched page-index request cover all surviving groups.
-    fn deferred_pages(
-        &self,
-        builder: &ParquetPlanBuilder,
-        request: &ExpansionRequest,
-        groups: &[usize],
-    ) -> Option<PageRefinement> {
-        if request.requires_field_sources()
-            || request.is_scalar_aggregate()
-            || builder.membership_leaves.is_empty()
-        {
-            return None;
-        }
-        let pages = self.page_refinement(request, groups.len())?;
-        groups
-            .iter()
-            .any(|&id| {
-                builder.has_membership(&self.metadata, id) && pages.has_entries(&self.metadata, id)
-            })
-            .then_some(pages)
-    }
-
-    /// Apply cheap footer proofs before requesting any page metadata.
-    async fn plan_groups(
+    /// Apply footer proofs and lower immediately unless page reads are needed.
+    fn plan_groups(
         &self,
         builder: ParquetPlanBuilder,
-        object: ObjectId,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<(ExpandedFile, Option<Self>)> {
+    ) -> VortexResult<GroupPlanning> {
         let prune = request.allows_open_pruning();
         let has_open_dyn = prune && request.has_open_dynamic_conjuncts();
         let metadata = &self.metadata;
@@ -181,7 +186,7 @@ impl ParquetFile {
         } else {
             (0..metadata.num_row_groups()).collect()
         };
-        let (static_zones_pruned, mut dynamic_zones_pruned) = if has_open_dyn {
+        let (static_zones_pruned, dynamic_zones_pruned) = if has_open_dyn {
             let static_rgs = ParquetStatsExtractor::prune_row_groups(
                 metadata,
                 &self.schema_map,
@@ -210,48 +215,51 @@ impl ParquetFile {
         let complete =
             (!prune || prefer_zone_aggregation || predicates.is_empty() || open_rgs.len() == 1)
                 && open_rgs.iter().copied().eq(0..metadata.num_row_groups());
-        let surviving_rows: u64 = open_rgs
-            .iter()
-            .map(|&rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
-            .sum();
-        let mut zones = None;
-        let plan = if footer_only {
-            let mut schema = self.schema_map.clone();
-            let footer = if metadata.page_index().is_some() {
-                // Preserve sharing of the row group and column descriptors.
-                let footer = Arc::new(
-                    metadata
-                        .as_ref()
-                        .clone()
-                        .into_builder()
-                        .set_page_index(None)
-                        .build(),
-                );
-                schema.refresh_metadata(&footer)?;
-                footer
-            } else {
-                Arc::clone(metadata)
-            };
-            builder
-                .with_surviving_row_groups(open_rgs)
-                .build_with_schema_map(footer, schema)?
-        } else if let Some(pages) = self.deferred_pages(&builder, request, &open_rgs) {
-            builder
-                .with_surviving_row_groups(open_rgs)
-                .with_page_refinement(pages)
-                .build_with_schema_map(Arc::clone(metadata), self.schema_map.clone())?
-        } else {
-            let indexed = self.page_indexed(object, request, &open_rgs, io).await?;
-            let plan = builder
-                .with_surviving_row_groups(open_rgs)
-                .build_with_schema_map(Arc::clone(&indexed.metadata), indexed.schema_map.clone())?;
-            if complete {
-                zones = self.with_planned_zones(indexed);
-            }
-            plan
+        let dynamic_page_rows =
+            (has_open_dyn && request.static_conjuncts().is_empty()).then(|| {
+                open_rgs
+                    .iter()
+                    .map(|&rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
+                    .sum()
+            });
+        let mut plan = GroupPlan {
+            builder,
+            groups: open_rgs,
+            complete,
+            static_zones_pruned,
+            dynamic_zones_pruned,
+            dynamic_page_rows,
         };
-        if has_open_dyn
-            && request.static_conjuncts().is_empty()
+        if !footer_only && let Some(pages) = self.page_refinement(request, plan.groups.len()) {
+            // Defer only when an independent membership probe can avoid the read.
+            let defer = !request.requires_field_sources()
+                && !request.is_scalar_aggregate()
+                && !plan.builder.membership_leaves.is_empty()
+                && plan.groups.iter().any(|&id| {
+                    plan.builder.has_membership(metadata, id) && pages.has_entries(metadata, id)
+                });
+            if !defer {
+                return Ok(GroupPlanning::ReadPages(Box::new((plan, pages))));
+            }
+            plan.builder = plan.builder.with_page_refinement(pages);
+        }
+        let indexed = self.resident_pages(footer_only)?;
+        self.lower_groups(plan, request, indexed)
+            .map(GroupPlanning::Ready)
+    }
+
+    fn lower_groups(
+        &self,
+        group_plan: GroupPlan,
+        request: &ExpansionRequest,
+        indexed: PageIndexed,
+    ) -> VortexResult<ExpandedFile> {
+        let plan = group_plan
+            .builder
+            .with_surviving_row_groups(group_plan.groups)
+            .build_with_schema_map(Arc::clone(&indexed.metadata), indexed.schema_map.clone())?;
+        let mut dynamic_zones_pruned = group_plan.dynamic_zones_pruned;
+        if let Some(surviving_rows) = group_plan.dynamic_page_rows
             && let Some(planned_rows) = plan.row_domain().exact_rows()
             && surviving_rows > planned_rows
         {
@@ -259,28 +267,22 @@ impl ParquetFile {
             dynamic_zones_pruned = dynamic_zones_pruned
                 .saturating_add((page_pruned_rows / ROWS_PER_PRUNED_ZONE).max(1));
         }
-        let zones = if complete {
-            self.file_zones(request, zones)
-        } else {
-            None
+        let file = ExpandedFile {
+            plan,
+            static_zones_pruned: group_plan.static_zones_pruned,
+            dynamic_zones_pruned,
         };
-        Ok((
-            ExpandedFile {
-                plan,
-                static_zones_pruned,
-                dynamic_zones_pruned,
-            },
-            zones,
-        ))
-    }
-
-    /// Prefer newly read page indexes, falling back to the resident ones
-    /// only for a plan of every row group in file order.
-    fn file_zones(&self, request: &ExpansionRequest, planned: Option<Self>) -> Option<Self> {
-        if request.requirements().finest_zones.is_empty() {
-            return None;
-        }
-        Some(planned.unwrap_or_else(|| self.clone()))
+        // Page pruning can still reduce the extent, which with_file_zones checks.
+        Ok(if group_plan.complete {
+            file.with_file_zones(request, || {
+                Arc::new(
+                    self.with_planned_zones(indexed)
+                        .unwrap_or_else(|| self.clone()),
+                )
+            })
+        } else {
+            file
+        })
     }
 
     /// Zones in the row groups `row_groups` leaves out.

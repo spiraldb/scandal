@@ -345,6 +345,10 @@ fn drive_scan_with_mem_io(scan: &Scan, nworkers: usize) -> VortexResult<(Vec<Arr
         let mut all_done = true;
         for w in &mut workers {
             match w.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    w.complete(work.execute()?)?;
+                    all_done = false;
+                }
                 ScanWorkerProgress::Batch(arr) => {
                     all_done = false;
                     if !arr.is_empty() {
@@ -561,7 +565,7 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     )?;
     let mut w = scan_cnt.worker();
     for _ in 0..64 {
-        if matches!(w.step()?, ScanWorkerProgress::Done) {
+        if matches!(w.step_inline()?, ScanWorkerProgress::Done) {
             break;
         }
     }

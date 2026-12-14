@@ -242,9 +242,14 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
         let progress = worker.step()?;
         scheduler.take_reads(32, &mut reads);
         assert!(reads.is_empty(), "footer aggregate issued a read");
-        if matches!(progress, ScanWorkerProgress::Done) {
-            assert_eq!(worker.finish_aggregates()?, [nullable(9_i64)]);
-            return Ok(());
+        match progress {
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            ScanWorkerProgress::Done => {
+                assert_eq!(worker.finish_aggregates()?, [nullable(9_i64)]);
+                return Ok(());
+            }
+            ScanWorkerProgress::Yield => {}
+            _ => vortex_bail!("footer aggregate unexpectedly blocked or emitted rows"),
         }
     }
     vortex_bail!("footer aggregate did not complete")

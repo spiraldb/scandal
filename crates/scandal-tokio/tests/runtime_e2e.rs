@@ -27,7 +27,7 @@
 mod runtime_suite {
     mod kv_lifetime;
     use scandal::operator::scan::ScanRequest;
-    use scandal::operator::scan::{ScanWorkerProgress, WorkerExecutor, WorkerStep};
+    use scandal::operator::scan::{ScanWorkerProgress, WorkerExecutor};
     use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
     use std::num::NonZeroUsize;
     use std::pin::Pin;
@@ -406,7 +406,8 @@ mod runtime_suite {
             {
                 return Ok(std::mem::take(&mut vals));
             }
-            match worker.step() {
+            match worker.step_inline() {
+                Ok(ScanWorkerProgress::Compute(_)) => unreachable!("inline execution"),
                 Ok(ScanWorkerProgress::Batch(arr)) => {
                     extract_struct_i64(arr, &mut exec_ctx, &mut vals)?;
                     batches += 1;
@@ -935,7 +936,7 @@ mod runtime_suite {
         ack.complete(rt.io_router().execute_read_sync(read).unwrap());
         assert_eq!(retry.1.load(Ordering::SeqCst), 1);
         drop(reg);
-        let ScanWorkerProgress::Batch(a) = first.step()? else {
+        let ScanWorkerProgress::Batch(a) = first.step_inline()? else {
             panic!("missing first batch")
         };
         assert!(parked.has_advanced());
@@ -947,7 +948,7 @@ mod runtime_suite {
         // peer. It has a runnable sibling in the owner's stealable queue.
         assert_eq!(accountant.reserved_bytes(), CAP);
         assert_eq!(io.issue_reads(None, 1).len(), 0);
-        let ScanWorkerProgress::Batch(b) = peer.step()? else {
+        let ScanWorkerProgress::Batch(b) = peer.step_inline()? else {
             panic!("peer did not resume the second batch")
         };
         let mut ctx = scan.session().create_execution_ctx();
@@ -998,7 +999,7 @@ mod runtime_suite {
                 assert_eq!(read.read.len(), CAP / 2);
                 ack.complete(rt.io_router().execute_read_sync(read).unwrap());
             }
-            let ScanWorkerProgress::Batch(first) = owner.step()? else {
+            let ScanWorkerProgress::Batch(first) = owner.step_inline()? else {
                 panic!("missing first batch")
             };
             let mut ctx = scan.session().create_execution_ctx();
@@ -1042,7 +1043,7 @@ mod runtime_suite {
             assert_eq!(read.object, obj);
             assert_eq!(read.read, ByteRead::range(16384, 16384));
             ack.complete(rt.io_router().execute_read_sync(read).unwrap());
-            let ScanWorkerProgress::Batch(last) = owner.step()? else {
+            let ScanWorkerProgress::Batch(last) = owner.step_inline()? else {
                 panic!("lost continuation")
             };
             extract_struct_i64(last, &mut ctx, &mut out)?;
@@ -1098,7 +1099,7 @@ mod runtime_suite {
                         assert!(wait.has_advanced(), "notified owner left peer asleep");
                     }
                     let consumer = if resume_owner { &mut owner } else { &mut peer };
-                    let ScanWorkerProgress::Batch(head) = consumer.step()? else {
+                    let ScanWorkerProgress::Batch(head) = consumer.step_inline()? else {
                         panic!("lost head")
                     };
                     let mut out = Vec::new();
@@ -1111,7 +1112,7 @@ mod runtime_suite {
                         .expect("peer must drive the next slot");
                     assert_eq!(read.read, ByteRead::range(CAP as u64, CAP as u32));
                     ack.complete(rt.io_router().execute_read_sync(read).unwrap());
-                    let ScanWorkerProgress::Batch(batch) = peer.step()? else {
+                    let ScanWorkerProgress::Batch(batch) = peer.step_inline()? else {
                         panic!("peer lost the second input")
                     };
                     extract_struct_i64(
@@ -1740,7 +1741,7 @@ mod runtime_suite {
             )?;
             let mut worker = scan.worker();
             let io = rt.scheduler();
-            assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+            assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
             let held_scope = io.scope();
             let alias = (mode >= 3).then(|| {
@@ -1749,7 +1750,7 @@ mod runtime_suite {
                 held_scope.submit_batch(&mut held_scope.session(), b, FetchPriority::Normal)
             });
             ack.complete(rt.io_router().execute_read_sync(read).unwrap());
-            let WorkerStep::Compute(work) = worker.poll()? else {
+            let ScanWorkerProgress::Compute(work) = worker.step()? else {
                 panic!("expected decode")
             };
             let peer = rt.register_memory_object(
@@ -1775,7 +1776,7 @@ mod runtime_suite {
                     }
                 }));
                 assert!(lost.is_err());
-                assert!(worker.poll().is_err());
+                assert!(worker.step().is_err());
                 drop(alias);
                 drop(wave);
                 assert_eq!(accountant.reserved_bytes(), 0);
@@ -1841,16 +1842,16 @@ mod runtime_suite {
             ack.complete(rt.io_router().execute_read_sync(read).unwrap());
             let mut ctx = scan.session().create_execution_ctx();
             match mode {
-                0 => assert!(matches!(worker.step()?, ScanWorkerProgress::Yield)),
+                0 => assert!(matches!(worker.step_inline()?, ScanWorkerProgress::Yield)),
                 1 => assert!(matches!(
                     worker.drive(&mut ctx, &mut OneCompute)?,
                     ScanWorkerProgress::Yield
                 )),
                 _ => {
-                    let WorkerStep::Compute(work) = worker.poll()? else {
+                    let ScanWorkerProgress::Compute(work) = worker.step()? else {
                         panic!("expected decode")
                     };
-                    assert!(worker.complete(work.execute_with(&mut ctx)?)?.is_none());
+                    worker.complete(work.execute_with(&mut ctx)?)?;
                 }
             }
             assert_eq!(accountant.reserved_bytes(), CAP);
@@ -1868,7 +1869,10 @@ mod runtime_suite {
                 !batch.is_ready(),
                 "runnable partial mistaken for a pinned export"
             );
-            assert!(matches!(worker.step()?, ScanWorkerProgress::Batch(_)));
+            assert!(matches!(
+                worker.step_inline()?,
+                ScanWorkerProgress::Batch(_)
+            ));
             assert!(wake.has_advanced());
             let (read, ack) = io
                 .issue_reads(None, 1)
@@ -1959,6 +1963,10 @@ mod runtime_suite {
                     }
                     waits[idx] = None;
                     match worker.step()? {
+                        ScanWorkerProgress::Compute(work) => {
+                            worker.complete(work.execute()?)?;
+                            continue;
+                        }
                         ScanWorkerProgress::Batch(array) => {
                             extract_struct_i64(array, &mut ctx, &mut out)?
                         }
@@ -2222,6 +2230,10 @@ mod runtime_suite {
         let mut out_vals = Vec::new();
         for _ in 1..=256_u64 {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(arr) => {
                     extract_struct_i64(arr, &mut exec_ctx, &mut out_vals)?
                 }

@@ -19,22 +19,28 @@ use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolv
 
 use super::apply_residual_filters_to_decoded;
 use super::decode::decode_plan_with_cols;
+use super::project::decode_morsel;
 use super::{
     CachedDictFilter, ComputeOutcome, ComputeOutput, ComputeSnapshot, ComputeTask, DecodedOutput,
     DictValuesKey, MorselExecution, MorselOperation, MorselTask, PlanPath, ReadGoal, ReadyCompute,
     apply_dict_codes_filter, cache_remaining_filter_cols, compute_live_slots, decode_column_plan,
-    decode_morsel, decode_plan_at_plan_path, eval_conjunct_mask, eval_dict_values_mask,
-    masks_for_plan, narrow_active_rows, resolve_ready_lists, resolve_ready_lists_at_plan_path,
+    decode_plan_at_plan_path, eval_conjunct_mask, eval_dict_values_mask, masks_for_plan,
+    narrow_active_rows, resolve_ready_lists, resolve_ready_lists_at_plan_path,
     should_use_full_span, subset_positional_mask,
 };
 
 impl ReadyCompute {
     /// Produce the local [`ComputeOutput`]. The issuer wraps it in
     /// a [`super::ComputeResult`] for [`crate::operator::scan::ScanWorker::complete`].
-    pub(super) fn execute(self) -> VortexResult<ComputeOutput> {
-        let session = match &self.task {
-            ComputeTask::Morsel(work) => &work.snapshot.bindings.session,
-            ComputeTask::AggregatePartial(work) => &work.bindings.session,
+    pub(in crate::scan) fn execute(self) -> VortexResult<ComputeOutput> {
+        let session = match self.task {
+            ComputeTask::Merge(work) => return work.execute(),
+            ComputeTask::Summary(ref work) => &work.bindings.session,
+            ComputeTask::Format(_, ref session) => session,
+            ComputeTask::Cache(ref work) => &work.bindings.session,
+            ComputeTask::Metadata(ref work) => &work.bindings.session,
+            ComputeTask::Morsel(ref work) => &work.snapshot.bindings.session,
+            ComputeTask::AggregatePartial(ref work) => &work.bindings.session,
         };
         let mut ctx = ExecutionCtx::new(session.clone());
         self.execute_with(&mut ctx)
@@ -51,6 +57,16 @@ impl ReadyCompute {
             mut buffers,
             operation,
         } = match self.task {
+            ComputeTask::Format(job, _) => {
+                return Ok(ComputeOutput {
+                    expansion_permit: None,
+                    outcome: Box::new(ComputeOutcome::Format(job.run(exec_ctx))),
+                });
+            }
+            ComputeTask::Cache(work) => return work.execute(exec_ctx),
+            ComputeTask::Metadata(work) => return work.execute(exec_ctx),
+            ComputeTask::Summary(work) => return work.execute(self.delivery_row_start),
+            ComputeTask::Merge(work) => return work.execute(),
             ComputeTask::Morsel(work) => *work,
             ComputeTask::AggregatePartial(work) => {
                 return work.execute(self.delivery_row_start, exec_ctx);
@@ -594,7 +610,7 @@ impl ReadyCompute {
                         Validity::NonNullable,
                     )?
                     .into_array();
-                    DecodedOutput::Project(st)
+                    snapshot.bindings.project_output(st, &execution)?
                 };
                 let delivery_row_range = execution.morsel.delivery_row_range();
                 let result_cache = execution.pending_result_cache.take();
@@ -605,6 +621,9 @@ impl ReadyCompute {
                     output: decoded,
                     result_cache,
                 }
+            }
+            MorselOperation::Reduce(reduction) => {
+                reduction.execute(execution, &snapshot, buffers, exec_ctx)?
             }
             MorselOperation::Decode => {
                 let decoded = decode_morsel(&mut execution, &snapshot, &buffers, exec_ctx)?;
@@ -788,10 +807,14 @@ impl ReadyCompute {
                         execution,
                         target,
                         next_offsets: *next_offsets,
-                        output: decoded,
+                        output: decoded
+                            .map(|array| snapshot.bindings.prepare_delivery(array))
+                            .transpose()?,
                     }
                 } else {
-                    let output = decoded.map_or(DecodedOutput::Empty, DecodedOutput::Project);
+                    let output = decoded.map_or(Ok(DecodedOutput::Empty), |array| {
+                        snapshot.bindings.project_output(array, &execution)
+                    })?;
                     let delivery_row_range = execution.morsel.delivery_row_range();
                     let result_cache = execution.pending_result_cache.take();
                     drop(buffers);

@@ -250,32 +250,56 @@ impl ScanWorker {
 // Local format work follows the continuation, unlike a stealable payload.
 // Visit every sibling because each may have stopped at a different read.
 impl WorkerTask {
-    pub(super) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
+    fn visit_nodes<T>(
+        &self,
+        mut visit: impl FnMut(&crate::plan::NodeResources) -> Option<T>,
+    ) -> Option<T> {
         match self {
             Self::PendingEvidence { pending, .. } => match pending {
-                PendingEvidence::Subtree { task, .. } => task.node.sponsor(wait),
-                PendingEvidence::Fields { tasks, .. } => {
-                    let mut active = false;
-                    for field in tasks {
-                        active |= field.task.node.sponsor(wait);
-                    }
-                    active
-                }
+                PendingEvidence::Resident(task) => visit(&task.resources),
+                PendingEvidence::Retained(task) => visit(&task.resources),
+                PendingEvidence::Subtree { task, .. } => visit(&task.node.resources),
+                PendingEvidence::Fields { tasks, .. } => tasks
+                    .iter()
+                    .find_map(|field| visit(&field.task.node.resources)),
             },
             Self::PendingNodeTask { pending, .. } => match pending {
-                PendingNodeTask::Delete { task, .. } => task.sponsor(wait),
-                PendingNodeTask::Lazy { task, .. } => task.sponsor(wait),
-                PendingNodeTask::NestedFilter { task, .. } => task.sponsor(wait),
-                PendingNodeTask::UnnestElemZones { task, .. } => task.sponsor(wait),
+                PendingNodeTask::Delete { task, .. } => visit(&task.resources),
+                PendingNodeTask::Lazy { task, .. } => visit(&task.resources),
+                PendingNodeTask::NestedFilter { task, .. } => visit(&task.resources),
+                PendingNodeTask::UnnestElemZones { task, .. } => visit(&task.resources),
                 PendingNodeTask::MorselNested { tasks, .. } => {
-                    let mut active = false;
-                    for (_, task) in tasks {
-                        active |= task.sponsor(wait);
-                    }
-                    active
+                    tasks.iter().find_map(|(_, task)| visit(&task.resources))
                 }
             },
-            Self::AwaitHead(_) | Self::PendingKv { .. } | Self::ReadyCompute { .. } => false,
+            Self::AwaitHead(_) | Self::PendingKv { .. } | Self::ReadyCompute { .. } => None,
         }
+    }
+
+    pub(super) fn take_format_job(&self) -> Option<crate::plan::FormatJob> {
+        self.visit_nodes(|node| node.compute.as_ref()?.take())
+    }
+
+    pub(super) fn has_runnable_node(&self) -> bool {
+        self.visit_nodes(|node| node.compute.as_ref()?.runnable().then_some(()))
+            .is_some()
+    }
+
+    pub(super) fn queued_format_jobs(&self) -> usize {
+        let mut count = 0;
+        self.visit_nodes::<()>(|node| {
+            count += node.compute.as_ref()?.ready();
+            None
+        });
+        count
+    }
+
+    pub(super) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
+        let mut active = false;
+        self.visit_nodes::<()>(|node| {
+            active |= node.sponsor(wait);
+            None
+        });
+        active
     }
 }

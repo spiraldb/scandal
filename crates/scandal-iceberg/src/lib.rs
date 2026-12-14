@@ -186,6 +186,10 @@ mod tests {
         let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
         loop {
             match w.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    w.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(arr) => {
                     let prim = arr.execute::<PrimitiveArray>(&mut ctx)?;
                     got.extend_from_slice(prim.as_slice::<i64>());

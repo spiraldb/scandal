@@ -138,6 +138,10 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
     let mut count = 0;
     loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(batch) => count += batch.len(),
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             ScanWorkerProgress::Done => break,

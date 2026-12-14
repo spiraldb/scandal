@@ -84,10 +84,13 @@ impl LazyPuffinDv {
         let handle = handles
             .pop()
             .ok_or_else(|| vortex_err!("Puffin deletion vector read returned no buffer"))?;
-        let blob = handle
-            .as_host_opt()
-            .ok_or_else(|| vortex_err!("Puffin deletion vector read into device memory"))?;
-        PuffinDv::parse(blob.as_slice())
+        io.compute(move |_| {
+            let blob = handle
+                .as_host_opt()
+                .ok_or_else(|| vortex_err!("Puffin deletion vector read into device memory"))?;
+            PuffinDv::parse(blob.as_slice())
+        })
+        .await
     }
 }
 

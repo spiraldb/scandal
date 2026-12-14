@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
-use super::{ComputeOutput, ReadyCompute};
+use super::{ComputeOutput, ComputeTask, ReadyCompute};
 use crate::budget::segment_budget::InputProgressGuard;
 use crate::scan::driver::{DeferredInputProgressGuard, SharedScan};
 use crate::sync::CallbackPanicGuard;
@@ -45,8 +45,8 @@ impl ComputeIssuer {
         }
     }
 
-    pub(in crate::scan) fn issue(&self, ready: ReadyCompute) -> IssuedCompute {
-        IssuedCompute {
+    pub(in crate::scan) fn issue(&self, ready: ReadyCompute) -> ScanWork {
+        ScanWork {
             completion: ComputeCompletion {
                 origin: Some(Arc::clone(&self.0)),
                 input: None,
@@ -55,7 +55,7 @@ impl ComputeIssuer {
         }
     }
 
-    pub(in crate::scan) fn accept(&self, mut result: ComputeResult) -> VortexResult<ComputeOutput> {
+    pub(in crate::scan) fn accept(&self, mut result: ScanResult) -> VortexResult<ComputeOutput> {
         if !result
             .completion
             .origin
@@ -92,9 +92,9 @@ impl ComputeCompletion {
         cause
     }
 
-    fn finish(mut self, result: VortexResult<ComputeOutput>) -> VortexResult<ComputeResult> {
+    fn finish(mut self, result: VortexResult<ComputeOutput>) -> VortexResult<ScanResult> {
         match result {
-            Ok(output) => Ok(ComputeResult {
+            Ok(output) => Ok(ScanResult {
                 completion: self,
                 output,
             }),
@@ -111,27 +111,27 @@ impl Drop for ComputeCompletion {
     }
 }
 
-/// A pure CPU operation issued by [`crate::operator::scan::ScanWorker::poll`]. Return
+/// A pure CPU operation issued by [`crate::operator::scan::ScanWorker::step`]. Return
 /// its result to the same worker. Losing required work fails the scan.
 /// On a local execution error poll the issuing worker for the scan outcome.
 /// A concurrent LIMIT can close input while committed output remains.
 #[must_use]
-pub struct IssuedCompute {
+pub(crate) struct ScanWork {
     // Releasing the completion can synchronously wake a memory waiter.
     // Discard the task's inputs before relinquishing its consumer turn.
     ready: ReadyCompute,
     completion: ComputeCompletion,
 }
 
-impl fmt::Debug for IssuedCompute {
+impl fmt::Debug for ScanWork {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IssuedCompute")
+        f.debug_struct("ScanWork")
             .field("ready", &self.ready)
             .finish_non_exhaustive()
     }
 }
 
-impl IssuedCompute {
+impl ScanWork {
     pub(in crate::scan) fn handoff(
         &mut self,
         shared_scan: &SharedScan,
@@ -148,30 +148,41 @@ impl IssuedCompute {
     }
 
     /// Logical starting row of the morsel.
-    pub const fn delivery_row_start(&self) -> u64 {
-        self.ready.delivery_row_start()
+    pub fn delivery_row_start(&self) -> Option<u64> {
+        match &self.ready.task {
+            ComputeTask::Format(..) | ComputeTask::Merge(_) => None,
+            ComputeTask::Summary(task) => task
+                .subtree
+                .subtree_context
+                .row_placement
+                .delivery_row_range()
+                .map(|span| span.start),
+            // An unordered lazy result can be probed before its extent is known.
+            ComputeTask::Cache(task) => task.continuation.delivery_row_start(),
+            _ => Some(self.ready.delivery_row_start()),
+        }
     }
 
     /// Execute using the scan's session.
-    pub fn execute(self) -> VortexResult<ComputeResult> {
+    pub fn execute(self) -> VortexResult<ScanResult> {
         self.completion.finish(self.ready.execute())
     }
 
     /// Execute with a reusable context.
-    pub fn execute_with(self, ctx: &mut ExecutionCtx) -> VortexResult<ComputeResult> {
+    pub fn execute_with(self, ctx: &mut ExecutionCtx) -> VortexResult<ScanResult> {
         self.completion.finish(self.ready.execute_with(ctx))
     }
 }
 
 /// A completed operation awaiting [`crate::operator::scan::ScanWorker::complete`].
 #[must_use]
-pub struct ComputeResult {
+pub(crate) struct ScanResult {
     output: ComputeOutput,
     completion: ComputeCompletion,
 }
 
-impl fmt::Debug for ComputeResult {
+impl fmt::Debug for ScanResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ComputeResult").finish_non_exhaustive()
+        f.debug_struct("ScanResult").finish_non_exhaustive()
     }
 }

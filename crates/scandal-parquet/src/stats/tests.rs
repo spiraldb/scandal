@@ -7,8 +7,10 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
@@ -51,6 +53,7 @@ fn sparse_max_preserves_page_coverage_across_sibling_windows() -> VortexResult<(
     let scope = scheduler.scope();
     let mut io_session = scope.session();
     let mut io = IoCx::new(&scope, &mut io_session);
+    let mut ctx = ExecutionCtx::new(session.clone());
     let group = ParquetZoneSource::new(
         0,
         Arc::clone(&metadata),
@@ -64,12 +67,25 @@ fn sparse_max_preserves_page_coverage_across_sibling_windows() -> VortexResult<(
         let source =
             ParquetColumnZoneSource::new(Arc::new(group.window(start..16_384)), FieldId(0))
                 .ok_or_else(|| vortex_err!("missing page partition"))?;
-        assert_eq!(source.zone_bounds().len(), 2);
+        let source = Arc::new(source);
         let zones: ZoneSelection = [true, true].into_iter().collect();
+        let kernel = Arc::clone(&source)
+            .resident_aggregates(&[max.clone(), AggRequest::row_count()], &zones)
+            .ok_or_else(|| vortex_err!("expected owned page aggregation"))?;
+        let columns = kernel(&mut ctx)?;
+        assert_eq!(source.zone_bounds().len(), 2);
         let result = source
             .eval_aggregate(&max, &zones, &mut io)
             .now_or_never()
             .ok_or_else(|| vortex_err!("expected resident page statistics"))??;
+        assert_eq!(columns[0], result);
+        assert_eq!(
+            columns[1],
+            [
+                Some(Scalar::from(8192 - start)),
+                Some(Scalar::from(8192_u64))
+            ]
+        );
         assert_eq!(result.len(), 2);
         assert!(result[0].is_none());
         assert_eq!(

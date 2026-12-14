@@ -5,6 +5,8 @@
 
 mod read_plan;
 
+#[cfg(feature = "merge")]
+pub(crate) use read_plan::KeySpanInputs;
 pub use read_plan::KeySpanReadPlan;
 pub(crate) use read_plan::PendingKeySpanReads;
 

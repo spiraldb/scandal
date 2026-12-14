@@ -205,28 +205,29 @@ impl ParquetFile {
         (keep > 0).then(|| (range.start..range.start + keep as u64, bytes.slice(..keep)))
     }
 
-    /// The footer and column mapping to plan `row_groups` with: as opened, plus the page indexes
-    /// the scan needs that are not resident, read for just those row groups, and those of the
-    /// columns [`ScanRequirements::finest_zones`](scandal::format::ScanRequirements::finest_zones) names. The
-    /// read indexes are not kept, so this file's zone answers stay what it answered when opened.
-    pub(super) async fn page_indexed(
-        &self,
-        object: ObjectId,
-        request: &ExpansionRequest,
-        row_groups: &[usize],
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<PageIndexed> {
-        let opened = || PageIndexed {
-            metadata: Arc::clone(&self.metadata),
-            schema_map: self.schema_map.clone(),
+    /// Keep the original page indexes available for file-wide zone answers
+    /// even when the scan lowers whole row groups from the footer alone.
+    pub(super) fn resident_pages(&self, footer_only: bool) -> VortexResult<PageIndexed> {
+        let mut schema_map = self.schema_map.clone();
+        let metadata = if footer_only && self.metadata.page_index().is_some() {
+            let footer = Arc::new(
+                self.metadata
+                    .as_ref()
+                    .clone()
+                    .into_builder()
+                    .set_page_index(None)
+                    .build(),
+            );
+            schema_map.refresh_metadata(&footer)?;
+            footer
+        } else {
+            Arc::clone(&self.metadata)
+        };
+        Ok(PageIndexed {
+            metadata,
+            schema_map,
             finest_read: Vec::new(),
-        };
-        let Some(pages) = self.page_refinement(request, row_groups.len()) else {
-            return Ok(opened());
-        };
-        pages
-            .read(object, &self.metadata, &self.schema_map, row_groups, io)
-            .await
+        })
     }
 
     /// Select leaves once for a scan. Workers can acquire them independently

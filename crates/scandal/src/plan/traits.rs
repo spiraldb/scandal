@@ -554,6 +554,7 @@ impl From<FieldPathSet> for ColMask {
 /// Plan-facing I/O context passed to async plug-in methods.
 #[derive(Debug)]
 pub struct IoCx<'a> {
+    pub(super) dispatch: super::FormatDispatch,
     scope: &'a IoScope,
     session: &'a mut IoSession,
     pub(super) task_inputs: Option<&'a Arc<TaskInputs>>,
@@ -568,10 +569,32 @@ impl<'a> IoCx<'a> {
         Self {
             scope,
             session,
+            dispatch: scope.format_dispatch.clone(),
             task_inputs: scope.task_inputs.as_ref(),
             file_metadata_sink: None,
             late_mat_gate: crate::kernel::LateMatCostGate::new(),
         }
+    }
+
+    /// Only for probes polled once with a no-op waker. Never execute a
+    /// scheduled format kernel while checking for an immediate answer.
+    pub(crate) fn immediate(&mut self) -> IoCx<'_> {
+        let sink = self.file_metadata_sink;
+        IoCx {
+            dispatch: super::FormatDispatch::Inspect,
+            ..self.for_metadata(sink)
+        }
+    }
+
+    pub(crate) fn compute_queue(&self) -> Option<Arc<super::FormatQueue>> {
+        match &self.dispatch {
+            super::FormatDispatch::Operator(queue) => queue.upgrade(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn schedules_compute(&self) -> bool {
+        matches!(self.dispatch, super::FormatDispatch::Operator(_))
     }
 
     /// Lend the adapter its observer only for the current metadata operation.
@@ -582,6 +605,7 @@ impl<'a> IoCx<'a> {
         IoCx {
             scope: self.scope,
             session: self.session,
+            dispatch: self.dispatch.clone(),
             task_inputs: self.task_inputs,
             late_mat_gate: self.late_mat_gate,
             file_metadata_sink: sink,
@@ -615,6 +639,7 @@ impl<'a> IoCx<'a> {
     #[must_use]
     pub fn child_scope(&self) -> IoScope {
         let mut child = self.scope.child();
+        child.format_dispatch.clone_from(&self.dispatch);
         child.task_inputs = self.task_inputs.cloned();
         child
     }
@@ -2448,8 +2473,36 @@ pub trait RootIndex: Send + Sync + fmt::Debug + 'static {
     fn bind_physical_rows(self: Arc<Self>, rows: Range<u64>) -> Option<Arc<dyn SecondaryIndex>>;
 }
 
+/// An owned CPU evaluation over resident metadata. Return one column per
+/// request, with one optional answer per selected physical zone in order.
+pub type ResidentAggregates =
+    Box<dyn FnOnce(&mut ExecutionCtx) -> VortexResult<Vec<Vec<Option<Scalar>>>> + Send>;
+
+/// Statistics over a partition of the child’s physical row domain.
 pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
+    /// Offer substantial evaluation over already available inputs as an
+    /// owned CPU operation. Do not issue reads, poll I/O or block in it.
+    /// A source without a separate kernel may use the ordinary batch API.
+    fn resident_aggregates(
+        self: Arc<Self>,
+        _requests: &[AggRequest],
+        _live: &ZoneSelection,
+    ) -> Option<ResidentAggregates> {
+        None
+    }
+
+    /// Return the same partition as [Self::zone_bounds] when it is already
+    /// part of the layout. Never decode metadata or allocate to supply it.
+    /// Absence defers discovery and says nothing about the cost of the stats.
+    fn known_zone_bounds(&self) -> Option<ZoneBounds> {
+        None
+    }
+
     /// Supports both fixed Vortex `rows_per_zone` and ragged Parquet `ColumnIndex` page spans.
+    /// Root and field acquisition can discover this partition on compute.
+    /// Keep subsequent access cheap. The default stat binder borrows resident
+    /// facts and checks them against this partition on the driving thread
+    /// before submitting multi-zone column construction to compute.
     fn zone_bounds(&self) -> ZoneBounds;
 
     /// Restrict this source to a contiguous interval of its current rows.
@@ -2516,13 +2569,33 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        _io: &'a mut IoCx<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         Box::pin(async move {
             let Some(facts) = self.resident_zone_facts(Some(input))? else {
                 return Ok(None);
             };
-            if !facts.matches_bounds(&self.zone_bounds()) {
+            let bounds = self.zone_bounds();
+            // Building a statistic column walks the physical partition.
+            // A single footer scalar is already a bounded answer.
+            if bounds.len() > 1 && io.schedules_compute() {
+                let input = input.clone();
+                let agg = agg.clone();
+                let stat_dtype = stat_dtype.clone();
+                return io
+                    .compute(move |_| {
+                        if !facts.matches_bounds(&bounds) {
+                            return Ok(None);
+                        }
+                        facts.bind(ZoneStatRequest {
+                            input: &input,
+                            agg: &agg,
+                            stat_dtype: &stat_dtype,
+                        })
+                    })
+                    .await;
+            }
+            if !facts.matches_bounds(&bounds) {
                 return Ok(None);
             }
             facts.bind(ZoneStatRequest {

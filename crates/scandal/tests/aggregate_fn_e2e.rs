@@ -429,6 +429,10 @@ fn drive_reduction(
                 continue;
             }
             match w.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    w.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Done => done[idx] = true,
                 ScanWorkerProgress::Batch(batch) => {
                     let Some(state) = &mut consumer else {
@@ -1601,5 +1605,35 @@ fn overlapping_field_zones_require_decoding_the_missing_maximum() -> VortexResul
     let (values, _) = drive_aggregate_scan(&scan, 1)?;
     assert_eq!(values[0].as_primitive().as_::<i64>(), Some(99));
     assert_eq!(decodes.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
+fn decoded_measure_failures_surface_on_compute_before_completion() -> VortexResult<()> {
+    for independent in [false, true] {
+        // Each value is representable, but the measure fails while visiting
+        // the decoded array. Completion must never execute this kernel.
+        let root = scandal::plan::RowIdLeaf::new_i64(1 << 32, 2).into_plan();
+        let measure = AggRequest::root(
+            root.dtype().clone(),
+            SumOfSquares.bind(AggregateEmptyOptions),
+        );
+        let request = ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(vec![measure]))
+            .with_reorderable_aggregates(|_| independent);
+        let scan = Scan::open(root, request, ScanOrder::Unordered)?;
+        let mut worker = scan.worker();
+        let ScanWorkerProgress::Compute(work) = worker.step()? else {
+            panic!("expected a resident decode");
+        };
+        let Err(error) = work.execute() else {
+            panic!("measure evaluation escaped the compute turn");
+        };
+        assert!(
+            error.to_string().contains("SumOfSquares i64 overflow"),
+            "{error}"
+        );
+        assert!(worker.step().is_err());
+        assert!(scan.worker().step().is_err());
+    }
     Ok(())
 }

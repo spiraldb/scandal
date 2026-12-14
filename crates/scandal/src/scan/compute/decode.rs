@@ -519,7 +519,7 @@ pub(super) fn decode_selection(
                 .get_resolved_list(plan_path, rows)
                 .cloned()
                 .ok_or_else(|| {
-                    vortex_err!("Internal error: unresolved Plan::List in IssuedCompute::execute")
+                    vortex_err!("Internal error: unresolved Plan::List in ComputeWork::execute")
                 })?;
             let elem_masks = step_list_element_masks(masks);
             let elements_arr = if resolved.elem_rows.is_empty() {
@@ -549,7 +549,7 @@ pub(super) fn decode_selection(
             if let Some(arr) = decode_cache.nested(plan_path, rows, masks) {
                 return Ok(arr.clone());
             }
-            vortex_bail!("Internal error: NestedNode cache miss in IssuedCompute::execute")
+            vortex_bail!("Internal error: NestedNode cache miss in ComputeWork::execute")
         }
         Plan::Lazy(_) => {
             vortex_bail!("A lazy child must be expanded before positional column decoding")

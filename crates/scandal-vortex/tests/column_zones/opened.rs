@@ -207,6 +207,9 @@ fn check_segment_budget(
         let mut got = Vec::new();
         for step in 0..128 {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute_with(&mut ctx)?)?
+                }
                 ScanWorkerProgress::Batch(arr) => got
                     .extend_from_slice(arr.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>()),
                 ScanWorkerProgress::Done => break,

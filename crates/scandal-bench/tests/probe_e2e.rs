@@ -131,6 +131,10 @@ fn drive_probe_wave(
     let mut io = PumpStats::default();
     for _ in 0..1_024 {
         match probe.step()? {
+            RandomProbeProgress::Compute(work) => {
+                probe.complete(work.execute()?)?;
+                continue;
+            }
             RandomProbeProgress::Batch(b) => return Ok((b, io)),
             RandomProbeProgress::Yield => {}
             RandomProbeProgress::Blocked(_) => {

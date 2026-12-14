@@ -1,59 +1,134 @@
 //! A contribution has exactly one destination regardless of how it was obtained.
-//! The common case accumulates in place. Only selector slots require temporary state.
+//! Bind the destination at issue time and publish only completed contributions.
 
 use super::*;
-use crate::scan::agg::SelectorScratch;
-use crate::scan::compute::ResultCacheCandidate;
-use crate::scan::frontier::SourcePosition;
+use crate::scan::compute::{AggregateResult, Contribution, Reduction, ResultCacheCandidate};
+use crate::scan::frontier::ExpansionPermit;
 
-pub(super) enum ReductionOutput {
-    Bypass,
-    Accumulate,
-    Positioned(SelectorScratch),
-    Stream(Arc<PartialWindow>),
-}
-
-impl ReductionOutput {
-    pub(super) fn bind(
-        delivery: &ResultDelivery,
-        planner: &Planner,
-    ) -> (Self, WorkerReductionPhase) {
-        match delivery {
-            ResultDelivery::Rows | ResultDelivery::GroupedPartials => {
-                (Self::Bypass, WorkerReductionPhase::Bypass)
-            }
-            ResultDelivery::ScalarPartials(window) => (
-                Self::Stream(Arc::clone(window)),
-                WorkerReductionPhase::Bypass,
-            ),
-            ResultDelivery::WorkerAccumulators => {
-                let program = planner.request.program();
-                let output = if program.needs_source_positions() {
-                    Self::Positioned(SelectorScratch::new(program.aggregates()))
-                } else {
-                    Self::Accumulate
-                };
-                let phase = if planner.ordered_reduction {
-                    WorkerReductionPhase::AwaitOwner
-                } else {
-                    WorkerReductionPhase::Independent { contributed: false }
-                };
-                (output, phase)
-            }
-        }
-    }
-
-    pub(super) fn window(&self) -> Option<&Arc<PartialWindow>> {
-        match self {
-            Self::Stream(window) => Some(window),
+impl ScanWorker {
+    pub(super) fn partial_window(&self) -> Option<&PartialWindow> {
+        match &self.registration.delivery {
+            ResultDelivery::ScalarPartials(window) => Some(window),
             _ => None,
         }
     }
-}
 
-type CacheWrite = Option<(ResultCacheCandidate, u64)>;
+    // Only bind after stealing, handoff and generation checks. While the
+    // ordered prefix is away, poll_turn waits for the issuer to complete.
+    pub(super) fn bind_reduction(&mut self, mut work: ReadyCompute) -> ReadyCompute {
+        let mut destination = || match &self.registration.delivery {
+            ResultDelivery::Rows | ResultDelivery::GroupedPartials => None,
+            ResultDelivery::ScalarPartials(window) => Some(Reduction::Stream(Arc::clone(window))),
+            _ if self.reduction_phase == WorkerReductionPhase::Driving => {
+                Some(Reduction::Ordered(std::mem::take(&mut self.accumulators)))
+            }
+            ResultDelivery::WorkerAccumulators => Some(Reduction::Independent),
+        };
+        match &mut work.task {
+            ComputeTask::Morsel(task) if matches!(task.operation, MorselOperation::Decode) => {
+                if let Some(reduction) = destination() {
+                    task.operation = MorselOperation::Reduce(reduction);
+                }
+            }
+            ComputeTask::Cache(task) if task.is_result() => task.reduction = destination(),
+            ComputeTask::Metadata(task) => task.reduction = destination(),
+            ComputeTask::Summary(task) => task.reduction = destination(),
+            _ => {}
+        }
+        work
+    }
 
-impl ScanWorker {
+    pub(super) fn complete_reduction(
+        &mut self,
+        aggregate: AggregateResult,
+        range: Range<u64>,
+        result_cache: Option<ResultCacheCandidate>,
+        permit: Option<Arc<ExpansionPermit>>,
+    ) -> VortexResult<Option<ArrayRef>> {
+        match aggregate {
+            AggregateResult::EmptyPrefix(prefix) => {
+                self.accumulators = prefix;
+                if let Some(meta) = result_cache {
+                    self.maybe_enqueue_empty_result_cache(meta);
+                }
+                self.registration.output.mark_pruned(range);
+            }
+            AggregateResult::Windowed(window, batch) => {
+                let (work, estimated_bytes) = ReadyCompute::aggregate_partial(
+                    range.start,
+                    Arc::clone(&self.registration.bindings),
+                    window,
+                    batch,
+                    permit,
+                )?;
+                self.slots.push(WorkerTask::ReadyCompute {
+                    work,
+                    estimated_bytes,
+                });
+            }
+            AggregateResult::Reduced {
+                contribution,
+                cache,
+            } => {
+                if let Some((meta, partials, rows)) = cache {
+                    self.maybe_enqueue_agg_partials_cache(meta, partials, rows);
+                }
+                return Ok(self.complete_contribution(contribution));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn complete_summary(
+        &mut self,
+        subtree: PendingSubtree,
+        _guard: DiscoveryGuard,
+        contribution: Contribution,
+    ) {
+        if let Some(batch) = self.complete_contribution(contribution) {
+            self.push_ready_batch(batch);
+        }
+        let context = &subtree.subtree_context;
+        let count = self.planner.request.program().aggregates().len();
+        if (0..count).any(|slot| context.residual_aggregate_rows.outstanding(slot)) {
+            self.registration.frontier.publish(subtree, None);
+        } else {
+            self.stats.nodes_answered_from_metadata += 1;
+            self.flush_telemetry();
+            self.registration
+                .output
+                .retire_if_placed(context.row_placement.delivery_row_range());
+        }
+    }
+
+    pub(super) fn complete_contribution(&mut self, contribution: Contribution) -> Option<ArrayRef> {
+        match contribution {
+            Contribution::Prefix(state) => self.accumulators = state,
+            Contribution::Partial(state) => self.accept_partial(state),
+            Contribution::Batch(batch) => return Some(batch),
+        }
+        None
+    }
+
+    /// The slot holds at most one independent result. While a pair is away
+    /// the next result can occupy it, even if several merges finish out of order.
+    pub(super) fn accept_partial(&mut self, partial: AccumulatorSet) {
+        let WorkerReductionPhase::Independent { contributed } = &mut self.reduction_phase else {
+            unreachable!("only independent reductions can return a partial");
+        };
+        if *contributed {
+            let running = std::mem::take(&mut self.accumulators);
+            *contributed = false;
+            self.slots.push(WorkerTask::ReadyCompute {
+                work: ReadyCompute::merge(running, partial),
+                estimated_bytes: 0,
+            });
+        } else {
+            self.accumulators = partial;
+            *contributed = true;
+        }
+    }
+
     // Sequential prefixes move exclusively through OrderedReductionOwner. Independent
     // contributions travel with the same handoff as unfinished operations.
     pub(super) fn retire_partial(&mut self) -> Option<AccumulatorSet> {
@@ -66,59 +141,5 @@ impl ScanWorker {
             }
             _ => None,
         }
-    }
-
-    pub(super) fn resume_partial(&mut self, mut partial: AccumulatorSet) -> VortexResult<()> {
-        self.accumulators.merge_from(&mut partial)?;
-        self.reduction_phase.contributed();
-        Ok(())
-    }
-
-    pub(super) fn reduce(
-        &mut self,
-        position: &SourcePosition,
-        cache: CacheWrite,
-        accumulate: impl FnOnce(&mut AccumulatorSet, &mut ExecutionCtx) -> VortexResult<()>,
-    ) -> VortexResult<Option<ArrayRef>> {
-        // Start the positional selectors empty for this subtree. Other
-        // measures keep their running state even when a selector is present.
-        if let ReductionOutput::Positioned(scratch) = &mut self.reduction {
-            self.accumulators.swap_selectors(scratch);
-        }
-        if let Some((meta, count)) = cache {
-            let program = self.planner.request.program();
-            let mut local = AccumulatorSet::try_new(program.aggregates())?;
-            accumulate(&mut local, &mut self.exec_ctx)?;
-            if let Ok(partials) = local.export_partials() {
-                self.maybe_enqueue_agg_partials_cache(meta, partials, count);
-            }
-            self.accumulators.merge_from(&mut local)?;
-        } else {
-            accumulate(&mut self.accumulators, &mut self.exec_ctx)?;
-        }
-        self.reduction_phase.contributed();
-        match &mut self.reduction {
-            ReductionOutput::Positioned(scratch) => {
-                self.accumulators.merge_selectors_at(scratch, position)?;
-                Ok(None)
-            }
-            ReductionOutput::Bypass => {
-                vortex_error::vortex_bail!("unexpected scalar contribution to batch output")
-            }
-            ReductionOutput::Accumulate => Ok(None),
-            ReductionOutput::Stream(window) => window.flush(&mut self.accumulators).map(Some),
-        }
-    }
-
-    pub(super) fn reduce_ready(
-        &mut self,
-        position: &SourcePosition,
-        cache: CacheWrite,
-        accumulate: impl FnOnce(&mut AccumulatorSet, &mut ExecutionCtx) -> VortexResult<()>,
-    ) -> VortexResult<()> {
-        if let Some(batch) = self.reduce(position, cache, accumulate)? {
-            self.push_ready_batch(batch);
-        }
-        Ok(())
     }
 }

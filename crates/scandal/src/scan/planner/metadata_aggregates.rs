@@ -10,7 +10,7 @@ mod slots;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::scan) use fields::FieldBatches;
+pub(in crate::scan) use fields::FieldAggregates;
 pub(in crate::scan) use groups::GroupRequest;
 pub(in crate::scan) use slots::MeasureRequests;
 pub(crate) use slots::{AggregateInputs, ResidualAggregateRows};
@@ -26,17 +26,17 @@ use crate::plan::{AggRequest, RowSet, ZoneBounds, ZoneSelection};
 /// Whole physical zones on which every residual has been discharged.
 /// A partial selection, including an exact bitmap result, is still useful for
 /// pruning, but cannot consume an exact partial for the whole zone.
-pub(in crate::scan) struct ZoneAggregateCoverage<'a> {
-    bounds: &'a ZoneBounds,
-    rows: &'a RowSet,
+pub(in crate::scan) struct ZoneAggregateCoverage {
+    bounds: ZoneBounds,
+    rows: RowSet,
     eligible_zones: ZoneSelection,
 }
 
-impl<'a> ZoneAggregateCoverage<'a> {
+impl ZoneAggregateCoverage {
     pub(in crate::scan) fn selected(
-        bounds: &'a ZoneBounds,
+        bounds: &ZoneBounds,
         row_count: u64,
-        rows: &'a RowSet,
+        rows: &RowSet,
     ) -> Option<Self> {
         if bounds.is_empty() || !bounds.covers(row_count) {
             return None;
@@ -44,8 +44,8 @@ impl<'a> ZoneAggregateCoverage<'a> {
         rows.checked_row_count_within(row_count)?;
         let eligible_zones = ZoneSelection::new(bounds.len(), ZoneSet::whole(bounds, rows));
         Some(Self {
-            bounds,
-            rows,
+            bounds: bounds.clone(),
+            rows: rows.clone(),
             eligible_zones,
         })
     }
@@ -61,7 +61,7 @@ impl<'a> ZoneAggregateCoverage<'a> {
             self.eligible_zones.selected = self
                 .eligible_zones
                 .selected
-                .intersection(&ZoneSet::whole(self.bounds, rows));
+                .intersection(&ZoneSet::whole(&self.bounds, rows));
             if self.eligible_zones.selected.is_empty() {
                 break;
             }
@@ -74,13 +74,11 @@ impl<'a> ZoneAggregateCoverage<'a> {
     }
 
     pub(in crate::scan) fn bounds(&self) -> &ZoneBounds {
-        self.bounds
+        &self.bounds
     }
 
-    pub(in crate::scan) fn possible(&self, require_all: bool) -> bool {
+    pub(in crate::scan) fn has_eligible_zones(&self) -> bool {
         !self.eligible_zones.selected.is_empty()
-            && (!require_all
-                || self.eligible_zones.selected.rows(self.bounds).len() == self.rows.len())
     }
 
     /// Response offsets are local to this request. Translate back to the
@@ -92,7 +90,7 @@ impl<'a> ZoneAggregateCoverage<'a> {
         if consumed_zones.iter().all(|&done| done) {
             return self
                 .rows
-                .difference(&self.eligible_zones.selected.rows(self.bounds));
+                .difference(&self.eligible_zones.selected.rows(&self.bounds));
         }
         let mut removed: Vec<Range<u64>> = Vec::new();
         for (z, &done) in self.eligible_zones.ordinals().zip(consumed_zones) {
