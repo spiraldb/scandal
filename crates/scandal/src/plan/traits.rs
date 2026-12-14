@@ -2291,7 +2291,7 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
     /// Conservative admission hint. An overestimate can delay discovery but
     /// never determines physical boundaries or the number of input plans.
     fn may_need_expansion_permit(&self) -> bool {
-        !self.is_chunk_sequence()
+        true
     }
 
     /// Total number of child plans (`0..partition_count()`).

@@ -157,7 +157,7 @@ impl PendingSubtree {
         }
     }
 
-    fn needs_expansion_permit(&self) -> bool {
+    pub(crate) fn needs_expansion_permit(&self) -> bool {
         !self.admitted() && self.plan.needs_expansion_permit()
     }
 

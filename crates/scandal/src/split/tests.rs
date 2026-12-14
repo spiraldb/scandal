@@ -169,6 +169,10 @@ fn split(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> VortexResult<Splitt
 struct SparseGroups(AtomicUsize);
 
 impl PartitionSource for SparseGroups {
+    fn may_need_expansion_permit(&self) -> bool {
+        false
+    }
+
     fn is_chunk_sequence(&self) -> bool {
         true
     }

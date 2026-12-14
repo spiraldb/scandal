@@ -45,6 +45,10 @@ pub(super) struct RowGroups {
 struct GroupSequence(Arc<RowGroups>);
 
 impl PartitionSource for GroupSequence {
+    fn may_need_expansion_permit(&self) -> bool {
+        false
+    }
+
     fn is_chunk_sequence(&self) -> bool {
         true
     }

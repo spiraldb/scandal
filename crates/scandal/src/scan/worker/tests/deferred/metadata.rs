@@ -127,3 +127,19 @@ fn metadata_cannot_repeat_or_change_capacity_ownership() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn understated_capacity_hint_still_charges_discovered_children() -> VortexResult<()> {
+    let (child, loads) = Source::root(Stage::Container);
+    let root =
+        Plan::from_partition_source(Arc::new(Deferred::new(vec![child.clone(), child], false)));
+    let scan = Scan::builder(root.clone(), request(&root), ScanOrder::Unordered)?
+        .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
+        .start();
+    assert_eq!(values(&scan)?, [11, 11, 12, 12]);
+    assert_eq!(loads.load(Ordering::Relaxed), 2);
+    let resources = scan.resource_snapshot();
+    assert_eq!(resources.peak_expansion_permits, 1);
+    assert_eq!(resources.active_expansion_permits, 0);
+    Ok(())
+}

@@ -240,18 +240,23 @@ impl ScanWorker {
             pending_expansion_permit.is_none()
                 || subtree_context.resources.expansion_permit.is_none()
         );
-        self.advance_subtree(
-            PendingSubtree {
-                pending_expansion_permit,
-                plan,
-                subtree_context,
-                satisfaction_by_slot,
-                selection,
-                cache: None,
-            },
-            discovery_guard,
-            purpose.lookahead(),
-        )?;
+        let subtree = PendingSubtree {
+            pending_expansion_permit,
+            plan,
+            subtree_context,
+            satisfaction_by_slot,
+            selection,
+            cache: None,
+        };
+        // A scheduling hint can miss a descriptor uncovered by a wrapper.
+        // Publish it once and let the frontier arbitrate actual capacity.
+        if subtree.needs_expansion_permit()
+            && self.registration.frontier.max_expansion_permits_per_scan() != usize::MAX
+        {
+            self.registration.frontier.publish(subtree, None);
+        } else {
+            self.advance_subtree(subtree, discovery_guard, purpose.lookahead())?;
+        }
         Ok(true)
     }
 }

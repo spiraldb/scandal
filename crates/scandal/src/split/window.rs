@@ -38,6 +38,10 @@ impl PartitionSource for SkippedRows {
     fn partition_count(&self) -> usize {
         1
     }
+    fn may_need_expansion_permit(&self) -> bool {
+        false
+    }
+
     fn is_chunk_sequence(&self) -> bool {
         true
     }
