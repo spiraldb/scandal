@@ -79,6 +79,10 @@ impl ConstantLeaf {
 }
 
 impl LeafNode for ConstantLeaf {
+    fn has_fixed_inputs(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         self.row_count
     }
@@ -292,6 +296,10 @@ impl RowIdLeaf {
 }
 
 impl LeafNode for RowIdLeaf {
+    fn has_fixed_inputs(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         self.row_count
     }
@@ -414,6 +422,10 @@ impl CastLeaf {
 }
 
 impl LeafNode for CastLeaf {
+    fn has_fixed_inputs(&self) -> bool {
+        self.input.has_fixed_inputs()
+    }
+
     fn row_count(&self) -> u64 {
         self.input.row_count()
     }

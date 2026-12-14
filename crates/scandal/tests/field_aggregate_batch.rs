@@ -54,6 +54,10 @@ impl Column {
 }
 
 impl LeafNode for Column {
+    fn has_fixed_inputs(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         3
     }

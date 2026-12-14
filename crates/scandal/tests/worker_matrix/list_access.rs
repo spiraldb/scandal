@@ -10,11 +10,15 @@ use scandal::io::{
 use scandal::kernel::LateMaterializationMode::{AlwaysFuseSingleRtt, AlwaysLate};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
-use scandal::plan::{DecodeCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
+use scandal::plan::{
+    ConstantLeaf, DecodeCx, FieldMask, FieldMaskOps, FieldSource, LeafNode, ListMapping, Plan,
+    ReadBuffers, RowSet,
+};
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::{BoolArray, ListViewArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
+use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
@@ -120,6 +124,15 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
     let mut worker = scan.worker();
     let fail_required = delivery == Delivery::RequiredFailure;
     let batches = host.drive_tasks(std::iter::once(async move {
+        let ScanWorkerProgress::Compute(plan) = worker.step().expect("plan mapping") else {
+            panic!("expected list dependency planning");
+        };
+        let dependencies = plan.execute().expect("discover list metadata");
+        assert_eq!(metadata_decodes.load(Ordering::Relaxed), 0);
+        assert_eq!(io.resource_snapshot().queued_logical_reads, 0);
+        worker
+            .complete(dependencies)
+            .expect("register list metadata");
         let ScanWorkerProgress::Blocked(waiter) = worker.step().expect("request mapping") else {
             panic!("expected list metadata reads");
         };
@@ -251,6 +264,116 @@ fn list_metadata_limits_element_dependencies_on_both_hosts() -> VortexResult<()>
                 trial(host, views, delivery)?;
             }
         }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ListColumns {
+    dtype: DType,
+    fields: [Arc<Plan>; 3],
+}
+
+impl FieldSource for ListColumns {
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+            .into_iter()
+            .map(|idx| (idx, Arc::clone(&self.fields[idx])))
+            .collect())
+    }
+}
+
+#[test]
+fn resident_mappings_choose_elements_before_a_sibling_size_arrives() -> VortexResult<()> {
+    for mode in [AlwaysLate, AlwaysFuseSingleRtt] {
+        let io = Arc::new(IoScheduler::new(IoLimits::default(), None));
+        let target = |name| {
+            let object = io.register(ObjectSpec::object_storage(name, Some(1)));
+            ReadTarget::new(object, ByteRead::range(0, 1))
+        };
+        let unused = target("s3://mixed/unused");
+        let required = target("s3://mixed/required");
+        let size = target("s3://mixed/size");
+        let deferred = target("s3://mixed/deferred");
+        let constant = |value: u64| ConstantLeaf::new(Scalar::from(value), 1).into_plan();
+        let page = |target| Arc::new(Plan::Leaf(Arc::new(DataPage(target))));
+        let dtype = DType::List(Arc::new(ID.clone()), Nullability::NonNullable);
+        let list = |sizes, elements| {
+            Arc::new(Plan::List {
+                row_count: 1,
+                dtype: dtype.clone(),
+                mapping: ListMapping::Views {
+                    offsets: constant(0),
+                    sizes,
+                },
+                validity: None,
+                elements: page(elements),
+            })
+        };
+        let plan = Arc::new(Plan::Struct {
+            row_count: 1,
+            fields: Arc::new(ListColumns {
+                dtype: DType::Struct(
+                    StructFields::new(
+                        FieldNames::from(["empty", "ready", "pending"]),
+                        vec![dtype.clone(); 3],
+                    ),
+                    Nullability::NonNullable,
+                ),
+                fields: [
+                    list(constant(0), unused),
+                    list(constant(1), required),
+                    list(page(size), deferred),
+                ],
+            }),
+        });
+        let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
+        let scan =
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&io), ScanOrder::RowOrdered)?
+                .with_options(ScanOptions::new().with_late_materialization_mode(mode))
+                .start();
+        let mut worker = scan.worker();
+        let mut waves = 0;
+        let mut rows = 0;
+        loop {
+            match worker.step()? {
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+                ScanWorkerProgress::Blocked(_) => {
+                    let mut reads = Vec::new();
+                    io.take_reads(8, &mut reads);
+                    let mut expected = match (waves, mode) {
+                        (0, AlwaysLate) => vec![size.object, required.object],
+                        (0, AlwaysFuseSingleRtt) => {
+                            vec![size.object, required.object, deferred.object]
+                        }
+                        (1, AlwaysLate) => vec![deferred.object],
+                        _ => panic!("unexpected list read wave {waves}"),
+                    };
+                    for read in reads {
+                        assert!(expected.contains(&read.object), "unexpected {read:?}");
+                        expected.retain(|&object| object != read.object);
+                        io.complete(
+                            read.id,
+                            Ok(PhysicalReadResult::new(
+                                BufferHandle::new_host(ByteBuffer::from(vec![1])),
+                                None,
+                            )),
+                        );
+                    }
+                    assert!(expected.is_empty(), "missing reads {expected:?}");
+                    waves += 1;
+                }
+                ScanWorkerProgress::Batch(batch) => rows += batch.len(),
+                ScanWorkerProgress::Yield => continue,
+                ScanWorkerProgress::Done => break,
+            }
+        }
+        assert_eq!(rows, 1);
+        assert_eq!(waves, if mode == AlwaysLate { 2 } else { 1 });
     }
     Ok(())
 }

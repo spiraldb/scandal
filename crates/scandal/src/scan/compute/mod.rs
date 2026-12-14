@@ -27,6 +27,8 @@ mod morsel_execution;
 mod partial;
 mod preview;
 mod project;
+mod projection;
+pub(super) use projection::{ProjectDependencies, ProjectResume};
 mod reduction;
 pub(super) use reduction::{AggregateResult, Contribution, Reduction};
 mod rows;
@@ -70,6 +72,7 @@ pub(crate) use self::filter::{
     eval_conjunct_mask, eval_dict_values_mask, should_use_full_span,
 };
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
+pub(super) use self::morsel_execution::SpeculativeListCandidate;
 pub(crate) use self::morsel_execution::{MorselExecution, ResultCacheCandidate};
 pub(crate) use self::project::{
     apply_bound_with_row_idx, eval_expr_with_dict_pushdown, execute_projected_array,
@@ -262,11 +265,14 @@ impl ComputeBindings {
 }
 
 impl ComputeSnapshot {
+    pub(in crate::scan) fn generation(&self, idx: usize) -> Option<u64> {
+        self.conjunct_dyn_gens
+            .as_deref()
+            .and_then(|gens| gens.get(idx).copied().flatten())
+    }
+
     fn resolve(&self, execution: &mut MorselExecution, idx: usize, live: &RowSet) {
-        let generation = self
-            .conjunct_dyn_gens
-            .as_ref()
-            .and_then(|g| g.get(idx).copied().flatten());
+        let generation = self.generation(idx);
         Selection::new(live, &mut execution.satisfaction_by_slot).resolve(idx, generation);
     }
 
@@ -276,7 +282,10 @@ impl ComputeSnapshot {
             .saturating_add(morsel.physical_row_range().start)
     }
 
-    fn residuals<'a>(&'a self, proofs: &'a [ConjunctSatisfaction]) -> ResidualConjuncts<'a> {
+    pub(in crate::scan) fn residuals<'a>(
+        &'a self,
+        proofs: &'a [ConjunctSatisfaction],
+    ) -> ResidualConjuncts<'a> {
         self.bindings
             .program
             .residuals(proofs)
@@ -376,9 +385,9 @@ pub(super) enum MorselOperation {
         columns: crate::plan::ColMask,
         target: Box<UnnestListTarget>,
     },
-    ResolveProjectLists {
+    Project {
         input: ProjectInput,
-        masks: Vec<FieldMask>,
+        speculate_lists: bool,
     },
     DecodeDistinctDictValues {
         values_plan: Arc<Plan>,
@@ -466,9 +475,9 @@ pub(super) enum ComputeOutcome {
         target: Box<UnnestListTarget>,
         buffers: ReadBuffers,
     },
-    ProjectListsResolved {
+    ProjectPending {
         execution: MorselExecution,
-        input: ProjectInput,
+        dependencies: ProjectDependencies,
         buffers: ReadBuffers,
     },
     UnnestOffsetsResolved {

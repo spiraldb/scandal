@@ -329,6 +329,13 @@ fn materialization_and_coalescing_change_physical_reads() {
 fn the_only_worker_can_leave_across_a_storage_callback() {
     let mut c = witness();
     c.schedule.handoff = true;
+    // Inline planning may yield before the first storage wait.
+    let setup: Vec<_> = checked(&c)
+        .events
+        .into_iter()
+        .take_while(|e| e.observed == Some(Observed::Yield))
+        .map(|e| e.action)
+        .collect();
     for gap in [
         &[Action::Join(1), Action::Complete(0)][..],
         &[Action::Complete(0), Action::Join(1)],
@@ -339,12 +346,14 @@ fn the_only_worker_can_leave_across_a_storage_callback() {
             Action::Complete(0),
         ],
     ] {
-        let mut script = vec![
+        let mut script = setup.clone();
+        script.extend([
             Action::Poll(0),
             Action::Register(0, 0),
             Action::Issue(0),
             Action::Retire(0),
-        ];
+        ]);
+        let gap_start = script.len();
         script.extend_from_slice(gap);
         let record = replay::after(&c, &script);
         assert_eq!(record.failure, None, "{:?}", record.events);
@@ -354,7 +363,10 @@ fn the_only_worker_can_leave_across_a_storage_callback() {
             gap[0] == Action::Join(1)
         );
         if gap.len() == 4 {
-            assert_eq!(record.events[6].observed, Some(Observed::Parked));
+            assert_eq!(
+                record.events[gap_start + 2].observed,
+                Some(Observed::Parked)
+            );
         }
         record.strict().expect("handoff replay");
     }
@@ -368,7 +380,25 @@ fn ordered_output_survives_independent_compute_and_return_order() {
     c.layout.merge = 65536;
     c.schedule.offload = true;
     c.schedule.newest_first = true;
-    let r = checked(&c);
+    // Finish both partitions' dependency jobs before draining storage.
+    // The first two row-bearing jobs can then execute in either order.
+    let planning_jobs = checked(&c)
+        .events
+        .iter()
+        .filter(|e| matches!(e.observed, Some(Observed::Compute { row: None, .. })))
+        .count();
+    let mut script = Vec::new();
+    for ticket in 0..planning_jobs {
+        script.extend([
+            Action::Poll(0),
+            Action::Execute(ticket),
+            Action::Return(ticket),
+        ]);
+    }
+    // The final planning reply still needs a poll to register its reads.
+    script.push(Action::Poll(0));
+    let r = replay::after(&c, &script);
+    assert_eq!(r.failure, None, "{:?}", r.events);
     let seen = r.interactions();
     assert!(
         seen.reversed_execution && seen.reversed_return && seen.parked_return,
@@ -379,9 +409,8 @@ fn ordered_output_survives_independent_compute_and_return_order() {
 
     // Hold the first result through the second execution. Return the
     // suffix first, regardless of the order the deque issued the morsels.
-    let mut script = Vec::new();
     let mut issued = Vec::new();
-    for event in &r.events {
+    for event in &r.events[script.len()..] {
         if matches!(event.action, Action::Execute(_)) {
             break;
         }

@@ -6,40 +6,20 @@ mod tests;
 use super::*;
 pub(super) use crate::io::ReadDependencies;
 use crate::io::scheduler::ReadAheadLease;
-use crate::scan::planner::fields::FieldDemand;
+use crate::scan::compute::SpeculativeListCandidate;
 
 impl ScanWorker {
     pub(super) fn maybe_append_speculative_list_reads(
         &self,
-        execution: &MorselExecution,
-        needed_cols: &ColMask,
+        candidates: Vec<SpeculativeListCandidate>,
         buffers: &ReadBuffers,
         reads: &mut ReadDependencies,
     ) {
-        if self.planner.request.program().is_unnest()
-            || self.registration.options.late_mat_gate.mode
-                == crate::kernel::LateMaterializationMode::AlwaysLate
-        {
+        if candidates.is_empty() {
             return;
         }
         let headroom_bytes = self.registration.scheduler.prefetch_headroom_bytes() as u64;
         if headroom_bytes == 0 {
-            return;
-        }
-        let mut candidates = Vec::new();
-        if execution
-            .collect_speculative_list_candidates(
-                self.planner.request.program(),
-                &execution.morsel.plan,
-                &execution.morsel.live_rows,
-                needed_cols,
-                &mut candidates,
-            )
-            .is_err()
-        {
-            return;
-        }
-        if candidates.is_empty() {
             return;
         }
         let pipelined_morsels = self.estimate_pipelined_wave_morsels();
@@ -82,15 +62,26 @@ impl ScanWorker {
 
     pub(super) fn submit_io(
         &mut self,
+        execution: MorselExecution,
+        resume_point: MorselResumePoint,
+        reads: ReadDependencies,
+        buffers: ReadBuffers,
+    ) -> VortexResult<()> {
+        self.submit_with_hints(execution, resume_point, reads, buffers, Vec::new())
+    }
+
+    pub(super) fn submit_with_hints(
+        &mut self,
         mut execution: MorselExecution,
         resume_point: MorselResumePoint,
         mut reads: ReadDependencies,
         carried_bufs: ReadBuffers,
+        hints: Vec<IoRequest>,
     ) -> VortexResult<()> {
         // A sibling can require a stronger alignment for an existing demand.
         // Resolve this before freezing the fetch batch. New siblings remain hints.
         let prefetch = reads.optional().len();
-        self.collect_sibling_reads(&execution, &resume_point, &carried_bufs, &mut reads);
+        reads.extend_missing(hints, &carried_bufs);
         if let Some(observer) = &self.registration.bindings.evidence_observer
             && let MorselResumePoint::Filter { order, step, .. }
             | MorselResumePoint::DictValues { order, step, .. }
@@ -162,70 +153,5 @@ impl ScanWorker {
             estimated_bytes,
         );
         Ok(())
-    }
-
-    // Announcements retain bytes already spanned by a coalesced read without
-    // issuing standalone reads for columns the filter might eliminate.
-    fn collect_sibling_reads(
-        &self,
-        execution: &MorselExecution,
-        resume_point: &MorselResumePoint,
-        carried_bufs: &ReadBuffers,
-        reads: &mut ReadDependencies,
-    ) {
-        let (MorselResumePoint::Filter {
-            order,
-            step,
-            active_rows,
-        }
-        | MorselResumePoint::DictValues {
-            order,
-            step,
-            active_rows,
-            ..
-        }) = resume_point
-        else {
-            return;
-        };
-        let Some(selectivity) = order
-            .get(*step)
-            .and_then(|&idx| self.registration.bindings.ewma.selectivity_ppm(idx, 0))
-        else {
-            return;
-        };
-        let program = self.planner.request.program();
-        let mut reqs = Vec::new();
-
-        if selectivity > 0
-            && let MorselResumePoint::DictValues {
-                ancestor_validities,
-                codes_plan,
-                ..
-            } = resume_point
-        {
-            let scope = self
-                .planner
-                .residuals(&execution.satisfaction_by_slot)
-                .outstanding(order[*step], active_rows);
-            ReadDependencies::collect_optional(&mut reqs, |out| {
-                execution.collect_reads(program, codes_plan, &scope, out)?;
-                for validity in ancestor_validities {
-                    execution.collect_reads(program, validity, &scope, out)?;
-                }
-                Ok(())
-            });
-        }
-        if selectivity > 500_000 {
-            ReadDependencies::collect_optional(&mut reqs, |out| {
-                execution.collect_reads_masked(
-                    program,
-                    &execution.morsel.plan,
-                    active_rows,
-                    &FieldDemand::payload(program, &execution.morsel),
-                    out,
-                )
-            });
-        }
-        reads.extend_missing(reqs, carried_bufs);
     }
 }

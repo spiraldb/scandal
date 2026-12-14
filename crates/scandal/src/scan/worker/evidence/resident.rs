@@ -9,6 +9,7 @@ use crate::compile::evidence::CompiledProof;
 use crate::scan::planner::ProofStrength;
 use crate::scan::planner::fields::FieldDemand;
 use crate::scan::planner::metadata_aggregates::FieldAggregates;
+use crate::scan::worker::filter::{Admission, Offers, Prepared};
 
 pub(super) struct FieldJob {
     idx: usize,
@@ -124,6 +125,8 @@ pub(in crate::scan::worker) struct FilterWave {
 }
 
 pub(in crate::scan::worker) enum Resident {
+    Filter(Box<Prepared>),
+    FilterOffers(Box<(Admission, Offers)>),
     Zones(SubtreeAcquisition),
     Aggregates(
         MorselExecution,
@@ -255,6 +258,11 @@ impl ScanWorker {
         result: Resident,
     ) -> VortexResult<()> {
         match result {
+            Resident::FilterOffers(result) => {
+                let (admission, offers) = *result;
+                self.admit_filter(admission, offers)
+            }
+            Resident::Filter(prepared) => self.accept_filter(*prepared),
             Resident::Aggregates(execution, buffers, demand, fields) => {
                 self.finish_field_aggregates(execution, buffers, demand, fields)
             }

@@ -36,7 +36,13 @@ impl ComputeIssuer {
     }
 
     pub(in crate::scan) fn pending(&self) -> bool {
-        Arc::strong_count(&self.0) > 1
+        self.outstanding() != 0
+    }
+
+    /// Every outstanding job (including an unaccepted result) owns one
+    /// reference. The issuer owns the only other reference.
+    pub(in crate::scan) fn outstanding(&self) -> usize {
+        Arc::strong_count(&self.0) - 1
     }
 
     pub(in crate::scan) fn retire(&self) {

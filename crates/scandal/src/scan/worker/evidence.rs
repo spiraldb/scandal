@@ -129,7 +129,9 @@ impl ScanWorker {
             };
             // Price already described inputs together before an intervening
             // CPU turn can publish reads. A preceding proof keeps its place.
-            if wave.fields.is_empty() && wave.pending.is_empty() {
+            // Only an empty path is already bound. A resident field used
+            // for pricing cannot establish its ancestor validity.
+            if path.parts().is_empty() && wave.fields.is_empty() && wave.pending.is_empty() {
                 let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, path)? else {
                     return Ok(());
                 };
