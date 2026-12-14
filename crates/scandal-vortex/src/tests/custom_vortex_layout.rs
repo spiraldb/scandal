@@ -759,9 +759,9 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     let dyn_leaf_decodes = metrics.leaf_decodes.load(Ordering::Relaxed) - decodes_before_dyn;
 
     vortex_ensure!(
-        dyn_tel.zones_pruned_dynamic == 8,
+        dyn_tel.dynamic_zones_pruned == 8,
         "Expected 8/9 remaining custom Vortex zones pruned dynamically, got {}",
-        dyn_tel.zones_pruned_dynamic
+        dyn_tel.dynamic_zones_pruned
     );
     // Only Zone 0 (`id` + `label`) and Zone 1 (`id` + `label`) = 4 physical GETs & 4 leaf decodes (out of 30 across 10 3-col zones)!
     vortex_ensure!(

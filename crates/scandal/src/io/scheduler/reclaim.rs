@@ -15,7 +15,7 @@ use std::sync::{Arc, Weak};
 #[derive(Default)]
 pub(super) struct RetainedStripeIndex {
     stripes: Mutex<BTreeMap<(ObjectId, usize), Weak<ObjectShard>>>,
-    weight: AtomicUsize,
+    retained_bytes: AtomicUsize,
 }
 
 /// The lock and its original weight travel together. Every path,
@@ -72,7 +72,7 @@ impl RetainedStripeIndex {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.weight.load(Ordering::Relaxed)
+        self.retained_bytes.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -91,19 +91,22 @@ impl RetainedStripeIndex {
             if before == 0 {
                 self.stripes.lock().insert(key, Arc::downgrade(shard));
             }
-            self.weight.fetch_add(after - before, Ordering::Relaxed);
+            self.retained_bytes
+                .fetch_add(after - before, Ordering::Relaxed);
         } else {
             if after == 0 {
                 self.stripes.lock().remove(&key);
             }
-            let old = self.weight.fetch_sub(before - after, Ordering::Relaxed);
+            let old = self
+                .retained_bytes
+                .fetch_sub(before - after, Ordering::Relaxed);
             debug_assert!(old >= before - after);
         }
     }
 }
 
 impl Reclaimable for RetainedStripeIndex {
-    fn weight(&self) -> usize {
+    fn retained_bytes(&self) -> usize {
         self.bytes()
     }
 

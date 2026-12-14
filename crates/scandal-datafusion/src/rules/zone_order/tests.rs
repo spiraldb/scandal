@@ -86,7 +86,7 @@ fn answers(zones: &[Zone]) -> ZoneAnswers {
         BoolArray::from_iter(zones.iter().map(pick)).into_array()
     };
     ZoneAnswers {
-        rows: zones.iter().map(|z| z.rows).collect::<Buffer<u64>>(),
+        zone_row_counts: zones.iter().map(|z| z.rows).collect::<Buffer<u64>>(),
         columns: vec![
             bounds(|z| z.min),
             bounds(|z| z.max),

@@ -145,8 +145,8 @@ impl VortexFileNode {
             zones,
             segment,
             read: ByteRead::Range {
-                offset: spec.offset,
-                len: spec.length,
+                byte_offset: spec.offset,
+                len_bytes: spec.length,
                 alignment: spec.alignment,
             },
         }))
@@ -242,8 +242,8 @@ impl VortexFileNode {
                     ReadTarget::new(
                         object,
                         ByteRead::Range {
-                            offset: spec.offset,
-                            len: spec.length,
+                            byte_offset: spec.offset,
+                            len_bytes: spec.length,
                             alignment: spec.alignment,
                         },
                     ),

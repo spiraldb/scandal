@@ -16,7 +16,7 @@ pub(crate) struct ReadAheadLease {
     publication: Option<Arc<()>>,
     scheduler: Arc<IoScheduler>,
     owner: (crate::io::SessionId, crate::io::IoRequestId),
-    prefetch: usize,
+    prefetch_count: usize,
     requests: Box<[IoRequest]>,
 }
 
@@ -36,20 +36,20 @@ impl ReadAheadLease {
         scheduler: &Arc<IoScheduler>,
         session: &mut IoSession,
         requests: &[IoRequest],
-        prefetch: usize,
+        prefetch_count: usize,
     ) -> Self {
-        debug_assert!(prefetch <= requests.len());
+        debug_assert!(prefetch_count <= requests.len());
         let publication = Arc::new(());
         let interest = Self {
             publication: Some(Arc::clone(&publication)),
             scheduler: Arc::clone(scheduler),
             owner: (session.id(), session.next_request_id()),
-            prefetch,
+            prefetch_count,
             requests: requests.into(),
         };
         session.submits.reserve(requests.len());
         for (i, req) in requests.iter().enumerate() {
-            let hint = if i < prefetch {
+            let hint = if i < prefetch_count {
                 ReadHint::Prefetch
             } else {
                 ReadHint::Announce
@@ -71,15 +71,17 @@ impl ReadAheadLease {
     pub(crate) fn ready(
         &self,
     ) -> impl Iterator<Item = ((ReadTarget, MemoryPlacement), BufferHandle)> + '_ {
-        self.requests[..self.prefetch].iter().filter_map(|req| {
-            // A shared segment needs a real subscription to establish
-            // retention for subsequent morsels, even on a cache hit.
-            if req.scope_retain() {
-                return None;
-            }
-            let buffer = self.scheduler.resident(*req)?;
-            Some(((req.target, req.placement()), buffer))
-        })
+        self.requests[..self.prefetch_count]
+            .iter()
+            .filter_map(|req| {
+                // A shared segment needs a real subscription to establish
+                // retention for subsequent morsels, even on a cache hit.
+                if req.scope_retain() {
+                    return None;
+                }
+                let buffer = self.scheduler.resident(*req)?;
+                Some(((req.target, req.placement()), buffer))
+            })
     }
 }
 
@@ -114,10 +116,10 @@ impl IoScheduler {
             && let DemandEntryState::Held {
                 buffer,
                 alignment,
-                backing,
+                backing_bytes,
                 ..
             } = &entry.state
-            && self.cache_fits(key, *alignment, 0, *backing, exact)
+            && self.cache_fits(key, *alignment, 0, *backing_bytes, exact)
         {
             let buffer = buffer.clone();
             drop(stripe_demand);

@@ -453,7 +453,7 @@ fn drive_reduction(
         for pr in &scratch {
             phys_reads.push(pr.clone());
             let byte_len = match pr.read {
-                ByteRead::Range { len, .. } | ByteRead::Suffix { len } => {
+                ByteRead::Range { len_bytes: len, .. } | ByteRead::Suffix { len_bytes: len } => {
                     usize::try_from(len).unwrap_or(0)
                 }
             };
@@ -464,7 +464,7 @@ fn drive_reduction(
                         0_u8;
                         byte_len
                     ]))),
-                    object_len: None,
+                    object_len_bytes: None,
                 }),
             );
         }
@@ -867,6 +867,8 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
         ScanOrder::Unordered,
     )?;
     let (result, reads) = drive_aggregate_scan(&mixed, 2)?;
+    // Resolving a single slot does not answer the whole lazy node.
+    assert_eq!(mixed.telemetry().nodes_answered_from_metadata, 0);
     assert_eq!(
         result,
         vec![Scalar::primitive(4_i64, Nullability::Nullable); 2]
@@ -1065,6 +1067,11 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     )?;
 
     let (aligned_out, aligned_reads) = drive_aggregate_scan(&scan_aligned, 2)?;
+    let stats = scan_aligned.telemetry();
+    assert_eq!(stats.aggregate_zones_pruned, 1);
+    assert_eq!(stats.nodes_answered_from_metadata, 0);
+    assert_eq!(stats.zones_answered_from_metadata, 2);
+    assert_eq!(stats.zones_with_residual_rows, 0);
     assert!(
         aligned_reads.is_empty(),
         "Satisfied zones must fold in 0 physical GETs, got {aligned_reads:?}"
@@ -1101,6 +1108,11 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
         ScanOrder::Unordered,
     )?;
     let (unfiltered_out, unfiltered_reads) = drive_aggregate_scan(&scan_unfiltered, 2)?;
+    let stats = scan_unfiltered.telemetry();
+    assert_eq!(stats.aggregate_zones_pruned, 0);
+    assert_eq!(stats.nodes_answered_from_metadata, 1);
+    assert_eq!(stats.zones_answered_from_metadata, 3);
+    assert_eq!(stats.zones_with_residual_rows, 0);
     assert!(unfiltered_reads.is_empty());
     assert_eq!(
         expand_calls.load(Ordering::Relaxed),
@@ -1136,6 +1148,11 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
         ScanOrder::Unordered,
     )?;
     let (boundary_out, boundary_reads) = drive_aggregate_scan(&scan_boundary, 2)?;
+    let stats = scan_boundary.telemetry();
+    assert_eq!(stats.aggregate_zones_pruned, 1);
+    assert_eq!(stats.nodes_answered_from_metadata, 0);
+    assert_eq!(stats.zones_answered_from_metadata, 1);
+    assert_eq!(stats.zones_with_residual_rows, 1);
     assert_eq!(
         z0_k_r.load(Ordering::Relaxed) + z0_v_r.load(Ordering::Relaxed),
         0

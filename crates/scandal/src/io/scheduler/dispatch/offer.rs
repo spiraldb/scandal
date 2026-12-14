@@ -183,15 +183,19 @@ impl ReadOffer {
 
         let (read, member_keys) = match read {
             ByteRead::Suffix { .. } => (read, smallvec::smallvec![key]),
-            ByteRead::Range { offset, len, .. } => {
+            ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } => {
                 let config = coalesce
                     .filter(|_| stripe_demand.can_coalesce(key))
                     .map(|mut c| {
                         // Only the first indispensable request can exceed a byte
                         // window. Optional neighbors still have to fit.
                         if scheduler.limits.in_flight_bytes != 0 {
-                            c.max_size = c
-                                .max_size
+                            c.max_span_bytes = c
+                                .max_span_bytes
                                 .min(remaining.unwrap_or(scheduler.limits.in_flight_bytes) as u64);
                         }
                         if let Some(pool) = scheduler.budget() {
@@ -203,10 +207,10 @@ impl ReadOffer {
                                 MemoryPlacement::Device(dev) => pool
                                     .device_capacity_bytes(dev)
                                     .unwrap_or(usize::MAX)
-                                    .saturating_sub(pool.device_in_use_bytes(dev))
-                                    .saturating_sub(pool.device_cached_bytes(dev)),
+                                    .saturating_sub(pool.device_active_bytes(dev))
+                                    .saturating_sub(pool.device_resident_bytes(dev)),
                             };
-                            c.max_size = c.max_size.min(free as u64);
+                            c.max_span_bytes = c.max_span_bytes.min(free as u64);
                         }
                         c
                     });

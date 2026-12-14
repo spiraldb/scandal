@@ -325,9 +325,16 @@ fn trial(
     );
     assert_eq!(calls > 0, value > 0 || direct);
     let io = scan.resource_snapshot().scheduler;
-    assert_eq!(io.retained_bytes, 0, "no page retained beyond its region");
     assert_eq!(
-        (io.queued_reads, io.submitted_reads, io.submitted_bytes),
+        io.reclaimable_host_bytes, 0,
+        "no page retained beyond its region"
+    );
+    assert_eq!(
+        (
+            io.queued_logical_reads,
+            io.in_flight_reads,
+            io.in_flight_bytes
+        ),
         (0, 0, 0)
     );
     Ok(())
@@ -447,7 +454,7 @@ fn negative_probe_races_only_one_resident_filter_read() -> VortexResult<()> {
                 assert!(trace.batches.is_empty());
                 assert_eq!((trace.probes, trace.pages), (1, usize::from(late)));
                 assert_eq!(decodes.load(Ordering::Relaxed), 0);
-                assert_eq!(scan.resource_snapshot().scheduler.retained_bytes, 0);
+                assert_eq!(scan.resource_snapshot().scheduler.reclaimable_host_bytes, 0);
             }
         }
     }

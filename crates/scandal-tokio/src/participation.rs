@@ -183,7 +183,7 @@ fn last_unstarted_consumer_releases_scan_announcements_without_a_pump() {
             None,
         )),
     );
-    assert_eq!(budget.cached_bytes(), 4096);
+    assert_eq!(budget.resident_bytes(), 4096);
 
     drop(announce_scope);
     let future = scan.acquire_lease();
@@ -194,10 +194,10 @@ fn last_unstarted_consumer_releases_scan_announcements_without_a_pump() {
     drop(first);
     assert_eq!(pump.active_partitions(), 0);
     assert!(!scan.is_cancelled());
-    assert_eq!(budget.cached_bytes(), 4096);
+    assert_eq!(budget.resident_bytes(), 4096);
     drop(future);
     assert!(scan.is_cancelled());
-    assert_eq!(budget.cached_bytes(), 0);
+    assert_eq!(budget.resident_bytes(), 0);
     assert_eq!(pump.active_partitions(), 0);
     let deadline = Instant::now() + Duration::from_secs(2);
     while pump.is_background_active() {

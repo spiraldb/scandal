@@ -806,7 +806,7 @@ where
 
     /// Reserve the backing for an item before materializing it.
     pub fn reserve_item(&self, bytes: usize) -> Option<super::ResidentBytesPermit> {
-        self.budget.as_ref()?.try_reserve_cached_external(bytes)
+        self.budget.as_ref()?.try_reserve_resident_bytes(bytes)
     }
 }
 
@@ -815,7 +815,7 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    fn weight(&self) -> usize {
+    fn retained_bytes(&self) -> usize {
         self.resident_bytes()
     }
     fn evict(&self, _: &SegmentBudget, target: usize) -> usize {

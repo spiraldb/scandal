@@ -2,7 +2,7 @@
 //! 1. Mid-scan `DynamicFilter` published after Batch #0 prunes `8/9` (`88.9% >= 80%`) of remaining
 //!    Vortex AND Parquet zones in **0 extra leaf I/O**, while tightening Zone 1's active chunk filter.
 //! 2. `LIMIT 100` (`with_row_limit(100)` and early stream/scanner `Drop`) stops cleanly with bounded
-//!    I/O, `cancelled_early == true`, and **0 leaked `SegmentBudget` permits** (`in_use_bytes() == 0`).
+//!    I/O, `cancelled_early == true`, and **0 leaked `SegmentBudget` permits** (`active_bytes() == 0`).
 //! 3. A single heterogeneous `Plan::RowSequence([Vortex, Parquet])` streams **bit-identical** Arrow
 //!    `RecordBatch`es through both async `RecordBatchStream` (over `ObjectStoreDriver`) and sync
 //!    `SyncPullScanner` (over `MemoryObjectDriver`).
@@ -516,18 +516,18 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         let vx_extra_gets_after_b0 = vx_dyn_gets - vx_gets_after_b0;
 
         eprintln!(
-            "[host_embed_e2e] Vortex DynamicFilter  | zones_pruned_dynamic={}/9 ({:.1}%) | gets={} vs full={} (after_b0={}) | rows={}",
-            vx_tel.zones_pruned_dynamic,
-            (vx_tel.zones_pruned_dynamic as f64) * 100.0 / 9.0,
+            "[host_embed_e2e] Vortex DynamicFilter  | dynamic_zones_pruned={}/9 ({:.1}%) | gets={} vs full={} (after_b0={}) | rows={}",
+            vx_tel.dynamic_zones_pruned,
+            (vx_tel.dynamic_zones_pruned as f64) * 100.0 / 9.0,
             vx_dyn_gets,
             full_vx_gets,
             vx_extra_gets_after_b0,
             vx_tel.rows_emitted,
         );
         vortex_ensure!(
-            vx_tel.zones_pruned_dynamic >= 8,
+            vx_tel.dynamic_zones_pruned >= 8,
             "Expected >= 8/9 (>=80%) Vortex zones dynamically pruned, got {}",
-            vx_tel.zones_pruned_dynamic
+            vx_tel.dynamic_zones_pruned
         );
         // Zone 1 reads only its 2 projected columns (`id` + `tag`), with 0 GETs on Zones 2..10!
         vortex_ensure!(
@@ -600,18 +600,18 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         let pq_extra_gets_after_b0 = pq_scan_gets - pq_gets_after_b0;
 
         eprintln!(
-            "[host_embed_e2e] Parquet DynamicFilter | zones_pruned_dynamic={}/9 ({:.1}%) | gets={} vs full={} (after_b0={}) | rows={}",
-            pq_tel.zones_pruned_dynamic,
-            (pq_tel.zones_pruned_dynamic as f64) * 100.0 / 9.0,
+            "[host_embed_e2e] Parquet DynamicFilter | dynamic_zones_pruned={}/9 ({:.1}%) | gets={} vs full={} (after_b0={}) | rows={}",
+            pq_tel.dynamic_zones_pruned,
+            (pq_tel.dynamic_zones_pruned as f64) * 100.0 / 9.0,
             pq_scan_gets,
             full_pq_gets,
             pq_extra_gets_after_b0,
             pq_tel.rows_emitted,
         );
         vortex_ensure!(
-            pq_tel.zones_pruned_dynamic >= 8,
+            pq_tel.dynamic_zones_pruned >= 8,
             "Expected >= 8/9 (>=80%) Parquet zones dynamically pruned, got {}",
-            pq_tel.zones_pruned_dynamic
+            pq_tel.dynamic_zones_pruned
         );
         vortex_ensure!(
             pq_extra_gets_after_b0 <= 4 && pq_scan_gets * 4 <= full_pq_gets,
@@ -691,7 +691,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
             lim_rows.len(),
             lim_tel.cancelled_early,
             lim_gets,
-            budget.in_use_bytes(),
+            budget.active_bytes(),
         );
         assert_eq!(lim_rows.len(), 100);
         assert_eq!(lim_tel.rows_emitted, 100);
@@ -706,7 +706,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
             "LIMIT 100 (1 worker, 256-row RGs, 2 projected cols) must read only RG 0 (`<= 4` GETs), got {lim_gets}"
         );
         assert_eq!(
-            budget.in_use_bytes(),
+            budget.active_bytes(),
             0,
             "Zero leaked SegmentBudget permits allowed after LIMIT 100 completion!"
         );
@@ -744,7 +744,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
         assert!(drop_scan.is_cancelled());
         assert!(drop_scan.telemetry().cancelled_early);
         assert_eq!(
-            drop_budget.in_use_bytes(),
+            drop_budget.active_bytes(),
             0,
             "Dropping RecordBatchStream mid-flight must release 100% of SegmentBudget permits!"
         );
@@ -974,7 +974,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
             total, 256,
             "Constant RowGroup with key=310 must NEVER be falsely pruned"
         );
-        assert_eq!(scanner.telemetry().zones_pruned_dynamic, 0);
+        assert_eq!(scanner.telemetry().dynamic_zones_pruned, 0);
     }
 
     // 2. Single-column `Plan::Leaf` dynamic filtering on `root()`:
@@ -1135,9 +1135,9 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             pump.active_partitions()
         );
         vortex_ensure!(
-            budget.in_use_bytes() == 0,
+            budget.active_bytes() == 0,
             "Leaked SegmentBudget bytes: {}",
-            budget.in_use_bytes()
+            budget.active_bytes()
         );
 
         let mut rows = collect_id_tag_rows(&all_batches);
@@ -1211,7 +1211,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         }
         assert_eq!(total, TOTAL_ROWS);
         assert!(local_drv.total_gets() > 0 && local_drv.total_bytes() > 0);
-        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(budget.active_bytes(), 0);
         Ok::<(), vortex_error::VortexError>(())
     })?;
 
@@ -1280,7 +1280,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         drop(p1);
         assert_eq!(rows1, TOTAL_ROWS);
         assert_eq!(pump.active_partitions(), 0);
-        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(budget.active_bytes(), 0);
         Ok::<(), vortex_error::VortexError>(())
     })?;
 

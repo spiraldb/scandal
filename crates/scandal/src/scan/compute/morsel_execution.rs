@@ -47,8 +47,8 @@ pub(crate) struct MorselExecution {
     pub(crate) decode_cache: DecodeCache,
     pub(crate) evaluated_col_evidence: FxHashSet<(usize, FieldPath, u64)>,
     pub(crate) unnest_resume: Option<UnnestResume>,
-    /// Tracks whether this morsel has already been credited in `fused_single_rtt_morsels` or
-    /// `late_mat_morsels` once it reached row-level filter I/O scheduling.
+    /// Tracks whether this morsel has already been credited in `morsels_offered_fused_reads` or
+    /// `morsels_with_deferred_reads` once it reached row-level filter I/O scheduling.
     pub(crate) late_mat_recorded: bool,
     /// Drop outstanding optional interests with their last possible consumer.
     pub(crate) read_ahead: Option<ReadAheadLease>,

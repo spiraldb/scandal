@@ -42,12 +42,12 @@ fn blocked_pioneer_yields_to_smaller_demand_on_another_object() {
     scope.flush(&mut session);
     assert_eq!(sched.take_reads(2, &mut reads), 1);
     assert_eq!(reads[0].object, demand.object);
-    assert_eq!(budget.in_use_bytes(), 60);
+    assert_eq!(budget.active_bytes(), 60);
 
     drop(active);
     assert_eq!(sched.take_reads(2, &mut reads), 1);
     assert_eq!(reads[1].object, pioneer.object);
-    assert_eq!(budget.in_use_bytes(), 70);
+    assert_eq!(budget.active_bytes(), 70);
 }
 
 #[test]
@@ -63,9 +63,9 @@ fn queued_prefetch_can_upgrade_past_the_speculative_ceiling() {
     scope.flush(&mut session);
     assert_eq!(sched.take_reads(2, &mut reads), 1);
     assert_eq!(reads[0].priority, DispatchPriority::Speculative);
-    assert_eq!(budget.in_use_bytes(), 48);
+    assert_eq!(budget.active_bytes(), 48);
     // A declined hint remains available for coalescing or promotion.
-    assert_eq!(sched.resource_snapshot().queued_reads, 0);
+    assert_eq!(sched.resource_snapshot().queued_logical_reads, 0);
 
     let pending = if reads[0].object == a.object { b } else { a };
     let _ = session.submit(pending, IoIntent::Fetch(FetchPriority::Normal));
@@ -73,7 +73,7 @@ fn queued_prefetch_can_upgrade_past_the_speculative_ceiling() {
     assert_eq!(sched.take_reads(2, &mut reads), 1);
     assert_eq!(reads[1].object, pending.object);
     assert_eq!(reads[1].priority, DispatchPriority::Demand);
-    assert_eq!(budget.in_use_bytes(), 96);
+    assert_eq!(budget.active_bytes(), 96);
 }
 
 #[test]
@@ -90,15 +90,15 @@ fn demand_reclaims_another_objects_cache_before_using_progress_credit() {
     assert_eq!(sched.take_reads(1, &mut reads), 1);
     let bytes = BufferHandle::new_host(ByteBuffer::full(0, 50));
     sched.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
-    assert_eq!(budget.cached_bytes(), 50);
+    assert_eq!(budget.resident_bytes(), 50);
 
     let demand = target(&sched, "demand", 80);
     let _ = session.submit(demand, IoIntent::Fetch(FetchPriority::Normal));
     scope.flush(&mut session);
     assert_eq!(sched.take_reads(1, &mut reads), 1);
     assert_eq!(reads[1].object, demand.object);
-    assert_eq!(budget.cached_bytes(), 0);
-    assert_eq!(budget.in_use_bytes(), 80);
+    assert_eq!(budget.resident_bytes(), 0);
+    assert_eq!(budget.active_bytes(), 80);
 }
 
 #[test]
@@ -120,16 +120,16 @@ fn independent_placements_make_progress_concurrently() {
     );
     scope.flush(&mut session);
     assert_eq!(sched.take_reads(1, &mut reads), 1);
-    assert_eq!(budget.in_use_bytes(), 30);
-    assert_eq!(budget.device_in_use_bytes(device), 110);
+    assert_eq!(budget.active_bytes(), 30);
+    assert_eq!(budget.device_active_bytes(device), 110);
     for read in reads {
         sched.complete(
             read.id,
             Err(Arc::new(vortex_error::vortex_err!("cancelled"))),
         );
     }
-    assert_eq!(budget.in_use_bytes(), 0);
-    assert_eq!(budget.device_in_use_bytes(device), 0);
+    assert_eq!(budget.active_bytes(), 0);
+    assert_eq!(budget.device_active_bytes(device), 0);
 }
 
 #[test]
@@ -149,13 +149,13 @@ fn first_device_limit_includes_an_unfinished_physical_read() {
     scope.flush(&mut session);
     assert_eq!(sched.take_reads(1, &mut reads), 1);
     budget.set_device_limit(device, 60);
-    assert_eq!(budget.device_in_use_bytes(device), 60);
+    assert_eq!(budget.device_active_bytes(device), 60);
     assert_eq!(sched.take_reads(1, &mut reads), 0);
     let cancel = |id| sched.complete(id, Err(Arc::new(vortex_error::vortex_err!("cancelled"))));
     cancel(reads[0].id);
     assert_eq!(sched.take_reads(1, &mut reads), 1);
     cancel(reads[1].id);
-    assert_eq!(budget.device_in_use_bytes(device), 0);
+    assert_eq!(budget.device_active_bytes(device), 0);
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn a_late_driver_can_take_the_blocked_stripe_during_a_sibling_grant() {
     assert_eq!(concurrent.priority, DispatchPriority::Pioneer);
     assert_eq!(reads[0].priority, DispatchPriority::Demand);
     assert_eq!(sched.take_reads(1, &mut reads), 0);
-    assert_eq!(budget.in_use_bytes(), 70);
+    assert_eq!(budget.active_bytes(), 70);
     for id in [concurrent.id, reads[0].id] {
         sched.complete(
             id,
@@ -229,7 +229,7 @@ fn optional_metadata_rejection_settles_inbox_and_direct_builder() {
         assert_eq!(session.poll_completions(&mut done), 1);
         assert_eq!(done[0].request_id, request);
         assert!(done[0].result.is_err());
-        assert_eq!(sched.resource_snapshot().queued_reads, 0);
+        assert_eq!(sched.resource_snapshot().queued_logical_reads, 0);
         scope.clear();
         assert_eq!(session.poll_completions(&mut done), 0);
     }
@@ -283,7 +283,7 @@ fn optional_metadata_joins_in_flight_without_another_grant() {
     let mut reads = Vec::new();
     assert_eq!(sched.take_reads(1, &mut reads), 1);
     assert_eq!(reads[0].priority, DispatchPriority::Speculative);
-    assert_eq!(budget.in_use_bytes(), 48);
+    assert_eq!(budget.active_bytes(), 48);
     let _ = session.submit(metadata, IoIntent::Fetch(FetchPriority::Normal));
     scope.flush(&mut session);
     assert_eq!(session.poll_completions(&mut Vec::new()), 0);
@@ -323,7 +323,7 @@ fn optional_neighbor_cannot_borrow_pioneer_credit() {
         let mut reads = Vec::new();
         assert_eq!(sched.take_reads(1, &mut reads), 1);
         assert_eq!(reads[0].read, key);
-        assert_eq!(budget.in_use_bytes(), width as usize);
+        assert_eq!(budget.active_bytes(), width as usize);
         speculative.clear();
         let bytes = BufferHandle::new_host(ByteBuffer::full(0, width as usize));
         sched.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));

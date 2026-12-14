@@ -28,7 +28,7 @@ impl OrcFile {
             .enumerate()
             .map(|(stride, window)| {
                 Some(FileZone {
-                    rows: window.end - window.start,
+                    row_count: window.end - window.start,
                     stats: source.stats(stride)?.clone(),
                     sorted_descending: None,
                 })

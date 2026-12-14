@@ -214,14 +214,18 @@ impl ScandalRunner {
                         let loc_c = location.clone();
                         in_flight.push(async move {
                             let res = match pr.read {
-                                scandal::ByteRead::Range { offset, len, .. } => {
+                                scandal::ByteRead::Range {
+                                    byte_offset: offset,
+                                    len_bytes: len,
+                                    ..
+                                } => {
                                     let end = offset.saturating_add(u64::from(len));
                                     store_c
                                         .get_range(&loc_c, offset..end)
                                         .await
                                         .map(|b| (b, None))
                                 }
-                                scandal::ByteRead::Suffix { len } => {
+                                scandal::ByteRead::Suffix { len_bytes: len } => {
                                     let meta = store_c.head(&loc_c).await;
                                     match meta {
                                         Ok(m) => {
@@ -245,11 +249,11 @@ impl ScandalRunner {
                     futures::pin_mut!(waiter_fut);
                     match select(in_flight.next(), waiter_fut).await {
                         Either::Left((Some((ack, res)), _)) => match res {
-                            Ok((bytes, object_len)) => {
+                            Ok((bytes, object_len_bytes)) => {
                                 let buf = ByteBuffer::from(bytes);
                                 ack.complete(Ok(scandal::PhysicalReadResult {
                                     bytes: BufferHandle::new_host(buf),
-                                    object_len,
+                                    object_len_bytes,
                                 }));
                             }
                             Err(e) => {
@@ -387,11 +391,11 @@ fn exec_local_pread_fast(
 ) -> Result<scandal::PhysicalReadResult, Arc<vortex::error::VortexError>> {
     let (offset, len, align, obj_len) = match read {
         scandal::ByteRead::Range {
-            offset,
-            len,
+            byte_offset: offset,
+            len_bytes: len,
             alignment,
         } => (offset, usize::try_from(len).unwrap_or(0), alignment, None),
-        scandal::ByteRead::Suffix { len } => {
+        scandal::ByteRead::Suffix { len_bytes: len } => {
             let l = u64::from(len).min(file_len);
             (
                 file_len.saturating_sub(l),
@@ -406,6 +410,6 @@ fn exec_local_pread_fast(
     let bb = ByteBuffer::from(vec).aligned(align);
     Ok(scandal::PhysicalReadResult {
         bytes: BufferHandle::new_host(bb),
-        object_len: obj_len,
+        object_len_bytes: obj_len,
     })
 }

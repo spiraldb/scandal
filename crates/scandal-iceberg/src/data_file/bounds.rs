@@ -85,7 +85,7 @@ impl ManifestBounds {
             })
             .collect::<Option<Vec<_>>>()?;
         Some(ZoneAnswers {
-            rows: Buffer::from_iter([self.row_count]),
+            zone_row_counts: Buffer::from_iter([self.row_count]),
             columns,
             fine: false,
         })

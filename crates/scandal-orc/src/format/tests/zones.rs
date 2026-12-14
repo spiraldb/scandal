@@ -196,7 +196,7 @@ fn zone_aggregates_and_summaries_match_brute_force() -> VortexResult<()> {
                 let table = file
                     .zone_aggregates(&requests, grain)
                     .ok_or_else(|| vortex_err!("{nulls:?} {}: no zone table", column.name))?;
-                assert_eq!(table.rows.as_slice(), &[10_000, 10_000, 5_003]);
+                assert_eq!(table.zone_row_counts.as_slice(), &[10_000, 10_000, 5_003]);
                 for (r, request) in requests.iter().enumerate() {
                     let answers = table.column(r)?;
                     for (z, rows) in strides.iter().enumerate() {

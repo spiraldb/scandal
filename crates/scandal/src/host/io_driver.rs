@@ -229,14 +229,18 @@ impl MemoryObjectDriver {
         };
         let total = u64::try_from(data.len()).unwrap_or(0);
         let slice = match pr.read {
-            ByteRead::Range { offset, len, .. } => {
+            ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } => {
                 let s = usize::try_from(offset).unwrap_or(0).min(data.len());
                 let e = s
                     .saturating_add(usize::try_from(len).unwrap_or(0))
                     .min(data.len());
                 data.slice(s..e)
             }
-            ByteRead::Suffix { len } => {
+            ByteRead::Suffix { len_bytes: len } => {
                 let l = usize::try_from(len).unwrap_or(0).min(data.len());
                 data.slice(data.len() - l..)
             }
@@ -249,7 +253,7 @@ impl MemoryObjectDriver {
         let aligned = ByteBuffer::from(slice).aligned(pr.read.alignment());
         Ok(PhysicalReadResult {
             bytes: BufferHandle::new_host(aligned),
-            object_len: Some(total),
+            object_len_bytes: Some(total),
         })
     }
 }
@@ -357,11 +361,11 @@ impl LocalFileDriver {
         };
         let (offset, length, align, obj_len) = match pr.read {
             ByteRead::Range {
-                offset,
-                len,
+                byte_offset: offset,
+                len_bytes: len,
                 alignment,
             } => (offset, usize::try_from(len).unwrap_or(0), alignment, None),
-            ByteRead::Suffix { len } => {
+            ByteRead::Suffix { len_bytes: len } => {
                 let actual = u64::from(len).min(file_len);
                 (
                     file_len.saturating_sub(actual),
@@ -636,12 +640,12 @@ mod tests {
                 .is_pending()
         );
         let before = scheduler.resource_snapshot();
-        assert_eq!((before.submitted_reads, before.submitted_bytes), (2, 128));
+        assert_eq!((before.in_flight_reads, before.in_flight_bytes), (2, 128));
         assert!(scheduler.unregister(objects[0]));
         assert_eq!(scheduler.in_flight_reads(), 2);
         drop(drive);
         let after = scheduler.resource_snapshot();
-        assert_eq!((after.submitted_reads, after.submitted_bytes), (0, 0));
+        assert_eq!((after.in_flight_reads, after.in_flight_bytes), (0, 0));
         let mut completions = Vec::new();
         assert_eq!(session.poll_completions(&mut completions), 2);
         assert!(completions.iter().all(|c| c.result.is_err()));
@@ -704,7 +708,7 @@ mod tests {
         let host1 = res1.bytes.as_host();
         assert_eq!(host1.as_slice(), &payload[137..137 + 4_096]);
         assert!(host1.is_aligned(align64));
-        assert_eq!(res1.object_len, None);
+        assert_eq!(res1.object_len_bytes, None);
 
         // 2. Zero-length read (`len == 0`) with 64-byte alignment
         let res_zero =
@@ -724,7 +728,7 @@ mod tests {
             res_suf.bytes.as_host().as_slice(),
             &payload[payload.len() - 512..]
         );
-        assert_eq!(res_suf.object_len, Some(16_384));
+        assert_eq!(res_suf.object_len_bytes, Some(16_384));
 
         // 4. Read extending past EOF must fail cleanly without uninitialized exposure!
         let eof_res = driver.execute_read_sync(make_pr(4, ByteRead::range(16_000, 1_024)));

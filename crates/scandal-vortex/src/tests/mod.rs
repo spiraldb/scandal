@@ -99,11 +99,11 @@ pub(super) fn slice_in_memory_read(
 ) -> Result<PhysicalReadResult, Arc<VortexError>> {
     let (start, end, align) = match *read {
         ByteRead::Range {
-            offset,
-            len,
+            byte_offset: offset,
+            len_bytes: len,
             alignment,
         } => (offset, offset.saturating_add(u64::from(len)), alignment),
-        ByteRead::Suffix { len } => {
+        ByteRead::Suffix { len_bytes: len } => {
             let actual = u64::from(len).min(total_len);
             (total_len - actual, total_len, read.alignment())
         }

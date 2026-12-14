@@ -2835,11 +2835,11 @@ fn exec_local_pread(
 ) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     let (offset, length, align, obj_len) = match read {
         ByteRead::Range {
-            offset,
-            len,
+            byte_offset: offset,
+            len_bytes: len,
             alignment,
         } => (offset, usize::try_from(len).unwrap_or(0), alignment, None),
-        ByteRead::Suffix { len } => {
+        ByteRead::Suffix { len_bytes: len } => {
             let l = u64::from(len).min(file_len);
             (
                 file_len.saturating_sub(l),
@@ -2888,8 +2888,8 @@ async fn exec_object_store_read(
 ) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     match read {
         ByteRead::Range {
-            offset,
-            len,
+            byte_offset: offset,
+            len_bytes: len,
             alignment,
         } => {
             let end = offset.saturating_add(u64::from(len));
@@ -2900,7 +2900,7 @@ async fn exec_object_store_read(
             let bb = vortex::buffer::ByteBuffer::from(bytes).aligned(alignment);
             Ok(PhysicalReadResult::new(BufferHandle::new_host(bb), None))
         }
-        ByteRead::Suffix { len } => {
+        ByteRead::Suffix { len_bytes: len } => {
             let meta = store
                 .head(loc)
                 .await

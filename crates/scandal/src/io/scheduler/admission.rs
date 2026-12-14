@@ -11,15 +11,16 @@ use crate::io::IoRequest;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IoResourceSnapshot {
     /// Distinct logical requests seeded for dispatch. Passive announcements are excluded.
-    pub queued_reads: usize,
+    pub queued_logical_reads: usize,
     /// Requested bytes before coalescing, counting each seeded request once.
-    pub queued_bytes: usize,
+    pub queued_logical_bytes: usize,
     /// Physical reads handed to the host and still awaiting completion.
-    pub submitted_reads: usize,
+    pub in_flight_reads: usize,
     /// Bytes reserved for those physical reads, including coalesced gaps.
-    pub submitted_bytes: usize,
-    /// Reclaimable host bytes in held slices and coalesced slabs.
-    pub retained_bytes: usize,
+    pub in_flight_bytes: usize,
+    /// Host references reclaimable from held slices and coalesced slabs.
+    /// These may alias resident segment backing. Eviction need not refund the charge.
+    pub reclaimable_host_bytes: usize,
 }
 
 #[derive(PartialEq, Eq)]
@@ -50,9 +51,11 @@ impl IoScheduler {
         match stripe_demand.entries.get(&key).map(|entry| &entry.state) {
             Some(DemandEntryState::Wanted { seed_key: None }) => None,
             Some(DemandEntryState::Held {
-                alignment, backing, ..
+                alignment,
+                backing_bytes,
+                ..
             }) => self
-                .cache_fits(key, *alignment, 0, *backing, exact)
+                .cache_fits(key, *alignment, 0, *backing_bytes, exact)
                 .then_some(Commitment::Resident),
             Some(_) => Some(Commitment::Pending),
             None => CoalescedSlab::lookup(self, &stripe_demand.gap_slabs, key, exact)
@@ -77,8 +80,8 @@ impl IoScheduler {
                 (mask != 0).then(|| (Arc::clone(shard), mask))
             })
             .collect();
-        let mut queued_reads = 0;
-        let mut queued_bytes = 0usize;
+        let mut queued_logical_reads = 0;
+        let mut queued_logical_bytes = 0usize;
         for (shard, mask) in seeded {
             for (index, sub) in shard.sub_shards.iter().enumerate() {
                 if mask & (1 << index) == 0 {
@@ -86,17 +89,17 @@ impl IoScheduler {
                 }
                 let stripe_demand = sub.stripe_demand.lock();
                 for (read, _) in stripe_demand.seeds.queued() {
-                    queued_reads += 1;
-                    queued_bytes = queued_bytes.saturating_add(read.len());
+                    queued_logical_reads += 1;
+                    queued_logical_bytes = queued_logical_bytes.saturating_add(read.len());
                 }
             }
         }
         IoResourceSnapshot {
-            queued_reads,
-            queued_bytes,
-            submitted_reads: self.in_flight_reads(),
-            submitted_bytes: self.in_flight_bytes(),
-            retained_bytes: self.retained_stripes.bytes(),
+            queued_logical_reads,
+            queued_logical_bytes,
+            in_flight_reads: self.in_flight_reads(),
+            in_flight_bytes: self.in_flight_bytes(),
+            reclaimable_host_bytes: self.retained_stripes.bytes(),
         }
     }
 }

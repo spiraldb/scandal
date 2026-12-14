@@ -96,7 +96,7 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
         )?;
         let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
         assert_eq!(trace.payload, (32..48).collect::<Vec<_>>());
-        assert_eq!(scan.telemetry().zones_pruned_static, 2);
+        assert_eq!(scan.telemetry().static_zones_pruned, 2);
         let (start, _) = file.metadata().row_group(0).column(0).byte_range();
         assert!(!trace.touches(start..start + 1), "read a rejected key page");
     }

@@ -57,14 +57,18 @@ fn drive_scheduler(scheduler: &IoScheduler, obj_id: scandal::io::ObjectId, data:
             continue;
         }
         let slice = match pr.read {
-            ByteRead::Range { offset, len, .. } => {
+            ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } => {
                 let s = usize::try_from(offset).unwrap_or(0);
                 let e = s
                     .saturating_add(usize::try_from(len).unwrap_or(0))
                     .min(data.len());
                 data.slice(s..e)
             }
-            ByteRead::Suffix { len } => {
+            ByteRead::Suffix { len_bytes: len } => {
                 let l = usize::try_from(len).unwrap_or(0).min(data.len());
                 data.slice(data.len() - l..)
             }
@@ -73,7 +77,7 @@ fn drive_scheduler(scheduler: &IoScheduler, obj_id: scandal::io::ObjectId, data:
             pr.id,
             Ok(PhysicalReadResult {
                 bytes: BufferHandle::new_host(ByteBuffer::from(slice)),
-                object_len: Some(total),
+                object_len_bytes: Some(total),
             }),
         );
     }

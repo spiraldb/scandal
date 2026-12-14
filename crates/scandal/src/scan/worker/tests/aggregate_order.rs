@@ -174,8 +174,8 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
                         // No queue of retained payloads behind the straggler.
                         let budget = io.scheduler.budget().expect("bounded scheduler");
                         assert_eq!(decoded.load(Ordering::Relaxed), 1);
-                        assert!(budget.in_use_bytes() <= 4096);
-                        assert_eq!(budget.cached_bytes(), 0);
+                        assert!(budget.active_bytes() <= 4096);
+                        assert_eq!(budget.resident_bytes(), 0);
                     }
                     let object = if parallel == (completed == 0) {
                         io.late
@@ -568,8 +568,8 @@ fn nested_directory_cannot_revoke_an_opaque_parent_file_permit() -> VortexResult
             }
         }
         assert_eq!(values, [11, 22, 33]);
-        assert_eq!(scan.resource_snapshot().active_file_count, 0);
-        assert_eq!(scan.resource_snapshot().peak_file_count, 1);
+        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+        assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
     }
     Ok(())
 }
@@ -607,8 +607,8 @@ fn checked_sum_inherits_one_file_permit_through_nested_files() -> VortexResult<(
             WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
             WorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
             WorkerProgress::Done => {
-                assert_eq!(scan.resource_snapshot().peak_file_count, 1);
-                assert_eq!(scan.resource_snapshot().active_file_count, 0);
+                assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
+                assert_eq!(scan.resource_snapshot().active_file_permits, 0);
                 assert_sum_overflow(worker.finish_aggregates());
                 return Ok(());
             }

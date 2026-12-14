@@ -110,10 +110,10 @@ fn one_morsel_keeps_its_remaining_segments_available_to_a_replacement_worker() -
             1,
             "a single suspended batch must not queue every slice"
         );
-        assert!(scan.resource_snapshot().ordered_bytes > 0);
+        assert!(scan.resource_snapshot().buffered_output_bytes > 0);
     }
     scan.cancel();
     assert!(scan.shared_work_exhausted());
-    assert_eq!(scan.resource_snapshot().ordered_bytes, 0);
+    assert_eq!(scan.resource_snapshot().buffered_output_bytes, 0);
     Ok(())
 }

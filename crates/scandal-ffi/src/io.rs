@@ -173,12 +173,15 @@ impl CallbackIoDriver {
 
     fn exec_sync_one(&self, pr: &PhysicalRead) -> SharedVortexResult<PhysicalReadResult> {
         match pr.read {
-            scandal::io::ByteRead::Range { offset, .. } => {
+            scandal::io::ByteRead::Range {
+                byte_offset: offset,
+                ..
+            } => {
                 let len = pr.read.len();
                 let buffer = self.read_range_sync_raw(pr.object, offset, len)?;
                 Ok(PhysicalReadResult::new(buffer, None))
             }
-            scandal::io::ByteRead::Suffix { len, .. } => {
+            scandal::io::ByteRead::Suffix { len_bytes: len, .. } => {
                 let size = self
                     .file_size(pr.object)
                     .map_err(|(_, msg)| vortex_err!("{msg}"))?;

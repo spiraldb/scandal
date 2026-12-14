@@ -155,7 +155,7 @@ impl ObjectBinding for Routes {
         // synchronous, including the runtime's ownership claim.
         let mut active = self.active.lock();
         if let Some(route) = active.get_mut(&object.identity) {
-            route.size = reconcile_size(route.size, object.len)?;
+            route.size = reconcile_size(route.size, object.object_len_bytes)?;
             return Ok(route.id);
         }
         let ordinal = object
@@ -168,8 +168,8 @@ impl ObjectBinding for Routes {
         if spec.identity != object.identity {
             vortex_bail!("object does not match snapshot entry {ordinal}");
         }
-        let size = reconcile_size(spec.len, object.len)?;
-        spec.len = size;
+        let size = reconcile_size(spec.object_len_bytes, object.object_len_bytes)?;
+        spec.object_len_bytes = size;
         spec.coalesce = self.coalesce;
         let (id, lease) = match (&self.source, &self.destination) {
             (Source::Local(files), Destination::Local(driver)) => {

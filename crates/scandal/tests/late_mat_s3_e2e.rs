@@ -8,11 +8,11 @@
 //! `3 GiB/s` NVMe) over `IoScheduler::take_reads` waves, verifying:
 //! 1. Small-payload S3 queries (TPC-H Q6 shape: 3 filter conjuncts + small projected payload)
 //!    collapse every morsel from 2+ RTT waves to **1 RTT wave**, fewer physical GETs, and lower
-//!    simulated wall time, with `fused_single_rtt_morsels == num_morsels`.
+//!    simulated wall time, with `morsels_offered_fused_reads == num_morsels`.
 //! 2. Moderate-selectivity (`~25%`) multi-MiB payload S3 queries warm EWMA on Morsel 0 and fuse all
 //!    remaining morsels into **1 RTT**, beating `AlwaysLate` on RTT waves and simulated wall time.
 //! 3. Highly selective (`~1%` / `0%` pruned morsels) multi-MiB payload S3 queries stay in **2-RTT**
-//!    late materialization (`late_mat_morsels == num_morsels`, `fused_single_rtt_morsels == 0`),
+//!    late materialization (`morsels_with_deferred_reads == num_morsels`, `morsels_offered_fused_reads == 0`),
 //!    issuing **zero payload I/O** on empty/filtered-out morsels.
 //! 4. Local NVMe (`50 µs` RTT) and default in-memory (`0 ns` RTT) objects stay 100% late-materialized
 //!    without regression.
@@ -265,7 +265,10 @@ fn drive_simulated_scan(
                     let len = read.read.len();
                     let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
                     wave_bytes = wave_bytes.saturating_add(len_u64);
-                    if let ByteRead::Range { offset, .. } = read.read
+                    if let ByteRead::Range {
+                        byte_offset: offset,
+                        ..
+                    } = read.read
                         && offset >= payload_offset_threshold
                     {
                         payload_bytes_fetched = payload_bytes_fetched.saturating_add(len_u64);
@@ -312,7 +315,7 @@ fn drive_simulated_scan(
 /// laid out column-major like Vortex / Parquet segments on object storage:
 /// - Filter columns live in `[0 .. payload_region_base)`
 /// - Payload column `extendedprice` lives far away in `[payload_region_base ..)` (`> 16 MiB` gap
-///   so `CoalesceConfig::object_store()` `distance = 1 MiB` cannot accidentally bridge filter and
+///   so `CoalesceConfig::object_store()` `max_gap_bytes = 1 MiB` cannot accidentally bridge filter and
 ///   payload without explicit 1-RTT `IoIntent::Fetch` fusion!).
 fn build_q6_columnar_plan(
     obj_id: ObjectId,
@@ -490,14 +493,14 @@ mod tests {
         assert_eq!(out_adap.rows_out, out_late.rows_out);
         assert_eq!(out_adap.rows_out.len(), num_morsels * 20);
         assert_eq!(
-            out_adap.telemetry.fused_single_rtt_morsels,
+            out_adap.telemetry.morsels_offered_fused_reads,
             u64::try_from(num_morsels).unwrap_or(0),
             "all 4 morsels with small 128 KiB payload on 50 ms S3 must fuse from Morsel 0"
         );
-        assert_eq!(out_adap.telemetry.late_mat_morsels, 0);
-        assert_eq!(out_late.telemetry.fused_single_rtt_morsels, 0);
+        assert_eq!(out_adap.telemetry.morsels_with_deferred_reads, 0);
+        assert_eq!(out_late.telemetry.morsels_offered_fused_reads, 0);
         assert_eq!(
-            out_late.telemetry.late_mat_morsels,
+            out_late.telemetry.morsels_with_deferred_reads,
             u64::try_from(num_morsels).unwrap_or(0)
         );
 
@@ -595,7 +598,7 @@ mod tests {
         assert_eq!(out_adap.rows_out, out_late.rows_out);
         assert_eq!(out_adap.rows_out.len(), num_morsels * 680);
         assert_eq!(
-            out_adap.telemetry.fused_single_rtt_morsels, 6,
+            out_adap.telemetry.morsels_offered_fused_reads, 6,
             "after Wave 1 (Morsels 0..1) warms EWMA, all 6 remaining morsels must fuse into 1-RTT"
         );
         assert!(
@@ -650,11 +653,11 @@ mod tests {
 
         assert_eq!(out_adap.rows_out.len(), 10);
         assert_eq!(
-            out_adap.telemetry.fused_single_rtt_morsels, 0,
+            out_adap.telemetry.morsels_offered_fused_reads, 0,
             "selective 2 MiB/morsel query on 50 ms S3 must stay 2-RTT across all 8 morsels"
         );
         assert_eq!(
-            out_adap.telemetry.late_mat_morsels,
+            out_adap.telemetry.morsels_with_deferred_reads,
             u64::try_from(num_morsels).unwrap_or(0)
         );
         // ZERO payload I/O on all 7 filtered-out morsels: only Morsel 5's 2 MiB payload is ever read!
@@ -748,11 +751,11 @@ mod tests {
 
             assert_eq!(out.rows_out.len(), 3 * 512);
             assert_eq!(
-                out.telemetry.fused_single_rtt_morsels, 0,
+                out.telemetry.morsels_offered_fused_reads, 0,
                 "low-RTT object (is_nvme={is_nvme}) must NEVER speculatively fuse payload into Wave 1"
             );
             assert_eq!(
-                out.telemetry.late_mat_morsels,
+                out.telemetry.morsels_with_deferred_reads,
                 u64::try_from(num_morsels).unwrap_or(0)
             );
             // Morsel 3 had 0 matching rows -> zero payload bytes read for Morsel 3!
@@ -824,7 +827,7 @@ mod tests {
 
         assert_eq!(out.rows_out.len(), num_morsels * 200);
         assert_eq!(
-            out.telemetry.fused_single_rtt_morsels,
+            out.telemetry.morsels_offered_fused_reads,
             u64::try_from(num_morsels).unwrap_or(0),
             "learned 60 ms RTT profile must trigger 1-RTT fusion across all morsels"
         );

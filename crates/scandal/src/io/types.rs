@@ -127,45 +127,45 @@ impl Default for IoLimits {
 
 /// Logical byte range or suffix on an object (`PR #12594`).
 ///
-/// `PartialEq` and `Hash` intentionally ignore `alignment` so identical `(offset, len)` ranges
+/// `PartialEq` and `Hash` intentionally ignore `alignment` so identical `(byte_offset, len_bytes)` ranges
 /// deduplicate into a single `StripeDemand` entry while upgrading required alignment to the maximum.
 #[derive(Copy, Clone, Debug)]
 pub enum ByteRead {
-    /// Positional read `[offset .. offset + len)` requiring `alignment`.
+    /// Positional read `[byte_offset .. byte_offset + len_bytes)` requiring `alignment`.
     Range {
-        offset: u64,
-        len: u32,
+        byte_offset: u64,
+        len_bytes: u32,
         alignment: Alignment,
     },
-    /// Tail read of the last `len` bytes of an object whose total size may not yet be known.
-    Suffix { len: u32 },
+    /// Tail read of the last `len_bytes` bytes of an object whose total size may not yet be known.
+    Suffix { len_bytes: u32 },
 }
 
 impl ByteRead {
     /// Constructs an unaligned (`Alignment::of::<u8>()`) positional range read.
     #[must_use]
-    pub fn range(offset: u64, len: u32) -> Self {
+    pub fn range(byte_offset: u64, len_bytes: u32) -> Self {
         Self::Range {
-            offset,
-            len,
+            byte_offset,
+            len_bytes,
             alignment: Alignment::of::<u8>(),
         }
     }
 
     /// Constructs an aligned positional range read.
     #[must_use]
-    pub const fn range_aligned(offset: u64, len: u32, alignment: Alignment) -> Self {
+    pub const fn range_aligned(byte_offset: u64, len_bytes: u32, alignment: Alignment) -> Self {
         Self::Range {
-            offset,
-            len,
+            byte_offset,
+            len_bytes,
             alignment,
         }
     }
 
-    /// Constructs a suffix read of `len` bytes from EOF.
+    /// Constructs a suffix read of `len_bytes` bytes from EOF.
     #[must_use]
-    pub const fn suffix(len: u32) -> Self {
-        Self::Suffix { len }
+    pub const fn suffix(len_bytes: u32) -> Self {
+        Self::Suffix { len_bytes }
     }
 
     /// File coordinates of a complete response, clipped to the known
@@ -173,40 +173,46 @@ impl ByteRead {
     #[must_use]
     pub fn response_range(self, extent: Option<u64>) -> Option<Range<u64>> {
         match self {
-            Self::Range { offset, len, .. } => {
-                let end = offset
-                    .saturating_add(u64::from(len))
+            Self::Range {
+                byte_offset,
+                len_bytes,
+                ..
+            } => {
+                let end = byte_offset
+                    .saturating_add(u64::from(len_bytes))
                     .min(extent.unwrap_or(u64::MAX));
-                Some(offset.min(end)..end)
+                Some(byte_offset.min(end)..end)
             }
-            Self::Suffix { len } => extent.map(|end| end.saturating_sub(u64::from(len))..end),
+            Self::Suffix { len_bytes } => {
+                extent.map(|end| end.saturating_sub(u64::from(len_bytes))..end)
+            }
         }
     }
 
     /// Positional reads may supply a prefix covering only some of the
     /// coalesced members. A suffix must end exactly at the reported EOF.
-    pub(crate) fn accepts(self, len: usize, extent: Option<u64>) -> bool {
-        if len > self.len() || extent == Some(u64::MAX) {
+    pub(crate) fn accepts(self, len_bytes: usize, extent: Option<u64>) -> bool {
+        if len_bytes > self.len() || extent == Some(u64::MAX) {
             return false;
         }
         self.response_range(extent).is_none_or(|range| {
             let expected = range.end - range.start;
             match self {
-                Self::Range { .. } => len as u64 <= expected,
-                Self::Suffix { .. } => len as u64 == expected,
+                Self::Range { .. } => len_bytes as u64 <= expected,
+                Self::Suffix { .. } => len_bytes as u64 == expected,
             }
         })
     }
 
     /// Resolve a suffix against one snapshot of the physical extent. Callers
     /// must use that same snapshot to choose a stripe and its demand key.
-    pub(crate) fn resolve_suffix(self, object_len: Option<u64>) -> Self {
-        match (self, object_len) {
-            (Self::Suffix { len }, Some(total)) => {
-                let actual = u64::from(len).min(total);
+    pub(crate) fn resolve_suffix(self, object_len_bytes: Option<u64>) -> Self {
+        match (self, object_len_bytes) {
+            (Self::Suffix { len_bytes }, Some(total)) => {
+                let actual = u64::from(len_bytes).min(total);
                 Self::range_aligned(
                     total - actual,
-                    u32::try_from(actual).unwrap_or(len),
+                    u32::try_from(actual).unwrap_or(len_bytes),
                     self.alignment(),
                 )
             }
@@ -219,21 +225,34 @@ impl ByteRead {
     #[must_use]
     pub const fn with_alignment(self, alignment: Alignment) -> Self {
         match self {
-            Self::Range { offset, len, .. } => Self::Range {
-                offset,
-                len,
+            Self::Range {
+                byte_offset,
+                len_bytes,
+                ..
+            } => Self::Range {
+                byte_offset,
+                len_bytes,
                 alignment,
             },
-            Self::Suffix { len } => Self::Suffix { len },
+            Self::Suffix { len_bytes } => Self::Suffix { len_bytes },
         }
     }
 
     /// A successful short prefix can still supply an entire member.
     pub(super) fn covers(self, member: Self, bytes: usize) -> bool {
         match (self, member) {
-            (Self::Range { offset: start, .. }, Self::Range { offset, len, .. }) => offset
+            (
+                Self::Range {
+                    byte_offset: start, ..
+                },
+                Self::Range {
+                    byte_offset,
+                    len_bytes,
+                    ..
+                },
+            ) => byte_offset
                 .checked_sub(start)
-                .is_some_and(|at| at.saturating_add(u64::from(len)) <= bytes as u64),
+                .is_some_and(|at| at.saturating_add(u64::from(len_bytes)) <= bytes as u64),
             _ => self == member,
         }
     }
@@ -246,11 +265,15 @@ impl ByteRead {
         }
         match (self, member) {
             (
-                Self::Range { offset: start, .. },
                 Self::Range {
-                    offset, alignment, ..
+                    byte_offset: start, ..
                 },
-            ) => offset
+                Self::Range {
+                    byte_offset,
+                    alignment,
+                    ..
+                },
+            ) => byte_offset
                 .checked_sub(start)
                 .is_some_and(|relative| relative.is_multiple_of(usize::from(alignment) as u64)),
             _ => self == member,
@@ -262,11 +285,11 @@ impl ByteRead {
     #[must_use]
     pub const fn len(&self) -> usize {
         match self {
-            Self::Range { len, .. } | Self::Suffix { len } => *len as usize,
+            Self::Range { len_bytes, .. } | Self::Suffix { len_bytes } => *len_bytes as usize,
         }
     }
 
-    /// Returns `true` if `len == 0`.
+    /// Returns `true` if `len_bytes == 0`.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -289,17 +312,17 @@ impl PartialEq for ByteRead {
         match (self, other) {
             (
                 Self::Range {
-                    offset: o1,
-                    len: l1,
+                    byte_offset: o1,
+                    len_bytes: l1,
                     ..
                 },
                 Self::Range {
-                    offset: o2,
-                    len: l2,
+                    byte_offset: o2,
+                    len_bytes: l2,
                     ..
                 },
             ) => o1 == o2 && l1 == l2,
-            (Self::Suffix { len: l1 }, Self::Suffix { len: l2 }) => l1 == l2,
+            (Self::Suffix { len_bytes: l1 }, Self::Suffix { len_bytes: l2 }) => l1 == l2,
             _ => false,
         }
     }
@@ -310,14 +333,18 @@ impl Eq for ByteRead {}
 impl Hash for ByteRead {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
-            Self::Range { offset, len, .. } => {
+            Self::Range {
+                byte_offset,
+                len_bytes,
+                ..
+            } => {
                 0u8.hash(state);
-                offset.hash(state);
-                len.hash(state);
+                byte_offset.hash(state);
+                len_bytes.hash(state);
             }
-            Self::Suffix { len } => {
+            Self::Suffix { len_bytes } => {
                 1u8.hash(state);
-                len.hash(state);
+                len_bytes.hash(state);
             }
         }
     }
@@ -498,7 +525,7 @@ impl PhysicalRead {
 #[derive(Clone, Debug)]
 pub struct PhysicalReadResult {
     pub bytes: BufferHandle,
-    pub object_len: Option<u64>,
+    pub object_len_bytes: Option<u64>,
 }
 
 /// A conflicting extent describes a different object. Narrowing the
@@ -525,7 +552,7 @@ impl PhysicalReadResult {
     /// Compare the response with an established object extent before
     /// publishing a view or interpreting a failed expansion as a miss.
     pub fn check_extent(&self, known: Option<u64>) -> SharedVortexResult<()> {
-        if let (Some(expected), Some(actual)) = (known, self.object_len)
+        if let (Some(expected), Some(actual)) = (known, self.object_len_bytes)
             && expected != actual
         {
             return Err(std::sync::Arc::new(VortexError::external(ExtentConflict)));
@@ -542,10 +569,13 @@ impl PhysicalReadResult {
             .is_some_and(|source| source.is::<ExtentConflict>())
     }
 
-    /// Wraps a completed `BufferHandle` with optional discovered `object_len`.
+    /// Wraps a completed `BufferHandle` with optional discovered `object_len_bytes`.
     #[must_use]
-    pub const fn new(bytes: BufferHandle, object_len: Option<u64>) -> Self {
-        Self { bytes, object_len }
+    pub const fn new(bytes: BufferHandle, object_len_bytes: Option<u64>) -> Self {
+        Self {
+            bytes,
+            object_len_bytes,
+        }
     }
 }
 

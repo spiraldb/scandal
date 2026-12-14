@@ -44,10 +44,10 @@ impl ScanWorker {
                 tasks.pending_count += 1;
                 tasks.pending_bytes = tasks
                     .pending_bytes
-                    .saturating_add(slot.est_bytes().max(MIN_PENDING_BYTES));
+                    .saturating_add(slot.estimated_bytes().max(MIN_PENDING_BYTES));
             } else {
                 tasks.ready_count += 1;
-                tasks.ready_bytes = tasks.ready_bytes.saturating_add(slot.est_bytes());
+                tasks.ready_bytes = tasks.ready_bytes.saturating_add(slot.estimated_bytes());
                 if slot.is_ready_unlock() {
                     tasks.has_ready_unlock = true;
                 } else {
@@ -99,8 +99,8 @@ impl ScanWorker {
                 || self.worker_capacity(),
                 || {
                     let conjuncts = &self.planner.request.program().conjuncts;
-                    self.stats.late_mat_morsels > 0
-                        && self.stats.fused_single_rtt_morsels == 0
+                    self.stats.morsels_with_deferred_reads > 0
+                        && self.stats.morsels_offered_fused_reads == 0
                         && self.late_mat_gate.mode == LateMaterializationMode::Adaptive
                         && !conjuncts.is_empty()
                         && (0..conjuncts.len()).all(|idx| {

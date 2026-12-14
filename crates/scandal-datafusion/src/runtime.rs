@@ -187,7 +187,8 @@ mod tests {
         assert_eq!(
             spec.coalesce,
             Some(
-                CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024).with_unconditional_gap(64 * 1024),
+                CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024)
+                    .with_unconditional_gap_bytes(64 * 1024),
             ),
             "ScanRuntime-backed cloud tables must register 256 KiB / 64 KiB CoalesceConfig!"
         );

@@ -109,7 +109,7 @@ fn cache_grant_rechecks_registration_and_new_waiters() {
             scheduler.take_reads(1, &mut replacements),
             usize::from(!unregister)
         );
-        assert_eq!(scheduler.resource_snapshot().retained_bytes, 0);
+        assert_eq!(scheduler.resource_snapshot().reclaimable_host_bytes, 0);
         assert!(scheduler.retained_stripes.is_empty());
         if !unregister {
             assert_eq!(replacements[0].read, target.read);
@@ -176,10 +176,7 @@ fn full_cache_preserves_live_slabs_and_supersession_wakes_outside_lock() {
             let bytes = BufferHandle::new_host(ByteBuffer::full(9, 64));
             scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
             assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
-            assert_eq!(
-                budget.external_cached_bytes(),
-                if offset == 0 { 64 } else { 128 }
-            );
+            assert_eq!(budget.resident_bytes(), if offset == 0 { 64 } else { 128 });
         }
         // A full cache declines the optional third wave. With spare capacity,
         // the newest wave supersedes the first and releases it after unlock.
@@ -192,7 +189,7 @@ fn full_cache_preserves_live_slabs_and_supersession_wakes_outside_lock() {
         assert_eq!(session.poll_completions(&mut Vec::new()), 1);
         assert_eq!(scheduler.take_reads(1, &mut Vec::new()), 0);
         drop(scope);
-        assert_eq!(budget.external_cached_bytes(), 0);
+        assert_eq!(budget.resident_bytes(), 0);
     }
 }
 
@@ -226,8 +223,8 @@ fn sparse_retained_delivery_outlives_the_slab_without_pinning_it() {
         assert_eq!(buffers[0].as_host().as_ptr().addr(), start);
         let retained = buffers.swap_remove(1);
         drop(buffers);
-        assert_eq!(budget.external_cached_bytes(), cached);
-        assert_eq!(scheduler.resource_snapshot().retained_bytes, cached);
+        assert_eq!(budget.resident_bytes(), cached);
+        assert_eq!(scheduler.resource_snapshot().reclaimable_host_bytes, cached);
 
         if cached != 0 {
             let _ = session.submit(shared, IoIntent::Fetch(FetchPriority::Normal));
@@ -244,8 +241,8 @@ fn sparse_retained_delivery_outlives_the_slab_without_pinning_it() {
             assert_eq!(scheduler.take_reads(1, &mut Vec::new()), 0);
         }
         drop(scope);
-        assert_eq!(budget.external_cached_bytes(), 0);
-        assert_eq!(scheduler.resource_snapshot().retained_bytes, 0);
+        assert_eq!(budget.resident_bytes(), 0);
+        assert_eq!(scheduler.resource_snapshot().reclaimable_host_bytes, 0);
         assert!(scheduler.retained_stripes.is_empty());
         assert!(!(start..start + 64).contains(&retained.as_host().as_ptr().addr()));
         assert_eq!(retained.as_host().as_slice(), vec![5; size as usize]);

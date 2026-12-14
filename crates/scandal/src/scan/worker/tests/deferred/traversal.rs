@@ -72,7 +72,7 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
     assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(2, &mut reads), 1);
-    assert_eq!(scan.resource_snapshot().active_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
     let WorkerProgress::Blocked(wait) = peer.step()? else {
         panic!("pending selected discovery can still publish work");
     };
@@ -80,7 +80,7 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
     drop(owner);
     assert!(wait.has_advanced());
     assert!(matches!(peer.step()?, WorkerProgress::Blocked(_)));
-    assert_eq!(scan.resource_snapshot().active_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
     scheduler.complete(
         reads[0].id,
         Ok(PhysicalReadResult::new(
@@ -105,9 +105,9 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
             WorkerProgress::Done => {
                 assert_eq!(actual, [20]);
                 let drained = scan.resource_snapshot();
-                assert_eq!(drained.active_file_count, 0);
-                assert_eq!(drained.peak_file_count, 1);
-                assert_eq!(drained.scheduler.submitted_bytes, 0);
+                assert_eq!(drained.active_file_permits, 0);
+                assert_eq!(drained.peak_file_permits, 1);
+                assert_eq!(drained.scheduler.in_flight_bytes, 0);
                 return Ok(());
             }
         }

@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 
 use vortex_error::VortexResult;
 
-use super::{ExpansionRequest, PrunedZones, ZoneAnswers, ZoneGrain};
+use super::{ExpansionRequest, ZoneAnswers, ZoneGrain, ZonePruningCounters};
 use crate::plan::{FieldId, LazyNode, MetadataRequest, NodeIo, Plan, SchemaProjection};
 
 #[cfg(test)]
@@ -40,7 +40,7 @@ impl ExpandedFile {
         request: &ExpansionRequest,
         io: &mut NodeIo<'_>,
     ) -> VortexResult<Self> {
-        let pruned = Arc::new(PrunedZones::default());
+        let pruned = Arc::new(ZonePruningCounters::default());
         let counted = request.clone().with_pruned(Arc::clone(&pruned));
         let plan = node.expand(&counted, io).await?;
         let (static_zones_pruned, dynamic_zones_pruned) =

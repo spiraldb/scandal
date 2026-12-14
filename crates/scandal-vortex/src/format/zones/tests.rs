@@ -201,7 +201,7 @@ fn assert_matches(answers: &ZoneAnswers, column: &[Option<i64>], zone_rows: usiz
         let values = rows.iter().flatten();
         let at = |i: usize| at(answers, i, z);
         assert_eq!(
-            answers.rows[z],
+            answers.zone_row_counts[z],
             u64::try_from(rows.len()).unwrap_or(0),
             "zone {z} rows"
         );
@@ -497,7 +497,10 @@ fn zone_table_answers_match_scalar_zone_answers() -> VortexResult<()> {
                         request
                     );
                 }
-                assert_eq!(table.rows, scalar.rows, "{ty} {null_pct}% rows");
+                assert_eq!(
+                    table.zone_row_counts, scalar.zone_row_counts,
+                    "{ty} {null_pct}% rows"
+                );
                 for (r, request) in requests.iter().enumerate() {
                     assert_eq!(
                         table.column(r)?.dtype(),

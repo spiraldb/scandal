@@ -11,7 +11,7 @@ use vortex_error::VortexResult;
 
 use super::PlanPart;
 use crate::ScanRequest;
-use crate::format::{ExpandedFile, ExpansionRequest, LayoutDemand, PrunedZones};
+use crate::format::{ExpandedFile, ExpansionRequest, LayoutDemand, ZonePruningCounters};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
 use crate::plan::{LazyLayout, LazyNode, NodeIo, PartitionRowIndex, PartitionSource, Plan};
 
@@ -506,7 +506,7 @@ fn inspecting_an_expansion_before_publication_counts_its_pruning_once() -> Vorte
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = NodeIo::new(&scope, &mut session);
-    let counts = Arc::new(PrunedZones::default());
+    let counts = Arc::new(ZonePruningCounters::default());
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
         .for_expansion(crate::compile::EvidenceEvaluator::default_session())
         .with_pruned(counts.clone());

@@ -433,7 +433,7 @@ impl ScanWorker {
     pub(super) fn poll_pending_kv_slot(
         &mut self,
         mut pending: ActiveKvLookup,
-        est_bytes: usize,
+        estimated_bytes: usize,
     ) -> VortexResult<bool> {
         let waker = Waker::from(Arc::clone(&self.wake_queue));
         let mut cx = Context::from_waker(&waker);
@@ -441,8 +441,10 @@ impl ScanWorker {
         let waiter = self.wake_queue.waiter();
         match pending.fut.as_mut().poll(&mut cx) {
             Poll::Pending => {
-                self.slots
-                    .push(WorkerTask::PendingKv { pending, est_bytes });
+                self.slots.push(WorkerTask::PendingKv {
+                    pending,
+                    estimated_bytes,
+                });
                 Ok(waiter.has_advanced())
             }
             Poll::Ready(hit_opt) => {
@@ -663,7 +665,7 @@ impl ScanWorker {
             return;
         }
         let rows_output = u64::try_from(arr.len()).unwrap_or(u64::MAX);
-        let est_bytes = usize::try_from(arr.nbytes())
+        let estimated_bytes = usize::try_from(arr.nbytes())
             .unwrap_or(usize::MAX)
             .saturating_add(64);
         let candidate = CacheStoreCandidate {
@@ -673,7 +675,7 @@ impl ScanWorker {
             storage_bytes_read: meta.storage_bytes_read,
             rows_scanned: meta.rows_scanned,
             rows_output,
-            estimated_bytes: est_bytes,
+            estimated_bytes,
             has_version_token: meta.has_version_token,
         };
         let _ = kv.maybe_enqueue_write(&candidate, || CacheWritePayload::Array {

@@ -38,7 +38,7 @@ impl ParquetFile {
             return Some(table.into_answers(columns.into_iter().flatten().collect()));
         }
         let fallback = scalar()?;
-        if fallback.fine != table.fine() || fallback.rows.as_slice() != table.rows() {
+        if fallback.fine != table.fine() || fallback.zone_row_counts.as_slice() != table.rows() {
             return Some(fallback);
         }
         let columns = columns
@@ -124,7 +124,7 @@ impl ParquetFile {
                     return None;
                 }
                 zones.push(FileZone {
-                    rows,
+                    row_count: rows,
                     stats,
                     sorted_descending,
                 });
@@ -158,7 +158,7 @@ impl ParquetFile {
             .filter_map(|(rg, stats)| {
                 let rows = u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0);
                 (rows > 0).then(|| FileZone {
-                    rows,
+                    row_count: rows,
                     stats: known_counts(stats, &dtype),
                     sorted_descending: leaf.and_then(|leaf| self.declared_sort(rg, leaf)),
                 })

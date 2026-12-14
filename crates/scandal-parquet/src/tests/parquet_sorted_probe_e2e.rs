@@ -1234,8 +1234,8 @@ mod tests {
                     for pr in reads {
                         let src = if pr.object == id0 { &b0 } else { &b1 };
                         let scandal::io::ByteRead::Range {
-                            offset,
-                            len,
+                            byte_offset: offset,
+                            len_bytes: len,
                             alignment,
                         } = pr.read
                         else {

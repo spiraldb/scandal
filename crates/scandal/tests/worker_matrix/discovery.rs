@@ -53,7 +53,8 @@ impl FileCatalog for Catalog {
 struct FooterFormat(Lowering);
 
 fn footer_read(object: &ObjectSpec) -> ByteRead {
-    let len = u32::try_from(object.len.expect("known footer length")).expect("small footer");
+    let len =
+        u32::try_from(object.object_len_bytes.expect("known footer length")).expect("small footer");
     ByteRead::range(0, len)
 }
 
@@ -148,13 +149,13 @@ async fn hold_first_footer(
         waiter = next;
     }
     let snapshot = scan.resource_snapshot();
-    assert_eq!(snapshot.active_file_count, 2);
-    assert_eq!(snapshot.scheduler.submitted_reads, 2);
+    assert_eq!(snapshot.active_file_permits, 2);
+    assert_eq!(snapshot.scheduler.in_flight_reads, 2);
     assert_eq!(
-        snapshot.scheduler.submitted_bytes,
+        snapshot.scheduler.in_flight_bytes,
         footers[0].read.len() + footers[1].read.len()
     );
-    assert_eq!(snapshot.scheduler.queued_reads, 0);
+    assert_eq!(snapshot.scheduler.queued_logical_reads, 0);
     let finish = |idx: usize, base: u8| {
         let target = footers[idx];
         let read = reads
@@ -169,7 +170,7 @@ async fn hold_first_footer(
     finish(1, 2);
     waiter.wait().await;
     let batches = collect(worker, Rendezvous::Solo).await;
-    assert_eq!(scan.resource_snapshot().active_file_count, 0);
+    assert_eq!(scan.resource_snapshot().active_file_permits, 0);
     finish(0, 0);
     batches
 }
@@ -241,9 +242,9 @@ fn dynamic_filter_preserves_bounded_footer_overlap_on_both_hosts() -> VortexResu
                 assert!(catalog.lowered[0].get().is_none());
                 assert!(catalog.lowered[1].get().is_some());
                 let snapshot = scan.resource_snapshot();
-                assert_eq!(snapshot.peak_file_count, 2);
-                assert_eq!(snapshot.scheduler.queued_reads, 0);
-                assert_eq!(snapshot.scheduler.submitted_reads, 0);
+                assert_eq!(snapshot.peak_file_permits, 2);
+                assert_eq!(snapshot.scheduler.queued_logical_reads, 0);
+                assert_eq!(snapshot.scheduler.in_flight_reads, 0);
                 let mut ctx = ExecutionCtx::new(scan.session().clone());
                 assert_eq!(batches.len(), 1);
                 let ids = batches[0].clone().execute::<PrimitiveArray>(&mut ctx)?;
@@ -357,7 +358,7 @@ fn metadata_overlaps_large_payload_without_lowering_ahead_of_feedback() -> Vorte
             batches
         };
         let batches = host.drive_tasks(std::iter::once(task));
-        assert_eq!(scan.resource_snapshot().active_file_count, 0);
+        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
         assert_eq!(batches.len(), 1);
         let mut ctx = ExecutionCtx::new(scan.session().clone());
         let ids = batches[0].clone().execute::<PrimitiveArray>(&mut ctx)?;

@@ -176,7 +176,11 @@ impl HostIoDriver for VortexReadAtDriver {
             };
             let align = pr.read.alignment();
             match pr.read {
-                ByteRead::Range { offset, len, .. } => {
+                ByteRead::Range {
+                    byte_offset: offset,
+                    len_bytes: len,
+                    ..
+                } => {
                     let length = usize::try_from(len).unwrap_or(0);
                     let handle = reader
                         .read_at(offset, length, align)
@@ -187,7 +191,7 @@ impl HostIoDriver for VortexReadAtDriver {
                     self.total_bytes.fetch_add(nbytes, Ordering::AcqRel);
                     Ok(PhysicalReadResult::new(handle, cached_len))
                 }
-                ByteRead::Suffix { len } => {
+                ByteRead::Suffix { len_bytes: len } => {
                     let total_size = match cached_len {
                         Some(sz) => sz,
                         None => {
@@ -275,11 +279,18 @@ impl HostIoDriver for VortexReadAtDriver {
             for pr in grp {
                 let align = pr.read.alignment();
                 match (pr.read, cached_len) {
-                    (ByteRead::Range { offset, len, .. }, _) => {
+                    (
+                        ByteRead::Range {
+                            byte_offset: offset,
+                            len_bytes: len,
+                            ..
+                        },
+                        _,
+                    ) => {
                         let length = usize::try_from(len).unwrap_or(0);
                         range_prs.push((pr, ReadAtRequest::new(offset, length, align)));
                     }
-                    (ByteRead::Suffix { len }, Some(total_size)) => {
+                    (ByteRead::Suffix { len_bytes: len }, Some(total_size)) => {
                         let actual = u64::from(len).min(total_size);
                         let offset = total_size - actual;
                         let length = usize::try_from(actual).unwrap_or(0);
@@ -507,7 +518,11 @@ impl HostIoDriver for SegmentSourceDriver {
 
             // Deliver full segment zero-copy when `0..raw_handle.len()`, or slice subrange cleanly!
             let sliced = match pr.read {
-                ByteRead::Range { offset, len, .. } => {
+                ByteRead::Range {
+                    byte_offset: offset,
+                    len_bytes: len,
+                    ..
+                } => {
                     let s = usize::try_from(offset).unwrap_or(0);
                     let e = s.saturating_add(usize::try_from(len).unwrap_or(0));
                     if s == 0 && e == raw_handle.len() {
@@ -522,7 +537,7 @@ impl HostIoDriver for SegmentSourceDriver {
                         )));
                     }
                 }
-                ByteRead::Suffix { len } => {
+                ByteRead::Suffix { len_bytes: len } => {
                     let l = usize::try_from(len).unwrap_or(0).min(raw_handle.len());
                     if l == raw_handle.len() {
                         raw_handle

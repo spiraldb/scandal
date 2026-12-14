@@ -11,7 +11,7 @@ pub struct IndexProbeCounters {
 
 /// A snapshot of [`IndexProbeCounters`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct IndexProbeCounts {
+pub struct IndexProbeSnapshot {
     /// Index probes that ran.
     pub probes: u64,
     /// Zones the probes proved hold no matching row.
@@ -31,8 +31,8 @@ impl IndexProbeCounters {
 
     /// The counts so far.
     #[must_use]
-    pub fn snapshot(&self) -> IndexProbeCounts {
-        IndexProbeCounts {
+    pub fn snapshot(&self) -> IndexProbeSnapshot {
+        IndexProbeSnapshot {
             probes: self.probes.load(Ordering::Acquire),
             zones_pruned: self.zones_pruned.load(Ordering::Acquire),
         }

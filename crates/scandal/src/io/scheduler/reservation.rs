@@ -173,7 +173,7 @@ impl ReadReleaseGuard<'_> {
                     .unwrap_host();
             let (owned, foreign) = import_host(raw, alignment);
             *retired = foreign.map(|bytes| {
-                PhysicalReadResult::new(BufferHandle::new_host(bytes), read.object_len)
+                PhysicalReadResult::new(BufferHandle::new_host(bytes), read.object_len_bytes)
             });
             let (buffer, pin) = permit.publish(owned);
             read.bytes = BufferHandle::new_host(buffer);
@@ -210,7 +210,7 @@ impl Drop for ReadReleaseGuard<'_> {
 #[must_use]
 pub struct ExtraReadBytesPermit<'a> {
     scheduler: &'a IoScheduler,
-    extra: usize,
+    extra_bytes: usize,
 }
 
 impl Drop for ExtraReadBytesPermit<'_> {
@@ -219,8 +219,8 @@ impl Drop for ExtraReadBytesPermit<'_> {
             .scheduler
             .in_flight_bytes
             .0
-            .fetch_sub(self.extra, Ordering::AcqRel);
-        debug_assert!(old >= self.extra);
+            .fetch_sub(self.extra_bytes, Ordering::AcqRel);
+        debug_assert!(old >= self.extra_bytes);
         self.scheduler.notify_driver();
     }
 }
@@ -229,13 +229,13 @@ impl IoScheduler {
     /// Admit an optional increase in transfer size. The caller separately
     /// owns storage for the larger response. Expansion cannot borrow
     /// past the window or consume another concurrency slot.
-    pub fn try_expand_read(&self, extra: usize) -> Option<ExtraReadBytesPermit<'_>> {
-        if extra == 0 || !self.reserve_window(extra, false) {
+    pub fn try_expand_read(&self, extra_bytes: usize) -> Option<ExtraReadBytesPermit<'_>> {
+        if extra_bytes == 0 || !self.reserve_window(extra_bytes, false) {
             return None;
         }
         Some(ExtraReadBytesPermit {
             scheduler: self,
-            extra,
+            extra_bytes,
         })
     }
 

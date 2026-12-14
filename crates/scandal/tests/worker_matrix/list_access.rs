@@ -200,7 +200,7 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
         }
         assert!(demanded);
         assert_eq!(metadata_decodes.load(Ordering::Relaxed), metadata_count);
-        assert_eq!(io.resource_snapshot().queued_reads, 0);
+        assert_eq!(io.resource_snapshot().queued_logical_reads, 0);
         if let Some(id) = held {
             assert!(io.retire_if_unused(id), "unused elements still retained");
             io.complete(id, ready());
@@ -209,7 +209,11 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
     }));
     let io = scan.resource_snapshot().scheduler;
     assert_eq!(
-        (io.queued_reads, io.submitted_reads, io.submitted_bytes),
+        (
+            io.queued_logical_reads,
+            io.in_flight_reads,
+            io.in_flight_bytes
+        ),
         (0, 0, 0)
     );
     assert_eq!(

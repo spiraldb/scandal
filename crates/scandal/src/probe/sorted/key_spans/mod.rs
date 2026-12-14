@@ -141,7 +141,7 @@ impl KeySpanRequest {
         let nulls = answers.counts(NULLS, ctx)?;
         let mut spans = Vec::with_capacity(answers.zone_count());
         for (idx, range) in answers.row_ranges().enumerate() {
-            let rows = answers.rows[idx];
+            let rows = answers.zone_row_counts[idx];
             let null_count = nulls[idx];
             if null_count == Some(rows) {
                 spans.push((range, ZoneKeySpan::NullOnly));

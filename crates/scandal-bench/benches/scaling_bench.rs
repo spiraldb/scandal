@@ -763,8 +763,8 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                         ReadTarget::new(
                             obj,
                             ByteRead::Range {
-                                offset: base + off,
-                                len: 4096,
+                                byte_offset: base + off,
+                                len_bytes: 4096,
                                 alignment: Alignment::new(1),
                             },
                         ),
@@ -777,7 +777,7 @@ fn run_contention_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                             r.id,
                             Ok(PhysicalReadResult {
                                 bytes: BufferHandle::new_host(ByteBuffer::copy_from([0u8; 4096])),
-                                object_len: None,
+                                object_len_bytes: None,
                             }),
                         );
                     }
@@ -932,7 +932,7 @@ impl HostIoDriver for MemBurnDriver {
             black_box(blake3::hash(&slice));
             Ok(PhysicalReadResult {
                 bytes: BufferHandle::new_host(ByteBuffer::from(slice.to_vec())),
-                object_len: None,
+                object_len_bytes: None,
             })
         })
     }
@@ -978,8 +978,8 @@ fn run_cloud_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                             ReadTarget::new(
                                 obj,
                                 ByteRead::Range {
-                                    offset: off,
-                                    len: chunk_size as u32,
+                                    byte_offset: off,
+                                    len_bytes: chunk_size as u32,
                                     alignment: Alignment::new(1),
                                 },
                             ),

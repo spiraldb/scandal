@@ -363,8 +363,8 @@ fn final_limit_batch_releases_undispatched_grants_without_repoll() -> VortexResu
         .start();
     let mut worker = scan.worker();
     assert!(matches!(worker.step()?, WorkerProgress::Batch(_)));
-    assert_eq!(scan.resource_snapshot().peak_file_count, 1);
-    assert_eq!(scan.resource_snapshot().active_file_count, 0);
+    assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
+    assert_eq!(scan.resource_snapshot().active_file_permits, 0);
     assert!(scan.shared_work_exhausted());
     drop(worker);
     Ok(())

@@ -671,14 +671,14 @@ impl ParquetStatsExtractor {
                         stats.project_to_subrange(len, rows)
                     };
                     zones.zones.push(FileZone {
-                        rows: len,
+                        row_count: len,
                         stats,
                         sorted_descending: None,
                     });
                 }
             } else {
                 zones.zones.push(FileZone {
-                    rows,
+                    row_count: rows,
                     stats: stats.clone(),
                     sorted_descending: None,
                 });

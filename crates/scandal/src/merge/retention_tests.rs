@@ -125,7 +125,7 @@ fn refills_reuse_one_segment_then_yield_the_entire_budget_to_the_tail() -> Vorte
             expect_keys(&mut merge, &[key, key + 1])?;
             assert!(!scheduler.has_pending_io());
         }
-        assert_eq!(budget.cached_bytes(), head.len());
+        assert_eq!(budget.resident_bytes(), head.len());
         if matches!(exit, Exit::DropPrefix) {
             drop(merge);
         } else {
@@ -171,7 +171,7 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
     .with_window_rows(1);
     for index in 0_u8..12 {
         assert!(matches!(merge.step()?, MergeProgress::Blocked(_)));
-        assert_eq!(scheduler.resource_snapshot().retained_bytes, 0);
+        assert_eq!(scheduler.resource_snapshot().reclaimable_host_bytes, 0);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
         let bytes = ByteBuffer::from(vec![index; 16]);
@@ -180,9 +180,9 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
             Ok(PhysicalReadResult::new(BufferHandle::new_host(bytes), None)),
         );
         expect_keys(&mut merge, &[i64::from(index)])?;
-        assert!(scheduler.resource_snapshot().retained_bytes <= 16);
+        assert!(scheduler.resource_snapshot().reclaimable_host_bytes <= 16);
     }
     assert!(matches!(merge.step()?, MergeProgress::Done));
-    assert_eq!(scheduler.resource_snapshot().retained_bytes, 0);
+    assert_eq!(scheduler.resource_snapshot().reclaimable_host_bytes, 0);
     Ok(())
 }

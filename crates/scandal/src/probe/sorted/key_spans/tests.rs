@@ -40,7 +40,7 @@ fn spans(
         );
     }
     let answers = ZoneAnswers {
-        rows: zones.iter().map(|z| z.rows).collect(),
+        zone_row_counts: zones.iter().map(|z| z.rows).collect(),
         columns,
         fine: false,
     };
@@ -149,7 +149,7 @@ fn a_zone_that_may_hold_nan_needs_a_nan_key() {
 #[test]
 fn a_float_zone_that_may_hold_nan_stretches_to_nan() {
     let answers = ZoneAnswers {
-        rows: [4_u64, 4].into_iter().collect(),
+        zone_row_counts: [4_u64, 4].into_iter().collect(),
         columns: vec![
             PrimitiveArray::from_option_iter([Some(1.0_f64), Some(10.0)]).into_array(),
             PrimitiveArray::from_option_iter([Some(9.0_f64), Some(19.0)]).into_array(),

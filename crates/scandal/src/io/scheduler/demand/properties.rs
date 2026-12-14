@@ -16,7 +16,12 @@ use crate::io::{
 };
 
 fn extent(read: ByteRead) -> Range<u64> {
-    let ByteRead::Range { offset, len, .. } = read else {
+    let ByteRead::Range {
+        byte_offset: offset,
+        len_bytes: len,
+        ..
+    } = read
+    else {
         panic!("positional demand")
     };
     offset..offset + u64::from(len)
@@ -51,8 +56,8 @@ fn drain(reads: &[ByteRead], cfg: CoalesceConfig, separated: bool) -> bool {
     let mut pending = BTreeMap::new();
     for &read in reads {
         let ByteRead::Range {
-            offset,
-            len,
+            byte_offset: offset,
+            len_bytes: len,
             alignment,
         } = read
         else {
@@ -82,8 +87,8 @@ fn drain(reads: &[ByteRead], cfg: CoalesceConfig, separated: bool) -> bool {
 
     for &seed in reads {
         let ByteRead::Range {
-            offset,
-            len,
+            byte_offset: offset,
+            len_bytes: len,
             alignment,
         } = seed
         else {
@@ -106,14 +111,14 @@ fn drain(reads: &[ByteRead], cfg: CoalesceConfig, separated: bool) -> bool {
         let useful = union(group.iter().map(|m| m.0));
         bridged |= useful.len() > 1;
         assert!(covers(physical, &useful), "{physical:?} {group:?}");
-        assert!(physical.len() as u64 <= cfg.max_size);
+        assert!(physical.len() as u64 <= cfg.max_span_bytes);
         // Only disjoint, non-touching byte-aligned inputs guarantee every
         // acceptance crosses a conditional gap. Test density only there.
         if separated {
             let bytes: u64 = useful.iter().map(|r| r.end - r.start).sum();
             assert!(physical.len() as u64 <= 2 * bytes, "{physical:?} {group:?}");
             for pair in useful.windows(2) {
-                assert!(pair[1].start - pair[0].end <= cfg.distance);
+                assert!(pair[1].start - pair[0].end <= cfg.max_gap_bytes);
             }
         }
         for &(read, placement) in &group {
@@ -156,7 +161,7 @@ fn check_delivery(reads: &[ByteRead], cfg: CoalesceConfig) -> bool {
     let mut queue = Vec::new();
     while io.take_reads(1, &mut queue) == 1 {
         let request = queue.pop().unwrap();
-        assert!(request.read.len() as u64 <= cfg.max_size);
+        assert!(request.read.len() as u64 <= cfg.max_span_bytes);
         let span = extent(request.read);
         let covered = reads.iter().copied().filter(|read| {
             let wanted = extent(*read);
@@ -218,7 +223,7 @@ fn coalesced_drain_conserves_members_and_delivers_exact_bytes() {
         ],
     ] {
         for cap in [8, 12, 13, 14, 24] {
-            let cfg = CoalesceConfig::new(8, cap).with_unconditional_gap(0);
+            let cfg = CoalesceConfig::new(8, cap).with_unconditional_gap_bytes(0);
             for _ in 0..reads.len() {
                 planned_gap |= drain(&reads, cfg, false);
                 issued_gap |= check_delivery(&reads, cfg);
@@ -232,7 +237,7 @@ fn coalesced_drain_conserves_members_and_delivers_exact_bytes() {
     );
     // A nine-byte gap with twelve useful bytes fits the density and
     // length bounds. Only the eight-byte distance rule excludes it.
-    let cfg = CoalesceConfig::new(8, 24).with_unconditional_gap(0);
+    let cfg = CoalesceConfig::new(8, 24).with_unconditional_gap_bytes(0);
     for pair in [[r(8, 6), r(23, 6)], [r(23, 6), r(8, 6)]] {
         assert!(!drain(&pair, cfg, true));
     }
@@ -243,7 +248,7 @@ fn coalesced_drain_conserves_members_and_delivers_exact_bytes() {
                 for _ in 0..reads.len() {
                     drain(
                         &reads,
-                        CoalesceConfig::new(8, cap).with_unconditional_gap(0),
+                        CoalesceConfig::new(8, cap).with_unconditional_gap_bytes(0),
                         true,
                     );
                     reads.rotate_left(1);

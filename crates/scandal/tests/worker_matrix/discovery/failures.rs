@@ -128,7 +128,7 @@ fn dynamic_limit_only_reports_discovery_errors_on_demand() -> VortexResult<()> {
             };
             let batches = host.drive_tasks(std::iter::once(task));
             assert_eq!(batches.len(), usize::from(value == 3));
-            assert_eq!(scan.resource_snapshot().active_file_count, 0);
+            assert_eq!(scan.resource_snapshot().active_file_permits, 0);
         }
     }
     Ok(())
@@ -186,7 +186,7 @@ fn failed_speculation_waits_for_the_demanded_footer() -> VortexResult<()> {
                 batches
             };
             let batches = host.drive_tasks(std::iter::once(task));
-            assert_eq!(scan.resource_snapshot().active_file_count, 0);
+            assert_eq!(scan.resource_snapshot().active_file_permits, 0);
             assert_eq!(batches.len(), 1);
             let mut ctx = ExecutionCtx::new(scan.session().clone());
             let ids = batches[0].clone().execute::<PrimitiveArray>(&mut ctx)?;

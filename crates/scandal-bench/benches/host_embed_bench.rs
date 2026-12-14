@@ -11,7 +11,7 @@
 //!    Vortex & Parquet zones in `0` leaf I/O with exact joined-row + `u128` key-sum parity vs unpruned scan.
 //! 3. **Suite 3 — `LIMIT 100` & `LIMIT 10_000` Early-Cancel** (`lineitem_sf1`, `6,000,000` rows, NVMe & `s3_50ms`):
 //!    `RecordBatchStream` + `ScanBuilder::with_row_limit`, proving early I/O cancellation, `cancelled_early == true`,
-//!    and **`0 B` leaked `SegmentBudget` permits** (`budget.in_use_bytes() == 0`).
+//!    and **`0 B` leaked `SegmentBudget` permits** (`budget.active_bytes() == 0`).
 //! 4. **Suite 4 — ORC 1-RTT Coalescing (`S7`) + 4-Format Heterogeneous `Plan::RowSequence([Vortex, Parquet, Iceberg, ORC])`
 //!    Unified `RecordBatchStream`** on NVMe & `s3_50ms`.
 //!
@@ -176,11 +176,11 @@ impl NvmePreadDriver {
         };
         let (offset, len, align, obj_len) = match pr.read {
             ByteRead::Range {
-                offset,
-                len,
+                byte_offset: offset,
+                len_bytes: len,
                 alignment,
             } => (offset, usize::try_from(len).unwrap_or(0), alignment, None),
-            ByteRead::Suffix { len } => {
+            ByteRead::Suffix { len_bytes: len } => {
                 let take = u64::from(len).min(file_len);
                 (
                     file_len.saturating_sub(take),
@@ -1192,7 +1192,7 @@ async fn bench_dynamic_filter_case(
             None => (nvme_drv.total_gets() as u64, nvme_drv.total_bytes()),
         };
         if iter > 0 {
-            samples.push((elapsed_ms, gets, bytes, tel.zones_pruned_dynamic));
+            samples.push((elapsed_ms, gets, bytes, tel.dynamic_zones_pruned));
         }
     }
 
@@ -1528,7 +1528,7 @@ async fn bench_row_limit_case(
         drop(stage_scope);
         drop(scheduler);
 
-        let leaked = budget.in_use_bytes();
+        let leaked = budget.active_bytes();
         if total_rows != expected_rows {
             return Err(format!("expected {expected_rows} rows, got {total_rows}").into());
         }
@@ -1960,7 +1960,10 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         // 1. Read ORC FileFooter (`4 KiB` suffix).
         {
             let mut b = ReadBatchBuilder::with_capacity(1);
-            b.add_fetch(ReadTarget::new(obj_id, ByteRead::Suffix { len: 4_096 }));
+            b.add_fetch(ReadTarget::new(
+                obj_id,
+                ByteRead::Suffix { len_bytes: 4_096 },
+            ));
             let batch = scope.submit_batch(&mut sess, b, FetchPriority::Pioneer);
             wait_read_batch(&batch, &scheduler, host_drv.as_ref()).await?;
         }

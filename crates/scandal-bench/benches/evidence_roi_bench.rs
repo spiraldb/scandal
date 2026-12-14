@@ -204,8 +204,8 @@ fn build_or_load_dataset(dir: &Path) -> BenchResult<Arc<PreparedDataset>> {
         TOTAL_ZONES
     ];
 
-    let est_bytes = 380 * 1024 * 1024;
-    let mut buf = Vec::with_capacity(est_bytes);
+    let estimated_bytes = 380 * 1024 * 1024;
+    let mut buf = Vec::with_capacity(estimated_bytes);
 
     // 1. `c_rand: i32` (32 KiB/zone) — uniform random in 0..1_000_000 (0% zones satisfied/falsified).
     let col_rand = append_column_region(&mut buf, ZONE_ROWS * 4, |z, dst| {

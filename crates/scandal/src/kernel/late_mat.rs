@@ -80,14 +80,14 @@ impl ObjectLatencyProfile {
 
     /// Infers a conservative [`ObjectLatencyProfile`] from an optional [`CoalesceConfig`] when no
     /// explicit latency profile was attached to an [`crate::io::ObjectSpec`]:
-    /// - `distance >= 256 KiB` (cloud object store presets) -> [`Self::object_store()`] (`50 ms`, `100 MiB/s`)
-    /// - `0 < distance < 256 KiB` (NVMe / point-probe presets) -> [`Self::nvme()`] (`50 µs`, `3 GiB/s`)
-    /// - `None` or `distance == 0` (in-memory / custom test mocks) -> [`Self::in_memory()`] (`0 ns`)
+    /// - `max_gap_bytes >= 256 KiB` (cloud object store presets) -> [`Self::object_store()`] (`50 ms`, `100 MiB/s`)
+    /// - `0 < max_gap_bytes < 256 KiB` (NVMe / point-probe presets) -> [`Self::nvme()`] (`50 µs`, `3 GiB/s`)
+    /// - `None` or `max_gap_bytes == 0` (in-memory / custom test mocks) -> [`Self::in_memory()`] (`0 ns`)
     #[must_use]
     pub const fn infer_from_coalesce(coalesce: Option<CoalesceConfig>) -> Self {
         match coalesce {
-            Some(cfg) if cfg.distance >= 256 * 1024 => Self::object_store(),
-            Some(cfg) if cfg.distance > 0 => Self::nvme(),
+            Some(cfg) if cfg.max_gap_bytes >= 256 * 1024 => Self::object_store(),
+            Some(cfg) if cfg.max_gap_bytes > 0 => Self::nvme(),
             _ => Self::in_memory(),
         }
     }

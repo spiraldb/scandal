@@ -52,7 +52,7 @@ async fn an_open_file_completes_in_the_acknowledging_poll() -> Result<(), Box<dy
             .receive(&request, None, Instant::now(), get)
             .now_or_never()
             .ok_or("file transfer escaped its poll")??;
-        assert_eq!(result.object_len, Some(content.len() as u64));
+        assert_eq!(result.object_len_bytes, Some(content.len() as u64));
         assert_eq!(
             result.bytes.as_host().as_slice(),
             &content[usize::try_from(range.start)?..usize::try_from(range.end)?]

@@ -133,9 +133,12 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     scope.flush(&mut session);
 
     let queued = sched.resource_snapshot();
-    assert_eq!((queued.queued_reads, queued.queued_bytes), (2, 8192));
-    assert_eq!(queued.submitted_bytes, 0);
-    assert_eq!(queued.retained_bytes, 0);
+    assert_eq!(
+        (queued.queued_logical_reads, queued.queued_logical_bytes),
+        (2, 8192)
+    );
+    assert_eq!(queued.in_flight_bytes, 0);
+    assert_eq!(queued.reclaimable_host_bytes, 0);
 
     let mut phys = Vec::new();
     assert_eq!(sched.take_reads(1, &mut phys), 1);
@@ -145,11 +148,14 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
 
     let dispatched = sched.resource_snapshot();
     assert_eq!(
-        (dispatched.queued_reads, dispatched.queued_bytes),
+        (
+            dispatched.queued_logical_reads,
+            dispatched.queued_logical_bytes
+        ),
         (1, 4096)
     );
-    assert_eq!(dispatched.submitted_reads, 1);
-    assert_eq!(dispatched.submitted_bytes, phys[0].read.len());
+    assert_eq!(dispatched.in_flight_reads, 1);
+    assert_eq!(dispatched.in_flight_bytes, phys[0].read.len());
 
     // Complete with a giant 14 MiB backing buffer (`slice_len * 4 < parent_len` -> 3,584x ratio!).
     let giant_buf = ByteBuffer::full(0x5A, phys[0].read.len());
@@ -163,20 +169,20 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     );
 
     let completed = sched.resource_snapshot();
-    assert_eq!(completed.submitted_bytes, 0);
+    assert_eq!(completed.in_flight_bytes, 0);
     // Sparse announcements keep their detached slices without pinning the
     // parent slab as well.
-    assert_eq!(completed.retained_bytes, 9 * 4096);
+    assert_eq!(completed.reclaimable_host_bytes, 9 * 4096);
     assert_eq!(
         budget.resident_bytes(),
-        completed.retained_bytes + phys[0].read.len()
+        completed.reclaimable_host_bytes + phys[0].read.len()
     );
 
     let mut responses = Vec::new();
     assert_eq!(session.poll_completions(&mut responses), 1);
     assert_eq!(responses[0].request_id, fetch_pioneer);
     drop(responses);
-    assert_eq!(budget.resident_bytes(), completed.retained_bytes);
+    assert_eq!(budget.resident_bytes(), completed.reclaimable_host_bytes);
 
     // Now Fetch the previously `Announce`d 4 KiB slice -> MUST hit `DemandEntryState::Held` in 0 I/O
     // AND its pointer MUST be detached outside `giant_addr_range` (`S9`!).
@@ -199,7 +205,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     );
 
     drop(scope);
-    assert_eq!(sched.resource_snapshot().retained_bytes, 0);
+    assert_eq!(sched.resource_snapshot().reclaimable_host_bytes, 0);
     assert_eq!(budget.resident_bytes(), 4096);
     drop(hit_out);
     assert_eq!(budget.total_bytes(), 0);
@@ -423,7 +429,7 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
         )),
     );
     assert!(batch1.is_ready());
-    assert_eq!(budget.cached_bytes(), 65_536);
+    assert_eq!(budget.resident_bytes(), 65_536);
 
     // Sibling workers sharing `scope` hit `DemandEntryState::Held` synchronously with 0 physical reads!
     let mut b2 = ReadBatchBuilder::with_capacity(1);
@@ -440,7 +446,7 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     assert_eq!(sched.take_reads(4, &mut phys), 0);
 
     drop(scope);
-    assert_eq!(sched.resource_snapshot().retained_bytes, 0);
+    assert_eq!(sched.resource_snapshot().reclaimable_host_bytes, 0);
     drop((batch1, batch3));
     assert_eq!(budget.resident_bytes(), 65_536);
     drop(batch2);
@@ -488,7 +494,7 @@ fn device_coalescing_falls_back_to_uncoalesced_seed_under_tight_vram_without_ove
     let mut phys = Vec::new();
     assert_eq!(sched.take_reads(4, &mut phys), 1);
     assert_eq!(phys[0].read, ByteRead::range(0, 8 * 1024));
-    assert_eq!(budget.device_in_use_bytes(dev), 16 * 1024);
+    assert_eq!(budget.device_active_bytes(dev), 16 * 1024);
 
     // Completing the first 8 KiB read frees 8 KiB VRAM so the second 8 KiB read dispatches cleanly!
     sched.complete(
@@ -501,7 +507,7 @@ fn device_coalescing_falls_back_to_uncoalesced_seed_under_tight_vram_without_ove
     phys.clear();
     assert_eq!(sched.take_reads(4, &mut phys), 1);
     assert_eq!(phys[0].read, ByteRead::range(8 * 1024, 8 * 1024));
-    assert_eq!(budget.device_in_use_bytes(dev), 16 * 1024);
+    assert_eq!(budget.device_active_bytes(dev), 16 * 1024);
 
     sched.complete(
         phys[0].id,
@@ -511,7 +517,7 @@ fn device_coalescing_falls_back_to_uncoalesced_seed_under_tight_vram_without_ove
         )),
     );
     drop(held_permit);
-    assert_eq!(budget.device_in_use_bytes(dev), 0);
+    assert_eq!(budget.device_active_bytes(dev), 0);
 
     let mut done = Vec::new();
     assert_eq!(session.poll_completions(&mut done), 2);
@@ -626,7 +632,7 @@ fn bounded_lookahead_admits_smaller_read_behind_oversized_head() {
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(20_000, 1)));
         drop(scope.submit_batch(&mut session, b, FetchPriority::Normal));
     }
-    assert_eq!(sched.resource_snapshot().queued_reads, 2);
+    assert_eq!(sched.resource_snapshot().queued_logical_reads, 2);
     let _ = session.submit(ReadTarget::new(obj, ByteRead::range(30_000, 2048)), intent);
     scope.flush(&mut session);
 
@@ -707,7 +713,9 @@ fn concurrent_shard_publication_preserves_neighbors_and_pinned_readers() {
             for _ in 0..128 {
                 for i in [1, 15, 17, 31, 32] {
                     assert_eq!(scheduler.register(spec(i)), ObjectId(i));
-                    let len = scheduler.registration(ObjectId(i)).and_then(|s| s.len);
+                    let len = scheduler
+                        .registration(ObjectId(i))
+                        .and_then(|s| s.object_len_bytes);
                     assert_eq!(len, Some(u64::from(i)));
                 }
             }
@@ -760,7 +768,7 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
     // Inspecting a candidate never hides it from an independent driver.
     let (_, (object, index), _) = sched.ready_stripes.candidates().next().unwrap();
     assert!(sched.has_formable_io());
-    assert_eq!(budget.in_use_bytes(), 64);
+    assert_eq!(budget.active_bytes(), 64);
     sched.complete(
         reads[0].id,
         Ok(PhysicalReadResult::new(
@@ -778,7 +786,7 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
             None,
         )),
     );
-    assert_eq!(budget.in_use_bytes(), 0);
+    assert_eq!(budget.active_bytes(), 0);
 }
 
 #[test]
@@ -809,7 +817,7 @@ fn retirement_retains_physical_credit_until_host_completion() {
     assert!(sched.registration(a).is_none());
     assert_eq!(sched.in_flight_reads(), 1);
     assert_eq!(sched.in_flight_bytes(), 64);
-    assert_eq!(budget.in_use_bytes(), 64);
+    assert_eq!(budget.active_bytes(), 64);
     assert_eq!(sched.take_reads(1, &mut physical), 0);
 
     let waiter = sched.driver_waiter();
@@ -824,16 +832,16 @@ fn retirement_retains_physical_credit_until_host_completion() {
     };
     finish(physical[0].id);
     assert!(waiter.has_advanced());
-    assert_eq!(budget.in_use_bytes(), 0);
+    assert_eq!(budget.active_bytes(), 0);
     assert_eq!(sched.take_reads(1, &mut physical), 1);
     assert_eq!(physical[1].object, b);
 
     // Duplicate completion of A cannot release B's credit or deliver A twice.
     finish(physical[0].id);
     assert_eq!(sched.in_flight_reads(), 1);
-    assert_eq!(budget.in_use_bytes(), 64);
+    assert_eq!(budget.active_bytes(), 64);
     finish(physical[1].id);
-    assert_eq!(budget.in_use_bytes(), 0);
+    assert_eq!(budget.active_bytes(), 0);
     done.clear();
     assert_eq!(session.poll_completions(&mut done), 1);
     assert_eq!(done[0].request_id, second);
@@ -871,12 +879,12 @@ fn retirement_and_host_cancellation_release_each_stripe_once() {
         let replacement = sched.register(spec.clone());
         assert_ne!(id, replacement);
         assert_eq!(sched.in_flight_reads(), 2);
-        assert_eq!(budget.in_use_bytes(), 128);
+        assert_eq!(budget.active_bytes(), 128);
         cancel(reads[2].id);
         cancel(reads[0].id);
         assert_eq!(sched.in_flight_bytes(), 64);
         cancel(reads[1].id);
-        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(budget.active_bytes(), 0);
         assert!(!sched.has_pending_io());
         let mut done = Vec::new();
         assert_eq!(session.poll_completions(&mut done), 3);

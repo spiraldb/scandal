@@ -68,7 +68,7 @@ fn budget_wakes_after_unlocking_withdrawn_and_consumed_cache_entries() {
         assert_eq!(scheduler.take_reads(2, &mut reads), 1);
         let bytes = BufferHandle::new_host(ByteBuffer::full(1, len));
         scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
-        assert_eq!(budget.external_cached_bytes(), len);
+        assert_eq!(budget.resident_bytes(), len);
 
         let wake = Arc::new(BudgetWake {
             shard: scheduler.shard(object).unwrap_or_else(|| unreachable!()),
@@ -96,7 +96,7 @@ fn budget_wakes_after_unlocking_withdrawn_and_consumed_cache_entries() {
             }
         }
         assert!(wake.woke.load(Ordering::Relaxed));
-        assert_eq!(budget.external_cached_bytes(), 0);
+        assert_eq!(budget.resident_bytes(), 0);
     }
 }
 
@@ -186,5 +186,5 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
     assert!(scheduler.read_residency_hint(request(gap)));
     drop(child);
     assert!(!scheduler.read_residency_hint(request(gap)));
-    assert_eq!(scheduler.resource_snapshot().retained_bytes, 0);
+    assert_eq!(scheduler.resource_snapshot().reclaimable_host_bytes, 0);
 }

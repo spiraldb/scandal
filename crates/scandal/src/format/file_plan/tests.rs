@@ -60,7 +60,7 @@ impl LazyNode for Footer {
         }
         let count = Scalar::from(0_u64).into_nullable();
         Some(ZoneAnswers {
-            rows: self.lengths.iter().copied().collect(),
+            zone_row_counts: self.lengths.iter().copied().collect(),
             columns: vec![ConstantArray::new(count, self.lengths.len()).into_array()],
             fine: true,
         })
@@ -129,7 +129,7 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
     );
     let full = WindowedPlan::slice(&plan, 0..4)?;
     let partial = WindowedPlan::slice(&plan, 1..4)?;
-    assert_eq!(ask(&full).unwrap().rows.as_slice(), &[1, 3]);
+    assert_eq!(ask(&full).unwrap().zone_row_counts.as_slice(), &[1, 3]);
     assert!(ask(&partial).is_none());
     let runs = plan.split_runs(2, None)?;
     assert_eq!(runs.len(), 2);

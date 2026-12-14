@@ -72,13 +72,13 @@ fn a_device_transfer_cannot_deliver_unfunded_host_memory() {
     );
     let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
-    assert_eq!(budget.device_in_use_bytes(dev), 64);
+    assert_eq!(budget.device_active_bytes(dev), 64);
     ack.complete(Ok(PhysicalReadResult::new(
         BufferHandle::new_host(ByteBuffer::full(3, 64)),
         None,
     )));
     assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
-    assert_eq!(budget.device_in_use_bytes(dev), 0);
+    assert_eq!(budget.device_active_bytes(dev), 0);
     assert_eq!(ledger.charged(), 0);
 }
 

@@ -335,7 +335,7 @@ impl ScanWorker {
                 }
                 let complete = !(0..count).any(|slot| demand.outstanding(slot));
                 if complete {
-                    self.stats.zones_folded_zero_io += 1;
+                    self.stats.nodes_answered_from_metadata += 1;
                     self.flush_telemetry();
                     self.registration.output.retire_if_placed(range);
 

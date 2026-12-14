@@ -148,7 +148,7 @@ impl Trial {
         live.push((probe, wait));
         assert!(live.iter().all(|(_, w)| !w.has_advanced()));
         assert_eq!(live[0].0.dependencies().read_batch_count, batches / owners);
-        let queued = io.resource_snapshot().queued_reads;
+        let queued = io.resource_snapshot().queued_logical_reads;
         assert_eq!(queued, batches);
 
         // No new poll until completion wakes an existing wait. Count the
@@ -157,7 +157,7 @@ impl Trial {
         let start = Instant::now();
         assert_eq!(io.take_reads(batches, &mut reads), batches);
         let admit = start.elapsed().as_nanos();
-        let submitted = io.resource_snapshot().submitted_reads;
+        let submitted = io.resource_snapshot().in_flight_reads;
         assert_eq!(submitted, batches);
         let reserved = bytes.0.load(Ordering::Relaxed);
         if metered {
@@ -168,7 +168,12 @@ impl Trial {
         let mut first_wakes = 0;
         let start = Instant::now();
         for (i, read) in reads.into_iter().enumerate() {
-            let ByteRead::Range { offset, len: 1, .. } = read.read else {
+            let ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: 1,
+                ..
+            } = read.read
+            else {
                 panic!("expected a single page");
             };
             let id = u8::try_from(offset / 2).expect("page id");
@@ -194,7 +199,7 @@ impl Trial {
         assert!(scan.shared_work_exhausted());
         let end = io.resource_snapshot();
         assert_eq!(
-            end.queued_reads + end.submitted_reads + end.submitted_bytes,
+            end.queued_logical_reads + end.in_flight_reads + end.in_flight_bytes,
             0
         );
         drop(idle);

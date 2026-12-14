@@ -126,7 +126,7 @@ impl ScanWorker {
         // transfer window until the required batch can advance.
         let proposed = usize::try_from(ReadDependencies::bytes(&reads.optional()[..prefetch]))
             .unwrap_or(usize::MAX);
-        let est_bytes = carried_bufs
+        let estimated_bytes = carried_bufs
             .total_bytes()
             .saturating_add(usize::try_from(required_bytes).unwrap_or(usize::MAX))
             .saturating_add(proposed);
@@ -137,7 +137,7 @@ impl ScanWorker {
                 batch: batch.with_hints(ahead),
                 carried_bufs,
             },
-            est_bytes,
+            estimated_bytes,
         );
         Ok(())
     }

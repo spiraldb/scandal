@@ -26,7 +26,7 @@ pub(super) enum ReservationPolicy {
 
 #[derive(Default)]
 struct Balance {
-    spare: usize,
+    spare_bytes: usize,
     consumers: usize,
     consumer_wait: bool,
     callbacks: usize,
@@ -42,69 +42,71 @@ impl Balance {
     }
 }
 
-/// Every reservation spends the same total. Cached bytes are a subset used
+/// Every reservation spends the same total. Resident bytes are a subset used
 /// for reporting and deciding whether an oversize transfer can make progress.
 pub(super) struct Pool {
-    capacity: AtomicUsize,
-    total: AtomicUsize,
-    cached: AtomicUsize,
-    /// Serializes cached subset changes against progress claims, and protects
+    capacity_bytes: AtomicUsize,
+    total_bytes: AtomicUsize,
+    resident_bytes: AtomicUsize,
+    /// Serializes resident subset changes against progress claims, and protects
     /// unused host credit. Ordinary unaccounted transfers only touch total.
     balance: Mutex<Balance>,
 }
 
 impl Pool {
-    pub(super) fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity_bytes: usize) -> Self {
         Self {
-            capacity: AtomicUsize::new(capacity),
-            total: AtomicUsize::new(0),
-            cached: AtomicUsize::new(0),
+            capacity_bytes: AtomicUsize::new(capacity_bytes),
+            total_bytes: AtomicUsize::new(0),
+            resident_bytes: AtomicUsize::new(0),
             balance: Mutex::default(),
         }
     }
 
-    pub(super) fn capacity(&self) -> usize {
-        self.capacity.load(Ordering::Relaxed)
+    pub(super) fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes.load(Ordering::Relaxed)
     }
 
-    pub(super) fn set_capacity(&self, capacity: usize) {
-        self.capacity.store(capacity, Ordering::Relaxed);
+    pub(super) fn set_capacity_bytes(&self, capacity_bytes: usize) {
+        self.capacity_bytes.store(capacity_bytes, Ordering::Relaxed);
     }
 
     pub(super) fn prefetch_ceiling(&self) -> usize {
-        let cap = self.capacity();
+        let cap = self.capacity_bytes();
         cap - cap / 4
     }
 
-    pub(super) fn total(&self) -> usize {
-        self.total.load(Ordering::Acquire)
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes.load(Ordering::Acquire)
     }
 
-    pub(super) fn cached(&self) -> usize {
-        self.cached.load(Ordering::Acquire)
+    pub(super) fn resident_bytes(&self) -> usize {
+        self.resident_bytes.load(Ordering::Acquire)
     }
 
-    pub(super) fn active(&self) -> usize {
-        self.total().saturating_sub(self.cached())
+    pub(super) fn active_bytes(&self) -> usize {
+        self.total_bytes().saturating_sub(self.resident_bytes())
     }
 
     pub(super) fn reported(&mut self) -> usize {
-        self.total() + self.balance.get_mut().spare
+        self.total_bytes() + self.balance.get_mut().spare_bytes
     }
 
     fn limit(&self, policy: ReservationPolicy, bytes: usize) -> usize {
         match policy {
             ReservationPolicy::SpeculativeCeiling => self.prefetch_ceiling(),
             ReservationPolicy::AllowOvershoot => usize::MAX,
-            ReservationPolicy::AllowOneOversize => {
-                self.capacity().max(self.cached().saturating_add(bytes))
+            ReservationPolicy::AllowOneOversize => self
+                .capacity_bytes()
+                .max(self.resident_bytes().saturating_add(bytes)),
+            ReservationPolicy::WithinCapacity | ReservationPolicy::Resident => {
+                self.capacity_bytes()
             }
-            ReservationPolicy::WithinCapacity | ReservationPolicy::Resident => self.capacity(),
         }
     }
 
     fn rounded(&self, bytes: usize) -> usize {
-        if self.capacity() < MIN_QUANTUM_CAPACITY || self.capacity() == usize::MAX {
+        if self.capacity_bytes() < MIN_QUANTUM_CAPACITY || self.capacity_bytes() == usize::MAX {
             return bytes;
         }
         bytes
@@ -113,7 +115,7 @@ impl Pool {
     }
 
     pub(super) fn can_cache_segment(&self, bytes: usize) -> bool {
-        bytes <= self.capacity() / 2
+        bytes <= self.capacity_bytes() / 2
     }
 
     pub(super) fn reserve(
@@ -134,38 +136,38 @@ impl Pool {
             .then(|| self.balance.lock());
             let cap = self.limit(policy, bytes);
             let granted = self
-                .total
+                .total_bytes
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     used.checked_add(bytes).filter(|&next| next <= cap)
                 })
                 .is_ok();
             if granted && policy == ReservationPolicy::Resident {
-                self.cached.fetch_add(bytes, Ordering::Release);
+                self.resident_bytes.fetch_add(bytes, Ordering::Release);
             }
             return Ok(granted);
         };
 
         let mut balance = self.balance.lock();
-        let used = self.total();
+        let used = self.total_bytes();
         let Some(next) = used.checked_add(bytes) else {
             return Err(Denied {
                 error: vortex_err!("host reservation overflow"),
-                outstanding: self.active() != 0,
+                outstanding: self.active_bytes() != 0,
             });
         };
         if next > self.limit(policy, bytes) {
             return Ok(false);
         }
-        if balance.spare >= bytes {
-            balance.spare -= bytes;
+        if balance.spare_bytes >= bytes {
+            balance.spare_bytes -= bytes;
             self.commit(next, bytes, policy);
             return Ok(true);
         }
 
         // Take exclusive ownership of unused credit before asking for the
-        // difference. The host can drop cached permits in either callback.
+        // difference. The host can drop resident permits in either callback.
         // No tentative transfer becomes visible to a waiter.
-        let credit = std::mem::take(&mut balance.spare);
+        let credit = std::mem::take(&mut balance.spare_bytes);
         let refunds = balance.refunds;
         balance.callbacks += 1;
         drop(balance);
@@ -181,15 +183,15 @@ impl Pool {
         // Capacity or pioneer eligibility may have changed during try_grow.
         // Return any surplus, including credit restored on rejection.
         let mut balance = self.balance.lock();
-        let current = self.total();
-        balance.spare += credit;
+        let current = self.total_bytes();
+        balance.spare_bytes += credit;
         let result = match growth {
             Ok(grant) => {
-                balance.spare += grant;
+                balance.spare_bytes += grant;
                 if let Some(next) = current.checked_add(bytes)
                     && next <= self.limit(policy, bytes)
                 {
-                    balance.spare -= bytes;
+                    balance.spare_bytes -= bytes;
                     self.commit(next, bytes, policy);
                     Ok(true)
                 } else {
@@ -200,7 +202,7 @@ impl Pool {
                 // Another grow may have borrowed the spare when we priced
                 // this request and returned it before our rejection. A retry
                 // can use it or ask the host for a smaller exact difference.
-                if balance.spare > credit {
+                if balance.spare_bytes > credit {
                     balance.waiting = true;
                 }
                 // A concurrent callback can hold the only host grant while
@@ -213,11 +215,11 @@ impl Pool {
                     error,
                     outstanding: self.can_release(&mut balance, 1)
                         || refunds != balance.refunds
-                        || balance.spare > credit,
+                        || balance.spare_bytes > credit,
                 })
             }
         };
-        let surplus = self.trim(&mut balance.spare);
+        let surplus = self.trim(&mut balance.spare_bytes);
         if surplus > 0 {
             drop(balance);
             let _ = CallbackPanicGuard::invoke(|| host.shrink(surplus));
@@ -241,25 +243,25 @@ impl Pool {
     }
 
     fn can_release(&self, balance: &mut Balance, own_callbacks: usize) -> bool {
-        let runnable = balance.consumers != 0 && self.cached() != 0;
+        let runnable = balance.consumers != 0 && self.resident_bytes() != 0;
         balance.consumer_wait |= runnable;
         let other_callback = balance.callbacks > own_callbacks;
         balance.waiting |= other_callback;
-        runnable || self.active() != 0 || other_callback
+        runnable || self.active_bytes() != 0 || other_callback
     }
 
     /// Accounted mutations always hold the spare-credit lock.
     fn commit(&self, next: usize, bytes: usize, policy: ReservationPolicy) {
-        self.total.store(next, Ordering::Release);
+        self.total_bytes.store(next, Ordering::Release);
         if policy == ReservationPolicy::Resident {
-            self.cached.fetch_add(bytes, Ordering::Release);
+            self.resident_bytes.fetch_add(bytes, Ordering::Release);
         }
     }
 
-    fn trim(&self, spare: &mut usize) -> usize {
-        let total = self.total();
-        let surplus = spare.saturating_sub(self.rounded(total) - total);
-        *spare -= surplus;
+    fn trim(&self, spare_bytes: &mut usize) -> usize {
+        let total_bytes = self.total_bytes();
+        let surplus = spare_bytes.saturating_sub(self.rounded(total_bytes) - total_bytes);
+        *spare_bytes -= surplus;
         surplus
     }
 
@@ -276,24 +278,24 @@ impl Pool {
     /// Publication changes progress eligibility without refunding credit.
     pub(super) fn publish(&self, bytes: usize) {
         let _balance = self.balance.lock();
-        debug_assert!(self.active() >= bytes);
-        self.cached.fetch_add(bytes, Ordering::Release);
+        debug_assert!(self.active_bytes() >= bytes);
+        self.resident_bytes.fetch_add(bytes, Ordering::Release);
     }
 
     pub(super) fn release(
         &self,
         bytes: usize,
-        cached: bool,
+        is_resident: bool,
         accountant: Option<&dyn HostMemoryAccountant>,
     ) {
         if let Some(host) = accountant {
             let mut balance = self.balance.lock();
-            if cached {
-                self.cached.fetch_sub(bytes, Ordering::Release);
+            if is_resident {
+                self.resident_bytes.fetch_sub(bytes, Ordering::Release);
             }
-            self.total.fetch_sub(bytes, Ordering::AcqRel);
-            balance.spare += bytes;
-            let surplus = self.trim(&mut balance.spare);
+            self.total_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            balance.spare_bytes += bytes;
+            let surplus = self.trim(&mut balance.spare_bytes);
             if surplus > 0 {
                 balance.callbacks += 1;
                 drop(balance);
@@ -304,11 +306,11 @@ impl Pool {
             }
             balance.refunds = balance.refunds.wrapping_add(1);
         } else {
-            let _guard = cached.then(|| self.balance.lock());
-            if cached {
-                self.cached.fetch_sub(bytes, Ordering::Release);
+            let _guard = is_resident.then(|| self.balance.lock());
+            if is_resident {
+                self.resident_bytes.fetch_sub(bytes, Ordering::Release);
             }
-            self.total.fetch_sub(bytes, Ordering::AcqRel);
+            self.total_bytes.fetch_sub(bytes, Ordering::AcqRel);
         }
     }
 }

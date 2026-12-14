@@ -96,9 +96,10 @@ impl Interest {
             let useful_gap = len > useful && !DetachPolicy::should_detach(retained, len);
             interest.gap = len > useful || matches!(group.physical_read, ByteRead::Suffix { .. });
             interest.slab = match group.physical_read {
-                ByteRead::Range { offset, .. }
-                    if len == group.physical_read.len() && (shared || useful_gap) =>
-                {
+                ByteRead::Range {
+                    byte_offset: offset,
+                    ..
+                } if len == group.physical_read.len() && (shared || useful_gap) => {
                     offset.checked_add(len as u64).map(|end| (offset, end))
                 }
                 ByteRead::Suffix { .. } => {
@@ -133,7 +134,7 @@ impl Interest {
                 retention.held.push((
                     index,
                     Some(DemandEntryState::Held {
-                        backing: physical.len(),
+                        backing_bytes: physical.len(),
                         buffer: parent.clone(),
                         alignment,
                         _permit: None,
@@ -148,7 +149,7 @@ impl Interest {
         {
             retention.gap = self.gap.then(Gap::default);
             retention.slab = Some(CoalescedSlab {
-                backing: physical.len(),
+                backing_bytes: physical.len(),
                 placement: MemoryPlacement::Host,
                 offset,
                 end,
@@ -203,7 +204,7 @@ impl Interest {
                 retention.held.push((
                     index,
                     Some(DemandEntryState::Held {
-                        backing: if shared { physical.len() } else { len },
+                        backing_bytes: if shared { physical.len() } else { len },
                         alignment: buffer.alignment(),
                         buffer,
                         _permit: funding.0,
@@ -234,7 +235,7 @@ impl RetentionFunding {
         }
         // Optional retention only uses spare capacity. Reclamation for
         // required work belongs to dispatch, where demand is known.
-        let permit = budget.try_reserve_cached_external_for(len, placement)?;
+        let permit = budget.try_reserve_resident_bytes_for(len, placement)?;
         Some(Self(Some(permit)))
     }
 }

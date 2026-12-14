@@ -154,8 +154,8 @@ impl Trial {
             .min()
             .expect("parked without I/O");
         let io = self.io.resource_snapshot();
-        let reads = io.submitted_reads;
-        let credit = io.submitted_bytes;
+        let reads = io.in_flight_reads;
+        let credit = io.in_flight_bytes;
         assert_eq!(t.pending.len(), reads);
         assert!(reads <= LIMITS.concurrency && credit <= LIMITS.in_flight_bytes);
         // No gap can be merged in this fixture. Adjacent physical extents
@@ -169,12 +169,17 @@ impl Trial {
         let finishes = t.pending.iter().filter(|x| x.end_ns == end).count();
         println!(
             "interval,{},{},{end},{parked},{},{starts},{reads},{visits},{credit},{finishes}",
-            self.label, t.now_ns, io.queued_reads
+            self.label, t.now_ns, io.queued_logical_reads
         );
         t.now_ns = end;
         for transfer in t.pending.extract_if(.., |x| x.end_ns == end) {
             let read = transfer.read;
-            let ByteRead::Range { offset, len, .. } = read.read else {
+            let ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } = read.read
+            else {
                 panic!("unexpected suffix");
             };
             assert_eq!(offset % self.stride, 0);
@@ -297,7 +302,7 @@ impl Trial {
         assert!(t.pending.is_empty());
         let drain = trial.io.resource_snapshot();
         assert_eq!(
-            drain.queued_reads + drain.submitted_reads + drain.submitted_bytes,
+            drain.queued_logical_reads + drain.in_flight_reads + drain.in_flight_bytes,
             0
         );
         let useful = VISITS * PAGE;

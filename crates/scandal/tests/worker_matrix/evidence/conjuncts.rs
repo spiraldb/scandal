@@ -158,9 +158,13 @@ fn trial(
     assert_eq!(trace.stalls, 1 + if race { 0 } else { trace.pages });
     assert_eq!(decodes.load(Ordering::Relaxed) > 0, value > 0);
     let io = scan.resource_snapshot().scheduler;
-    assert_eq!(io.retained_bytes, 0);
+    assert_eq!(io.reclaimable_host_bytes, 0);
     assert_eq!(
-        (io.queued_reads, io.submitted_reads, io.submitted_bytes),
+        (
+            io.queued_logical_reads,
+            io.in_flight_reads,
+            io.in_flight_bytes
+        ),
         (0, 0, 0)
     );
     Ok(())
@@ -455,9 +459,9 @@ fn two_keys(host: Host, cheap_first: bool, cheap_matches: bool) -> VortexResult<
     let scheduler = scan.resource_snapshot().scheduler;
     assert_eq!(
         (
-            scheduler.queued_reads,
-            scheduler.submitted_reads,
-            scheduler.retained_bytes
+            scheduler.queued_logical_reads,
+            scheduler.in_flight_reads,
+            scheduler.reclaimable_host_bytes
         ),
         (0, 0, 0)
     );
@@ -575,7 +579,7 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
         let mut worker = scan.worker();
         assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
         let mut reads = Vec::new();
-        assert_eq!(io.resource_snapshot().queued_reads, 2);
+        assert_eq!(io.resource_snapshot().queued_logical_reads, 2);
         let n = if dispatched { 2 } else { 1 };
         assert_eq!(io.take_reads(n, &mut reads), n);
         // Either index may win. Attach to the other one before the

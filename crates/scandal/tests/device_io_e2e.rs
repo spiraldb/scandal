@@ -243,7 +243,11 @@ impl HostIoDriver for MockDeviceIoDriver {
             let total_len = blob.len() as u64;
             let align = pr.read.alignment();
             let slice_bytes = match pr.read {
-                ByteRead::Range { offset, len, .. } => {
+                ByteRead::Range {
+                    byte_offset: offset,
+                    len_bytes: len,
+                    ..
+                } => {
                     let s = usize::try_from(offset).unwrap_or(0);
                     let e = s.saturating_add(usize::try_from(len).unwrap_or(0));
                     if e > blob.len() {
@@ -251,7 +255,7 @@ impl HostIoDriver for MockDeviceIoDriver {
                     }
                     blob[s..e].to_vec()
                 }
-                ByteRead::Suffix { len } => {
+                ByteRead::Suffix { len_bytes: len } => {
                     let n = usize::try_from(len).unwrap_or(0).min(blob.len());
                     blob[blob.len() - n..].to_vec()
                 }
@@ -588,9 +592,9 @@ mod tests {
             b.add_fetch_placed(target, placement);
             let batch = scope.submit_batch(&mut session, b, FetchPriority::Normal);
             drop(session);
-            assert_eq!(io.resource_snapshot().queued_reads, 1);
+            assert_eq!(io.resource_snapshot().queued_logical_reads, 1);
             drop(batch);
-            assert_eq!(io.resource_snapshot().queued_reads, 0);
+            assert_eq!(io.resource_snapshot().queued_logical_reads, 0);
             assert!(!io.has_pending_io());
         }
         let mut b = ReadBatchBuilder::default();
@@ -601,7 +605,7 @@ mod tests {
         let mut reads = Vec::new();
         assert_eq!(io.take_reads(3, &mut reads), 3);
         for id in devices {
-            assert_eq!(budget.device_in_use_bytes(id), 32);
+            assert_eq!(budget.device_active_bytes(id), 32);
         }
         for read in reads.into_iter().rev() {
             let id = read.placement.device_id().expect("device");
@@ -618,7 +622,7 @@ mod tests {
                     None,
                 )),
             );
-            assert_eq!(budget.device_in_use_bytes(id), 0);
+            assert_eq!(budget.device_active_bytes(id), 0);
         }
         let ReadBatchStep::Ready(Ok(entries)) = batch.poll() else {
             panic!("device slots failed")
@@ -657,7 +661,7 @@ mod tests {
         assert!(catch_unwind(AssertUnwindSafe(|| ack.complete(Ok(read)))).is_err());
         assert!(waiter.has_advanced());
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
-        assert_eq!(budget.device_in_use_bytes(device), 0);
+        assert_eq!(budget.device_active_bytes(device), 0);
         assert!(!io.has_pending_io());
     }
 
@@ -693,15 +697,15 @@ mod tests {
         )));
         assert!(waiting.has_advanced());
         assert!(matches!(first.poll(), ReadBatchStep::Ready(Ok(_))));
-        assert_eq!(pool.device_in_use_bytes(device), 0);
-        assert_eq!(pool.device_cached_bytes(device), 8);
+        assert_eq!(pool.device_active_bytes(device), 0);
+        assert_eq!(pool.device_resident_bytes(device), 8);
         let (_, second) = b.issue_reads(None, 1).next().unwrap();
-        assert_eq!(pool.device_in_use_bytes(device), 16);
+        assert_eq!(pool.device_active_bytes(device), 16);
         drop(second);
         assert!(matches!(other.poll(), ReadBatchStep::Ready(Err(_))));
         owner.clear();
-        assert_eq!(pool.device_in_use_bytes(device), 0);
-        assert_eq!(pool.device_cached_bytes(device), 0);
+        assert_eq!(pool.device_active_bytes(device), 0);
+        assert_eq!(pool.device_resident_bytes(device), 0);
     }
 
     #[test]
@@ -751,13 +755,13 @@ mod tests {
                 matches!(original.poll(), ReadBatchStep::Ready(Ok(_))),
                 fault != Fault::Align
             );
-            assert_eq!(budget.device_in_use_bytes(device), 0);
+            assert_eq!(budget.device_active_bytes(device), 0);
             assert_eq!(
-                budget.device_cached_bytes(device),
+                budget.device_resident_bytes(device),
                 if fault == Fault::Upgrade { 8 } else { 0 }
             );
             scope.clear();
-            assert_eq!(budget.device_cached_bytes(device), 0);
+            assert_eq!(budget.device_resident_bytes(device), 0);
             assert!(!io.has_pending_io());
         }
     }
@@ -893,8 +897,8 @@ mod tests {
         assert_eq!(dispatched.len(), 1);
         assert_eq!(dispatched[0].2, MemoryPlacement::Device(DeviceId(0)));
         assert_eq!(dispatched[0].1.alignment(), Alignment::new(64));
-        assert_eq!(budget.device_in_use_bytes(DeviceId(0)), 0);
-        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(budget.device_active_bytes(DeviceId(0)), 0);
+        assert_eq!(budget.active_bytes(), 0);
         Ok(())
     }
 
@@ -1062,12 +1066,12 @@ mod tests {
             if !cached {
                 finish();
             }
-            assert_eq!(io.resource_snapshot().queued_reads, 1);
+            assert_eq!(io.resource_snapshot().queued_logical_reads, 1);
             drop(owner);
-            assert_eq!(io.resource_snapshot().queued_reads, 0);
+            assert_eq!(io.resource_snapshot().queued_logical_reads, 0);
             assert_eq!(io.take_reads(1, &mut reads), 0);
-            assert_eq!(budget.device_in_use_bytes(device), 0);
-            assert_eq!(budget.device_cached_bytes(device), 0);
+            assert_eq!(budget.device_active_bytes(device), 0);
+            assert_eq!(budget.device_resident_bytes(device), 0);
             // A fresh publication can fund another attempt.
             let _ = session.submit_placed(key, IoIntent::Hint(ReadHint::Prefetch), placement);
             scope.flush(&mut session);
@@ -1327,8 +1331,8 @@ mod tests {
             1,
             "Host read proceeds unaffected by full GPU 0 budget"
         );
-        assert_eq!(budget.device_in_use_bytes(DeviceId(0)), 8_192);
-        assert_eq!(budget.in_use_bytes(), 16_384);
+        assert_eq!(budget.device_active_bytes(DeviceId(0)), 8_192);
+        assert_eq!(budget.active_bytes(), 16_384);
         assert!(
             !budget.allows_prefetch_for(1_024, MemoryPlacement::Device(DeviceId(0))),
             "GPU 0 at 100% must suppress Device(0) prefetch"
@@ -1344,7 +1348,7 @@ mod tests {
             let res = poll_ready(driver.execute_read(pr));
             scheduler.complete(id, res);
         }
-        assert_eq!(budget.device_in_use_bytes(DeviceId(0)), 0);
+        assert_eq!(budget.device_active_bytes(DeviceId(0)), 0);
 
         let mut wave2 = Vec::new();
         scheduler.take_reads(16, &mut wave2);
@@ -1354,7 +1358,7 @@ mod tests {
             "Deferred 3rd Device(0) read dispatches once VRAM frees"
         );
         assert_eq!(wave2[0].placement, MemoryPlacement::Device(DeviceId(0)));
-        assert_eq!(budget.device_in_use_bytes(DeviceId(0)), 4_096);
+        assert_eq!(budget.device_active_bytes(DeviceId(0)), 4_096);
 
         for pr in wave2 {
             let id = pr.id;
@@ -1365,10 +1369,10 @@ mod tests {
         let mut done = Vec::new();
         assert_eq!(session.poll_completions(&mut done), 4);
         drop(done);
-        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(budget.active_bytes(), 0);
 
         // Verify forward-progress invariant on an oversized single `Demand` Device(0) segment
-        // (`12,288 B > 8,192 B` cap when `device_in_use_bytes == 0`) AND strict decline of oversized `Prefetch`!
+        // (`12,288 B > 8,192 B` cap when `device_active_bytes == 0`) AND strict decline of oversized `Prefetch`!
         let oversized_obj = scheduler.register(ObjectSpec::new(
             ObjectIdentity::named("gpu_oversized_seg"),
             8,
@@ -1404,7 +1408,7 @@ mod tests {
             "Oversized single Demand Device(0) read must overshoot when VRAM in-use == 0, while oversized Prefetch is declined"
         );
         assert_eq!(wave3[0].object, oversized_obj);
-        assert_eq!(budget.device_in_use_bytes(DeviceId(0)), 12_288);
+        assert_eq!(budget.device_active_bytes(DeviceId(0)), 12_288);
 
         for pr in wave3 {
             let id = pr.id;
@@ -1422,12 +1426,12 @@ mod tests {
                 .unwrap_or(0),
             12_288
         );
-        assert_eq!(budget.device_in_use_bytes(DeviceId(0)), 0);
+        assert_eq!(budget.device_active_bytes(DeviceId(0)), 0);
 
         drop(scope);
-        assert_eq!(budget.device_in_use_bytes(DeviceId(0)), 0);
-        assert_eq!(budget.device_cached_bytes(DeviceId(0)), 0);
-        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(budget.device_active_bytes(DeviceId(0)), 0);
+        assert_eq!(budget.device_resident_bytes(DeviceId(0)), 0);
+        assert_eq!(budget.active_bytes(), 0);
         Ok(())
     }
 

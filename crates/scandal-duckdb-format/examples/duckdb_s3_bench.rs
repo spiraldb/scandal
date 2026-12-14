@@ -144,14 +144,18 @@ impl SimS3Driver {
         };
         let total = u64::try_from(data.len()).unwrap_or(0);
         let slice = match pr.read {
-            ByteRead::Range { offset, len, .. } => {
+            ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } => {
                 let s = usize::try_from(offset).unwrap_or(0).min(data.len());
                 let e = s
                     .saturating_add(usize::try_from(len).unwrap_or(0))
                     .min(data.len());
                 data.slice(s..e)
             }
-            ByteRead::Suffix { len } => {
+            ByteRead::Suffix { len_bytes: len } => {
                 let l = usize::try_from(len).unwrap_or(0).min(data.len());
                 data.slice(data.len() - l..)
             }
@@ -190,7 +194,7 @@ impl HostIoDriver for SimS3Driver {
             let aligned = ByteBuffer::from(slice).aligned(pr.read.alignment());
             Ok(PhysicalReadResult {
                 bytes: BufferHandle::new_host(aligned),
-                object_len: Some(total),
+                object_len_bytes: Some(total),
             })
         })
     }
@@ -319,7 +323,7 @@ async fn run_aggregate_scan_s3(
         let mut part = h.await.map_err(|e| vortex_err!("join error: {e}"))??;
         merged.merge_from(&mut part)?;
     }
-    let pruned = scan.telemetry().zones_pruned_static;
+    let pruned = scan.telemetry().static_zones_pruned;
     Ok((merged.finish()?, pruned))
 }
 
@@ -393,7 +397,7 @@ where
             .map_err(|e| vortex_err!("worker join error: {e}"))??;
         merge_acc(&mut total, local);
     }
-    let pruned = scan.telemetry().zones_pruned_static;
+    let pruned = scan.telemetry().static_zones_pruned;
     Ok((total, pruned))
 }
 

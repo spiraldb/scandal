@@ -258,7 +258,12 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
         let mut prs: Vec<PhysicalRead> = Vec::new();
         sched1.take_reads(32, &mut prs);
         for pr in prs {
-            if let ByteRead::Range { offset, len, .. } = pr.read {
+            if let ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } = pr.read
+            {
                 scan1_read_ranges.push(offset..(offset + u64::from(len)));
             }
             let id = pr.id;
@@ -372,7 +377,12 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
         let mut prs: Vec<PhysicalRead> = Vec::new();
         sched2.take_reads(32, &mut prs);
         for pr in prs {
-            if let ByteRead::Range { offset, len, .. } = pr.read {
+            if let ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } = pr.read
+            {
                 scan2_read_ranges.push(offset..(offset + u64::from(len)));
             }
             let id = pr.id;

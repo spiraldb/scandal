@@ -326,14 +326,14 @@ fn suspended_partial_holds_the_file_permit_until_the_last_window() -> VortexResu
             if batches.len() < 3 {
                 assert!(matches!(peer.poll()?, WorkerStep::Blocked(_)));
                 assert_eq!(opens.load(Ordering::Relaxed), 1);
-                assert_eq!(scan.resource_snapshot().active_file_count, 1);
+                assert_eq!(scan.resource_snapshot().active_file_permits, 1);
             }
         }
-        assert_eq!(scan.resource_snapshot().active_file_count, 0);
+        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
         batches
             .extend(host.drive([(owner, Rendezvous::Solo), (peer, Rendezvous::Solo)].into_iter()));
         assert_eq!(opens.load(Ordering::Relaxed), 2);
-        assert_eq!(scan.resource_snapshot().active_file_count, 0);
+        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
         let output = merge(&scan, &batches, 1)?;
         assert_eq!(output[0], Scalar::from(6_u64));
         assert_eq!(output[1].as_primitive().as_::<u64>(), Some(21));

@@ -32,7 +32,7 @@ fn contained_subscriber_shares_required_credit_and_transport_failure() {
         let mut reads = Vec::new();
         assert_eq!(io.take_reads(2, &mut reads), 1);
         assert_eq!(reads[0].read, ByteRead::range(0, 80));
-        assert_eq!(budget.in_use_bytes(), 80);
+        assert_eq!(budget.active_bytes(), 80);
         let mut optional = Some(listener);
         if cancel {
             drop(optional.take());
@@ -45,7 +45,7 @@ fn contained_subscriber_shares_required_credit_and_transport_failure() {
             assert!(matches!(&done[0].result, Err(err) if Arc::ptr_eq(err, &failure)));
         }
         assert_eq!(io.take_reads(2, &mut reads), 0);
-        assert_eq!(budget.in_use_bytes(), 0);
+        assert_eq!(budget.active_bytes(), 0);
     }
 }
 
@@ -239,9 +239,9 @@ fn only_active_owners_keep_a_prefetch_alive() {
             None,
         )),
     );
-    assert!(io.resource_snapshot().retained_bytes > 0);
+    assert!(io.resource_snapshot().reclaimable_host_bytes > 0);
     drop(pair);
-    assert_eq!(io.resource_snapshot().retained_bytes, 0);
+    assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 0);
 }
 
 #[test]

@@ -106,14 +106,14 @@ impl ScanWorker {
         target: super::unnest::UnnestListTarget,
         buffers: ReadBuffers,
     ) -> VortexResult<()> {
-        let est_bytes = buffers.total_bytes();
+        let estimated_bytes = buffers.total_bytes();
         let work = ReadyCompute::new(
             self.compute_snapshot(),
             execution,
             buffers,
             MorselOperation::UnnestResolveOffsets { target },
         );
-        self.push_ready_compute(work, est_bytes);
+        self.push_ready_compute(work, estimated_bytes);
         Ok(())
     }
 
@@ -188,7 +188,7 @@ impl ScanWorker {
                 page_offsets.raw_elem_rows.clone(),
                 elem_conjuncts,
             );
-            let est_bytes = buffers.total_bytes();
+            let estimated_bytes = buffers.total_bytes();
             let pending = PendingNodeTask::UnnestElemZones {
                 execution,
                 target,
@@ -197,7 +197,7 @@ impl ScanWorker {
                 carried_bufs: buffers.clone(),
                 task,
             };
-            let _ = self.poll_pending_node_slot(pending, est_bytes)?;
+            let _ = self.poll_pending_node_slot(pending, estimated_bytes)?;
             return Ok(());
         }
         let raw_rows = page_offsets.raw_elem_rows.clone();

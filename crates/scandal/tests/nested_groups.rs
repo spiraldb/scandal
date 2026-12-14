@@ -72,12 +72,16 @@ fn drive_scan_sync(
                 reads_per_wave.push(reqs.len());
                 for pr in reqs.drain(..) {
                     let slice = match pr.read {
-                        ByteRead::Range { offset, len, .. } => {
+                        ByteRead::Range {
+                            byte_offset: offset,
+                            len_bytes: len,
+                            ..
+                        } => {
                             let start = usize::try_from(offset).unwrap();
                             let end = start + usize::try_from(len).unwrap();
                             backing_bytes.get(start..end).unwrap_or(&[])
                         }
-                        ByteRead::Suffix { len } => {
+                        ByteRead::Suffix { len_bytes: len } => {
                             let n = usize::try_from(len).unwrap().min(backing_bytes.len());
                             &backing_bytes[backing_bytes.len() - n..]
                         }

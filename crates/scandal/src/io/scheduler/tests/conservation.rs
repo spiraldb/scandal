@@ -167,7 +167,7 @@ fn exported_typed_slice_keeps_one_grant_after_all_execution_owners_retire() {
             BufferHandle::new_host(original),
             None,
         )));
-        assert_eq!(io.resource_snapshot().retained_bytes, 64);
+        assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 64);
         assert_eq!(ledger.charged(), 64);
         let ReadBatchStep::Ready(Ok(out)) = batch.poll() else {
             panic!("missing delivery")
@@ -176,7 +176,7 @@ fn exported_typed_slice_keeps_one_grant_after_all_execution_owners_retire() {
         let slice = typed.slice(1..2).into_bytes();
         assert_eq!(slice.as_ptr(), address.wrapping_add(4));
         assert!(io.unregister(obj));
-        assert_eq!(io.resource_snapshot().retained_bytes, 0);
+        assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 0);
         slice
     };
     assert_eq!(ledger.charged(), 64);
@@ -205,7 +205,7 @@ fn retired_and_rejected_backings_die_before_the_grant_is_refunded() {
             assert!(io.unregister(obj));
         }
         let mut read = ledger.read(64);
-        read.object_len = Some(128);
+        read.object_len_bytes = Some(128);
         ack.complete(Ok(read));
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
         assert_eq!(ledger.charged(), 0);
@@ -268,7 +268,7 @@ fn reclaim_continues_past_an_exported_alias_in_the_same_stripe() {
         .1
         .complete(Ok(ledger.read(64)));
     assert!(matches!(b.poll(), ReadBatchStep::Ready(Ok(_))));
-    assert_eq!(io.resource_snapshot().retained_bytes, 128);
+    assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 128);
     let _ = session.submit(
         ReadTarget::new(obj, ByteRead::range(128, 64)),
         IoIntent::Fetch(FetchPriority::Normal),
@@ -279,7 +279,7 @@ fn reclaim_continues_past_an_exported_alias_in_the_same_stripe() {
         .next()
         .expect("second slab was evictable");
     assert_eq!(ledger.charged(), 128);
-    assert_eq!(io.resource_snapshot().retained_bytes, 0);
+    assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 0);
     drop(a);
     assert_eq!(ledger.charged(), 64);
     drop(ack);
@@ -344,7 +344,7 @@ fn late_subscribers_share_one_funded_read_without_evicting_a_neighbor() {
                 .1
                 .complete(Ok(ledger.read(64)));
             assert!(matches!(cached.poll(), ReadBatchStep::Ready(Ok(_))));
-            assert_eq!(io.resource_snapshot().retained_bytes, 64);
+            assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 64);
         }
         let initial = request("late", ByteRead::range(0, 64), false);
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
@@ -372,7 +372,7 @@ fn late_subscribers_share_one_funded_read_without_evicting_a_neighbor() {
             BufferHandle::new_host(aligned),
             None,
         )));
-        assert_eq!(io.resource_snapshot().retained_bytes, limit - 64);
+        assert_eq!(io.resource_snapshot().reclaimable_host_bytes, limit - 64);
         assert_eq!(ledger.charged(), limit);
         for batch in std::iter::once(initial).chain(late) {
             let ReadBatchStep::Ready(Ok(output)) = batch.poll() else {

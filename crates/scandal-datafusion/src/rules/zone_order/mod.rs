@@ -128,7 +128,7 @@ impl FileZones {
         is_float: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Self>> {
-        let rows = answers.rows.clone();
+        let rows = answers.zone_row_counts.clone();
         let zones = rows.len();
         let counts = answers.counts(ZoneQuestions::NULLS, ctx)?;
         let mut nulls = Vec::with_capacity(zones);

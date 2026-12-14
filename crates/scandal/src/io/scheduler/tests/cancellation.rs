@@ -125,7 +125,7 @@ fn joining_a_withdrawn_fetch_never_seeds_another_transfer() {
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch_retained(page, true);
         let batch = builder.submit_into(&mut session, FetchPriority::Normal);
-        assert_eq!(io.resource_snapshot().queued_reads, 1);
+        assert_eq!(io.resource_snapshot().queued_logical_reads, 1);
         owner.clear();
         assert!(
             !io.has_live_io(),

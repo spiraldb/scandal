@@ -543,7 +543,12 @@ impl ParquetRangeSlicer {
 
         // Fast path: find a single fetched buffer covering `[range.start .. range.end)`.
         for (target, handle) in entries {
-            if let ByteRead::Range { offset, len, .. } = target.read {
+            if let ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } = target.read
+            {
                 let buf_end = offset.saturating_add(u64::from(len));
                 if offset <= range.start && range.end <= buf_end {
                     let host = handle.as_host_opt().ok_or_else(|| {
@@ -569,7 +574,12 @@ impl ParquetRangeSlicer {
         while cursor < range.end {
             let mut progressed = false;
             for (target, handle) in entries {
-                if let ByteRead::Range { offset, len, .. } = target.read {
+                if let ByteRead::Range {
+                    byte_offset: offset,
+                    len_bytes: len,
+                    ..
+                } = target.read
+                {
                     let buf_end = offset.saturating_add(u64::from(len));
                     if offset <= cursor && cursor < buf_end {
                         let host = handle.as_host_opt().ok_or_else(|| {

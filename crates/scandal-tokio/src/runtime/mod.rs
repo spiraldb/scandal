@@ -513,7 +513,7 @@ impl ScanRuntime {
         path: ObjectPath,
         revision: Option<Arc<ObjectRevision>>,
     ) -> ObjectLease {
-        let size = spec.len;
+        let size = spec.object_len_bytes;
         let lease = self.register_leased(spec, size, ObjectLatencyProfile::object_store());
         self.io_router
             .register_store_revision(lease.id, store, path, size, revision);
@@ -534,7 +534,7 @@ impl ScanRuntime {
         spec: ObjectSpec,
         driver: Arc<dyn HostIoDriver>,
     ) -> ObjectLease {
-        let known_size = spec.len;
+        let known_size = spec.object_len_bytes;
         let default = ObjectLatencyProfile::infer_from_coalesce(spec.coalesce);
         let lease = self.register_leased(spec, known_size, default);
         self.io_router

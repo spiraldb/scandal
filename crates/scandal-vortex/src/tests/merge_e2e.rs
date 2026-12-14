@@ -152,8 +152,8 @@ fn pump_multi_object_scheduler(
         let total_len = u64::try_from(file_bytes.len()).unwrap_or(u64::MAX);
         let res: Result<PhysicalReadResult, Arc<VortexError>> = match pr.read {
             ByteRead::Range {
-                offset,
-                len,
+                byte_offset: offset,
+                len_bytes: len,
                 alignment,
             } => {
                 m.bytes += u64::from(len);
@@ -169,7 +169,7 @@ fn pump_multi_object_scheduler(
                     Err(Arc::new(vortex_err!("range {s}..{e} out of bounds")))
                 }
             }
-            ByteRead::Suffix { len } => {
+            ByteRead::Suffix { len_bytes: len } => {
                 let take = usize::try_from(len).unwrap_or(0).min(file_bytes.len());
                 m.bytes += u64::try_from(take).unwrap_or(0);
                 let s = file_bytes.len() - take;

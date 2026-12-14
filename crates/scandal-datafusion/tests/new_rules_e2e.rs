@@ -1257,7 +1257,7 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
                 .map_err(|e| vortex_err!("{e}"))?;
             let base_dyn_pruned: u64 = base_scans
                 .iter()
-                .map(|s| s.telemetry().scan.zones_pruned_dynamic)
+                .map(|s| s.telemetry().scan.dynamic_zones_pruned)
                 .sum();
             vortex_ensure!(
                 base_dyn_pruned == 0,
@@ -1349,7 +1349,7 @@ async fn runtime_bloom_filter_pushdown_prunes_non_monotonic_uuid_joins_parquet_a
                     );
                     continue;
                 }
-                let dyn_pruned = scans[0].telemetry().scan.zones_pruned_dynamic;
+                let dyn_pruned = scans[0].telemetry().scan.dynamic_zones_pruned;
                 let expected = membership::expected_rejections(
                     (fmt_label == "Parquet").then_some(pq_path.as_path()),
                     &fact_batch,

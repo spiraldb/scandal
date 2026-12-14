@@ -4,7 +4,7 @@
 //!    `GROUP BY`, `ORDER BY ... LIMIT`, and `COUNT(*)` 0-column projection) over both **Vortex**
 //!    and **Parquet**, asserting exact row/value parity against DataFusion's built-in `ParquetExec`!
 //! 2. Multi-partition `INNER JOIN` (`HashJoinExec` `DynamicFilterPhysicalExpr` pushdown) over both
-//!    **Vortex** and **Parquet**, proving `zones_pruned_dynamic > 0`, `ExecutionPlan::metrics()`
+//!    **Vortex** and **Parquet**, proving `dynamic_zones_pruned > 0`, `ExecutionPlan::metrics()`
 //!    telemetry population, and exact SQL parity.
 //! 3. Multi-file tables + `ObjectStoreDriver` (`InMemory`) + `LIMIT` early-stop + `SegmentBudget`
 //!    enforcement + explicit `Utf8` schema override reconciliation + `ExecutionPlan::reset_state`!
@@ -543,7 +543,7 @@ async fn hash_join_dynamic_filter_prunes_zones_on_vortex_and_parquet() -> Vortex
         (ScandalFormat::Parquet, &fact_pq_path, &dim_pq_path),
         (ScandalFormat::Vortex, &fact_vx_path, &dim_vx_path),
     ] {
-        // Use `target_partitions = 1` first to verify deterministic single-worker `zones_pruned_dynamic >= 2`
+        // Use `target_partitions = 1` first to verify deterministic single-worker `dynamic_zones_pruned >= 2`
         // (where build completes before probe claims zones 0..2), AND `target_partitions = 4` for parallel parity!
         // Cold metadata (`cache_meta = false`) plans each file from a freshly read footer instead.
         for (partitions, cache_meta) in [
@@ -600,7 +600,7 @@ async fn hash_join_dynamic_filter_prunes_zones_on_vortex_and_parquet() -> Vortex
                 {
                     probe_has_dyn_expr = true;
                     let telem = exec.telemetry();
-                    probe_dyn_pruned = Some(telem.scan.zones_pruned_dynamic);
+                    probe_dyn_pruned = Some(telem.scan.dynamic_zones_pruned);
                     if let Some(mset) = exec.metrics() {
                         let s = mset.to_string();
                         probe_metrics_ok = s.contains("zones_pruned_dynamic")
@@ -2170,7 +2170,7 @@ async fn aggregate_pushdown_rule_folds_satisfied_zones_in_zero_leaf_io() -> Vort
             "Expected ScandalAggExec in EXPLAIN for {fmt:?}, got:\n{explain_txt}"
         );
 
-        // 2. Execute `zero_io_sql` and assert **0 leaf I/O** (`physical_gets == 0`, `zones_scanned_fallback == 0`)!
+        // 2. Execute `zero_io_sql` and assert **0 leaf I/O** (`physical_gets == 0`, `zones_with_residual_rows == 0`)!
         let phys = ctx
             .sql(zero_io_sql)
             .await
@@ -2190,8 +2190,8 @@ async fn aggregate_pushdown_rule_folds_satisfied_zones_in_zero_leaf_io() -> Vort
         let tel = agg_nodes[0].telemetry();
         vortex_ensure!(
             tel.physical_gets == 0
-                && tel.zones_scanned_fallback == 0
-                && tel.zones_folded_zero_io > 0,
+                && tel.zones_with_residual_rows == 0
+                && (tel.zones_answered_from_metadata > 0 || tel.nodes_answered_from_metadata > 0),
             "Expected 0 leaf I/O GETs on satisfied zones for {fmt:?}, got {tel:?}"
         );
 
@@ -2233,9 +2233,41 @@ async fn aggregate_pushdown_rule_folds_satisfied_zones_in_zero_leaf_io() -> Vort
             .await
             .map_err(|e| vortex_err!("{e}"))?;
         let b_tel = b_agg[0].telemetry();
+        let metrics = b_agg[0]
+            .metrics()
+            .ok_or_else(|| vortex_err!("missing aggregate metrics"))?;
+        let counter = |name: &str| {
+            metrics
+                .iter()
+                .find(|entry| entry.value().name() == name)
+                .map(|entry| entry.value().as_usize() as u64)
+        };
+        assert_eq!(
+            counter("aggregate_zones_pruned"),
+            Some(b_tel.aggregate_zones_pruned)
+        );
+        assert_eq!(
+            counter("nodes_answered_from_metadata"),
+            Some(b_tel.nodes_answered_from_metadata)
+        );
+        assert_eq!(
+            counter("zones_answered_from_metadata"),
+            Some(b_tel.zones_answered_from_metadata)
+        );
+        assert_eq!(counter("zones_scanned_fallback"), Some(1));
+        assert_eq!(
+            counter("zones_folded_zero_io"),
+            Some(
+                b_tel.aggregate_zones_pruned
+                    + b_tel.nodes_answered_from_metadata
+                    + b_tel.zones_answered_from_metadata
+            )
+        );
         vortex_ensure!(
-            b_tel.zones_folded_zero_io >= 5 && b_tel.zones_scanned_fallback == 1,
-            "Expected >= 5 zero-I/O folded zones and strictly 1 fallback boundary zone on {fmt:?}, got {b_tel:?}"
+            b_tel.zones_answered_from_metadata == 5
+                && b_tel.nodes_answered_from_metadata == 0
+                && b_tel.zones_with_residual_rows == 1,
+            "Expected five zone answers and one boundary zone with residual rows on {fmt:?}, got {b_tel:?}"
         );
     }
 
@@ -2336,7 +2368,7 @@ async fn topk_zone_order_rule_prunes_over_80_pct_of_zones() -> VortexResult<()> 
                 "TopK output mismatch for {fmt:?} on {sql}"
             );
 
-            let pruned_dyn = execs[0].telemetry().scan.zones_pruned_dynamic;
+            let pruned_dyn = execs[0].telemetry().scan.dynamic_zones_pruned;
             vortex_ensure!(
                 pruned_dyn >= 16,
                 "Expected TopKZoneOrderRule to prune >= 80% (>= 16/20) of zones on {fmt:?} ({sql}), pruned {pruned_dyn}"
@@ -3237,7 +3269,7 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     let registered = runtime.budget().resident_bytes();
     assert!(registered > 0 && registered < vx_len as usize);
     let check_registration = || {
-        assert_eq!(runtime.budget().in_use_bytes(), 0);
+        assert_eq!(runtime.budget().active_bytes(), 0);
         assert_eq!(runtime.budget().total_bytes(), registered);
         assert_eq!(accountant.reserved_bytes(), registered);
         assert_eq!(pool.reserved(), registered);
@@ -3360,7 +3392,7 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
         pool.reserved()
     );
     vortex_ensure!(
-        runtime.budget().in_use_bytes() == 0 && runtime.budget().cached_bytes() == 0,
+        runtime.budget().active_bytes() == 0 && runtime.budget().resident_bytes() == 0,
         "ScanRuntime SegmentBudget non-zero after completion: {:?}",
         runtime.budget()
     );
@@ -4167,7 +4199,7 @@ async fn duckdb_path_and_object_store_sql_zone_pruning_and_deletes_parity() -> V
     let _ = collect(Arc::clone(&phys), obj_ctx.task_ctx())
         .await
         .map_err(|e| vortex_err!("{e}"))?;
-    let pruned = execs[0].telemetry().scan.zones_pruned_static;
+    let pruned = execs[0].telemetry().scan.static_zones_pruned;
     vortex_ensure!(
         pruned >= 2,
         "Expected DuckDB BaseStatistics to prune >= 2/3 RowGroups on id >= 260000, pruned {pruned}"
@@ -4509,7 +4541,7 @@ async fn duckdb_native_tpch_decimal_date_and_nullable_varchar_sql_parity() -> Vo
     let _ = collect(Arc::clone(&q6_phys), duck_ctx.task_ctx())
         .await
         .map_err(|e| vortex_err!("{e}"))?;
-    let q6_pruned = q6_execs[0].telemetry().scan.zones_pruned_static;
+    let q6_pruned = q6_execs[0].telemetry().scan.static_zones_pruned;
     vortex_ensure!(
         q6_pruned >= 2,
         "Expected DATE + DECIMAL BaseStatistics to prune >= 2/3 RowGroups on Q6, got {q6_pruned}"
@@ -4536,7 +4568,7 @@ async fn duckdb_native_tpch_decimal_date_and_nullable_varchar_sql_parity() -> Vo
         .map_err(|e| vortex_err!("{e}"))?;
     let total_dyn_pruned: u64 = join_execs
         .iter()
-        .map(|e| e.telemetry().scan.zones_pruned_dynamic)
+        .map(|e| e.telemetry().scan.dynamic_zones_pruned)
         .sum();
     vortex_ensure!(
         total_dyn_pruned >= 2,
@@ -4565,7 +4597,7 @@ async fn duckdb_native_tpch_decimal_date_and_nullable_varchar_sql_parity() -> Vo
         .map_err(|e| vortex_err!("{e}"))?;
     let same_col_dyn_pruned: u64 = same_col_execs
         .iter()
-        .map(|e| e.telemetry().scan.zones_pruned_dynamic)
+        .map(|e| e.telemetry().scan.dynamic_zones_pruned)
         .sum();
     vortex_ensure!(
         same_col_dyn_pruned >= 2,

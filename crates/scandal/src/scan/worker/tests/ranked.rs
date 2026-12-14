@@ -339,7 +339,7 @@ fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
                 );
                 if rows.len() == window {
                     worker = peer.take().unwrap();
-                    assert_eq!(scan.resource_snapshot().active_file_count, 1);
+                    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
                 }
             }
             WorkerProgress::Yield | WorkerProgress::Blocked(_) => continue,
@@ -349,8 +349,8 @@ fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
                 assert_eq!(source.built.load(Ordering::Relaxed), count);
                 rows.sort_unstable();
                 assert_eq!(rows, (-1..count as i64).collect::<Vec<_>>());
-                assert_eq!(scan.resource_snapshot().peak_file_count, 1);
-                assert_eq!(scan.resource_snapshot().active_file_count, 0);
+                assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
+                assert_eq!(scan.resource_snapshot().active_file_permits, 0);
                 return Ok(());
             }
         }

@@ -191,8 +191,8 @@ fn discovery_never_retains_unreachable_or_short_suffix_bytes() {
             matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))),
             len == 64 && placement.is_host()
         );
-        assert_eq!(io.resource_snapshot().retained_bytes, cache);
-        assert_eq!(budget.device_cached_bytes(device), 0);
+        assert_eq!(io.resource_snapshot().reclaimable_host_bytes, cache);
+        assert_eq!(budget.device_resident_bytes(device), 0);
         if cache > 0 {
             let mut again = ReadBatchBuilder::default();
             again.add_fetch(target);
@@ -202,10 +202,10 @@ fn discovery_never_retains_unreachable_or_short_suffix_bytes() {
             let mut session = scope.session();
             session.release(ReadTarget::new(object, ByteRead::range(64, 64)));
             scope.flush(&mut session);
-            assert_eq!(io.resource_snapshot().retained_bytes, 0);
+            assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 0);
         }
         drop(scope);
-        assert_eq!(budget.external_cached_bytes(), 0);
+        assert_eq!(budget.resident_bytes(), 0);
     }
 }
 
@@ -226,7 +226,7 @@ fn repricing_a_provisional_offer_does_not_restore_the_departed_ticket() {
         let live = submit(&mut session, FetchPriority::Normal);
         for _ in 0..32 {
             drop(submit(&mut session, FetchPriority::Pioneer));
-            assert_eq!(io.resource_snapshot().queued_reads, 1);
+            assert_eq!(io.resource_snapshot().queued_logical_reads, 1);
         }
         let pioneer = submit(&mut session, FetchPriority::Pioneer);
         let take = |out: &mut Vec<_>| {
@@ -240,7 +240,7 @@ fn repricing_a_provisional_offer_does_not_restore_the_departed_ticket() {
         let mut reads = Vec::new();
         assert_eq!(take(&mut reads), 0);
         assert_eq!(host.charged.load(Ordering::Relaxed), 0);
-        assert_eq!(io.resource_snapshot().queued_reads, 1);
+        assert_eq!(io.resource_snapshot().queued_logical_reads, 1);
         assert_eq!(take(&mut reads), 1);
         assert_eq!(reads[0].priority, DispatchPriority::Demand);
         assert!(!io.has_formable_io());
@@ -374,7 +374,7 @@ fn explicit_eof_release_closes_original_suffixes_before_late_completion() {
         }
         assert!(!io.has_pending_io());
         drop(scope);
-        assert_eq!(io.resource_snapshot().retained_bytes, 0);
+        assert_eq!(io.resource_snapshot().reclaimable_host_bytes, 0);
     }
 }
 

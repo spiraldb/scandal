@@ -238,7 +238,7 @@ impl IoScheduler {
                         if let Some(entry) = entries.get_mut(&d_key) {
                             // Reopen inadequate hits without losing live retainers.
                             if is_fetch
-                                && matches!(&entry.state, DemandEntryState::Held { alignment, backing, .. } if !self.cache_fits(d_key,*alignment,0,*backing,exact))
+                                && matches!(&entry.state, DemandEntryState::Held { alignment, backing_bytes, .. } if !self.cache_fits(d_key,*alignment,0,*backing_bytes,exact))
                             {
                                 if !seed_priority.is_some_and(|priority| priority.is_required()) {
                                     immediate_responses.push(refused(destination));
@@ -368,7 +368,13 @@ impl IoScheduler {
                                 retainers.push(retainer(hint));
                             }
 
-                            if has_coalesce && let ByteRead::Range { offset, len, .. } = norm_read {
+                            if has_coalesce
+                                && let ByteRead::Range {
+                                    byte_offset: offset,
+                                    len_bytes: len,
+                                    ..
+                                } = norm_read
+                            {
                                 wanted_ranges.insert((placement, offset, len));
                             }
 

@@ -1179,11 +1179,15 @@ mod tests {
                         reads_per_file[f_idx] += 1;
                         let src = &file_blobs[f_idx];
                         let slice = match pr.read {
-                            ByteRead::Range { offset, len, .. } => {
+                            ByteRead::Range {
+                                byte_offset: offset,
+                                len_bytes: len,
+                                ..
+                            } => {
                                 let s = offset as usize;
                                 src.slice(s..(s + len as usize))
                             }
-                            ByteRead::Suffix { len } => {
+                            ByteRead::Suffix { len_bytes: len } => {
                                 let l = (len as usize).min(src.len());
                                 src.slice((src.len() - l)..src.len())
                             }

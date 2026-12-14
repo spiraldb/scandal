@@ -260,7 +260,12 @@ mod tests {
             let mut prs: Vec<PhysicalRead> = Vec::new();
             sched1.take_reads(32, &mut prs);
             for pr in prs {
-                if let ByteRead::Range { offset, len, .. } = pr.read {
+                if let ByteRead::Range {
+                    byte_offset: offset,
+                    len_bytes: len,
+                    ..
+                } = pr.read
+                {
                     scan1_read_ranges.push(offset..(offset + u64::from(len)));
                 }
                 let id = pr.id;
@@ -352,7 +357,12 @@ mod tests {
             let mut prs: Vec<PhysicalRead> = Vec::new();
             sched2.take_reads(32, &mut prs);
             for pr in prs {
-                if let ByteRead::Range { offset, len, .. } = pr.read {
+                if let ByteRead::Range {
+                    byte_offset: offset,
+                    len_bytes: len,
+                    ..
+                } = pr.read
+                {
                     scan2_read_ranges.push(offset..(offset + u64::from(len)));
                 }
                 let id = pr.id;

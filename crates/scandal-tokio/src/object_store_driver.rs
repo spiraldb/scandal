@@ -169,10 +169,12 @@ impl ObjectStoreDriver {
         });
         self.total_gets.fetch_add(1, Ordering::AcqRel);
         let range = match pr.read {
-            ByteRead::Range { offset, len, .. } => {
-                GetRange::Bounded(offset..offset.saturating_add(u64::from(len)))
-            }
-            ByteRead::Suffix { len } => GetRange::Suffix(u64::from(len)),
+            ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } => GetRange::Bounded(offset..offset.saturating_add(u64::from(len))),
+            ByteRead::Suffix { len_bytes: len } => GetRange::Suffix(u64::from(len)),
         };
         let opts = GetOptions {
             range: Some(range),
@@ -283,7 +285,7 @@ impl ObjectStoreDriver {
             .fetch_add(u64::try_from(bytes.len()).unwrap_or(0), Ordering::AcqRel);
         Ok(PhysicalReadResult {
             bytes: BufferHandle::new_host(bytes),
-            object_len: Some(obj_len),
+            object_len_bytes: Some(obj_len),
         })
     }
 }

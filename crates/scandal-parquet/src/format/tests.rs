@@ -243,7 +243,7 @@ fn expansion_exposes_page_answers_only_for_their_file_domain() -> VortexResult<(
                 let table = table.ok_or_else(|| vortex_err!("missing full-file page answers"))?;
                 assert!(table.fine);
                 assert_eq!(
-                    table.rows.iter().sum::<u64>(),
+                    table.zone_row_counts.iter().sum::<u64>(),
                     file.estimated_physical_rows()
                 );
             }
@@ -306,7 +306,10 @@ fn footer_only_zone_answers_are_row_groups_before_and_after_plans() -> VortexRes
         .zone_aggregates(max_only, ZoneGrain::Finest)
         .ok_or_else(|| vortex_err!("no zone answers after planning"))?;
     assert_eq!(after.fine, before.fine);
-    assert_eq!(after.rows.as_slice(), before.rows.as_slice());
+    assert_eq!(
+        after.zone_row_counts.as_slice(),
+        before.zone_row_counts.as_slice()
+    );
 
     let (resident, _) = file.open(Open::All)?;
     let pages = resident
@@ -355,7 +358,10 @@ fn key_only_open_answers_the_key_by_page_and_plans_like_resident() -> VortexResu
         let answers = file
             .zone_aggregates(requests, ZoneGrain::Finest)
             .ok_or_else(|| vortex_err!("no zone answers for {col:?}"))?;
-        Ok::<_, vortex_error::VortexError>((answers.fine, answers.rows.as_slice().to_vec()))
+        Ok::<_, vortex_error::VortexError>((
+            answers.fine,
+            answers.zone_row_counts.as_slice().to_vec(),
+        ))
     };
     let key = finest(&key_only, FieldId(0), false)?;
     let payload = finest(&key_only, FieldId(1), false)?;

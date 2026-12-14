@@ -37,7 +37,7 @@ impl StripeMetadata {
                 ByteRead::range(len - u64::from(POSTSCRIPT_LEN), POSTSCRIPT_LEN)
             }
             _ => ByteRead::Suffix {
-                len: POSTSCRIPT_LEN,
+                len_bytes: POSTSCRIPT_LEN,
             },
         };
         let [postscript] = fetch::<1>(io, [ReadTarget::new(object, postscript)]).await?;

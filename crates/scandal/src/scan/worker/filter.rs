@@ -117,7 +117,7 @@ impl ScanWorker {
         }
 
         if !io_candidates.is_empty()
-            && let Some((tasks, est_bytes)) =
+            && let Some((tasks, estimated_bytes)) =
                 self.spawn_path_evidence(io_candidates, &mut execution, &order, &active_rows)
         {
             let _ = self.poll_pending_evidence_slot(
@@ -129,7 +129,7 @@ impl ScanWorker {
                     carried_bufs: ReadBuffers::empty(),
                     tasks,
                 },
-                est_bytes,
+                estimated_bytes,
             )?;
             return Ok(());
         }
@@ -284,7 +284,7 @@ impl ScanWorker {
                 match task.poll(&mut Context::from_waker(&waker))? {
                     Poll::Pending => {
                         self.slots.push(WorkerTask::PendingNodeTask {
-                            est_bytes: buffers.total_bytes(),
+                            estimated_bytes: buffers.total_bytes(),
                             pending: PendingNodeTask::NestedFilter {
                                 generation,
                                 execution,
@@ -330,7 +330,7 @@ impl ScanWorker {
                 if filter_fields.len() == 1 {
                     if let Some(candidate) =
                         self.path_evidence(c_idx, &mut execution, &mut active_rows)?
-                        && let Some((tasks, est_bytes)) = self.spawn_path_evidence(
+                        && let Some((tasks, estimated_bytes)) = self.spawn_path_evidence(
                             [candidate],
                             &mut execution,
                             &order[step..],
@@ -346,7 +346,7 @@ impl ScanWorker {
                                 carried_bufs: buffers.clone(),
                                 tasks,
                             },
-                            est_bytes,
+                            estimated_bytes,
                         )?;
                         return Ok(());
                     }
@@ -676,7 +676,7 @@ impl ScanWorker {
                     has_ready_list = true;
                 }
                 if has_ready_list {
-                    let est_bytes = carried.total_bytes();
+                    let estimated_bytes = carried.total_bytes();
                     let work = ReadyCompute::new(
                         self.compute_snapshot(),
                         execution,
@@ -692,7 +692,7 @@ impl ScanWorker {
                             col_needs_full,
                         },
                     );
-                    self.push_ready_compute(work, est_bytes);
+                    self.push_ready_compute(work, estimated_bytes);
                     return Ok(());
                 }
 
@@ -704,7 +704,7 @@ impl ScanWorker {
                     is_partial,
                     filter_req_bytes,
                 );
-                let est_bytes = carried.total_bytes();
+                let estimated_bytes = carried.total_bytes();
                 let work = ReadyCompute::new(
                     self.compute_snapshot(),
                     execution,
@@ -723,7 +723,7 @@ impl ScanWorker {
                         kv_store_meta,
                     },
                 );
-                self.push_ready_compute(work, est_bytes);
+                self.push_ready_compute(work, estimated_bytes);
                 return Ok(());
             }
             step += 1;
@@ -765,7 +765,7 @@ impl ScanWorker {
             );
         }
         let gen_before = self.conjunct_dyn_gen(c_idx);
-        let est_bytes = buffers.total_bytes();
+        let estimated_bytes = buffers.total_bytes();
         let work = ReadyCompute::new(
             self.compute_snapshot(),
             execution,
@@ -783,7 +783,7 @@ impl ScanWorker {
                 gen_before,
             },
         );
-        self.push_ready_compute(work, est_bytes);
+        self.push_ready_compute(work, estimated_bytes);
         Ok(())
     }
 
@@ -978,14 +978,14 @@ impl ScanWorker {
         match self.late_mat_gate.mode {
             crate::kernel::LateMaterializationMode::AlwaysLate => {
                 execution.late_mat_recorded = true;
-                self.stats.late_mat_morsels += 1;
+                self.stats.morsels_with_deferred_reads += 1;
                 return false;
             }
             crate::kernel::LateMaterializationMode::Adaptive
                 if !self.late_mat_gate.can_consider_adaptive_fusion(profile) =>
             {
                 execution.late_mat_recorded = true;
-                self.stats.late_mat_morsels += 1;
+                self.stats.morsels_with_deferred_reads += 1;
                 return false;
             }
             _ => {}
@@ -1023,7 +1023,7 @@ impl ScanWorker {
                 .should_short_circuit_nvme(&profile, remaining_bytes, row_sel_ppm)
         {
             execution.late_mat_recorded = true;
-            self.stats.late_mat_morsels += 1;
+            self.stats.morsels_with_deferred_reads += 1;
             return false;
         }
 
@@ -1040,7 +1040,7 @@ impl ScanWorker {
         if ReadGoal::Collect.needs_stage(&execution.morsel.plan, &decode_masks) {
             if !execution.late_mat_recorded {
                 execution.late_mat_recorded = true;
-                self.stats.late_mat_morsels += 1;
+                self.stats.morsels_with_deferred_reads += 1;
             }
             return false;
         }
@@ -1059,7 +1059,7 @@ impl ScanWorker {
             if ReadGoal::Decode.needs_stage(&execution.morsel.plan, &next_masks) {
                 if !execution.late_mat_recorded {
                     execution.late_mat_recorded = true;
-                    self.stats.late_mat_morsels += 1;
+                    self.stats.morsels_with_deferred_reads += 1;
                 }
                 return false;
             }
@@ -1210,7 +1210,7 @@ impl ScanWorker {
             }
             execution.late_mat_recorded = true;
             execution.wave1_fused_payload = true;
-            self.stats.fused_single_rtt_morsels += 1;
+            self.stats.morsels_offered_fused_reads += 1;
             true
         } else {
             // Payload stays in Wave 2 (`2-RTT` late materialization), but if the filter wave
@@ -1246,7 +1246,7 @@ impl ScanWorker {
             }
             if step == 0 {
                 execution.late_mat_recorded = true;
-                self.stats.late_mat_morsels += 1;
+                self.stats.morsels_with_deferred_reads += 1;
             }
             false
         }

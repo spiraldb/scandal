@@ -105,7 +105,7 @@ impl ScanWorker {
             ) && let Some(pruned_zones) = window.fully_pruned()
             {
                 if pruned_zones > 0 {
-                    self.stats.zones_pruned_dynamic += pruned_zones;
+                    self.stats.dynamic_zones_pruned += pruned_zones;
                     self.flush_telemetry();
                 }
                 return Ok(true);
@@ -115,7 +115,7 @@ impl ScanWorker {
     }
 
     /// Re-evaluates any retained outer [`ZoneSource`]s whose dynamic filter versions have
-    /// advanced, subtracting falsified zones from `live_rows` and crediting `zones_pruned_dynamic`.
+    /// advanced, subtracting falsified zones from `live_rows` and crediting `dynamic_zones_pruned`.
     /// Returns `Ok(false)` when `live_rows` becomes empty.
     pub(super) fn prune_live_rows_with_retained_evidence(
         &mut self,
@@ -130,7 +130,7 @@ impl ScanWorker {
             return Ok(!live_rows.is_empty());
         }
         let cur_gens = self.current_dyn_gens();
-        let prev_pruned = self.stats.zones_pruned_dynamic;
+        let prev_pruned = self.stats.dynamic_zones_pruned;
 
         for recheck in subtree_context.zone_rechecks.iter_mut() {
             if recheck.evaluated_dyn_gens == cur_gens {
@@ -149,7 +149,7 @@ impl ScanWorker {
                 recheck.zones.zone_base_row_offset,
                 physical_row_range,
             ) {
-                self.stats.zones_pruned_dynamic +=
+                self.stats.dynamic_zones_pruned +=
                     window.prune(live_rows, subtree_context.owner_row_offset);
                 if live_rows.is_empty() {
                     break;
@@ -157,7 +157,7 @@ impl ScanWorker {
             }
         }
 
-        if self.stats.zones_pruned_dynamic > prev_pruned {
+        if self.stats.dynamic_zones_pruned > prev_pruned {
             self.flush_telemetry();
         }
         Ok(!live_rows.is_empty())

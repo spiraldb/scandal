@@ -71,7 +71,7 @@ fn unnest_resumes_many_fully_pruned_pages_of_one_view() -> VortexResult<()> {
         .start();
     let (batches, stats) = collect_all_batches(&scan)?;
     assert!(batches.is_empty());
-    assert_eq!(stats.zones_pruned_static, ELEMENTS.div_ceil(4));
+    assert_eq!(stats.static_zones_pruned, ELEMENTS.div_ceil(4));
     assert_eq!(reads.load(Ordering::Relaxed), 0);
     assert_eq!(decodes.load(Ordering::Relaxed), 0);
     Ok(())
@@ -216,12 +216,12 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                     WorkerProgress::Batch(batch) => {
                         assert!(batch.len() <= 2);
                         if let Some(issued) = suffix.take() {
-                            let charged = scan.resource_snapshot().ordered_bytes;
+                            let charged = scan.resource_snapshot().buffered_output_bytes;
                             assert!(charged > 0 && !scan.shared_work_exhausted());
                             workers[1] = scan.worker();
                             drop(issued);
                             assert!(!scan.is_cancelled());
-                            assert_eq!(scan.resource_snapshot().ordered_bytes, charged);
+                            assert_eq!(scan.resource_snapshot().buffered_output_bytes, charged);
                         }
                         let fields = batch.execute::<StructArray>(&mut ctx)?;
                         let items = fields
@@ -245,7 +245,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 expected.truncate(n as usize);
             }
             assert_eq!(actual, expected, "{mode:?} {n} {limit:?}");
-            assert_eq!(scan.resource_snapshot().ordered_bytes, 0);
+            assert_eq!(scan.resource_snapshot().buffered_output_bytes, 0);
             assert!(scan.shared_work_exhausted());
         }
     }

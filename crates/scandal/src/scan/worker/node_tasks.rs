@@ -255,9 +255,9 @@ impl ScanWorker {
         buffers: ReadBuffers,
         operation: MorselOperation,
     ) {
-        let est_bytes = buffers.total_bytes();
+        let estimated_bytes = buffers.total_bytes();
         let work = ReadyCompute::new(self.compute_snapshot(), execution, buffers, operation);
-        self.push_ready_compute(work, est_bytes);
+        self.push_ready_compute(work, estimated_bytes);
     }
 }
 

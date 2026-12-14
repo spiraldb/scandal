@@ -103,7 +103,11 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
             Ok(reqs
                 .into_iter()
                 .filter_map(|r| match r.target.read {
-                    ByteRead::Range { offset, len, .. } => Some(offset..offset + u64::from(len)),
+                    ByteRead::Range {
+                        byte_offset: offset,
+                        len_bytes: len,
+                        ..
+                    } => Some(offset..offset + u64::from(len)),
                     ByteRead::Suffix { .. } => None,
                 })
                 .collect())
@@ -156,7 +160,12 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
                     let mut reads = Vec::new();
                     scheduler.take_reads(64, &mut reads);
                     for rd in reads {
-                        if let ByteRead::Range { offset, len, .. } = rd.read {
+                        if let ByteRead::Range {
+                            byte_offset: offset,
+                            len_bytes: len,
+                            ..
+                        } = rd.read
+                        {
                             read_ranges.push(offset..offset + u64::from(len));
                         }
                         let res =
@@ -515,7 +524,7 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
 
         let telemetry = scan.telemetry();
         assert!(
-            telemetry.zones_pruned_static > 0,
+            telemetry.static_zones_pruned > 0,
             "expected ZonedLayout inside ListLayout::elements to prune dead element zones!"
         );
 
@@ -730,7 +739,12 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
                         vortex_bail!("stalled waiting on I/O");
                     }
                     for rd in reads {
-                        if let ByteRead::Range { offset, len, .. } = rd.read {
+                        if let ByteRead::Range {
+                            byte_offset: offset,
+                            len_bytes: len,
+                            ..
+                        } = rd.read
+                        {
                             read_ranges.push(offset..offset + u64::from(len));
                         }
                         let res =
@@ -743,9 +757,9 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         }
 
         assert!(
-            scan.telemetry().zones_pruned_static >= 7,
+            scan.telemetry().static_zones_pruned >= 7,
             "expected >= 7 dead zones of nested a.b pruned statically, got {}",
-            scan.telemetry().zones_pruned_static
+            scan.telemetry().static_zones_pruned
         );
         for rd in &read_ranges {
             for dead in &dead_leaf_ranges {
@@ -933,7 +947,11 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         );
 
         let elem_range = match partial_reqs[0].target.read {
-            ByteRead::Range { offset, len, .. } => offset..offset + u64::from(len),
+            ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } => offset..offset + u64::from(len),
             ByteRead::Suffix { .. } => {
                 vortex_bail!("expected Range read on items.elements.x")
             }
@@ -963,7 +981,12 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
                         vortex_bail!("stalled waiting on I/O");
                     }
                     for rd in reads {
-                        if let ByteRead::Range { offset, len, .. } = rd.read {
+                        if let ByteRead::Range {
+                            byte_offset: offset,
+                            len_bytes: len,
+                            ..
+                        } = rd.read
+                        {
                             let r = offset..offset + u64::from(len);
                             if r.start < elem_range.end && elem_range.start < r.end {
                                 elem_phys_reads += 1;

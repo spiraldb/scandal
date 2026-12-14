@@ -266,7 +266,11 @@ impl ObjectShard {
         extent: Option<u64>,
     ) -> SmallVec<[ByteRead; 1]> {
         let mut aliases = SmallVec::new();
-        if let ByteRead::Range { offset, len, .. } = read
+        if let ByteRead::Range {
+            byte_offset: offset,
+            len_bytes: len,
+            ..
+        } = read
             && let Some(total) = extent
             && offset.checked_add(u64::from(len)) == Some(total)
         {

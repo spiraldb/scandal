@@ -129,7 +129,7 @@ impl FileZoneSource for RetainedStrides {
             .iter()
             .map(|stride| {
                 Some(FileZone {
-                    rows: stride.rows,
+                    row_count: stride.rows,
                     stats: stride.columns.get(col.0)?.clone()?,
                     sorted_descending: None,
                 })

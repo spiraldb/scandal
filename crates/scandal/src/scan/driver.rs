@@ -164,16 +164,20 @@ impl OutputControl {
 pub struct ScanResourceSnapshot {
     /// File permits held through cache lookup, expansion and descendant work.
     /// Unlimited scans acquire no permits and report zero.
-    pub active_file_count: usize,
+    pub active_file_permits: usize,
     /// Peak simultaneous file permits, zero when the cap is disabled.
-    pub peak_file_count: usize,
-    /// Bytes behind the current prefix in this scan's order buffer.
-    pub ordered_bytes: usize,
+    pub peak_file_permits: usize,
+    /// Estimated weight of the order buffer and pending output segments.
+    /// Excludes ready worker and frontier batches. A concurrent transfer can
+    /// appear in both samples.
+    pub buffered_output_bytes: usize,
     /// Pending and submitted reads and retained buffers across this scheduler.
     pub scheduler: IoResourceSnapshot,
-    /// Live permits and evictable cache charges in the shared segment budget.
-    pub segment_bytes: Option<usize>,
-    pub cached_bytes: Option<usize>,
+    /// Active transfers in the shared host segment budget.
+    pub active_segment_bytes: Option<usize>,
+    /// Published backing and retained allocations in the shared host budget.
+    /// Sampled independently of active transfers, including aliases after eviction.
+    pub resident_segment_bytes: Option<usize>,
 }
 
 /// A single execution, including its host bindings and outstanding work.
@@ -434,12 +438,13 @@ impl Scan {
     /// Reads counters on demand without adding a clock or a metrics sink to the worker.
     #[must_use]
     pub fn resource_snapshot(&self) -> ScanResourceSnapshot {
-        let (active_file_count, peak_file_count) = self.shared_scan.frontier.file_permit_counts();
+        let (active_file_permits, peak_file_permits) =
+            self.shared_scan.frontier.file_permit_counts();
         let budget = self.shared_scan.scheduler.budget();
         ScanResourceSnapshot {
-            active_file_count,
-            peak_file_count,
-            ordered_bytes: self
+            active_file_permits,
+            peak_file_permits,
+            buffered_output_bytes: self
                 .shared_scan
                 .output
                 .order_buffer()
@@ -451,8 +456,8 @@ impl Scan {
                         .map_or(0, |s| s.buffered_bytes()),
                 ),
             scheduler: self.shared_scan.scheduler.resource_snapshot(),
-            segment_bytes: budget.map(|b| b.in_use_bytes()),
-            cached_bytes: budget.map(|b| b.cached_bytes()),
+            active_segment_bytes: budget.map(|b| b.active_bytes()),
+            resident_segment_bytes: budget.map(|b| b.resident_bytes()),
         }
     }
 
@@ -461,15 +466,15 @@ impl Scan {
     pub fn telemetry(&self) -> HostScanTelemetry {
         let mut telemetry = self.shared_scan.telemetry.snapshot();
         if let Some(pruned) = &self.shared_scan.request.pruned {
-            telemetry.zones_pruned_static += pruned.static_zones();
-            telemetry.zones_pruned_dynamic += pruned.dynamic_zones();
+            telemetry.static_zones_pruned += pruned.static_zones();
+            telemetry.dynamic_zones_pruned += pruned.dynamic_zones();
         }
         telemetry
     }
 
     /// Membership index counters for this execution, if requested.
     #[must_use]
-    pub fn index_probes(&self) -> Option<crate::format::IndexProbeCounts> {
+    pub fn index_probes(&self) -> Option<crate::format::IndexProbeSnapshot> {
         self.shared_scan
             .request
             .index_probes

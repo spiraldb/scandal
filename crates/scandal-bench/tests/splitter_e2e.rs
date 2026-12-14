@@ -213,8 +213,8 @@ impl InMemStore {
             let total_len = data.len() as u64;
             let res = match pr.read {
                 ByteRead::Range {
-                    offset,
-                    len,
+                    byte_offset: offset,
+                    len_bytes: len,
                     alignment,
                 } => {
                     let s = usize::try_from(offset).unwrap_or(0).min(data.len());
@@ -222,7 +222,7 @@ impl InMemStore {
                     let aligned = ByteBuffer::from(data.slice(s..e)).aligned(alignment);
                     PhysicalReadResult::new(BufferHandle::new_host(aligned), Some(total_len))
                 }
-                ByteRead::Suffix { len } => {
+                ByteRead::Suffix { len_bytes: len } => {
                     let l = (len as usize).min(data.len());
                     let aligned =
                         ByteBuffer::from(data.slice(data.len() - l..)).aligned(pr.read.alignment());

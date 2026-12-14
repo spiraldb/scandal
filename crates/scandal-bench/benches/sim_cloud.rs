@@ -327,7 +327,12 @@ async fn verify_and_bench_announce_piggyback() -> BenchResult {
         return Err(format!("expected 1 coalesced PhysicalRead, got {}", phys.len()).into());
     }
     for pr in phys {
-        if let ByteRead::Range { offset, len, .. } = pr.read {
+        if let ByteRead::Range {
+            byte_offset: offset,
+            len_bytes: len,
+            ..
+        } = pr.read
+        {
             let b = sim.get_range(&loc, offset..offset + u64::from(len)).await?;
             sched.complete(
                 pr.id,
@@ -449,7 +454,12 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
                 phys_reads.clear();
                 sched.take_reads(4, &mut phys_reads);
                 for pr in phys_reads.drain(..) {
-                    if let ByteRead::Range { offset, len, .. } = pr.read {
+                    if let ByteRead::Range {
+                        byte_offset: offset,
+                        len_bytes: len,
+                        ..
+                    } = pr.read
+                    {
                         let b = sim.get_range(&loc, offset..offset + u64::from(len)).await?;
                         sched.complete(
                             pr.id,
@@ -1324,8 +1334,8 @@ async fn exec_store_read(
 ) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     match read {
         ByteRead::Range {
-            offset,
-            len,
+            byte_offset: offset,
+            len_bytes: len,
             alignment,
         } => {
             let end = offset.saturating_add(u64::from(len));
@@ -1336,7 +1346,7 @@ async fn exec_store_read(
             let bb = ByteBuffer::from(bytes).aligned(alignment);
             Ok(PhysicalReadResult::new(BufferHandle::new_host(bb), None))
         }
-        ByteRead::Suffix { len } => {
+        ByteRead::Suffix { len_bytes: len } => {
             let resp = store
                 .get_opts(
                     loc,

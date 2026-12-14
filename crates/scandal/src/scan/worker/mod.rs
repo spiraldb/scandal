@@ -110,14 +110,20 @@ pub struct WorkerStats {
     pub batches_emitted: u64,
     pub rows_emitted: u64,
     /// Logical filter bytes offered to the low-priority queue during evidence waits.
-    pub evidence_prefetch_bytes: u64,
-    pub zones_pruned_static: u64,
-    pub zones_pruned_dynamic: u64,
+    pub offered_filter_bytes: u64,
+    pub static_zones_pruned: u64,
+    pub dynamic_zones_pruned: u64,
     /// Morsels offered filter and payload reads together, before admission.
-    pub fused_single_rtt_morsels: u64,
-    pub late_mat_morsels: u64,
-    pub zones_folded_zero_io: u64,
-    pub zones_scanned_fallback: u64,
+    pub morsels_offered_fused_reads: u64,
+    pub morsels_with_deferred_reads: u64,
+    /// Zones rejected by evidence while aggregating. Evidence may require I/O.
+    pub aggregate_zones_pruned: u64,
+    /// Whole lazy nodes answered by summaries, independent of their zone count.
+    pub nodes_answered_from_metadata: u64,
+    /// Live zones whose remaining aggregate inputs were all answered by metadata.
+    pub zones_answered_from_metadata: u64,
+    /// Live zones with rows still owed for at least one aggregate.
+    pub zones_with_residual_rows: u64,
 }
 
 #[derive(Debug)]
@@ -288,31 +294,39 @@ enum WorkerTask {
     AwaitHead(Box<unnest_offsets::PendingUnnestPage>),
     PendingEvidence {
         pending: PendingEvidence,
-        est_bytes: usize,
+        estimated_bytes: usize,
     },
     PendingNodeTask {
         pending: PendingNodeTask,
-        est_bytes: usize,
+        estimated_bytes: usize,
     },
     PendingKv {
         pending: ActiveKvLookup,
-        est_bytes: usize,
+        estimated_bytes: usize,
     },
     ReadyCompute {
         work: ReadyCompute,
-        est_bytes: usize,
+        estimated_bytes: usize,
     },
 }
 
 impl WorkerTask {
     #[inline]
-    fn est_bytes(&self) -> usize {
+    fn estimated_bytes(&self) -> usize {
         match self {
             Self::AwaitHead(page) => page.buffers.total_bytes(),
-            Self::PendingEvidence { est_bytes, .. }
-            | Self::PendingNodeTask { est_bytes, .. }
-            | Self::PendingKv { est_bytes, .. }
-            | Self::ReadyCompute { est_bytes, .. } => *est_bytes,
+            Self::PendingEvidence {
+                estimated_bytes, ..
+            }
+            | Self::PendingNodeTask {
+                estimated_bytes, ..
+            }
+            | Self::PendingKv {
+                estimated_bytes, ..
+            }
+            | Self::ReadyCompute {
+                estimated_bytes, ..
+            } => *estimated_bytes,
         }
     }
 
@@ -566,14 +580,16 @@ impl ScanWorker {
     #[inline]
     fn flush_telemetry(&mut self) {
         let cur = HostScanTelemetry {
-            zones_pruned_static: self.stats.zones_pruned_static,
-            zones_pruned_dynamic: self.stats.zones_pruned_dynamic,
+            static_zones_pruned: self.stats.static_zones_pruned,
+            dynamic_zones_pruned: self.stats.dynamic_zones_pruned,
             rows_emitted: self.stats.rows_emitted,
-            fused_single_rtt_morsels: self.stats.fused_single_rtt_morsels,
-            late_mat_morsels: self.stats.late_mat_morsels,
+            morsels_offered_fused_reads: self.stats.morsels_offered_fused_reads,
+            morsels_with_deferred_reads: self.stats.morsels_with_deferred_reads,
             cancelled_early: false,
-            zones_folded_zero_io: self.stats.zones_folded_zero_io,
-            zones_scanned_fallback: self.stats.zones_scanned_fallback,
+            aggregate_zones_pruned: self.stats.aggregate_zones_pruned,
+            nodes_answered_from_metadata: self.stats.nodes_answered_from_metadata,
+            zones_answered_from_metadata: self.stats.zones_answered_from_metadata,
+            zones_with_residual_rows: self.stats.zones_with_residual_rows,
         };
         self.registration
             .telemetry
@@ -693,20 +709,25 @@ impl ScanWorker {
     }
 
     #[inline]
-    fn push_ready_compute(&mut self, work: ReadyCompute, est_bytes: usize) {
+    fn push_ready_compute(&mut self, work: ReadyCompute, estimated_bytes: usize) {
         if self.slots.is_empty() {
-            self.slots
-                .push(WorkerTask::ReadyCompute { work, est_bytes });
+            self.slots.push(WorkerTask::ReadyCompute {
+                work,
+                estimated_bytes,
+            });
         } else {
             self.registration
                 .deque
-                .push_back(StealableTask::ReadyCompute { work, est_bytes });
+                .push_back(StealableTask::ReadyCompute {
+                    work,
+                    estimated_bytes,
+                });
         }
     }
 
     #[inline]
-    fn push_pending_morsel_reads(&mut self, pending: PendingMorselReads, est_bytes: usize) {
-        if est_bytes > 0 {
+    fn push_pending_morsel_reads(&mut self, pending: PendingMorselReads, estimated_bytes: usize) {
+        if estimated_bytes > 0 {
             self.scheduling.saw_payload = true;
         }
         self.registration
@@ -714,7 +735,7 @@ impl ScanWorker {
             .push_back(StealableTask::PendingMorselReads {
                 pool_wake: None,
                 pending: Box::new(pending),
-                est_bytes,
+                estimated_bytes,
             });
     }
 
@@ -1432,11 +1453,13 @@ impl ScanWorker {
     fn complete_inner(&mut self, result: ComputeOutput) -> VortexResult<Option<ArrayRef>> {
         match *result.outcome {
             ComputeOutcome::AggregatePartial { batch, next } => {
-                if let Some((work, est_bytes)) = next {
+                if let Some((work, estimated_bytes)) = next {
                     // Retain the continuation locally until the consumer
                     // requests more. Worker handoff transfers the same slot.
-                    self.slots
-                        .push(WorkerTask::ReadyCompute { work, est_bytes });
+                    self.slots.push(WorkerTask::ReadyCompute {
+                        work,
+                        estimated_bytes,
+                    });
                 }
                 Ok(Some(batch))
             }
@@ -1597,15 +1620,17 @@ impl ScanWorker {
                         && (result_cache.is_none()
                             || agg_arr.row_count() > window.max_input_rows as u64)
                     {
-                        let (work, est_bytes) = ReadyCompute::aggregate_partial(
+                        let (work, estimated_bytes) = ReadyCompute::aggregate_partial(
                             delivery_row_range.start,
                             Arc::clone(&self.registration.bindings),
                             Arc::clone(window),
                             agg_arr,
                             result.file_permit,
                         )?;
-                        self.slots
-                            .push(WorkerTask::ReadyCompute { work, est_bytes });
+                        self.slots.push(WorkerTask::ReadyCompute {
+                            work,
+                            estimated_bytes,
+                        });
                         return Ok(None);
                     }
                     let program = Arc::clone(self.planner.request.program());
@@ -1930,33 +1955,36 @@ impl ScanWorker {
                 ready @ WorkerTask::ReadyCompute { .. } => {
                     self.slots.push(ready);
                 }
-                WorkerTask::PendingEvidence { pending, est_bytes } => {
-                    match self.poll_pending_evidence_slot(pending, est_bytes) {
-                        Ok(did_progress) => progressed |= did_progress,
-                        Err(e) => {
-                            self.slots.extend(iter);
-                            return Err(e);
-                        }
+                WorkerTask::PendingEvidence {
+                    pending,
+                    estimated_bytes,
+                } => match self.poll_pending_evidence_slot(pending, estimated_bytes) {
+                    Ok(did_progress) => progressed |= did_progress,
+                    Err(e) => {
+                        self.slots.extend(iter);
+                        return Err(e);
                     }
-                }
-                WorkerTask::PendingNodeTask { pending, est_bytes } => {
-                    match self.poll_pending_node_slot(pending, est_bytes) {
-                        Ok(did_progress) => progressed |= did_progress,
-                        Err(e) => {
-                            self.slots.extend(iter);
-                            return Err(e);
-                        }
+                },
+                WorkerTask::PendingNodeTask {
+                    pending,
+                    estimated_bytes,
+                } => match self.poll_pending_node_slot(pending, estimated_bytes) {
+                    Ok(did_progress) => progressed |= did_progress,
+                    Err(e) => {
+                        self.slots.extend(iter);
+                        return Err(e);
                     }
-                }
-                WorkerTask::PendingKv { pending, est_bytes } => {
-                    match self.poll_pending_kv_slot(pending, est_bytes) {
-                        Ok(did_progress) => progressed |= did_progress,
-                        Err(e) => {
-                            self.slots.extend(iter);
-                            return Err(e);
-                        }
+                },
+                WorkerTask::PendingKv {
+                    pending,
+                    estimated_bytes,
+                } => match self.poll_pending_kv_slot(pending, estimated_bytes) {
+                    Ok(did_progress) => progressed |= did_progress,
+                    Err(e) => {
+                        self.slots.extend(iter);
+                        return Err(e);
                     }
-                }
+                },
             }
             if self.reduction.window().is_some() && !self.ready_batches.is_empty() {
                 self.slots.extend(iter);
@@ -2127,7 +2155,7 @@ impl ScanWorker {
                 cached,
                 kv_store_meta,
             } => {
-                let est_bytes = buffers.total_bytes();
+                let estimated_bytes = buffers.total_bytes();
                 let work = ReadyCompute::new(
                     self.compute_snapshot(),
                     execution,
@@ -2145,7 +2173,7 @@ impl ScanWorker {
                         kv_store_meta,
                     },
                 );
-                self.push_ready_compute(work, est_bytes);
+                self.push_ready_compute(work, estimated_bytes);
                 Ok(())
             }
             MorselResumePoint::DistinctDictValues {

@@ -980,8 +980,8 @@ fn collect_scandal_metrics(
         let tel = sc.telemetry();
         *gets += tel.pump.physical_gets;
         *bytes += tel.pump.bytes_read;
-        *st_pruned += tel.scan.zones_pruned_static;
-        *dy_pruned += tel.scan.zones_pruned_dynamic;
+        *st_pruned += tel.scan.static_zones_pruned;
+        *dy_pruned += tel.scan.dynamic_zones_pruned;
     }
     for child in plan.children() {
         collect_scandal_metrics(child.as_ref(), gets, bytes, st_pruned, dy_pruned);

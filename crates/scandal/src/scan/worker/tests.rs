@@ -157,7 +157,8 @@ fn drain_scan_i64(scan: &Scan, sched: &IoScheduler) -> VortexResult<Vec<i64>> {
                 sched.take_reads(64, &mut prs);
                 for pr in prs {
                     let len = match pr.read {
-                        ByteRead::Range { len, .. } | ByteRead::Suffix { len } => len as usize,
+                        ByteRead::Range { len_bytes: len, .. }
+                        | ByteRead::Suffix { len_bytes: len } => len as usize,
                     };
                     let buf = BufferHandle::new_host(ByteBuffer::zeroed(len));
                     sched.complete(pr.id, Ok(PhysicalReadResult::new(buf, None)));
@@ -1289,7 +1290,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     sched.take_reads(64, &mut prs);
     assert_eq!(prs.len(), 2);
     // Complete ONLY Chunk 0's filter read first (offset 0).
-    let (pr0, pr1) = if matches!(prs[0].read, ByteRead::Range { offset: 0, .. }) {
+    let (pr0, pr1) = if matches!(prs[0].read, ByteRead::Range { byte_offset: 0, .. }) {
         (prs[0].clone(), prs[1].clone())
     } else {
         (prs[1].clone(), prs[0].clone())
@@ -1353,7 +1354,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     assert!(matches!(
         prs[0].read,
         ByteRead::Range {
-            offset: 3_000_000,
+            byte_offset: 3_000_000,
             ..
         }
     ));
@@ -2347,7 +2348,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
     };
     let st0 = first_batch.execute::<StructArray>(&mut ctx)?;
     assert_eq!(st0.len(), 16);
-    assert_eq!(worker.stats().zones_pruned_dynamic, 0);
+    assert_eq!(worker.stats().dynamic_zones_pruned, 0);
 
     // 2. Evolve DynamicExpression to `ts >= 200 AND ts <= 299` (gen=1):
     //    File 1 filters via live snapshot (`[210..213]`), and 1-file pre-batch lookahead opens
@@ -2371,7 +2372,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
     // opens File 2 at gen=1, pruning 3 of 4 zones via refreshed DynamicExpression `falsify_proof`!
     assert_eq!(vals1.as_slice::<i64>(), &[210, 211, 212, 213]);
     assert_eq!(
-        worker.stats().zones_pruned_dynamic,
+        worker.stats().dynamic_zones_pruned,
         6,
         "Files 1 & 2 must prune 3 of 4 zones each via refreshed DynamicExpression falsify_proof!"
     );
@@ -2400,7 +2401,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
         decodes_before_gen2,
         "Files 2 & 3 must prune at 0 leaf decodes when DynamicExpression becomes lit(false)!"
     );
-    assert_eq!(worker.stats().zones_pruned_dynamic, 10);
+    assert_eq!(worker.stats().dynamic_zones_pruned, 10);
 
     // Verify `LazyNode::expand` received live concrete snapshots (NOT opaque DynamicExpression)!
     let recorded = recorded_filters.lock();
@@ -2568,7 +2569,10 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
     );
     assert!(matches!(
         staged_lookahead[0].read,
-        ByteRead::Range { offset: 16384, .. }
+        ByteRead::Range {
+            byte_offset: 16384,
+            ..
+        }
     ));
     Ok(())
 }
@@ -3137,7 +3141,7 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
     let (batches, stats) = collect_all_batches(&scan)?;
 
     // 1. Dead element zones 0 and 3 pruned before element data I/O.
-    assert_eq!(stats.zones_pruned_static, 2);
+    assert_eq!(stats.static_zones_pruned, 2);
     // 2. Unused parent & element subfields have ZERO reads and ZERO decodes.
     assert_eq!(ck_reads.load(Ordering::Relaxed), 0);
     assert_eq!(ck_decodes.load(Ordering::Relaxed), 0);
@@ -4636,7 +4640,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         ScanRequest::from(program_a),
         ScanOrder::RowOrdered,
     )?)?;
-    assert_eq!(stats_a.zones_pruned_static, 2);
+    assert_eq!(stats_a.static_zones_pruned, 2);
     assert_eq!(b_decodes_a.load(Ordering::Relaxed), 1);
     assert_eq!(
         b_rows_a.load(Ordering::Relaxed),
@@ -4654,7 +4658,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
     );
 
     // Case B: Nullable `a` where row 5 (inside Zone 2 `[200, 300]`) has `a == NULL`, `WHERE a.b > 100`:
-    // - `falsify` STILL prunes dead Zones 0 & 3 (`zones_pruned_static == 2`),
+    // - `falsify` STILL prunes dead Zones 0 & 3 (`static_zones_pruned == 2`),
     // - `satisfy` is SUPPRESSED so row 5 (`a == NULL`) is excluded (`id = [3, 4]`)!
     let (dt_b, plan_b, _, _, _) =
         build_indexed_plan(Some(vec![true, true, true, true, true, false, true, true]));
@@ -4669,7 +4673,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         ScanRequest::from(program_b),
         ScanOrder::RowOrdered,
     )?)?;
-    assert_eq!(stats_b.zones_pruned_static, 2);
+    assert_eq!(stats_b.static_zones_pruned, 2);
     let out_b = batches_b[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(
         out_b
@@ -4698,7 +4702,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         ScanRequest::from(program_c),
         ScanOrder::RowOrdered,
     )?)?;
-    assert_eq!(stats_c.zones_pruned_static, 0);
+    assert_eq!(stats_c.static_zones_pruned, 0);
     let out_c = batches_c[0].clone().execute::<StructArray>(&mut ctx)?;
     assert_eq!(
         out_c
@@ -5961,7 +5965,7 @@ fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance(
     }
     assert_eq!(tail_rows, 4, "only chunk 2 ([200..203]) should survive");
     assert_eq!(
-        worker.stats().zones_pruned_dynamic,
+        worker.stats().dynamic_zones_pruned,
         2,
         "chunks 1 and 3 must be dynamically pruned via retained outer ZoneSource"
     );
@@ -6275,7 +6279,7 @@ fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
     let mut pending = Vec::new();
     scheduler.take_reads(12, &mut pending);
     assert_eq!(pending.len(), 4, "workers must share the four footer slots");
-    assert_eq!(scan.resource_snapshot().active_file_count, 4);
+    assert_eq!(scan.resource_snapshot().active_file_permits, 4);
 
     let finish = |id| {
         scheduler.complete(
@@ -6319,9 +6323,9 @@ fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
     }
     assert_eq!(scheduler.take_reads(12, &mut pending), 0);
     let drained = scan.resource_snapshot();
-    assert_eq!(drained.active_file_count, 0);
-    assert_eq!(drained.peak_file_count, 4);
-    assert_eq!(drained.scheduler.submitted_bytes, 0);
+    assert_eq!(drained.active_file_permits, 0);
+    assert_eq!(drained.peak_file_permits, 4);
+    assert_eq!(drained.scheduler.in_flight_bytes, 0);
     Ok(())
 }
 
@@ -6448,7 +6452,7 @@ fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexRe
     let mut worker = scan.worker();
     assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
     assert_eq!(scheduler.take_reads(2, &mut reads), 0);
-    assert_eq!(scan.resource_snapshot().active_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
     finish(first.id);
 
     // The host finishes both groups but publishes them out of order.
@@ -6466,7 +6470,7 @@ fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexRe
         ));
     };
     assert_eq!(scheduler.take_reads(2, &mut reads), 0);
-    assert_eq!(scan.resource_snapshot().active_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
     assert!(!waiter.has_advanced());
 
     assert_eq!(worker.complete(held)?.unwrap().len(), 1);
@@ -6481,9 +6485,9 @@ fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexRe
     finish(reads[0].id);
     assert!(matches!(worker.poll()?, WorkerStep::Done));
     let drained = scan.resource_snapshot();
-    assert_eq!(drained.active_file_count, 0);
-    assert_eq!(drained.peak_file_count, 1);
-    assert_eq!(drained.scheduler.submitted_bytes, 0);
+    assert_eq!(drained.active_file_permits, 0);
+    assert_eq!(drained.peak_file_permits, 1);
+    assert_eq!(drained.scheduler.in_flight_bytes, 0);
     Ok(())
 }
 

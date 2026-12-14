@@ -395,7 +395,12 @@ mod kv_cache_e2e_suite {
             self.scheduler.take_reads(64, &mut reads);
             for pr in reads {
                 self.physical_gets.fetch_add(1, Ordering::AcqRel);
-                if let ByteRead::Range { offset, len, .. } = pr.read {
+                if let ByteRead::Range {
+                    byte_offset: offset,
+                    len_bytes: len,
+                    ..
+                } = pr.read
+                {
                     let end = offset.saturating_add(u64::from(len));
                     for c_idx in 0..4u64 {
                         let c_base = c_idx * self.col_stride;
@@ -407,8 +412,8 @@ mod kv_cache_e2e_suite {
                 }
                 let slice = match pr.read {
                     ByteRead::Range {
-                        offset,
-                        len,
+                        byte_offset: offset,
+                        len_bytes: len,
                         alignment,
                     } => {
                         let s = usize::try_from(offset).unwrap_or(0).min(self.blob.len());
@@ -417,7 +422,7 @@ mod kv_cache_e2e_suite {
                             .min(self.blob.len());
                         self.blob.slice(s..e).aligned(alignment)
                     }
-                    ByteRead::Suffix { len } => {
+                    ByteRead::Suffix { len_bytes: len } => {
                         let l = usize::try_from(len).unwrap_or(0).min(self.blob.len());
                         self.blob
                             .slice((self.blob.len() - l)..)
@@ -1511,14 +1516,18 @@ mod kv_cache_e2e_suite {
                 tokio::task::yield_now().await;
                 let total = u64::try_from(self.payload.len()).unwrap_or(0);
                 let slice = match pr.read {
-                    ByteRead::Range { offset, len, .. } => {
+                    ByteRead::Range {
+                        byte_offset: offset,
+                        len_bytes: len,
+                        ..
+                    } => {
                         let s = usize::try_from(offset).unwrap_or(0).min(self.payload.len());
                         let e = s
                             .saturating_add(usize::try_from(len).unwrap_or(0))
                             .min(self.payload.len());
                         self.payload.slice(s..e)
                     }
-                    ByteRead::Suffix { len } => {
+                    ByteRead::Suffix { len_bytes: len } => {
                         let l = usize::try_from(len).unwrap_or(0).min(self.payload.len());
                         self.payload.slice((self.payload.len() - l)..)
                     }

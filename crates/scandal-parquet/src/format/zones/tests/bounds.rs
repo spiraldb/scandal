@@ -99,7 +99,7 @@ fn truncated_string_pages_answer_bounds_but_not_extrema() -> VortexResult<()> {
     );
     assert_eq!(answers.zone_count(), ROW_GROUPS * PAGES_PER_ROW_GROUP);
     let mut first = 0;
-    for (zone, &rows) in answers.rows.iter().enumerate() {
+    for (zone, &rows) in answers.zone_row_counts.iter().enumerate() {
         let rows = usize::try_from(rows).unwrap_or(0);
         let bound = |request: usize| -> VortexResult<String> {
             let mut ctx = ExecutionCtx::new(ParquetSession::new());

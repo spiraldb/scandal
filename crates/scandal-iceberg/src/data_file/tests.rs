@@ -178,8 +178,12 @@ fn pump(scheduler: &IoScheduler, objects: &mut FxHashMap<ObjectId, (Bytes, usize
                 *gets += 1;
                 let len = bytes.len() as u64;
                 let (start, end) = match read.read {
-                    ByteRead::Range { offset, len, .. } => (offset, offset + u64::from(len)),
-                    ByteRead::Suffix { len: n } => (len - u64::from(n).min(len), len),
+                    ByteRead::Range {
+                        byte_offset: offset,
+                        len_bytes: len,
+                        ..
+                    } => (offset, offset + u64::from(len)),
+                    ByteRead::Suffix { len_bytes: n } => (len - u64::from(n).min(len), len),
                 };
                 let at = |pos: u64| usize::try_from(pos).unwrap_or(usize::MAX);
                 let slice = bytes.slice(at(start)..at(end));
@@ -795,7 +799,10 @@ fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
     let zones = table
         .zone_aggregates(&[MetadataRequest::Exact(min)], ZoneGrain::Reorderable)
         .ok_or_else(|| vortex_err!("the manifests answer every file"))?;
-    assert_eq!(zones.rows.as_slice(), &[ROWS as u64, ROWS as u64]);
+    assert_eq!(
+        zones.zone_row_counts.as_slice(),
+        &[ROWS as u64, ROWS as u64]
+    );
     Ok(())
 }
 
@@ -849,7 +856,7 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
     }
     assert_eq!(rows, 1);
     assert!(store.gets(first) > 0);
-    assert_eq!(scan.resource_snapshot().peak_file_count, 1);
+    assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
     Ok(())
 }
 

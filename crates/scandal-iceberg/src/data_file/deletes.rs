@@ -72,8 +72,8 @@ impl LazyPuffinDv {
         let target = ReadTarget {
             object,
             read: ByteRead::Range {
-                offset: location.offset,
-                len: location.length,
+                byte_offset: location.offset,
+                len_bytes: location.length,
                 alignment: Alignment::new(1),
             },
         };

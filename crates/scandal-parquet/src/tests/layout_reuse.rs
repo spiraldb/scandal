@@ -128,7 +128,12 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
     // A stale id from the opener or the first scan points at an unrelated object on host B.
     let a = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let b = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let other = ObjectSpec::new(ObjectIdentity::unique("other"), 16, None, spec.len);
+    let other = ObjectSpec::new(
+        ObjectIdentity::unique("other"),
+        16,
+        None,
+        spec.object_len_bytes,
+    );
     let id_a = a.register(spec.clone());
     a.register(other.clone());
     assert_eq!(b.register(other), id_a);
@@ -140,7 +145,8 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
     let direct = ParquetLazyFileNode::new_exact(
         ParquetMetadataLoader::new(
             id_a,
-            spec.len.ok_or_else(|| vortex_err!("missing file size"))?,
+            spec.object_len_bytes
+                .ok_or_else(|| vortex_err!("missing file size"))?,
         ),
         128,
         dtype.clone(),
@@ -227,7 +233,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         let mut actual = collect(&scan, object, &spec, &bytes)?;
         actual.sort_unstable();
         assert_eq!(actual, expected);
-        assert!(scan.telemetry().zones_pruned_static > 0);
+        assert!(scan.telemetry().static_zones_pruned > 0);
     }
     Ok(())
 }
