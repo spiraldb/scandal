@@ -465,7 +465,7 @@
       { label: "vortex-scan (host)", paths: ["crates/scandal/src/host/"] },
       { label: "vortex-layout", paths: ["crates/scandal-vortex/"] },
       { label: "vortex-parquet (proposed)", paths: ["crates/scandal-parquet/"] },
-      { label: "experimental", paths: ["crates/scandal-iceberg/", "crates/scandal-orc/", "crates/scandal-duckdb-format/"] },
+      { label: "experimental", paths: ["crates/scandal-iceberg/", "crates/scandal-duckdb-format/"] },
       { label: "vortex-datafusion", paths: ["crates/scandal-datafusion/"] },
       { label: "vortex-duckdb", paths: ["crates/scandal-duckdb/"] },
       { label: "scandal-ffi", paths: ["crates/scandal-ffi/"] },
@@ -478,8 +478,7 @@
       { id: "vortex", name: "Vortex" },
       { id: "parquet", name: "Parquet" },
       { id: "iceberg", name: "Iceberg" },
-      { id: "duckdb", name: ".duckdb" },
-      { id: "orc", name: "SCORC001" }
+      { id: "duckdb", name: ".duckdb" }
     ],
     hosts: [
       { id: "datafusion", name: "DataFusion" },

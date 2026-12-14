@@ -81,47 +81,6 @@ use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
-/// Writes `batch` as a single-stripe ORC file.
-#[cfg(all(feature = "iceberg", feature = "orc"))]
-fn encode_orc_stripe_bytes(batch: &RecordBatch) -> VortexResult<Bytes> {
-    use scandal_orc::writer::{OrcValues, OrcWriteColumn, encode_orc_stripe};
-
-    let columns = batch
-        .schema()
-        .fields()
-        .iter()
-        .zip(batch.columns())
-        .map(|(field, column)| {
-            let values = match field.data_type() {
-                DataType::Int32 => {
-                    OrcValues::Int32(column.as_primitive::<Int32Type>().iter().collect())
-                }
-                DataType::Int64 => {
-                    OrcValues::Int64(column.as_primitive::<Int64Type>().iter().collect())
-                }
-                DataType::Float64 => {
-                    OrcValues::Float64(column.as_primitive::<Float64Type>().iter().collect())
-                }
-                DataType::Utf8 => OrcValues::Utf8(
-                    column
-                        .as_string::<i32>()
-                        .iter()
-                        .map(|v| v.map(str::to_string))
-                        .collect(),
-                ),
-                DataType::Boolean => OrcValues::Bool(column.as_boolean().iter().collect()),
-                other => return Err(vortex_err!("no ORC column for {other}")),
-            };
-            Ok(OrcWriteColumn {
-                name: field.name().clone(),
-                nullable: field.is_nullable(),
-                values,
-            })
-        })
-        .collect::<VortexResult<Vec<_>>>()?;
-    encode_orc_stripe(&columns)
-}
-
 fn make_vortex_writer_session() -> VortexSession {
     let session = VortexSession::empty()
         .with::<DTypeSession>()
@@ -1334,7 +1293,7 @@ async fn multi_column_int_utf8_hash_join_preserves_exact_rows() -> VortexResult<
     Ok(())
 }
 
-#[cfg(all(feature = "iceberg", feature = "orc"))]
+#[cfg(feature = "iceberg")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexResult<()> {
     use roaring::RoaringTreemap;
@@ -1568,39 +1527,29 @@ async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexR
     Ok(())
 }
 
-#[cfg(feature = "orc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn heterogeneous_three_format_table_sql_single_scandal_exec() -> VortexResult<()> {
+async fn heterogeneous_two_format_table_sql_single_scandal_exec() -> VortexResult<()> {
     use scandal_datafusion::ScandalPartition;
 
     let vx_session = make_vortex_writer_session();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
-    // Build 3 partitions (500 rows each = 1,500 rows):
+    // Build 2 partitions (500 rows each = 1,000 rows):
     //   0. Vortex  (`0..500`)
     //   1. Parquet (`500..1000`)
-    //   2. ORC     (`1000..1500` encoded via `encode_orc_stripe_bytes`, 1-RTT `StripeFooter + IndexStreams`)
     let p0_vx_batch = build_fact_batch(0, 500)?;
     let p1_pq_batch = build_fact_batch(500, 500)?;
-    let p3_orc_batch = build_fact_batch(1_000, 500)?;
 
     let vx_bytes = write_vortex_bytes(&vx_session, &p0_vx_batch, 250)?;
     let pq_bytes = write_parquet_bytes(&p1_pq_batch, 250)?;
-    let orc_bytes = encode_orc_stripe_bytes(&p3_orc_batch)?;
 
     let vx_path = ObjectPath::from("mixed/p0.vortex");
     let pq_path = ObjectPath::from("mixed/p1.parquet");
-    let orc_path = ObjectPath::from("mixed/p3.orc");
 
     let vx_len = u64::try_from(vx_bytes.len()).unwrap_or(0);
     let pq_len = u64::try_from(pq_bytes.len()).unwrap_or(0);
-    let orc_len = u64::try_from(orc_bytes.len()).unwrap_or(0);
 
-    for (p, b) in [
-        (&vx_path, vx_bytes),
-        (&pq_path, pq_bytes),
-        (&orc_path, orc_bytes),
-    ] {
+    for (p, b) in [(&vx_path, vx_bytes), (&pq_path, pq_bytes)] {
         store
             .put(p, b.into())
             .await
@@ -1612,7 +1561,6 @@ async fn heterogeneous_three_format_table_sql_single_scandal_exec() -> VortexRes
         [
             ScandalPartition::Vortex(ScandalObjectEntry::with_size(vx_path, vx_len)),
             ScandalPartition::Parquet(ScandalObjectEntry::with_size(pq_path, pq_len)),
-            ScandalPartition::Orc(ScandalObjectEntry::with_size(orc_path, orc_len)),
         ],
         ScandalTableConfig::new(),
     )
@@ -1626,7 +1574,7 @@ async fn heterogeneous_three_format_table_sql_single_scandal_exec() -> VortexRes
     let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
     let mem_mixed = datafusion::datasource::MemTable::try_new(
         p0_vx_batch.schema(),
-        vec![vec![p0_vx_batch, p1_pq_batch, p3_orc_batch]],
+        vec![vec![p0_vx_batch, p1_pq_batch]],
     )
     .map_err(|e| vortex_err!("{e}"))?;
     let mem_dim = datafusion::datasource::MemTable::try_new(
@@ -1650,7 +1598,7 @@ async fn heterogeneous_three_format_table_sql_single_scandal_exec() -> VortexRes
     ctx.register_table("dim", Arc::new(mem_dim2))
         .map_err(|e| vortex_err!("{e}"))?;
 
-    // Verify physical plan uses strictly ONE `ScandalExec` across all 3 formats!
+    // Verify physical plan uses strictly ONE `ScandalExec` across both formats!
     let total_sql = "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM mixed_fact";
     let phys = ctx
         .sql(total_sql)
@@ -1662,10 +1610,10 @@ async fn heterogeneous_three_format_table_sql_single_scandal_exec() -> VortexRes
     let execs = collect_scandal_execs(&phys);
     vortex_ensure!(
         execs.len() == 1
-            && ["vortex", "parquet", "orc"]
+            && ["vortex", "parquet"]
                 .iter()
                 .all(|name| execs[0].format_names().split('+').any(|n| n == *name)),
-        "Expected strictly 1 ScandalExec over every format of the 3-format table, found {}: {:?}",
+        "Expected strictly 1 ScandalExec over every format of the 2-format table, found {}: {:?}",
         execs.len(),
         execs.iter().map(|e| e.format_names()).collect::<Vec<_>>()
     );
@@ -4243,24 +4191,22 @@ async fn duckdb_path_and_object_store_sql_zone_pruning_and_deletes_parity() -> V
     Ok(())
 }
 
-#[cfg(all(feature = "orc", feature = "duckdb"))]
+#[cfg(feature = "duckdb")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn heterogeneous_four_format_duckdb_table_sql_single_scandal_exec() -> VortexResult<()> {
+async fn heterogeneous_three_format_duckdb_table_sql_single_scandal_exec() -> VortexResult<()> {
     use scandal_datafusion::{DuckDbPartitionEntry, ScandalPartition};
 
     let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
     let vx_session = make_vortex_writer_session();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
-    // Build 4 partitions (500 raw rows each = 2,000 raw rows, 1,950 live rows after the DuckDB
+    // Build 3 partitions (500 raw rows each = 1,500 raw rows, 1,450 live rows after the DuckDB
     // `RowVersionManager` delete vector):
     //   0. Vortex  (`0..500`)
     //   1. Parquet (`500..1000`)
-    //   3. ORC     (`1500..2000` 1-RTT `StripeFooter + IndexStreams`)
     //   4. DuckDB  (`2000..2500` `.duckdb` v1.5.2 + `DELETE WHERE (id - 2000) % 10 = 0` -> 450 live)
     let p0_vx_batch = build_fact_batch(0, 500)?;
     let p1_pq_batch = build_fact_batch(500, 500)?;
-    let p3_orc_batch = build_fact_batch(1_500, 500)?;
     let p4_duck_raw = build_fact_batch(2_000, 500)?;
 
     let duck_keep: Vec<bool> = (0_i64..500).map(|r| r % 10 != 0).collect();
@@ -4270,7 +4216,6 @@ async fn heterogeneous_four_format_duckdb_table_sql_single_scandal_exec() -> Vor
 
     let vx_bytes = write_vortex_bytes(&vx_session, &p0_vx_batch, 250)?;
     let pq_bytes = write_parquet_bytes(&p1_pq_batch, 250)?;
-    let orc_bytes = encode_orc_stripe_bytes(&p3_orc_batch)?;
     let duck_file = tmp.path().join("p4.duckdb");
     let duck_bytes = write_duckdb_fact_file(
         &duck_file,
@@ -4282,18 +4227,15 @@ async fn heterogeneous_four_format_duckdb_table_sql_single_scandal_exec() -> Vor
 
     let vx_path = ObjectPath::from("mixed5/p0.vortex");
     let pq_path = ObjectPath::from("mixed5/p1.parquet");
-    let orc_path = ObjectPath::from("mixed5/p3.orc");
     let duck_path = ObjectPath::from("mixed5/p4.duckdb");
 
     let vx_len = u64::try_from(vx_bytes.len()).unwrap_or(0);
     let pq_len = u64::try_from(pq_bytes.len()).unwrap_or(0);
-    let orc_len = u64::try_from(orc_bytes.len()).unwrap_or(0);
     let duck_len = u64::try_from(duck_bytes.len()).unwrap_or(0);
 
     for (p, b) in [
         (&vx_path, vx_bytes),
         (&pq_path, pq_bytes),
-        (&orc_path, orc_bytes),
         (&duck_path, duck_bytes),
     ] {
         store
@@ -4307,7 +4249,6 @@ async fn heterogeneous_four_format_duckdb_table_sql_single_scandal_exec() -> Vor
         [
             ScandalPartition::Vortex(ScandalObjectEntry::with_size(vx_path, vx_len)),
             ScandalPartition::Parquet(ScandalObjectEntry::with_size(pq_path, pq_len)),
-            ScandalPartition::Orc(ScandalObjectEntry::with_size(orc_path, orc_len)),
             ScandalPartition::DuckDb(DuckDbPartitionEntry::new(
                 ScandalObjectEntry::with_size(duck_path, duck_len),
                 "mixed_part",
@@ -4329,14 +4270,14 @@ async fn heterogeneous_four_format_duckdb_table_sql_single_scandal_exec() -> Vor
             live,
             plan.estimated_physical_rows(),
             mixed_prov.table().may_have_deletes()
-        ) == (Some(1_950), 2_000, true),
+        ) == (Some(1_450), 1_500, true),
         "Unexpected live rows {live:?} of {} and deletes",
         plan.estimated_physical_rows()
     );
     let num_rows = datafusion::catalog::TableProvider::statistics(&mixed_prov).map(|s| s.num_rows);
     vortex_ensure!(
-        num_rows == Some(Precision::Exact(1_950)),
-        "Expected exactly 1,950 rows, got {num_rows:?}"
+        num_rows == Some(Precision::Exact(1_450)),
+        "Expected exactly 1,450 rows, got {num_rows:?}"
     );
 
     let dim_batch = build_dim_batch()?;
@@ -4345,28 +4286,28 @@ async fn heterogeneous_four_format_duckdb_table_sql_single_scandal_exec() -> Vor
     let oracle_ctx = SessionContext::new_with_config(df_cfg.clone());
     let mem_mixed = MemTable::try_new(
         p0_vx_batch.schema(),
-        vec![vec![p0_vx_batch, p1_pq_batch, p3_orc_batch, p4_duck_live]],
+        vec![vec![p0_vx_batch, p1_pq_batch, p4_duck_live]],
     )
     .map_err(|e| vortex_err!("{e}"))?;
     let mem_dim = MemTable::try_new(dim_batch.schema(), vec![vec![dim_batch.clone()]])
         .map_err(|e| vortex_err!("{e}"))?;
     oracle_ctx
-        .register_table("mixed_fact_4", Arc::new(mem_mixed))
+        .register_table("mixed_fact_3", Arc::new(mem_mixed))
         .map_err(|e| vortex_err!("{e}"))?;
     oracle_ctx
         .register_table("dim", Arc::new(mem_dim))
         .map_err(|e| vortex_err!("{e}"))?;
 
     let ctx = SessionContext::new_with_config(df_cfg);
-    ctx.register_table("mixed_fact_4", Arc::new(mixed_prov))
+    ctx.register_table("mixed_fact_3", Arc::new(mixed_prov))
         .map_err(|e| vortex_err!("{e}"))?;
     let mem_dim2 = MemTable::try_new(dim_batch.schema(), vec![vec![dim_batch]])
         .map_err(|e| vortex_err!("{e}"))?;
     ctx.register_table("dim", Arc::new(mem_dim2))
         .map_err(|e| vortex_err!("{e}"))?;
 
-    // Verify physical plan uses strictly ONE `ScandalExec(Mixed)` across all 4 formats simultaneously!
-    let total_sql = "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM mixed_fact_4";
+    // Verify physical plan uses strictly ONE `ScandalExec(Mixed)` across all 3 formats simultaneously!
+    let total_sql = "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM mixed_fact_3";
     let phys = ctx
         .sql(total_sql)
         .await
@@ -4377,32 +4318,32 @@ async fn heterogeneous_four_format_duckdb_table_sql_single_scandal_exec() -> Vor
     let execs = collect_scandal_execs(&phys);
     vortex_ensure!(
         execs.len() == 1
-            && ["vortex", "parquet", "orc", "duckdb"]
+            && ["vortex", "parquet", "duckdb"]
                 .iter()
                 .all(|name| execs[0].format_names().split('+').any(|n| n == *name)),
-        "Expected strictly 1 ScandalExec over every format of the 4-format table, found {}: {:?}",
+        "Expected strictly 1 ScandalExec over every format of the 3-format table, found {}: {:?}",
         execs.len(),
         execs.iter().map(|e| e.format_names()).collect::<Vec<_>>()
     );
 
     let queries: &[(&str, bool)] = &[
-        ("SELECT COUNT(*) FROM mixed_fact_4", true),
+        ("SELECT COUNT(*) FROM mixed_fact_3", true),
         (total_sql, true),
         (
             "SELECT region_id, COUNT(*), ROUND(SUM(amount), 2) \
-             FROM mixed_fact_4 WHERE amount > 20.0 AND active = true \
+             FROM mixed_fact_3 WHERE amount > 20.0 AND active = true \
              GROUP BY region_id ORDER BY region_id",
             true,
         ),
         (
-            "SELECT id, pname FROM mixed_fact_4 \
+            "SELECT id, pname FROM mixed_fact_3 \
              WHERE pname LIKE '%item_14%' AND note IS NOT NULL \
              ORDER BY id",
             true,
         ),
         (
             "SELECT d.d_tier, COUNT(*), ROUND(SUM(f.amount * d.d_weight), 2) \
-             FROM mixed_fact_4 f INNER JOIN dim d ON f.region_id = d.d_id \
+             FROM mixed_fact_3 f INNER JOIN dim d ON f.region_id = d.d_id \
              WHERE d.d_tier = 'gold' GROUP BY d.d_tier",
             true,
         ),

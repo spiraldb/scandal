@@ -5882,7 +5882,7 @@ fn wave1_outer_zoned_plan_prunes_remaining_chunks_on_mid_scan_dynamic_advance() 
         Nullability::NonNullable,
     );
 
-    // 4 chunks of 4 rows wrapped by a SINGLE outer `Plan::Zoned` (like Parquet/ORC/DuckDB/Vortex)!
+    // 4 chunks of 4 rows wrapped by a SINGLE outer `Plan::Zoned` (like Parquet/DuckDB/Vortex)!
     let zone_ranges = [
         (0_i64, 3_i64, [0_i64, 1, 2, 3]),
         (100, 103, [100, 101, 102, 103]),

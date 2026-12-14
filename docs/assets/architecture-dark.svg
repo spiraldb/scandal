@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" role="img" aria-labelledby="t d">
 <title id="t">ScanDAL (Scanning Data Access Layer): one shared scan engine turns N × M readers into N + M adapters</title>
-<desc id="d">Before: every query engine builds a bespoke reader for every storage format (N × M). After: DataFusion, DuckDB, custom hosts and planned engines plug into one sans-IO Spiral Scan Engine (ScanDAL), which reads Vortex, Parquet, Iceberg, .duckdb and a private stripe fixture (N + M).</desc>
+<desc id="d">Before: every query engine builds a bespoke reader for every storage format (N × M). After: DataFusion, DuckDB, custom hosts and planned engines plug into one sans-IO Spiral Scan Engine (ScanDAL), which reads Vortex, Parquet, Iceberg and .duckdb (N + M).</desc>
 <defs>
 <linearGradient id="core" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2c20f0"/><stop offset="1" stop-color="#6b62f7"/></linearGradient>
 <linearGradient id="inL" gradientUnits="userSpaceOnUse" x1="548" y1="0" x2="618" y2="0"><stop offset="0" stop-color="#4d5664"/><stop offset="1" stop-color="#8b83f6"/></linearGradient>
@@ -28,22 +28,18 @@
 <path d="M94 278 C162 278 166 316 234 316" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 278 C162 278 166 376 234 376" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 278 C162 278 166 436 234 436" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
-<path d="M94 278 C162 278 166 496 234 496" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 344 C162 344 166 256 234 256" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 344 C162 344 166 316 234 316" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 344 C162 344 166 376 234 376" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 344 C162 344 166 436 234 436" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
-<path d="M94 344 C162 344 166 496 234 496" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 410 C162 410 166 256 234 256" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 410 C162 410 166 316 234 316" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 410 C162 410 166 376 234 376" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 410 C162 410 166 436 234 436" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
-<path d="M94 410 C162 410 166 496 234 496" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 476 C162 476 166 256 234 256" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 476 C162 476 166 316 234 316" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 476 C162 476 166 376 234 376" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <path d="M94 476 C162 476 166 436 234 436" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
-<path d="M94 476 C162 476 166 496 234 496" fill="none" stroke="#f0883e" stroke-opacity="0.45" stroke-width="1.3"/>
 <rect x="56" y="266" width="38" height="24" rx="6" fill="#1d242e" stroke="#313946"/>
 <text x="75" y="281.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">DF</text>
 <rect x="56" y="332" width="38" height="24" rx="6" fill="#1d242e" stroke="#313946"/>
@@ -60,8 +56,6 @@
 <text x="253" y="379.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">ICE</text>
 <rect x="234" y="424" width="38" height="24" rx="6" fill="#1d242e" stroke="#313946"/>
 <text x="253" y="439.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">DDB</text>
-<rect x="234" y="484" width="38" height="24" rx="6" fill="#1d242e" stroke="#313946"/>
-<text x="253" y="499.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">FIX</text>
 <line x1="56" y1="530" x2="268" y2="530" stroke="#2a313c"/>
 <text x="56" y="574" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="32" font-weight="600" fill="#f0f3f6">N<tspan fill="#f0883e" dx="2">×</tspan><tspan dx="2">M</tspan></text>
 <text x="56" y="604" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#8d96a0" text-anchor="start">Each engine rebuilds footer</text>
@@ -144,14 +138,6 @@
 <text x="1082" y="553" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="400" fill="#8d96a0" text-anchor="start">scandal-duckdb-format</text>
 <circle cx="1210" cy="520" r="4" fill="#e3a33a"/>
 <circle cx="1028" cy="538" r="3" fill="#141a22" stroke="#4d5664" stroke-width="1.5"/>
-<path d="M958 444 C996 444 990 632 1028 632" fill="none" stroke="url(#outR)" stroke-width="2"/>
-<rect x="1028" y="600" width="196" height="64" rx="10" fill="#141a22" stroke="#2a313c"/>
-<rect x="1040" y="617" width="32" height="30" rx="7" fill="#1d242e" stroke="#313946"/>
-<text x="1056" y="636" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">FIX</text>
-<text x="1082" y="629" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#f0f3f6" text-anchor="start">Test fixture</text>
-<text x="1082" y="647" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="400" fill="#8d96a0" text-anchor="start">scandal-orc</text>
-<circle cx="1210" cy="614" r="4" fill="#e3a33a"/>
-<circle cx="1028" cy="632" r="3" fill="#141a22" stroke="#4d5664" stroke-width="1.5"/>
 <rect x="618" y="176" width="340" height="488" rx="14" fill="#16152c"/>
 <rect x="618" y="176" width="340" height="66" fill="url(#core)" clip-path="url(#coreclip)"/>
 <rect x="618.5" y="176.5" width="339" height="487" rx="13.5" fill="none" stroke="#3b3790"/>

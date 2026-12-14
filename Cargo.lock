@@ -3901,7 +3901,6 @@ dependencies = [
  "scandal",
  "scandal-datafusion",
  "scandal-iceberg",
- "scandal-orc",
  "scandal-parquet",
  "scandal-tokio",
  "scandal-vortex",
@@ -3955,7 +3954,6 @@ dependencies = [
  "scandal",
  "scandal-duckdb-format",
  "scandal-iceberg",
- "scandal-orc",
  "scandal-parquet",
  "scandal-tokio",
  "scandal-vortex",
@@ -4055,22 +4053,6 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-session",
-]
-
-[[package]]
-name = "scandal-orc"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures",
- "parking_lot 0.12.5",
- "rustc-hash",
- "scandal",
- "tokio",
- "vortex-array",
- "vortex-buffer",
- "vortex-error",
- "vortex-temporal",
 ]
 
 [[package]]

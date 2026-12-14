@@ -132,7 +132,7 @@ impl StatsRewriteRule for CompareEqNotEqSatisfyRule {
     }
 }
 
-/// Sound IEEE-754 float falsification without requiring `NanCount` (`R6` Parquet & ORC):
+/// Sound IEEE-754 float falsification without requiring `NanCount` (`R6` Parquet):
 /// under `FloatOrder::Ieee754`, any `<`, `<=`, `>`, `>=`, `==` against a `NaN` row evaluates to
 /// `false`, so non-`NaN` `[min, max]` outer bounds (with `±0.0` widened) falsify soundly even when
 /// `nan_count` is unknown (`None`). `NotEq`, `TotalOrder`, and `satisfy` still require `NanCount`.

@@ -6,7 +6,6 @@ members = [
     "crates/scandal-vortex",
     "crates/scandal-parquet",
     "crates/scandal-iceberg",
-    "crates/scandal-orc",
     "crates/scandal-duckdb-format",
     "crates/scandal-datafusion",
     "crates/scandal-bench",
@@ -99,7 +98,6 @@ scandal-tokio = { path = "crates/scandal-tokio" }
 scandal-vortex = { path = "crates/scandal-vortex", default-features = false }
 scandal-parquet = { path = "crates/scandal-parquet" }
 scandal-iceberg = { path = "crates/scandal-iceberg" }
-scandal-orc = { path = "crates/scandal-orc" }
 scandal-duckdb-format = { path = "crates/scandal-duckdb-format" }
 scandal-datafusion = { path = "crates/scandal-datafusion" }
 

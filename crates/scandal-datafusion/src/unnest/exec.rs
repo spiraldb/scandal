@@ -1,5 +1,5 @@
 //! DataFusion 56 [`ExecutionPlan`] (`ScandalUnnestExec`) executing fused `Emit::Unnest` across
-//! Vortex, Parquet, Iceberg, ORC, DuckDB, and Mixed tables backed by [`ScandalExec`](crate::ScandalExec).
+//! Vortex, Parquet, Iceberg, DuckDB, and Mixed tables backed by [`ScandalExec`](crate::ScandalExec).
 
 use std::any::Any;
 use std::fmt;
