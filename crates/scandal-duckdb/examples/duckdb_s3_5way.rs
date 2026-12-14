@@ -1,4 +1,4 @@
-//! 5-Way DuckDB v2.0 Cloud S3 (`50 ms` TTFB, `100 MiB/s`) Head-to-Head Benchmark (`6M`-row `tpch_sf1`):
+//! 5-Way DuckDB v2.0 Cloud S3 (`30 ms` TTFB, `100 MiB/s`) Head-to-Head Benchmark (`6M`-row `tpch_sf1`):
 //! All 5 engines read over the EXACT SAME in-process throttled HTTP/1.1 Range server:
 //! 1. `duckdb-db`: Native DuckDB `ATTACH 'http://.../tpch_sf1.duckdb' (READ_ONLY)` (built-in `httpfs`)
 //! 2. `duckdb-pq`: Native DuckDB `read_parquet('http://.../lineitem.parquet')` (built-in `httpfs`)
@@ -26,9 +26,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-const S3_TTFB: Duration = Duration::from_millis(50);
+const S3_TTFB: Duration = Duration::from_millis(30);
 const S3_BYTES_PER_SEC: u64 = 100 * 1024 * 1024; // 100 MiB/s
-const S3_BDP_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB token cap
+const S3_BDP_BYTES: u64 = 3 * 1024 * 1024; // 3 MiB token cap
 
 struct TokenBucket {
     tokens: f64,
@@ -423,7 +423,7 @@ fn main() -> VortexResult<()> {
 
     let iters = 3usize;
     println!(
-        "\n=== DuckDB v2.0 5-Way Cloud S3 Benchmark (50 ms TTFB, 100 MiB/s, iters={iters}, cold data / warm catalog) ==="
+        "\n=== DuckDB v2.0 5-Way Cloud S3 Benchmark (30 ms TTFB, 100 MiB/s, iters={iters}, cold data / warm catalog) ==="
     );
     println!(
         "{:<16} | {:>16} | {:>16} | {:>16} | {:>16} | {:>16}",

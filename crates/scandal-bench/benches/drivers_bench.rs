@@ -2,11 +2,11 @@
 //!
 //! 1. **`SortedProbe` vs Full `Scan`** (`lineitem_sf1_sorted`, `6,000,000` rows sorted by `l_orderkey`)
 //!    across BOTH **Vortex** and **Parquet** at `0.01%` (`600`), `0.1%` (`6,000`), `1%` (`60,000`),
-//!    and `10%` (`600,000`) probe keys on `nvme` (`1T` / `8T`) and `s3_50ms` (`8T`).
+//!    and `10%` (`600,000`) probe keys on `nvme` (`1T` / `8T`) and `s3_30ms` (`8T`).
 //! 2. **`Merge` (LSM Compaction)** over **8 sorted Vortex SST runs** (`1,048,576` rows,
 //!    `128` zones: `62.5%` disjoint `PassthroughZone`s + `37.5%` 8-way overlapping hot window with
 //!    wide payload columns) across `KeepAll`, `LastWriteWins`, and `Combine(SumNumeric)` vs a
-//!    naive decode-all 8-way `LoserTree` merge baseline on `nvme` and `s3_50ms`.
+//!    naive decode-all 8-way `LoserTree` merge baseline on `nvme` and `s3_30ms`.
 //! 3. **Iceberg v3 Puffin DV Positional Deletes (`S6` / `R7`)** on `6,000,000`-row `lineitem_sf1`:
 //!    sweeping `0%` (undeleted baseline), `0.01%`, `1%`, `50%`, `99%` `RowSet::Roaring` Puffin DVs
 //!    plus a 10-partition pruned-file `0` delete I/O benchmark (`l_shipdate >= 10400`).
@@ -45,6 +45,7 @@ use roaring::RoaringTreemap;
 use scandal::format::{OrderedScanRequirement, ScanHints, ScanRequirements};
 use scandal::host::HostIoDriver;
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
+use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::merge::{Merge, MergeProgress, PayloadCombineMode};
 use scandal::operator::probe::SortedProbeOrderMode;
 use scandal::operator::probe::{SortedProbe, SortedProbeProgress};
@@ -77,9 +78,6 @@ use vortex_file::{
 };
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
-
-const S3_TTFB: Duration = Duration::from_millis(50);
-const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -354,19 +352,13 @@ fn run_sorted_probe_suite(
     );
     println!("{}", "-".repeat(98));
 
-    // 1. Vortex Full Scan baselines (`nvme 1T`, `nvme 8T`, `s3_50ms 8T`) + SortedProbe sweep
+    // 1. Vortex Full Scan baselines (`nvme 1T`, `nvme 8T`, `s3_30ms 8T`) + SortedProbe sweep
     for &(mode_lbl, workers, is_cloud) in &[
         ("nvme_1T", 1usize, false),
         ("nvme_8T", 8usize, false),
-        ("s3_50ms_8T", 8usize, true),
+        ("s3_30ms_8T", 8usize, true),
     ] {
-        let th = is_cloud.then(|| {
-            Arc::new(ThrottledObjectStore::new(
-                Arc::clone(local),
-                S3_TTFB,
-                S3_BW_BYTES_PER_SEC,
-            ))
-        });
+        let th = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(local))));
         let store: Arc<dyn ObjectStore> = match &th {
             Some(t) => Arc::clone(t) as Arc<dyn ObjectStore>,
             None => Arc::clone(local),
@@ -393,15 +385,9 @@ fn run_sorted_probe_suite(
         for &(mode_lbl, workers, is_cloud) in &[
             ("nvme_1T", 1usize, false),
             ("nvme_8T", 8usize, false),
-            ("s3_50ms_8T", 8usize, true),
+            ("s3_30ms_8T", 8usize, true),
         ] {
-            let th = is_cloud.then(|| {
-                Arc::new(ThrottledObjectStore::new(
-                    Arc::clone(local),
-                    S3_TTFB,
-                    S3_BW_BYTES_PER_SEC,
-                ))
-            });
+            let th = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(local))));
             let store: Arc<dyn ObjectStore> = match &th {
                 Some(t) => Arc::clone(t) as Arc<dyn ObjectStore>,
                 None => Arc::clone(local),
@@ -438,19 +424,13 @@ fn run_sorted_probe_suite(
 
     println!("{}", "-".repeat(98));
 
-    // 2. Parquet Full Scan baselines (`nvme 1T`, `nvme 8T`, `s3_50ms 8T`) + SortedProbe sweep
+    // 2. Parquet Full Scan baselines (`nvme 1T`, `nvme 8T`, `s3_30ms 8T`) + SortedProbe sweep
     for &(mode_lbl, workers, is_cloud) in &[
         ("nvme_1T", 1usize, false),
         ("nvme_8T", 8usize, false),
-        ("s3_50ms_8T", 8usize, true),
+        ("s3_30ms_8T", 8usize, true),
     ] {
-        let th = is_cloud.then(|| {
-            Arc::new(ThrottledObjectStore::new(
-                Arc::clone(local),
-                S3_TTFB,
-                S3_BW_BYTES_PER_SEC,
-            ))
-        });
+        let th = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(local))));
         let store: Arc<dyn ObjectStore> = match &th {
             Some(t) => Arc::clone(t) as Arc<dyn ObjectStore>,
             None => Arc::clone(local),
@@ -477,15 +457,9 @@ fn run_sorted_probe_suite(
         for &(mode_lbl, workers, is_cloud) in &[
             ("nvme_1T", 1usize, false),
             ("nvme_8T", 8usize, false),
-            ("s3_50ms_8T", 8usize, true),
+            ("s3_30ms_8T", 8usize, true),
         ] {
-            let th = is_cloud.then(|| {
-                Arc::new(ThrottledObjectStore::new(
-                    Arc::clone(local),
-                    S3_TTFB,
-                    S3_BW_BYTES_PER_SEC,
-                ))
-            });
+            let th = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(local))));
             let store: Arc<dyn ObjectStore> = match &th {
                 Some(t) => Arc::clone(t) as Arc<dyn ObjectStore>,
                 None => Arc::clone(local),
@@ -543,7 +517,7 @@ async fn bench_sorted_probe_vortex(
 
     for iter in 0..=iters {
         if let Some(t) = throttled {
-            prime_s3_bdp(t, path, file_size).await?;
+            t.reset_metrics();
         }
         let t0 = Instant::now();
         let limits = if is_cloud {
@@ -559,6 +533,7 @@ async fn bench_sorted_probe_vortex(
                 Some(CoalesceConfig::new(64 * 1024, 2 * 1024 * 1024)),
                 Some(file_size),
             )
+            .with_latency_profile(ObjectLatencyProfile::object_store())
         } else {
             ObjectSpec::new(
                 ObjectIdentity::named(path.as_ref()),
@@ -704,7 +679,7 @@ async fn bench_sorted_probe_parquet(
 
     for iter in 0..=iters {
         if let Some(t) = throttled {
-            prime_s3_bdp(t, path, file_size).await?;
+            t.reset_metrics();
         }
         let t0 = Instant::now();
         let limits = if is_cloud {
@@ -723,7 +698,12 @@ async fn bench_sorted_probe_parquet(
             if is_cloud { 64 } else { 128 },
             coalesce,
             Some(file_size),
-        );
+        )
+        .with_latency_profile(if is_cloud {
+            ObjectLatencyProfile::object_store()
+        } else {
+            ObjectLatencyProfile::nvme()
+        });
         scheduler.register(spec.clone());
 
         #[cfg(unix)]
@@ -1015,7 +995,7 @@ async fn bench_full_scan_vortex(
 
     for iter in 0..=iters {
         if let Some(t) = throttled {
-            prime_s3_bdp(t, path, file_size).await?;
+            t.reset_metrics();
         }
         let t0 = Instant::now();
         let scheduler = Arc::new(IoScheduler::new(
@@ -1117,7 +1097,7 @@ async fn bench_full_scan_parquet(
 
     for iter in 0..=iters {
         if let Some(t) = throttled {
-            prime_s3_bdp(t, path, file_size).await?;
+            t.reset_metrics();
         }
         let t0 = Instant::now();
         let scheduler = Arc::new(IoScheduler::new(
@@ -1387,8 +1367,8 @@ fn run_merge_lsm_suite(
     );
     println!("{}", "-".repeat(98));
 
-    // 1. Naive decode-all 8-way k-merge baseline (`KeepAll` & `LastWriteWins`) on NVMe and S3 50ms:
-    for &(store_lbl, is_cloud) in &[("nvme", false), ("s3_50ms", true)] {
+    // 1. Naive decode-all 8-way k-merge baseline (`KeepAll` & `LastWriteWins`) on NVMe and S3 30ms:
+    for &(store_lbl, is_cloud) in &[("nvme", false), ("s3_30ms", true)] {
         for &(label, duplicate_key_policy, exp_rows) in &[
             (
                 "naive_kmerge_keepall",
@@ -1401,13 +1381,7 @@ fn run_merge_lsm_suite(
                 761_856usize,
             ),
         ] {
-            let th = is_cloud.then(|| {
-                Arc::new(ThrottledObjectStore::new(
-                    Arc::clone(local),
-                    S3_TTFB,
-                    S3_BW_BYTES_PER_SEC,
-                ))
-            });
+            let th = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(local))));
             let store: Arc<dyn ObjectStore> = match &th {
                 Some(t) => Arc::clone(t) as Arc<dyn ObjectStore>,
                 None => Arc::clone(local),
@@ -1434,8 +1408,8 @@ fn run_merge_lsm_suite(
 
     println!("{}", "-".repeat(98));
 
-    // 2. `scandal::operator::merge::Merge` (`KeepAll`, `LastWriteWins`, `Combine(SumNumeric)`) on NVMe and S3 50ms:
-    for &(store_lbl, is_cloud) in &[("nvme", false), ("s3_50ms", true)] {
+    // 2. `scandal::operator::merge::Merge` (`KeepAll`, `LastWriteWins`, `Combine(SumNumeric)`) on NVMe and S3 30ms:
+    for &(store_lbl, is_cloud) in &[("nvme", false), ("s3_30ms", true)] {
         for &(label, duplicate_key_policy, exp_rows) in &[
             (
                 "scandal_keepall",
@@ -1453,13 +1427,7 @@ fn run_merge_lsm_suite(
                 761_856usize,
             ),
         ] {
-            let th = is_cloud.then(|| {
-                Arc::new(ThrottledObjectStore::new(
-                    Arc::clone(local),
-                    S3_TTFB,
-                    S3_BW_BYTES_PER_SEC,
-                ))
-            });
+            let th = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(local))));
             let store: Arc<dyn ObjectStore> = match &th {
                 Some(t) => Arc::clone(t) as Arc<dyn ObjectStore>,
                 None => Arc::clone(local),
@@ -1505,7 +1473,7 @@ async fn bench_naive_vortex_kmerge(
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {
         if let Some(t) = throttled {
-            prime_s3_bdp(t, &obj_paths[0], total_sst_bytes / (NUM_SST_RUNS as u64)).await?;
+            t.reset_metrics();
         }
         let t0 = Instant::now();
 
@@ -1653,7 +1621,7 @@ async fn bench_scandal_merge(
 
     for iter in 0..=iters {
         if let Some(t) = throttled {
-            prime_s3_bdp(t, &obj_paths[0], sizes[0]).await?;
+            t.reset_metrics();
         }
         let t0 = Instant::now();
         let nvme_bytes = Arc::new(AtomicU64::new(0));
@@ -1679,6 +1647,7 @@ async fn bench_scandal_merge(
                     Some(CoalesceConfig::new(64 * 1024, 4 * 1024 * 1024)),
                     Some(sizes[i]),
                 )
+                .with_latency_profile(ObjectLatencyProfile::object_store())
             } else {
                 ObjectSpec::new(
                     ObjectIdentity::named(obj_paths[i].as_ref()),
@@ -2031,7 +2000,7 @@ fn run_iceberg_puffin_suite(
     }
 
     // Pruned-file `0` delete I/O benchmark (`S6` / `R7`): 10 partitioned data files (`600K` rows each = `6M` rows)
-    // on `s3_50ms` where `l_shipdate >= 10_400` prunes 9 of 10 data files BEFORE `DeleteSource::fetch_deleted`!
+    // on `s3_30ms` where `l_shipdate >= 10_400` prunes 9 of 10 data files BEFORE `DeleteSource::fetch_deleted`!
     let (pruned_ms, dv_fetches, dv_bytes_read, s3_tm, live_rows) = rt.block_on(
         bench_pruned_iceberg_zero_delete_io_s3(cache_dir, vx_session, local, iters),
     )?;
@@ -2293,11 +2262,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {
-        let th = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let th = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
         let store: Arc<dyn ObjectStore> = Arc::clone(&th) as Arc<dyn ObjectStore>;
         let t0 = Instant::now();
 
@@ -2885,29 +2850,6 @@ fn exec_local_pread(
         BufferHandle::new_host(buf.freeze()),
         obj_len,
     ))
-}
-
-async fn prime_s3_bdp(
-    throttled: &Arc<ThrottledObjectStore>,
-    sample_path: &ObjPath,
-    sample_size: u64,
-) -> BenchResult {
-    // Drain `ThrottledObjectStore`'s initial 100 MiB pre-filled burst down to 1 physical BDP
-    // (`50 ms × 100 MiB/s = 5 MiB`) so every measured transfer obeys real steady-state NIC bandwidth!
-    let chunk = sample_size.clamp(1, 5 * 1024 * 1024);
-    let target_drain = S3_BW_BYTES_PER_SEC;
-    let count = target_drain.div_ceil(chunk);
-    let mut futs = FuturesUnordered::new();
-    for _ in 0..count {
-        let th_c = Arc::clone(throttled);
-        let p_c = sample_path.clone();
-        futs.push(async move { th_c.get_range(&p_c, 0..chunk).await });
-    }
-    while let Some(res) = futs.next().await {
-        let _ = res?;
-    }
-    throttled.reset_metrics();
-    Ok(())
 }
 
 async fn exec_object_store_read(

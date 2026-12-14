@@ -3,6 +3,12 @@
 //! Physical reads can include repeated pages. A round is a nonempty drain
 //! of the scheduler. The RTT estimate assumes serial rounds with no overlap.
 #![allow(clippy::tests_outside_test_module)]
+#[cfg(feature = "page-trace")]
+#[path = "predicate_work/repeats.rs"]
+mod repeats;
+#[cfg(feature = "page-trace")]
+#[path = "predicate_work/trace.rs"]
+mod trace;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -14,6 +20,7 @@ use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt32Array, UInt64Array};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
+use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::format::ScanHints;
@@ -35,6 +42,7 @@ const ROWS: u64 = 30_720;
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Case {
     Aligned,
+    AlignedA,
     Misaligned,
     Satisfied,
     Clustered,
@@ -66,7 +74,7 @@ impl Case {
         }
     }
 
-    fn write(self) -> VortexResult<Bytes> {
+    fn write(self, pad_footer: bool) -> VortexResult<Bytes> {
         let rows = 0..ROWS;
         let wide = "x".repeat(96);
         let b: ArrayRef = if self == Self::Wide {
@@ -103,10 +111,19 @@ impl Case {
             .set_dictionary_enabled(false)
             .set_data_page_row_count_limit(512)
             .set_write_batch_size(64);
+        // Keep page indexes out of the speculative footer tail so opening
+        // without resident indexes requires a real read in the delayed test.
+        if pad_footer {
+            props = props.set_key_value_metadata(Some(vec![KeyValue::new(
+                "padding".into(),
+                "x".repeat(64 << 10),
+            )]));
+        }
         if self != Self::Aligned {
-            props = props
-                .set_column_data_page_size_limit(ColumnPath::from("a"), 1_500)
-                .set_column_data_page_size_limit(ColumnPath::from("unused"), 31_000);
+            if self != Self::AlignedA {
+                props = props.set_column_data_page_size_limit(ColumnPath::from("a"), 1_500);
+            }
+            props = props.set_column_data_page_size_limit(ColumnPath::from("unused"), 31_000);
             if self == Self::Dictionary {
                 props = props
                     .set_column_dictionary_enabled(ColumnPath::from("b"), true)
@@ -137,6 +154,7 @@ impl Case {
             .ok_or_else(|| vortex_err!("missing indexes"))?;
         let steps = match self {
             Self::Aligned => [512; 4],
+            Self::AlignedA => [512, 512, 256, 320],
             Self::Dictionary => [512, 384, 512, 320],
             _ => [512, 384, 256, 320],
         };
@@ -205,16 +223,18 @@ impl HostMemoryAccountant for Reservations {
     }
 }
 
-fn open(spec: &ObjectSpec, bytes: &Bytes) -> VortexResult<ParquetFile> {
+fn open(spec: &ObjectSpec, bytes: &Bytes, resident: bool) -> VortexResult<ParquetFile> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let mut future = std::pin::pin!(ParquetFile::open_with_page_indexes(
-        spec,
-        ParquetSession::new(),
-        &mut io
-    ));
+    let mut future = std::pin::pin!(async {
+        if resident {
+            ParquetFile::open_with_page_indexes(spec, ParquetSession::new(), &mut io).await
+        } else {
+            ParquetFile::open(spec, ParquetSession::new(), &mut io).await
+        }
+    });
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..1024 {
         if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
@@ -242,7 +262,7 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
         Some(u64::try_from(bytes.len())?),
     )
     .with_latency_profile(profile);
-    let file = open(&spec, bytes)?;
+    let file = open(&spec, bytes, true)?;
     case.check_layout(&file)?;
     let meta = Arc::clone(file.metadata());
     let request = case.request(&file)?;
@@ -267,12 +287,34 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
     trim_thread_local_page_caches();
     let cpu = thread_cpu_ns();
     let start = Instant::now();
+    #[cfg(feature = "page-trace")]
+    let (mut trace, builder) = trace::Trace::attach(
+        Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?,
+        |_| {},
+    );
+    #[cfg(feature = "page-trace")]
+    let scan = builder.start();
+    #[cfg(feature = "page-trace")]
+    let mut decodes = repeats::Decodes::default();
+    #[cfg(not(feature = "page-trace"))]
     let scan = Scan::open_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
     let mut ctx = scan.session().create_execution_ctx();
     for step in 0..100_000 {
         match worker.step()? {
-            ScanWorkerProgress::Compute(work) => worker.complete(work.execute_with(&mut ctx)?)?,
+            ScanWorkerProgress::Compute(work) => {
+                #[cfg(feature = "page-trace")]
+                let result = {
+                    let start = work.delivery_row_start();
+                    let first = trace.pages.len();
+                    let result = trace.compute(|| work.execute_with(&mut ctx));
+                    decodes.record(start, &trace.pages[first..])?;
+                    result
+                };
+                #[cfg(not(feature = "page-trace"))]
+                let result = work.execute_with(&mut ctx);
+                worker.complete(result?)?;
+            }
             ScanWorkerProgress::Batch(batch) => {
                 batches += 1;
                 let fields = batch.execute::<StructArray>(&mut ctx)?;
@@ -311,17 +353,30 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
             };
             ranges.push(byte_offset..byte_offset + u64::from(len_bytes));
             let id = read.id;
+            #[cfg(feature = "page-trace")]
+            trace.dispatch(id.0, byte_offset..byte_offset + u64::from(len_bytes));
             let result = driver
                 .execute_read_sync(read)
                 .ok_or_else(|| vortex_err!("missing object"))?;
             scan.scheduler().complete(id, result);
+            #[cfg(feature = "page-trace")]
+            trace.completed(id.0);
         }
+        #[cfg(feature = "page-trace")]
+        trace.end_wave();
     }
     let wall = start.elapsed().as_nanos();
     let cpu = thread_cpu_ns()
         .zip(cpu)
         .map_or_else(|| "NA".to_owned(), |(end, start)| (end - start).to_string());
     drop(worker);
+    #[cfg(feature = "page-trace")]
+    {
+        trace.report(case, profile.rtt_ns, rows.len());
+        if profile.rtt_ns == 30_000_000 {
+            decodes.report(case, &meta, &ranges)?;
+        }
+    }
     drop(scan);
     drop(budget);
     assert_eq!(reservations.current.load(Ordering::Relaxed), 0);
@@ -381,6 +436,14 @@ fn predicate_work() -> VortexResult<()> {
     println!(
         "work,case,rtt_ns,rows,batches,reads,bytes,rounds,row_reads,a_reads,b_reads,data_page_hits,distinct_pages,peak_reserved_bytes,sampled_segment_bytes,first_ns,first_rounds,wall_ns,cpu_ns,wall_plus_rtt_ns"
     );
+    #[cfg(feature = "page-trace")]
+    println!(
+        "decode,case,rtt_ns,data_pages,dictionary_pages,page_body_bytes,codec_calls,codec_output_bytes,repeat_pages,repeat_codec_calls,repeated_stored_bytes,scope_rejected,scope_proven,expired,exact_rows,output_rows,cold_bytes,linked_decisions,ambiguous_decodes,unsettled_reads"
+    );
+    #[cfg(feature = "page-trace")]
+    println!(
+        "repeat,case,worker,anchor,field,page,offset,first_row,end_row,previous_window,window,reason,stored_bytes,body_bytes,codec_bytes,covering_transfers"
+    );
     for case in [
         Case::Aligned,
         Case::Misaligned,
@@ -392,12 +455,17 @@ fn predicate_work() -> VortexResult<()> {
         Case::Asymmetric,
         Case::Wide,
     ] {
-        let bytes = case.write()?;
+        let bytes = case.write(false)?;
         for profile in [
             ObjectLatencyProfile::in_memory(),
             ObjectLatencyProfile::object_store(),
         ] {
-            trial(case, &bytes, profile)?;
+            if std::env::var("SCANDAL_DELAY_MS").map_or(true, |list| {
+                list.split(',')
+                    .any(|d| d.trim().parse::<u64>() == Ok(profile.rtt_ns / 1_000_000))
+            }) {
+                trial(case, &bytes, profile)?;
+            }
         }
     }
     Ok(())

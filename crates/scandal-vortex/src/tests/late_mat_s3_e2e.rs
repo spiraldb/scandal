@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Real Vortex file E2E verification of Section 1A: Adaptive 1-RTT vs. 2-RTT Late-Materialization
-//! Cost Gate over `scandal-vortex` (`VortexPlanBuilder` + `IoScheduler` + simulated 30 ms and 50 ms object storage).
+//! Cost Gate over `scandal-vortex` (`VortexPlanBuilder` + `IoScheduler` + simulated 30 ms object storage).
 
 use std::sync::Arc;
 
@@ -167,16 +167,7 @@ mod tests {
 
     #[test]
     fn vortex_file_q6_adaptive_1rtt_vs_2rtt_and_nvme_parity() -> VortexResult<()> {
-        for rtt_ns in [30_000_000, 50_000_000] {
-            check_q6(ObjectLatencyProfile::new(
-                rtt_ns,
-                ObjectLatencyProfile::DEFAULT_OBJECT_STORE_BW_BPS,
-            ))?;
-        }
-        Ok(())
-    }
-
-    fn check_q6(s3_profile: ObjectLatencyProfile) -> VortexResult<()> {
+        let s3_profile = ObjectLatencyProfile::object_store();
         vx_block_on(|handle| async {
             let session = make_vortex_session().with_handle(handle);
             let num_rows: usize = 32_768;

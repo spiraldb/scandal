@@ -8,8 +8,8 @@ use crate::kernel::{
     CompositeKeySpec, CompressedProbe, KeyRun, ProbeKey, SortOrder, SortedNullSpan,
 };
 use crate::morsel::CanonicalSlots;
-use crate::plan::{FieldId, KeySlice, Plan, ReadBuffers, RowSet};
-use crate::probe::projection::{ProjectionId, ReadyProjection, logical_keys};
+use crate::plan::{ColMask, FieldId, KeySlice, Plan, RowSet};
+use crate::probe::projection::{ProjectionBatch, ProjectionId, ReadyProjection, logical_keys};
 use crate::probe::sorted::wave_keys::WaveKeys;
 
 use super::{ChunkProbeTask, MatchMode, MatchedChunk, SortedFileState, SortedPayloadProjection};
@@ -35,9 +35,11 @@ impl<K: ProbeKey> SortedRuns<K> {
     pub(super) fn candidates(
         &mut self,
         wave_runs: &[KeyRun<K>],
-        key_col: FieldId,
-        is_composite: bool,
-    ) -> VortexResult<Vec<ChunkProbeTask>> {
+        keys: &SortedKeys,
+    ) -> VortexResult<(Vec<ChunkProbeTask>, ProjectionBatch)> {
+        let key_col = keys.key_col;
+        let mask = keys.mask();
+        let mut wave = ProjectionBatch::default();
         let mut encoding = WaveKeys::new(wave_runs);
         let mut tasks = Vec::new();
         for (file_idx, file_state) in self.files.iter_mut().enumerate() {
@@ -46,7 +48,7 @@ impl<K: ProbeKey> SortedRuns<K> {
                 let chunk = &file_state.chunks()[chunk_idx];
                 let chunk_plan = &chunk.plan;
                 let field;
-                let dtype = if !is_composite && chunk_plan.dtype().is_struct() {
+                let dtype = if keys.composite_spec.is_none() && chunk_plan.dtype().is_struct() {
                     field = chunk_plan
                         .dtype()
                         .as_struct_fields_opt()
@@ -60,7 +62,10 @@ impl<K: ProbeKey> SortedRuns<K> {
                 if key_count == 0 {
                     continue;
                 }
+                let rows = RowSet::from_range(0..chunk.row_count());
+                let projection_id = wave.bind(chunk_plan, rows, &mask)?;
                 tasks.push(ChunkProbeTask {
+                    projection_id,
                     file_idx,
                     chunk_idx,
                     key_bytes,
@@ -68,29 +73,30 @@ impl<K: ProbeKey> SortedRuns<K> {
                 });
             }
         }
-        Ok(tasks)
+        Ok((tasks, wave))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn evaluate_key_tasks(
         &mut self,
-        tasks: Vec<(ProjectionId, ChunkProbeTask)>,
+        tasks: Vec<ChunkProbeTask>,
         mut wave: ReadyProjection,
         keys: SortedKeys,
+        columns: &ColMask,
         mode: MatchMode,
         ordered: bool,
         stream_done: bool,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<(Vec<MatchedChunk>, ReadBuffers)> {
+    ) -> VortexResult<(Vec<SortedPayloadProjection>, ProjectionBatch)> {
         let mut matches = Vec::new();
-        for (projection_id, task) in tasks {
+        for task in tasks {
             let chunk = &self.files[task.file_idx].chunks()[task.chunk_idx];
             let key_slice = KeySlice {
                 data: &task.key_bytes,
                 len: task.key_count,
             };
             let mut matched =
-                keys.probe_chunk_plan(&chunk.plan, &key_slice, &mut wave, projection_id, ctx)?;
+                keys.probe_chunk_plan(&chunk.plan, &key_slice, &mut wave, task.projection_id, ctx)?;
             if mode == MatchMode::Include {
                 if let Some(rows) = &chunk.candidates {
                     matched = matched.intersect(rows);
@@ -153,7 +159,33 @@ impl<K: ProbeKey> SortedRuns<K> {
                 self.exclude_emitted_upto[file_idx] = seal_end;
             }
         }
-        Ok((matches, wave.into_buffers()))
+        // Ordering consumes whole keys even when the projection names only a
+        // nested child of a key. Share physical reads, never partial values.
+        let order_keys = ordered
+            && matches
+                .first()
+                .is_some_and(|first| matches.iter().any(|m| m.file_idx != first.file_idx));
+        let separate_keys = order_keys
+            .then(|| keys.mask())
+            .filter(|mask| !columns.is_all() && mask != columns);
+        let mut payload = ProjectionBatch::default();
+        let mut projections = Vec::with_capacity(matches.len());
+        for m in matches {
+            let plan = &self.files[m.file_idx].chunks()[m.chunk_idx].plan;
+            let separate = separate_keys.as_ref().map(|mask| (mask, m.matched.clone()));
+            let projection_id = payload.bind(plan, m.matched, columns)?;
+            let order_key = if let Some((mask, rows)) = separate {
+                Some(payload.bind(plan, rows, mask)?)
+            } else {
+                order_keys.then_some(projection_id)
+            };
+            projections.push(SortedPayloadProjection {
+                projection_id,
+                order_key,
+            });
+        }
+        payload.reuse(wave.into_buffers());
+        Ok((projections, payload))
     }
 }
 
@@ -165,6 +197,13 @@ pub(super) struct SortedKeys {
 }
 
 impl SortedKeys {
+    fn mask(&self) -> ColMask {
+        self.composite_spec.as_ref().map_or_else(
+            || ColMask::from_indices(vec![self.key_col]),
+            CompositeKeySpec::col_mask,
+        )
+    }
+
     pub(super) fn materialize_matches<K: ProbeKey>(
         &self,
         matches: Vec<SortedPayloadProjection>,
@@ -181,7 +220,7 @@ impl SortedKeys {
                 }
                 _ => payload.clone(),
             };
-            keys.push(self.key_columns(key_batch, &m.plan, ctx)?);
+            keys.push(self.key_columns(key_batch, wave.plan(m.projection_id), ctx)?);
             batches.push(payload);
         }
 

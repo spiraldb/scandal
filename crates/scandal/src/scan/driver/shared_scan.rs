@@ -62,7 +62,6 @@ pub(in crate::scan) enum ResultDelivery {
 }
 
 pub(in crate::scan) struct SharedScan {
-    pub(in crate::scan) evidence_observer: Option<Arc<EvidenceObserver>>,
     pub(in crate::scan) delivery: ResultDelivery,
     pub(in crate::scan) frontier: Arc<Frontier>,
     pub(in crate::scan) steal_pool: Arc<StealPool>,
@@ -238,7 +237,6 @@ impl SharedScan {
         });
         let options = execution_config.options;
         Self {
-            evidence_observer: execution_config.evidence_observer,
             delivery,
             frontier,
             steal_pool: StealPool::new(
@@ -248,10 +246,12 @@ impl SharedScan {
             scheduler,
             io_scope,
             bindings: Arc::new(ComputeBindings {
+                evidence_observer: execution_config.evidence_observer,
                 program: Arc::clone(request.program()),
                 dictionaries: Default::default(),
                 ewma: execution_config.ewma.unwrap_or_default(),
                 row_idx_offset: options.row_idx_offset,
+                partial_dictionary_evaluation: options.partial_dictionary_evaluation,
                 reverse_rows: output.is_reverse_rows(),
                 unnest_max_rows: request
                     .program()

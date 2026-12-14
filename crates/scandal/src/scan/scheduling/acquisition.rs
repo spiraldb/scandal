@@ -1,7 +1,5 @@
 //! Price the same path predicate that will run, including its dynamic snapshot.
 
-use vortex_array::expr::BoundExpression;
-
 use super::observe::{EvidenceEvent, EvidenceObserver};
 use super::{EvidenceAction, EvidencePlan, EvidenceSkip, IndexProbe};
 
@@ -31,6 +29,18 @@ pub(in crate::scan) enum Acquisition {
 }
 
 impl EvidenceBinding {
+    pub(in crate::scan) fn needs_preview(
+        &self,
+        policy: EvidencePolicy,
+        zones: Option<EvidenceCost>,
+        index: Option<EvidenceCost>,
+    ) -> bool {
+        policy == EvidencePolicy::Adaptive
+            && (matches!(index, Some(EvidenceCost::RequiresIo { .. }))
+                || ((self.falsify.is_some() || self.satisfy.is_some())
+                    && matches!(zones, Some(EvidenceCost::RequiresIo { .. }))))
+    }
+
     /// Zone statistics and index probes are independent alternatives. For
     /// two cold inputs, start with the cheaper one. A true tie goes to the
     /// index, which can also establish an exact row selection.
@@ -39,12 +49,10 @@ impl EvidenceBinding {
         zones: Option<EvidenceCost>,
         lookup: Option<(EvidenceCost, IndexProbe)>,
         trace: Option<BindingTrace<'_>>,
-        evidence_cost_inputs: impl FnOnce(&BoundExpression, &crate::plan::ColMask) -> EvidenceCostInputs,
+        cost_inputs: EvidenceCostInputs,
     ) -> Acquisition {
         let index = lookup.as_ref().map(|(cost, _)| *cost);
-        let cost_inputs =
-            std::cell::LazyCell::new(|| evidence_cost_inputs(&self.predicate, &self.columns));
-        let get_cost_inputs = || *cost_inputs;
+        let get_cost_inputs = || cost_inputs;
         let zones = zones.filter(|_| self.falsify.is_some() || self.satisfy.is_some());
         let mut index_action = EvidenceAction::choose(index, get_cost_inputs);
         let mut zone_action = EvidenceAction::choose(zones, get_cost_inputs);
@@ -66,8 +74,6 @@ impl EvidenceBinding {
                 EvidenceAction::Skip(_) => {}
             }
         }
-        let cold = matches!(zones, Some(EvidenceCost::RequiresIo { .. }))
-            || matches!(index, Some(EvidenceCost::RequiresIo { .. }));
         let id = trace.map_or(0, |trace| {
             trace.evidence_observer.start(|id| EvidenceEvent::Planned {
                 id,
@@ -75,7 +81,8 @@ impl EvidenceBinding {
                 generation: trace.generation,
                 field_path: trace.field_path,
                 policy: trace.policy,
-                cost_snapshot: (cold && trace.policy == EvidencePolicy::Adaptive)
+                cost_snapshot: self
+                    .needs_preview(trace.policy, zones, index)
                     .then(|| get_cost_inputs().into()),
                 index,
                 zones,
@@ -101,17 +108,6 @@ impl EvidenceBinding {
         } else {
             Acquisition::Evaluate
         }
-    }
-
-    pub(in crate::scan) fn plan_path(
-        self,
-        zones: Option<EvidenceCost>,
-        trace: Option<BindingTrace<'_>>,
-        index_cost: impl FnOnce(&BoundExpression) -> Option<(EvidenceCost, IndexProbe)>,
-        evidence_cost_inputs: impl FnOnce() -> EvidenceCostInputs,
-    ) -> Acquisition {
-        let index = index_cost(&self.predicate);
-        self.plan_acquisition(zones, index, trace, |_, _| evidence_cost_inputs())
     }
 }
 
@@ -146,25 +142,24 @@ mod tests {
         let conjunct = &program.conjuncts[0];
         let predicate = &conjunct.single_path_expr.as_ref().unwrap().1;
         let plan = |zones, remote| {
-            EvidenceScope::Path {
+            let binding = EvidenceScope::Path {
                 conjunct: 0,
                 nullable_parent: false,
             }
             .bind(0, conjunct, None, &[])
-            .unwrap()
-            .plan_path(
+            .unwrap();
+            assert_eq!(&binding.predicate, predicate);
+            let lookup = IndexProbe::Direct(Arc::new(Lookup), binding.predicate.clone());
+            binding.plan_acquisition(
                 Some(zones),
+                Some((
+                    EvidenceCost::RequiresIo {
+                        estimated_bytes: 16,
+                    },
+                    lookup,
+                )),
                 None,
-                |expr| {
-                    assert_eq!(expr, predicate);
-                    Some((
-                        EvidenceCost::RequiresIo {
-                            estimated_bytes: 16,
-                        },
-                        IndexProbe::Direct(Arc::new(Lookup), expr.clone()),
-                    ))
-                },
-                || EvidenceCostInputs::test(4096, remote),
+                EvidenceCostInputs::test(4096, remote),
             )
         };
         let deferred = EvidenceCost::RequiresIo {
@@ -183,11 +178,11 @@ mod tests {
         }
         .bind(0, conjunct, None, &[])
         .unwrap();
-        let Acquisition::Probe(only_map) = binding.plan_path(
+        let Acquisition::Probe(only_map) = binding.plan_acquisition(
             Some(deferred),
             None,
-            |_| None,
-            || EvidenceCostInputs::test(4096, false),
+            None,
+            EvidenceCostInputs::test(4096, false),
         ) else {
             panic!("zone proof skipped")
         };

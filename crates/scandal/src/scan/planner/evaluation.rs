@@ -7,14 +7,16 @@ use std::sync::Arc;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 
-use super::Planner;
+use super::fields::FieldDemand;
 use crate::compile::{
     CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
 };
 use crate::plan::{
     AsyncLeafNode, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, Plan, RowSet, ShareId,
 };
-use crate::scan::compute::{MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan};
+use crate::scan::compute::{
+    ComputeSnapshot, LiveInputs, MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan,
+};
 use crate::split::WindowedPlan;
 
 pub(in crate::scan) enum Evaluation {
@@ -97,7 +99,7 @@ impl Evaluation {
     }
 }
 
-impl Planner {
+impl ComputeSnapshot {
     /// Use dictionary values only when the exact input isn't already decoded.
     /// Code and ancestor nullability govern which expressions can run on values.
     pub(in crate::scan) fn dictionary_input(
@@ -106,12 +108,28 @@ impl Planner {
         idx: usize,
         field: FieldId,
         live: &RowSet,
+        partial: bool,
     ) -> VortexResult<Option<DictionaryInput>> {
-        let program = self.request.program();
+        let program = &self.bindings.program;
         let conjunct = &program.conjuncts[idx];
         let Some((path, _)) = &conjunct.single_path_expr else {
             return Ok(None);
         };
+        // Scoped codes cannot serve another consumer of the complete
+        // field. Preserve the shared decode path and dynamic snapshots.
+        if partial
+            && (program.dyn_updates().get(idx).is_some_and(Option::is_some)
+                || LiveInputs::new(
+                    program,
+                    &FieldDemand::payload(program, &execution.morsel),
+                    self.residuals(&execution.satisfaction_by_slot),
+                    Some(idx),
+                    &execution.morsel.plan,
+                )
+                .field(field))
+        {
+            return Ok(None);
+        }
         let cache = &execution.decode_cache.col_cache;
         if cache.has(program.slot_for_field_id(field), live)
             || program
@@ -126,13 +144,23 @@ impl Planner {
         let Some((codes, values, share_id)) = peel_dict_plan(&resolved.leaf_plan) else {
             return Ok(None);
         };
+        // Collecting offsets is legal before their values arrive, but
+        // dictionary work decodes directly without a list continuation.
+        if ReadGoal::Decode.needs_stage(&resolved.leaf_plan, &[FieldMask::All])
+            || resolved
+                .ancestor_validities
+                .iter()
+                .any(|plan| ReadGoal::Decode.needs_stage(plan, &[FieldMask::All]))
+        {
+            return Ok(None);
+        }
         let nullable = WindowedPlan::dtype(codes).is_nullable() || resolved.any_ancestor_nullable;
         let eligibility = match conjunct.dict_pushdown_path() {
             DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict) if !nullable => {
                 DictPushdownCompiler::check_path_with_nullability(&conjunct.eval, false)
             }
             DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
-                if self.updates.get(idx).is_some_and(Option::is_some) =>
+                if program.dyn_updates().get(idx).is_some_and(Option::is_some) =>
             {
                 DictPushdownCompiler::check_path_with_nullability(
                     &ScanProgram::snapshot_dynamic_expr(&conjunct.eval),

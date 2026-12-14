@@ -4,6 +4,8 @@
 
 #[path = "column_zones/opened.rs"]
 mod opened;
+#[path = "column_zones/qualify.rs"]
+mod qualify;
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -33,13 +35,14 @@ use vortex_array::scalar_fn::session::ScalarFnSession;
 use vortex_array::session::ArraySession;
 use vortex_array::validity::Validity;
 use vortex_array::{IntoArray, VortexSessionExecute};
-use vortex_buffer::ByteBufferMut;
+use vortex_buffer::{ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::stats::StatsSession;
 use vortex_file::{
     Footer, OpenOptionsSessionExt, VortexFile, WriteOptionsSessionExt, WriteStrategyBuilder,
     register_default_encodings,
 };
+use vortex_io::runtime::Handle;
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::LayoutStrategy;
@@ -92,7 +95,7 @@ struct Reads {
 }
 
 impl Reads {
-    fn from_footer(footer: &Footer) -> VortexResult<Self> {
+    fn from_footer(footer: &Footer, zones: [usize; 2]) -> VortexResult<Self> {
         let mut reads = Self::default();
         let range = |id: u32| {
             let spec = &footer.segment_map()[id as usize];
@@ -100,7 +103,7 @@ impl Reads {
         };
         let columns = footer.layout().children()?;
         assert_eq!(columns.len(), 2);
-        for (column, (zone, chunk)) in columns.iter().zip([(2, 3), (3, 5)]) {
+        for (column, (zone, chunk)) in columns.iter().zip([(zones[0], 3), (zones[1], 5)]) {
             let zoned = column
                 .as_opt::<Zoned>()
                 .ok_or_else(|| vortex_err!("missing zones"))?;
@@ -188,46 +191,61 @@ impl Case {
     }
 }
 
+fn make_session(handle: Handle) -> VortexSession {
+    let session = VortexSession::empty()
+        .with::<MemorySession>()
+        .with::<DTypeSession>()
+        .with::<ArraySession>()
+        .with::<LayoutSession>()
+        .with::<ScalarFnSession>()
+        .with::<AggregateFnSession>()
+        .with::<StatsSession>()
+        .with::<KernelSession>()
+        .with::<RuntimeSession>()
+        .with_handle(handle);
+    register_default_encodings(&session);
+    session
+}
+
+async fn write_file(session: &VortexSession, zones: [usize; 2]) -> VortexResult<ByteBuffer> {
+    let rows = 0..i64::try_from(ROWS)?;
+    let data = StructArray::try_new(
+        FieldNames::from(["a", "b"]),
+        vec![
+            PrimitiveArray::from_iter(rows.clone()).into_array(),
+            PrimitiveArray::from_iter(rows.map(b)).into_array(),
+        ],
+        ROWS,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let strategy = WriteStrategyBuilder::from_session(session)
+        .with_row_block_size(BLOCK)
+        .with_data_block_target_bytes(None)
+        .with_field_writer(
+            FieldPath::from_name("a"),
+            writer(zones[0] * BLOCK, 3 * BLOCK)?,
+        )
+        .with_field_writer(
+            FieldPath::from_name("b"),
+            writer(zones[1] * BLOCK, 5 * BLOCK)?,
+        )
+        .build();
+    let mut buf = ByteBufferMut::empty();
+    session
+        .write_options()
+        .disable_editions()
+        .with_strategy(strategy)
+        .write(&mut buf, data.to_array_stream())
+        .await?;
+    Ok(buf.freeze())
+}
+
 #[test]
 fn misaligned_column_zones() -> VortexResult<()> {
     block_on(|handle| async move {
-        let session = VortexSession::empty()
-            .with::<MemorySession>()
-            .with::<DTypeSession>()
-            .with::<ArraySession>()
-            .with::<LayoutSession>()
-            .with::<ScalarFnSession>()
-            .with::<AggregateFnSession>()
-            .with::<StatsSession>()
-            .with::<KernelSession>()
-            .with::<RuntimeSession>()
-            .with_handle(handle);
-        register_default_encodings(&session);
-        let rows = 0..i64::try_from(ROWS)?;
-        let data = StructArray::try_new(
-            FieldNames::from(["a", "b"]),
-            vec![
-                PrimitiveArray::from_iter(rows.clone()).into_array(),
-                PrimitiveArray::from_iter(rows.map(b)).into_array(),
-            ],
-            ROWS,
-            Validity::NonNullable,
-        )?
-        .into_array();
-        let strategy = WriteStrategyBuilder::from_session(&session)
-            .with_row_block_size(BLOCK)
-            .with_data_block_target_bytes(None)
-            .with_field_writer(FieldPath::from_name("a"), writer(2 * BLOCK, 3 * BLOCK)?)
-            .with_field_writer(FieldPath::from_name("b"), writer(3 * BLOCK, 5 * BLOCK)?)
-            .build();
-        let mut buf = ByteBufferMut::empty();
-        session
-            .write_options()
-            .disable_editions()
-            .with_strategy(strategy)
-            .write(&mut buf, data.to_array_stream())
-            .await?;
-        let buffer = buf.freeze();
+        let session = make_session(handle);
+        let buffer = write_file(&session, [2, 3]).await?;
         let bytes = Bytes::copy_from_slice(buffer.as_slice());
         let file = session.open_options().open_buffer(buffer)?;
         opened::check_opened(&session, &file, &bytes).await?;
@@ -344,7 +362,7 @@ impl<'a> ScanRun<'a> {
             scheduler,
             object,
             driver,
-            reads: Reads::from_footer(footer)?,
+            reads: Reads::from_footer(footer, [2, 3])?,
             limit: Arc::new(AtomicI64::new(100_000)),
         })
     }

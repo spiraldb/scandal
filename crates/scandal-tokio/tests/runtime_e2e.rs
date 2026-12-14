@@ -26,8 +26,9 @@
 
 mod runtime_suite {
     mod kv_lifetime;
+    mod transfer_lifetime;
     use scandal::operator::scan::ScanRequest;
-    use scandal::operator::scan::{ScanWorkerProgress, WorkerExecutor};
+    use scandal::operator::scan::{ScanWorker, ScanWorkerProgress, WorkerExecutor};
     use scandal::plan::Emit;
     use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
     use std::num::NonZeroUsize;
@@ -55,7 +56,7 @@ mod runtime_suite {
         ColMask, DecodeCx, FieldId, FieldMask, FieldMaskOps, FieldSource, IoCx, LeafNode, Plan,
         ReadBuffers, RowIdLeaf, RowSet, col, lit, lt, root,
     };
-    use scandal::{HostMemoryAccountant, SegmentBudget};
+    use scandal::{HostMemoryAccountant, SegmentBudget, Waiter};
     use scandal_tokio::ScanRuntime;
     use scandal_tokio::runtime::RuntimeBlockKey;
     use std::time::Duration;
@@ -264,6 +265,9 @@ mod runtime_suite {
     }
 
     impl LeafNode for RawI64MorselLeaf {
+        fn has_fixed_inputs(&self) -> bool {
+            true
+        }
         fn row_count(&self) -> u64 {
             self.rows
         }
@@ -513,6 +517,9 @@ mod runtime_suite {
                 vortex_ensure!(actual == expected, "value mismatch for base={base}");
             }
 
+            tokio::time::timeout(Duration::from_secs(3), runtime.pump().wait_for_idle())
+                .await
+                .expect("concurrent scans did not settle");
             let peak = accountant.peak_bytes();
             vortex_ensure!(
                 peak > 0 && peak <= CAP_BYTES,
@@ -608,13 +615,9 @@ mod runtime_suite {
                 scan.cancel();
             }
 
-            // Drain any in-flight reads still completing on the background pump (`<= 100ms`).
-            for _ in 0..100 {
-                if accountant.reserved_bytes() == 0 && !runtime.scheduler().has_pending_io() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            tokio::time::timeout(Duration::from_secs(3), runtime.pump().wait_for_idle())
+                .await
+                .expect("cancelled reads did not settle");
 
             vortex_ensure!(
                 accountant.underflows() == 0,
@@ -861,6 +864,20 @@ mod runtime_suite {
         Ok(())
     }
 
+    // These tests control storage completions explicitly. Allow dependency
+    // discovery before the wait, but never consume a terminal decode here.
+    fn plan_until_blocked(worker: &mut ScanWorker) -> VortexResult<Waiter> {
+        loop {
+            match worker.step()? {
+                ScanWorkerProgress::Compute(work) if work.unlocks_io() => {
+                    worker.complete(work.execute()?)?;
+                }
+                ScanWorkerProgress::Blocked(waiter) => return Ok(waiter),
+                other => panic!("expected dependency work or a storage wait, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_peer_waiting_for_storage_can_release_a_ready_siblings_grant() -> VortexResult<()> {
         for paused in [false, true] {
@@ -897,7 +914,7 @@ mod runtime_suite {
         let (plan, request) = SingleI64Table::build_morsel_plan(obj, 16, 2048);
         let scan = rt.open_scan(plan, request, ScanOrder::Unordered)?;
         let mut first = scan.worker();
-        assert!(matches!(first.step()?, ScanWorkerProgress::Blocked(_)));
+        plan_until_blocked(&mut first)?;
         let mut peer = scan.worker();
         let io = rt.scheduler();
         let mut pair = io.issue_reads(None, 2);
@@ -905,9 +922,7 @@ mod runtime_suite {
         let (read, ack) = pair.next().unwrap();
         assert_eq!(first_read.read.len(), CAP / 2);
         assert_eq!(read.read.len(), CAP / 2);
-        let ScanWorkerProgress::Blocked(parked) = peer.step()? else {
-            panic!("expected a second demand")
-        };
+        let parked = plan_until_blocked(&mut peer)?;
         assert!(io.resource_snapshot().queued_logical_reads > 0);
         if paused {
             first.pause();
@@ -974,7 +989,7 @@ mod runtime_suite {
             let scan = rt.open_scan(plan, request, ScanOrder::Unordered)?;
             let mut owner = scan.worker();
             let io = rt.scheduler();
-            assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
+            plan_until_blocked(&mut owner)?;
             let reads = io.issue_reads(None, 2);
             assert_eq!(reads.len(), 2);
             for (read, ack) in reads {
@@ -1060,7 +1075,7 @@ mod runtime_suite {
                     let (plan, request) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
                     let scan = rt.open_scan(plan, request, order)?;
                     let mut owner = scan.worker();
-                    assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
+                    plan_until_blocked(&mut owner)?;
                     let io = rt.scheduler();
                     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
                     assert_eq!(read.read, ByteRead::range(0, CAP as u32));
@@ -1070,9 +1085,7 @@ mod runtime_suite {
                         ack.complete(rt.io_router().execute_read_sync(read).unwrap());
                         assert_eq!(accountant.reserved_bytes(), if metered { CAP } else { 0 });
                     } else {
-                        let ScanWorkerProgress::Blocked(wait) = peer.step()? else {
-                            panic!("peer must park before delivery")
-                        };
+                        let wait = plan_until_blocked(&mut peer)?;
                         ack.complete(rt.io_router().execute_read_sync(read).unwrap());
                         assert!(wait.has_advanced(), "notified owner left peer asleep");
                     }
@@ -1083,7 +1096,7 @@ mod runtime_suite {
                     let mut out = Vec::new();
                     extract_struct_i64(head, &mut scan.session().create_execution_ctx(), &mut out)?;
                     assert_eq!(out, (0..2048).collect::<Vec<_>>());
-                    assert!(matches!(peer.step()?, ScanWorkerProgress::Blocked(_)));
+                    plan_until_blocked(&mut peer)?;
                     let (read, ack) = io
                         .issue_reads(None, 1)
                         .next()
@@ -1112,6 +1125,9 @@ mod runtime_suite {
     struct AliasLeaf(Arc<RawI64MorselLeaf>);
 
     impl LeafNode for AliasLeaf {
+        fn has_fixed_inputs(&self) -> bool {
+            self.0.has_fixed_inputs()
+        }
         fn row_count(&self) -> u64 {
             self.0.row_count()
         }
@@ -1904,10 +1920,8 @@ mod runtime_suite {
             let mut head = scan.worker();
             let mut later = scan.worker();
             let io = rt.scheduler();
-            let ScanWorkerProgress::Blocked(head_wait) = head.step()? else {
-                panic!("expected head demand")
-            };
-            assert!(matches!(later.step()?, ScanWorkerProgress::Blocked(_)));
+            let head_wait = plan_until_blocked(&mut head)?;
+            plan_until_blocked(&mut later)?;
             let (read, ack) = io
                 .issue_reads(Some(later.session_id()), 1)
                 .next()

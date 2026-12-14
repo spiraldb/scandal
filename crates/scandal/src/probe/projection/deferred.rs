@@ -12,7 +12,7 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::io::IoScope;
 use crate::plan::NodeTask;
-use crate::scan::compute::AsyncLeafCacheKey;
+use crate::scan::compute::{AsyncLeafCacheKey, PendingAsyncLeaf};
 use crate::sync::{WaitQueue, WaitRegistration, Waiter};
 
 use super::{Dependencies, ProbeSelection, Reads};
@@ -45,11 +45,19 @@ impl Future for AsyncLeafRead {
     }
 }
 
+/// At a list boundary the completed mapping reads and the next set of
+/// dependencies travel with compute. Active node tasks stay in Deferred.
+#[derive(Debug, Default)]
+pub(super) struct Stage {
+    pub(super) reads: Reads,
+    pub(super) dirty: FxHashSet<usize>,
+    leaves: Vec<(usize, PendingAsyncLeaf)>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Deferred {
     pub(super) compute: Arc<crate::plan::FormatQueue>,
-    pub(super) reads: Reads,
-    pub(super) dirty: FxHashSet<usize>,
+    pub(super) stage: Stage,
     tasks: FuturesUnordered<AsyncLeafRead>,
     submitted: Arc<AtomicUsize>,
     wake: Arc<WaitQueue>,
@@ -57,18 +65,18 @@ pub(super) struct Deferred {
     list_wait: Option<WaitRegistration>,
 }
 
-impl Deferred {
-    pub(super) fn schedule(
+impl Stage {
+    pub(super) fn plan(
         &mut self,
         index: usize,
         selection: &mut ProbeSelection,
         deps: Dependencies,
-        scope: &IoScope,
     ) {
         let decode = selection.decode.get_or_insert_with(Box::default);
         decode.lists = deps.lists;
         debug_assert_eq!(decode.pending_metadata, 0);
-        for ((path, rows, masks), node) in deps.async_leaves {
+        for leaf in deps.async_leaves {
+            let ((path, _, _), _) = &leaf;
             // A path identifies one row/mask demand within a single immutable
             // binding. Revisiting a sibling must not start that demand twice.
             if !decode.active.insert(path.clone()) {
@@ -77,6 +85,19 @@ impl Deferred {
             if path.in_list_metadata() {
                 decode.pending_metadata += 1;
             }
+            self.leaves.push((index, leaf));
+        }
+        // A partitioned offset column can deliver a completion per page.
+        // Rewalk this selection once per coordinate level, not once per page.
+        if decode.lists && decode.pending_metadata == 0 {
+            self.dirty.insert(index);
+        }
+    }
+}
+
+impl Deferred {
+    fn start(&mut self, scope: &IoScope) {
+        for (index, ((path, rows, masks), node)) in self.stage.leaves.drain(..) {
             let mut child = scope.child();
             child.format_dispatch =
                 crate::plan::FormatDispatch::Operator(Arc::downgrade(&self.compute));
@@ -93,18 +114,15 @@ impl Deferred {
                 submitted: Arc::clone(&self.submitted),
             });
         }
-        // A partitioned offset column can deliver a completion per page.
-        // Rewalk this selection once per coordinate level, not once per page.
-        if decode.lists && decode.pending_metadata == 0 {
-            self.dirty.insert(index);
-        }
     }
 
     pub(super) fn poll_async_leaves(
         &mut self,
+        scope: &IoScope,
         selections: &mut [ProbeSelection],
         submitted: &mut usize,
     ) -> VortexResult<()> {
+        self.start(scope);
         let waker = Waker::from(Arc::clone(&self.wake));
         let mut cx = Context::from_waker(&waker);
         loop {
@@ -124,7 +142,7 @@ impl Deferred {
                 debug_assert!(decode.pending_metadata > 0);
                 decode.pending_metadata -= 1;
                 if decode.pending_metadata == 0 && decode.lists {
-                    self.dirty.insert(index);
+                    self.stage.dirty.insert(index);
                 }
             }
             decode.decode_cache.insert_async_leaf(key, array);
@@ -132,7 +150,7 @@ impl Deferred {
     }
 
     pub(super) fn is_idle(&self) -> bool {
-        self.tasks.is_empty() && self.dirty.is_empty()
+        self.tasks.is_empty() && self.stage.dirty.is_empty()
     }
     pub(super) fn waiter(&self) -> Waiter {
         self.wake.waiter()

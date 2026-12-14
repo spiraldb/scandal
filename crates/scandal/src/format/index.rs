@@ -21,7 +21,12 @@ pub struct IndexProbeSnapshot {
 impl IndexProbeCounters {
     /// Records one probe.
     pub fn record_probe(&self) {
-        self.probes.fetch_add(1, Ordering::Relaxed);
+        self.record_probes(1);
+    }
+
+    /// Publish the probe count from a completed batch.
+    pub fn record_probes(&self, probes: u64) {
+        self.probes.fetch_add(probes, Ordering::Relaxed);
     }
 
     /// Records `zones` zones refuted by a probe.

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+page-trace = []
 default = ["probe"]
 probe = ["scandal/probe"]
 semi-join = ["probe"]

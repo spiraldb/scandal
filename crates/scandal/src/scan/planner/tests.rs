@@ -197,12 +197,14 @@ fn io_probes_require_both_sufficient_savings_and_remote_read_size() {
             estimated_bytes: 20
         }
     );
+    // A remote lookup must avoid one fifth of the 30 ms × 100 MiB/s budget.
+    let threshold = 3 * 1024 * 1024 / 5;
     assert_eq!(
-        choose(20, 1_048_575, true),
+        choose(20, threshold - 1, true),
         EvidenceAction::Skip(EvidenceSkip::ExtraRoundTrip)
     );
     assert_eq!(
-        choose(20, 1_048_576, true),
+        choose(20, threshold, true),
         EvidenceAction::Defer {
             estimated_bytes: 20
         }

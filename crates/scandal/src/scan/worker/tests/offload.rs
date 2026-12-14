@@ -400,3 +400,64 @@ fn final_limit_batch_releases_undispatched_grants_without_repoll() -> VortexResu
     drop(worker);
     Ok(())
 }
+
+/// A direct leaf may have to traverse page or segment descriptors.
+#[derive(Debug)]
+struct PlannedPage {
+    dtype: DType,
+    visits: Arc<AtomicUsize>,
+}
+
+impl LeafNode for PlannedPage {
+    fn row_count(&self) -> u64 {
+        1
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {
+        self.visits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut DecodeCx<'_>) -> VortexResult<ArrayRef> {
+        Ok(PrimitiveArray::from_iter([1_i64]).into_array())
+    }
+}
+
+#[test]
+fn unreturned_page_plans_fill_the_window_without_parsing_on_the_issuer() -> VortexResult<()> {
+    let window = crate::scan::scheduling::turn::MAX_PIPELINED_TASKS;
+    let visits = Arc::new(AtomicUsize::new(0));
+    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let page = Arc::new(Plan::Leaf(Arc::new(PlannedPage {
+        dtype: dtype.clone(),
+        visits: Arc::clone(&visits),
+    })));
+    let root = Plan::from_partitions(dtype.clone(), vec![page; window + 1]);
+    let request = ScanRequest::new(None, Emit::project_all(&dtype));
+    let scan = Scan::builder(root, request, ScanOrder::Unordered)?.start();
+    let mut worker = scan.worker();
+    let mut held = (0..window)
+        .map(|_| issue(&mut worker))
+        .collect::<VortexResult<Vec<_>>>()?;
+    assert_eq!(visits.load(Ordering::Relaxed), 0);
+    let last = held.pop().unwrap();
+    let result = std::thread::spawn(move || last.execute()).join().unwrap()?;
+    assert_eq!(visits.load(Ordering::Relaxed), 1);
+    let ScanWorkerProgress::Blocked(waiter) = worker.step()? else {
+        panic!("host-held results still occupy the window")
+    };
+    worker.complete(result)?;
+    assert!(waiter.has_advanced());
+    worker.expect_batch()?;
+    held.push(issue(&mut worker)?);
+    for work in held.into_iter().rev() {
+        worker.complete(work.execute()?)?;
+        worker.expect_batch()?;
+    }
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
+    assert_eq!(visits.load(Ordering::Relaxed), window + 1);
+    Ok(())
+}

@@ -39,6 +39,7 @@ pub enum Action {
     Deliver(usize, usize),
     Issue(usize),
     Complete(usize),
+    Tighten(u32),
     /// Complete an issued read with an I/O error.
     Fail(usize),
     Execute(usize),
@@ -129,6 +130,8 @@ pub(super) struct Host<'a> {
     case: &'a Case,
     actors: BTreeMap<usize, Actor>,
     reads: BTreeMap<usize, Read>,
+    held: Option<ReadCompletion>,
+    tightened: bool,
     engine: Engine,
     ctx: ExecutionCtx,
     output: Vec<Output>,
@@ -166,6 +169,8 @@ impl<'a> Host<'a> {
             case,
             actors: BTreeMap::new(),
             reads: BTreeMap::new(),
+            held: None,
+            tightened: false,
             tasks: BTreeMap::new(),
             next_ticket: 0,
             engine,
@@ -248,8 +253,12 @@ impl<'a> Host<'a> {
 
     /// Advance, then move to the next split once this one has drained. A
     /// failed split ends the pass. A reused case then runs every split again.
-    pub fn apply(&mut self, action: Action) -> Check<Observed> {
-        let observed = self.step(action)?;
+    pub fn apply(&mut self, action: Action, published: &mut Vec<Output>) -> Check<Observed> {
+        // Capture the transition before end() moves these rows into a split.
+        let prior = self.output.len();
+        let observed = self.step(action);
+        published.extend_from_slice(&self.output[prior..]);
+        let observed = observed?;
         if self.quiescent() && self.current.is_some() {
             if self.failure.reported.is_some() {
                 self.engine.pending.clear();
@@ -273,7 +282,19 @@ impl<'a> Host<'a> {
         Ok(observed)
     }
 
+    pub fn take_probes(&self) -> Vec<super::evidence::Probe> {
+        self.engine.evidence.drain()
+    }
+
     pub fn enabled(&self) -> Vec<Action> {
+        // Change the generation with a physical read suspended, before
+        // any completion can publish rows under the previous predicate.
+        if !self.tightened
+            && !self.reads.is_empty()
+            && let Some(floor) = self.case.schedule.tighten
+        {
+            return vec![Action::Tighten(floor)];
+        }
         let mut events = Vec::new();
         if self.replacing {
             events.push(Action::Join(self.case.workers));

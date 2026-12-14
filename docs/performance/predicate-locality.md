@@ -127,7 +127,8 @@ until experiments include more groups, different codecs and competing scans.
 Use Ohm 1.100.0-16 and the trusted build setup in the repository instructions.
 The package overrides match the original experiment. Other dependencies use
 the CI profile. Run the same fixture on each revision. Copy the delayed
-test module and its declaration to both earlier revisions. On develop only,
+test module and its declaration to both earlier revisions. Set
+`DEFAULT_OBJECT_STORE_RTT_NS` to `30_000_000` in older checkouts. On develop only,
 omit the new module's Compute arm because that driver already runs inline.
 Use the built binary to keep build time out of trials.
 
@@ -149,6 +150,5 @@ cargo +ohm test --profile ci --locked --all-features -p scandal-vortex --lib \
 ```
 
 Run order was develop/restack/optimized, optimized/restack/develop,
-restack/optimized/develop, optimized/develop/restack. The original fixture
-also prints a historical serial model. Only the zero-delay rows from that
-fixture enter the CPU table. The concurrent harness supplies the 30 ms data.
+restack/optimized/develop, optimized/develop/restack. Only the in-memory rows from the
+ordered fixture enter the CPU table. The concurrent harness supplies the 30 ms data.

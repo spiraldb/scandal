@@ -1,6 +1,6 @@
 //! Head-to-head native-reader & `scandal-vortex` benchmark (`parquet-rs` vs `vortex-v1` vs `scandal-vortex`)
 //! across `lineitem_sf01`, `clickbench_1m`, `statpopgen_5k`, and `wide_1k` on local NVMe (`1..16` threads)
-//! and `ThrottledObjectStore` (`s3_50ms`: 50ms TTFB, 100 MB/s).
+//! and `ThrottledObjectStore` (`s3_30ms`: 30ms TTFB, 100 MiB/s).
 
 use std::fs::File;
 #[cfg(unix)]
@@ -48,8 +48,6 @@ use vortex_file::{OpenOptionsSessionExt, VortexFile, WriteOptionsSessionExt};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
-const S3_TTFB: Duration = Duration::from_millis(50);
-const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 const NVME_THREADS: [usize; 5] = [1, 2, 4, 8, 16];
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -101,7 +99,7 @@ fn main() -> BenchResult {
     ];
 
     println!(
-        "=== 1. Head-to-Head (`parquet-rs` vs `vortex-v1` vs `scandal-vortex`, NVMe & S3 50ms) ==="
+        "=== 1. Head-to-Head (`parquet-rs` vs `vortex-v1` vs `scandal-vortex`, NVMe & S3 30ms) ==="
     );
     println!(
         "{:<15} | {:<14} | {:<8} | {:>9} | {:>12} | {:>5} | {:>10} | {:>6} | {:>6} | {:>6}",
@@ -132,7 +130,7 @@ fn main() -> BenchResult {
 
         let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
 
-        // 1. parquet-rs (NVMe & S3 50ms)
+        // 1. parquet-rs (NVMe & S3 30ms)
         rt.block_on(bench_parquet(
             name,
             "nvme",
@@ -142,21 +140,17 @@ fn main() -> BenchResult {
             cols,
         ))?;
 
-        let throttled_pq = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(&local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let throttled_pq = Arc::new(ThrottledObjectStore::s3(Arc::clone(&local)));
         rt.block_on(bench_parquet(
             name,
-            "s3_50ms",
+            "s3_30ms",
             Arc::clone(&throttled_pq) as Arc<dyn ObjectStore>,
             Some(&throttled_pq),
             &pq_obj_path,
             cols,
         ))?;
 
-        // 2. vortex-v1 (NVMe & S3 50ms)
+        // 2. vortex-v1 (NVMe & S3 30ms)
         rt.block_on(bench_vortex(
             &session,
             name,
@@ -167,22 +161,18 @@ fn main() -> BenchResult {
             cols,
         ))?;
 
-        let throttled_vx = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(&local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let throttled_vx = Arc::new(ThrottledObjectStore::s3(Arc::clone(&local)));
         rt.block_on(bench_vortex(
             &session,
             name,
-            "s3_50ms",
+            "s3_30ms",
             Arc::clone(&throttled_vx) as Arc<dyn ObjectStore>,
             Some(&throttled_vx),
             &vx_obj_path,
             cols,
         ))?;
 
-        // 2b. vortex-v2 (`VortexFile::scan_file()`, NVMe & S3 50ms)
+        // 2b. vortex-v2 (`VortexFile::scan_file()`, NVMe & S3 30ms)
         rt.block_on(bench_vortex_v2(
             &session,
             name,
@@ -193,22 +183,18 @@ fn main() -> BenchResult {
             cols,
         ))?;
 
-        let throttled_vx2 = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(&local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let throttled_vx2 = Arc::new(ThrottledObjectStore::s3(Arc::clone(&local)));
         rt.block_on(bench_vortex_v2(
             &session,
             name,
-            "s3_50ms",
+            "s3_30ms",
             Arc::clone(&throttled_vx2) as Arc<dyn ObjectStore>,
             Some(&throttled_vx2),
             &vx_obj_path,
             cols,
         ))?;
 
-        // 3. scandal-vortex (NVMe up to 16T & S3 50ms up to 8T)
+        // 3. scandal-vortex (NVMe up to 16T & S3 30ms up to 8T)
         rt.block_on(bench_scandal_vortex(
             &session,
             name,
@@ -223,15 +209,11 @@ fn main() -> BenchResult {
             64,
         ))?;
 
-        let throttled_svx = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(&local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let throttled_svx = Arc::new(ThrottledObjectStore::s3(Arc::clone(&local)));
         rt.block_on(bench_scandal_vortex(
             &session,
             name,
-            "s3_50ms",
+            "s3_30ms",
             Arc::clone(&throttled_svx) as Arc<dyn ObjectStore>,
             Some(&throttled_svx),
             &vx_obj_path,
@@ -1245,7 +1227,7 @@ fn run_filtered_and_agg_suite(
     session: &VortexSession,
 ) -> BenchResult {
     println!(
-        "\n=== 4. Filtered & 0-I/O Aggregate Head-to-Head (`vortex-v1` vs `vortex-v2` vs `scandal-vortex`, NVMe & S3 50ms) ==="
+        "\n=== 4. Filtered & 0-I/O Aggregate Head-to-Head (`vortex-v1` vs `vortex-v2` vs `scandal-vortex`, NVMe & S3 30ms) ==="
     );
     println!(
         "{:<15} | {:<14} | {:<8} | {:>9} | {:>12} | {:>5} | {:>10} | {:>6} | {:>6} | {:>6}",
@@ -1299,16 +1281,10 @@ fn run_filtered_and_agg_suite(
 
     for (qkind, label, abs_vx, vx_obj, vx_size, proj_cols, expected_rows) in cases {
         for is_cloud in [false, true] {
-            let store_name = if is_cloud { "s3_50ms" } else { "nvme" };
+            let store_name = if is_cloud { "s3_30ms" } else { "nvme" };
 
             // 1. vortex-v1
-            let t_v1 = is_cloud.then(|| {
-                Arc::new(ThrottledObjectStore::new(
-                    Arc::clone(&local),
-                    S3_TTFB,
-                    S3_BW_BYTES_PER_SEC,
-                ))
-            });
+            let t_v1 = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(&local))));
             let store_v1: Arc<dyn ObjectStore> = match &t_v1 {
                 Some(t) => Arc::clone(t) as Arc<dyn ObjectStore>,
                 None => Arc::clone(&local),
@@ -1327,13 +1303,7 @@ fn run_filtered_and_agg_suite(
             ))?;
 
             // 2. vortex-v2
-            let t_v2 = is_cloud.then(|| {
-                Arc::new(ThrottledObjectStore::new(
-                    Arc::clone(&local),
-                    S3_TTFB,
-                    S3_BW_BYTES_PER_SEC,
-                ))
-            });
+            let t_v2 = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(&local))));
             let store_v2: Arc<dyn ObjectStore> = match &t_v2 {
                 Some(t) => Arc::clone(t) as Arc<dyn ObjectStore>,
                 None => Arc::clone(&local),
@@ -1352,13 +1322,7 @@ fn run_filtered_and_agg_suite(
             ))?;
 
             // 3. scandal-vortex
-            let t_sv = is_cloud.then(|| {
-                Arc::new(ThrottledObjectStore::new(
-                    Arc::clone(&local),
-                    S3_TTFB,
-                    S3_BW_BYTES_PER_SEC,
-                ))
-            });
+            let t_sv = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(&local))));
             let store_sv: Arc<dyn ObjectStore> = match &t_sv {
                 Some(t) => Arc::clone(t) as Arc<dyn ObjectStore>,
                 None => Arc::clone(&local),

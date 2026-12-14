@@ -19,7 +19,7 @@ use crate::plan::{ColMask, FieldId, FieldMask, LeafNode, Plan, ReadBuffers, RowS
 use crate::scan::compute::{DecodeCache, DecodeInputCollector, PendingAsyncLeaf, PlanPath};
 use crate::sync::Waiter;
 
-use self::deferred::Deferred;
+use self::deferred::{Deferred, Stage};
 use super::ProbeCache;
 use super::reads::Reads;
 use super::search::Search;
@@ -63,22 +63,23 @@ impl<F: FnMut(&dyn LeafNode, &RowSet, &PlanPath)> DecodeInputCollector for Input
     }
 }
 
-impl ProbeSelection {
-    fn collect(
+impl DecodeCache {
+    fn probe_inputs(
         &self,
-        scratch: &DecodeCache,
+        plan: &Plan,
+        rows: &RowSet,
+        masks: &[FieldMask],
         leaf: impl FnMut(&dyn LeafNode, &RowSet, &PlanPath),
     ) -> VortexResult<Dependencies> {
         let mut inputs = Inputs {
             leaf,
             dependencies: Dependencies::default(),
         };
-        let decode_cache = self.decode.as_ref().map_or(scratch, |s| &s.decode_cache);
-        decode_cache.collect_inputs(
+        self.collect_inputs(
             None,
-            &self.plan,
-            &self.rows,
-            &self.masks,
+            plan,
+            rows,
+            masks,
             &PlanPath::root(),
             None,
             &mut inputs,
@@ -101,23 +102,22 @@ pub(super) struct ProjectionBatch {
 impl ProjectionBatch {
     pub(super) fn reuse(&mut self, keys: ReadBuffers) {
         self.reads.reuse(&keys);
-        if let Some(staged) = &mut self.staged {
+        if let Some(deferred) = &mut self.staged {
             // Retain only known dependencies. A delayed list lookup must
             // not pin the complete key wave, including every miss.
-            staged.reads.reuse(&keys);
+            deferred.stage.reads.reuse(&keys);
         }
     }
 
     pub(super) fn bind(
         &mut self,
         plan: &Arc<Plan>,
-        rows: &RowSet,
+        rows: RowSet,
         cols: &ColMask,
-        scope: &IoScope,
     ) -> VortexResult<ProjectionId> {
         let mut selection = ProbeSelection {
             plan: Arc::clone(plan),
-            rows: rows.clone(),
+            rows,
             masks: {
                 let masks = cols.to_field_masks(plan.dtype());
                 if masks.is_empty() && !plan.dtype().is_struct() {
@@ -129,21 +129,24 @@ impl ProjectionBatch {
             decode: None,
         };
         let index = self.selections.len();
-        let deps = selection.collect(&self.scratch, |leaf, rows, path| {
-            let reads = if path.in_list() {
-                &mut self.staged.get_or_insert_with(Box::default).reads
-            } else {
-                &mut self.reads
-            };
-            reads.collect(leaf, rows, path.in_dictionary());
-        })?;
+        let deps = self.scratch.probe_inputs(
+            plan,
+            &selection.rows,
+            &selection.masks,
+            |leaf, rows, path| {
+                let reads = if path.in_list() {
+                    &mut self.staged.get_or_insert_with(Box::default).stage.reads
+                } else {
+                    &mut self.reads
+                };
+                reads.collect(leaf, rows, path.in_dictionary());
+            },
+        )?;
         if deps.lists || !deps.async_leaves.is_empty() {
-            self.staged.get_or_insert_with(Box::default).schedule(
-                index,
-                &mut selection,
-                deps,
-                scope,
-            );
+            self.staged
+                .get_or_insert_with(Box::default)
+                .stage
+                .plan(index, &mut selection, deps);
         }
         self.selections.push(selection);
         Ok(ProjectionId(index))
@@ -157,27 +160,29 @@ impl ProjectionBatch {
         submitted: &mut usize,
     ) -> VortexResult<ProjectionPoll> {
         let ordinary = self.reads.poll(cache, scope, session, submitted)?;
-        if let Some(staged) = &mut self.staged {
-            let epoch = staged.waiter();
-            staged.poll_async_leaves(&mut self.selections, submitted)?;
-            if staged.reads.can_reuse() {
-                staged.reads.reuse(&self.reads.buffers);
+        if let Some(deferred) = &mut self.staged {
+            let epoch = deferred.waiter();
+            deferred.poll_async_leaves(scope, &mut self.selections, submitted)?;
+            if deferred.stage.reads.can_reuse() {
+                deferred.stage.reads.reuse(&self.reads.buffers);
             }
-            let list = staged.reads.poll(cache, scope, session, submitted)?;
-            if let Some(job) = staged.compute.take() {
+            let list = deferred
+                .stage
+                .reads
+                .poll(cache, scope, session, submitted)?;
+            if let Some(job) = deferred.compute.take() {
                 return Ok(ProjectionPoll::Format(job));
             }
-            if list.is_none() && !staged.dirty.is_empty() {
+            if list.is_none() && !deferred.stage.dirty.is_empty() {
                 // An async leaf or a sibling with declared reads can still have outstanding I/O.
                 // Leave the futures, registrations and pending reads here.
                 return Ok(ProjectionPoll::Lists(ListResolution {
                     selections: mem::take(&mut self.selections),
-                    dirty: mem::take(&mut staged.dirty),
-                    buffers: mem::take(&mut staged.reads.buffers),
+                    stage: mem::take(&mut deferred.stage),
                 }));
             }
-            if list.is_some() || ordinary.is_some() || !staged.is_idle() {
-                staged.bridge(ordinary.as_ref(), list.as_ref());
+            if list.is_some() || ordinary.is_some() || !deferred.is_idle() {
+                deferred.bridge(ordinary.as_ref(), list.as_ref());
                 return Ok(ProjectionPoll::Blocked(epoch));
             }
             debug_assert!(
@@ -186,8 +191,8 @@ impl ProjectionBatch {
                     .filter_map(|s| s.decode.as_ref())
                     .all(|s| !s.lists && s.active.is_empty())
             );
-            self.reads.buffers =
-                mem::take(&mut self.reads.buffers).merged(mem::take(&mut staged.reads.buffers));
+            self.reads.buffers = mem::take(&mut self.reads.buffers)
+                .merged(mem::take(&mut deferred.stage.reads.buffers));
             self.staged = None;
         } else if let Some(waiter) = ordinary {
             return Ok(ProjectionPoll::Blocked(waiter));
@@ -195,26 +200,13 @@ impl ProjectionBatch {
         Ok(ProjectionPoll::Ready)
     }
 
-    pub(super) fn resume_lists(
-        &mut self,
-        lists: ListResolution,
-        scope: &IoScope,
-    ) -> VortexResult<()> {
-        let staged = self
+    pub(super) fn resume_lists(&mut self, lists: ListResolution) -> VortexResult<()> {
+        let deferred = self
             .staged
             .as_mut()
             .ok_or_else(|| vortex_err!("missing staged probe reads"))?;
         self.selections = lists.selections;
-        staged.reads.buffers = lists.buffers;
-        for index in lists.dirty {
-            let sel = &mut self.selections[index];
-            let deps = sel.collect(&self.scratch, |leaf, rows, path| {
-                if path.in_list() {
-                    staged.reads.collect(leaf, rows, path.in_dictionary());
-                }
-            })?;
-            staged.schedule(index, sel, deps, scope);
-        }
+        deferred.stage = lists.stage;
         Ok(())
     }
 
@@ -237,8 +229,7 @@ pub(super) enum ProjectionPoll {
 
 pub(super) struct ListResolution {
     selections: Vec<ProbeSelection>,
-    dirty: FxHashSet<usize>,
-    buffers: ReadBuffers,
+    stage: Stage,
 }
 
 impl ListResolution {
@@ -247,7 +238,7 @@ impl ListResolution {
         slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
-        for &index in &self.dirty {
+        for index in mem::take(&mut self.stage.dirty) {
             let sel = &mut self.selections[index];
             let decode = sel
                 .decode
@@ -259,12 +250,23 @@ impl ListResolution {
                 &sel.plan,
                 &sel.rows,
                 &sel.masks,
-                &self.buffers,
+                &self.stage.reads.buffers,
                 slots,
                 ctx,
             )? {
                 vortex_bail!("probe list metadata unavailable after all inputs completed");
             }
+            let deps = decode.decode_cache.probe_inputs(
+                &sel.plan,
+                &sel.rows,
+                &sel.masks,
+                |leaf, rows, path| {
+                    if path.in_list() {
+                        self.stage.reads.collect(leaf, rows, path.in_dictionary());
+                    }
+                },
+            )?;
+            self.stage.plan(index, sel, deps);
         }
         Ok(self)
     }
@@ -279,8 +281,12 @@ pub(super) struct ReadyProjection {
 }
 
 impl ReadyProjection {
-    pub(super) fn plan(&self, id: ProjectionId) -> &Plan {
+    pub(super) fn plan(&self, id: ProjectionId) -> &Arc<Plan> {
         &self.selections[id.0].plan
+    }
+
+    pub(super) fn rows(&self, id: ProjectionId) -> &RowSet {
+        &self.selections[id.0].rows
     }
 
     /// Resolve against the same masks used to collect reads. A primary
@@ -340,10 +346,10 @@ impl ReadyProjection {
 
     /// A whole-leaf binary search may narrow decode only when the new selection
     /// can use the same physical buffers. Point lookups can use a different index.
-    pub(super) fn narrow(&mut self, id: ProjectionId, rows: &RowSet) -> VortexResult<bool> {
+    pub(super) fn narrow(&mut self, id: ProjectionId, rows: &RowSet) -> VortexResult<()> {
         let sel = &mut self.selections[id.0];
         if sel.decode.is_some() {
-            return Ok(false);
+            return Ok(());
         }
         let mut requests = Vec::<IoRequest>::new();
         self.scratch.collect_inputs(
@@ -359,10 +365,10 @@ impl ReadyProjection {
             .iter()
             .all(|r| self.buffers.get_request(r).is_some())
         {
-            return Ok(false);
+            return Ok(());
         }
         sel.rows = rows.clone();
-        Ok(true)
+        Ok(())
     }
 }
 

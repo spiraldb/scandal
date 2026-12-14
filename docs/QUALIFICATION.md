@@ -1,8 +1,8 @@
 # Earlier scan qualification
 
-For the current measurements see [Scandal and Vortex v1](V1.md). This report preserves an earlier run with different data sizes, worker settings and simulated storage. To reproduce its commands and read its historical taxi CSVs, use the harness and scripts from [a95b38c](https://github.com/spiraldb/scandal/tree/a95b38c).
+For the current measurements see [Scandal and Vortex v1](V1.md). This report preserves an earlier run with different data sizes and worker settings. To reproduce its commands and read its historical taxi CSVs, use the harness and scripts from [a95b38c](https://github.com/spiraldb/scandal/tree/a95b38c).
 
-**Keep broad rollout on hold.** Scandal reduced elapsed time on several workloads, especially when requests were expensive. It still lost individual queries, and the gains depended on both the host and file format. This is a local development experiment. The results do not establish the release targets or production readiness.
+**Keep broad rollout on hold.** Scandal reduced elapsed time on several workloads. It still lost individual queries, and the gains depended on both the host and file format. This is a local development experiment. The results do not establish the release targets or production readiness.
 
 ## SQL results
 
@@ -13,14 +13,11 @@ Each cell is Scandal elapsed time divided by native time, using the geometric me
 | DataFusion local | TPC-H SF1, 22 queries | 0.942 | 1.006 |
 | DataFusion local | ClickBench, 100K synthetic rows, 9 queries | 0.465 | 0.752 |
 | DuckDB local | TPC-H SF1, 22 queries | 0.981 | 0.867 |
-| DataFusion simulated 50 ms | TPC-H SF1, 22 queries | 0.402 | 0.791 |
-| DataFusion simulated 50 ms | ClickBench, 100K synthetic rows, 9 queries | 0.220 | 0.202 |
 
 The faster ClickBench queries have a large effect on the combined DataFusion local result of 0.767 on Parquet and 0.924 on Vortex. On TPC-H alone, Scandal Vortex lost 13 of 22 queries. DataFusion Q13 went from 10.25 ms to 16.38 ms on Vortex. On Parquet, Q2 went from 10.31 ms to 13.54 ms and Q18 from 29.25 ms to 38.13 ms. DuckDB Parquet Q1 went from 30.81 ms to 32.72 ms. Q21 took 72.02 ms against 40.16 ms native, repeating a loss of 73.04 ms against 39.97 ms on the previous run. These are useful cases to profile.
 
 - [DataFusion local, 31 queries](qualification/all-sql.md) and [558 timings](qualification/all-sql.txt) cover the first execution and two subsequent executions per variant.
-- [DataFusion simulated storage, 31 queries](qualification/all-sim.md) and [558 timings](qualification/all-sim.txt) use the same settings.
-- [Four-query comparison](qualification/sql.md) and [192 timings](qualification/sql.txt) use three warm executions per variant on each backend. Q6 took 1,590.7 ms on native Parquet and 446.1 ms with Scandal on simulated storage. The four-query Parquet ratio of 0.440 on this backend cannot stand in for the full suite.
+- [Four local queries](qualification/sql.md) and [96 timings](qualification/sql.txt) cover the first execution and three warm executions per variant.
 - [DuckDB local, 22 queries](qualification/duckdb.txt) includes the warm medians and all 396 timings. The final two columns show speedup, the reciprocal of the ratios above. The [first corrected run](qualification/duckdb-first-fixed.txt) gave ratios of 0.968 and 0.882 before adding schema validation on rebind.
 
 ### Why checking row counts was insufficient
@@ -92,33 +89,22 @@ cargo +ohm test --profile ci --locked -p scandal-datafusion --features iceberg,p
   skewed_footer_first_row_trials -- --ignored --nocapture
 ```
 
-## Ordered merge input accounting
+## Local ordered merge and time to the first materialized batch
 
-The local file backing simulated storage can return a file descriptor with a range response. Vortex retained that descriptor and read subsequent ranges directly, bypassing simulated latency and byte accounting. In the eight-run decode-all benchmark, the simulator counted only 524,280 bytes across 16 requests for a 44,028,632-byte input. Returning a stream for every simulated GET brought the count to 44,448,224 bytes across 24 requests, including overlapping reads. The DataFusion TPC-H harness already applied this conversion separately. These observations do not establish that its historical Q6 timings were affected.
+The workload merges eight runs with 335,872 rows in their overlapping region. The driver counts passthrough rows without copying them into a destination file. These measurements exclude the cost of moving passthrough data, encoding output and writing a compacted file.
 
-One run of `cargo +ohm bench --profile ci --locked -p scandal-bench --bench drivers_bench -- --only merge --iters 1` on simulated 50 ms storage produced the following counts after the correction.
+The table shows the local results of `cargo +ohm bench --profile ci --locked -p scandal-bench --bench drivers_bench -- --only merge --iters 3` with the default page cap and with `--merge-window-rows 8192`. Each run discards one warmup. Times are medians in milliseconds on the unoptimized CI profile. The first batch includes setup, key reads, winner selection and conversion to Arrow. Passthrough references can arrive earlier. Peak rows count visible keys held in resident pages, including consumed prefixes whose backing arrays are still live. They do not measure bytes or process memory.
 
-| Policy | Output rows | Decode-all requests | Decode-all bytes | Scandal requests | Scandal bytes |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Keep all | 1,048,576 | 24 | 44,448,224 | 48 | 15,013,656 |
-| Last write wins | 761,856 | 24 | 44,448,224 | 27 | 3,090,736 |
+| Policy | Page cap per run | Peak key rows | Output batches | Local first / total ms |
+| --- | ---: | ---: | ---: | ---: |
+| Keep all | 65,536 | 335,872 | 1 | 237 / 237 |
+| Keep all | 8,192 | 65,536 | 34 | 58 / 394 |
+| Last write wins | 65,536 | 335,872 | 1 | 46 / 46 |
+| Last write wins | 8,192 | 65,536 | 10 | 13 / 63 |
+| Combine | 65,536 | 335,872 | 1 | 209 / 209 |
+| Combine | 8,192 | 65,536 | 10 | 49 / 316 |
 
-Scandal returned 87 of 128 zones as passthrough references in each case. The driver counts those rows without copying them into a destination file. This measures input work only. It excludes the cost of moving passthrough data, encoding output and writing a compacted file. The unoptimized run checks row counts and request accounting. Use the writer round-trip tests for value comparisons.
-
-### Ordered page size and time to the first materialized batch
-
-The eight-run workload above has 335,872 rows in its overlapping region. I ran the same command with `--iters 3`, then repeated it with `--merge-window-rows 8192`. Each run discards one warmup. Times are medians in milliseconds on the unoptimized CI profile. The first batch includes setup, key reads, winner selection and conversion to Arrow. Passthrough references can arrive earlier. Peak rows count visible keys held in resident pages, including consumed prefixes whose backing arrays are still live. They do not measure bytes or process memory.
-
-| Policy | Page cap per run | Peak key rows | Output batches | Local first / total ms | Simulated 50 ms first / total ms | Simulated GETs | Simulated bytes |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Keep all | 65,536 | 335,872 | 1 | 237 / 237 | 480 / 480 | 48 | 15,013,656 |
-| Keep all | 8,192 | 65,536 | 34 | 58 / 394 | 277 / 4,070 | 253 | 23,729,704 |
-| Last write wins | 65,536 | 335,872 | 1 | 46 / 46 | 284 / 284 | 27 | 3,090,736 |
-| Last write wins | 8,192 | 65,536 | 10 | 13 / 63 | 224 / 1,016 | 75 | 3,143,972 |
-| Combine | 65,536 | 335,872 | 1 | 209 / 209 | 458 / 458 | 48 | 15,013,656 |
-| Combine | 8,192 | 65,536 | 10 | 49 / 316 | 262 / 1,503 | 187 | 15,337,176 |
-
-All six cases preserved 87 passthrough zones and the expected row counts. The smaller pages delivered a first batch earlier at the cost of more dependent reads. Keep-all must preserve source order across equal keys. A page ending in a tie can force a cut before later sources contribute. Reads shared across consecutive pages can hit retained buffers, but a source that sits out a wave can pay for the same bytes again. The default of 65,536 rows per participating source keeps the previous request counts on this workload. Real object storage, writer throughput and larger overlapping runs need separate measurements.
+All six local cases returned 87 of 128 zones as passthrough references. Keep-all returned 1,048,576 rows. Last write wins and combine each returned 761,856. The benchmark checks row counts. The writer round-trip tests compare values. In every case the smaller pages reduced peak key rows and delivered the first batch earlier, but increased total elapsed time.
 
 ## Correctness and rollout criteria
 
@@ -151,7 +137,7 @@ The fixture is the public November 2023 NYC taxi dataset in `us-east-1`. Local c
 
 The DataFusion benchmark creates a registered session per query and reader. Each iteration replans SQL. Times run from submission to physical plan creation, first nonempty output and stream exhaustion. They exclude registration and result comparison. The harness checks each measured result against native Parquet outside the timer using the existing column comparator. The first iteration uses a fresh session, with possible warm OS pages. The following iterations reuse the session. Variants run in fixed order. The Vortex provider uses its pinned default V1. The taxi comparison separately covers V2.
 
-The `s3_50ms` backend uses local data, 50 ms request latency and a 100 MiB/s token bucket reset before each iteration. Registration is unthrottled. Metadata-only HEAD requests pay latency with zero payload. Older summaries predate this fix. The original request traces would be needed to attribute an old timing difference to this bug. This run uses 122,880-row Parquet groups and enables DataFusion filter pushdown.
+This run uses 122,880-row Parquet groups and enables DataFusion filter pushdown.
 
 DuckDB runs its existing SF1 harness with one warmup and three measured iterations per reader. Its table reports median milliseconds and **native divided by Scandal** in the last two columns. That direction is the inverse of the other reports. The untimed warmup compares every cell in order with native DuckDB, using tolerance for floating-point values. Timed repetitions check cardinality. The ratios use the unrounded samples.
 
@@ -195,14 +181,11 @@ For the SQL runs, set `DF_BENCH` to the executable Cargo built for `datafusion_t
 
 ```sh
 "$DF_BENCH" --sf 1 --cb-rows 100000 --query Q1,Q6,CB-Q1,CB-Q20 \
-  --store all --iters 3 --partitions 8 --df-pushdown-filters true --first-batch > results/sql.txt
+  --store nvme --iters 3 --partitions 8 --df-pushdown-filters true --first-batch > results/sql.txt
 python3 crates/scandal-bench/latency_report.py --rounds 3 results/sql.txt
 SCANDAL_RAW_SAMPLES=1 crates/scandal-duckdb/target/samply/examples/duckdb_tpch_clickbench \
   --data-dir target/bench-data --suite tpch --threads 8 --iters 3
 "$DF_BENCH" --sf 1 --cb-rows 100000 --store nvme --iters 2 --partitions 8 \
   --df-pushdown-filters true --first-batch > results/all-sql.txt
 python3 crates/scandal-bench/latency_report.py --rounds 2 results/all-sql.txt
-"$DF_BENCH" --sf 1 --cb-rows 100000 --store s3 --iters 2 --partitions 8 \
-  --df-pushdown-filters true --first-batch > results/all-sim.txt
-python3 crates/scandal-bench/latency_report.py --rounds 2 results/all-sim.txt
 ```

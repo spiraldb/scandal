@@ -12,9 +12,10 @@ use crate::compile::evidence::CompiledProof;
 use crate::io::IoRequest;
 use crate::kernel::ObjectLatencyProfile;
 use crate::plan::EvidenceCost;
-use crate::plan::{PreparedIndex, SecondaryIndex, ZoneSource};
+use crate::plan::{IoCx, PreparedIndex, SecondaryIndex, ZoneSource};
 use std::sync::Arc;
 use vortex_array::expr::BoundExpression;
+use vortex_error::VortexResult;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EvidenceCostInputs {
@@ -28,8 +29,8 @@ pub(super) struct EvidenceCostInputs {
     pub complete_input: bool,
 }
 
-/// A pending probe needs an I/O-capable slot. In-memory probes run inline
-/// unless the source itself yields.
+/// Evidence admission distinguishes resident operations from probes that
+/// can suspend on storage. Both can request compute from the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvidenceAction {
     Skip(EvidenceSkip),
@@ -142,20 +143,20 @@ impl EvidencePlan {
 
     /// Called only before an unissued operation. A probe already in flight
     /// retains its session and completes normally.
-    pub(super) fn reprice(
+    pub(super) async fn reprice(
         &mut self,
-        scheduler: &crate::io::IoScheduler,
-        source: Option<&dyn ZoneSource>,
-        peers: Option<usize>,
+        io: &mut IoCx<'_>,
+        source: Option<&Arc<dyn ZoneSource>>,
+        peers: impl FnOnce() -> Option<usize>,
         evidence_observer: Option<&observe::EvidenceObserver>,
-    ) -> bool {
+    ) -> VortexResult<bool> {
         let (Some(mut cost_inputs), Some(estimated_bytes)) =
             (self.evidence_cost_inputs, self.deferred_bytes())
         else {
-            return true;
+            return Ok(true);
         };
         if cost_inputs.policy != EvidencePolicy::Adaptive {
-            return true;
+            return Ok(true);
         }
         // The preceding operation may have populated a shared zone table
         // or index. Prepared handles own their original price.
@@ -163,12 +164,18 @@ impl EvidencePlan {
         // still yield while an unrelated index remains cold.
         let zones = self.zone_bytes.is_some();
         let cost = if zones {
-            source.and_then(ZoneSource::zone_stat_cost)
+            let source = source.cloned();
+            io.compute(move |_| Ok(source.as_deref().and_then(ZoneSource::zone_stat_cost)))
+                .await?
         } else if let Some(IndexProbe::Direct(source, predicate)) = &self.index {
-            source.index_cost(predicate)
+            let source = Arc::clone(source);
+            let predicate = predicate.clone();
+            io.compute(move |_| Ok(source.index_cost(&predicate)))
+                .await?
         } else {
             Some(EvidenceCost::RequiresIo { estimated_bytes })
         };
+        let scheduler = io.scheduler();
         if let Some(request) = cost_inputs.overlap
             && scheduler.read_commitment_hint(request)
         {
@@ -177,8 +184,8 @@ impl EvidencePlan {
                 .saturating_sub(request.target.read.len() as u64);
             cost_inputs.overlap = None;
         }
-        cost_inputs.price_race(scheduler, peers);
-        cost_inputs.independent_work = scheduler.has_live_io();
+        cost_inputs.price_race(scheduler, peers());
+        cost_inputs.independent_work = scheduler.has_io_overlap();
         let action = EvidenceAction::choose(cost, || cost_inputs);
         if let Some(evidence_observer) = evidence_observer {
             evidence_observer.emit(observe::EvidenceEvent::Repriced {
@@ -209,7 +216,7 @@ impl EvidencePlan {
                 self.index = None;
             }
         }
-        self.index.is_some() || self.falsify.is_some() || self.satisfy.is_some()
+        Ok(self.index.is_some() || self.falsify.is_some() || self.satisfy.is_some())
     }
 }
 
@@ -299,7 +306,7 @@ impl EvidenceAction {
         // A remote probe costs another TTFB on the critical path unless
         // useful work can hide it or a bounded filter read can race it.
         // For an isolated request, require a fifth of the measured BDP
-        // (1 MiB at the default 50 ms / 100 MiB/s backend profile).
+        // (0.6 MiB at the default 30 ms / 100 MiB/s backend profile).
         if cost_inputs.profile.is_high_latency()
             && !cost_inputs.independent_work
             && cost_inputs.race(estimated_bytes).is_none()

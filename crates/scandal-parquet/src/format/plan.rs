@@ -69,13 +69,14 @@ impl ParquetFile {
             GroupPlanning::Ready(file) => Ok(file),
             GroupPlanning::ReadPages(pending) => {
                 let (plan, pages) = *pending;
-                let indexed = pages
-                    .read(object, &self.metadata, &self.schema_map, &plan.groups, io)
-                    .await?;
+                let metadata = pages.read(object, &self.metadata, &plan.groups, io).await?;
                 let file = self.clone();
                 let snapshot = request.clone();
-                io.compute(move |_| file.lower_groups(plan, &snapshot, indexed))
-                    .await
+                io.compute(move |_| {
+                    let indexed = pages.indexed(&file.schema_map, metadata)?;
+                    file.lower_groups(plan, &snapshot, indexed)
+                })
+                .await
             }
         }
     }

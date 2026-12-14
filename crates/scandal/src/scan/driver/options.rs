@@ -34,6 +34,9 @@ pub struct ScanOptions {
     pub late_mat_gate: LateMatCostGate,
     /// Scheduling policy for optional secondary indexes.
     pub evidence_policy: EvidencePolicy,
+    /// Allow a static filter to evaluate dictionary codes on its unresolved
+    /// rows when no other consumer needs this field. Disabled by default.
+    pub partial_dictionary_evaluation: bool,
     /// Optional shared sans-IO KV cache (`None` default, zero overhead when disabled).
     pub kv_cache: Option<Arc<ScanKvCache>>,
     /// Soft target for pending expansions per worker, including cache lookups (default one).
@@ -55,6 +58,7 @@ impl PartialEq for ScanOptions {
             && self.expected_workers == other.expected_workers
             && self.row_idx_offset == other.row_idx_offset
             && self.evidence_policy == other.evidence_policy
+            && self.partial_dictionary_evaluation == other.partial_dictionary_evaluation
             && self.late_mat_gate == other.late_mat_gate
             && match (&self.kv_cache, &other.kv_cache) {
                 (None, None) => true,
@@ -92,10 +96,19 @@ impl ScanOptions {
             row_idx_offset: 0,
             late_mat_gate: LateMatCostGate::new(),
             evidence_policy: EvidencePolicy::Adaptive,
+            partial_dictionary_evaluation: false,
             kv_cache: None,
             target_pending_expansions_per_worker: 1,
             max_expansion_permits_per_scan: usize::MAX,
         }
+    }
+
+    /// Opt in to dictionary evaluation across partially proven rows.
+    /// Disabling this preserves ordinary dictionary pushdown for dense inputs.
+    #[must_use]
+    pub const fn with_partial_dictionary_evaluation(mut self, enabled: bool) -> Self {
+        self.partial_dictionary_evaluation = enabled;
+        self
     }
 
     /// Overrides the emitted batch [`Chunking`] contract.

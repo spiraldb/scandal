@@ -1,4 +1,4 @@
-//! Cloud S3 (`50 ms` TTFB, `100 MiB/s`) KV-Cache benchmark over real Vortex and Parquet files.
+//! Cloud S3 (`30 ms` TTFB, `100 MiB/s`) KV-Cache benchmark over real Vortex and Parquet files.
 //!
 //! Workloads:
 //! 1. Tier-2 Split Result Cache (`SELECT col_a WHERE tag < 2000`):
@@ -54,8 +54,6 @@ use vortex_file::{WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
-const S3_TTFB: Duration = Duration::from_millis(50);
-const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 const NUM_ROWS: usize = 100_000;
 const RG_ROWS: usize = 25_000;
 
@@ -664,11 +662,7 @@ async fn main() -> BenchResult {
     write_parquet_file(&pq_path, &batch)?;
 
     let local = Arc::new(LocalFileSystem::new_with_prefix(tmp.path())?);
-    let store = Arc::new(ThrottledObjectStore::new(
-        local,
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let store = Arc::new(ThrottledObjectStore::s3(local));
 
     let vx_dtype = DType::struct_(
         [

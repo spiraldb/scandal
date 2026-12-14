@@ -848,6 +848,28 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
             }
         }
 
+        // The count used for open-time attribution must exclude the gap
+        // between the two surviving runs, even on a decoded cache hit.
+        let disjoint = vortex_expr::or(
+            lt(col("k"), lit(8_192_i32)),
+            gt_eq(col("k"), lit(16_384_i32)),
+        )
+        .bind(&root_dt)?;
+        let request = ScanRequest::project_columns(&root_dt, Some(disjoint), ColMask::all())?;
+        let pruned = VortexZonePruner::prune_for_scan(
+            vxf.footer(),
+            request.for_expansion(&session).open_conjuncts(),
+            &preloaded,
+            Some(&tables),
+            obj_id,
+            &session,
+            &mut node_io,
+        )
+        .now_or_never()
+        .expect("decoded zone tables require no I/O")?;
+        assert_eq!(pruned.windows, vec![0..8_192, 16_384..24_576]);
+        assert_eq!(pruned.rows, 16_384);
+
         // Two separate proofs on k reject complementary zones. Stop before
         // requesting v, even though the footer cannot reject either bound.
         let reject = and(

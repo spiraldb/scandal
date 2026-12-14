@@ -205,8 +205,16 @@ impl ScanWorker {
                         zones: sources.zones,
                         generations,
                     };
+                    if let Some(progress) = progress {
+                        return self.finish_subtree_evidence(
+                            subtree,
+                            discovery_guard,
+                            evidence,
+                            progress,
+                        );
+                    }
                     let Some(next) =
-                        self.apply_subtree_evidence(subtree, discovery_guard, &evidence, progress)?
+                        self.apply_subtree_evidence(subtree, discovery_guard, &evidence, None)?
                     else {
                         return Ok(());
                     };

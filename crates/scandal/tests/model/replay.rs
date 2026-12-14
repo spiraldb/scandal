@@ -15,6 +15,10 @@ use super::{Budget, Case, Check, Finding, Kind, MAX_EVENTS, Node, Predicate};
 pub struct Event {
     pub action: Action,
     pub observed: Option<Observed>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<super::evidence::Probe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published: Vec<super::Output>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,7 +53,11 @@ fn entity(action: Action) -> (u8, usize) {
         Action::Poll(id) | Action::Register(id, _) | Action::Deliver(id, _) => (0, id),
         Action::Complete(read) | Action::Fail(read) => (1, read),
         Action::Execute(ticket) | Action::Return(ticket) => (2, ticket),
-        Action::Issue(_) | Action::Retire(_) | Action::Join(_) | Action::Cancel => (3, 0),
+        Action::Tighten(_)
+        | Action::Issue(_)
+        | Action::Retire(_)
+        | Action::Join(_)
+        | Action::Cancel => (3, 0),
     }
 }
 
@@ -188,8 +196,15 @@ fn drive(c: &Case, policy: Policy<'_>, trace: &mut Vec<Event>, budget: usize) ->
         trace.push(Event {
             action,
             observed: None,
+            probes: vec![],
+            published: vec![],
         });
-        let observed = host.apply(action)?;
+        let observed = host.apply(action, &mut trace[step].published);
+        trace[step].probes = host.take_probes();
+        for probe in &trace[step].probes {
+            probe.verify(c)?;
+        }
+        let observed = observed?;
         if observed == Observed::Yield {
             driver.demote(action);
         }

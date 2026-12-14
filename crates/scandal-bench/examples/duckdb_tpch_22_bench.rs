@@ -1,13 +1,13 @@
 //! Wave 20B — Full 22/22 TPC-H (`SF=1.0`, `8.66M` rows across all 8 tables) DataFusion 56 SQL
 //! Benchmark & Exact Parity Suite Directly Over Pure-Rust `.duckdb` (`tpch_sf1.duckdb`).
 //!
-//! Compares on identical `SF=1.0` TPC-H data across **Local NVMe (`pread`)** and **Cloud S3 (`s3_50ms`)**:
+//! Compares on identical `SF=1.0` TPC-H data across **Local NVMe (`pread`)** and **Cloud S3 (`s3_30ms`)**:
 //! 1. `df-parquet`: DataFusion 56 native `ParquetExec` (page index + pruning + filter pushdown).
 //! 2. `scandal-df-pq`: `scandal-datafusion` over Parquet.
 //! 3. `scandal-df-vx`: `scandal-datafusion` over Vortex.
 //! 4. `df-scandal-duckdb`: `scandal-datafusion` (`--features duckdb`, zero C/C++ `libduckdb` linked!)
 //!    over `tpch_sf1.duckdb` via `ScandalTableProvider::try_from_duckdb_path` (NVMe) and
-//!    `ScandalTableProvider::try_from_duckdb_object_store` (`s3_50ms`).
+//!    `ScandalTableProvider::try_from_duckdb_object_store` (`s3_30ms`).
 
 #![allow(
     clippy::unwrap_used,
@@ -40,12 +40,12 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use futures::stream::{BoxStream, FuturesUnordered, StreamExt};
+use futures::stream::{BoxStream, StreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use parking_lot::RwLock;
 use scandal_bench::tpch_gen::{SqlDatasetGen, TableFiles, tpch_queries};
@@ -57,23 +57,19 @@ use vortex::VortexSessionDefault;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
-const S3_TTFB: Duration = Duration::from_millis(50);
-const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
-const S3_BDP_BYTES: u64 = 5 * 1024 * 1024;
-
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum StorageBackend {
     Nvme,
-    S350ms,
+    S3,
 }
 
 impl StorageBackend {
     const fn label(self) -> &'static str {
         match self {
             Self::Nvme => "NVMe",
-            Self::S350ms => "s3_50ms",
+            Self::S3 => "s3_30ms",
         }
     }
 }
@@ -141,8 +137,9 @@ impl CliArgs {
                 "--store" if i + 1 < raw.len() => {
                     store_filter = match raw[i + 1].as_str() {
                         "nvme" => Some(StorageBackend::Nvme),
-                        "s3" | "s3_50ms" => Some(StorageBackend::S350ms),
-                        _ => None,
+                        "s3" | "s3_30ms" => Some(StorageBackend::S3),
+                        "all" => None,
+                        other => return Err(format!("unknown storage model {other}").into()),
                     };
                     i += 2;
                 }
@@ -310,32 +307,8 @@ impl BenchS3Store {
         *self.active.write() = fast;
     }
 
-    async fn reset_steady_state(&self, sample_path: &ObjPath, sample_size: u64) -> BenchResult {
-        let fresh = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(&self.backing),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
-        let drain_bytes = S3_BW_BYTES_PER_SEC.saturating_sub(S3_BDP_BYTES);
-        let chunk = sample_size.clamp(1, S3_BDP_BYTES);
-        let full_chunks = drain_bytes / chunk;
-        let rem = drain_bytes % chunk;
-
-        let mut futs = FuturesUnordered::new();
-        for len in (0..full_chunks)
-            .map(|_| chunk)
-            .chain((rem > 0).then_some(rem))
-        {
-            let th_c = Arc::clone(&fresh);
-            let p_c = sample_path.clone();
-            futs.push(async move { th_c.get_range(&p_c, 0..len).await });
-        }
-        while let Some(res) = futs.next().await {
-            let _ = res?;
-        }
-        fresh.reset_metrics();
-        *self.active.write() = fresh;
-        Ok(())
+    fn reset_steady_state(&self) {
+        *self.active.write() = Arc::new(ThrottledObjectStore::s3(Arc::clone(&self.backing)));
     }
 }
 
@@ -426,7 +399,6 @@ struct EngineContext {
     kind: EngineKind,
     ctx: SessionContext,
     throttled_s3: Option<Arc<BenchS3Store>>,
-    s3_prime_target: Option<(ObjPath, u64)>,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -515,13 +487,13 @@ fn main() -> BenchResult {
 
     let backends = match args.store_filter {
         Some(b) => vec![b],
-        None => vec![StorageBackend::Nvme, StorageBackend::S350ms],
+        None => vec![StorageBackend::Nvme, StorageBackend::S3],
     };
 
     for backend in backends {
         let iters = match backend {
             StorageBackend::Nvme => args.nvme_iters,
-            StorageBackend::S350ms => args.s3_iters,
+            StorageBackend::S3 => args.s3_iters,
         };
         rt.block_on(run_tpch_22(
             backend,
@@ -724,7 +696,7 @@ async fn build_context(
     }
     let ctx = SessionContext::new_with_state(state_builder.build());
 
-    let throttled_s3 = if backend == StorageBackend::S350ms {
+    let throttled_s3 = if backend == StorageBackend::S3 {
         let prefix_fs: Arc<dyn ObjectStore> =
             Arc::new(LocalFileSystem::new_with_prefix(abs_cache_dir)?);
         let bench_s3 = Arc::new(BenchS3Store::new_unthrottled_for_setup(prefix_fs));
@@ -742,25 +714,7 @@ async fn build_context(
     let duck_len = std::fs::metadata(&abs_duck)?.len();
     let duck_obj_path = rel_object_path(&abs_duck, abs_cache_dir)?;
 
-    let mut s3_prime_target: Option<(ObjPath, u64)> = None;
-    if backend == StorageBackend::S350ms && kind == EngineKind::ScandalDuckDb {
-        s3_prime_target = Some((duck_obj_path.clone(), duck_len));
-    }
-
     for t in tables {
-        if backend == StorageBackend::S350ms && kind != EngineKind::ScandalDuckDb {
-            let (sample_path, ext) = if kind == EngineKind::ScandalVortex {
-                (&t.vortex_path, "vortex")
-            } else {
-                (&t.parquet_path, "parquet")
-            };
-            for (fp, flen) in collect_data_files(sample_path, ext)? {
-                if s3_prime_target.as_ref().is_none_or(|(_, cur)| flen > *cur) {
-                    s3_prime_target = Some((rel_object_path(&fp, abs_cache_dir)?, flen));
-                }
-            }
-        }
-
         match kind {
             EngineKind::DfParquet => {
                 let url_str = table_url_string(&t.parquet_path, abs_cache_dir, backend)?;
@@ -793,7 +747,7 @@ async fn build_context(
                             .collect::<Result<_, _>>()?;
                         ScandalTableProvider::try_from_local_paths(fmt, abs_files, sc_cfg).await?
                     }
-                    StorageBackend::S350ms => {
+                    StorageBackend::S3 => {
                         let s3 = throttled_s3.as_ref().ok_or("missing s3")?;
                         let entries: Vec<ScandalObjectEntry> = shards
                             .into_iter()
@@ -822,7 +776,7 @@ async fn build_context(
                         ScandalTableProvider::try_from_duckdb_path(&abs_duck, t.name, sc_cfg)
                             .await?
                     }
-                    StorageBackend::S350ms => {
+                    StorageBackend::S3 => {
                         let s3 = throttled_s3.as_ref().ok_or("missing s3")?;
                         ScandalTableProvider::try_from_duckdb_object_store(
                             Arc::clone(s3) as Arc<dyn ObjectStore>,
@@ -842,7 +796,6 @@ async fn build_context(
         kind,
         ctx,
         throttled_s3,
-        s3_prime_target,
     })
 }
 
@@ -879,7 +832,7 @@ fn table_url_string(
             }
             Ok(s)
         }
-        StorageBackend::S350ms => {
+        StorageBackend::S3 => {
             let obj_path = rel_object_path(&abs_file, abs_cache_dir)?;
             if is_dir {
                 Ok(format!("s3://bench/{}/", obj_path.as_ref()))
@@ -915,10 +868,8 @@ async fn execute_query(
     let mut last_dy = 0_u64;
 
     for _ in 0..iters {
-        if let (Some(s3), Some((prime_p, prime_len))) =
-            (eng.throttled_s3.as_ref(), eng.s3_prime_target.as_ref())
-        {
-            s3.reset_steady_state(prime_p, *prime_len).await?;
+        if let Some(s3) = &eng.throttled_s3 {
+            s3.reset_steady_state();
         }
         let t0 = Instant::now();
         let df = eng.ctx.sql(sql).await?;

@@ -4,7 +4,7 @@
 //! standard TPC-H runs on `6,000,004`-row `lineitem` (`SF=1.0`) and `200,000`-row `nested_events`,
 //! comparing `df-parquet`, default `ScandalTableProvider` (no custom rules), and
 //! `ScandalTableProvider + register_scandal_rules` across both **Local NVMe (`pread`)** and
-//! **Simulated Cloud S3 (`s3_50ms`: `50 ms` TTFB, `100 MiB/s`, fair `object_store::coalesce_ranges`)**:
+//! **Simulated Cloud S3 (`s3_30ms`: `30 ms` TTFB, `100 MiB/s`, fair `object_store::coalesce_ranges`)**:
 //!
 //! 1. `Q1_AggPush` (`AggregatePushdownRule` -> `ScandalAggExec`):
 //!    `SELECT COUNT(*), MIN(l_orderkey), MAX(l_orderkey), ROUND(SUM(l_quantity), 2) FROM lineitem WHERE l_orderkey >= 1000000`
@@ -25,7 +25,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use arrow_array::{
     Int32Array, Int64Array, RecordBatch, StringArray, StructArray as ArrowStructArray,
@@ -68,8 +68,6 @@ use vortex_file::{WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
-const S3_TTFB: Duration = Duration::from_millis(50);
-const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 const NESTED_ROWS: usize = 200_000;
 const NESTED_CHUNK_ROWS: usize = 25_000;
 
@@ -78,7 +76,7 @@ type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum StorageTier {
     Nvme,
-    S350ms,
+    S3,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -177,7 +175,7 @@ const QUERIES: [BenchQuery; 5] = [
     },
 ];
 
-/// Toggleable S3 simulation store: unthrottled during metadata registration, throttled (`50ms` TTFB,
+/// Toggleable S3 simulation store: unthrottled during metadata registration, throttled (`30ms` TTFB,
 /// `100 MiB/s`, inheriting `object_store`'s fair `coalesce_ranges` `get_ranges`) during timed runs.
 #[derive(Debug)]
 struct BenchS3Store {
@@ -188,7 +186,7 @@ struct BenchS3Store {
 
 impl BenchS3Store {
     fn new(raw: Arc<dyn ObjectStore>) -> Self {
-        let throttled = ThrottledObjectStore::new(Arc::clone(&raw), S3_TTFB, S3_BW_BYTES_PER_SEC);
+        let throttled = ThrottledObjectStore::s3(Arc::clone(&raw));
         Self {
             raw,
             throttled,
@@ -519,7 +517,7 @@ async fn build_engine_ctx(
     }
     let ctx = SessionContext::new_with_state(state_builder.build());
 
-    let s3_store = if tier == StorageTier::S350ms {
+    let s3_store = if tier == StorageTier::S3 {
         let prefix_fs: Arc<dyn ObjectStore> =
             Arc::new(LocalFileSystem::new_with_prefix(abs_cache_dir)?);
         let store = Arc::new(BenchS3Store::new(prefix_fs));
@@ -542,7 +540,7 @@ async fn build_engine_ctx(
             ] {
                 let url_str = match tier {
                     StorageTier::Nvme => format!("file://{}", pq_path.display()),
-                    StorageTier::S350ms => {
+                    StorageTier::S3 => {
                         let rel = rel_obj_path(pq_path, abs_cache_dir)?;
                         format!("s3://bench/{rel}")
                     }
@@ -593,8 +591,8 @@ async fn build_engine_ctx(
                     ctx.register_table("lineitem", Arc::new(li_prov))?;
                     ctx.register_table("nested_events", Arc::new(ne_prov))?;
                 }
-                StorageTier::S350ms => {
-                    let s3 = s3_store.as_ref().ok_or("missing BenchS3Store for S350ms")?;
+                StorageTier::S3 => {
+                    let s3 = s3_store.as_ref().ok_or("missing BenchS3Store for S3")?;
                     let store_arc: Arc<dyn ObjectStore> = Arc::clone(s3) as Arc<dyn ObjectStore>;
                     let li_len = std::fs::metadata(li_path)?.len();
                     let ne_len = std::fs::metadata(ne_path)?.len();
@@ -809,20 +807,20 @@ fn main() -> BenchResult {
 
     let tiers: &[StorageTier] = match only_tier.as_deref() {
         Some("nvme") => &[StorageTier::Nvme],
-        Some("s3") => &[StorageTier::S350ms],
-        _ => &[StorageTier::Nvme, StorageTier::S350ms],
+        Some("s3") => &[StorageTier::S3],
+        _ => &[StorageTier::Nvme, StorageTier::S3],
     };
 
     rt.block_on(async {
         for &tier in tiers {
             let iters = match tier {
                 StorageTier::Nvme => nvme_iters,
-                StorageTier::S350ms => s3_iters,
+                StorageTier::S3 => s3_iters,
             };
             let tier_name = match tier {
                 StorageTier::Nvme => "Local NVMe (`pread`, 8 partitions)",
-                StorageTier::S350ms => {
-                    "Simulated Cloud S3 (`s3_50ms`: 50ms TTFB, 100 MiB/s, fair `coalesce_ranges`)"
+                StorageTier::S3 => {
+                    "Simulated Cloud S3 (`s3_30ms`: 30ms TTFB, 100 MiB/s, fair `coalesce_ranges`)"
                 }
             };
             println!("\n### {tier_name} (`iters={iters}`)\n");

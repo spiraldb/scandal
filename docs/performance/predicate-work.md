@@ -10,9 +10,8 @@ in every case. The Parquet change can stand on its own.
 
 The control is develop at `39deda78`. The engine build adds shared predicate
 progress and acquisition planning (#166 and #168). The tip also changes the
-Parquet window choice (#169). All three ran the same fixture. The only change
-to the engine and tip after measurement was a unit test for predicates sharing
-a field.
+Parquet window choice (#169). All three ran the same fixture with the same
+30 ms object-store setting and an in-memory control.
 
 Each pair below compares control with tip using the in-memory profile.
 The engine column would repeat the control for every physical metric.
@@ -50,16 +49,16 @@ descriptive and may reflect host noise.
 
 | In-memory case | CPU control / engine / tip | Wall control / engine / tip | First batch control / engine / tip |
 | --- | ---: | ---: | ---: |
-| Aligned | 125.49 / 126.49 / 125.99 | 125.69 / 126.73 / 126.17 | 4.92 / 5.14 / 4.94 |
-| Misaligned | 197.98 / 202.48 / 127.48 | 198.13 / 202.23 / 127.33 | 4.73 / 4.92 / 4.79 |
-| Wide | 267.96 / 265.97 / 266.47 | 268.22 / 266.03 / 266.93 | 5.35 / 5.74 / 5.27 |
+| Aligned | 125.97 / 127.96 / 125.47 | 125.91 / 127.98 / 125.59 | 4.95 / 5.15 / 5.15 |
+| Misaligned | 199.93 / 202.97 / 126.95 | 200.26 / 202.96 / 126.50 | 4.76 / 4.86 / 4.87 |
+| Wide | 266.94 / 268.42 / 262.91 | 267.37 / 268.14 / 262.88 | 5.28 / 5.56 / 5.42 |
 
-For misaligned pages, completion improved while local first-batch time
-stayed near 5 ms. The object-store profile changed scheduling. First batch
-took 148.09 / 150.11 / 95.39 ms and completion took 186.46 / 189.43 /
-121.15 ms with in-memory delivery. Charging 50 ms per nonempty drain
-(18 / 18 / 12) gives **1,086 / 1,089 / 721 ms** for serial rounds.
-This model omits bandwidth, overlap, queueing and real network delays.
+With the 30 ms object-store profile, the misaligned scan delivered its first
+batch in 148.81 / 150.22 / 93.79 ms and finished in 187.33 / 189.43 /
+119.08 ms with memory-backed delivery. Charging 30 ms per nonempty drain
+(18 / 18 / 12) gives **727.33 / 729.43 / 479.08 ms** for serial rounds.
+The estimate excludes bandwidth, overlap and queueing. See the
+[concurrent trials](predicate-locality.md) for overlapping 30 ms waits.
 
 The host accountant peaked at 4 MiB in every run and returned to zero on
 drop. Maximum sampled segment bytes for the misaligned object-store case
@@ -91,20 +90,27 @@ Neither measure captures total process memory.
 
 ## Reproduction
 
-Use [the ignored integration test](../../crates/scandal-parquet/tests/predicate_work.rs)
-at each revision, copying only that test into older checkouts. The run used
-Ohm 1.100.0-16, the CI profile and two package overrides. From a trusted
+The three measured revisions were `39deda78`, `afc0db12` and `d9c07b5b`.
+In a disposable checkout at each revision, install the same pre-handoff
+test and set the simulated object-store preset before compiling.
+
+```sh
+git show 3b4a498a:crates/scandal-parquet/tests/predicate_work.rs > crates/scandal-parquet/tests/predicate_work.rs
+sed -i '/pub const DEFAULT_OBJECT_STORE_RTT_NS:/s/= [0-9_]*;/= 30_000_000;/' crates/scandal/src/kernel/late_mat.rs
+```
+
+The run used Ohm 1.100.0-16, the CI profile and two package overrides. From a trusted
 development shell configured as in the repository instructions, run
 
 ```sh
 cargo +ohm --config 'profile.ci.package.scandal.opt-level=3' \
   --config 'profile.ci.package.scandal-parquet.opt-level=3' \
   test --profile ci --locked -p scandal-parquet --test predicate_work \
-  -- --ignored --nocapture
+  -- --ignored --exact predicate_work --nocapture
 ```
 
 For the recorded trials, build each binary with `--no-run` and run it with
-`--ignored --nocapture` pinned to the same CPU (27 here). Rotate builds
+`--ignored --exact predicate_work --nocapture` pinned to the same CPU (27 here). Rotate builds
 through all six permutations. Each invocation emits 18 `work,` rows.
 The CSV labels those rows by trial and build. Thread CPU comes from
 `/proc/thread-self/schedstat` where available.
@@ -118,10 +124,7 @@ with 512 for dictionary-encoded Zstd b. The usual filter is
 `'m'`. Shared also projects a. The fixture checks page starts, ordered
 output values, reservation release and absence of reads of the unused column.
 
-To reproduce the decoder trace separately, apply
-[`predicate-pages.patch`](predicate-pages.patch) with `git apply` in a
-disposable checkout containing the test. Run only that test and keep the
-`decode,` rows. The patch records successful fast decodes by file offset,
-counts dictionary pages separately and fails on fallback reads. Its
-synchronized event log invalidates timing measurements. Production builds
-contain no trace hooks.
+The [historical decoder patch](https://github.com/spiraldb/scandal/blob/b26840a9/docs/performance/predicate-pages.patch)
+reproduces the old trace in disposable checkouts of those revisions. For
+current builds, use the [scoped page trace](evidence/baseline.md) with
+`--features page-trace`. Keep diagnostic runs separate from timing runs.

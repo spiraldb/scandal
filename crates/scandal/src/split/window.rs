@@ -105,10 +105,11 @@ impl DeleteSource for ResolvedDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
-        let out = surviving.intersect(&self.deleted);
-        Box::pin(async move { Ok(out) })
+        let rows = self.deleted.clone();
+        let surviving = surviving.clone();
+        Box::pin(io.compute(move |_| Ok(surviving.intersect(&rows))))
     }
 }
 
@@ -138,10 +139,11 @@ impl DeleteSource for ResolvedKeepDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
-        let out = surviving.difference(&self.keep);
-        Box::pin(async move { Ok(out) })
+        let rows = self.keep.clone();
+        let surviving = surviving.clone();
+        Box::pin(io.compute(move |_| Ok(surviving.difference(&rows))))
     }
 }
 
@@ -172,15 +174,7 @@ impl DeleteSource for WindowedDeleteSource {
         surviving: &'a RowSet,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
-        let span = RowSpan::new(self.window.clone());
-        let shifted = span.selection_to_parent(surviving);
-        if shifted.is_empty() {
-            return Box::pin(async { Ok(RowSet::empty()) });
-        }
-        Box::pin(async move {
-            let del_in_parent = self.deletes.fetch_deleted(&shifted, io).await?;
-            Ok(span.selection_to_local(&del_in_parent))
-        })
+        RowSpan::new(self.window.clone()).fetch_deleted(self.deletes.as_ref(), surviving, io)
     }
 }
 

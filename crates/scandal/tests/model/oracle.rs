@@ -135,7 +135,11 @@ pub fn live(node: &Node, base: usize, out: &mut Vec<usize>) {
 pub fn matching(c: &Case) -> Vec<usize> {
     let mut positions = Vec::new();
     live(&c.plan, 0, &mut positions);
+    let floor = c.schedule.tighten.unwrap_or_default() as usize;
     positions.retain(|&i| {
+        if i < floor {
+            return false;
+        }
         let cell = |column: usize| c.columns[column].values[i].clone();
         c.aggregate.as_ref().is_some_and(|a| !a.filtered)
             || evaluate(c.float_order, &c.predicate, &cell) == Some(true)
@@ -192,7 +196,7 @@ pub fn same_rows(c: &Case, mut allowed: Vec<Output>, actual: &[Output], stop: St
             actual.len()
         )));
     }
-    if c.control == Control::WrongPayload {
+    if stop == Stop::Finished && c.control == Control::WrongPayload {
         if actual.is_empty() || c.direction == Direction::Unordered {
             return Err(Finding::new(
                 Kind::Harness,

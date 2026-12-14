@@ -62,34 +62,38 @@ impl ParquetFile {
             Some(footer) => (Arc::clone(footer), None),
             None => loader.load_footer_with_tail(io).await?,
         };
-        // Field-table consumers resolve a physical schema before they
-        // select columns. Null placeholders would change that schema when
-        // the table reorders fields or inserts missing columns.
-        let schema = if request.requires_field_sources() {
-            ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?
-        } else {
-            let mut extra = Self::indexed_hint_cols(request);
-            extra.extend_from_slice(&request.requirements().finest_zones);
-            extra.extend_from_slice(&request.hints().dict_cols);
-            ParquetSchemaMap::for_scan(
-                &metadata,
-                &request.physical_columns(),
-                request.open_conjuncts(),
-                &extra,
-                &session,
-            )?
-        };
         let file_len = loader.file_len();
-        Ok(Self::from_schema(
-            object,
-            schema,
-            file_len,
-            session,
-            PageIndexes::Leaves {
-                resident: Vec::new(),
-                tail: tail.and_then(|tail| Self::before_footer(tail, file_len)),
-            },
-        ))
+        let request = request.clone();
+        io.compute(move |_| {
+            // Field-table consumers resolve a physical schema before they
+            // select columns. Null placeholders would change that schema when
+            // the table reorders fields or inserts missing columns.
+            let schema = if request.requires_field_sources() {
+                ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?
+            } else {
+                let mut extra = Self::indexed_hint_cols(&request);
+                extra.extend_from_slice(&request.requirements().finest_zones);
+                extra.extend_from_slice(&request.hints().dict_cols);
+                ParquetSchemaMap::for_scan(
+                    &metadata,
+                    &request.physical_columns(),
+                    request.open_conjuncts(),
+                    &extra,
+                    &session,
+                )?
+            };
+            Ok(Self::from_schema(
+                object,
+                schema,
+                file_len,
+                session,
+                PageIndexes::Leaves {
+                    resident: Vec::new(),
+                    tail: tail.and_then(|tail| Self::before_footer(tail, file_len)),
+                },
+            ))
+        })
+        .await
     }
 
     /// Reads the footer of the file `object`, registering it on `io`'s scheduler: one read when
@@ -117,43 +121,57 @@ impl ParquetFile {
         let (metadata, tail) = loader.load_footer_with_tail(io).await?;
         let file_len = loader.file_len();
         let tail = tail.and_then(|tail| Self::before_footer(tail, file_len));
-        let footer = Self::new(
-            spec,
-            metadata,
-            file_len,
-            session,
-            PageIndexes::Leaves {
-                resident: Vec::new(),
-                tail: tail.clone(),
-            },
-        )?;
-        let mut leaves: Vec<usize> = cols
-            .iter()
-            .filter_map(|&col| footer.single_leaf(col))
-            .collect();
-        leaves.sort_unstable();
-        leaves.dedup();
-        if leaves.is_empty() || footer.metadata.num_row_groups() == 0 {
+        let cols = cols.to_vec();
+        let footer_tail = tail.clone();
+        let (mut footer, indexes) = io
+            .compute(move |_| {
+                let footer = Self::new(
+                    spec,
+                    metadata,
+                    file_len,
+                    session,
+                    PageIndexes::Leaves {
+                        resident: Vec::new(),
+                        tail: footer_tail,
+                    },
+                )?;
+                let mut leaves: Vec<usize> = cols
+                    .iter()
+                    .filter_map(|&col| footer.single_leaf(col))
+                    .collect();
+                leaves.sort_unstable();
+                leaves.dedup();
+                if leaves.is_empty() || footer.metadata.num_row_groups() == 0 {
+                    return Ok((footer, None));
+                }
+                let row_groups: Vec<usize> = (0..footer.metadata.num_row_groups()).collect();
+                let leaves: Arc<[usize]> = leaves.into();
+                let indexes = ChunkIndexes {
+                    row_groups,
+                    column_index_leaves: Arc::clone(&leaves),
+                    offset_index_leaves: Arc::clone(&leaves),
+                };
+                Ok((footer, Some((indexes, leaves))))
+            })
+            .await?;
+        let Some((indexes, leaves)) = indexes else {
             return Ok(footer);
-        }
-        let row_groups: Vec<usize> = (0..footer.metadata.num_row_groups()).collect();
-        let metadata = ChunkIndexes {
-            row_groups: &row_groups,
-            column_index_leaves: &leaves,
-            offset_index_leaves: &leaves,
-        }
-        .read(object, &footer.metadata, tail.as_ref(), io)
-        .await?;
-        Self::new(
-            footer.object,
-            metadata,
-            file_len,
-            footer.session,
-            PageIndexes::Leaves {
-                resident: leaves,
+        };
+        let metadata = indexes
+            .read(object, &footer.metadata, tail.as_ref(), io)
+            .await?;
+        io.compute(move |_| {
+            if !Arc::ptr_eq(&metadata, &footer.metadata) {
+                footer.schema_map.refresh_metadata(&metadata)?;
+                footer.metadata = metadata;
+            }
+            footer.page_indexes = PageIndexes::Leaves {
+                resident: leaves.to_vec(),
                 tail,
-            },
-        )
+            };
+            Ok(footer)
+        })
+        .await
     }
 
     /// Reads the footer and every row group's page indexes of the file `object`, so zone answers
@@ -169,21 +187,10 @@ impl ParquetFile {
         let (mut metadata, tail) = loader.load_footer_with_tail(io).await?;
         if metadata.num_row_groups() > 0 {
             // Every index is wanted, so the region's covering range is exactly what to read.
-            let row_groups: Vec<usize> = (0..metadata.num_row_groups()).collect();
-            let leaves: Vec<usize> =
-                (0..metadata.file_metadata().schema_descr().num_columns()).collect();
-            metadata = loader
-                .load_page_indexes_with_tail(
-                    metadata,
-                    &row_groups,
-                    &leaves,
-                    &leaves,
-                    tail.as_ref(),
-                    io,
-                )
-                .await?;
+            metadata = loader.load_all_page_indexes(metadata, tail, io).await?;
         }
-        Self::new(spec, metadata, loader.file_len(), session, PageIndexes::All)
+        io.compute(move |_| Self::new(spec, metadata, loader.file_len(), session, PageIndexes::All))
+            .await
     }
 
     /// The part of a footer tail read that precedes the footer itself, where page indexes live;
@@ -279,8 +286,8 @@ impl ParquetFile {
             return None;
         }
         Some(PageRefinement {
-            column_index_leaves,
-            offset_index_leaves,
+            column_index_leaves: column_index_leaves.into(),
+            offset_index_leaves: offset_index_leaves.into(),
             offered: conjuncts.iter().map(|c| c.eval.clone()).collect(),
             finest,
             tail: tail.clone(),
@@ -328,8 +335,8 @@ impl ParquetFile {
 #[derive(Debug)]
 pub(crate) struct PageRefinement {
     pub(crate) offered: Arc<[BoundExpression]>,
-    column_index_leaves: Vec<usize>,
-    offset_index_leaves: Vec<usize>,
+    column_index_leaves: Arc<[usize]>,
+    offset_index_leaves: Arc<[usize]>,
     finest: Vec<usize>,
     tail: Option<(Range<u64>, Bytes)>,
 }
@@ -351,17 +358,24 @@ impl PageRefinement {
         &self,
         object: ObjectId,
         metadata: &Arc<ParquetMetaData>,
-        schema: &ParquetSchemaMap,
         row_groups: &[usize],
         io: &mut IoCx<'_>,
-    ) -> VortexResult<PageIndexed> {
-        let metadata = ChunkIndexes {
-            row_groups,
-            column_index_leaves: &self.column_index_leaves,
-            offset_index_leaves: &self.offset_index_leaves,
+    ) -> VortexResult<Arc<ParquetMetaData>> {
+        ChunkIndexes {
+            row_groups: row_groups.to_vec(),
+            column_index_leaves: Arc::clone(&self.column_index_leaves),
+            offset_index_leaves: Arc::clone(&self.offset_index_leaves),
         }
         .read(object, metadata, self.tail.as_ref(), io)
-        .await?;
+        .await
+    }
+
+    /// Refresh Arrow's schema on the same compute turn that consumes the indexes.
+    pub(crate) fn indexed(
+        &self,
+        schema: &ParquetSchemaMap,
+        metadata: Arc<ParquetMetaData>,
+    ) -> VortexResult<PageIndexed> {
         let mut schema_map = schema.clone();
         if !Arc::ptr_eq(&metadata, schema.arrow_metadata().metadata()) {
             schema_map.refresh_metadata(&metadata)?;

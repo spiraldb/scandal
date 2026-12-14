@@ -22,9 +22,7 @@ use crate::io::{IoLimits, IoScheduler, IoScope, IoSession};
 use crate::kernel::SortOrder;
 use crate::morsel::CanonicalSlots;
 use crate::operator::{ComputeResult, SerialCompute};
-use crate::plan::{
-    ColMask, DeleteSource, FieldId, FieldMaskOps, Plan, ReadBuffers, RowSet, ZoneSource,
-};
+use crate::plan::{ColMask, DeleteSource, FieldId, FieldMaskOps, Plan, RowSet, ZoneSource};
 use crate::probe::ProbeCache;
 use crate::probe::projection::{ProjectionBatch, ProjectionId};
 use crate::sync::WaitQueue;
@@ -145,24 +143,36 @@ impl KeySchema {
 #[derive(Debug)]
 pub(super) struct RandomPayloadProjection {
     projection_id: ProjectionId,
-    rows: RowSet,
     mappings: Vec<(u64, u32)>,
 }
 
 #[derive(Debug)]
 pub(super) struct KeyChunkTask {
-    pub(super) file_idx: usize,
-    pub(super) chunk_idx: usize,
+    projection_id: ProjectionId,
     pub(super) candidates: Vec<(u32, CompositeKey)>,
-    pub(super) candidate_rows: RowSet,
 }
 
-#[derive(Debug)]
-pub(super) struct MatchedKeyChunk {
-    pub(super) file_idx: usize,
-    pub(super) chunk_idx: usize,
-    pub(super) unique_local_rows: RowSet,
-    pub(super) req_mappings: Vec<(u64, u32)>,
+#[derive(Debug, Default)]
+struct Payload {
+    chunks: Vec<RandomPayloadProjection>,
+    wave: ProjectionBatch,
+}
+
+impl Payload {
+    fn push(
+        &mut self,
+        plan: &Arc<Plan>,
+        rows: RowSet,
+        mappings: Vec<(u64, u32)>,
+        columns: &ColMask,
+    ) -> VortexResult<()> {
+        let projection_id = self.wave.bind(plan, rows, columns)?;
+        self.chunks.push(RandomPayloadProjection {
+            projection_id,
+            mappings,
+        });
+        Ok(())
+    }
 }
 
 /// Sorting by stable chunk slot groups duplicates without losing their input ordinals.
@@ -206,13 +216,12 @@ enum RandomProbePhase {
     },
     FetchingKeyColumns {
         wave_len: usize,
-        tasks: Vec<(ProjectionId, KeyChunkTask)>,
+        tasks: Vec<KeyChunkTask>,
         wave: ProjectionBatch,
     },
     FetchingPayload {
         wave_len: usize,
-        chunks: Vec<RandomPayloadProjection>,
-        wave: ProjectionBatch,
+        payload: Payload,
     },
 }
 
@@ -221,7 +230,7 @@ enum RandomProbePhase {
 pub struct RandomProbe {
     files: Vec<FileEntry>,
     pub(super) total_rows: u64,
-    pub(super) proj_cols: ColMask,
+    proj_cols: Arc<ColMask>,
     pub(super) key_schema: Option<KeySchema>,
     key_types: Option<Vec<key_match::KeyType>>,
     queued_waves: VecDeque<RandomProbeWave>,
@@ -294,7 +303,7 @@ impl RandomProbe {
         Self {
             files,
             total_rows: global_cursor,
-            proj_cols,
+            proj_cols: Arc::new(proj_cols),
             key_schema,
             key_types: None,
             queued_waves: VecDeque::new(),
@@ -459,7 +468,10 @@ impl RandomProbe {
                         return Ok(RandomProbeProgress::NeedInput);
                     };
                     if wave.is_empty() {
-                        self.phase = self.payload(0, Vec::new(), ReadBuffers::empty())?;
+                        self.phase = RandomProbePhase::FetchingPayload {
+                            wave_len: 0,
+                            payload: Payload::default(),
+                        };
                         continue;
                     }
                     let mut files = mem::take(&mut self.files);
@@ -535,35 +547,29 @@ impl RandomProbe {
                         .clone()
                         .ok_or_else(|| vortex_err!("missing KeySchema"))?;
                     let slots = Arc::clone(&self.canonical_slots);
-                    let mut wave = wave.into_ready();
+                    let wave = wave.into_ready();
+                    let columns = Arc::clone(&self.proj_cols);
                     self.phase = RandomProbePhase::Computing;
                     return Ok(RandomProbeProgress::Compute(self.compute.issue(
                         move |ctx| {
-                            let matches = ks.evaluate_key_tasks(&tasks, &mut wave, &slots, ctx)?;
-                            Ok(RandomOutput::Matches(
-                                wave_len,
-                                matches,
-                                wave.into_buffers(),
-                            ))
+                            let payload =
+                                ks.evaluate_key_tasks(&tasks, wave, &slots, &columns, ctx)?;
+                            Ok(RandomOutput::Matches(wave_len, payload))
                         },
                     )));
                 }
                 RandomProbePhase::FetchingPayload {
                     wave_len,
-                    chunks,
-                    mut wave,
+                    mut payload,
                 } => {
-                    if let Some(progress) = self.poll_wave(&mut wave)? {
-                        self.phase = RandomProbePhase::FetchingPayload {
-                            wave_len,
-                            chunks,
-                            wave,
-                        };
+                    if let Some(progress) = self.poll_wave(&mut payload.wave)? {
+                        self.phase = RandomProbePhase::FetchingPayload { wave_len, payload };
                         return Ok(progress);
                     }
                     let root = self.files.first().map(|file| Arc::clone(&file.root));
                     let cols = self.proj_cols.clone();
                     let slots = Arc::clone(&self.canonical_slots);
+                    let Payload { chunks, wave } = payload;
                     let mut wave = wave.into_ready();
                     self.phase = RandomProbePhase::Computing;
                     return Ok(RandomProbeProgress::Compute(self.compute.issue(
@@ -577,31 +583,5 @@ impl RandomProbe {
                 }
             }
         }
-    }
-
-    fn payload(
-        &self,
-        wave_len: usize,
-        matches: Vec<MatchedKeyChunk>,
-        carried: ReadBuffers,
-    ) -> VortexResult<RandomProbePhase> {
-        let mut wave = ProjectionBatch::default();
-        let mut chunks = Vec::with_capacity(matches.len());
-        for m in matches {
-            let plan = &self.files[m.file_idx].chunks[m.chunk_idx].plan;
-            let rows = m.unique_local_rows;
-            let projection_id = wave.bind(plan, &rows, &self.proj_cols, &self.io_scope)?;
-            chunks.push(RandomPayloadProjection {
-                projection_id,
-                rows,
-                mappings: m.req_mappings,
-            });
-        }
-        wave.reuse(carried);
-        Ok(RandomProbePhase::FetchingPayload {
-            wave_len,
-            chunks,
-            wave,
-        })
     }
 }

@@ -36,7 +36,21 @@ impl Host<'_> {
                 "emitted more than the entire table",
             ));
         }
+        if let Some(floor) = self.case.schedule.tighten {
+            if !self.tightened {
+                return Err(Finding::new(Kind::Harness, "output before tightening"));
+            }
+            if let Some(id) = rows.iter().filter_map(|r| r.ordinal).find(|&id| id < floor) {
+                return Err(Finding::new(
+                    Kind::StaleGeneration,
+                    format!("id {id} below floor {floor}"),
+                ));
+            }
+        }
         self.output.extend(rows);
+        if self.case.split.is_none() {
+            oracle::check(self.case, &self.output, Stop::Failed)?;
+        }
         Ok(Observed::Batch(len))
     }
 
@@ -148,6 +162,12 @@ impl Host<'_> {
     }
 
     pub fn finish(&mut self) -> Check<()> {
+        if self.case.schedule.tighten.is_some() && !self.tightened {
+            return Err(Finding::new(
+                Kind::Harness,
+                "tightening never reached issue",
+            ));
+        }
         self.end()?;
         self.check()
     }

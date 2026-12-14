@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="472" viewBox="0 0 1200 472" role="img" aria-labelledby="t d">
 <title id="t">TopKZoneOrderRule: best-first zone scheduling for ORDER BY … LIMIT K</title>
-<desc id="d">Before: TopKExec pulls every zone from ScanExec in file order, so every zone is fetched and decoded. After: SubtreeRanking visits zones by descending max statistic; the first two zones fill the top-K heap, and a DynamicExpression col &gt;= kth_val feeds back into the scan frontier so every remaining zone whose max is below kth_val is pruned before I/O (95%+ zones skipped, 12.6x faster on NVMe, 6.3x on S3).</desc>
+<desc id="d">Before: TopKExec pulls every zone from ScanExec in file order, so every zone is fetched and decoded. After: SubtreeRanking visits zones by descending max statistic; the first two zones fill the top-K heap, and a DynamicExpression col &gt;= kth_val feeds back into the scan frontier so every remaining zone whose max is below kth_val is pruned before I/O (95%+ zones skipped, 12.6x faster on NVMe).</desc>
 <defs>
 <filter id="sh" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000" flood-opacity="0.07"/></filter>
 <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="#f6f6f2"/><line x1="0" y1="0" x2="0" y2="6" stroke="#d6d6d1" stroke-width="2"/></pattern>
@@ -13,12 +13,10 @@
 <rect x="0.5" y="0.5" width="1199" height="471" rx="18" fill="#fcfcf9" stroke="#e6e6e1"/>
 <text x="32" y="46" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#1d0fed" text-anchor="start" letter-spacing="0.6">ScanDAL · TopKZoneOrderRule · DataFusion</text>
 <text x="32" y="76" font-size="21" font-weight="650"><tspan font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#171716">Best-first zone scheduling for </tspan><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" fill="#1d0fed">ORDER BY … LIMIT K</tspan></text>
-<rect x="1090.8" y="52" width="77.2" height="28" rx="8" fill="#f4f3ff" stroke="#c9c5fb" stroke-width="0.8"/>
-<text x="1102.8" y="70.5" font-size="12.5"><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" fill="#1d0fed">6.3×</tspan><tspan font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#3c3c3a" dx="6">S3</tspan></text>
-<rect x="984.2" y="52" width="98.5" height="28" rx="8" fill="#f4f3ff" stroke="#c9c5fb" stroke-width="0.8"/>
-<text x="996.2" y="70.5" font-size="12.5"><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" fill="#1d0fed">12.6×</tspan><tspan font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#3c3c3a" dx="6">NVMe</tspan></text>
-<rect x="832.0" y="52" width="144.2" height="28" rx="8" fill="#f4f3ff" stroke="#c9c5fb" stroke-width="0.8"/>
-<text x="844.0" y="70.5" font-size="12.5"><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" fill="#1d0fed">95%+</tspan><tspan font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#3c3c3a" dx="6">zones pruned</tspan></text>
+<rect x="1069.5" y="52" width="98.5" height="28" rx="8" fill="#f4f3ff" stroke="#c9c5fb" stroke-width="0.8"/>
+<text x="1081.5" y="70.5" font-size="12.5"><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" fill="#1d0fed">12.6×</tspan><tspan font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#3c3c3a" dx="6">NVMe</tspan></text>
+<rect x="917.3" y="52" width="144.2" height="28" rx="8" fill="#f4f3ff" stroke="#c9c5fb" stroke-width="0.8"/>
+<text x="929.3" y="70.5" font-size="12.5"><tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" fill="#1d0fed">95%+</tspan><tspan font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" fill="#3c3c3a" dx="6">zones pruned</tspan></text>
 <rect x="32" y="104" width="360" height="344" rx="14" fill="#ffffff" stroke="#e3e3de" filter="url(#sh)"/>
 <rect x="56" y="128" width="178.2" height="22" rx="11" fill="#fff1ea"/>
 <text x="145.1" y="143" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#d9480f" text-anchor="middle" letter-spacing="0.8">BEFORE · STANDARD PLAN</text>

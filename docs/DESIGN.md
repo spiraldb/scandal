@@ -199,7 +199,13 @@ All four operators return the same movable `scandal::operator::ComputeWork` insi
 
 If scan work fails, step the issuing worker again. The worker reports the failure unless LIMIT closed input first. In that case, drain the committed output. Propagating the task error immediately can discard this output. Probe and merge task errors are terminal.
 
-A format can stage reads through `IoCx` and then await `io.compute(move |ctx| ...)`. The closure owns its inputs. It cannot borrow the driver, issue reads or block. The suspended format operation retains its I/O session. The issuer delivers the result after accepting completion. This preserves the format’s error and cache policy. Direct format calls and split planning run the closure inline.
+A format stages reads through `IoCx` and submits CPU work by awaiting `io.compute(move |ctx| ...)`. The closure owns its inputs. It cannot borrow the driver, issue reads or block. The suspended format operation retains its I/O session. The issuer delivers the result after accepting completion. This preserves the format’s error and cache policy. Direct format calls and split planning run the closure inline.
+
+Resident describes where evidence lives. A cached proof can be returned immediately. Constructing a statistics column, checking Bloom literals or applying a predicate still goes through compute, even for a single zone. A source that answers from resident facts can supply a cheap shared view with `ZoneSource::resident_snapshot`. The default implementation acquires facts and checks the partition inside one job per batch. Sources with deferred inputs keep their acquisition callbacks and can offer a separate `resident_aggregates` job for partials available without I/O. A one-shot inspection can decline work without enqueueing a job for an abandoned receiver.
+
+Projection jobs traverse the selected fields, resolve available list mappings and describe physical inputs. The issuer registers the resulting reads and async leaves. A scan can register a direct leaf immediately when `LeafNode::has_fixed_inputs` guarantees constant-time declarations for every nonempty selection. Leave this capability disabled for row-dependent page or segment planning. Probes carry the selected rows and dependency descriptions out of their existing compute jobs.
+
+Scan counts a task against its dispatch window until the issuing worker accepts the result. Return completed work promptly, including when the next step is blocked. A driver that parks under a hard memory limit must observe both `IoScheduler::driver_waiter()` and `SegmentBudget::waiter()` before attempting dispatch. Releasing consumer credit can change an admission decision without publishing a new read.
 
 **Scan**
 
@@ -505,7 +511,7 @@ Keep host query engines **completely out of the loop** until `scandal` standalon
   - **Tier 2 (Full Validation, 1–5m)**: Full **TPC-H SF=1/10**, **ClickBench 100M**, full **StatPopGen** & **PolarSignals**, 10K-col wide — only *after* Tier 1 hits target ballpark.
 - **3-Rung Object-Storage Emulation Ladder**:
   1. **Rung 1 (`< 1–10s`, In-Process)**: `SimObjectStore` (virtual-clock GET/byte assertions) + **`ThrottledObjectStore`** (`Arc<dyn ObjectStore>` with configurable TTFB + token-bucket bandwidth) so `scandal` and `parquet-rs` race on the exact same `ObjectStore`.
-  2. **Rung 2 (`5–30s`, `toxiproxy` TCP/HTTP)**: **`toxiproxy`** in front of a local HTTP Range / S3-compatible server (Axum range server or MinIO/Garage) injecting `30–60ms` latency, jitter, bandwidth limits, and `reset_peer`/`timeout` toxics to measure real TCP/HTTP multiplexing and test fault recovery.
+  2. **Rung 2 (`5–30s`, `toxiproxy` TCP/HTTP)**: **`toxiproxy`** in front of a local HTTP Range / S3-compatible server (Axum range server or MinIO/Garage) injecting `30 ms` latency, jitter, bandwidth limits, and `reset_peer`/`timeout` toxics to measure real TCP/HTTP multiplexing and test fault recovery.
   3. **Rung 3 (`1–5m`, Real NVMe / S3 + Host Engines)**: Real cloud buckets, followed by wiring DuckDB / DataFusion / ClickHouse host drivers in Phase 3.
 
 ### 7.4 Profiling, `samply`, Hardware Counters & Cachegrind Playbook
@@ -523,13 +529,13 @@ Keep host query engines **completely out of the loop** until `scandal` standalon
 |---|---|---|---|
 | **S0** | **Kernel Chaos** | **Loom** model-check on `AtomicU64` `Cursor` + `FlightTable` Initiator-Abort + tight `SegmentBudget` (`2 MiB`, 16 workers, `RowOrdered`) | 0 deadlocks, 0 lost `Waiter` wakeups, 0 `Range<u64>` gaps, bit-identical to 1-thread reference. |
 | **S1** | **Dict & Variant** | Nullable/unreferenced `Plan::Dict` pushdown, `LIKE` over FSST/OnPair (`CanonicalSlots`), sparse-take `< D/16`, mixed-shredded `Variant` (`> 32` dicts) | 0 row-by-row `execute_scalar` regressions; 0 `codes` I/O on `all_false` mask; valid Arrow Variant export. |
-| **S2** | **Ultra-Wide** | 1,000 → 10,000 → 100,000 columns (`StructListOfInts` / `PublicBI`), projecting $K=5$ over `ThrottledObjectStore` 50ms S3 | Open + `FieldSource` + `ReadBatch` scales $O(K)$, not $O(N)$; 0 FlatBuffer limits; $O(1)$ wakes. |
+| **S2** | **Ultra-Wide** | 1,000 → 10,000 → 100,000 columns (`StructListOfInts` / `PublicBI`), projecting $K=5$ over `ThrottledObjectStore` 30 ms S3 | Open + `FieldSource` + `ReadBatch` scales $O(K)$, not $O(N)$; 0 FlatBuffer limits; $O(1)$ wakes. |
 | **S3** | **Deep Nullable Structs** | 4 → 16 nesting levels with 1%/50%/99% parent nulls (`GHArchive`/`RealNest`) + Iceberg v3 `initial-default` | Exact null propagation across all depths; 0 non-null defaults inside `NULL` parents. |
 | **S4** | **Large & Nested Lists** | `StatPopGen` (4,151 elems/row), `PolarSignals` (`List<Struct<List>>`), Parquet `List<Struct<50>>` + Unnest-and-Broadcast | `ListReadState` drops offsets permit before `NeedElements`; 50 projections from one Parquet pack reuse imported offsets and validity after decoding. |
 | **S5** | **Maps & Vectors** | `Map<Utf8, List<f64>>` + filtered `FixedSizeList<f32, 1536>` (1%–50% selectivity) | `RowSet::Runs`/`Indices` skips unmatching vectors before decode; exact row alignment. |
 | **S6** | **Iceberg Pos-Deletes & Eq-Reject** | 0.01%–99% positional deletes (pre-loaded `RowSet` vs lazy post-pruning `DeleteSource`) + multi-file v2 pos-deletes + v2 equality delete manifest detection | Pruned data files issue 0 delete I/O; 1 read per v2 pos-delete file; clean rejection of eq deletes. |
 | **S7** | **Mixed Formats & Semantics** | Single query spanning Vortex + Parquet (truncated strings, NaNs, dict fallback, no `OffsetIndex`) | Bit-identical aggregate semantics across DuckDB/DataFusion/ClickHouse/Postgres configs. |
-| **S8** | **S3, `toxiproxy`, `LIMIT` & `SortedProbe`** | `ThrottledObjectStore` & `toxiproxy` (`reset_peer` + 50ms TTFB), `LIMIT 100` (`RowOrdered`), dynamic filters, `SortedProbe` (dup runs, ALP `-0.0`, FoR, FSST) | Minimal `PhysicalRead`s via `CoalesceConfig`; exact `RowOrdered` `LIMIT`; 0 false positives/negatives in `CompressedProbe`. |
+| **S8** | **S3, `toxiproxy`, `LIMIT` & `SortedProbe`** | `ThrottledObjectStore` & `toxiproxy` (`reset_peer` + 30 ms TTFB), `LIMIT 100` (`RowOrdered`), dynamic filters, `SortedProbe` (dup runs, ALP `-0.0`, FoR, FSST) | Minimal `PhysicalRead`s via `CoalesceConfig`; exact `RowOrdered` `LIMIT`; 0 false positives/negatives in `CompressedProbe`. |
 | **S9** | **Slice Pinning & RunEnd Caps** | 655 MiB `RunEnd`/Zstd + 4,000× `ByteBuffer`/`DemandEntryState::Held` slice pinning + mixed `ChunkedArray` export | Account for active and resident allocations once, including oversize progress exceptions; 0 pinned 16 MiB backings; 0 nested `ChunkedArray`s under `Chunking::Aligned`. |
 
 ### 7.6 Phased Implementation Roadmap on `develop`

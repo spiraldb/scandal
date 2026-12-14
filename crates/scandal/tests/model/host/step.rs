@@ -227,10 +227,20 @@ impl Host<'_> {
                 self.next_read += 1;
                 Ok(Observed::Read { offset, bytes })
             }
+            Action::Tighten(floor) => {
+                self.engine.evidence.tighten(floor);
+                self.tightened = true;
+                Ok(Observed::Ok)
+            }
             Action::Complete(id) => {
                 let Read {
                     offset, bytes, ack, ..
                 } = self.reads.remove(&id).expect("enabled read");
+                if self.case.control == Control::HoldCredit {
+                    // Deliberately omit settlement while retaining real credit.
+                    self.held = Some(ack);
+                    return Ok(Observed::Ok);
+                }
                 let data = self.engine.storage.slice(offset..offset + bytes);
                 ack.complete(Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(data),

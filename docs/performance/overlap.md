@@ -77,9 +77,9 @@ matrix](overlap.csv) includes that second prototype and both host models.
 The SQL benchmark now uses 30 ms for simulated S3, 100 MiB/s shared
 bandwidth and a 3 MiB token bucket. Each trial starts with a fresh
 bucket and simulated HEAD operations. The CLI accepts `--store s3` or
-`--store s3_30ms`. Older results labeled `s3_50ms` are historical.
-This changes only the benchmark. The paired builds used an identical
-benchmark source with those constants on both revisions. The runs used
+`--store s3_30ms`.
+In that comparison, only the benchmark specified the simulator settings.
+Both builds used the same benchmark source. The runs used
 the profile, fixture hashes, rule settings, and randomized blocks from
 [the dispatch experiment](dispatch.md).
 

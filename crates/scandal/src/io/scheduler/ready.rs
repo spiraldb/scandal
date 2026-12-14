@@ -218,6 +218,23 @@ impl ReadyStripes {
 }
 
 impl IoScheduler {
+    /// Conservative latency hint for optional probes. Require an issued
+    /// transfer, a waiting consumer and room for another transfer. Exclude
+    /// queued and forming demand, including seeds parked on an object
+    /// slot, because it can coexist with an unrelated orphan transfer.
+    pub(crate) fn has_io_overlap(&self) -> bool {
+        let issued = self.in_flight_reads();
+        if issued == 0 || issued >= self.limits.concurrency {
+            return false;
+        }
+        let Some(schedule) = self.ready_stripes.schedule.try_lock() else {
+            return false;
+        };
+        schedule.seeded == 0
+            && self.forming_reads.0.load(Ordering::Acquire) == 0
+            && self.has_live_io()
+    }
+
     /// A live subscriber can require a retry, even while another driver
     /// prices or performs its read. Queued hints also need a driver, including
     /// those parked on object slots. Orphaned transfers own their own ack.
@@ -230,6 +247,23 @@ impl IoScheduler {
         schedule.seeded != 0
             || self.forming_reads.0.load(Ordering::Acquire) != 0
             || self.has_live_io()
+    }
+
+    /// Whether all scheduler transfers have settled after producers stopped.
+    /// Take a [`Self::driver_waiter`] before checking when waiting for this
+    /// boundary. Consumers and caches can still hold published buffers.
+    ///
+    /// Check driver demand on both sides of the physical counters. Dispatch
+    /// covers a seed with a formation guard until it owns a reservation.
+    /// Completion can retire that reservation while its guard still covers
+    /// publication and notification. A widened read can also retain extra
+    /// transfer bytes independently of the original read slot.
+    #[must_use]
+    pub fn is_transport_idle(&self) -> bool {
+        !self.needs_driver()
+            && self.in_flight_reads() == 0
+            && self.in_flight_bytes() == 0
+            && !self.needs_driver()
     }
 
     /// The seed mask is a schedule of potential work, including stripes

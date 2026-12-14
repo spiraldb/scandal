@@ -1,12 +1,9 @@
 //! Manifest column bounds: zero-I/O file pruning and whole-file aggregates.
 
-use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::format::ZoneAnswers;
-use scandal::plan::{
-    AggRequest, FieldId, FieldMaskOps, IoCx, MetadataRequest, ValueBound, ZoneBounds, ZoneSource,
-};
+use scandal::plan::{AggRequest, FieldId, FieldMaskOps, MetadataRequest, ValueBound, ZoneBounds};
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -15,7 +12,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 
@@ -32,17 +29,18 @@ pub(super) struct ManifestBounds {
 
 impl ManifestBounds {
     /// Whether any of `conjuncts` proves that no row of the file matches.
-    pub(super) fn prunes(&self, conjuncts: &[CompiledConjunct], io: &mut IoCx<'_>) -> bool {
+    pub(super) fn prunes(&self, conjuncts: &[CompiledConjunct], ctx: &mut ExecutionCtx) -> bool {
         if self.columns.is_empty() || self.row_count == 0 {
             return false;
         }
         let bounds = self.zone_bounds();
-        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         conjuncts.iter().any(|c| {
             c.falsify_proof.as_ref().is_some_and(|proof| {
                 matches!(
-                    EvidenceEvaluator::eval_compiled_proof_now(proof, self, &bounds, io, &mut ctx),
-                    Some(Ok(mask)) if !mask.is_empty() && mask.value(0)
+                    EvidenceEvaluator::eval_compiled_proof_in_memory(
+                        proof, &bounds, |input, agg, dtype| self.bind(input, agg, dtype), ctx
+                    ),
+                    Ok(mask) if !mask.is_empty() && mask.value(0)
                 )
             })
         })
@@ -108,9 +106,7 @@ impl ManifestBounds {
     fn column_index(&self, input: &BoundExpression) -> Option<FieldId> {
         FieldMaskOps::physical_field(input, &self.dtype)
     }
-}
 
-impl ZoneSource for ManifestBounds {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             rows_per_zone: self.row_count.max(1),
@@ -118,17 +114,16 @@ impl ZoneSource for ManifestBounds {
         }
     }
 
-    fn bind_zone_stat<'a>(
-        &'a self,
-        input: &'a BoundExpression,
-        agg: &'a AggregateFnRef,
-        stat_dtype: &'a DType,
-        _io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
+    fn bind(
+        &self,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
+    ) -> VortexResult<Option<ArrayRef>> {
         let stats = self
             .column_index(input)
             .and_then(|col| self.columns.get(&col));
-        let result = match stats {
+        match stats {
             Some(stats) => ZoneStats::bind_stat_array(
                 &[Some(stats.clone())],
                 &self.zone_bounds(),
@@ -137,7 +132,6 @@ impl ZoneSource for ManifestBounds {
                 stat_dtype,
             ),
             None => Ok(None),
-        };
-        Box::pin(async move { result })
+        }
     }
 }

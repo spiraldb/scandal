@@ -23,6 +23,9 @@ pub struct Case {
     pub seed: u64,
     pub columns: Vec<Column>,
     pub plan: Node,
+    /// Secondary index provided independently by each physical leaf.
+    #[serde(default)]
+    pub lookup: Lookup,
     pub predicate: Predicate,
     /// How the host compares floats in the predicate (see `oracle::compare`).
     pub float_order: FloatOrder,
@@ -61,6 +64,16 @@ pub struct Case {
     /// predicate; always returns ordinals with the projection.
     #[serde(default)]
     pub operator: Option<Operator>,
+}
+
+/// Answer available for the indexed conjunct.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lookup {
+    #[default]
+    Absent,
+    Decline,
+    Candidates,
+    Exact,
 }
 
 /// The engine's `SortOrder` over one key column. Data the operator needs
@@ -273,6 +286,9 @@ pub struct Schedule {
     pub late_registration: bool,
     #[serde(default)]
     pub offload: bool,
+    /// Exclude stored ordinals below this bound during the first read.
+    #[serde(default)]
+    pub tighten: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,4 +304,6 @@ pub enum Control {
     WrongPayload,
     SuppressWake,
     ExtraByte,
+    StaleGeneration,
+    HoldCredit,
 }

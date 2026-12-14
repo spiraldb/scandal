@@ -1,6 +1,7 @@
 //! Probe only immediately available metadata. Zone math and state updates
 //! consume owned answers after the driver relinquishes its I/O session.
 
+use super::application::AggregateSelection;
 use super::evidence::Resident;
 use super::*;
 use crate::compile::program::PartialMergeStrategy;
@@ -10,7 +11,7 @@ use crate::scan::compute::metadata::{
 };
 use crate::scan::planner::fields::FieldDemand;
 use crate::scan::planner::metadata_aggregates::{
-    AggregateInputs, FieldAggregates, GroupRequest, MeasureRequests, ZoneAggregateCoverage,
+    FieldAggregates, GroupRequest, MeasureRequests, ZoneAggregateCoverage,
 };
 
 impl ScanWorker {
@@ -83,10 +84,15 @@ impl ScanWorker {
         &mut self,
         subtree: &mut PendingSubtree,
         source: &Arc<dyn ZoneSource>,
-        bounds: &ZoneBounds,
-        decision: &PruningResult,
         data_rows: u64,
+        decision: &PruningResult,
+        selection: AggregateSelection,
     ) -> VortexResult<Option<MetadataFacts>> {
+        let AggregateSelection {
+            coverage,
+            inputs,
+            live_rows,
+        } = selection;
         let program = self.planner.request.program();
         let data = &subtree.plan;
         let selected = subtree.selection.is_some();
@@ -98,13 +104,6 @@ impl ScanWorker {
         if (group.is_none() && !program.is_scalar_aggregate()) || !data.proves_all_rows_visible() {
             return Ok(None);
         }
-        let Some(coverage) =
-            ZoneAggregateCoverage::selected(bounds, data_rows, &decision.candidate_rows)
-        else {
-            return Ok(None);
-        };
-        let coverage =
-            coverage.require_proofs(self.planner.residuals(&subtree.satisfaction_by_slot));
         if let Some(group) = group {
             // Root binding has already verified that grouped states can be reordered.
             if coverage.has_eligible_zones()
@@ -119,6 +118,7 @@ impl ScanWorker {
             }
             return Ok(None);
         }
+        let bounds = coverage.bounds().clone();
         let live_count = decision.live_zones.count() as u64;
         let report = !subtree.subtree_context.reported_aggregate_zones;
         let requests = program.aggregates();
@@ -127,7 +127,7 @@ impl ScanWorker {
             demand.outstanding(slot)
                 && self
                     .partial_window()
-                    .is_none_or(|window| window.permits(slot, Some(decision.candidate_rows.len())))
+                    .is_none_or(|window| window.permits(slot, Some(live_rows)))
                 && program.has_stable_aggregate_input(slot)
                 && (self.planner.request.can_reorder_slot(slot)
                     || (demand.needs_whole(slot) && !(selected || decision.restricted)))
@@ -152,7 +152,7 @@ impl ScanWorker {
                 columns,
             )?;
             return Ok(Some(MetadataFacts::Measures {
-                inputs: AggregateInputs::new(requests.len(), demand, &decision.candidate_rows),
+                inputs,
                 fields: vec![facts],
                 report: report.then(|| (bounds.clone(), live_count)),
                 dynamic: self.planner.has_any_dynamic_conjunct(),

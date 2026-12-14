@@ -1,6 +1,7 @@
 //! Incremental planning state. Its inputs are the request, metadata and dynamic
 //! generations. No frontier, worker, scheduler or pending operation is needed.
 
+use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use vortex_array::ExecutionCtx;
@@ -10,8 +11,8 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_expr::bound::lit as bound_lit;
 use vortex_session::VortexSession;
 
-use crate::compile::EvidenceEvaluator;
 use crate::compile::program::ResidualConjuncts;
+use crate::compile::{EvidenceEvaluator, ScanProgram};
 use crate::format::{ExpansionRequest, OpenSnapshot, SubtreeRequest};
 use crate::plan::{
     ConjunctSatisfaction, DynamicExprUpdates, EvidenceCost, PinnedArcKey, PreparedIndex,
@@ -34,12 +35,10 @@ pub(in crate::scan) struct Planner {
     pub(in crate::scan) proofs: Vec<Option<CachedDynamicProofs>>,
     open_snapshot: Option<(DType, Vec<Option<u64>>, OpenSnapshot)>,
     /// Prepared static indexes live only for this cursor.
-    prepared_indexes: FxHashMap<PreparedKey, Prepared>,
+    pub(in crate::scan) prepared_indexes: Arc<PreparedIndexes>,
 }
 
 impl Planner {
-    const MAX_PREPARED: usize = 256;
-
     pub(in crate::scan) fn new(
         request: Arc<ExpansionRequest>,
         session: &VortexSession,
@@ -52,7 +51,7 @@ impl Planner {
             proofs: vec![None; updates.len()],
             updates,
             open_snapshot: None,
-            prepared_indexes: FxHashMap::default(),
+            prepared_indexes: Arc::default(),
         };
         planner.refresh(session, ctx, |_, _| {});
         planner
@@ -118,31 +117,6 @@ impl Planner {
                 |expr| compile_falsify(expr, session),
             ));
         }
-    }
-
-    pub(in crate::scan) fn get_or_prepare_index(
-        &mut self,
-        evidence: &Arc<dyn SecondaryIndex>,
-        c_idx: usize,
-    ) -> Option<Prepared> {
-        let key = (PinnedArcKey::new(Arc::clone(evidence)), c_idx);
-        if let Some(cached) = self.prepared_indexes.get(&key) {
-            return Some(cached.clone());
-        }
-        let prepared = self
-            .request
-            .program()
-            .conjuncts
-            .get(c_idx)
-            .and_then(|conj| evidence.prepare_index(conj))
-            .map(|(cost, idx)| (cost, Arc::from(idx)))?;
-        // A pinned source can own a whole file. Bound the working set even
-        // on a long sequence of distinct sources.
-        if self.prepared_indexes.len() >= Self::MAX_PREPARED {
-            self.prepared_indexes.clear();
-        }
-        self.prepared_indexes.insert(key, prepared.clone());
-        Some(prepared)
     }
 
     pub(in crate::scan) fn residuals<'a>(
@@ -228,5 +202,41 @@ impl Planner {
             subtree_request.retain_aggregates(slots, masks);
         }
         subtree_request
+    }
+}
+
+/// Independent offers from one cursor may execute concurrently. A source
+/// callback must never run while the prepared-index map is locked.
+#[derive(Default)]
+pub(in crate::scan) struct PreparedIndexes {
+    entries: Mutex<FxHashMap<PreparedKey, Prepared>>,
+}
+
+impl PreparedIndexes {
+    const MAX_PREPARED: usize = 256;
+
+    pub(in crate::scan) fn get_or_prepare(
+        &self,
+        program: &ScanProgram,
+        evidence: &Arc<dyn SecondaryIndex>,
+        idx: usize,
+    ) -> Option<Prepared> {
+        let key = (PinnedArcKey::new(Arc::clone(evidence)), idx);
+        if let Some(cached) = self.entries.lock().get(&key) {
+            return Some(cached.clone());
+        }
+        let (cost, prepared) = evidence.prepare_index(program.conjuncts.get(idx)?)?;
+        let prepared: Prepared = (cost, Arc::from(prepared));
+        let mut entries = self.entries.lock();
+        if let Some(cached) = entries.get(&key) {
+            return Some(cached.clone());
+        }
+        // A pinned source can own a whole file. Drop evicted providers
+        // outside the lock, just as for a concurrent losing preparation.
+        let retired = (entries.len() >= Self::MAX_PREPARED).then(|| std::mem::take(&mut *entries));
+        entries.insert(key, prepared.clone());
+        drop(entries);
+        drop(retired);
+        Some(prepared)
     }
 }

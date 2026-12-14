@@ -13,9 +13,7 @@ use vortex_error::VortexResult;
 
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
-use scandal::plan::{
-    AggRequest, FieldId, MetadataRequest, ResidentAggregates, ZoneBounds, ZoneSelection, ZoneSource,
-};
+use scandal::plan::{FieldId, MetadataRequest, ZoneBounds, ZoneSource};
 
 use super::{ParquetStatsExtractor, ParquetZoneSource};
 
@@ -156,13 +154,13 @@ impl ParquetZoneSource {
 
 /// Bound around the decoded field, including dictionary decoding. A page
 /// describes neither the dictionary's value table nor its integer codes.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ParquetColumnZoneSource {
     parent: Arc<ParquetZoneSource>,
     leaf: usize,
     field: Arc<Field>,
     dtype: DType,
-    facts: OnceLock<Arc<ZoneFacts>>,
+    facts: Arc<OnceLock<Arc<ZoneFacts>>>,
 }
 
 impl ParquetColumnZoneSource {
@@ -202,7 +200,7 @@ impl ParquetColumnZoneSource {
             leaf,
             field,
             dtype,
-            facts: OnceLock::new(),
+            facts: Arc::default(),
         })
     }
 
@@ -227,6 +225,14 @@ impl ParquetColumnZoneSource {
 }
 
 impl ZoneSource for ParquetColumnZoneSource {
+    fn known_zone_bounds(&self) -> Option<ZoneBounds> {
+        Some(self.facts.get()?.bounds().clone())
+    }
+
+    fn resident_snapshot(&self) -> Option<Arc<dyn ZoneSource>> {
+        Some(Arc::new(self.clone()))
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
         self.facts(false).ok().flatten().map_or_else(
             || ZoneBounds::Ragged(Arc::from([])),
@@ -245,14 +251,6 @@ impl ZoneSource for ParquetColumnZoneSource {
             return Ok(None);
         }
         Ok(self.facts(false)?.cloned())
-    }
-
-    fn resident_aggregates(
-        self: Arc<Self>,
-        requests: &[AggRequest],
-        live: &ZoneSelection,
-    ) -> Option<ResidentAggregates> {
-        Some(ZoneFacts::aggregate_job(self, requests, live))
     }
 
     fn requires_fine_zones(&self) -> bool {
