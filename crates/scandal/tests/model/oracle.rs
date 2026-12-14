@@ -137,25 +137,33 @@ pub fn eligible(c: &Case) -> Vec<Output> {
     rows
 }
 
-pub fn check(c: &Case, actual: &[Output], cancelled: bool) -> Check<()> {
-    same_rows(c, eligible(c), actual, cancelled)
+/// How a scan ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "scandal-datafusion generated_formats only finishes"
+)]
+pub enum Stop {
+    Finished,
+    /// The cancellation contract stops before any input can complete.
+    Cancelled,
+    /// A reported error may cut the answer short, but never changes a row:
+    /// an ordered scan emits a prefix, an unordered one a sub-multiset.
+    Failed,
+}
+
+pub fn check(c: &Case, actual: &[Output], stop: Stop) -> Check<()> {
+    same_rows(c, eligible(c), actual, stop)
 }
 
 /// `allowed` is the eligible answer in delivery order.
-pub fn same_rows(
-    c: &Case,
-    mut allowed: Vec<Output>,
-    actual: &[Output],
-    cancelled: bool,
-) -> Check<()> {
-    // The cancellation contract stops before any input can complete.
-    let required = if cancelled {
-        0
-    } else {
-        allowed.len().min(c.limit.unwrap_or(usize::MAX))
+pub fn same_rows(c: &Case, mut allowed: Vec<Output>, actual: &[Output], stop: Stop) -> Check<()> {
+    let required = match stop {
+        Stop::Cancelled => 0,
+        _ => allowed.len().min(c.limit.unwrap_or(usize::MAX)),
     };
     let mismatch = |reason| Finding::new(Kind::Answer, reason);
-    if actual.len() != required {
+    if actual.len() != required && !(stop == Stop::Failed && actual.len() < required) {
         return Err(mismatch(format!(
             "length expected {required}, observed {}",
             actual.len()

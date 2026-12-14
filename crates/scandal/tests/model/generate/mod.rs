@@ -1,8 +1,8 @@
 //! Swarm generation: each case first draws the features it may use, then a
 //! logical table, a plan tree over its rows, a query and a schedule.
 use super::{
-    Case, Column, Contract, Control, Direction, FloatOrder, Materialization, Node, Op, Predicate,
-    Schedule, Type, VERSION,
+    Budget, Case, Column, Contract, Control, Direction, FloatOrder, Materialization, Node, Op,
+    Predicate, Schedule, Type, VERSION,
 };
 
 mod table;
@@ -30,6 +30,12 @@ impl Choices {
         n = (n ^ (n >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         n = (n ^ (n >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         usize::try_from((n ^ (n >> 31)) % count as u64).expect("bounded choice")
+    }
+
+    /// Whether the host fails this issued read.
+    pub fn fails(seed: u64, read: usize, one_in: u32) -> bool {
+        let mut c = Self(seed ^ 0x6661_756c_7473 ^ (read as u64).wrapping_mul(0x2545_f491));
+        c.pick(one_in as usize) == 0
     }
 
     pub fn flip(&mut self) -> bool {
@@ -74,6 +80,8 @@ struct Swarm {
     is_null: bool,
     split: bool,
     aggregate: bool,
+    faults: bool,
+    reuse: bool,
 }
 
 impl Swarm {
@@ -114,6 +122,8 @@ impl Swarm {
             is_null: c.flip(),
             split: c.flip(),
             aggregate: c.flip(),
+            faults: c.flip(),
+            reuse: c.pick(4) == 0,
         }
     }
 
@@ -243,6 +253,15 @@ pub fn case(seed: u64) -> Case {
         limit = None;
         ordinal |= aggregate.is_none();
     }
+    let mut host = Choices(seed ^ 0x686f_7374);
+    let faults = swarm.faults.then(|| [3, 8, 32][host.pick(3)]);
+    // Unlimited 50%, generous 20%, tight 25%, minimal 5%.
+    let budget = match host.pick(20) {
+        0..10 => Budget::Unlimited,
+        10..14 => Budget::Bytes(65536),
+        14..19 => Budget::Bytes(64 << host.pick(4)),
+        _ => Budget::Bytes(1),
+    };
     let pct = schedule.pick(4) != 0;
     let mut change_points: Vec<_> = (0..schedule.pick(4)).map(|_| schedule.pick(256)).collect();
     change_points.sort_unstable();
@@ -282,5 +301,8 @@ pub fn case(seed: u64) -> Case {
         address: query.flip(),
         split,
         aggregate,
+        faults,
+        budget,
+        reuse: swarm.reuse,
     }
 }

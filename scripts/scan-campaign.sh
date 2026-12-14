@@ -73,7 +73,7 @@ replay() {
 if [[ $mode == controls || $mode == replay ]]; then
     if [[ $mode == controls ]]; then
         source_dir=$dir
-        SCANDAL_SAVE_CONTROLS=1 timeout -k 5s 60s "$binary" --exact controls_detect_and_reduce_a_single_divergence
+        SCANDAL_SAVE_CONTROLS=1 timeout -k 5s 60s "$binary" --exact named::controls_detect_and_reduce_a_single_divergence
         echo "controls=3 shrunk=3" | tee "$dir/summary.log"
     else
         source_dir=$(realpath "${2:?supply the extracted controls directory}")

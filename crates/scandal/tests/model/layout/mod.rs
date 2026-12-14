@@ -13,7 +13,9 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use scandal::budget::{HostMemoryAccountant, SegmentBudget};
 use scandal::compile::ScanProgram;
 use scandal::io::PhysicalReadResult;
 use scandal::io::{
@@ -33,9 +35,9 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::{Case, Direction, IntSum, Materialization, Measure, Output, Type, Value};
+use super::{Budget, Case, Direction, IntSum, Materialization, Measure, Output, Type, Value};
 use address::row_address;
 pub(super) use codec::answer;
 use codec::{INDEX, dtype, name, value};
@@ -47,8 +49,43 @@ pub(super) struct Engine {
     pub object: ObjectId,
     /// Root row range, live estimate and plan of each scan still to run.
     pub pending: VecDeque<(Range<u64>, u64, Arc<Plan>)>,
+    /// Every scan of one pass, to run the case again on the same scheduler.
+    pub scans: VecDeque<(Range<u64>, u64, Arc<Plan>)>,
     pub aggregates: Vec<AggRequest>,
+    /// The scheduler's byte window and the host accountant behind its budget.
+    pub window: usize,
+    pub meter: Option<Arc<Meter>>,
+    /// Planning failed for memory, so no scan runs.
+    pub unplanned: Option<String>,
     launch: Launch,
+}
+
+/// A host memory pool with a hard ceiling. Counts refusals, so an error is
+/// attributable to memory pressure.
+#[derive(Debug, Default)]
+pub struct Meter {
+    pub ceiling: usize,
+    pub used: AtomicUsize,
+    pub refused: AtomicUsize,
+}
+
+impl HostMemoryAccountant for Meter {
+    fn try_grow(&self, bytes: usize) -> VortexResult<()> {
+        self.used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes).filter(|&n| n <= self.ceiling)
+            })
+            .map(drop)
+            .map_err(|used| {
+                self.refused.fetch_add(1, Ordering::AcqRel);
+                vortex_err!("host memory: {used} + {bytes} exceeds {}", self.ceiling)
+            })
+    }
+
+    fn shrink(&self, bytes: usize) {
+        let before = self.used.fetch_sub(bytes, Ordering::AcqRel);
+        assert!(before >= bytes, "accountant released {bytes} of {before}");
+    }
 }
 
 /// Everything but the plan, shared by every split of one case.
@@ -61,6 +98,11 @@ struct Launch {
 }
 
 impl Engine {
+    pub fn refusals(&self) -> usize {
+        let meter = self.meter.as_ref();
+        meter.map_or(0, |m| m.refused.load(Ordering::Acquire))
+    }
+
     /// A split's row addresses continue from its first root row.
     pub fn start(&self, plan: Arc<Plan>, first_row: u64) -> VortexResult<Scan> {
         let l = &self.launch;
@@ -84,14 +126,17 @@ impl Engine {
         let mut splitter = Splitter::new(root, target)
             .with_scheduler(Arc::clone(&self.io))
             .with_request(self.launch.request.clone());
+        let mut idle = false;
         for _ in 0..1024 {
             if let SplitterProgress::Done(splits) = splitter.step()? {
                 return Ok(splits);
             }
             let mut reads = Vec::new();
-            if self.io.take_reads(64, &mut reads) == 0 {
+            // A refused read settles at dispatch. Step once more to see it.
+            if self.io.take_reads(64, &mut reads) == 0 && std::mem::replace(&mut idle, true) {
                 vortex_bail!("splitter blocked without I/O");
             }
+            idle &= reads.is_empty();
             for read in reads {
                 let ByteRead::Range {
                     byte_offset,
@@ -131,7 +176,20 @@ fn output_dtype(c: &Case) -> DType {
 }
 
 pub(super) fn build(c: &Case) -> VortexResult<Engine> {
-    let io = Arc::new(IoScheduler::new(IoLimits::new(0, c.reads), None));
+    let (window, meter) = match c.budget {
+        Budget::Unlimited => (0, None),
+        Budget::Bytes(n) => (
+            n,
+            Some(Arc::new(Meter {
+                ceiling: n,
+                ..Meter::default()
+            })),
+        ),
+    };
+    let budget = meter
+        .clone()
+        .map(|m| SegmentBudget::new(m.ceiling).with_accountant(m));
+    let io = Arc::new(IoScheduler::new(IoLimits::new(window, c.reads), budget));
     let object = io.register(ObjectSpec::new(
         ObjectIdentity::named("memory://generated"),
         c.reads,
@@ -240,7 +298,11 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
         storage: ByteBuffer::from(writer.bytes),
         object,
         pending: VecDeque::new(),
+        scans: VecDeque::new(),
         aggregates,
+        window,
+        meter,
+        unplanned: None,
         launch: Launch {
             request: ScanRequest::from(Arc::new(program)),
             order,
@@ -252,14 +314,22 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
         },
     };
     let n = c.rows() as u64;
-    engine.pending = match c.split {
+    engine.scans = match c.split {
         None => [(0..n, n, root)].into(),
-        Some(target) => engine
-            .split(root, target)?
-            .into_iter()
-            .map(|s| (s.root_row_range, s.estimated_live_rows, s.plan))
-            .collect(),
+        Some(target) => match engine.split(root, target) {
+            Ok(splits) => splits
+                .into_iter()
+                .map(|s| (s.root_row_range, s.estimated_live_rows, s.plan))
+                .collect(),
+            // A refused host allocation may fail planning with a clear error.
+            Err(error) if engine.refusals() > 0 => {
+                engine.unplanned = Some(error.to_string());
+                VecDeque::new()
+            }
+            Err(error) => return Err(error),
+        },
     };
+    engine.pending = engine.scans.clone();
     Ok(engine)
 }
 

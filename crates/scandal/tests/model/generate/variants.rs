@@ -1,7 +1,7 @@
 //! Fixed-shape cases and the variants derived from each generated case.
 
 use super::super::{
-    Case, Column, Contract, Materialization, Node, Op, Predicate, Schedule, Type, Value,
+    Budget, Case, Column, Contract, Materialization, Node, Op, Predicate, Schedule, Type, Value,
 };
 use super::{Choices, case};
 
@@ -112,6 +112,8 @@ pub fn variants(c: &Case) -> Vec<(&'static str, Case)> {
         cancel.split = None;
         // COUNT(*) and metadata answers may never need input.
         cancel.aggregate = None;
+        // Cancellation needs an issued read, not a refused or failed one.
+        (cancel.budget, cancel.faults) = (Budget::Unlimited, None);
         cases.push(("cancel", cancel));
     }
     cases

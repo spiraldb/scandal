@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use super::host::{Action, Observed};
 use super::replay::Record;
-use super::{Case, Contract, Float, Node, Predicate, Value};
+use super::{Budget, Case, Contract, Float, Node, Predicate, Value};
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Interactions {
@@ -270,8 +270,29 @@ impl Counts {
                 *self.observed.entry(label).or_default() += usize::from(hit);
             }
         }
+        let count = |test: fn(&super::replay::Event) -> bool| {
+            record.events.iter().filter(|e| test(e)).count()
+        };
+        let faults = count(|e| matches!(e.action, Action::Fail(_)));
+        let errors = count(|e| e.observed == Some(Observed::Error));
+        let class = match record.case.budget {
+            Budget::Unlimited => "budget_unlimited",
+            Budget::Bytes(1) => "budget_minimal",
+            Budget::Bytes(65536) => "budget_generous",
+            Budget::Bytes(_) => "budget_tight",
+        };
+        *self.observed.entry("failed_reads_injected").or_default() += faults;
         let seen = record.interactions();
         for (label, hit) in [
+            (class, true),
+            ("fault_then_error", faults > 0 && errors > 0),
+            ("fault_then_success", faults > 0 && errors == 0),
+            ("memory_error", faults == 0 && errors > 0),
+            (
+                "withheld_for_memory",
+                count(|e| e.observed == Some(Observed::Withheld)) > 0,
+            ),
+            ("reuse_sequential", record.case.reuse),
             ("parked_retirement", seen.parked_retirement),
             ("retire_before_registration", seen.before_registration),
             ("replacement", seen.replaced),

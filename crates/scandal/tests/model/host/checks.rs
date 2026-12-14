@@ -4,7 +4,8 @@ use vortex_array::ArrayRef;
 
 use super::super::layout;
 use super::super::operation::{self, SplitOutput};
-use super::super::{Check, Contract, Control, Finding, Kind, oracle};
+use super::super::oracle::{self, Stop};
+use super::super::{Check, Contract, Control, Finding, Kind};
 use super::{Host, Observed};
 
 impl Host<'_> {
@@ -72,8 +73,9 @@ impl Host<'_> {
             return Ok(());
         };
         let scan = &current.scan;
+        let drained = scan.is_drained();
         if self.cancelled {
-            if !scan.is_cancelled() || scan.is_drained().is_ok() {
+            if !scan.is_cancelled() || drained.is_ok() {
                 return Err(Finding::new(Kind::Engine, "cancellation reported success"));
             }
         } else if self.case.contract == Contract::CancelAfterIssue {
@@ -81,11 +83,27 @@ impl Host<'_> {
                 Kind::Harness,
                 "cancellation never reached issue",
             ));
-        } else if !scan.is_drained()? {
-            return Err(Finding::new(
-                Kind::Stalled,
-                "workers retired before logical drain",
-            ));
+        } else {
+            match drained {
+                // The host learns of a failure from a worker or the drain.
+                Err(error) => {
+                    self.failure.reported.get_or_insert(error.to_string());
+                }
+                Ok(false) if self.failure.reported.is_none() => {
+                    return Err(Finding::new(
+                        Kind::Stalled,
+                        "workers retired before logical drain",
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+        // Only an injected read fault or a refused host allocation may fail a scan.
+        if let Some(error) = &self.failure.reported
+            && !self.failure.faulted
+            && self.engine.refusals() == self.failure.refusals
+        {
+            return Err(Finding::new(Kind::Engine, error.clone()));
         }
         let gauge = self.engine.io.resource_snapshot();
         if gauge.queued_logical_reads != 0
@@ -100,11 +118,26 @@ impl Host<'_> {
         let t = scan.telemetry();
         self.metadata.0 += t.nodes_answered_from_metadata;
         self.metadata.1 += t.zones_answered_from_metadata;
+        let stop = match (self.cancelled, &self.failure.reported) {
+            (true, _) => Stop::Cancelled,
+            (false, Some(_)) => Stop::Failed,
+            (false, None) => Stop::Finished,
+        };
         self.splits.push(SplitOutput {
-            range: current.range,
+            range: current.range.clone(),
             estimate: current.estimate,
             rows: std::mem::take(&mut self.output),
+            stop,
         });
+        // Every transfer charge returns once the scan and its workers are gone.
+        drop(current);
+        let active = self.engine.io.budget().map_or(0, |b| b.active_bytes());
+        if active != 0 {
+            return Err(Finding::new(
+                Kind::Conservation,
+                format!("{active} active segment bytes outlive the scan"),
+            ));
+        }
         Ok(())
     }
 
@@ -121,8 +154,17 @@ impl Host<'_> {
             ));
         }
         let c = self.case;
+        if self.engine.unplanned.is_some() {
+            return Ok(());
+        }
+        let stop = self
+            .splits
+            .iter()
+            .map(|s| s.stop)
+            .find(|&s| s != Stop::Finished);
         if let Some(a) = &c.aggregate {
-            if self.cancelled {
+            // A stopped aggregate produces no total.
+            if stop.is_some() {
                 return Ok(());
             }
             let answers = self
@@ -134,9 +176,9 @@ impl Host<'_> {
             return operation::check_aggregate(c, a, &answers);
         }
         if c.split.is_some() {
-            return operation::check_splits(c, &self.splits, self.cancelled);
+            return operation::check_splits(c, &self.splits);
         }
         let rows = self.splits.pop().map(|s| s.rows).unwrap_or_default();
-        oracle::check(c, &rows, self.cancelled)
+        oracle::check(c, &rows, stop.unwrap_or(Stop::Finished))
     }
 }

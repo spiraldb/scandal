@@ -4,47 +4,65 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::Waker;
 
-use scandal::io::{ByteRead, PhysicalReadResult};
+use scandal::io::{ByteRead, DispatchPriority, PhysicalReadResult};
 use scandal::operator::scan::{ScanWorkerProgress, WorkerStep};
 use vortex_array::buffer::BufferHandle;
+use vortex_error::{VortexError, vortex_err};
 
-use super::super::{Check, Control, Finding, Kind};
+use super::super::generate::Choices;
+use super::super::{Budget, Check, Control, Finding, Kind};
 use super::{Action, Actor, Bell, Host, Observed, Read, State, Task};
 
 impl Host<'_> {
+    /// A host stops driving a worker that reports an error.
+    fn failed(&mut self, id: usize, error: VortexError) -> Observed {
+        self.actors.remove(&id);
+        self.tasks.retain(|_, (issuer, _)| *issuer != id);
+        self.failure.reported.get_or_insert(error.to_string());
+        Observed::Error
+    }
+
     /// Called only after validating the exact action and its actor against enabled().
     pub(super) fn step(&mut self, action: Action) -> Check<Observed> {
+        let stopped =
+            self.stopped() || (self.current.as_ref()).is_some_and(|c| c.scan.is_cancelled());
         match action {
             Action::Poll(id) => {
                 let actor = self.actors.get_mut(&id).expect("enabled actor");
-                let step = if self.case.schedule.offload {
-                    match actor.worker.poll()? {
-                        WorkerStep::Done => ScanWorkerProgress::Done,
-                        WorkerStep::Blocked(wait) => ScanWorkerProgress::Blocked(wait),
-                        WorkerStep::Batch(batch) => ScanWorkerProgress::Batch(batch),
-                        WorkerStep::Compute(work) => {
-                            if self.cancelled {
-                                return Err(Finding::new(
-                                    Kind::Engine,
-                                    "compute after cancellation",
-                                ));
-                            }
-                            let ticket = self.next_ticket;
-                            self.next_ticket += 1;
-                            let row = work.delivery_row_start();
-                            self.tasks.insert(ticket, (id, Task::Issued(work)));
-                            return Ok(Observed::Compute { ticket, row });
-                        }
-                    }
+                let polled = if self.case.schedule.offload {
+                    actor.worker.poll().map(|step| match step {
+                        WorkerStep::Done => Ok(ScanWorkerProgress::Done),
+                        WorkerStep::Blocked(wait) => Ok(ScanWorkerProgress::Blocked(wait)),
+                        WorkerStep::Batch(batch) => Ok(ScanWorkerProgress::Batch(batch)),
+                        WorkerStep::Compute(work) => Err(work),
+                    })
                 } else {
-                    actor.worker.step()?
+                    actor.worker.step().map(Ok)
                 };
-                if self.cancelled && !matches!(step, ScanWorkerProgress::Done) {
+                let step = match polled {
+                    Err(error) => return Ok(self.failed(id, error)),
+                    Ok(Ok(step)) => step,
+                    Ok(Err(work)) => {
+                        if stopped {
+                            return Err(Finding::new(
+                                Kind::Engine,
+                                "compute after the scan stopped",
+                            ));
+                        }
+                        let ticket = self.next_ticket;
+                        self.next_ticket += 1;
+                        let row = work.delivery_row_start();
+                        self.tasks.insert(ticket, (id, Task::Issued(work)));
+                        return Ok(Observed::Compute { ticket, row });
+                    }
+                };
+                if stopped && !matches!(step, ScanWorkerProgress::Done) {
                     return Err(Finding::new(
                         Kind::Engine,
-                        "worker did not finish after cancellation",
+                        "worker did not finish after the scan stopped",
                     ));
                 }
+                let actor = self.actors.get_mut(&id).expect("enabled actor");
                 match step {
                     ScanWorkerProgress::Done => {
                         // Only Done releases speculation. LIMIT may still owe
@@ -90,9 +108,10 @@ impl Host<'_> {
                 // A return may publish while parked. Keep the registration
                 // live until the worker's own wake is delivered.
                 let actor = self.actors.get_mut(&issuer).expect("live issuer");
-                match actor.worker.complete(result)? {
-                    Some(batch) => self.publish(batch),
-                    None => Ok(Observed::Ok),
+                match actor.worker.complete(result) {
+                    Ok(Some(batch)) => self.publish(batch),
+                    Ok(None) => Ok(Observed::Ok),
+                    Err(error) => Ok(self.failed(issuer, error)),
                 }
             }
             Action::Register(id, park) => {
@@ -126,11 +145,19 @@ impl Host<'_> {
                 Ok(Observed::Ok)
             }
             Action::Issue(id) => {
+                self.withheld = None;
+                let driver = self.engine.io.driver_waiter();
                 let Some((read, ack)) = self.engine.io.issue_owned_reads(None, 1).next() else {
-                    return Err(Finding::new(
-                        Kind::Stalled,
-                        "unmetered queued read could not issue",
-                    ));
+                    if self.case.budget == Budget::Unlimited && self.reads.is_empty() {
+                        return Err(Finding::new(
+                            Kind::Stalled,
+                            "unmetered queued read could not issue",
+                        ));
+                    }
+                    let bell = Arc::new(Bell::default());
+                    let waker = Waker::from(Arc::clone(&bell));
+                    self.withheld = driver.register_scoped(waker).map(|guard| (bell, guard));
+                    return Ok(Observed::Withheld);
                 };
                 let ByteRead::Range {
                     byte_offset: offset,
@@ -153,18 +180,54 @@ impl Host<'_> {
                         format!("unexpected read {offset}+{bytes}"),
                     ));
                 }
-                self.reads.insert(id, Read { offset, bytes, ack });
+                // Only the first read, or the global pioneer's, may exceed the window.
+                let window = self.engine.window;
+                let before: usize = self.reads.values().map(|r| r.bytes).sum();
+                if window != 0
+                    && before > 0
+                    && read.priority != DispatchPriority::Pioneer
+                    && before + bytes > window
+                {
+                    return Err(Finding::new(
+                        Kind::Conservation,
+                        format!("read of {bytes} over {before} in flight exceeds window {window}"),
+                    ));
+                }
+                let fails =
+                    (self.case.faults).is_some_and(|n| Choices::fails(self.case.seed, id, n));
+                self.reads.insert(
+                    id,
+                    Read {
+                        offset,
+                        bytes,
+                        ack,
+                        fails,
+                    },
+                );
                 self.next_read += 1;
                 Ok(Observed::Read { offset, bytes })
             }
             Action::Complete(id) => {
-                let Read { offset, bytes, ack } = self.reads.remove(&id).expect("enabled read");
+                let Read {
+                    offset, bytes, ack, ..
+                } = self.reads.remove(&id).expect("enabled read");
                 let data = self.engine.storage.slice(offset..offset + bytes);
                 ack.complete(Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(data),
                     None,
                 )));
                 Ok(if self.cancelled {
+                    Observed::Late
+                } else {
+                    Observed::Ok
+                })
+            }
+            Action::Fail(id) => {
+                let read = self.reads.remove(&id).expect("enabled read");
+                read.ack
+                    .complete(Err(Arc::new(vortex_err!("injected read failure"))));
+                self.failure.faulted = true;
+                Ok(if stopped {
                     Observed::Late
                 } else {
                     Observed::Ok

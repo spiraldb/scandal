@@ -115,7 +115,7 @@ fn outputs(c: &Case, batches: &[RecordBatch]) -> Result<Vec<Output>> {
 }
 
 fn check(c: &Case, rows: &[Output], stage: &str) -> Result<()> {
-    oracle::check(c, rows, false).map_err(|failure| {
+    oracle::check(c, rows, oracle::Stop::Finished).map_err(|failure| {
         format!(
             "{stage}, seed {}, {:?}: {}",
             c.seed, c.predicate, failure.detail

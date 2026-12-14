@@ -21,6 +21,15 @@ use super::layout::{self, Engine};
 use super::operation::SplitOutput;
 use super::{Case, Check, Contract, Finding, Kind, Output};
 
+/// What the host saw of one scan's failure: whether a worker reported an
+/// error, and whether a read fault or an accountant refusal can explain it.
+#[derive(Default)]
+struct Failure {
+    reported: Option<String>,
+    faulted: bool,
+    refusals: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     Poll(usize),
@@ -28,6 +37,8 @@ pub enum Action {
     Deliver(usize, usize),
     Issue(usize),
     Complete(usize),
+    /// Complete an issued read with an I/O error.
+    Fail(usize),
     Execute(usize),
     Return(usize),
     Retire(usize),
@@ -35,6 +46,8 @@ pub enum Action {
     Cancel,
 }
 
+/// `Error`: the worker reported an error and the host dropped it.
+/// `Withheld`: the scheduler held back queued reads, for memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Observed {
     Batch(usize),
@@ -48,6 +61,8 @@ pub enum Observed {
     Read { offset: usize, bytes: usize },
     Cancelled { woken: usize },
     Late,
+    Error,
+    Withheld,
     Ok,
 }
 
@@ -76,6 +91,7 @@ struct Read {
     offset: usize,
     bytes: usize,
     ack: ReadCompletion,
+    fails: bool,
 }
 
 enum Task {
@@ -111,6 +127,11 @@ pub(super) struct Host<'a> {
     replacing: bool,
     cancelled: bool,
     suppressed: bool,
+    failure: Failure,
+    /// Like a host I/O pump, retry a withheld issue once the driver is woken.
+    withheld: Option<(Arc<Bell>, WaitRegistration)>,
+    /// The case runs again on the same engine after its first pass.
+    pass: usize,
 }
 
 impl<'a> Host<'a> {
@@ -142,6 +163,9 @@ impl<'a> Host<'a> {
             replacing: false,
             cancelled: false,
             suppressed: false,
+            failure: Failure::default(),
+            withheld: None,
+            pass: 0,
         };
         host.begin()?;
         Ok(host)
@@ -166,6 +190,10 @@ impl<'a> Host<'a> {
             })
             .collect();
         self.retired = false;
+        self.failure = Failure {
+            refusals: self.engine.refusals(),
+            ..Failure::default()
+        };
         self.current = Some(Current {
             _resume_lease: scan.acquire_lease(),
             scan,
@@ -173,6 +201,12 @@ impl<'a> Host<'a> {
             estimate,
         });
         Ok(())
+    }
+
+    /// Cancelled, or a worker reported an error. Either way the scan must
+    /// wake and finish every worker without further storage progress.
+    fn stopped(&self) -> bool {
+        self.cancelled || self.failure.reported.is_some()
     }
 
     fn quiescent(&self) -> bool {
@@ -183,11 +217,28 @@ impl<'a> Host<'a> {
         self.quiescent() && self.engine.pending.is_empty()
     }
 
-    /// Advance, then move to the next split once this one has drained.
+    /// Advance, then move to the next split once this one has drained. A
+    /// failed split ends the pass. A reused case then runs every split again.
     pub fn apply(&mut self, action: Action) -> Check<Observed> {
         let observed = self.step(action)?;
-        if self.quiescent() && !self.engine.pending.is_empty() {
-            self.end()?;
+        if self.quiescent() && self.current.is_some() {
+            if self.failure.reported.is_some() {
+                self.engine.pending.clear();
+            }
+            let again = self.engine.pending.is_empty()
+                && self.pass == 0
+                && self.case.reuse
+                && self.case.contract == Contract::Success;
+            if again || !self.engine.pending.is_empty() {
+                self.end()?;
+            }
+            if again {
+                self.check()?;
+                self.pass = 1;
+                self.splits.clear();
+                self.accumulators = AccumulatorSet::try_new(&self.engine.aggregates)?;
+                self.engine.pending = self.engine.scans.clone();
+            }
             self.begin()?;
         }
         Ok(observed)
@@ -208,11 +259,14 @@ impl<'a> Host<'a> {
                 State::Sleeping { .. } => {}
             }
         }
-        if !self.cancelled && self.engine.io.has_formable_io() && self.reads.len() < self.case.reads
+        if !self.stopped()
+            && (self.withheld.as_ref()).is_none_or(|(bell, _)| bell.0.load(Ordering::Acquire))
+            && self.engine.io.has_formable_io()
+            && self.reads.len() < self.case.reads
         {
             events.push(Action::Issue(self.next_read));
         }
-        if !self.reads.is_empty() && !self.cancelled {
+        if !self.reads.is_empty() && !self.stopped() {
             if self.case.contract == Contract::CancelAfterIssue {
                 events.push(Action::Cancel);
                 return events;
@@ -228,14 +282,17 @@ impl<'a> Host<'a> {
             }
         }
         // A late read must not rescue a missed cancellation wake.
-        if self.cancelled && !self.actors.is_empty() {
+        if self.stopped() && !self.actors.is_empty() {
             return events;
         }
         events.extend(self.tasks.iter().map(|(&ticket, (_, task))| match task {
             Task::Issued(_) => Action::Execute(ticket),
             Task::Executed(_) => Action::Return(ticket),
         }));
-        events.extend(self.reads.keys().copied().map(Action::Complete));
+        events.extend(self.reads.iter().map(|(&id, read)| match read.fails {
+            true => Action::Fail(id),
+            false => Action::Complete(id),
+        }));
         events
     }
 }
