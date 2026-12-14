@@ -3,8 +3,9 @@
 DuckDB can give Scandal the entire ungrouped reduction. For the
 [H-MIXED query](../../scripts/evidence_hosts.tsv), the table function now
 returns one row instead of sending a million rows to a DuckDB aggregate.
-This removes most of the local cost. **Four serial metadata requests
-still dominate the Vortex result over delayed HTTP.**
+This removes most of the local cost. The first measurement found four
+serial metadata requests. The [follow-up](#follow-up-measurements)
+removed one and measured the remaining overhead.
 
 ## What the optimizer owns
 
@@ -134,6 +135,82 @@ Restricting the ranking to 30 ms places four-thread Parquet H-SELECT
 third (230.00 vs 106.62 ms). Removing the injected waits for non-tail
 GETs under 32 KiB reduced a separate run from 229.46 to 169.52 ms.
 Small follow-up reads explain part of this gap.
+
+## Follow-up measurements
+
+The [paired measurements](duckdb-feedback.csv) isolate three consecutive
+changes. Each comparison starts from the preceding change. Use the same
+DuckDB and one-million-row fixture as above. The HTTP runs use four
+process pairs with alternating build order, two warm runs per process,
+and 30 ms of injected latency. The CSV reports within-process medians.
+The tables below take the median across pairs on each side.
+
+### Reuse resident metadata
+
+Metered Vortex readers can copy covered zone maps from the footer under
+a separate grant. They still release the suffix before fetching missing
+segments. On one thread this removed one GET and 15,992 bytes per query.
+
+| Vortex query | Before ms | After ms |
+| --- | ---: | ---: |
+| H-MIXED | 161.09 | 129.59 |
+| H-LIMIT | 168.85 | 136.64 |
+| H-TOPK | 487.45 | 460.71 |
+
+The HEAD and two 1 MiB suffix reads at bind and execution remain.
+Cross-execution reuse would need an object freshness guarantee.
+
+### Reduce DuckDB wakeups
+
+The driver subscribes to budget changes while it has I/O to drive.
+Eight pairs of local eight-thread H-MIXED processes alternated build
+order with 175 warm executions each. Parking counts are per query from
+an instrumented build. Voluntary context switches are process totals
+divided by warm executions, including startup overhead.
+
+| Reader | Parks before → after | Voluntary switches before → after | Wall ms before → after |
+| --- | ---: | ---: | ---: |
+| Vortex | 42.4 → 36.0 | 119 → 104 | 2.416 → 2.369 |
+| Parquet | 64.2 → 53.7 | 162 → 138 | 3.346 → 3.248 |
+
+This removes avoidable rescheduling. The wall-time changes are small.
+Only 42 of 5,258 CPU samples contained `try_steal` in the eight-thread
+diagnostic. CPU sampling cannot rule out off-CPU contention.
+
+### Bound lookahead around dynamic feedback
+
+With small pending reads on remote storage, a worker can overlap up to
+eight pending contributions from a chunk sequence. This check uses the
+previous reads' estimates. The next chunk could be larger. The ascending
+Top-K control read 1,568 extra bytes with unchanged GET count and
+129.13 → 129.47 ms completion. Descending H-TOPK replaced sixteen
+payload GETs with two on one thread, fetching 56 additional gap bytes.
+
+| Vortex query | Threads | Before ms | After ms | Native ms in after process |
+| --- | ---: | ---: | ---: | ---: |
+| H-TOPK | 1 | 456.96 | 238.04 | 210.59 |
+| H-TOPK | 8 | 159.54 | 135.44 | 107.32 |
+| H-LIMIT | 1 | 136.63 | 136.96 | 96.45 |
+| H-LIMIT | 8 | 148.52 | 133.54 | 97.30 |
+
+The eight-thread H-LIMIT baseline varied considerably across runs.
+There is no reliable evidence of a remote H-LIMIT improvement here.
+
+With local storage, four pending payloads give a worker room to coalesce
+while awaiting its first projected batch under a static filter and a
+dynamic predicate that currently accepts everything. Six local blocks
+used ABBA or BAAB order with 15 warm queries per process. Each CSV pair
+averages the two process medians for each build. H-LIMIT moved from
+6.70 to 4.50 ms at one thread and 3.97 to 3.96 ms at eight. The local
+change does not solve excess remote reads on H-LIMIT. A trial waiting
+after one payload on remote storage raised the reverse-order control
+from 144 to 363 ms, so remote reads retain the wider window.
+
+For sensitivity checks, change H-LIMIT to descending watch ID, order by
+user ID then watch ID, or take 10,000 rows. All three one-thread Vortex
+controls stayed within 2 ms of baseline at 30 ms RTT over three warm
+runs. One-thread Parquet H-LIMIT and H-TOPK retained their GET counts
+and bytes, with 132 → 132 ms and 546 → 544 ms completion respectively.
 
 ## Reproduce
 

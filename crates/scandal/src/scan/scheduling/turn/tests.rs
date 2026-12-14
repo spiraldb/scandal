@@ -161,27 +161,165 @@ fn pending_morsels_spend_the_task_window_while_opens_keep_their_own_allowance() 
     pipeline.pending_metadata_loads = 1;
     let full = Err(SchedulingStopReason::Window);
     assert_eq!(
-        scheduler.payload_window(pipeline, false, || true),
+        scheduler.payload_window(pipeline, QUERY, || true),
         Ok(Overlap)
     );
     pipeline.tasks.pending_count += 1;
-    assert_eq!(scheduler.payload_window(pipeline, false, || true), full);
+    assert_eq!(scheduler.payload_window(pipeline, QUERY, || true), full);
     assert_eq!(
-        scheduler.payload_window(pipeline, true, || panic!("limited")),
+        scheduler.payload_window(
+            pipeline,
+            TraversalConstraints {
+                limited: true,
+                ..QUERY
+            },
+            || panic!("limited")
+        ),
         full
     );
 
     pipeline.tasks.pending_count = MAX_PIPELINED_TASKS;
     assert_eq!(
-        scheduler.payload_window(pipeline, false, || false),
+        scheduler.payload_window(pipeline, QUERY, || false),
         Ok(Overlap)
     );
     // Replace the pending open with a private morsel continuation.
     pipeline.pending_expansions = 0;
     pipeline.pending_metadata_loads = 0;
-    assert_eq!(scheduler.payload_window(pipeline, false, || false), full);
+    assert_eq!(scheduler.payload_window(pipeline, QUERY, || false), full);
     // A completion changes readiness without retiring the task.
     pipeline.tasks.pending_count -= 1;
     pipeline.tasks.ready_count += 1;
-    assert_eq!(scheduler.payload_window(pipeline, false, || false), full);
+    assert_eq!(scheduler.payload_window(pipeline, QUERY, || false), full);
+}
+
+#[test]
+fn remote_overlap_only_relaxes_predicate_feedback_for_small_chunk_reads() {
+    let remote = ObjectLatencyProfile::HIGH_LATENCY_RTT_NS;
+    for (feedback, prefix, rtt_ns, bytes, overlap) in [
+        (Feedback::Predicate, false, remote, MIN_PENDING_BYTES, true),
+        (
+            Feedback::InitialFilter,
+            false,
+            remote,
+            MIN_PENDING_BYTES,
+            true,
+        ),
+        (Feedback::Predicate, true, remote, MIN_PENDING_BYTES, false),
+        (Feedback::Revisit, false, remote, MIN_PENDING_BYTES, false),
+        (
+            Feedback::Predicate,
+            false,
+            remote - 1,
+            MIN_PENDING_BYTES,
+            false,
+        ),
+        (
+            Feedback::Predicate,
+            false,
+            remote,
+            MIN_PENDING_BYTES + 1,
+            false,
+        ),
+    ] {
+        let mut scheduler = WorkerScheduler {
+            saw_payload: true,
+            rtt_ns,
+            ..Default::default()
+        };
+        let pipeline = pending(bytes);
+        let demand = TraversalConstraints {
+            feedback,
+            prefix,
+            ..QUERY
+        };
+        let turn = scheduler.begin(pipeline);
+        let decision = scheduler
+            .choose(&turn, pipeline, demand, || CAPACITY, || false)
+            .unwrap();
+        assert_eq!(decision.admits(SubtreeStep::Chunk).is_ok(), overlap);
+        for step in [
+            SubtreeStep::Recheck,
+            SubtreeStep::RetryOpen,
+            SubtreeStep::Expand,
+        ] {
+            assert_eq!(
+                decision.admits(step),
+                Err(SchedulingStopReason::AwaitFeedback)
+            );
+        }
+        let idle = PipelineOccupancy::default();
+        let required = scheduler
+            .choose(&turn, idle, demand, || CAPACITY, || false)
+            .unwrap();
+        assert_eq!(required.admits(SubtreeStep::Chunk), Ok(()));
+    }
+}
+
+#[test]
+fn initial_filter_limits_local_payloads_but_leaves_metadata_and_demand_open() {
+    let remote = ObjectLatencyProfile::HIGH_LATENCY_RTT_NS;
+    for (feedback, rtt_ns, count, held) in [
+        (Feedback::InitialFilter, remote - 1, 3, false),
+        (Feedback::InitialFilter, remote - 1, 4, true),
+        (Feedback::InitialFilter, 0, 4, false),
+        (Feedback::InitialFilter, remote, 4, false),
+        (Feedback::Predicate, remote - 1, 4, false),
+    ] {
+        let mut scheduler = WorkerScheduler {
+            saw_payload: true,
+            rtt_ns,
+            ..Default::default()
+        };
+        let mut pipeline = pending(MIN_PENDING_BYTES * (count + 1));
+        pipeline.tasks.pending_count = count + 1;
+        pipeline.pending_expansions = 1;
+        let demand = TraversalConstraints { feedback, ..QUERY };
+        let turn = scheduler.begin(pipeline);
+        let decision = scheduler
+            .choose(&turn, pipeline, demand, || CAPACITY, || false)
+            .unwrap();
+        assert_eq!(decision.purpose(Discovery), Ok(Metadata));
+        assert_eq!(decision.purpose(Partition).is_err(), held);
+        let required = scheduler
+            .choose(
+                &turn,
+                PipelineOccupancy::default(),
+                demand,
+                || CAPACITY,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(required.purpose(Partition), Ok(Demand));
+    }
+}
+
+#[test]
+fn tiny_remote_estimates_cannot_exhaust_the_normal_task_window() {
+    let mut scheduler = WorkerScheduler {
+        saw_payload: true,
+        rtt_ns: ObjectLatencyProfile::HIGH_LATENCY_RTT_NS,
+        ..Default::default()
+    };
+    let demand = TraversalConstraints {
+        feedback: Feedback::Predicate,
+        ..QUERY
+    };
+    for count in [
+        REMOTE_CHUNK_WINDOW - 1,
+        REMOTE_CHUNK_WINDOW,
+        MAX_PIPELINED_TASKS - 1,
+    ] {
+        let mut pipeline = pending(MIN_PENDING_BYTES * count);
+        pipeline.tasks.pending_count = count;
+        let turn = scheduler.begin(pipeline);
+        let decision = scheduler
+            .choose(&turn, pipeline, demand, || CAPACITY, || false)
+            .unwrap();
+        assert_eq!(
+            decision.admits(SubtreeStep::Chunk).is_ok(),
+            count < REMOTE_CHUNK_WINDOW
+        );
+        assert_eq!(decision.admits(SubtreeStep::Rows), Ok(()));
+    }
 }

@@ -1,8 +1,10 @@
 //! Scope the value of waiting for information to the next pending subtree.
 //! No frontier locks, resource probes, or claims here.
 
+use vortex_array::scalar_fn::builtin::literal::Literal;
+
 use super::Planner;
-use crate::plan::Plan;
+use crate::plan::{Emit, Plan};
 use crate::scan::SubtreeRanking;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +13,9 @@ pub(in crate::scan) enum Feedback {
     /// An updated predicate can recheck queued subtrees, but the next
     /// partition has no retained evidence with which to eliminate it.
     Predicate,
+    /// Before this worker's first non-aggregate batch, a static filter can
+    /// fragment the input ahead of dynamic feedback.
+    InitialFilter,
     /// A pending result can also change which local partition to visit.
     Revisit,
 }
@@ -21,6 +26,8 @@ pub(in crate::scan) enum Feedback {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::scan) enum SubtreeStep {
     Rows,
+    /// A physical chunk of an already expanded input.
+    Chunk,
     Recheck,
     Expand,
     RetryOpen,
@@ -41,10 +48,14 @@ impl SubtreeStep {
 }
 
 impl Feedback {
-    pub fn can_skip(self, step: SubtreeStep) -> bool {
+    pub fn wait_for_update(self, step: SubtreeStep, overlap_chunks: bool) -> bool {
         match self {
             Self::None => false,
-            Self::Predicate => step != SubtreeStep::Rows,
+            Self::Predicate | Self::InitialFilter => match step {
+                SubtreeStep::Rows => false,
+                SubtreeStep::Chunk => !overlap_chunks,
+                SubtreeStep::Expand | SubtreeStep::RetryOpen | SubtreeStep::Recheck => true,
+            },
             Self::Revisit => true,
         }
     }
@@ -64,14 +75,17 @@ impl Planner {
         &self,
         prefix: bool,
         limited: bool,
+        before_first_batch: bool,
         priority: Option<&SubtreeRanking>,
     ) -> TraversalConstraints {
         let feedback = if priority.is_some_and(|p| p.external_feedback) {
             Feedback::Revisit
-        } else if self.has_any_dynamic_conjunct() {
-            Feedback::Predicate
-        } else {
+        } else if !self.has_any_dynamic_conjunct() {
             Feedback::None
+        } else if before_first_batch && self.awaiting_initial_bound() {
+            Feedback::InitialFilter
+        } else {
+            Feedback::Predicate
         };
         TraversalConstraints {
             prefix,
@@ -79,5 +93,20 @@ impl Planner {
             feedback,
             ordered_reduction: self.ordered_reduction,
         }
+    }
+
+    // An unset dynamic comparison snapshots to TRUE. Reuse the planner's
+    // snapshot so a prebound comparison keeps normal lookahead.
+    fn awaiting_initial_bound(&self) -> bool {
+        matches!(self.request.program().emit(), Emit::Project(_))
+            && self.updates.iter().any(Option::is_none)
+            && self.proofs.iter().flatten().any(|proof| {
+                proof
+                    .snap_eval
+                    .as_opt::<Literal>()
+                    .and_then(|literal| literal.as_bool_opt())
+                    .and_then(|value| value.value())
+                    == Some(true)
+            })
     }
 }

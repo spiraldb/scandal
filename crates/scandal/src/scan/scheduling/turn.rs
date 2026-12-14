@@ -8,6 +8,7 @@ mod tests;
 
 use self::SchedulingPurpose::{Demand, FirstReady, Metadata, Overlap};
 use self::WorkSource::{Discovery, OrderedPrefix, Partition, ReadySubtree, SharedRun};
+use crate::kernel::ObjectLatencyProfile;
 use crate::kernel::admission::{DiscoveryLimit, DiscoveryLimits};
 use crate::scan::planner::traversal::{Feedback, SubtreeStep, TraversalConstraints};
 use crate::scan::steal::DequeSummary;
@@ -17,6 +18,11 @@ pub(in crate::scan) const MIN_PENDING_BYTES: usize = 4096;
 // Bound the number of small payloads independently of bytes. Logical reads can
 // coalesce, so only the physical scheduler spends object or transport slots.
 pub(in crate::scan) const MAX_PIPELINED_TASKS: usize = 128;
+
+// These are per-worker payload counts. A small estimate for the previous
+// chunk cannot guarantee that its successor will also be small.
+const REMOTE_CHUNK_WINDOW: usize = 8;
+const LOCAL_FILTER_WINDOW: usize = 4;
 
 /// Which obligation was advanced by the most recent successful claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +93,7 @@ pub(in crate::scan) struct WorkerCapacity {
 #[derive(Clone, Copy, Debug)]
 pub(in crate::scan) struct SchedulingDecision {
     demand: TraversalConstraints,
+    pub overlap_chunks: bool,
     payload: Result<SchedulingPurpose, SchedulingStopReason>,
     pub expansion: Result<(), SchedulingStopReason>,
 }
@@ -95,6 +102,7 @@ impl SchedulingDecision {
     fn demand(demand: TraversalConstraints) -> Self {
         Self {
             demand,
+            overlap_chunks: false,
             payload: Ok(Demand),
             expansion: Ok(()),
         }
@@ -119,6 +127,7 @@ impl SchedulingDecision {
         debug_assert!(demand.prefix);
         Self {
             demand,
+            overlap_chunks: false,
             payload: Err(stop),
             expansion: Err(stop),
         }
@@ -156,10 +165,17 @@ impl SchedulingDecision {
         match self.payload? {
             Demand => Ok(()),
             _ if step == SubtreeStep::RetryOpen => Err(SchedulingStopReason::AwaitFeedback),
-            _ if !self.has_open_slot() && step == SubtreeStep::Expand => {
+            _ if !self.has_open_slot()
+                && matches!(step, SubtreeStep::Expand | SubtreeStep::Chunk) =>
+            {
                 Err(SchedulingStopReason::ExpansionCapacity)
             }
-            Overlap if self.demand.feedback.can_skip(step) => {
+            Overlap
+                if self
+                    .demand
+                    .feedback
+                    .wait_for_update(step, self.overlap_chunks) =>
+            {
                 Err(SchedulingStopReason::AwaitFeedback)
             }
             _ => Ok(()),
@@ -282,6 +298,7 @@ impl WorkerScheduler {
         if pipeline.waiting_only_for(waiting) {
             return Ok(SchedulingDecision {
                 demand,
+                overlap_chunks: false,
                 expansion,
                 payload: Ok(FirstReady),
             });
@@ -294,7 +311,7 @@ impl WorkerScheduler {
         {
             return Err(SchedulingStopReason::Memory);
         }
-        let payload = self.payload_window(pipeline, demand.limited, cold_filter);
+        let payload = self.payload_window(pipeline, demand, cold_filter);
         if let Err(stop) = payload
             && (demand.prefix || expansion.is_err() || tasks.ready_count != 0)
         {
@@ -302,6 +319,19 @@ impl WorkerScheduler {
         }
         Ok(SchedulingDecision {
             demand,
+            // Adjacent small reads can share a remote round trip.
+            // Reconsider after every claim. A single above-floor estimate,
+            // ready task or outstanding expansion closes this opportunity.
+            overlap_chunks: self.rtt_ns >= ObjectLatencyProfile::HIGH_LATENCY_RTT_NS
+                && !demand.prefix
+                && matches!(
+                    demand.feedback,
+                    Feedback::Predicate | Feedback::InitialFilter
+                )
+                && pipeline.pending_expansions == 0
+                && (1..REMOTE_CHUNK_WINDOW).contains(&tasks.pending_count)
+                && tasks.ready_count == 0
+                && tasks.pending_bytes == tasks.pending_count.saturating_mul(MIN_PENDING_BYTES),
             expansion,
             payload,
         })
@@ -310,7 +340,7 @@ impl WorkerScheduler {
     fn payload_window(
         &self,
         pipeline: PipelineOccupancy,
-        limited: bool,
+        demand: TraversalConstraints,
         cold_filter: impl FnOnce() -> bool,
     ) -> Result<SchedulingPurpose, SchedulingStopReason> {
         // The shared byte check already covers all retained work. Only
@@ -321,7 +351,14 @@ impl WorkerScheduler {
         debug_assert!(pipeline.pending_expansions <= pipeline.tasks.pending_count);
         let pending = pipeline.tasks.pending_count - pipeline.pending_expansions;
         let task_count = pending.saturating_add(pipeline.tasks.ready_count);
-        if limited
+        // A static filter can fragment one input into many speculative reads
+        // before the host supplies its first bound. Keep a small local wave
+        // for coalescing. Splitting remote waves costs a full round trip.
+        let initial_wave_full = demand.feedback == Feedback::InitialFilter
+            && (1..ObjectLatencyProfile::HIGH_LATENCY_RTT_NS).contains(&self.rtt_ns)
+            && pending >= LOCAL_FILTER_WINDOW;
+        if demand.limited
+            || initial_wave_full
             || !self.saw_payload
             || task_count >= MAX_PIPELINED_TASKS
             || (task_count >= 2 && cold_filter())
