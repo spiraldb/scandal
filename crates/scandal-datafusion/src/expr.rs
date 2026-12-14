@@ -1,5 +1,5 @@
 //! DataFusion 56 logical `Expr`, physical `PhysicalExpr`, and runtime `DynamicFilterPhysicalExpr`
-//! translation into open `vortex_expr::Expression`s and `scandal::host::DynamicFilter`.
+//! translation into Vortex expressions and dynamic expression sources.
 
 use std::any::Any;
 use std::fmt;

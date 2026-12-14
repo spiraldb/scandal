@@ -13,7 +13,7 @@ use crate::plan::{
     LeafDecodeContext, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet,
 };
 use crate::plan::{RowDomain, RowSequence, SeekGranularity};
-use crate::scan::PartitionRun;
+use crate::scan::frontier::PartitionRun;
 use crate::split::{ExpansionDepth, Splitter, SplitterProgress, WindowedPlan};
 
 #[derive(Debug, Default)]

@@ -12,8 +12,8 @@
 
 pub use crate::probe::sorted::{KeySpanReadPlan, KeySpanRequest, ZoneKeySpans};
 pub use crate::probe::{
-    CompositeKey, FileCursor, KeyEncode, KeySchema, KeyStream, MatchMode, ProbeCache, ProbeKey,
-    RandomProbe, RandomProbeBatch, RandomProbeProgress, RandomProbeState, RandomProbeStats,
-    RandomProbeWave, RowAddress, SortedChunkPlan, SortedFileState, SortedProbe,
-    SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
+    CompositeKey, FileCursor, KeyEncode, KeySchema, MatchMode, ProbeCache, ProbeKey, RandomProbe,
+    RandomProbeBatch, RandomProbeProgress, RandomProbeState, RandomProbeStats, RandomProbeWave,
+    RowAddress, SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState,
+    SortedProbeStats,
 };

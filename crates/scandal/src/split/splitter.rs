@@ -1,9 +1,7 @@
-//! Sans-IO distributed `Splitter` (`Split`, `SplitterState`, `SplitterProgress`, `Splitter`) (`DESIGN.md` §1).
+//! Expand the metadata needed to balance [Split]s with the sans-I/O [Splitter].
 //!
-//! Expands only the minimal `Plan::{Lazy, RowSequence, Zoned, Indexed, Selected, Deleted}` metadata hierarchy required
-//! to produce `target_splits` load-balanced `Split`s through `IoScheduler`, skipping pruned
-//! files and zones via an optional `ScanRequest` and embedding `SplitDescriptor`s with pre-fetched
-//! footer bytes for 0-redundant-GET remote execution.
+//! An optional `ScanRequest` enables file and zone pruning. Each split carries
+//! a root row range, an estimate of live rows and a windowed plan.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -12,11 +10,11 @@ use std::task::{Context, Poll, Waker};
 
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::ScanRequest;
 use crate::compile::EvidenceEvaluator;
 use crate::format::ExpansionRequest;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
+use crate::operator::scan::ScanRequest;
 use crate::plan::{
     AggRequest, DeleteSource, NodeTask, Plan, PreloadedDeletes, RowRestriction, RowSequence,
     RowSpan, SeekGranularity, SelectedPartition,

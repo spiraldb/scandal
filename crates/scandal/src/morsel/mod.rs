@@ -1,4 +1,4 @@
-//! Morsel execution core (`MorselRunner`, `CanonicalSlots`, `ColumnCache`, `Chunking`, `ListPack`, `Agg`).
+//! Morsel execution state, column caching and adaptive filter ordering.
 
 pub mod canonical_slots;
 pub mod col_cache;

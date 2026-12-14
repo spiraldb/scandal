@@ -215,7 +215,7 @@ fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() ->
 
     // Craft custom metadata testing:
     // - omitted `null_count` (`None` -> must stay `None`, NOT `Some(0)`!),
-    // - omitted `nan_count` (`None` -> `CompareMode::Float` STILL prunes `f_clean < 5.0`!),
+    // - omitted `nan_count` (`None` -> `FloatOrder::Ieee754` STILL prunes `f_clean < 5.0`!),
     // - `is_min_max_deprecated() == true` (`old_format = true` -> suppressed!),
     // - `NaN` min bound -> suppressed!
     let mut rg_builder = raw_meta.row_group(0).clone().into_builder();

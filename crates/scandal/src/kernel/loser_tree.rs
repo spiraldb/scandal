@@ -1,4 +1,4 @@
-//! Key-only $K$-way tournament `LoserTree` for Driver 3 (`Merge`: LSM compaction / MoR).
+//! Key-only $K$-way tournament `LoserTree` for `Merge` (LSM compaction / MoR).
 //!
 //! Resolves `DuplicateKeyPolicy::{KeepAll, LastWriteWins, Combine}` in $O(\log K)$ comparisons per item
 //! and detects zero-decode disjoint passthrough opportunities (`PassthroughZone`) when the current

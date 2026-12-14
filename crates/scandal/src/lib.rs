@@ -12,10 +12,10 @@
 //! probes, and merges. Each host owns its wrappers and scheduling.
 //!
 //! An engine supplies a root [Plan], an [operator::scan::ScanRequest] and host resources to
-//! [Scan::builder_with_scheduler]. Binding validates the original physical
+//! [operator::scan::Scan::builder_with_scheduler]. Binding validates the original physical
 //! domain before a worker can discover, compact or publish any rows.
 //! [Layout::prepare] accepts the same query for reusable metadata. Each
-//! [PreparedScan::start] allocates a fresh execution over the shared root.
+//! [operator::scan::PreparedScan::start] allocates a fresh execution over the shared root.
 
 #![allow(
     clippy::absolute_paths,
@@ -60,13 +60,13 @@ pub mod host;
 pub mod io;
 pub mod kernel;
 #[cfg(feature = "merge")]
-pub mod merge;
+mod merge;
 pub mod morsel;
 pub mod operator;
 pub mod plan;
 #[cfg(feature = "probe")]
-pub mod probe;
-pub mod scan;
+mod probe;
+mod scan;
 pub mod session;
 pub mod split;
 pub mod sync;
@@ -85,7 +85,6 @@ pub use cache::{
     encode_aggregate_partials, encode_array, encode_row_set,
 };
 pub use format::Layout;
-pub use format::request::ScanRequest;
 pub use io::{
     ByteRead, DeviceId, DispatchPriority, FetchPriority, IoIntent, IoLimits, IoRequest,
     IoRequestId, IoResponse, IoScheduler, IoScope, IoSession, MemoryPlacement, ObjectId,
@@ -100,8 +99,6 @@ pub use kernel::{
 };
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub use kernel::{CompositeKeySpec, RowKey, RowKeyTable, RowKeyView, SortKeyColumn};
-#[cfg(feature = "merge")]
-pub use merge::{Merge, MergeProgress, MergeState};
 pub use morsel::{
     CanonicalSlots, ColumnCache, ConjunctEwmaTable, DictShortCircuit, ListReadState, ListRegime,
 };
@@ -120,17 +117,6 @@ pub use plan::traits::{
 pub use plan::{
     Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowRestriction, RowSpan,
     UnnestNullHandling, UnnestSpec,
-};
-#[cfg(feature = "probe")]
-pub use probe::{
-    CompositeKey, FileCursor, KeySchema, KeyStream, MatchMode, RandomProbe, RandomProbeBatch,
-    RandomProbeProgress, RandomProbeState, RandomProbeStats, RandomProbeWave, RowAddress,
-    SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
-};
-pub use scan::{
-    ComputeResult, Frontier, InlineExecutor, IssuedCompute, Morsel, PreparedScan, Scan,
-    ScanBuilder, ScanOptions, ScanOrder, ScanWorker, SubtreeRanking, WorkerExecutor,
-    WorkerProgress, WorkerStats, WorkerStep,
 };
 pub use session::{ScanSession, ScanSessionExt};
 pub use split::{Split, Splitter, SplitterProgress, SplitterState};

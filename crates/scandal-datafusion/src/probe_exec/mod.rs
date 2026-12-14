@@ -36,6 +36,7 @@ use scandal::kernel::{ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::operator::probe::{MatchMode, SortedProbe, SortedProbeProgress, SortedProbeStats};
 use scandal::plan::{ColMask, FieldId};
 
+use scandal_tokio::IoPumpMetrics;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
 use vortex_session::VortexSession;
@@ -61,6 +62,8 @@ pub struct ScandalSortedProbeTelemetry {
     pub payload_io_requests: u64,
     /// Pump GETs during the probe interval. Concurrent scans can contribute.
     pub physical_gets: u64,
+    /// Bytes returned to the pump during the same interval.
+    pub bytes_read: u64,
 }
 
 #[derive(Debug)]
@@ -70,9 +73,11 @@ struct SharedProbeCounters {
     key_io_requests: AtomicU64,
     payload_io_requests: AtomicU64,
     physical_gets: AtomicU64,
+    bytes_read: AtomicU64,
     m_skipped: Count,
     m_probed: Count,
     m_gets: Count,
+    m_bytes: Count,
 }
 
 impl SharedProbeCounters {
@@ -83,13 +88,15 @@ impl SharedProbeCounters {
             key_io_requests: AtomicU64::new(0),
             payload_io_requests: AtomicU64::new(0),
             physical_gets: AtomicU64::new(0),
-            m_skipped: MetricBuilder::new(metrics).global_counter("zones_skipped_gallop"),
+            bytes_read: AtomicU64::new(0),
+            m_skipped: MetricBuilder::new(metrics).global_counter("zones_skipped"),
             m_probed: MetricBuilder::new(metrics).global_counter("zones_probed"),
-            m_gets: MetricBuilder::new(metrics).global_counter("io_physical_gets"),
+            m_gets: MetricBuilder::new(metrics).global_counter("physical_gets"),
+            m_bytes: MetricBuilder::new(metrics).global_counter("bytes_read"),
         }
     }
 
-    fn record_partition(&self, stats: SortedProbeStats, total_pump_gets: u64) {
+    fn record_partition(&self, stats: SortedProbeStats) {
         let skipped = u64::try_from(stats.zones_skipped).unwrap_or(u64::MAX);
         let probed = u64::try_from(stats.zones_probed).unwrap_or(u64::MAX);
         let key_io = u64::try_from(stats.key_io_requests).unwrap_or(u64::MAX);
@@ -100,23 +107,20 @@ impl SharedProbeCounters {
         self.payload_io_requests.fetch_add(pay_io, Ordering::AcqRel);
         self.m_skipped.add(stats.zones_skipped);
         self.m_probed.add(stats.zones_probed);
+    }
 
-        let mut prev = self.physical_gets.load(Ordering::Acquire);
-        while total_pump_gets > prev {
-            match self.physical_gets.compare_exchange_weak(
-                prev,
-                total_pump_gets,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    let delta = usize::try_from(total_pump_gets - prev).unwrap_or(usize::MAX);
-                    self.m_gets.add(delta);
-                    break;
-                }
-                Err(actual) => prev = actual,
+    fn record_pump(&self, pump: IoPumpMetrics) {
+        // All partitions observe cumulative totals from one pump. A delayed
+        // partition can report an older snapshot after a newer one.
+        let publish = |peak: &AtomicU64, counter: &Count, observed: u64| {
+            let prev = peak.fetch_max(observed, Ordering::AcqRel);
+            let delta = observed.saturating_sub(prev);
+            if delta > 0 {
+                counter.add(usize::try_from(delta).unwrap_or(usize::MAX));
             }
-        }
+        };
+        publish(&self.physical_gets, &self.m_gets, pump.physical_gets);
+        publish(&self.bytes_read, &self.m_bytes, pump.bytes_read);
     }
 
     fn snapshot(&self) -> ScandalSortedProbeTelemetry {
@@ -126,6 +130,7 @@ impl SharedProbeCounters {
             key_io_requests: self.key_io_requests.load(Ordering::Acquire),
             payload_io_requests: self.payload_io_requests.load(Ordering::Acquire),
             physical_gets: self.physical_gets.load(Ordering::Acquire),
+            bytes_read: self.bytes_read.load(Ordering::Acquire),
         }
     }
 }
@@ -405,8 +410,7 @@ impl ProbeBuild {
             queues[p.min(target_parts - 1)].push_back(probe);
         }
 
-        self.counters
-            .record_partition(SortedProbeStats::default(), io.metrics().physical_gets);
+        self.counters.record_pump(io.metrics());
 
         Ok(Some(TypedPreparedProbe {
             keys: Arc::from(sorted_keys),
@@ -654,8 +658,8 @@ impl<K: ProbeKey> PartitionStreamState<K> {
 impl<K: ProbeKey> Drop for PartitionStreamState<K> {
     fn drop(&mut self) {
         self.finish_probe();
-        self.counters
-            .record_partition(self.agg_stats, self.io.metrics().physical_gets);
+        self.counters.record_partition(self.agg_stats);
+        self.counters.record_pump(self.io.metrics());
         self.baseline.done();
     }
 }
@@ -981,4 +985,37 @@ fn extract_sorted_keys_bytes(
     }
     sort_and_dedup(&mut keys, dir);
     Ok((keys, has_null))
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use scandal_tokio::IoPumpMetrics;
+
+    use super::SharedProbeCounters;
+
+    #[test]
+    fn concurrent_partitions_publish_each_pump_increment_once() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let counters = SharedProbeCounters::new(&metrics);
+        // Partitions can retire out of order. Dispatch can also advance
+        // before byte delivery, and several readers can see the same sample.
+        for (physical_gets, bytes_read) in [(2, 0), (5, 100), (3, 30), (5, 100), (5, 130)] {
+            counters.record_pump(IoPumpMetrics {
+                physical_gets,
+                bytes_read,
+                ..IoPumpMetrics::default()
+            });
+        }
+        let totals = counters.snapshot();
+        assert_eq!((totals.physical_gets, totals.bytes_read), (5, 130));
+        let published = metrics.clone_inner();
+        for (name, expected) in [("physical_gets", 5), ("bytes_read", 130)] {
+            let value = published
+                .iter()
+                .find(|m| m.value().name() == name)
+                .map(|m| m.value().as_usize());
+            assert_eq!(value, Some(expected));
+        }
+    }
 }

@@ -88,6 +88,7 @@ pub struct PartitionRun {
 }
 
 impl PartitionRun {
+    #[cfg(test)]
     /// Bind traversal order without copying children or rebuilding their offsets.
     #[must_use]
     pub fn from_sequence(

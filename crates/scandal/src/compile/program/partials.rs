@@ -108,7 +108,7 @@ mod tests {
     use vortex_expr::root;
 
     use super::ScanProgram;
-    use crate::ScanRequest;
+    use crate::operator::scan::ScanRequest;
     use crate::plan::{AggRequest, CompareOperator, Emit, dynamic, gt, lit};
 
     #[test]

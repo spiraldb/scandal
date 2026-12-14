@@ -131,8 +131,8 @@ Comparing default scan execution against ScanDAL's opt-in DataFusion physical op
 | **`NestedFieldProjectionRule`** | `SELECT user['address']['zip']` (200K nested rows) | **6.54×** NVMe | **2.76×** NVMe | **27.8×** less S3 MiB (`0 B` sibling column I/O) |
 | **`TopKZoneOrderRule`** | `ORDER BY l_orderkey DESC LIMIT 20` (6M rows) | **6.32×** S3 | **12.62×** NVMe | `95%+` zones pruned before I/O |
 | **`AggregatePushdownRule`** | `COUNT`/`MIN`/`MAX`/`SUM` (6M rows) | **4.50×** NVMe | **3.30×** NVMe | **66×** less S3 MiB |
-| **`SortedProbeRule` (Semi-join)** | Sorted semi-join (6M rows) | **9.87×** NVMe (`1.19 ms`) | **8.34×** NVMe (`0.88 ms`) | Skips non-matching key zones |
-| **`SortedProbeRule` (Anti-join)** | Sorted anti-join (6M rows) | **1.41×** NVMe (`8.25 ms`) | **2.40×** NVMe (`1.59 ms`) | `99.2%` key blocks skipped at `0.01%` keys |
+| **`SortedProbeJoinRule` (Semi-join)** | Sorted semi-join (6M rows) | **9.87×** NVMe (`1.19 ms`) | **8.34×** NVMe (`0.88 ms`) | Skips non-matching key zones |
+| **`SortedProbeJoinRule` (Anti-join)** | Sorted anti-join (6M rows) | **1.41×** NVMe (`8.25 ms`) | **2.40×** NVMe (`1.59 ms`) | `99.2%` key blocks skipped at `0.01%` keys |
 
 ---
 
@@ -164,7 +164,7 @@ Comparing default scan execution against ScanDAL's opt-in DataFusion physical op
 | **Q14** (`lineitem ⋈ part`) | `116.5 ms` (`14` GETs) | `122.2 ms` (`8` GETs) | `281.2 ms` (`12` GETs) | `200.6 ms` (`7` GETs) | `190.3 ms` (**`3` GETs**) |
 | **Total** | `753.1 ms` (`180` GETs) | `664.5 ms` (`141` GETs) | `1,429.7 ms` (`43` GETs) | **`666.5 ms`** (**`69` GETs**) | `834.5 ms` (**`17` GETs**) |
 
-*Architectural note: Over Cloud S3 with `SharedIoPump` (`DedicatedThread`) + surviving-zone read announcement wired into `scandal-duckdb`, `ScanDAL (Parquet)` now matches native `read_parquet` (`666.5 ms` vs `664.5 ms`) at **2.0× fewer GETs** (`69` vs `141`) and beats both native `.duckdb` and `read_parquet` on Q1 (`259.2 ms` vs `424.1 ms` / `308.6 ms`) and Q6 (`75.4 ms` vs `100.1 ms` / `121.8 ms`). `ScanDAL (Vortex)` cuts total HTTP GETs by **10.6×** vs native `.duckdb` (`17` vs `180`) and **8.3×** vs `read_parquet` (`17` vs `141`) and wins Q1 outright (`233.8 ms` / `5` GETs), while remaining Vortex Q6 latency (`244.6 ms` / `6` GETs) reflects sequential late-materialization RTTs across `> 1 MiB` column-major gaps.*
+*Architectural note: Over Cloud S3 with `SharedIoPump` on a dedicated thread + surviving-zone read announcement wired into `scandal-duckdb`, `ScanDAL (Parquet)` now matches native `read_parquet` (`666.5 ms` vs `664.5 ms`) at **2.0× fewer GETs** (`69` vs `141`) and beats both native `.duckdb` and `read_parquet` on Q1 (`259.2 ms` vs `424.1 ms` / `308.6 ms`) and Q6 (`75.4 ms` vs `100.1 ms` / `121.8 ms`). `ScanDAL (Vortex)` cuts total HTTP GETs by **10.6×** vs native `.duckdb` (`17` vs `180`) and **8.3×** vs `read_parquet` (`17` vs `141`) and wins Q1 outright (`233.8 ms` / `5` GETs), while remaining Vortex Q6 latency (`244.6 ms` / `6` GETs) reflects sequential late-materialization RTTs across `> 1 MiB` column-major gaps.*
 
 ### DuckDB Full SQL Suites (NVMe)
 
@@ -214,7 +214,7 @@ Additional standalone milestones:
 
 ---
 
-## 5. Multi-Query Runtime, Memory Budgets, `Probe`, `Merge`, & Resilience
+## 5. Multi-Query Runtime, Memory Budgets, probes, `Merge`, & Resilience
 
 ### 7-Query Simultaneous `ScanRuntime` + `S3FifoCache` (`runtime_bench`)
 
@@ -246,17 +246,19 @@ Simulated Cloud S3 (`50 ms` TTFB, `100 MiB/s`, `100K` rows, 3 iterations) across
 - **TPC-H SF=10 Q6 filter (Parquet, NVMe, `64 MiB` `SegmentBudget`)**: **`1.10B rows/s`** (`15.0 GiB/s` logical) at `135 MiB` total process RSS.
 - **TPC-H SF=10 Q1 aggregate (DataFusion, NVMe, `64 MiB` `SegmentBudget`)**: `189.15 ms` with **`+0.1 MiB` RSS delta**.
 
-### `Probe` (Point Lookups & Sorted Semi/Anti-Joins)
+### Point lookups and sorted semi/anti-joins
+
+`scandal::operator::probe` provides `RandomProbe` for row addresses and unsorted keys and `SortedProbe` for ordered keys. Both accept `push_input` and return `NeedInput` when they need more. After `finish_input`, the host keeps stepping until `Done` to collect buffered matches or an unmatched anti-join tail.
 
 | Pattern | Setup | Result |
 | :--- | :--- | :--- |
-| **`Probe::Random` + `S3FifoCache` (Vortex)** | 1,000 row IDs/batch, 6M rows, `s3_50ms` + scan pollution | **`0.50 ms` p50** (**107.1×** faster than uncached), **`99.7%`** hit rate |
-| **`Probe::Random` + `S3FifoCache` (Parquet)** | 1,000 row IDs/batch, 6M rows, `s3_50ms` + scan pollution | **`2.83 ms` p50** (**19.6×** faster than uncached), **`98.6%`** hit rate |
-| **16-Node `ProbeRouter`** | 18% hot-key skew across 16 nodes | Caps max load at **`1.25×`** (vs `3.64×` strict JumpHash), **`92.7%`** hit rate, **3.75×** fewer S3 GETs vs round-robin |
-| **`Probe::Sorted` (Semi-join)** | 0.01% keys, 6M-row Vortex `lineitem`, 8T NVMe / S3 | **19.0×** faster NVMe (`0.63 ms`), **65.0×** fewer S3 bytes (`727/733` zones skipped) |
-| **`Probe::Sorted` (Anti-join / `Exclude`)** | 0.01% keys, 6M rows | Skips **`99.2%`** of key blocks |
+| **`RandomProbe` + `S3FifoCache` (Vortex)** | 1,000 row IDs/batch, 6M rows, `s3_50ms` + scan pollution | **`0.50 ms` p50** (**107.1×** faster than uncached), **`99.7%`** hit rate |
+| **`RandomProbe` + `S3FifoCache` (Parquet)** | 1,000 row IDs/batch, 6M rows, `s3_50ms` + scan pollution | **`2.83 ms` p50** (**19.6×** faster than uncached), **`98.6%`** hit rate |
+| **16-node bounded-load routing** (historical experiment) | 18% hot-key skew across 16 nodes | Caps max load at **`1.25×`** (vs `3.64×` strict JumpHash), **`92.7%`** hit rate, **3.75×** fewer S3 GETs vs round-robin |
+| **`SortedProbe` (Semi-join)** | 0.01% keys, 6M-row Vortex `lineitem`, 8T NVMe / S3 | **19.0×** faster NVMe (`0.63 ms`), **65.0×** fewer S3 bytes (`727/733` zones skipped) |
+| **`SortedProbe` (Anti-join / `Exclude`)** | 0.01% keys, 6M rows | Skips **`99.2%`** of key blocks |
 
-### `Merge` (Zero-Recompression LSM Compaction)
+### `scandal::operator::merge::Merge` (Zero-Recompression LSM Compaction)
 
 | Pattern | Setup | Result |
 | :--- | :--- | :--- |
@@ -302,7 +304,7 @@ cargo bench -p scandal-bench --bench parquet_vs_native
 # Nested List & List<Struct<List>> over simulated Cloud S3 (50 ms TTFB, 100 MiB/s)
 cargo bench -p scandal-bench --bench nested_s3_bench -- --iters 3
 
-# Point lookups (Probe::Random), S3FifoCache, ProbeRouter, & Probe::Sorted
+# Point lookups (RandomProbe), S3FifoCache and SortedProbe
 cargo bench -p scandal-bench --bench probe_bench
 
 # Zero-recompression LSM compaction (Merge) & DataFusion 56 + Parquet head-to-head

@@ -84,6 +84,7 @@ pub struct Morsel {
 }
 
 impl Morsel {
+    #[cfg(test)]
     /// Creates a new [`Morsel`] with no retained outer evidence.
     #[inline]
     #[must_use]
@@ -320,6 +321,7 @@ pub struct Frontier {
 }
 
 impl Frontier {
+    #[cfg(test)]
     /// Creates an empty `Frontier`.
     #[must_use]
     pub fn new() -> Self {

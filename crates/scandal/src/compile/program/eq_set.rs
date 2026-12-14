@@ -154,10 +154,10 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::EqSet;
-    use crate::ScanRequest;
     use crate::compile::{CompiledConjunct, ScanProgram, ZoneStats};
     use crate::format::LayoutDemand;
     use crate::io::{MetadataCache, ObjectIdentity};
+    use crate::operator::scan::ScanRequest;
     use crate::plan::{
         EvidenceCost, IndexEvidence, LazyLayout, LazyNode, NodeIo, Plan, PreparedIndex,
         PruneDecision, SecondaryIndex, col, eq, in_list, lit, or,

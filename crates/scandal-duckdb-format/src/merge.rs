@@ -1,4 +1,4 @@
-//! Driver 3 (`Merge`: $K$-way LSM compaction / Merge-on-Read) integration for pure-Rust `.duckdb`
+//! `Merge` ($K$-way LSM compaction / Merge-on-Read) integration for pure-Rust `.duckdb`
 //! v1.5.2 files (`KeepAll`, `LastWriteWins`, `Combine`, and `0`-decode `MergeProgress::PassthroughZone`
 //! over disjoint `RowGroup`s via DuckDB `BaseStatistics`).
 

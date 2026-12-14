@@ -11,7 +11,7 @@
 //! - `UNNEST` (top-level + nested `Struct -> List`, element filters, mixed parent+element filters,
 //!   `NullHandling` modes, and `HashJoinExec` dynamic filter pushdown + `LIMIT`/`OFFSET`),
 //! - `TopK` (`ORDER BY ... LIMIT K` + `OFFSET`),
-//! - `SemiJoin` / `AntiJoin` (`ScandalSortedProbeExec` + filtered fallback),
+//! - semi-join and anti-join (`ScandalSortedProbeExec` + filtered fallback),
 //! - Empty tables (0-file and 0-row physical files) and all-NULL columns/zones,
 //! - IEEE-754 `NaN` and `-0.0` / `+0.0` bit-exact parity,
 //! - Residual filters (inexact pushed `Decimal128` cast predicates and unpushed DataFusion
@@ -1452,7 +1452,7 @@ async fn default_rules_residual_filters_limit_offset_and_sorted_probe_parity() -
             "SELECT id FROM (SELECT id FROM __TBL__ ORDER BY id ASC LIMIT 10) ORDER BY id DESC LIMIT 4 OFFSET 2",
             true,
         ),
-        // SemiJoin & AntiJoin (unfiltered -> ScandalSortedProbeExec; filtered -> HashJoinExec fallback)
+        // Semi-join and anti-join (unfiltered -> ScandalSortedProbeExec; filtered -> HashJoinExec fallback)
         (
             "SELECT id, region, qty FROM __TBL__ WHERE id IN (SELECT k_id FROM keys WHERE flag = true)",
             false,

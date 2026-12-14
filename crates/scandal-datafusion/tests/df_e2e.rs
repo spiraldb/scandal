@@ -602,12 +602,29 @@ async fn hash_join_dynamic_filter_prunes_zones_on_vortex_and_parquet() -> Vortex
                     let telem = exec.telemetry();
                     probe_dyn_pruned = Some(telem.scan.dynamic_zones_pruned);
                     if let Some(mset) = exec.metrics() {
-                        let s = mset.to_string();
-                        probe_metrics_ok = s.contains("zones_pruned_dynamic")
-                            && s.contains("zones_pruned_static")
-                            && s.contains("rows_emitted")
-                            && s.contains("physical_gets")
-                            && s.contains("bytes_read");
+                        probe_metrics_ok = [
+                            ("dynamic_zones_pruned", telem.scan.dynamic_zones_pruned),
+                            ("static_zones_pruned", telem.scan.static_zones_pruned),
+                            ("rows_emitted", telem.scan.rows_emitted),
+                            ("physical_gets", telem.pump.physical_gets),
+                            ("bytes_read", telem.pump.bytes_read),
+                            ("pump_wakes", telem.pump.pump_wakes),
+                            (
+                                "wake_to_dispatch_ns_sum",
+                                telem.pump.wake_to_dispatch_ns_sum,
+                            ),
+                            (
+                                "wake_to_dispatch_ns_max",
+                                telem.pump.wake_to_dispatch_ns_max,
+                            ),
+                        ]
+                        .into_iter()
+                        .all(|(name, expected)| {
+                            mset.iter().any(|entry| {
+                                entry.value().name() == name
+                                    && entry.value().as_usize() as u64 == expected
+                            })
+                        });
                     }
                 }
                 Ok(TreeNodeRecursion::Continue)
@@ -771,7 +788,7 @@ async fn tpch_three_way_join_and_date32_decimal_predicates_vortex_and_parquet() 
 
     // `orders` (12,000 rows in a SINGLE RowGroup with sorted `o_orderdate` across 6 pages of 2,000
     // rows so `Q5`'s static `o_orderdate` filter prunes RowGroup 0 down to middle pages
-    // `[4_000..8_000)` (`32k`->compacted `4,000` rows) BEFORE runtime `DynamicFilter` evaluates!)
+    // `[4_000..8_000)` (`32k`->compacted `4,000` rows) BEFORE dynamic filter evaluates!)
     let ord_schema = Arc::new(Schema::new(vec![
         Field::new("o_orderkey", DataType::Int64, false),
         Field::new("o_custkey", DataType::Int64, false),
@@ -2254,15 +2271,9 @@ async fn aggregate_pushdown_rule_folds_satisfied_zones_in_zero_leaf_io() -> Vort
             counter("zones_answered_from_metadata"),
             Some(b_tel.zones_answered_from_metadata)
         );
-        assert_eq!(counter("zones_scanned_fallback"), Some(1));
-        assert_eq!(
-            counter("zones_folded_zero_io"),
-            Some(
-                b_tel.aggregate_zones_pruned
-                    + b_tel.nodes_answered_from_metadata
-                    + b_tel.zones_answered_from_metadata
-            )
-        );
+        assert_eq!(counter("zones_with_residual_rows"), Some(1));
+        assert_eq!(counter("physical_gets"), Some(b_tel.physical_gets));
+        assert_eq!(counter("bytes_read"), Some(b_tel.bytes_read));
         vortex_ensure!(
             b_tel.zones_answered_from_metadata == 5
                 && b_tel.nodes_answered_from_metadata == 0
@@ -2283,7 +2294,7 @@ async fn topk_zone_order_rule_prunes_over_80_pct_of_zones() -> VortexResult<()> 
     // highest keys (`[9500..9999]`) sit in zone 17 and the lowest keys (`[0..499]`) sit in zone 14!
     // Without `TopKZoneOrderRule`, scanning sequentially reads 18/20 zones before reaching the top 10.
     // With `TopKZoneOrderRule`, zone 17 is promoted to position 0, tightening `SortExec`'s TopK
-    // `DynamicFilter` on the very first batch and pruning 19/20 (95% >= 80%) of zones in 0 leaf I/O!
+    // dynamic filter on the very first batch and pruning 19/20 (95% >= 80%) of zones in 0 leaf I/O!
     let zone_perm: [i64; 20] = [
         6, 11, 3, 15, 8, 1, 13, 4, 18, 9, 2, 16, 7, 12, 0, 10, 5, 19, 14, 17,
     ];
@@ -2641,9 +2652,23 @@ async fn sorted_probe_join_rule_semi_and_anti_join_parity() -> VortexResult<()> 
             .map_err(|e| vortex_err!("{e}"))?;
         vortex_ensure!(
             format_batches_canonical(&semi_out)? == format_batches_canonical(&semi_oracle)?,
-            "SemiJoin parity mismatch for {fmt:?}"
+            "Semi-join parity mismatch for {fmt:?}"
         );
         let tel = probe_nodes[0].telemetry();
+        let metrics = probe_nodes[0]
+            .metrics()
+            .ok_or_else(|| vortex_err!("missing sorted probe metrics"))?;
+        for (name, expected) in [
+            ("physical_gets", tel.physical_gets),
+            ("bytes_read", tel.bytes_read),
+            ("zones_skipped", tel.zones_skipped),
+        ] {
+            let value = metrics
+                .iter()
+                .find(|m| m.value().name() == name)
+                .map(|m| m.value().as_usize() as u64);
+            assert_eq!(value, Some(expected), "{name} on {fmt:?}");
+        }
         vortex_ensure!(
             tel.zones_skipped > 0,
             "Expected ZoneGallop to skip unmatched zones on {fmt:?}, got {tel:?}"
@@ -2651,7 +2676,7 @@ async fn sorted_probe_join_rule_semi_and_anti_join_parity() -> VortexResult<()> 
 
         assert_sql_parity(&oracle_ctx, &ctx, anti_exists_sql, true).await?;
         assert_sql_parity(&oracle_ctx, &ctx, anti_not_in_null_sql, true).await?;
-        // Mixed residual `FilterExec` (`(k % 2) = 0` stays in `FilterExec` alongside `DynamicFilter`
+        // Mixed residual `FilterExec` (`(k % 2) = 0` stays in `FilterExec` alongside dynamic filter
         // and filters out `k = 1005`, keeping only `k in {1010, 8200}`) must NEVER drop the static filter!
         assert_sql_parity(
             &oracle_ctx,

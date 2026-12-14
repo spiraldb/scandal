@@ -40,7 +40,9 @@ struct Metrics {
     cancelled_early: Gauge,
     physical_gets: Count,
     bytes_read: Count,
-    io_pump_wake_lag_us: Gauge,
+    pump_wakes: Count,
+    wake_to_dispatch_ns_sum: Count,
+    wake_to_dispatch_ns_max: Gauge,
     max_in_flight: Gauge,
     last: Mutex<ScandalExecTelemetry>,
 }
@@ -48,14 +50,18 @@ struct Metrics {
 impl Metrics {
     fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
         Self {
-            static_zones_pruned: MetricBuilder::new(metrics).global_counter("zones_pruned_static"),
+            static_zones_pruned: MetricBuilder::new(metrics).global_counter("static_zones_pruned"),
             dynamic_zones_pruned: MetricBuilder::new(metrics)
-                .global_counter("zones_pruned_dynamic"),
+                .global_counter("dynamic_zones_pruned"),
             rows_emitted: MetricBuilder::new(metrics).global_counter("rows_emitted"),
             cancelled_early: MetricBuilder::new(metrics).gauge("cancelled_early", 0),
             physical_gets: MetricBuilder::new(metrics).global_counter("physical_gets"),
             bytes_read: MetricBuilder::new(metrics).global_counter("bytes_read"),
-            io_pump_wake_lag_us: MetricBuilder::new(metrics).gauge("io_pump_wake_lag_us", 0),
+            pump_wakes: MetricBuilder::new(metrics).global_counter("pump_wakes"),
+            wake_to_dispatch_ns_sum: MetricBuilder::new(metrics)
+                .global_counter("wake_to_dispatch_ns_sum"),
+            wake_to_dispatch_ns_max: MetricBuilder::new(metrics)
+                .gauge("wake_to_dispatch_ns_max", 0),
             max_in_flight: MetricBuilder::new(metrics).gauge("max_in_flight", 0),
             last: Mutex::default(),
         }
@@ -88,8 +94,14 @@ impl Metrics {
         add(&self.bytes_read, prev.pump.bytes_read, next.pump.bytes_read);
         self.cancelled_early
             .set(usize::from(next.scan.cancelled_early));
-        self.io_pump_wake_lag_us
-            .set(usize::try_from(next.pump.max_wake_lag_us()).unwrap_or(usize::MAX));
+        add(&self.pump_wakes, prev.pump.pump_wakes, next.pump.pump_wakes);
+        add(
+            &self.wake_to_dispatch_ns_sum,
+            prev.pump.wake_to_dispatch_ns_sum,
+            next.pump.wake_to_dispatch_ns_sum,
+        );
+        self.wake_to_dispatch_ns_max
+            .set(usize::try_from(next.pump.wake_to_dispatch_ns_max).unwrap_or(usize::MAX));
         self.max_in_flight.set(next.pump.max_in_flight_reads);
     }
 }

@@ -1,4 +1,4 @@
-//! End-to-end Phase 2 Driver 2 (`SortedProbe`) tests over real sorted Vortex files (`F12`, `R9`, `R10`, `S8`).
+//! End-to-end Phase 2 `SortedProbe` tests over real sorted Vortex files (`F12`, `R9`, `R10`, `S8`).
 //!
 //! Validates:
 //! - Real multi-zone Vortex files (`FoR`/`BitPacked` integers, `ALP` floats with `-0.0` patches &

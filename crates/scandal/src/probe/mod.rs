@@ -20,6 +20,6 @@ pub use random::{
     RandomProbeStats, RandomProbeWave, RowAddress,
 };
 pub use sorted::{
-    FileCursor, KeyEncode, KeyStream, MatchMode, ProbeKey, SortedChunkPlan, SortedFileState,
-    SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
+    FileCursor, KeyEncode, MatchMode, ProbeKey, SortedProbe, SortedProbeOrderMode,
+    SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };

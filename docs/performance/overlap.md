@@ -6,21 +6,21 @@ storage profiles. The separate byte target derived from the first
 object's maximum merged extent is gone. So are its completion and
 stall callbacks. Polling without progress can no longer grow a target.
 
-A worker may overlap visits after observing payload I/O. The local count
-includes ready work and pending lease continuations, since a private
-probe can become a read without another claim. Scouts use the existing
-discovery allowance. There is a 128-visit bound on ordinary lookahead,
-and an unobserved adaptive filter starts with at most two visits.
+A worker may overlap work on several subtrees after observing payload I/O. The local count
+includes ready work and pending morsel continuations, since a private
+probe can become a read without another claim. Metadata opens use the existing
+discovery allowance. There is a 128-subtree bound on ordinary lookahead,
+and an unobserved adaptive filter starts with at most two subtrees.
 LIMIT suppresses payload lookahead. The earliest required input and
 the first ready region behind pending opens keep their progress paths.
 Cold-filter and LIMIT decisions do not grant permission to reorder a
 checked reduction.
 
 Physical slots and byte reservations still belong to the I/O scheduler.
-The worker checks estimated bytes before a claim, so a single visit can
+The worker checks estimated bytes before a claim, so a single subtree can
 overshoot its advisory share. Unlimited I/O has a 16 MiB fallback.
-Explicit limits with a budget can provide more. A visit may need several
-requests and a request can satisfy several visits. In particular, a
+Explicit limits with a budget can provide more. A subtree may need several
+requests and a request can satisfy several subtrees. In particular, a
 single transport slot can still merge four adjacent pages. The experiment
 holds the latency profile fixed. Where an adapter supplies no profile,
 merge distance can still affect inferred latency and therefore fusion or
@@ -67,7 +67,7 @@ selective scan.
 
 Swapping the merge settings on alternating remote and 50 µs local
 objects gave the same eight waves and 122.78 simulated ms. A first
-prototype capped visits by physical concurrency and prevented merging
+prototype capped pending subtrees by physical concurrency and prevented merging
 with a single slot. A second, fixed 1 MiB target took 160 ms instead of
 70 ms on the largest adjacent case. Both were discarded. The [transport
 matrix](overlap.csv) includes that second prototype and both host models.

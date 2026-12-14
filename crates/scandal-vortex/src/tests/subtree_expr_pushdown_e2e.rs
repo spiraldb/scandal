@@ -1545,7 +1545,7 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
 }
 
 #[test]
-fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<()> {
+fn lazy_window_and_lazy_table_file_expand_with_late_pushdown() -> VortexResult<()> {
     vx_block_on(|handle| async move {
         let session = make_session().with_handle(handle);
         let n_chunks = 80usize;

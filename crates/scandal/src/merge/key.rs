@@ -1,5 +1,5 @@
 //! Typed ordered `MergeKey` extraction, zero-alloc `RowKeyTable` support, and null-aware
-//! `SortOrder` comparator for Driver 3 (`Merge`).
+//! `SortOrder` comparator for `Merge`.
 
 use std::cmp::Ordering;
 

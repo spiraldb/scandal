@@ -11,12 +11,12 @@ use super::OutputSegmentBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::ScanRequest;
 use crate::cache::ScanKvCache;
 use crate::format::{ExpansionRequest, FileMetadataSink, IndexProbeCounters, ZonePruningCounters};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::ConjunctEwmaTable;
+use crate::operator::scan::ScanRequest;
 use crate::plan::{Chunking, Plan};
 use crate::sync::{OrderBuffer, RowLimit};
 
@@ -26,11 +26,11 @@ use super::{
 };
 
 /// Choose host resources and execution options before starting a scan.
-/// Each call to [`crate::PreparedScan::builder`] creates an independent builder.
+/// Each call to [`crate::operator::scan::PreparedScan::builder`] creates an independent builder.
 /// A started scan can attach workers but its configuration is fixed.
 ///
 /// ```compile_fail,E0599
-/// use scandal::ScanBuilder;
+/// use scandal::operator::scan::ScanBuilder;
 ///
 /// fn reconfigure(builder: ScanBuilder) {
 ///     let scan = builder.start();

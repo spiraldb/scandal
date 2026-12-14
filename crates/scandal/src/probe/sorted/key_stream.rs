@@ -65,11 +65,6 @@ impl<K: ProbeKey> KeyStream<K> {
         self.pending.clear();
     }
 
-    /// Drains all currently ready `KeyRun`s.
-    pub fn drain_runs(&mut self) -> Vec<KeyRun<K>> {
-        self.pending.drain(..).collect()
-    }
-
     /// Drains up to `max_keys` ready `KeyRun`s for bounded-wave `KeyOrdered` probing (`R9`).
     pub fn drain_wave(&mut self, max_keys: usize) -> Vec<KeyRun<K>> {
         let n = max_keys.max(1).min(self.pending.len());
@@ -86,7 +81,7 @@ impl<K: ProbeKey> KeyStream<K> {
         self.encoder.is_finished()
     }
 
-    /// Returns `true` if `finish_keys()` has been called and all `KeyRun`s have been drained.
+    /// Returns `true` if input has closed and all `KeyRun`s have been drained.
     #[must_use]
     pub fn is_done(&self) -> bool {
         self.is_closed() && self.pending.is_empty()
@@ -96,12 +91,6 @@ impl<K: ProbeKey> KeyStream<K> {
     #[must_use]
     pub const fn duplicates_collapsed(&self) -> u64 {
         self.duplicates_collapsed
-    }
-
-    /// Peeks at the currently held trailing run (awaiting next batch or `finish_keys()`).
-    #[must_use]
-    pub const fn held_trailing(&self) -> Option<&KeyRun<K>> {
-        self.encoder.held_trailing()
     }
 }
 

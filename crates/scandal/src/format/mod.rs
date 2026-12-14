@@ -2,7 +2,7 @@
 //! A table adapter can assemble these nodes into a root [crate::Plan]. The
 //! execution host supplies resources and drives the scan without knowing how
 //! the root is stored. Core derives an [ExpansionRequest] for each subtree from the
-//! engine's [crate::ScanRequest] and the current proofs and row restrictions.
+//! engine's [crate::operator::scan::ScanRequest] and the current proofs and row restrictions.
 //!
 //! File-backed nodes use two operations.
 //!

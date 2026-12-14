@@ -14,17 +14,14 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, execute_input_stream};
 use datafusion_datasource::memory::MemorySourceConfig;
 use futures::TryStreamExt;
-use scandal::operator::probe::{MatchMode, SortedProbeStats};
+use scandal::operator::probe::MatchMode;
 
 use super::{PreparedProbe, ProbeBuild, ScandalSortedProbeExec};
 
 impl ScandalSortedProbeExec {
     pub(super) fn sync_native_reads(&self) {
         if let Some(probe) = self.build.native_probe.get() {
-            self.build.counters.record_partition(
-                SortedProbeStats::default(),
-                probe.telemetry().pump.physical_gets,
-            );
+            self.build.counters.record_pump(probe.telemetry().pump);
         }
     }
 }

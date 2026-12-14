@@ -141,10 +141,10 @@ pub struct ScandalProbeHydrateTelemetry {
     pub deferred_columns: u64,
     /// Total I/O targets fetched by `RandomProbe`.
     pub probe_io_targets_fetched: u64,
-    /// Physical read operations issued by Phase 2's `SharedIoPump`.
+    /// Pump reads from opening the probe through batch delivery, after address planning.
     pub physical_gets: u64,
-    /// Physical payload bytes read from storage during Phase 2 hydration.
-    pub physical_bytes_read: u64,
+    /// Bytes returned to the pump over the same interval, including concurrent reads.
+    pub bytes_read: u64,
 }
 
 #[derive(Debug)]
@@ -153,7 +153,7 @@ struct HydrateMetrics {
     deferred_columns: AtomicU64,
     probe_io_targets_fetched: AtomicU64,
     physical_gets: AtomicU64,
-    physical_bytes_read: AtomicU64,
+    bytes_read: AtomicU64,
     m_hydrated: Count,
     m_gets: Count,
     m_bytes: Count,
@@ -166,10 +166,10 @@ impl HydrateMetrics {
             deferred_columns: AtomicU64::new(u64::try_from(deferred_cols).unwrap_or(u64::MAX)),
             probe_io_targets_fetched: AtomicU64::new(0),
             physical_gets: AtomicU64::new(0),
-            physical_bytes_read: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
             m_hydrated: MetricBuilder::new(metrics).global_counter("rows_hydrated"),
-            m_gets: MetricBuilder::new(metrics).global_counter("probe_physical_gets"),
-            m_bytes: MetricBuilder::new(metrics).global_counter("probe_physical_bytes_read"),
+            m_gets: MetricBuilder::new(metrics).global_counter("physical_gets"),
+            m_bytes: MetricBuilder::new(metrics).global_counter("bytes_read"),
         }
     }
 
@@ -179,7 +179,7 @@ impl HydrateMetrics {
         self.probe_io_targets_fetched
             .fetch_add(io_targets, Ordering::Relaxed);
         self.physical_gets.fetch_add(gets, Ordering::Relaxed);
-        self.physical_bytes_read.fetch_add(bytes, Ordering::Relaxed);
+        self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
         self.m_hydrated.add(rows);
         self.m_gets.add(usize::try_from(gets).unwrap_or(usize::MAX));
         self.m_bytes
@@ -192,7 +192,7 @@ impl HydrateMetrics {
             deferred_columns: self.deferred_columns.load(Ordering::Acquire),
             probe_io_targets_fetched: self.probe_io_targets_fetched.load(Ordering::Acquire),
             physical_gets: self.physical_gets.load(Ordering::Acquire),
-            physical_bytes_read: self.physical_bytes_read.load(Ordering::Acquire),
+            bytes_read: self.bytes_read.load(Ordering::Acquire),
         }
     }
 }

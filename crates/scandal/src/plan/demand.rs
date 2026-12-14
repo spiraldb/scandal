@@ -1119,7 +1119,7 @@ fn unbind_lambda_body(expr: &BoundExpression, params: &[FieldName]) -> VortexRes
 
 #[cfg(test)]
 mod tests {
-    use crate::ScanRequest;
+    use crate::operator::scan::ScanRequest;
     use std::sync::Arc;
 
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};

@@ -8,11 +8,15 @@
 //! After a worker is done, collect any worker-local aggregate state once.
 //! Streamed partials arrive in batches.
 
-pub use crate::ScanRequest;
+pub use crate::format::request::ScanRequest;
+#[doc(hidden)]
+pub use crate::scan::group_by::build_zone_group_batch;
 pub use crate::scan::{
-    AccumulatorSet, AccumulatorSlot, ComputeResult, EvidenceAction, EvidenceCostSnapshot,
-    EvidenceEvent, EvidencePolicy, EvidenceSkip, InlineExecutor, IssuedCompute, PreparedScan, Scan,
-    ScanBuilder, ScanLease, ScanOptions, ScanOrder, ScanResourceSnapshot, ScanWorker,
-    SchedulingStopReason, SubtreeRanking, WorkSource, WorkerDependencies, WorkerExecutor,
-    WorkerProgress, WorkerStats, WorkerStep,
+    AccumulatorSet, ComputeResult, EvidenceAction, EvidenceCostSnapshot, EvidenceEvent,
+    EvidencePolicy, EvidenceSkip, InlineExecutor, IssuedCompute, PreparedScan, Scan, ScanBuilder,
+    ScanLease, ScanOptions, ScanOrder, ScanResourceSnapshot, ScanWorker, SchedulingStopReason,
+    SubtreeRanking, WorkSource, WorkerDependencies, WorkerExecutor, WorkerProgress, WorkerStats,
+    WorkerStep,
 };
+#[doc(hidden)]
+pub use crate::scan::{BenchStealPool, BenchWorkerDeque};

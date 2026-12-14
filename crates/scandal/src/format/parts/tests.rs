@@ -10,9 +10,9 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
 use super::PlanPart;
-use crate::ScanRequest;
 use crate::format::{ExpandedFile, ExpansionRequest, LayoutDemand, ZonePruningCounters};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
+use crate::operator::scan::ScanRequest;
 use crate::plan::{LazyLayout, LazyNode, NodeIo, PartitionRowIndex, PartitionSource, Plan};
 
 mod validation;

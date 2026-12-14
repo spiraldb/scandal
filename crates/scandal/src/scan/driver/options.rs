@@ -26,7 +26,7 @@ pub enum EvidencePolicy {
 pub struct ScanOptions {
     /// Emitted batch chunking contract (`Aligned { max_rows: 65_536 }` default).
     pub chunking: Chunking,
-    /// Expected number of concurrent [`ScanWorker`](crate::scan::ScanWorker)s joining this scan (`1` default).
+    /// Expected number of concurrent [`ScanWorker`](crate::operator::scan::ScanWorker)s joining this scan (`1` default).
     pub expected_workers: usize,
     /// Global row-index base offset added to `vortex.row_idx` projections (`0` default).
     pub row_idx_offset: u64,

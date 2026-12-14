@@ -13,8 +13,8 @@ use vortex_session::VortexSession;
 use super::fields::{FieldDemand, Projection};
 use super::metadata_aggregates::ResidualAggregateRows;
 use super::{EvidenceScope, Planner};
-use crate::ScanRequest;
 use crate::compile::{EvidenceEvaluator, ScanProgram};
+use crate::operator::scan::ScanRequest;
 use crate::plan::{
     AggRequest, CompareOperator, ConjunctSatisfaction, Emit, EvidenceCost, FieldPath,
     IndexEvidence, LayoutOutput, PredicateId, RowSet, UnnestSpec, col, dynamic, is_null, lit, lt,

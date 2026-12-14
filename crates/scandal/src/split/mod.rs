@@ -1,4 +1,4 @@
-//! Distributed sans-IO `Splitter` (`Split`, `SplitDescriptor`, `SplitterState`, `SplitterProgress`).
+//! Build balanced splits from a physical plan with the sans-I/O [Splitter].
 
 pub(crate) mod prune;
 pub mod splitter;

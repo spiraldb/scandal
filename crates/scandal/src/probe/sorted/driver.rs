@@ -376,16 +376,6 @@ impl<K: ProbeKey> SortedProbe<K> {
         }
     }
 
-    #[deprecated(note = "use push_input")]
-    pub fn push_keys(&mut self, keys: &[K]) -> VortexResult<()> {
-        self.push_input(keys)
-    }
-
-    #[deprecated(note = "use finish_input")]
-    pub fn finish_keys(&mut self) {
-        self.finish_input();
-    }
-
     /// Returns the current [`SortedProbeState`].
     #[must_use]
     pub const fn state(&self) -> SortedProbeState {
@@ -409,12 +399,6 @@ impl<K: ProbeKey> SortedProbe<K> {
             .map(SortedFileState::cursor)
             .min_by_key(|cursor| cursor.seek_row_hint)
             .unwrap_or_default()
-    }
-
-    #[deprecated(note = "use seek_key_hint")]
-    #[must_use]
-    pub fn seek_hint_key(&self) -> Option<&K> {
-        self.seek_key_hint()
     }
 
     /// Global minimum unscanned zone `min` key across all active `FileCursor`s (`R9`).

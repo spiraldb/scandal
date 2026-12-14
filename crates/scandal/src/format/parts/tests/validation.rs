@@ -12,11 +12,11 @@ use super::{Piece, int, lazy};
 use crate::compile::EvidenceEvaluator;
 use crate::format::{ExpandedFile, ExpansionRequest, LayoutRequirements, OrderedScanRequirement};
 use crate::io::{IoLimits, IoScheduler};
+use crate::operator::scan::{Scan, ScanOrder, ScanRequest, WorkerProgress};
 use crate::plan::{
     ConstantLeaf, Emit, FieldId, LazyLayout, LazyNode, NodeIo, Plan, RowRestriction, RowSet,
 };
 use crate::split::ResolvedDeleteSource;
-use crate::{Scan, ScanOrder, ScanRequest, WorkerProgress};
 
 #[derive(Debug)]
 struct OpenedChunk(Piece);

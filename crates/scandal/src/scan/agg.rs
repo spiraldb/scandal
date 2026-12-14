@@ -46,14 +46,14 @@ impl AggregateBatch {
 
 /// Overflow checking policy applied before `AccumulatorRef::finish`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SumOverflowCheck {
+enum SumOverflowCheck {
     None,
     LegacySum,
     SqlSumV2,
 }
 
 /// Per-aggregate accumulator slot for a scan worker.
-pub enum AccumulatorSlot {
+enum AccumulatorSlot {
     /// 0-I/O row counter for `COUNT(*)` (`req.input.is_none()`).
     CountStar(u64),
     /// Open Vortex `AccumulatorRef` (built-in or custom `AggregateFnVTable`).
@@ -116,7 +116,7 @@ impl fmt::Debug for AccumulatorSlot {
 /// Worker-local aggregate state across all [`AggRequest`]s in `Emit::Aggregate`.
 #[derive(Debug, Default)]
 pub struct AccumulatorSet {
-    pub slots: Vec<AccumulatorSlot>,
+    slots: Vec<AccumulatorSlot>,
 }
 
 impl AccumulatorSet {

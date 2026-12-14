@@ -363,16 +363,6 @@ impl RandomProbe {
         self.finished_input = true;
     }
 
-    #[deprecated(note = "use push_input")]
-    pub fn push_wave(&mut self, wave: RandomProbeWave) -> VortexResult<()> {
-        self.push_input(wave)
-    }
-
-    #[deprecated(note = "use finish_input")]
-    pub fn finish(&mut self) {
-        self.finish_input();
-    }
-
     /// Current explicit state-machine state.
     #[must_use]
     pub fn state(&self) -> RandomProbeState {

@@ -14,11 +14,11 @@ use vortex_error::{VortexResult, vortex_bail};
 use super::{ResolvedDeleteSource, Splitter, SplitterProgress};
 use vortex_expr::bound::lit;
 
-use crate::ScanRequest;
 use crate::compile::ScanProgram;
 use crate::format::ExpansionRequest;
 use crate::format::LayoutDemand;
 use crate::kernel::RowSet;
+use crate::operator::scan::ScanRequest;
 use crate::plan::{
     DeleteSource, LazyLayout, LazyNode, NodeIo, PartitionRowIndex, PartitionSource, Plan,
     PreloadedDeletes, PruneDecision, RowIdLeaf,

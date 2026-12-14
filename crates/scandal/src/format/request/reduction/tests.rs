@@ -14,7 +14,7 @@ use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_error::VortexResult;
 
 use super::ExpansionRequest;
-use crate::ScanRequest;
+use crate::operator::scan::ScanRequest;
 use crate::plan::{AggRequest, LazyLayout, LazyNode, MetadataRequest, NodeIo, Plan, RowDomain};
 use crate::scan::{Scan, ScanOrder};
 

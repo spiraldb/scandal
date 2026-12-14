@@ -2,8 +2,8 @@
 //!
 //! Collapses consecutive duplicate sorted probe keys into `(key, probe_start, probe_count)` runs
 //! while **holding back the trailing run across batch boundaries** until either a strictly greater
-//! key arrives in a subsequent batch or `finish()` is called. Prevents cross-batch duplicate keys
-//! from corrupting `FilterOnly` / `WithProbeOrdinal` `SortedProbe` semantics or blowing up `Frontier`.
+//! key arrives in a subsequent batch or `finish()` is called. This keeps duplicate keys in a
+//! single run and preserves their input positions across batch boundaries.
 
 use std::cmp::Ordering;
 

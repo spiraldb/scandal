@@ -572,7 +572,7 @@ fn loser_tree_merge_decoded_runs(
     Ok(out_chunks)
 }
 
-/// Scandal Zero-Recompression Compactor: Driver 3 `Merge` + [`VortexPassthroughWriter`].
+/// Scandal Zero-Recompression Compactor: `Merge` + [`VortexPassthroughWriter`].
 async fn bench_zero_recompress_passthrough(
     session: &VortexSession,
     wl: &PreparedWorkload,

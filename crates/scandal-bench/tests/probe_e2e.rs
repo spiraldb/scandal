@@ -1,4 +1,4 @@
-//! End-to-end Driver 4 (`RandomProbe`) integration tests over real Vortex and Parquet files:
+//! End-to-end `RandomProbe` integration tests over real Vortex and Parquet files:
 //! 1. **Unsorted streaming `_row_id` waves (`RandomProbeWave::RowIds`)** across multi-file Vortex + Parquet
 //!    plans (including `Plan::Deleted` row filtering): verifies exact caller `request_idx` scatter
 //!    ordering, duplicate `_row_id` handling, missing/deleted/out-of-bounds `found: Mask == false`,
@@ -8,8 +8,6 @@
 //!    verifies zone pruning (`zones_pruned > 0`), 2-stage late materialization, exact caller-order
 //!    scatter, and **Zipfian (`skew = 1.1`) multi-wave `S3FifoCache` warming (`>= 80%` hit rate in
 //!    waves 2..=6 and dramatically fewer physical GETs!)** while surviving cold one-hit-wonder bursts!
-//! 3. **Cluster-affinity `ProbeRouter`** end-to-end routing across 4 `RandomProbe` reader nodes with
-//!    bounded-load hot-key spillover (`max_load_factor = 1.25`) and exact coordinator response reassembly!
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -136,9 +134,9 @@ fn drive_probe_wave(
             RandomProbeProgress::Batch(b) => return Ok((b, io)),
             RandomProbeProgress::Yield => {}
             RandomProbeProgress::Blocked(_) => {
-                let step_io = pump_multi_objects(probe.scheduler(), objects);
-                io.gets += step_io.gets;
-                io.bytes += step_io.bytes;
+                let pump_stats = pump_multi_objects(probe.scheduler(), objects);
+                io.gets += pump_stats.gets;
+                io.bytes += pump_stats.bytes;
             }
             other => vortex_bail!("unexpected RandomProbe progress while driving wave: {other:?}"),
         }

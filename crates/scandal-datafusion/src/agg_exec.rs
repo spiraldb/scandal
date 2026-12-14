@@ -387,7 +387,7 @@ pub struct ScandalAggTelemetry {
     /// Reads dispatched by the pump, including driver cache hits.
     pub physical_gets: u64,
     /// Bytes returned to the pump. A storage driver may read a wider range.
-    pub bytes_transferred: u64,
+    pub bytes_read: u64,
 }
 
 /// Publish one completed run to the host. DataFusion's counters accumulate
@@ -400,8 +400,7 @@ struct SharedAggCounters {
     zones_answered_from_metadata: Count,
     zones_with_residual_rows: Count,
     physical_gets: Count,
-    bytes_transferred: Count,
-    legacy_resolved: Count,
+    bytes_read: Count,
 }
 
 impl SharedAggCounters {
@@ -412,21 +411,20 @@ impl SharedAggCounters {
             aggregate_zones_pruned: counter("aggregate_zones_pruned"),
             nodes_answered_from_metadata: counter("nodes_answered_from_metadata"),
             zones_answered_from_metadata: counter("zones_answered_from_metadata"),
-            zones_with_residual_rows: counter("zones_scanned_fallback"),
-            physical_gets: counter("io_physical_gets"),
-            bytes_transferred: counter("bytes_scanned"),
-            legacy_resolved: counter("zones_folded_zero_io"),
+            zones_with_residual_rows: counter("zones_with_residual_rows"),
+            physical_gets: counter("physical_gets"),
+            bytes_read: counter("bytes_read"),
         }
     }
 
-    fn record(&self, t: &HostScanTelemetry, physical_gets: u64, bytes_transferred: u64) {
+    fn record(&self, t: &HostScanTelemetry, physical_gets: u64, bytes_read: u64) {
         let snapshot = ScandalAggTelemetry {
             aggregate_zones_pruned: t.aggregate_zones_pruned,
             nodes_answered_from_metadata: t.nodes_answered_from_metadata,
             zones_answered_from_metadata: t.zones_answered_from_metadata,
             zones_with_residual_rows: t.zones_with_residual_rows,
             physical_gets,
-            bytes_transferred,
+            bytes_read,
         };
         let add =
             |count: &Count, value: u64| count.add(usize::try_from(value).unwrap_or(usize::MAX));
@@ -447,15 +445,7 @@ impl SharedAggCounters {
             snapshot.zones_with_residual_rows,
         );
         add(&self.physical_gets, snapshot.physical_gets);
-        add(&self.bytes_transferred, snapshot.bytes_transferred);
-        // Existing dashboards expect this mixed total. It cannot establish
-        // a zone count or the absence of I/O.
-        add(
-            &self.legacy_resolved,
-            t.aggregate_zones_pruned
-                .saturating_add(t.nodes_answered_from_metadata)
-                .saturating_add(t.zones_answered_from_metadata),
-        );
+        add(&self.bytes_read, snapshot.bytes_read);
         *self.latest.lock() = snapshot;
     }
 

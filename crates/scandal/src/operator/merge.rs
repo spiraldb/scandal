@@ -6,6 +6,7 @@
 //! waiter. Finishing the writer can still report an error after the last batch.
 
 pub use crate::kernel::DuplicateKeyPolicy;
+pub use crate::merge::key::ExtractedKeys;
 pub use crate::merge::{
     Merge, MergeKey, MergeProgress, MergeState, MergeStats, PayloadCombineMode,
 };

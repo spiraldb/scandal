@@ -9,9 +9,9 @@ use parking_lot::Mutex;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
-use crate::ScanRequest;
 use crate::format::{ExpansionRequest, LayoutHints, LayoutRequirements};
 use crate::io::{IoLimits, IoScheduler};
+use crate::operator::scan::ScanRequest;
 use crate::plan::{Emit, FieldId, LazyLayout, LazyNode, NodeIo, Plan};
 
 use super::{Scan, ScanOrder, WorkerProgress};

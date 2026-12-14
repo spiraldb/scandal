@@ -68,7 +68,7 @@ fn expand(
     scheduler: &Arc<IoScheduler>,
     file: &Bytes,
 ) -> VortexResult<(Arc<Plan>, usize)> {
-    expand_query(
+    expand_with_demand(
         node,
         ScanRequest::project_masks(node.dtype(), None, &[FieldMask::All])?
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
@@ -77,7 +77,7 @@ fn expand(
     )
 }
 
-fn expand_query(
+fn expand_with_demand(
     node: &ParquetLazyFileNode,
     request: ExpansionRequest,
     scheduler: &Arc<IoScheduler>,
@@ -171,7 +171,7 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
         &[FieldMask::Exact(FieldPath::from_name("v"))],
     )?
     .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-    let (plan, _) = expand_query(&node, query, &sched, &file)?;
+    let (plan, _) = expand_with_demand(&node, query, &sched, &file)?;
     assert_eq!(plan.estimated_physical_rows(), ROWS as u64);
 
     // The projection doesn't hide a type mismatch in a column the scan decodes.
@@ -184,7 +184,7 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
         &[FieldMask::Exact(FieldPath::from_name("id"))],
     )?
     .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-    let err = expand_query(&node, query, &sched, &file).map(|_| ());
+    let err = expand_with_demand(&node, query, &sched, &file).map(|_| ());
     assert!(
         err.as_ref()
             .is_err_and(|e| e.to_string().contains("does not match the table schema")),
@@ -204,14 +204,14 @@ fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()>
 
     // The first row group cannot match. Dropping it would shift the second
     // group's file ordinals under an enclosing delete mask.
-    let (pruned, _) = expand_query(
+    let (pruned, _) = expand_with_demand(
         &node,
         query.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
         &sched,
         &file,
     )?;
     assert_eq!(pruned.estimated_physical_rows(), ROWS as u64 / 2);
-    let (aligned, _) = expand_query(
+    let (aligned, _) = expand_with_demand(
         &node,
         query
             .with_requirements(LayoutRequirements {
@@ -256,7 +256,7 @@ fn preloaded_footer_defers_bloom_and_page_reads() -> VortexResult<()> {
         dtype,
         ParquetSession::new(),
     );
-    let (plan, reads) = expand_query(&node, query, &sched, &file)?;
+    let (plan, reads) = expand_with_demand(&node, query, &sched, &file)?;
     // The footer eliminates group 1. Group 0 still has a legal Bloom probe,
     // so neither its page indexes nor its Bloom filter are needed at open.
     assert_eq!(plan.estimated_physical_rows(), ROWS as u64 / 2);

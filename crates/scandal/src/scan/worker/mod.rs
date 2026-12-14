@@ -3,7 +3,7 @@
 //! `ScanWorker::poll()` runs only cheap metadata/planning transitions and submits coalescable
 //! I/O up to the adaptive per-worker `SegmentBudget` cap across multiple active pipeline slots
 //! (including `Plan::Lazy` footers, `RequiresIo` waves, `Filter -> Project`, and `Plan::List` waves),
-//! handing pure-CPU [`crate::scan::IssuedCompute`] units back to the host via [`WorkerStep::Compute`].
+//! handing pure-CPU [`crate::operator::scan::IssuedCompute`] units back to the host via [`WorkerStep::Compute`].
 
 #![allow(clippy::type_complexity)]
 
