@@ -39,6 +39,10 @@ impl Sources {
         self.zones.is_some() || !self.indexes.is_empty()
     }
 
+    pub(super) fn has_indexes(&self) -> bool {
+        !self.indexes.is_empty()
+    }
+
     pub(super) fn bounds(&self) -> Option<&ZoneBounds> {
         self.zones.as_ref().map(|(_, bounds)| bounds)
     }

@@ -3,6 +3,7 @@
 use super::reads::ReadDependencies;
 use super::*;
 use crate::scan::compute::should_use_full_span;
+use crate::scan::planner::evaluation::{DictionaryInput, Evaluation};
 use crate::scan::planner::fields::FieldDemand;
 
 impl ScanWorker {
@@ -60,26 +61,16 @@ impl ScanWorker {
         order: Vec<usize>,
         mut active_rows: RowSet,
     ) -> VortexResult<()> {
-        let plan = Arc::clone(&execution.morsel.plan);
-        let Plan::Struct { .. } = plan.as_ref() else {
-            return self.advance_filter_step(
-                execution,
-                order,
-                0,
-                active_rows,
-                &ReadBuffers::empty(),
-            );
-        };
         let program = Arc::clone(self.planner.request.program());
         let mut io_candidates = Vec::new();
 
-        // Pass 1: evaluate all in-memory zone maps synchronously (0 I/O, 0 task allocs).
+        // Apply resident proofs before pricing any optional cold work.
         for &c_idx in &order {
             Selection::new(&active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
-            if execution
-                .satisfaction_by_slot
-                .get(c_idx)
-                .is_some_and(ConjunctSatisfaction::is_all)
+            if self
+                .planner
+                .residuals(&execution.satisfaction_by_slot)
+                .covers(c_idx)
             {
                 continue;
             }
@@ -137,6 +128,9 @@ impl ScanWorker {
         self.advance_filter_step(execution, order, 0, active_rows, &ReadBuffers::empty())
     }
 
+    /// The cursor only orders attempts. A declined strategy does not
+    /// discharge the predicate. Projection derives its own inputs from
+    /// the remaining proofs, including attempts before this cursor.
     pub(super) fn advance_filter_step(
         &mut self,
         mut execution: MorselExecution,
@@ -154,10 +148,10 @@ impl ScanWorker {
         while step < order.len() {
             let c_idx = order[step];
             Selection::new(&active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
-            if execution
-                .satisfaction_by_slot
-                .get(c_idx)
-                .is_some_and(ConjunctSatisfaction::is_all)
+            if self
+                .planner
+                .residuals(&execution.satisfaction_by_slot)
+                .covers(c_idx)
             {
                 step += 1;
                 continue;
@@ -188,322 +182,190 @@ impl ScanWorker {
             }
 
             let is_struct_root = matches!(execution.morsel.plan.as_ref(), Plan::Struct { .. });
-            let mut nested_filter = None;
-            let (filter_fields_opt, root_validity_plan): (
-                Option<Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>>,
-                Option<Arc<Plan>>,
-            ) = match execution.morsel.plan.as_ref() {
-                Plan::Struct { fields, .. } => {
-                    let val_plan = fields.validity()?;
-                    let f_masks = conjunct.filter_cols.to_field_masks(fields.dtype());
-                    let sf_opt = fields.dtype().as_struct_fields_opt();
-                    let resolved: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)> = fields
-                        .field_plans(&f_masks)?
-                        .into_iter()
-                        .map(|(idx, p)| {
-                            let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                                Some(name) => {
-                                    FieldMaskOps::step(&f_masks, &Field::Name(name.clone()))
+            let (filter_fields, root_validity_plan) =
+                match Evaluation::bind(&execution.morsel.plan, conjunct)? {
+                    Evaluation::WithProjection => {
+                        step += 1;
+                        continue;
+                    }
+                    Evaluation::Nested(node, predicate) => {
+                        let eval_rows = self
+                            .planner
+                            .residuals(&execution.satisfaction_by_slot)
+                            .outstanding(c_idx, &active_rows)
+                            .into_owned();
+                        let is_partial = eval_rows.len() < active_rows.len();
+                        let generation = self
+                            .planner
+                            .updates
+                            .get(c_idx)
+                            .and_then(Option::as_ref)
+                            .map(|updates| updates.version());
+                        let mut task =
+                            self.spawn_nested_filter_task(node, eval_rows.clone(), predicate);
+                        // Keep immediate completions in this loop, including unsupported hooks.
+                        // Only a suspended filter needs to own the morsel and its continuation.
+                        let waker = Waker::from(Arc::clone(&self.wake_queue));
+                        match task.poll(&mut Context::from_waker(&waker))? {
+                            Poll::Pending => {
+                                self.slots.push(WorkerTask::PendingNodeTask {
+                                    estimated_bytes: buffers.total_bytes(),
+                                    pending: PendingNodeTask::NestedFilter {
+                                        generation,
+                                        execution,
+                                        order,
+                                        step,
+                                        active_rows,
+                                        eval_rows,
+                                        is_partial,
+                                        carried_bufs: buffers.clone(),
+                                        task,
+                                    },
+                                });
+                                return Ok(());
+                            }
+                            Poll::Ready(None) => {} // Leave the conjunct in the residual.
+                            Poll::Ready(Some(matched)) => {
+                                active_rows = self.apply_nested_filter(
+                                    &mut execution,
+                                    c_idx,
+                                    generation,
+                                    &active_rows,
+                                    &eval_rows,
+                                    is_partial,
+                                    matched,
+                                );
+                                if active_rows.is_empty() {
+                                    self.prune_morsel(execution);
+                                    return Ok(());
                                 }
-                                None => vec![FieldMask::All],
-                            };
-                            (FieldId(idx), p, child_masks)
-                        })
-                        .collect();
-                    let val_has_nested = val_plan
-                        .as_deref()
-                        .is_some_and(|vp| ReadGoal::Collect.needs_stage(vp, &[FieldMask::All]));
-                    if val_has_nested
-                        || resolved
-                            .iter()
-                            .any(|(_, p, m)| ReadGoal::Collect.needs_stage(p, m))
-                    {
-                        // If this conjunct targets a single `Plan::Nested` column (with no
-                        // struct-level validity) and the `NestedNode` implements `eval_filter`,
-                        // evaluate it early during Wave-1 filtering so rejected rows never
-                        // trigger decoding of projected sibling columns.
-                        if val_plan.is_none()
-                            && resolved.len() == 1
-                            && let Plan::Nested(nested_node) = resolved[0].1.as_ref()
-                            && let Some((_, col_expr)) = &conjunct.single_col_expr
-                        {
-                            nested_filter = Some((Arc::clone(nested_node), col_expr.clone()));
+                                if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot)
+                                {
+                                    execution.morsel.live_rows = active_rows;
+                                    return self
+                                        .rerun_invalidated_dynamic_filter(execution, buffers);
+                                }
+                                if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
+                                    return Ok(());
+                                }
+                            }
                         }
-                        (None, None)
-                    } else {
-                        (Some(resolved), val_plan)
+                        step += 1;
+                        continue;
                     }
-                }
-                Plan::Nested(node) => {
-                    nested_filter = Some((Arc::clone(node), conjunct.eval.clone()));
-                    (None, None)
-                }
-                Plan::Leaf(_) => {
-                    let cols = if conjunct.filter_cols.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![(
-                            FieldId(0),
-                            Arc::clone(&execution.morsel.plan),
-                            vec![FieldMask::All],
-                        )]
-                    };
-                    (Some(cols), None)
-                }
-                _ if peel_dict_plan(&execution.morsel.plan).is_some() => {
-                    let cols = if conjunct.filter_cols.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![(
-                            FieldId(0),
-                            Arc::clone(&execution.morsel.plan),
-                            vec![FieldMask::All],
-                        )]
-                    };
-                    (Some(cols), None)
-                }
-                _ => (None, None),
-            };
-
-            if let Some((node, predicate)) = nested_filter {
-                let eval_rows = self
-                    .planner
-                    .residuals(&execution.satisfaction_by_slot)
-                    .outstanding(c_idx, &active_rows)
-                    .into_owned();
-                let is_partial = eval_rows.len() < active_rows.len();
-                let generation = self
-                    .planner
-                    .updates
-                    .get(c_idx)
-                    .and_then(Option::as_ref)
-                    .map(|updates| updates.version());
-                let mut task = self.spawn_nested_filter_task(node, eval_rows.clone(), predicate);
-                // Keep immediate completions in this loop, including unsupported hooks.
-                // Only a suspended filter needs to own the morsel and its continuation.
-                let waker = Waker::from(Arc::clone(&self.wake_queue));
-                match task.poll(&mut Context::from_waker(&waker))? {
-                    Poll::Pending => {
-                        self.slots.push(WorkerTask::PendingNodeTask {
-                            estimated_bytes: buffers.total_bytes(),
-                            pending: PendingNodeTask::NestedFilter {
-                                generation,
-                                execution,
-                                order,
-                                step,
-                                active_rows,
-                                eval_rows,
-                                is_partial,
-                                carried_bufs: buffers.clone(),
-                                task,
-                            },
-                        });
-                        return Ok(());
-                    }
-                    Poll::Ready(None) => {} // Leave the conjunct in the residual.
-                    Poll::Ready(Some(matched)) => {
-                        active_rows = self.apply_nested_filter(
-                            &mut execution,
-                            c_idx,
-                            generation,
-                            &active_rows,
-                            &eval_rows,
-                            is_partial,
-                            matched,
-                        );
-                        if active_rows.is_empty() {
-                            self.prune_morsel(execution);
-                            return Ok(());
-                        }
-                        if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
-                            execution.morsel.live_rows = active_rows;
-                            return self.rerun_invalidated_dynamic_filter(execution, buffers);
-                        }
-                        if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
-                            return Ok(());
-                        }
-                    }
-                }
+                    Evaluation::Fields { fields, validity } => (fields, validity),
+                };
+            // Independent column paths and comparisons of several fields.
+            if let Some(candidate) = self.path_evidence(c_idx, &mut execution, &mut active_rows)?
+                && let Some((tasks, estimated_bytes)) = self.spawn_path_evidence(
+                    [candidate],
+                    &mut execution,
+                    &order[step..],
+                    &active_rows,
+                )
+            {
+                let _ = self.poll_pending_evidence_slot(
+                    PendingEvidence::Fields {
+                        execution,
+                        order,
+                        step,
+                        active_rows,
+                        carried_bufs: buffers.clone(),
+                        tasks,
+                    },
+                    estimated_bytes,
+                )?;
+                return Ok(());
+            }
+            if active_rows.is_empty() {
+                self.prune_morsel(execution);
+                return Ok(());
+            }
+            let eval_rows = self
+                .planner
+                .residuals(&execution.satisfaction_by_slot)
+                .outstanding(c_idx, &active_rows)
+                .into_owned();
+            if eval_rows.is_empty() {
+                Selection::new(&active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
+                step += 1;
+                continue;
             }
 
-            if let Some(filter_fields) = filter_fields_opt {
-                // Independent column paths and comparisons of several fields.
-                if let Some(candidate) =
-                    self.path_evidence(c_idx, &mut execution, &mut active_rows)?
-                    && let Some((tasks, estimated_bytes)) = self.spawn_path_evidence(
-                        [candidate],
-                        &mut execution,
-                        &order[step..],
-                        &active_rows,
-                    )
-                {
-                    let _ = self.poll_pending_evidence_slot(
-                        PendingEvidence::Fields {
-                            execution,
-                            order,
-                            step,
-                            active_rows,
-                            carried_bufs: buffers.clone(),
-                            tasks,
-                        },
-                        estimated_bytes,
-                    )?;
-                    return Ok(());
-                }
-                if active_rows.is_empty() {
-                    self.prune_morsel(execution);
-                    return Ok(());
-                }
-                if execution
-                    .satisfaction_by_slot
-                    .get(c_idx)
-                    .is_some_and(ConjunctSatisfaction::is_all)
-                {
-                    step += 1;
-                    continue;
-                }
+            let is_partial = eval_rows.len() < active_rows.len();
 
-                let eval_rows = self
+            // A cached bitmap can discharge this predicate before any filter reads.
+            if let Some((kv, key)) = self.bitmap_lookup(&mut execution, c_idx) {
+                let active = Self::spawn_kv_lookup(
+                    &kv,
+                    key,
+                    KvLookupContinuation::MorselFilterBitmap {
+                        execution,
+                        order,
+                        step,
+                        c_idx,
+                        active_rows,
+                        carried_bufs: buffers.clone(),
+                    },
+                );
+                self.poll_pending_kv_slot(active, buffers.total_bytes())?;
+                return Ok(());
+            }
+
+            if !is_partial
+                && let [(field, _, _)] = filter_fields.as_slice()
+                && let Some(DictionaryInput {
+                    target_path,
+                    top_col,
+                    ancestor_validities,
+                    codes_plan,
+                    values_plan,
+                    share_id,
+                }) = self
                     .planner
-                    .residuals(&execution.satisfaction_by_slot)
-                    .outstanding(c_idx, &active_rows)
-                    .into_owned();
-                if eval_rows.is_empty() {
-                    Selection::new(&active_rows, &mut execution.satisfaction_by_slot)
-                        .promote(c_idx);
-                    step += 1;
-                    continue;
-                }
-
-                let is_partial = eval_rows.len() < active_rows.len();
-
-                // 1b. Tier-1 (`PredicateBitmap`) KV cache probe before submitting filter I/O.
-                if let Some((kv, key)) = self.bitmap_lookup(&mut execution, c_idx) {
-                    let active = Self::spawn_kv_lookup(
-                        &kv,
-                        key,
-                        KvLookupContinuation::MorselFilterBitmap {
-                            execution,
-                            order,
-                            step,
-                            c_idx,
-                            active_rows,
-                            carried_bufs: buffers.clone(),
-                        },
+                    .dictionary_input(&execution, c_idx, *field, &active_rows)?
+            {
+                if let Some(cached) = self.lookup_dict_filter_cache(share_id, &values_plan, c_idx) {
+                    return self.apply_cached_dict_values_step(
+                        execution,
+                        order,
+                        step,
+                        active_rows,
+                        target_path,
+                        top_col,
+                        ancestor_validities,
+                        codes_plan,
+                        share_id,
+                        cached,
+                        buffers,
                     );
-                    self.poll_pending_kv_slot(active, buffers.total_bytes())?;
-                    return Ok(());
                 }
-
-                // 2. `Plan::Dict` value pushdown with cross-morsel cache (supports arbitrary `FieldPath`).
-                if !is_partial
-                    && filter_fields.len() == 1
-                    && let Some((cand_path, _)) = &conjunct.single_path_expr
-                    && let Some(resolved_path) =
-                        resolve_path_in_plan(&execution.morsel.plan, cand_path)?
-                    && let Some((codes_plan, values_plan, share_id)) =
-                        peel_dict_plan(&resolved_path.leaf_plan)
-                {
-                    let effective_nullable = WindowedPlan::dtype(codes_plan).is_nullable()
-                        || resolved_path.any_ancestor_nullable;
-                    let elig = match conjunct.dict_pushdown_path() {
-                        DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
-                            if !effective_nullable =>
-                        {
-                            DictPushdownCompiler::check_path_with_nullability(&conjunct.eval, false)
-                        }
-                        DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
-                            if self
-                                .planner
-                                .updates
-                                .get(c_idx)
-                                .and_then(Option::as_ref)
-                                .is_some() =>
-                        {
-                            DictPushdownCompiler::check_path_with_nullability(
-                                &ScanProgram::snapshot_dynamic_expr(&conjunct.eval),
-                                effective_nullable,
-                            )
-                        }
-                        other => other.clone(),
-                    };
-                    let top_col = resolved_path.top_field_id;
-                    let top_cached = execution
-                        .decode_cache
-                        .col_cache
-                        .get(program.slot_for_field_id(top_col), &active_rows)
-                        .is_some();
-                    let path_cached = program
-                        .slot_for_path(cand_path)
-                        .is_some_and(|s| execution.decode_cache.col_cache.has(s, &active_rows));
-                    if let DictPushdownEligibility::Eligible(target_path) = elig
-                        && &target_path == cand_path
-                        && filter_fields[0].0 == top_col
-                        && !top_cached
-                        && !path_cached
-                    {
-                        let codes_plan = Arc::clone(codes_plan);
-                        let ancestor_validities = resolved_path.ancestor_validities;
-                        if let Some(cached) =
-                            self.lookup_dict_filter_cache(share_id, values_plan, c_idx)
-                        {
-                            return self.apply_cached_dict_values_step(
-                                execution,
-                                order,
-                                step,
-                                active_rows,
-                                target_path,
-                                top_col,
-                                ancestor_validities,
-                                codes_plan,
-                                share_id,
-                                cached,
-                                buffers,
-                            );
-                        }
-                        let values_plan = Arc::clone(values_plan);
-                        let val_rows = values_plan.dictionary_value_rows()?;
-                        let mut val_reqs = Vec::new();
-                        execution.collect_reads(
-                            self.planner.request.program(),
-                            &values_plan,
-                            &val_rows,
-                            &mut val_reqs,
-                        )?;
-                        let (carried, mut missing_vals) = buffers.prepare_reads(val_reqs);
-                        if !missing_vals.is_empty() {
-                            let fused = self.maybe_fuse_late_mat_reads(
-                                &mut execution,
-                                &decode_cols,
-                                &order,
-                                step,
-                                &active_rows,
-                                &carried,
-                                Some((&codes_plan, &ancestor_validities)),
-                                &mut missing_vals,
-                            );
-                            if fused {
-                                self.flush_telemetry();
-                            }
-                            return self.submit_io(
-                                execution,
-                                MorselResumePoint::DictValues {
-                                    order,
-                                    step,
-                                    active_rows,
-                                    target_path,
-                                    top_col,
-                                    ancestor_validities,
-                                    codes_plan,
-                                    values_plan,
-                                    share_id,
-                                },
-                                missing_vals,
-                                carried,
-                            );
-                        }
-                        return self.queue_dict_values_compute(
-                            execution,
+                let val_rows = values_plan.dictionary_value_rows()?;
+                let mut val_reqs = Vec::new();
+                execution.collect_reads(
+                    self.planner.request.program(),
+                    &values_plan,
+                    &val_rows,
+                    &mut val_reqs,
+                )?;
+                let (carried, mut missing_vals) = buffers.prepare_reads(val_reqs);
+                if !missing_vals.is_empty() {
+                    let fused = self.maybe_fuse_late_mat_reads(
+                        &mut execution,
+                        &decode_cols,
+                        &order,
+                        step,
+                        &active_rows,
+                        &carried,
+                        Some((&codes_plan, &ancestor_validities)),
+                        &mut missing_vals,
+                    );
+                    if fused {
+                        self.flush_telemetry();
+                    }
+                    return self.submit_io(
+                        execution,
+                        MorselResumePoint::DictValues {
                             order,
                             step,
                             active_rows,
@@ -513,17 +375,33 @@ impl ScanWorker {
                             codes_plan,
                             values_plan,
                             share_id,
-                            carried,
-                        );
-                    }
+                        },
+                        missing_vals,
+                        carried,
+                    );
                 }
+                return self.queue_dict_values_compute(
+                    execution,
+                    order,
+                    step,
+                    active_rows,
+                    target_path,
+                    top_col,
+                    ancestor_validities,
+                    codes_plan,
+                    values_plan,
+                    share_id,
+                    carried,
+                );
+            }
 
-                // 3. Projected-filter coalescing & read collection.
-                let morsel_rows = execution
-                    .morsel
-                    .plan
-                    .require_exact_physical_rows("morsel filters")?;
-                let use_full_span = should_use_full_span(
+            // Bind physical reads for the exact evaluation.
+            let morsel_rows = execution
+                .morsel
+                .plan
+                .require_exact_physical_rows("morsel filters")?;
+            let use_full_span = !is_partial
+                && should_use_full_span(
                     &execution,
                     &program,
                     conjunct,
@@ -533,202 +411,187 @@ impl ScanWorker {
                     &active_rows,
                     morsel_rows,
                 );
-                let full_rows = use_full_span.then(|| RowSet::from_range(0..morsel_rows));
-                let mut col_needs_full: Vec<bool> = Vec::with_capacity(filter_fields.len());
-                let mut reqs = Vec::new();
-                for (id, child, child_masks) in &filter_fields {
-                    if let Some(full_rs) = &full_rows {
-                        col_needs_full.push(true);
-                        let slot = program.slot_for_field_id(*id);
-                        if execution
-                            .decode_cache
-                            .col_cache
-                            .get_full(slot, morsel_rows)
-                            .is_none()
-                        {
-                            let field_plan_path = PlanPath::root_field(id.0);
-                            execution.collect_reads_at_plan_path(
-                                self.planner.request.program(),
-                                child,
-                                full_rs,
-                                child_masks,
-                                &field_plan_path,
-                                None,
-                                &mut reqs,
-                            )?;
-                        }
-                        continue;
-                    }
-                    let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                    let root_dtype = execution.morsel.plan.dtype();
-                    let in_decode = decode_cols.contains_in_dtype(*id, root_dtype);
-                    let in_later_outside = is_partial
-                        && order[step + 1..].iter().any(|&next_c| {
-                            let next_referenced = program.conjuncts[next_c]
-                                .filter_cols
-                                .contains_in_dtype(*id, root_dtype);
-                            next_referenced
-                                && execution.satisfaction_by_slot.get(next_c).is_none_or(|s| {
-                                    !s.unsatisfied_rows(&active_rows)
-                                        .difference(&eval_rows)
-                                        .is_empty()
-                                })
-                        });
-                    let read_full =
-                        !is_partial || (is_full_child && (in_decode || in_later_outside));
-                    col_needs_full.push(read_full);
-                    let target_rows = if read_full { &active_rows } else { &eval_rows };
+            let full_rows = use_full_span.then(|| RowSet::from_range(0..morsel_rows));
+            let mut col_needs_full: Vec<bool> = Vec::with_capacity(filter_fields.len());
+            let mut reqs = Vec::new();
+            for (id, child, child_masks) in &filter_fields {
+                if let Some(full_rs) = &full_rows {
+                    col_needs_full.push(true);
                     let slot = program.slot_for_field_id(*id);
-                    if !execution.decode_cache.col_cache.has(slot, target_rows)
-                        && (!is_partial
-                            || !execution.decode_cache.col_cache.has(slot, &active_rows))
+                    if execution
+                        .decode_cache
+                        .col_cache
+                        .get_full(slot, morsel_rows)
+                        .is_none()
                     {
                         let field_plan_path = PlanPath::root_field(id.0);
                         execution.collect_reads_at_plan_path(
                             self.planner.request.program(),
                             child,
-                            target_rows,
+                            full_rs,
                             child_masks,
                             &field_plan_path,
                             None,
                             &mut reqs,
                         )?;
                     }
+                    continue;
                 }
-                if let Some(vp) = &root_validity_plan {
-                    let val_plan_path = PlanPath::root_validity();
+                let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+                let root_dtype = execution.morsel.plan.dtype();
+                let in_decode = decode_cols.contains_in_dtype(*id, root_dtype);
+                // A later predicate on this field may have a different
+                // unresolved subset. Its demand cannot justify reading rows
+                // already proven for both. Only the payload needs all survivors.
+                let read_full = !is_partial || (is_full_child && in_decode);
+                col_needs_full.push(read_full);
+                let target_rows = if read_full { &active_rows } else { &eval_rows };
+                let slot = program.slot_for_field_id(*id);
+                if !execution.decode_cache.col_cache.has(slot, target_rows)
+                    && (!is_partial || !execution.decode_cache.col_cache.has(slot, &active_rows))
+                {
+                    let field_plan_path = PlanPath::root_field(id.0);
                     execution.collect_reads_at_plan_path(
                         self.planner.request.program(),
-                        vp,
-                        &eval_rows,
-                        &[FieldMask::All],
-                        &val_plan_path,
+                        child,
+                        target_rows,
+                        child_masks,
+                        &field_plan_path,
                         None,
                         &mut reqs,
                     )?;
                 }
+            }
+            if let Some(vp) = &root_validity_plan {
+                let val_plan_path = PlanPath::root_validity();
+                execution.collect_reads_at_plan_path(
+                    self.planner.request.program(),
+                    vp,
+                    &eval_rows,
+                    &[FieldMask::All],
+                    &val_plan_path,
+                    None,
+                    &mut reqs,
+                )?;
+            }
 
-                let filter_req_bytes: u64 = reqs
-                    .iter()
-                    .map(|r| u64::try_from(r.target.read.len()).unwrap_or(u64::MAX))
-                    .fold(0_u64, u64::saturating_add);
-                let (carried, mut missing) = buffers.prepare_reads(reqs);
-                if !missing.is_empty() {
-                    let fused = self.maybe_fuse_late_mat_reads(
-                        &mut execution,
-                        &decode_cols,
-                        &order,
+            let filter_req_bytes: u64 = reqs
+                .iter()
+                .map(|r| u64::try_from(r.target.read.len()).unwrap_or(u64::MAX))
+                .fold(0_u64, u64::saturating_add);
+            let (carried, mut missing) = buffers.prepare_reads(reqs);
+            if !missing.is_empty() {
+                let fused = self.maybe_fuse_late_mat_reads(
+                    &mut execution,
+                    &decode_cols,
+                    &order,
+                    step,
+                    &active_rows,
+                    &carried,
+                    None,
+                    &mut missing,
+                );
+                if fused {
+                    self.flush_telemetry();
+                }
+                return self.submit_io(
+                    execution,
+                    MorselResumePoint::Filter {
+                        order,
                         step,
-                        &active_rows,
-                        &carried,
-                        None,
-                        &mut missing,
-                    );
-                    if fused {
-                        self.flush_telemetry();
-                    }
-                    return self.submit_io(
-                        execution,
-                        MorselResumePoint::Filter {
-                            order,
-                            step,
-                            active_rows,
-                        },
-                        missing,
-                        carried,
-                    );
-                }
+                        active_rows,
+                    },
+                    missing,
+                    carried,
+                );
+            }
 
-                // Check if any filter column has unresolved `Plan::List` offsets ready to decode.
-                let mut has_ready_list = false;
-                for ((id, child, child_masks), &read_full) in
-                    filter_fields.iter().zip(&col_needs_full)
-                {
-                    let target_rows = if read_full { &active_rows } else { &eval_rows };
-                    let slot = program.slot_for_field_id(*id);
-                    if !execution.decode_cache.col_cache.has(slot, target_rows)
-                        && (!is_partial
-                            || !execution.decode_cache.col_cache.has(slot, &active_rows))
-                        && execution.has_ready_unresolved_lists_at_plan_path(
-                            self.planner.request.program(),
-                            child,
-                            target_rows,
-                            child_masks,
-                            &PlanPath::root_field(id.0),
-                            false,
-                            &carried,
-                        )?
-                    {
-                        has_ready_list = true;
-                        break;
-                    }
-                }
-                if !has_ready_list
-                    && let Some(vp) = &root_validity_plan
+            // Check if any filter column has unresolved `Plan::List` offsets ready to decode.
+            let mut has_ready_list = false;
+            for ((id, child, child_masks), &read_full) in filter_fields.iter().zip(&col_needs_full)
+            {
+                let target_rows = if read_full { &active_rows } else { &eval_rows };
+                let slot = program.slot_for_field_id(*id);
+                if !execution.decode_cache.col_cache.has(slot, target_rows)
+                    && (!is_partial || !execution.decode_cache.col_cache.has(slot, &active_rows))
                     && execution.has_ready_unresolved_lists_at_plan_path(
                         self.planner.request.program(),
-                        vp,
-                        &eval_rows,
-                        &[FieldMask::All],
-                        &PlanPath::root_validity(),
+                        child,
+                        target_rows,
+                        child_masks,
+                        &PlanPath::root_field(id.0),
                         false,
                         &carried,
                     )?
                 {
                     has_ready_list = true;
+                    break;
                 }
-                if has_ready_list {
-                    let estimated_bytes = carried.total_bytes();
-                    let work = ReadyCompute::new(
-                        self.compute_snapshot(),
-                        execution,
-                        carried,
-                        MorselOperation::ResolveFilterLists {
-                            order,
-                            step,
-                            active_rows,
-                            eval_rows,
-                            is_partial,
-                            root_validity_plan,
-                            filter_fields,
-                            col_needs_full,
-                        },
-                    );
-                    self.push_ready_compute(work, estimated_bytes);
-                    return Ok(());
-                }
-
-                // Hand pure-CPU filter decode + evaluation back to the host as `ReadyCompute`!
-                let kv_store_meta = self.build_filter_bitmap_store_meta(
-                    &execution,
-                    c_idx,
+            }
+            if !has_ready_list
+                && let Some(vp) = &root_validity_plan
+                && execution.has_ready_unresolved_lists_at_plan_path(
+                    self.planner.request.program(),
+                    vp,
                     &eval_rows,
-                    is_partial,
-                    filter_req_bytes,
-                );
+                    &[FieldMask::All],
+                    &PlanPath::root_validity(),
+                    false,
+                    &carried,
+                )?
+            {
+                has_ready_list = true;
+            }
+            if has_ready_list {
                 let estimated_bytes = carried.total_bytes();
                 let work = ReadyCompute::new(
                     self.compute_snapshot(),
                     execution,
                     carried,
-                    MorselOperation::FilterStep {
+                    MorselOperation::ResolveFilterLists {
                         order,
                         step,
                         active_rows,
                         eval_rows,
                         is_partial,
-                        is_struct_root,
                         root_validity_plan,
                         filter_fields,
                         col_needs_full,
-                        use_full_span,
-                        kv_store_meta,
                     },
                 );
                 self.push_ready_compute(work, estimated_bytes);
                 return Ok(());
             }
-            step += 1;
+
+            // Hand pure-CPU filter decode + evaluation back to the host as `ReadyCompute`!
+            let kv_store_meta = self.build_filter_bitmap_store_meta(
+                &execution,
+                c_idx,
+                &eval_rows,
+                is_partial,
+                filter_req_bytes,
+            );
+            let estimated_bytes = carried.total_bytes();
+            let work = ReadyCompute::new(
+                self.compute_snapshot(),
+                execution,
+                carried,
+                MorselOperation::FilterStep {
+                    order,
+                    step,
+                    active_rows,
+                    eval_rows,
+                    is_partial,
+                    is_struct_root,
+                    root_validity_plan,
+                    filter_fields,
+                    col_needs_full,
+                    use_full_span,
+                    kv_store_meta,
+                },
+            );
+            self.push_ready_compute(work, estimated_bytes);
+            return Ok(());
         }
 
         execution.morsel.live_rows = active_rows;
@@ -1000,10 +863,10 @@ impl ScanWorker {
         let mut observed_ppms: SmallVec<[Option<u64>; 8]> = SmallVec::new();
         for &c_idx in order.get(step..).unwrap_or(&[]) {
             Selection::new(active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
-            if execution
-                .satisfaction_by_slot
-                .get(c_idx)
-                .is_some_and(ConjunctSatisfaction::is_all)
+            if self
+                .planner
+                .residuals(&execution.satisfaction_by_slot)
+                .covers(c_idx)
             {
                 continue;
             }
@@ -1050,10 +913,10 @@ impl ScanWorker {
             return false;
         }
         for &next_c in order.get((step + 1)..).unwrap_or(&[]) {
-            if execution
-                .satisfaction_by_slot
-                .get(next_c)
-                .is_some_and(ConjunctSatisfaction::is_all)
+            if self
+                .planner
+                .residuals(&execution.satisfaction_by_slot)
+                .covers(next_c)
             {
                 continue;
             }
@@ -1086,19 +949,21 @@ impl ScanWorker {
                 Ok(())
             });
         }
-        for &next_c in order.get((step + 1)..).unwrap_or(&[]) {
-            if execution
-                .satisfaction_by_slot
-                .get(next_c)
-                .is_some_and(ConjunctSatisfaction::is_all)
-            {
+        // Speculation has the same row demand as exact evaluation. Payload
+        // and other consumers contribute their own reads below.
+        for &next_c in &order[step + 1..] {
+            let scope = self
+                .planner
+                .residuals(&execution.satisfaction_by_slot)
+                .outstanding(next_c, active_rows);
+            if scope.is_empty() {
                 continue;
             }
             ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
                 execution.collect_reads_masked(
                     program,
                     &execution.morsel.plan,
-                    active_rows,
+                    &scope,
                     &program.conjuncts[next_c].filter_cols,
                     out,
                 )

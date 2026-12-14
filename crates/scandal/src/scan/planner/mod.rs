@@ -13,6 +13,7 @@ mod state;
 pub(super) mod traversal;
 pub(super) use state::Planner;
 
+pub(super) mod evaluation;
 pub(super) mod expansion;
 pub(super) mod fields;
 pub(super) mod metadata_aggregates;

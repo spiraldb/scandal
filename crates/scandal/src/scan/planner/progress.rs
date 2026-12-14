@@ -5,6 +5,8 @@
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
+
 use vortex_mask::Mask;
 
 use super::{ProofStrength, Selection};
@@ -105,6 +107,31 @@ impl PruningEvidence {
                         || (!self.rejected.is_empty()
                             && self.rejected.union(proof).count() == self.zone_count)
                 })
+    }
+
+    /// Price a cold input before publishing the resident facts. Keep masks
+    /// in zone coordinates and expand only zones touched by this predicate.
+    pub(in crate::scan) fn preview<'a>(
+        &self,
+        idx: usize,
+        bounds: Option<&ZoneBounds>,
+        demand: Cow<'a, RowSet>,
+    ) -> Cow<'a, RowSet> {
+        let Some(bounds) = bounds else { return demand };
+        let proof = self.satisfied[idx].as_ref();
+        if self.rejected.is_empty() && proof.is_none() {
+            return demand;
+        }
+        let touched = ZoneSet::touched(bounds, &demand);
+        let mut unresolved = touched.difference(&self.rejected);
+        if let Some(proof) = proof {
+            unresolved = unresolved.difference(proof);
+        }
+        if unresolved.count() == touched.count() {
+            demand
+        } else {
+            Cow::Owned(demand.intersect(&unresolved.rows(bounds)))
+        }
     }
 
     pub(in crate::scan) fn index(

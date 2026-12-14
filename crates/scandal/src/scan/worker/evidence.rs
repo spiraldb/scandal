@@ -12,7 +12,7 @@ use crate::scan::EvidenceEvent;
 use crate::scan::planner::expansion::EvidenceUse;
 use crate::scan::planner::{EvidenceBinding, EvidenceScope};
 use crate::scan::scheduling::BindingTrace;
-use crate::scan::scheduling::{EvidencePlan, EvidenceQueue, IndexProbe};
+use crate::scan::scheduling::{Acquisition, EvidencePlan, EvidenceQueue, IndexProbe};
 use futures::future::BoxFuture;
 
 impl IndexProbe {
@@ -265,11 +265,7 @@ impl ScanWorker {
         let residuals = self.planner.residuals(&execution.satisfaction_by_slot);
         // One regional page cannot cover a wave of outstanding filters.
         // Independent work can still justify acquiring several proofs together.
-        let single_residual = remaining
-            .iter()
-            .filter(|&&idx| !residuals.covers(idx))
-            .nth(1)
-            .is_none();
+        let single_residual = residuals.remaining().nth(1).is_none();
 
         let mut tasks = SmallVec::new();
         let mut bytes = 0usize;
@@ -287,7 +283,7 @@ impl ScanWorker {
             if residuals.covers(c_idx) {
                 continue;
             }
-            let Some(plan) = binding.plan_path(
+            let Acquisition::Probe(plan) = binding.plan_path(
                 zones,
                 self.binding_trace(c_idx, true, generation),
                 |predicate| sources.lookup(predicate, |_| None),
@@ -295,7 +291,7 @@ impl ScanWorker {
                     self.evidence_cost_inputs(
                         &execution.morsel.plan,
                         &execution.morsel.subtree_context,
-                        active_rows,
+                        &residuals.outstanding(c_idx, active_rows),
                         FilterInput::Field {
                             data: &data,
                             can_race: single_residual && !nullable_parent,
@@ -323,6 +319,7 @@ impl ScanWorker {
         (!tasks.is_empty()).then_some((tasks, bytes))
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn plan_evidence(
         &mut self,
         idx: usize,
@@ -331,7 +328,8 @@ impl ScanWorker {
         subtree: &PendingSubtree,
         rows: u64,
         zone_cost: Option<EvidenceCost>,
-    ) -> EvidencePlan {
+        progress: &PruningEvidence,
+    ) -> Acquisition {
         let lookup = sources.lookup(&binding.predicate, |source| {
             if !binding.can_prepare {
                 return None;
@@ -345,10 +343,15 @@ impl ScanWorker {
             lookup,
             self.binding_trace(idx, false, self.bound_generation(idx)),
             |predicate, columns| {
+                let live = subtree.rows(rows);
+                let demand = self
+                    .planner
+                    .residuals(&subtree.satisfaction_by_slot)
+                    .outstanding(idx, &live);
                 self.evidence_cost_inputs(
                     &subtree.plan,
                     &subtree.subtree_context,
-                    &subtree.rows(rows),
+                    &progress.preview(idx, sources.bounds(), demand),
                     FilterInput::Root(predicate, columns),
                 )
             },
@@ -441,7 +444,9 @@ impl ScanWorker {
                     .first()
                     .is_some_and(|c| c.satisfy_proof.is_some() && c.falsify_proof.is_some()),
         );
-        let mut pending = EvidenceQueue::default();
+        // Finish resident checks before pricing any competing index. A
+        // later sibling can rule out every page that the first probe saves.
+        let mut offers = SmallVec::<[_; 1]>::new();
         let zone_cost = sources.cost();
         for idx in 0..n {
             let Some(mut binding) = self.planner.evidence_binding(
@@ -462,10 +467,11 @@ impl ScanWorker {
                     continue;
                 }
             }
-            let plan = self.plan_evidence(idx, binding, sources, subtree, rows, zone_cost);
-            pending.push(idx, plan);
+            if sources.has_indexes() || binding.falsify.is_some() || binding.satisfy.is_some() {
+                offers.push((idx, binding));
+            }
         }
-        if pending.is_empty() {
+        if offers.is_empty() {
             return Ok(EvidencePoll::Ready(Some(progress)));
         }
         let mut active = subtree.rows(rows).into_owned();
@@ -478,13 +484,26 @@ impl ScanWorker {
         // Keep the scope of each proof attached even if a competing read
         // retires an outstanding probe before it returns.
         subtree.restrict(active, rows);
-        pending.retain(|idx| {
-            !matches!(
-                subtree.satisfaction_by_slot.get(idx),
-                Some(ConjunctSatisfaction::All)
-            )
-        });
-        if pending.is_empty() || progress.exhausted_in(bounds) {
+        if progress.exhausted_in(bounds) {
+            return Ok(EvidencePoll::Ready(Some(progress)));
+        }
+        let mut pending = EvidenceQueue::default();
+        for (idx, binding) in offers {
+            if progress.proven(idx)
+                || self
+                    .planner
+                    .residuals(&subtree.satisfaction_by_slot)
+                    .covers(idx)
+            {
+                continue;
+            }
+            if let Acquisition::Probe(plan) =
+                self.plan_evidence(idx, binding, sources, subtree, rows, zone_cost, &progress)
+            {
+                pending.push(idx, plan);
+            }
+        }
+        if pending.is_empty() {
             return Ok(EvidencePoll::Ready(Some(progress)));
         }
         let bytes = pending.bytes();

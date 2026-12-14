@@ -2,7 +2,7 @@
 //! index leaves the same compiled predicate for encoded or residual execution.
 
 mod acquisition;
-pub(super) use acquisition::BindingTrace;
+pub(super) use acquisition::{Acquisition, BindingTrace};
 pub(super) mod observe;
 pub(super) mod turn;
 
@@ -109,15 +109,7 @@ pub(super) struct EvidenceQueue {
 
 impl EvidenceQueue {
     pub(super) fn push(&mut self, idx: usize, plan: EvidencePlan) {
-        if plan.index.is_none() && plan.falsify.is_none() && plan.satisfy.is_none() {
-            return;
-        }
         self.entries.push((idx, plan));
-    }
-
-    /// Only unissued work can be retired by a newly acquired field proof.
-    pub(super) fn retain(&mut self, mut needed: impl FnMut(usize) -> bool) {
-        self.entries.retain(|(idx, _)| needed(*idx));
     }
 
     pub(super) fn bytes(&self) -> usize {

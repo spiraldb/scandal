@@ -18,6 +18,18 @@ pub(in crate::scan) struct BindingTrace<'a> {
     pub policy: EvidencePolicy,
 }
 
+/// An unissued predicate can be resolved by optional facts or by its
+/// normal input. Bind the latter only when the worker needs it, as a
+/// sibling's answer may have discharged it by then.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "transient decision consumed inline, keep probes allocation-free"
+)]
+pub(in crate::scan) enum Acquisition {
+    Probe(EvidencePlan),
+    Evaluate,
+}
+
 impl EvidenceBinding {
     /// Zone statistics and index probes are independent alternatives. For
     /// two cold inputs, start with the cheaper one. A true tie goes to the
@@ -28,7 +40,7 @@ impl EvidenceBinding {
         lookup: Option<(EvidenceCost, IndexProbe)>,
         trace: Option<BindingTrace<'_>>,
         evidence_cost_inputs: impl FnOnce(&BoundExpression, &crate::plan::ColMask) -> EvidenceCostInputs,
-    ) -> EvidencePlan {
+    ) -> Acquisition {
         let index = lookup.as_ref().map(|(cost, _)| *cost);
         let cost_inputs =
             std::cell::LazyCell::new(|| evidence_cost_inputs(&self.predicate, &self.columns));
@@ -84,7 +96,11 @@ impl EvidenceBinding {
         if let EvidenceAction::Defer { estimated_bytes } = zone_action {
             plan.zone_bytes = Some(estimated_bytes);
         }
-        plan
+        if plan.index.is_some() || plan.falsify.is_some() || plan.satisfy.is_some() {
+            Acquisition::Probe(plan)
+        } else {
+            Acquisition::Evaluate
+        }
     }
 
     pub(in crate::scan) fn plan_path(
@@ -93,10 +109,9 @@ impl EvidenceBinding {
         trace: Option<BindingTrace<'_>>,
         index_cost: impl FnOnce(&BoundExpression) -> Option<(EvidenceCost, IndexProbe)>,
         evidence_cost_inputs: impl FnOnce() -> EvidenceCostInputs,
-    ) -> Option<EvidencePlan> {
+    ) -> Acquisition {
         let index = index_cost(&self.predicate);
-        let plan = self.plan_acquisition(zones, index, trace, |_, _| evidence_cost_inputs());
-        (plan.index.is_some() || plan.falsify.is_some() || plan.satisfy.is_some()).then_some(plan)
+        self.plan_acquisition(zones, index, trace, |_, _| evidence_cost_inputs())
     }
 }
 
@@ -110,6 +125,7 @@ mod tests {
     struct Lookup;
     impl crate::plan::SecondaryIndex for Lookup {}
 
+    use super::Acquisition;
     use crate::compile::ScanProgram;
     use crate::plan::{EvidenceCost, col, lit, lt};
     use crate::scan::planner::EvidenceScope;
@@ -154,8 +170,10 @@ mod tests {
         let deferred = EvidenceCost::RequiresIo {
             estimated_bytes: 64,
         };
-        assert!(plan(deferred, true).is_none());
-        let inline = plan(EvidenceCost::InMemory, true).unwrap();
+        assert!(matches!(plan(deferred, true), Acquisition::Evaluate));
+        let Acquisition::Probe(inline) = plan(EvidenceCost::InMemory, true) else {
+            panic!("resident proof skipped")
+        };
         assert!(inline.falsify.is_some());
         assert!(inline.index.is_none());
         assert_eq!(inline.deferred_bytes(), None);
@@ -165,19 +183,21 @@ mod tests {
         }
         .bind(0, conjunct, None, &[])
         .unwrap();
-        let only_map = binding
-            .plan_path(
-                Some(deferred),
-                None,
-                |_| None,
-                || EvidenceCostInputs::test(4096, false),
-            )
-            .unwrap();
+        let Acquisition::Probe(only_map) = binding.plan_path(
+            Some(deferred),
+            None,
+            |_| None,
+            || EvidenceCostInputs::test(4096, false),
+        ) else {
+            panic!("zone proof skipped")
+        };
         assert!(only_map.index.is_none());
         assert!(only_map.falsify.is_some());
         assert_eq!(only_map.deferred_bytes(), Some(64));
         for (zones, bytes) in [(deferred, 16), (EvidenceCost::InMemory, 16)] {
-            let approved = plan(zones, false).unwrap();
+            let Acquisition::Probe(approved) = plan(zones, false) else {
+                panic!("index skipped")
+            };
             assert_eq!(approved.deferred_bytes(), Some(bytes));
             assert!(
                 matches!(approved.index, Some(IndexProbe::Direct(_, ref expr)) if expr == predicate)

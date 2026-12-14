@@ -60,19 +60,16 @@ use vortex_expr::bound::lit as bound_lit;
 use vortex_session::VortexSession;
 
 use crate::budget::segment_budget::{InputProgressGuard, InputWait, SegmentBudget};
-use crate::compile::{
-    CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator,
-    IneligibleReason, ScanProgram,
-};
+use crate::compile::{CompiledConjunct, EvidenceEvaluator, ScanProgram};
 use crate::host::HostScanTelemetry;
 use crate::io::read_batch::unclaimed::BatchClaimResult;
 use crate::io::{FetchPriority, IoIntent, IoRequest, IoSession, ReadBatch, ReadHint};
 use crate::kernel::ObjectLatencyProfile;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
-    AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost, Field,
-    FieldId, FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx, LazyNode, NestedNode,
-    NodeTask, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, Chunking, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost, FieldId,
+    FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx, LazyNode, NestedNode, NodeTask, Plan,
+    ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use crate::scan::AccumulatorSet;
 use crate::scan::agg::PartialWindow;
@@ -87,7 +84,7 @@ use super::compute::{
     CachedDictFilter, ComputeIssuer, ComputeOutcome, ComputeOutput, ComputeResult, ComputeSnapshot,
     DecodedOutput, DictValuesKey, MorselExecution, MorselOperation, NestedCacheKey,
     PendingNestedNode, PlanPath, ReadGoal, ReadyCompute, ScanWorkerProgress, WorkerExecutor,
-    WorkerStep, col_mask_contains_path, masks_for_plan, peel_dict_plan, resolve_path_in_plan,
+    WorkerStep, col_mask_contains_path, masks_for_plan, resolve_path_in_plan,
 };
 use super::driver::{OutputControl, SharedScan, SubtreeRanking, WorkerRegistration};
 use super::frontier::{
