@@ -74,7 +74,7 @@ pub fn evaluate(
 }
 
 /// Absolute positions that survive every ancestor selection and delete.
-fn live(node: &Node, base: usize, out: &mut Vec<usize>) {
+pub fn live(node: &Node, base: usize, out: &mut Vec<usize>) {
     match node {
         Node::Columns { rows, .. } => out.extend(base..base + rows),
         Node::Empty => {}
@@ -108,13 +108,23 @@ fn live(node: &Node, base: usize, out: &mut Vec<usize>) {
     }
 }
 
-pub fn eligible(c: &Case) -> Vec<Output> {
+/// Live table positions that satisfy the predicate, in table order.
+pub fn matching(c: &Case) -> Vec<usize> {
     let mut positions = Vec::new();
     live(&c.plan, 0, &mut positions);
-    let mut rows = Vec::new();
-    for i in positions {
+    positions.retain(|&i| {
         let cell = |column: usize| c.columns[column].values[i].clone();
-        if evaluate(c.float_order, &c.predicate, &cell) == Some(true) {
+        c.aggregate.as_ref().is_some_and(|a| !a.filtered)
+            || evaluate(c.float_order, &c.predicate, &cell) == Some(true)
+    });
+    positions
+}
+
+pub fn eligible(c: &Case) -> Vec<Output> {
+    let mut rows = Vec::new();
+    for i in matching(c) {
+        let cell = |column: usize| c.columns[column].values[i].clone();
+        {
             rows.push(Output {
                 ordinal: c.ordinal.then(|| u32::try_from(i).expect("bounded rows")),
                 values: c.projection.iter().map(|&p| cell(p)).collect(),
@@ -128,7 +138,16 @@ pub fn eligible(c: &Case) -> Vec<Output> {
 }
 
 pub fn check(c: &Case, actual: &[Output], cancelled: bool) -> Check<()> {
-    let mut allowed = eligible(c);
+    same_rows(c, eligible(c), actual, cancelled)
+}
+
+/// `allowed` is the eligible answer in delivery order.
+pub fn same_rows(
+    c: &Case,
+    mut allowed: Vec<Output>,
+    actual: &[Output],
+    cancelled: bool,
+) -> Check<()> {
     // The cancellation contract stops before any input can complete.
     let required = if cancelled {
         0

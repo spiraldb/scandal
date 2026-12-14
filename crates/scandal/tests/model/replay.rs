@@ -23,6 +23,9 @@ pub struct Record {
     pub case: Case,
     pub events: Vec<Event>,
     pub failure: Option<Finding>,
+    /// Lazy nodes and zones answered from metadata. Coverage only.
+    #[serde(skip)]
+    pub metadata: (u64, u64),
 }
 
 #[derive(Clone, Copy)]
@@ -133,7 +136,7 @@ impl Driver {
     }
 }
 
-fn drive(c: &Case, policy: Policy<'_>, trace: &mut Vec<Event>, budget: usize) -> Check<()> {
+fn drive(c: &Case, policy: Policy<'_>, trace: &mut Vec<Event>, budget: usize) -> Check<(u64, u64)> {
     c.validate()?;
     let mut host = Host::new(c)?;
     let mut driver = Driver {
@@ -201,17 +204,23 @@ fn drive(c: &Case, policy: Policy<'_>, trace: &mut Vec<Event>, budget: usize) ->
         }
         host.verify()?;
     }
-    host.finish()
+    host.finish()?;
+    Ok(host.metadata)
 }
 
 fn execute(c: &Case, policy: Policy<'_>, budget: usize) -> Record {
     let mut events = Vec::new();
+    let mut metadata = (0, 0);
     let result = catch_unwind(AssertUnwindSafe(|| drive(c, policy, &mut events, budget)));
     let failure = match result {
         Ok(_) if matches!(policy, Policy::Prefix(actions) if actions.len() > events.len()) => {
             Some(Finding::new(Kind::Divergence, "unused decisions"))
         }
-        Ok(outcome) => outcome.err(),
+        Ok(Ok(seen)) => {
+            metadata = seen;
+            None
+        }
+        Ok(Err(f)) => Some(f),
         Err(payload) => Some(Finding::new(
             Kind::Panic,
             payload
@@ -225,6 +234,7 @@ fn execute(c: &Case, policy: Policy<'_>, budget: usize) -> Record {
         case: c.clone(),
         events,
         failure,
+        metadata,
     }
 }
 

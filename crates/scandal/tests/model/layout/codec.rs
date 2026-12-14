@@ -1,11 +1,13 @@
 //! Page byte encoding and conversions between values, arrays and scalars.
 
+use scandal::plan::IntegerSum;
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 
+use super::super::operation::Answer;
 use super::super::{Float, Type, Value};
 
 pub(super) const INDEX: DType = DType::Primitive(PType::U32, Nullability::NonNullable);
@@ -119,6 +121,28 @@ pub(super) fn value(s: &Scalar) -> Option<Value> {
         DType::Primitive(PType::U32, _) => {
             Value::I32(s.as_primitive().typed_value::<u32>()? as i32)
         }
+        DType::Primitive(PType::U64, _) => {
+            Value::I32(i32::try_from(s.as_primitive().typed_value::<u64>()?).ok()?)
+        }
         _ => Value::I32(s.as_primitive().typed_value::<i32>()?),
     })
+}
+
+/// Finalized aggregates: counts are u64, integer sums i64, min/max keep the column type.
+pub(in super::super) fn answer(s: &Scalar) -> VortexResult<Option<Answer>> {
+    if s.is_null() {
+        return Ok(None);
+    }
+    let missing = || vortex_err!("aggregate {s} has no value");
+    Ok(Some(match s.dtype() {
+        DType::Utf8(_) => Answer::Text(s.as_utf8().value().ok_or_else(missing)?.as_str().into()),
+        DType::Primitive(PType::F64, _) => Answer::Float(Float(
+            s.as_primitive().typed_value::<f64>().ok_or_else(missing)?,
+        )),
+        DType::Primitive(..) => Answer::Int(i128::from(
+            s.as_primitive().as_::<i64>().ok_or_else(missing)?,
+        )),
+        DType::Decimal(..) => Answer::Int(IntegerSum::wide_value(s)?.ok_or_else(missing)?),
+        other => return Err(vortex_err!("unexpected aggregate type {other}")),
+    }))
 }

@@ -3,15 +3,17 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::format::ExpansionRequest;
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ReadTarget};
 use scandal::plan::{
-    BoundExpression, DecodeCx, ExpansionScope, FieldMask, FieldMaskOps, FieldSource, IoCx,
-    LazyNode, LeafNode, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSource,
+    AggRequest, BoundExpression, DecodeCx, ExpansionScope, FieldMask, FieldMaskOps, FieldSource,
+    IoCx, LazyNode, LeafNode, MetadataRequest, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSource,
 };
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::codec::{Field, array, parse};
@@ -121,9 +123,43 @@ pub(super) struct Open {
     pub(super) plan: Arc<Plan>,
     pub(super) target: ReadTarget,
     pub(super) opaque: bool,
+    /// Rows and per-column statistics of each footer row group.
+    pub(super) groups: Vec<(u64, Vec<ZoneStats>)>,
+}
+
+impl Open {
+    /// Like a file format's footer summary: answer each row group from its
+    /// statistics, then combine the groups with the request's merge law.
+    fn summary(&self, req: &AggRequest) -> Option<Scalar> {
+        let request = MetadataRequest::Exact(req.clone());
+        if self.groups.is_empty() {
+            return None;
+        }
+        if request.input().is_none() {
+            let rows = self.groups.iter().map(|g| g.0).sum();
+            return request.metadata_partial(None, rows, None);
+        }
+        let field = request.physical_field(self.dtype())?.0.checked_sub(1)?;
+        let fields = self.dtype().as_struct_fields_opt()?;
+        let dtype = fields.field_by_index(field + 1)?;
+        let answers = self.groups.iter().map(|(rows, stats)| {
+            request.metadata_partial(Some(&stats[field]), *rows, Some(&dtype))
+        });
+        request.combine_summaries(answers)
+    }
 }
 
 impl LazyNode for Open {
+    fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
+        self.summary(req)
+    }
+
+    fn exact_summary_with_budget(&self, req: &AggRequest, max: usize) -> Option<Scalar> {
+        (self.groups.len() <= max)
+            .then(|| self.summary(req))
+            .flatten()
+    }
+
     fn expansion_scope(&self) -> ExpansionScope {
         if self.opaque {
             ExpansionScope::Independent

@@ -5,6 +5,7 @@ pub mod coverage;
 pub mod generate;
 pub mod host;
 mod layout;
+pub mod operation;
 pub mod oracle;
 pub mod replay;
 

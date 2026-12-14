@@ -1,0 +1,116 @@
+//! Outputs, findings and case validation.
+
+use serde::{Deserialize, Serialize};
+
+use super::{Case, Measure, Predicate, Type, VERSION, Value};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Output {
+    pub ordinal: Option<u32>,
+    pub values: Vec<Option<Value>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    InvalidCase,
+    Divergence,
+    Engine,
+    Answer,
+    Conservation,
+    Stalled,
+    StepLimit,
+    Harness,
+    Panic,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub kind: Kind,
+    pub detail: String,
+}
+
+pub type Check<T> = Result<T, Finding>;
+
+impl Finding {
+    pub fn new(kind: Kind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl Case {
+    pub fn rows(&self) -> usize {
+        self.columns.first().map_or(0, |c| c.values.len())
+    }
+
+    pub fn validate(&self) -> Check<()> {
+        let invalid = |reason| Finding::new(Kind::InvalidCase, reason);
+        if self.version != VERSION {
+            return Err(invalid("unknown execution case version"));
+        }
+        let (n, k) = (self.rows(), self.columns.len());
+        if n > 1024
+            || !(1..=6).contains(&k)
+            || !(1..=8).contains(&self.workers)
+            || !(1..=16).contains(&self.reads)
+            || self.merge > 65536
+            || self.schedule.change_points.len() > 8
+            || self.limit.is_some_and(|n| n > 2048)
+        {
+            return Err(invalid(
+                "row, column, worker, read, merge or limit cap exceeded",
+            ));
+        }
+        if self
+            .columns
+            .iter()
+            .any(|c| c.values.len() != n || c.values.iter().flatten().any(|v| v.ty() != c.ty))
+        {
+            return Err(invalid("ragged or mistyped column"));
+        }
+        if let Some(a) = &self.aggregate
+            && (!(1..=6).contains(&a.measures.len())
+                || a.partials == Some(0)
+                || a.measures.iter().any(|m| match (m, m.column()) {
+                    (_, Some(c)) if c >= k => true,
+                    (Measure::Sum(c), _) => self.columns[*c].ty == Type::Utf8,
+                    _ => false,
+                }))
+        {
+            return Err(invalid("invalid aggregate measures"));
+        }
+        // Splits have no per-split LIMIT, and need ordinals to attribute rows.
+        let rows_out = self.aggregate.is_none();
+        if self.split.is_some_and(|s| !(1..=8).contains(&s))
+            || (self.split.is_some() || !rows_out) && self.limit.is_some()
+            || self.split.is_some() && rows_out && !self.ordinal
+        {
+            return Err(invalid("split count, LIMIT or ordinal unsupported"));
+        }
+        if self.plan.rows() != n {
+            return Err(invalid("plan extent differs from the table"));
+        }
+        self.plan.validate(k + 1, 1).map_err(invalid)?;
+        if self.projection.windows(2).any(|p| p[0] >= p[1])
+            || self.projection.last().is_some_and(|&i| i >= k)
+            || (self.projection.is_empty() && !self.ordinal)
+        {
+            return Err(invalid("invalid or empty projection"));
+        }
+        let mut stack = vec![(&self.predicate, 1)];
+        while let Some((predicate, depth)) = stack.pop() {
+            let typed = match predicate {
+                Predicate::Cmp(c, _, v) => self.columns.get(*c).is_some_and(|c| c.ty == v.ty()),
+                Predicate::IsNull(c) => *c < k,
+                _ => true,
+            };
+            if depth > 5 || !typed {
+                return Err(invalid("predicate too deep or mistyped"));
+            }
+            stack.extend(predicate.children().into_iter().map(|p| (p, depth + 1)));
+        }
+        Ok(())
+    }
+}
