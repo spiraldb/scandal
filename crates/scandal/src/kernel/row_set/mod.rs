@@ -519,7 +519,12 @@ impl RowSet {
                 match mask.bit_buffer() {
                     AllOr::All => true,
                     AllOr::None => false,
-                    AllOr::Some(bits) => bits.slice(rel_lo..rel_hi).set_indices().next().is_some(),
+                    AllOr::Some(bits) => bits
+                        .as_view()
+                        .slice(rel_lo..rel_hi)
+                        .set_indices()
+                        .next()
+                        .is_some(),
                 }
             }
             Self::Indices(idx) => {

@@ -449,7 +449,7 @@ impl DuckDbIo {
                         DrainOutcome::Empty => {}
                     }
                     if !self.0.has_remote_objects.load(Ordering::Relaxed) {
-                        if self.perform_next() {
+                        if self.perform_next_inline() {
                             continue;
                         }
                     } else if let Some(reads) = self.blocked_on_reads() {
@@ -478,7 +478,7 @@ impl DuckDbIo {
                                 continue;
                             };
                             if !self.0.has_remote_objects.load(Ordering::Relaxed) {
-                                if self.perform_next() {
+                                if self.perform_next_inline() {
                                     continue;
                                 }
                             } else if let Some(reads) = self.blocked_on_reads() {
@@ -496,7 +496,7 @@ impl DuckDbIo {
                                 continue;
                             };
                             if !self.0.has_remote_objects.load(Ordering::Relaxed) {
-                                if self.perform_next() {
+                                if self.perform_next_inline() {
                                     continue;
                                 }
                             } else if let Some(reads) = self.blocked_on_reads() {
@@ -506,7 +506,7 @@ impl DuckDbIo {
                                 .blocked_waits
                                 .fetch_add(1, Ordering::Relaxed);
                             while !latch.is_set() {
-                                if !self.perform_next() {
+                                if !self.perform_next_inline() {
                                     latch.wait();
                                 }
                             }
@@ -535,13 +535,8 @@ impl DuckDbIo {
             .iter()
             .all(|(r, _)| is_local_location(&r.identity.location))
         {
-            if cfg!(any(test, feature = "_test-harness")) {
-                NATIVE_IO_STATS
-                    .inline_reads
-                    .fetch_add(reads.len() as u64, Ordering::Relaxed);
-            }
             for read in reads {
-                self.perform(read);
+                self.perform_inline(read);
             }
             return DrainOutcome::PerformedInline;
         }
@@ -600,9 +595,32 @@ impl DuckDbIo {
         }
     }
 
+    fn next_read(&self) -> Option<(PhysicalRead, ReadCompletion)> {
+        self.0.scheduler.issue_owned_reads(None, 1).next()
+    }
+
+    // A worker can also serve a peer or a format session inline. Bind-time
+    // reads and DuckDbReadTask chains use perform_next outside the worker.
+    fn perform_next_inline(&self) -> bool {
+        let Some(read) = self.next_read() else {
+            return false;
+        };
+        self.perform_inline(read);
+        true
+    }
+
+    fn perform_inline(&self, read: (PhysicalRead, ReadCompletion)) {
+        if cfg!(any(test, feature = "_test-harness"))
+            && is_local_location(&read.0.identity.location)
+        {
+            NATIVE_IO_STATS.inline_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.perform(read);
+    }
+
     /// Performs the next formable read, if any. Returns whether there was one.
     fn perform_next(&self) -> bool {
-        let Some(read) = self.0.scheduler.issue_owned_reads(None, 1).next() else {
+        let Some(read) = self.next_read() else {
             return false;
         };
         self.perform(read);
