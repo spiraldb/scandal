@@ -9,6 +9,8 @@ use super::replay::Record;
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Interactions {
+    pub probed: bool,
+    pub tightened_during_read: bool,
     pub parked_retirement: bool,
     pub before_registration: bool,
     pub replaced: bool,
@@ -39,7 +41,11 @@ impl Record {
         let mut tasks = BTreeMap::new();
         let mut unexecuted = BTreeSet::new();
         for event in &self.events {
+            result.probed |= !event.probes.is_empty();
             match (event.action, event.observed) {
+                (Action::Tighten(_), Some(Observed::Ok)) => {
+                    result.tightened_during_read = !pending.is_empty();
+                }
                 (Action::Register(id, _), Some(Observed::Parked)) => {
                     parked.insert(id);
                 }
@@ -124,6 +130,8 @@ impl Counts {
         Self {
             properties: BTreeMap::from([("success", 0), ("cancel_after_issue", 0)]),
             variants: [
+                "lookup",
+                "tighten",
                 "reference",
                 "generated",
                 "evidence",
@@ -153,6 +161,8 @@ impl Counts {
         *self.variants.get_mut(variant).expect("registered variant") += 1;
         let seen = record.interactions();
         for (label, hit) in [
+            ("probed", seen.probed),
+            ("tightened_during_read", seen.tightened_during_read),
             ("parked_retirement", seen.parked_retirement),
             ("retire_before_registration", seen.before_registration),
             ("replacement", seen.replaced),

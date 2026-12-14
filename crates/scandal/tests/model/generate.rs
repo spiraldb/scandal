@@ -1,5 +1,6 @@
 use super::{
-    Case, Contract, Control, Direction, Layout, Materialization, Predicate, Row, Schedule, VERSION,
+    Case, Contract, Control, Direction, Layout, Lookup, Materialization, Predicate, Row, Schedule,
+    VERSION,
 };
 
 /// Separate SplitMix streams for the four independent sets of choices.
@@ -99,6 +100,7 @@ pub fn case(seed: u64) -> Case {
             payloads: layout.cuts(n, 9),
             zones: layout.cuts(n, 15),
             evidence: layout.pick(2) == 1,
+            lookup: Default::default(),
             dictionary: layout.pick(3) == 0,
             merge: [0, 128, 65536][layout.pick(3)],
             materialization: [
@@ -115,6 +117,7 @@ pub fn case(seed: u64) -> Case {
             handoff: schedule.pick(3) == 0,
             late_registration: schedule.pick(4) == 0,
             offload: schedule.pick(2) == 1,
+            tighten: None,
         },
         contract: Contract::Success,
         control: Control::Clean,
@@ -170,6 +173,15 @@ pub fn variants(c: &Case) -> Vec<(&'static str, Case)> {
         (change, neighbor),
         ("generated", c.clone()),
     ];
+    if matches!(c.predicate, Predicate::Less(_)) && c.seed.is_multiple_of(3) {
+        let mut indexed = c.clone();
+        indexed.layout.lookup = match (c.seed / 3) % 3 {
+            0 => Lookup::Decline,
+            1 => Lookup::Candidates,
+            _ => Lookup::Exact,
+        };
+        cases.push(("lookup", indexed));
+    }
     // Force a physical input, even for an originally empty answer due to
     // pruning, LIMIT or deletes. Cancellation is a separate partial contract.
     if c.seed.is_multiple_of(8) && !c.rows.is_empty() {
@@ -177,6 +189,13 @@ pub fn variants(c: &Case) -> Vec<(&'static str, Case)> {
         cancel.limit = None;
         cancel.deletes.clear();
         cancel.layout.evidence = false;
+        if c.seed.is_multiple_of(16) {
+            let mut dynamic = cancel.clone();
+            dynamic.ordinal = true;
+            dynamic.schedule.tighten =
+                Some(u32::try_from(c.rows.len().div_ceil(2)).expect("bounded rows"));
+            cases.push(("tighten", dynamic));
+        }
         cancel.contract = Contract::CancelAfterIssue;
         cases.push(("cancel", cancel));
     }

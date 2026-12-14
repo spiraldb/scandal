@@ -30,7 +30,7 @@ SCANDAL_SAVE_CONTROLS=1 cargo test --profile ci --locked -p scandal --test gener
 SCANDAL_CASE="$SCANDAL_CASE_DIR/17-WrongPayload.json" cargo test --profile ci --locked -p scandal --test generated_execution replay_case -- --exact --nocapture
 ```
 
-The second command must reproduce an answer mismatch at unchanged cardinality. The other controls are `SuppressWake` and `ExtraByte`. Each also writes a one-row `-minimal.json` example. These controls affect only the test host or oracle.
+The second command must reproduce an answer mismatch at unchanged cardinality. `SuppressWake` checks progress. `ExtraByte` corrupts the expected charge. `HoldCredit` keeps an actual unacknowledged read. `StaleGeneration` makes a dynamic source return its old predicate after tightening. Each also writes a one-row `-minimal.json` example. These controls affect only the test host, sources or oracle.
 
 ## What the trace proves
 
@@ -38,7 +38,7 @@ The worker can run after yielding, observing an advanced epoch at registration, 
 
 The host drives `scandal::operator::scan::ScanWorker`. Both `step` and the inline driver `drive` return `ScanWorkerProgress`. A host calling `step` executes each `Compute(work)` and passes the result to the issuing worker through `complete`. Subsequent steps deliver batches. A `Yield` needs another turn. A `Blocked` needs a registration check. A worker’s `Done` alone cannot prove the run drained.
 
-The campaign reports actual completion inversions, parked handoffs, advanced epochs and late acknowledgements separately from requested variants. The named tests also establish that resident evidence can eliminate all reads, that eager projection can read rejected payloads, and that coalescing can merge physical requests. The virtual host uses one immutable object, static predicates and unmetered memory. It can also receive `ScanWorkerProgress::Compute(ComputeWork)`, hold and return completed work independently, or observe abandonment. Interaction counters describe events in the same execution. They do not imply a particular relative order unless the name specifies one.
+The campaign reports actual completion inversions, parked handoffs, advanced epochs and late acknowledgements separately from requested variants. The named tests also establish that resident evidence can eliminate all reads, that eager projection can read rejected payloads, and that coalescing can merge physical requests. The virtual host uses one immutable object and unmetered memory. A dynamic floor can tighten while a read is suspended. Strict replay compares the projected values at each publication, the update action and partition-relative lookup answers. The oracle checks exact and conservative postings against independently interpreted rows. The planner tests check committed row selections directly after each evidence transition. It can also receive `ScanWorkerProgress::Compute(ComputeWork)`, hold and return completed work independently, or observe abandonment. Interaction counters describe events in the same execution. They do not imply a particular relative order unless the name specifies one.
 
 ## Coverage and boundaries
 
@@ -81,3 +81,21 @@ Read `summary.log` for a successful range. Every generated variant must validate
 On unchanged `develop` at `5c463e27454691e53b82e6b8132f172f8f653db1` with Ohm 1.100.0-16, locked CI profile and default features, both legacy properties passed seeds 0–49 in 0.27 s, seed 17 in 0.02 s and 50–10,049 in 51.03 s combined. Seven Loom tests passed in 38.77 s with default features off, the loom feature and the target-scoped loom configuration. These are test durations on one node.
 
 Before deferred compute, two runs over 1,000–10,999 each completed 31,169 variants and 671,344 events in 128.15 s and 130.74 s. With deferred compute the same seeds completed 855,575 events in 136.44 s, including 2,315 executions with reversed returns. Compare future changes with the same generator, features, cases and resource settings on both revisions.
+
+### Stream completion and transfer settlement
+
+In the [staggered Vortex failure](https://github.com/spiraldb/scandal/actions/runs/49215042276/job/151403413701),
+the final partition had drained and dropped with 18,300 bytes active. The file
+contains several segments of that size. The failure log did not capture the
+remaining owner. The deterministic [transfer tests](../crates/scandal-tokio/tests/runtime_suite/transfer_lifetime.rs)
+hold the producer after delivery and before acknowledgement on a fixed
+thread and on Tokio. Both expose the full 16 KiB charge after consumption.
+Settlement leaves only resident credit if the output still aliases a
+buffer. Its last drop returns that credit. A separate gate exercises the
+wake when a widened read releases its extra transfer bytes after the initial
+acknowledgement.
+
+After all producers have stopped, a host that owns the whole scheduler can
+wait for transport settlement with `SharedIoPump::wait_for_idle`. Keep its
+driver running through the wait. Shared consumers can still retain buffers.
+A partition can finish independently of that scheduler-wide boundary.

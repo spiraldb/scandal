@@ -210,9 +210,17 @@ fn controls_detect_and_reduce_a_single_divergence() {
         (Control::WrongPayload, Kind::Answer),
         (Control::SuppressWake, Kind::Stalled),
         (Control::ExtraByte, Kind::Conservation),
+        (Control::StaleGeneration, Kind::StaleGeneration),
+        (Control::HoldCredit, Kind::Conservation),
     ] {
         let mut c = witness();
         c.control = control;
+        if control == Control::StaleGeneration {
+            // Both generations can satisfy LIMIT. Only the source ordinal
+            // distinguishes a stale result from the valid prefix.
+            c.schedule.tighten = Some(1);
+            c.limit = Some(1);
+        }
         let trace = replay::run(&c);
         assert!(trace.failed_as(kind), "{control:?}: {trace:?}");
         let smaller = trace.reduce();

@@ -30,12 +30,14 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use super::evidence::Evidence;
 use super::{Case, Direction, Materialization, Output, Predicate};
 
 const NUMBER: DType = DType::Primitive(PType::I32, Nullability::Nullable);
 const INDEX: DType = DType::Primitive(PType::U32, Nullability::NonNullable);
 
 pub(super) struct Engine {
+    pub evidence: Evidence,
     pub scan: Arc<Scan>,
     pub io: Arc<IoScheduler>,
     pub storage: ByteBuffer,
@@ -280,9 +282,10 @@ impl Scores {
 }
 
 impl Predicate {
-    fn expression(&self) -> Expression {
+    pub(super) fn expression(&self) -> Expression {
         match self {
             Self::Less(x) => lt(col("score"), lit(*x)),
+            Self::PayloadLess(x) => lt(col("payload"), lit(*x)),
             Self::AtLeast(x) => gt_eq(col("score"), lit(*x)),
             Self::IsNull => is_null(col("score")),
             Self::And(a, b) => and(a.expression(), b.expression()),
@@ -321,6 +324,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
     );
     let deleted = RowSet::from_ranges(c.deletes.iter().map(|&row| row as u64..row as u64 + 1));
     let file_deletes: Arc<dyn DeleteSource> = Arc::new(ResolvedDeleteSource::new(deleted));
+    let evidence = Evidence::new(c);
     let mut partitions = Vec::new();
     for span in spans(0..c.rows.len(), &layout.partitions) {
         let columns = [
@@ -345,9 +349,10 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
                 Arc::new(Scores::new(c, span.clone(), &dtype)?),
             ));
         }
+        let data = evidence.index(c, span.clone(), data)?;
         partitions.push(data.with_file_deletes(Some(&file_deletes), span.start as u64)?);
     }
-    let predicate = c.predicate.expression().bind(&dtype)?;
+    let predicate = evidence.filter(c).bind(&dtype)?;
     let fields = if c.ordinal {
         vec![FieldId(1), FieldId(2)]
     } else {
@@ -385,6 +390,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
         builder = builder.with_row_limit(limit as u64);
     }
     Ok(Engine {
+        evidence,
         scan: Arc::new(builder.start()),
         io,
         storage: ByteBuffer::from(writer.bytes),

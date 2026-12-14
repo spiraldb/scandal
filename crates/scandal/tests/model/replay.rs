@@ -4,6 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde::{Deserialize, Serialize};
 
+use super::evidence::Probe;
 use super::generate::Choices;
 use super::host::{Action, Host, Observed};
 use super::{Case, Check, Finding, Kind, MAX_EVENTS};
@@ -13,6 +14,10 @@ use super::{Case, Check, Finding, Kind, MAX_EVENTS};
 pub struct Event {
     pub action: Action,
     pub observed: Option<Observed>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<Probe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published: Vec<super::Output>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -150,9 +155,17 @@ fn drive(c: &Case, policy: Policy<'_>, trace: &mut Vec<Event>, budget: usize) ->
         trace.push(Event {
             action,
             observed: None,
+            probes: vec![],
+            published: vec![],
         });
-        let observed = host.apply(action)?;
-        trace[step].observed = Some(observed);
+        let prior = host.published().len();
+        let observed = host.apply(action);
+        trace[step].published = host.published()[prior..].to_vec();
+        trace[step].probes = host.take_probes();
+        for probe in &trace[step].probes {
+            probe.verify(c)?;
+        }
+        trace[step].observed = Some(observed?);
         if let Policy::Strict(events) = policy
             && trace[step] != events[step]
         {

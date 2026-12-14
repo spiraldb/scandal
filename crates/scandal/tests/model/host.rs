@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::{ArrayRef, ExecutionCtx};
 
+use super::evidence::Probe;
 use super::layout::{self, Engine};
 use super::{Case, Check, Contract, Control, Finding, Kind, Output, oracle};
 
@@ -26,6 +27,7 @@ pub enum Action {
     Deliver(usize, usize),
     Issue(usize),
     Complete(usize),
+    Tighten(u32),
     Execute(usize),
     Return(usize),
     Retire(usize),
@@ -87,6 +89,8 @@ pub(super) struct Host<'a> {
     case: &'a Case,
     actors: BTreeMap<usize, Actor>,
     reads: BTreeMap<usize, Read>,
+    held: Option<ReadCompletion>,
+    tightened: bool,
     engine: Engine,
     _resume_lease: ScanLease,
     ctx: ExecutionCtx,
@@ -125,6 +129,8 @@ impl<'a> Host<'a> {
             case,
             actors,
             reads: BTreeMap::new(),
+            held: None,
+            tightened: false,
             tasks: BTreeMap::new(),
             next_ticket: 0,
             engine,
@@ -145,6 +151,14 @@ impl<'a> Host<'a> {
     }
 
     pub fn enabled(&self) -> Vec<Action> {
+        // At least one real read is suspended. No completion or publication
+        // may precede the update, so one final truth set suffices.
+        if !self.tightened
+            && !self.reads.is_empty()
+            && let Some(floor) = self.case.schedule.tighten
+        {
+            return vec![Action::Tighten(floor)];
+        }
         let mut events = Vec::new();
         if self.replacing {
             events.push(Action::Join(self.case.workers));
@@ -326,8 +340,19 @@ impl<'a> Host<'a> {
                 self.next_read += 1;
                 Ok(Observed::Read { offset, bytes })
             }
+            Action::Tighten(floor) => {
+                self.engine.evidence.tighten(floor);
+                self.tightened = true;
+                Ok(Observed::Ok)
+            }
             Action::Complete(id) => {
                 let Read { offset, bytes, ack } = self.reads.remove(&id).expect("enabled read");
+                if self.case.control == Control::HoldCredit {
+                    // Simulate a host that forgets settlement. Keep the real
+                    // credit alive through verification, then release on drop.
+                    self.held = Some(ack);
+                    return Ok(Observed::Ok);
+                }
                 let data = self.engine.storage.slice(offset..offset + bytes);
                 ack.complete(Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(data),
@@ -386,6 +411,21 @@ impl<'a> Host<'a> {
     fn publish(&mut self, batch: ArrayRef) -> Check<Observed> {
         let rows = layout::decode(batch, self.case, &mut self.ctx)?;
         let len = rows.len();
+        if let Some(floor) = self.case.schedule.tighten {
+            if !self.tightened {
+                return Err(Finding::new(Kind::Harness, "output before tightening"));
+            }
+            if let Some(id) = rows
+                .iter()
+                .filter_map(|row| row.ordinal)
+                .find(|&id| id < floor)
+            {
+                return Err(Finding::new(
+                    Kind::StaleGeneration,
+                    format!("id {id} below floor {floor}"),
+                ));
+            }
+        }
         if self.output.len() + len > self.case.rows.len() {
             return Err(Finding::new(
                 Kind::Answer,
@@ -393,7 +433,16 @@ impl<'a> Host<'a> {
             ));
         }
         self.output.extend(rows);
+        oracle::prefix(self.case, &self.output)?;
         Ok(Observed::Batch(len))
+    }
+
+    pub fn published(&self) -> &[Output] {
+        &self.output
+    }
+
+    pub fn take_probes(&self) -> Vec<Probe> {
+        self.engine.evidence.drain()
     }
 
     pub fn verify(&self) -> Check<()> {
@@ -424,6 +473,12 @@ impl<'a> Host<'a> {
     }
 
     pub fn finish(&self) -> Check<()> {
+        if self.case.schedule.tighten.is_some() && !self.tightened {
+            return Err(Finding::new(
+                Kind::Harness,
+                "tightening never reached issue",
+            ));
+        }
         let scan = &self.engine.scan;
         if self.cancelled {
             if !scan.is_cancelled() || scan.is_drained().is_ok() {

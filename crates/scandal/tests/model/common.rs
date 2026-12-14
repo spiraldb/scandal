@@ -36,6 +36,7 @@ pub struct Row {
 #[serde(deny_unknown_fields)]
 pub enum Predicate {
     Less(i32),
+    PayloadLess(i32),
     AtLeast(i32),
     IsNull,
     And(Box<Self>, Box<Self>),
@@ -57,9 +58,21 @@ pub struct Layout {
     pub payloads: Vec<usize>,
     pub zones: Vec<usize>,
     pub evidence: bool,
+    #[serde(default)]
+    pub lookup: Lookup,
     pub dictionary: bool,
     pub merge: usize,
     pub materialization: Materialization,
+}
+
+/// An independent index on score, local to each physical partition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lookup {
+    #[default]
+    Absent,
+    Decline,
+    Candidates,
+    Exact,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -79,6 +92,9 @@ pub struct Schedule {
     pub late_registration: bool,
     #[serde(default)]
     pub offload: bool,
+    /// Exclude ordinals below this bound while the first read is in flight.
+    #[serde(default)]
+    pub tighten: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +110,8 @@ pub enum Control {
     WrongPayload,
     SuppressWake,
     ExtraByte,
+    StaleGeneration,
+    HoldCredit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -108,6 +126,7 @@ pub enum Kind {
     Divergence,
     Engine,
     Answer,
+    StaleGeneration,
     Conservation,
     Stalled,
     StepLimit,
@@ -137,6 +156,13 @@ impl Case {
         let invalid = |reason| Finding::new(Kind::InvalidCase, reason);
         if self.version != VERSION {
             return Err(invalid("unknown execution case version"));
+        }
+        if self.schedule.tighten.is_some() && (!self.ordinal || self.contract != Contract::Success)
+        {
+            return Err(invalid("tightening requires a successful ordinal scan"));
+        }
+        if self.control == Control::StaleGeneration && self.schedule.tighten.is_none() {
+            return Err(invalid("stale generation requires tightening"));
         }
         if self.rows.len() > 1024
             || !(1..=8).contains(&self.workers)

@@ -26,6 +26,7 @@
 
 mod runtime_suite {
     mod kv_lifetime;
+    mod transfer_lifetime;
     use scandal::operator::scan::ScanRequest;
     use scandal::operator::scan::{ScanWorkerProgress, WorkerExecutor};
     use scandal::plan::Emit;
@@ -513,6 +514,9 @@ mod runtime_suite {
                 vortex_ensure!(actual == expected, "value mismatch for base={base}");
             }
 
+            tokio::time::timeout(Duration::from_secs(3), runtime.pump().wait_for_idle())
+                .await
+                .expect("concurrent scans did not settle");
             let peak = accountant.peak_bytes();
             vortex_ensure!(
                 peak > 0 && peak <= CAP_BYTES,
@@ -608,13 +612,9 @@ mod runtime_suite {
                 scan.cancel();
             }
 
-            // Drain any in-flight reads still completing on the background pump (`<= 100ms`).
-            for _ in 0..100 {
-                if accountant.reserved_bytes() == 0 && !runtime.scheduler().has_pending_io() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            tokio::time::timeout(Duration::from_secs(3), runtime.pump().wait_for_idle())
+                .await
+                .expect("cancelled reads did not settle");
 
             vortex_ensure!(
                 accountant.underflows() == 0,

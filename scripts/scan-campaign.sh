@@ -74,7 +74,7 @@ if [[ $mode == controls || $mode == replay ]]; then
     if [[ $mode == controls ]]; then
         source_dir=$dir
         SCANDAL_SAVE_CONTROLS=1 timeout -k 5s 60s "$binary" --exact controls_detect_and_reduce_a_single_divergence
-        echo "controls=3 shrunk=3" | tee "$dir/summary.log"
+        echo "controls=5 shrunk=5" | tee "$dir/summary.log"
     else
         source_dir=$(realpath "${2:?supply the extracted controls directory}")
     fi
@@ -84,9 +84,11 @@ if [[ $mode == controls || $mode == replay ]]; then
         replay "$source_dir/17-WrongPayload$suffix.json" Answer WrongPayload "$rows"
         replay "$source_dir/17-SuppressWake$suffix.json" Stalled SuppressWake "$rows"
         replay "$source_dir/17-ExtraByte$suffix.json" Conservation ExtraByte "$rows"
+        replay "$source_dir/17-StaleGeneration$suffix.json" StaleGeneration StaleGeneration "$rows"
+        replay "$source_dir/17-HoldCredit$suffix.json" Conservation HoldCredit "$rows"
         rows=1
     done
-    echo "replayed=7 clean=1 answer=2 stalled=2 conservation=2" | tee -a "$dir/summary.log"
+    echo "replayed=11 clean=1 answer=2 stalled=2 conservation=4 stale=2" | tee -a "$dir/summary.log"
     exit 0
 fi
 

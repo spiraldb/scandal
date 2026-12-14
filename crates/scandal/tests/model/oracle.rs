@@ -1,17 +1,19 @@
 //! Scalar reference. No engine types, expression evaluator or masks.
-use super::{Case, Check, Control, Direction, Finding, Kind, Output, Predicate};
+use super::{Case, Check, Control, Direction, Finding, Kind, Output, Predicate, Row};
 
-fn evaluate(predicate: &Predicate, score: Option<i32>) -> Option<bool> {
+pub(super) fn evaluate(predicate: &Predicate, row: &Row) -> Option<bool> {
+    let score = row.score;
     match predicate {
         Predicate::Less(x) => score.map(|s| s < *x),
+        Predicate::PayloadLess(x) => row.payload.map(|v| v < *x),
         Predicate::AtLeast(x) => score.map(|s| s >= *x),
         Predicate::IsNull => Some(score.is_none()),
-        Predicate::And(a, b) => match (evaluate(a, score), evaluate(b, score)) {
+        Predicate::And(a, b) => match (evaluate(a, row), evaluate(b, row)) {
             (Some(false), _) | (_, Some(false)) => Some(false),
             (Some(true), Some(true)) => Some(true),
             _ => None,
         },
-        Predicate::Or(a, b) => match (evaluate(a, score), evaluate(b, score)) {
+        Predicate::Or(a, b) => match (evaluate(a, row), evaluate(b, row)) {
             (Some(true), _) | (_, Some(true)) => Some(true),
             (Some(false), Some(false)) => Some(false),
             _ => None,
@@ -22,7 +24,10 @@ fn evaluate(predicate: &Predicate, score: Option<i32>) -> Option<bool> {
 pub fn eligible(c: &Case) -> Vec<Output> {
     let mut rows = Vec::new();
     for (i, row) in (0_u32..).zip(&c.rows) {
-        if !c.deletes.contains(&(i as usize)) && evaluate(&c.predicate, row.score) == Some(true) {
+        if i >= c.schedule.tighten.unwrap_or_default()
+            && !c.deletes.contains(&(i as usize))
+            && evaluate(&c.predicate, row) == Some(true)
+        {
             rows.push(Output {
                 ordinal: c.ordinal.then_some(i),
                 payload: row.payload,
@@ -36,6 +41,14 @@ pub fn eligible(c: &Case) -> Vec<Output> {
 }
 
 pub fn check(c: &Case, actual: &[Output], cancelled: bool) -> Check<()> {
+    compare(c, actual, cancelled, true)
+}
+
+pub fn prefix(c: &Case, actual: &[Output]) -> Check<()> {
+    compare(c, actual, false, false)
+}
+
+fn compare(c: &Case, actual: &[Output], cancelled: bool, complete: bool) -> Check<()> {
     let mut allowed = eligible(c);
     // The cancellation contract stops before any input can complete.
     let required = if cancelled {
@@ -44,13 +57,13 @@ pub fn check(c: &Case, actual: &[Output], cancelled: bool) -> Check<()> {
         allowed.len().min(c.limit.unwrap_or(usize::MAX))
     };
     let mismatch = |reason| Finding::new(Kind::Answer, reason);
-    if actual.len() != required {
+    if actual.len() > required || (complete && actual.len() != required) {
         return Err(mismatch(format!(
             "length expected {required}, observed {}",
             actual.len()
         )));
     }
-    if c.control == Control::WrongPayload {
+    if complete && c.control == Control::WrongPayload {
         if actual.is_empty() || c.direction == Direction::Unordered {
             return Err(Finding::new(
                 Kind::Harness,

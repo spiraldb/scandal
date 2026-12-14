@@ -297,6 +297,26 @@ impl SharedIoPump {
         self.telemetry.active_partitions.load(Ordering::Acquire)
     }
 
+    /// Wait for transport settlement after stopping all producers on this scheduler.
+    ///
+    /// This observes the entire scheduler, including other hosts and cancelled
+    /// reads still awaiting acknowledgement. Extra transfer bytes can remain
+    /// reserved after the base read settles. This neither drives nor cancels work.
+    /// Keep the drivers running and release any inputs needed to make progress.
+    /// Returned arrays and caches can still own resident bytes after this returns.
+    /// A partition finishing or dropping never waits for this global boundary.
+    pub async fn wait_for_idle(&self) {
+        loop {
+            let changed = self.scheduler.driver_waiter();
+            if self.scheduler.is_transport_idle()
+                && self.telemetry.tasks.load(Ordering::Acquire) == 0
+            {
+                return;
+            }
+            changed.wait().await;
+        }
+    }
+
     /// Returns `true` when a background pump task is currently running.
     #[must_use]
     pub fn is_background_active(&self) -> bool {

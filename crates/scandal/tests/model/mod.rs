@@ -2,6 +2,9 @@ pub mod artifacts;
 mod common;
 pub use common::*;
 pub mod coverage;
+mod evidence;
+#[cfg(test)]
+mod evidence_tests;
 pub mod generate;
 pub mod host;
 mod layout;
