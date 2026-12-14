@@ -141,6 +141,24 @@ impl ObjectStoreDriver {
         pr: PhysicalRead,
         scheduler: Option<&IoScheduler>,
     ) -> SharedVortexResult<PhysicalReadResult> {
+        self.execute_read_with_metadata(pr, scheduler)
+            .await
+            .map(|(read, _)| read)
+    }
+
+    /// Execute an issued read and return the metadata from that same GET.
+    ///
+    /// For discovery, issue a suffix on an isolated, unversioned registration.
+    /// Deliver the result through its normal acknowledgement. After the batch
+    /// succeeds, use [`object_revision`] and the reported size to bind a fresh
+    /// scoped object for follow-up reads. Keep existing pins and never rekey
+    /// live registrations or cached bytes. A missing validator leaves the
+    /// object unversioned.
+    pub async fn execute_read_with_metadata(
+        &self,
+        pr: PhysicalRead,
+        scheduler: Option<&IoScheduler>,
+    ) -> SharedVortexResult<(PhysicalReadResult, ObjectMeta)> {
         let path_opt = self.paths.read().get(&pr.object).cloned();
         // A retired scoped route must never fall back to an unconditional GET.
         // Standalone drivers can still use unscoped locations without registration.
@@ -187,7 +205,7 @@ impl ObjectStoreDriver {
         scheduler: Option<&IoScheduler>,
         dispatch: Instant,
         result: GetResult,
-    ) -> SharedVortexResult<PhysicalReadResult> {
+    ) -> SharedVortexResult<(PhysicalReadResult, ObjectMeta)> {
         let obj_len = result.meta.size;
         let align = pr.read.alignment();
         let expected = pr
@@ -268,10 +286,10 @@ impl ObjectStoreDriver {
         };
         self.total_bytes
             .fetch_add(u64::try_from(bytes.len()).unwrap_or(0), Ordering::AcqRel);
-        Ok(PhysicalReadResult {
-            bytes: BufferHandle::new_host(bytes),
-            object_len_bytes: Some(obj_len),
-        })
+        Ok((
+            PhysicalReadResult::new(BufferHandle::new_host(bytes), Some(obj_len)),
+            result.meta,
+        ))
     }
 }
 

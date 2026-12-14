@@ -103,6 +103,14 @@ modification time alone cannot identify a revision.
   before any cache admission. A revision conflict ends the read. A store that
   ignores a selector must still confirm it in the response.
 
+A host that starts with a footer can use
+`ObjectStoreDriver::execute_read_with_metadata` on an isolated unversioned
+suffix read. The same GET supplies the bytes, extent and any validators.
+Acknowledge the read normally. After successful delivery, bind a fresh
+object for the same store, path and scope using `object_revision(&meta)`
+and `meta.size`. Leave the discovery registration and its cache keys
+unchanged. Without validators the snapshot still needs stable bytes.
+
 By default, pinned entries can share keys across clones of one store. To
 reuse them across processes, supply a stable `StoreNamespace::named` that
 uniquely identifies the store, including the bucket and any path prefix.
