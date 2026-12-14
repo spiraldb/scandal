@@ -185,7 +185,7 @@ impl EvidencePlan {
             cost_inputs.overlap = None;
         }
         cost_inputs.price_race(scheduler, peers());
-        cost_inputs.independent_work = scheduler.has_live_io();
+        cost_inputs.independent_work = scheduler.has_io_overlap();
         let action = EvidenceAction::choose(cost, || cost_inputs);
         if let Some(evidence_observer) = evidence_observer {
             evidence_observer.emit(observe::EvidenceEvent::Repriced {

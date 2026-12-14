@@ -260,7 +260,7 @@ impl ScanWorker {
             );
         }
         if cost_inputs.profile.is_high_latency() {
-            cost_inputs.independent_work = self.registration.scheduler.has_live_io()
+            cost_inputs.independent_work = self.registration.scheduler.has_io_overlap()
                 || self.registration.deque.summary().ready_count > 0;
         }
         cost_inputs
