@@ -93,7 +93,7 @@ fn less(x: i32) -> Predicate {
     Predicate::Cmp(0, Op::Lt, Value::I32(x))
 }
 
-fn witness() -> Case {
+pub(crate) fn witness() -> Case {
     let mut c = worked();
     c.plan = Node::leaf(8);
     c.workers = 1;
@@ -109,9 +109,15 @@ fn controls_detect_and_reduce_a_single_divergence() {
         (Control::WrongPayload, Kind::Answer),
         (Control::SuppressWake, Kind::Stalled),
         (Control::ExtraByte, Kind::Conservation),
+        (Control::StaleGeneration, Kind::StaleGeneration),
+        (Control::HoldCredit, Kind::Conservation),
     ] {
         let mut c = witness();
         c.control = control;
+        if control == Control::StaleGeneration {
+            c.schedule.tighten = Some(1);
+            c.limit = Some(1);
+        }
         let trace = replay::run(&c);
         assert!(trace.failed_as(kind), "{control:?}: {trace:?}");
         let smaller = trace.reduce();

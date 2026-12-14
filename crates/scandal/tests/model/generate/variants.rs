@@ -1,7 +1,7 @@
 //! Fixed-shape cases and the variants derived from each generated case.
 
 use super::super::{
-    Budget, Case, Column, Contract, Materialization, Node, Op, Operator, Predicate, Probe,
+    Budget, Case, Column, Contract, Lookup, Materialization, Node, Op, Operator, Predicate, Probe,
     Schedule, Type, Value,
 };
 use super::{Choices, case};
@@ -140,6 +140,19 @@ pub fn variants(c: &Case) -> Vec<(&'static str, Case)> {
         (change, neighbor),
         ("generated", c.clone()),
     ];
+    // Keep the unindexed case and change only the available evidence.
+    if n > 0
+        && c.predicate.index_term().is_some()
+        && c.aggregate.as_ref().is_none_or(|a| a.filtered)
+    {
+        let mut indexed = c.clone();
+        indexed.lookup = match c.seed % 3 {
+            0 => Lookup::Decline,
+            1 => Lookup::Candidates,
+            _ => Lookup::Exact,
+        };
+        cases.push(("lookup", indexed));
+    }
     // Force a physical input, even for an originally empty answer due to
     // pruning, LIMIT or deletes. Cancellation is a separate partial contract.
     if c.seed.is_multiple_of(8) && n > 0 {
@@ -152,6 +165,14 @@ pub fn variants(c: &Case) -> Vec<(&'static str, Case)> {
         cancel.aggregate = None;
         // Cancellation needs an issued read, not a refused or failed one.
         (cancel.budget, cancel.faults) = (Budget::Unlimited, None);
+        if c.seed.is_multiple_of(16) {
+            let mut dynamic = cancel.clone();
+            dynamic.contract = Contract::Success;
+            dynamic.reuse = false;
+            dynamic.ordinal = true;
+            dynamic.schedule.tighten = Some(u32::try_from(n.div_ceil(2)).expect("bounded rows"));
+            cases.push(("tighten", dynamic));
+        }
         cases.push(("cancel", cancel));
     }
     for (_, case) in &mut cases {

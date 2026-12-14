@@ -171,6 +171,16 @@ pub enum Predicate {
 }
 
 impl Predicate {
+    /// The fixture indexes the first conjunct when it is a signed integer
+    /// range. The remaining conjuncts are always residual predicates.
+    pub fn index_term(&self) -> Option<(&Self, usize, i32)> {
+        match self {
+            Self::And(left, _) => left.index_term(),
+            Self::Cmp(column, Op::Lt, Value::I32(end)) => Some((self, *column, *end)),
+            _ => None,
+        }
+    }
+
     pub fn children(&self) -> Vec<&Self> {
         match self {
             Self::And(a, b) | Self::Or(a, b) => vec![a, b],

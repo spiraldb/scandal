@@ -232,6 +232,23 @@ impl IoScheduler {
             || self.has_live_io()
     }
 
+    /// Whether all scheduler transfers have settled after producers stopped.
+    /// Take a [`Self::driver_waiter`] before checking when waiting for this
+    /// boundary. Consumers and caches can still hold published buffers.
+    ///
+    /// Check driver demand on both sides of the physical counters. Dispatch
+    /// covers a seed with a formation guard until it owns a reservation.
+    /// Completion can retire that reservation while its guard still covers
+    /// publication and notification. A widened read can also retain extra
+    /// transfer bytes independently of the original read slot.
+    #[must_use]
+    pub fn is_transport_idle(&self) -> bool {
+        !self.needs_driver()
+            && self.in_flight_reads() == 0
+            && self.in_flight_bytes() == 0
+            && !self.needs_driver()
+    }
+
     /// The seed mask is a schedule of potential work, including stripes
     /// blocked on object credit. Publish it before the slot-release handshake.
     pub(super) fn reconcile(

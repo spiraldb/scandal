@@ -311,3 +311,72 @@ fn distant_singleton_proofs_extend_a_large_inherited_range() {
         ]))]
     );
 }
+
+#[test]
+fn every_commit_preserves_truth_under_repeated_and_overlapping_proofs() {
+    // Truth is generated first. Each source sees the original selection and
+    // can finish late, even after another source has removed its entire scope.
+    for seed in 0..64_u64 {
+        let truth = |i: usize, row: u64| {
+            let score = (row * 13 + seed * 7 + i as u64) % 19;
+            // NULL for the child or its parent cannot satisfy WHERE.
+            score > 2 + seed % 5 && (row + seed) % 11 != 0
+        };
+        let initial = RowSet::from_indices((0..37).filter(|r| (r + seed) % 7 != 0).collect());
+        let mut live = initial.clone();
+        let mut slots = [ConjunctSatisfaction::None, ConjunctSatisfaction::None];
+        for (step, size) in [4, 6, 4, 7, 3, 5, 4, 6].into_iter().enumerate() {
+            let slot = (step + seed as usize) % 2;
+            let bounds = ZoneBounds::Fixed {
+                row_count: 37,
+                rows_per_zone: size,
+            };
+            let mut facts = PruningEvidence::new(bounds.len());
+            let zones = 0..bounds.len();
+            let proof = |all: bool| {
+                Mask::from_iter(zones.clone().map(|z| {
+                    bounds
+                        .zone_row_range(z)
+                        .unwrap()
+                        .all(|r| truth(slot, r) == all)
+                }))
+            };
+            facts.falsify(&proof(false), ProofStrength::Static);
+            facts.satisfy(slot, proof(true), ProofStrength::Static);
+            let hits = |exact: bool| {
+                RowSet::from_indices(
+                    (0..37)
+                        .filter(|&r| truth(slot, r) || (!exact && r % 2 == 0))
+                        .collect(),
+                )
+            };
+            let index = match step {
+                3 | 4 => IndexEvidence::Candidates(hits(false)),
+                6 | 7 => IndexEvidence::Exact(hits(true)),
+                _ => IndexEvidence::Unknown,
+            };
+            facts.index(slot, index, ProofStrength::Static);
+            let next = facts.finish(&bounds, &live, &mut slots).candidate_rows;
+            assert!(next.difference(&live).is_empty());
+            for r in 0..37 {
+                let eligible = initial.contains(r) && truth(0, r) && truth(1, r);
+                assert!(!eligible || next.contains(r));
+                if step == 7 {
+                    assert_eq!(eligible, next.contains(r));
+                }
+            }
+            for (i, fact) in slots.iter().enumerate() {
+                let unknown = fact.unsatisfied_rows(&next);
+                for r in 0..37 {
+                    if next.contains(r) && !unknown.contains(r) {
+                        assert!(truth(i, r));
+                    }
+                }
+                if step == 7 {
+                    assert!(unknown.is_empty());
+                }
+            }
+            live = next;
+        }
+    }
+}

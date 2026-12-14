@@ -36,6 +36,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use super::evidence::Evidence;
 use super::{
     Budget, Case, Direction, IntSum, Materialization, Measure, Node, Operator, Output, Type, Value,
 };
@@ -47,6 +48,7 @@ use codec::{INDEX, dtype, name, value};
 use writer::Writer;
 
 pub(super) struct Engine {
+    pub evidence: Evidence,
     pub io: Arc<IoScheduler>,
     pub storage: ByteBuffer,
     pub object: ObjectId,
@@ -209,7 +211,9 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
             .map(|(i, col)| (name(i), dtype(Some(col.ty)))),
     );
     let dtype = DType::struct_(fields, Nullability::NonNullable);
+    let evidence = Evidence::new(c);
     let mut writer = Writer {
+        evidence: &evidence,
         case: c,
         dtype: dtype.clone(),
         object,
@@ -231,7 +235,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
         [only] => Arc::clone(only),
         _ => Plan::try_from_partitions(dtype.clone(), runs.clone())?,
     };
-    let predicate = c.predicate.expression(c.float_order).bind(&dtype)?;
+    let predicate = evidence.filter(c).bind(&dtype)?;
     let mask = c.ordinal.then_some(FieldId(0)).into_iter();
     let mask = mask
         .chain(c.projection.iter().map(|&i| FieldId(i + 1)))
@@ -317,6 +321,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
     let mut engine = Engine {
         io,
         storage: ByteBuffer::from(writer.bytes),
+        evidence,
         object,
         pending: VecDeque::new(),
         scans: VecDeque::new(),

@@ -11,7 +11,9 @@ Each seed draws a swarm (the allowed node kinds, types, operators and features),
 - a query: predicate under one of the host float orders, projection, ordinal or row address, forward, reverse or unordered delivery, LIMIT, engine splits, or aggregates (including answers from metadata); or instead a random or sorted probe, or a merge over partition runs;
 - a host: workers, reads in flight, PCT priorities with change points, handoff, deferred compute, injected read failures, memory budgets, scan reuse and cancellation.
 
-Each seed runs three variants: a plain-leaf reference, a neighbor that changes one choice, and the generated case.
+Each seed runs a plain-leaf reference, a neighbor that changes one choice and the generated case. Eligible cases also exercise secondary lookups, a predicate update during an outstanding read and cancellation.
+
+Strict replay compares rows published at each step and physical index probes, including the partition, lookup scope, proof strength and returned rows. The scalar oracle checks each proof before the next transition. For aggregate partials the host records batch lengths and checks the final answer after merging. The host records publication before moving rows into a split or starting a reuse pass. Five negative controls cover incorrect payloads, missed wakes, byte accounting, stale predicates and unsettled transfer credit.
 
 ## Oracle and contract
 
@@ -37,7 +39,7 @@ SCANDAL_CASE=/tmp/cases/<seed>-original-<hash>.json SCANDAL_REDUCE=1 SCANDAL_CAS
   cargo test --profile ci -p scandal --test generated_execution replay_case -- --exact --nocapture
 ```
 
-Strict replay consumes the recorded events and fails on any divergence. `SCANDAL_REDUCE=1` also writes a smaller record with the same finding. Use absolute paths. `scripts/scan-campaign.sh replay PATH...` strictly replays downloaded CI records. `scripts/scan-campaign.sh controls` checks that three injected test-host defects (wrong value, dropped wake, extra byte) are detected, reduced and classified.
+Strict replay consumes the recorded events and fails on any divergence. `SCANDAL_REDUCE=1` also writes a smaller record with the same finding. Use absolute paths. `scripts/scan-campaign.sh replay PATH...` strictly replays downloaded CI records. `scripts/scan-campaign.sh controls` checks that all five injected test-host defects are detected, reduced and classified.
 
 ## Fuzz
 
@@ -50,6 +52,24 @@ cargo +1.100.0 bolero test fuzzed_cases -p scandal --rustc-bootstrap -T 20min -s
 ## Add a regression
 
 Save the `case` of a reduced record (`jq .case reduced.json`) as `crates/scandal/tests/regressions/execution/<short-name>.json`. `replay_case` runs every file there on each `cargo test` and requires it to pass and replay strictly. Confirm it fails without the fix.
+
+## Stream completion and transfer settlement
+
+In the [staggered Vortex failure](https://github.com/spiraldb/scandal/actions/runs/49215042276/job/151403413701),
+the final partition had drained and dropped with 18,300 bytes active. The file
+contains several segments of that size. The failure log did not capture the
+remaining owner. The deterministic [transfer tests](../crates/scandal-tokio/tests/runtime_suite/transfer_lifetime.rs)
+hold the producer after delivery and before acknowledgement on a fixed
+thread and on Tokio. Both expose the full 16 KiB charge after consumption.
+Settlement leaves only resident credit if the output still aliases a
+buffer. Its last drop returns that credit. A separate gate exercises the
+wake when a widened read releases its extra transfer bytes after the initial
+acknowledgement.
+
+After all producers have stopped, a host that owns the whole scheduler can
+wait for transport settlement with `SharedIoPump::wait_for_idle`. Keep its
+driver running through the wait. Shared consumers can still retain buffers.
+A partition can finish independently of that scheduler-wide boundary.
 
 ## CI
 

@@ -19,12 +19,14 @@ use vortex_array::scalar_fn::builtin::operators::{
 };
 use vortex_error::{VortexResult, vortex_err};
 
+use super::super::evidence::Evidence;
 use super::super::{Case, Float, FloatOrder, Node, Op, Predicate, Value};
 use super::codec::{Field, dtype, encode, name, scalar};
 use super::nodes::{FOOTER, Fields, Open, Page, Zones};
 
 pub(super) struct Writer<'a> {
     pub(super) case: &'a Case,
+    pub(super) evidence: &'a Evidence,
     pub(super) dtype: DType,
     pub(super) object: ObjectId,
     pub(super) bytes: Vec<u8>,
@@ -187,13 +189,14 @@ impl Writer<'_> {
                         self.field(f, start, *rows, cuts, dict.get(f).copied().unwrap_or(false))
                     })
                     .collect::<VortexResult<_>>()?;
-                Ok(Arc::new(Plan::Struct {
+                let data = Arc::new(Plan::Struct {
                     row_count: *rows as u64,
                     fields: Arc::new(Fields {
                         dtype: self.dtype.clone(),
                         columns,
                     }),
-                }))
+                });
+                self.evidence.index(self.case, start..start + rows, data)
             }
             Node::Partitions(children) => {
                 let mut first = start;
@@ -257,7 +260,7 @@ impl Writer<'_> {
 }
 
 impl Predicate {
-    pub(super) fn expression(&self, order: FloatOrder) -> Expression {
+    pub(in super::super) fn expression(&self, order: FloatOrder) -> Expression {
         match self {
             Self::Cmp(c, op, value) => {
                 let op = match op {

@@ -49,7 +49,7 @@ case "$mode" in
 controls)
     SCANDAL_SAVE_CONTROLS=1 timeout -k 5s 60s "$binary" --exact named::controls_detect_and_reduce_a_single_divergence
     # Each control and its one-row reduction must reproduce exactly its own finding.
-    for pair in WrongPayload:Answer SuppressWake:Stalled ExtraByte:Conservation; do
+    for pair in WrongPayload:Answer SuppressWake:Stalled ExtraByte:Conservation StaleGeneration:StaleGeneration HoldCredit:Conservation; do
         for suffix in "" -minimal; do
             record="$dir/17-${pair%:*}$suffix.json"
             jq -e --arg c "${pair%:*}" --arg k "${pair#*:}" \
@@ -58,7 +58,7 @@ controls)
             grep -q "^reproduced ${pair#*:}:" "$dir/${record##*/}.log"
         done
     done
-    echo "controls=3 replayed=6" | tee "$dir/summary.log"
+    echo "controls=5 replayed=10" | tee "$dir/summary.log"
     ;;
 range)
     start=${1:?expected START COUNT} count=${2:?expected START COUNT}

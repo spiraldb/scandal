@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use parking_lot::RwLock;
 
@@ -717,7 +718,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
             "Zero leaked SegmentBudget permits allowed after LIMIT 100 completion!"
         );
 
-        // 2. Host-driven early stream `Drop` after pulling 1 batch from a 4-worker `RecordBatchStream`:
+        // 2. Host-driven early stream `Drop` after pulling 1 batch from the inline memory driver:
         let drop_budget = SegmentBudget::new(2 * 1024 * 1024);
         let drop_sched = Arc::new(IoScheduler::new(
             IoLimits::default(),
@@ -745,7 +746,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
                 .await
                 .ok_or_else(|| vortex_error::vortex_err!("missing batch"))??;
             assert_eq!(b0.num_rows(), ZONE_ROWS);
-            // Drop `stream` mid-scan while 4 workers have remaining work!
+            // Drop the stream with unconsumed row groups.
         }
         assert!(drop_scan.is_cancelled());
         assert!(drop_scan.telemetry().cancelled_early);
@@ -1036,6 +1037,17 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
     Ok(())
 }
 
+// These fixtures own the entire scheduler. A stream releases its activity
+// independently of late transport acknowledgements and output aliases.
+async fn assert_transport_settled(pump: &SharedIoPump, budget: &SegmentBudget) {
+    assert_eq!(pump.active_partitions(), 0);
+    tokio::time::timeout(Duration::from_secs(5), pump.wait_for_idle())
+        .await
+        .expect("host reads failed to settle");
+    assert_eq!(pump.scheduler().in_flight_bytes(), 0);
+    assert_eq!(budget.active_bytes(), 0);
+}
+
 #[test]
 fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexResult<()> {
     const ZONES: usize = 32;
@@ -1135,17 +1147,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             all_batches.extend(part_batches);
         }
 
-        // All 8 PartitionStreams have now dropped -> active_partitions == 0 and 0 B leaked budget!
-        vortex_ensure!(
-            pump.active_partitions() == 0,
-            "Expected 0 active_partitions after join, got {}",
-            pump.active_partitions()
-        );
-        vortex_ensure!(
-            budget.active_bytes() == 0,
-            "Leaked SegmentBudget bytes: {}",
-            budget.active_bytes()
-        );
+        assert_transport_settled(&pump, &budget).await;
 
         let mut rows = collect_id_tag_rows(&all_batches);
         rows.sort_by_key(|(id, _)| *id);
@@ -1158,6 +1160,8 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             assert_eq!(*actual_id, expected_id);
         }
 
+        drop((scan, all_batches));
+        assert_eq!(budget.total_bytes(), 0);
         let pm = pump.metrics();
         vortex_ensure!(
             pm.physical_gets > 0
@@ -1218,7 +1222,8 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         }
         assert_eq!(total, TOTAL_ROWS);
         assert!(local_drv.total_gets() > 0 && local_drv.total_bytes() > 0);
-        assert_eq!(budget.active_bytes(), 0);
+        assert_transport_settled(&pump, &budget).await;
+        assert_eq!(budget.total_bytes(), 0);
         Ok::<(), vortex_error::VortexError>(())
     })?;
 
@@ -1286,8 +1291,8 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         }
         drop(p1);
         assert_eq!(rows1, TOTAL_ROWS);
-        assert_eq!(pump.active_partitions(), 0);
-        assert_eq!(budget.active_bytes(), 0);
+        assert_transport_settled(&pump, &budget).await;
+        assert_eq!(budget.total_bytes(), 0);
         Ok::<(), vortex_error::VortexError>(())
     })?;
 

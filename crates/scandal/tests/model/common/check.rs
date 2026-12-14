@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Budget, Case, Measure, Predicate, Type, VERSION, Value};
+use super::{Budget, Case, Contract, Control, Measure, Predicate, Type, VERSION, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Output {
@@ -16,6 +16,7 @@ pub enum Kind {
     Divergence,
     Engine,
     Answer,
+    StaleGeneration,
     Conservation,
     Stalled,
     StepLimit,
@@ -59,6 +60,27 @@ impl Case {
             return Err(invalid("unknown execution case version"));
         }
         let (n, k) = (self.rows(), self.columns.len());
+        // Tighten once before any read completes. There must be just one
+        // pass and a row answer with ordinals to check at each publication.
+        if self.schedule.tighten.is_some()
+            && (!self.ordinal
+                || self.contract != Contract::Success
+                || self.aggregate.is_some()
+                || self.operator.is_some()
+                || self.split.is_some()
+                || self.reuse
+                || self.faults.is_some()
+                || self.budget != Budget::Unlimited
+                || n == 0
+                || self.limit == Some(0))
+        {
+            return Err(invalid(
+                "tightening requires a single successful ordinal scan",
+            ));
+        }
+        if self.control == Control::StaleGeneration && self.schedule.tighten.is_none() {
+            return Err(invalid("stale generation requires tightening"));
+        }
         if n > 1024
             || !(1..=6).contains(&k)
             || !(1..=8).contains(&self.workers)
