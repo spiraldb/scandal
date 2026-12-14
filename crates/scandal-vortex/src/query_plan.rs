@@ -433,7 +433,6 @@ pub struct VortexLazyTableFile {
     registry: Option<VortexLowererRegistry>,
     shared_state: Option<Arc<VortexSharedState>>,
     decoded_cache: Option<Arc<DecodedSegmentCache>>,
-    expected_workers: usize,
 }
 
 impl fmt::Debug for VortexLazyTableFile {
@@ -477,7 +476,6 @@ impl VortexLazyTableFile {
             registry: None,
             shared_state: None,
             decoded_cache: None,
-            expected_workers: 1,
         }
     }
 
@@ -491,6 +489,9 @@ impl VortexLazyTableFile {
 
     /// Shares a single [`Arc<VortexSharedState>`] across multiple files in a table scan instead of
     /// allocating a dedicated `64 MiB` [`DecodedSegmentCache`] per file.
+    /// The state caches split windows using its own fixed worker count, which
+    /// overrides the scan hint. Use [`Self::with_decoded_cache`] to share only
+    /// decoded segments while allowing each scan to choose its own splits.
     #[must_use]
     pub fn with_shared_state(mut self, shared_state: Arc<VortexSharedState>) -> Self {
         self.shared_state = Some(shared_state);
@@ -515,13 +516,6 @@ impl VortexLazyTableFile {
     #[must_use]
     pub fn with_decoded_cache(mut self, decoded_cache: Arc<DecodedSegmentCache>) -> Self {
         self.decoded_cache = Some(decoded_cache);
-        self
-    }
-
-    /// Sets the expected worker count used for intra-chunk splitting.
-    #[must_use]
-    pub fn with_expected_workers(mut self, expected_workers: usize) -> Self {
-        self.expected_workers = expected_workers.max(1);
         self
     }
 
@@ -591,6 +585,7 @@ impl VortexLazyTableFile {
         footer: &Footer,
         preloaded: FxHashMap<u32, BufferHandle>,
         demand: Arc<LayoutDemand>,
+        expected_workers: usize,
     ) -> VortexResult<Arc<Plan>> {
         if footer.dtype() != &self.dtype {
             vortex_bail!(
@@ -613,7 +608,7 @@ impl VortexLazyTableFile {
         } else {
             let mut st = VortexSharedState::with_preloaded_segments(preloaded)
                 .with_defer_canonical(true)
-                .with_expected_workers(self.expected_workers);
+                .with_expected_workers(expected_workers);
             if let Some(cache) = &self.decoded_cache {
                 st = st.with_decoded_segment_cache(Arc::clone(cache));
             }
@@ -761,9 +756,10 @@ impl LazyNode for VortexLazyTableFile {
             let dtype = self.dtype.clone();
             return Box::pin(async move { Ok(Arc::new(Plan::Empty { dtype })) });
         }
+        let expected_workers = request.hints().expected_workers;
         if let Some(footer) = self.cached_footer.clone() {
             return Box::pin(async move {
-                self.lower_opened_footer(&footer, FxHashMap::default(), demand)
+                self.lower_opened_footer(&footer, FxHashMap::default(), demand, expected_workers)
             });
         }
         Box::pin(async move {
@@ -778,7 +774,7 @@ impl LazyNode for VortexLazyTableFile {
             if let Some(hook) = &self.on_footer {
                 hook(&footer);
             }
-            self.lower_opened_footer(&footer, preloaded, demand)
+            self.lower_opened_footer(&footer, preloaded, demand, expected_workers)
         })
     }
 }
@@ -789,7 +785,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use crate::ScandalDataSource;
+    use crate::{ScandalDataSource, VortexFileEntry};
     use futures::TryStreamExt;
     use scandal::io::{
         ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
@@ -820,6 +816,7 @@ mod tests {
     use vortex_io::runtime::single::block_on as vx_block_on;
     use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
     use vortex_layout::session::LayoutSession;
+    use vortex_scan::row_idx::row_idx;
     use vortex_scan::selection::Selection;
     use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
     use vortex_scan::{DataSource, ScanRequest as VortexScanRequest};
@@ -874,7 +871,56 @@ mod tests {
                 "in-memory",
                 Some(bytes.len() as u64),
             );
+            let mut uncached = source.files()[0].clone();
+            uncached.cached_footer = None;
+            uncached.location = "other".into();
+            let multi_file = ScandalDataSource::from_files(
+                file.dtype().clone(),
+                session.clone(),
+                vec![source.files()[0].clone(), uncached],
+            )?;
             for ordered in [false, true] {
+                for limit in [None, Some(3)] {
+                    let scan = multi_file
+                        .scan(VortexScanRequest {
+                            ordered,
+                            limit,
+                            projection: row_idx(),
+                            row_range: Some(5..7),
+                            ..VortexScanRequest::default()
+                        })
+                        .await?;
+                    let mut stream = Box::pin(scan.into_array_stream());
+                    let mut positions = Vec::new();
+                    while let Some(batch) = stream.try_next().await? {
+                        positions.extend_from_slice(
+                            batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>(),
+                        );
+                    }
+                    // Ordered limits are local, with final trimming left to the host.
+                    let expected = if !ordered && limit.is_some() {
+                        &[5, 6, 5][..]
+                    } else {
+                        &[5, 6, 5, 6][..]
+                    };
+                    assert_eq!(positions, expected, "ordered={ordered} limit={limit:?}");
+                }
+                let window = source
+                    .scan(VortexScanRequest {
+                        ordered,
+                        filter: Some(eq(col("key"), lit(7_i64))),
+                        projection: row_idx(),
+                        row_range: Some(5..14),
+                        ..VortexScanRequest::default()
+                    })
+                    .await?;
+                let mut batches = Box::pin(window.into_array_stream());
+                let mut indices = Vec::new();
+                while let Some(batch) = batches.try_next().await? {
+                    let array = batch.execute::<PrimitiveArray>(&mut ctx)?;
+                    indices.extend_from_slice(array.as_slice::<u64>());
+                }
+                assert_eq!(indices, [7], "ordered={ordered}");
                 for (key, column, expected) in [
                     (-1_i64, "value", vec![]),
                     (7, "value", vec![107_i64]),
@@ -911,6 +957,110 @@ mod tests {
                     }
                     assert_eq!(values, expected);
                 }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ordered_zero_limit_skips_uncached_footer() -> VortexResult<()> {
+        vx_block_on(|handle| async {
+            let session = test_session().with_handle(handle);
+            let input = StructArray::from_fields(&[(
+                "value",
+                PrimitiveArray::from_iter([1_i64]).into_array(),
+            )])?
+            .into_array();
+            // This empty object would fail any attempt to parse its footer.
+            let source = ScandalDataSource::from_files(
+                input.dtype().clone(),
+                session,
+                vec![VortexFileEntry {
+                    location: "invalid".into(),
+                    read_at: Arc::new(ByteBufferMut::empty().freeze()),
+                    byte_size: None,
+                    cached_footer: None,
+                    latency_profile: None,
+                }],
+            )?;
+            let scan = source
+                .scan(VortexScanRequest {
+                    ordered: true,
+                    projection: col("value"),
+                    limit: Some(0),
+                    ..VortexScanRequest::default()
+                })
+                .await?;
+            let mut batches = Box::pin(scan.into_array_stream());
+            assert!(batches.try_next().await?.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ordered_uncached_partition_limits_selected_matches_in_file_order() -> VortexResult<()> {
+        vx_block_on(|handle| async {
+            let session = test_session().with_handle(handle);
+            let mut ctx = session.create_execution_ctx();
+            let rows = 0..262_144_u64;
+            let input = StructArray::from_fields(&[
+                (
+                    "key",
+                    PrimitiveArray::from_iter(rows.clone().map(|r| r % 2)).into_array(),
+                ),
+                (
+                    "value",
+                    PrimitiveArray::from_iter(rows.map(|r| r + 100)).into_array(),
+                ),
+            ])?
+            .into_array();
+            let dtype = input.dtype().clone();
+            let strategy = WriteStrategyBuilder::from_session(&session)
+                .with_row_block_size(131_072)
+                .with_data_block_target_bytes(None)
+                .build();
+            let mut bytes = ByteBufferMut::empty();
+            session
+                .write_options()
+                .disable_editions()
+                .with_strategy(strategy)
+                .write(&mut bytes, input.to_array_stream())
+                .await?;
+            let source = ScandalDataSource::from_files(
+                dtype,
+                session,
+                vec![VortexFileEntry {
+                    location: "uncached".into(),
+                    read_at: Arc::new(bytes.freeze()),
+                    byte_size: None,
+                    cached_footer: None,
+                    latency_profile: None,
+                }],
+            )?;
+
+            // The first two qualifying positions straddle a chunk boundary.
+            // Projecting row_idx also requires an exact root at bind time,
+            // making a fallback to unordered mode fail even with immediate I/O.
+            for (projection, offset) in [(col("value"), 100_u64), (row_idx(), 0)] {
+                let request = VortexScanRequest {
+                    ordered: true,
+                    projection,
+                    filter: Some(eq(col("key"), lit(1_u64))),
+                    row_range: Some(5..200_000),
+                    selection: Selection::IncludeByIndex(StrictSortedBuffer::try_new(
+                        Buffer::from_iter([1_u64, 6, 7, 131_072, 131_075, 131_077]),
+                    )?),
+                    limit: Some(2),
+                    ..VortexScanRequest::default()
+                };
+                let scan = source.scan(request).await?;
+                let mut batches = Box::pin(scan.into_array_stream());
+                let mut values = Vec::new();
+                while let Some(batch) = batches.try_next().await? {
+                    let array = batch.execute::<PrimitiveArray>(&mut ctx)?;
+                    values.extend_from_slice(array.as_slice::<u64>());
+                }
+                assert_eq!(values, [7 + offset, 131_075 + offset]);
             }
             Ok(())
         })

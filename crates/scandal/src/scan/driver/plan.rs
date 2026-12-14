@@ -37,7 +37,9 @@ pub(super) struct ScanTraversal {
 }
 
 impl Emit {
-    pub(in crate::scan) fn depends_on_row_idx(&self) -> bool {
+    /// Whether the output needs physical row positions in the scan root.
+    #[must_use]
+    pub fn depends_on_row_idx(&self) -> bool {
         match self {
             Emit::Project(proj) => expr_contains_row_idx(proj),
             Emit::Unnest(spec) => {
@@ -57,19 +59,14 @@ impl ScanRequest {
         {
             vortex_bail!("grouped aggregates require a mergeable Vortex state type");
         }
-        if self.deletes.is_some() && !matches!(root, Plan::Lazy(_)) {
-            vortex_bail!("file-relative deletes require an unexpanded file root");
-        }
-        if self.requirements.row_address
-            || matches!(order, ScanOrder::RowOrdered | ScanOrder::Reverse)
-            || self.program.emit.depends_on_row_idx()
-        {
-            if !root.has_exact_physical_rows() {
-                vortex_bail!(
-                    "positional scans require exact physical row counts; open file metadata first"
-                );
-            }
-            self.requirements.row_address = true;
+        root.validate_file_deletes(self.deletes.as_ref())?;
+        self.require_output_positions();
+        self.requirements.row_address |=
+            matches!(order, ScanOrder::RowOrdered | ScanOrder::Reverse);
+        if self.requirements.requires_positions() && !root.has_exact_physical_rows() {
+            vortex_bail!(
+                "positional scans require exact physical row counts; open file metadata first"
+            );
         }
         Ok(())
     }

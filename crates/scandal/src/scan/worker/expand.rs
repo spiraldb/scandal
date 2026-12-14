@@ -13,7 +13,7 @@ impl ScanWorker {
         selected: bool,
         plan: &Plan,
     ) -> VortexResult<()> {
-        let required = self.planner.request.requirements().row_address
+        let required = self.planner.request.requires_positions()
             || selected
             || !subtree_context.zone_rechecks.is_empty();
         subtree_context.row_placement.resolve(plan, required)

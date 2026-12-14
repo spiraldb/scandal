@@ -2090,6 +2090,14 @@ pub enum LazyLayout<'a> {
 }
 
 impl LazyLayout<'_> {
+    /// Only an unexpanded file can translate file-relative deletes.
+    pub(crate) fn validate_delete_target(self) -> VortexResult<()> {
+        if !matches!(self, Self::Opaque | Self::Descriptor(_)) {
+            vortex_bail!("file-relative deletes require an unexpanded file root");
+        }
+        Ok(())
+    }
+
     pub(crate) fn needs_file_permit(self) -> bool {
         !matches!(self, Self::InFile)
     }

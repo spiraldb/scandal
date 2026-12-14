@@ -17,7 +17,7 @@ use vortex_arrow::ArrowSessionExt;
 use super::table::{LiveRows, join_format_names};
 use super::{
     ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider, TableIo,
-    drive_with_pump, extract_file_int_bounds, normalize_exposed_schema, vortex_to_df_err,
+    extract_file_int_bounds, normalize_exposed_schema, vortex_to_df_err,
 };
 
 /// A file about to be registered: its format, and what else the table knows of it.
@@ -49,7 +49,8 @@ impl TableIo {
         let mut session = scope.session();
         let mut io = NodeIo::new(&scope, &mut session);
         io.bind_object(&spec).map_err(vortex_to_df_err)?;
-        drive_with_pump(format.open(&spec, &mut io), &self.pump)
+        self.pump
+            .drive_open(format.open(&spec, &mut io))
             .await
             .map_err(vortex_to_df_err)
     }

@@ -2,28 +2,31 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Vortex DataSource bridge for single-file and multi-file scans.
-//! Each unordered partition reserves participation before publication.
+//! Each shared partition reserves participation before publication.
 //! Execution transfers that right to a worker. The shared Tokio pump
 //! drives physical reads independently of dormant partitions.
 
+use scandal::sync::WaitQueue;
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
+use vortex_array::ArrayRef;
 
 use async_trait::async_trait;
-use futures::StreamExt as _;
-use futures::stream::{self};
+use futures::{Stream as _, StreamExt as _, TryStreamExt as _, stream};
 use scandal::ObjectLatencyProfile;
 use scandal::ScanSessionExt;
 use scandal::budget::SegmentBudget;
 use scandal::host::VortexReadAtDriver;
-use scandal::io::{IoLimits, IoScheduler};
+use scandal::io::{IoScheduler, ObjectId};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanLease, ScanOrder};
-use scandal::plan::Emit;
+use scandal::plan::{Emit, NodeIo, Plan};
 use vortex_array::dtype::{DType, FieldPath};
 use vortex_array::stats::{Precision, StatsSet};
-use vortex_array::stream::SendableArrayStream;
+use vortex_array::stream::{ArrayStreamAdapter, SendableArrayStream};
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_file::{Footer, VortexFile};
 use vortex_io::VortexReadAt;
@@ -35,8 +38,9 @@ use vortex_scan::{
 use vortex_session::VortexSession;
 use vortex_utils::parallelism::get_available_parallelism;
 
+use crate::open_footer_sans_io;
 use crate::query_plan::VortexLazyTableFile;
-use crate::registry::DecodedSegmentCache;
+use crate::registry::{DecodedSegmentCache, VortexSharedState};
 
 use scandal_tokio::{ScanArrayStream, SharedIoPump};
 
@@ -78,8 +82,9 @@ impl fmt::Debug for VortexFileEntry {
 
 /// Single-file or multi-file [`vortex_scan::DataSource`] executed on `scandal`.
 ///
-/// Unordered partitions share a [`Scan`] over lazy file nodes and steal work
-/// across files. Ordered scans execute one partition per file in table order.
+/// Ordinary unordered partitions share a [`Scan`] over lazy file nodes and steal work
+/// across files. Ordered and row-indexed scans use one partition per file.
+/// A Vortex row index addresses its own file even when output can interleave.
 #[derive(Clone)]
 pub struct ScandalDataSource {
     dtype: DType,
@@ -186,17 +191,18 @@ impl ScandalDataSource {
             }));
         }
 
-        if !scan_request.ordered {
-            let budget = self
-                .session
-                .scan_budget()
-                .unwrap_or_else(|| SegmentBudget::new(64 * 1024 * 1024));
-            let limits = self.session.scan_io_limits().unwrap_or_default();
-            let scheduler = Arc::new(IoScheduler::new(limits, Some(budget)));
-            let io_driver = Arc::new(VortexReadAtDriver::new());
-            let shared_decoded_cache = Arc::new(DecodedSegmentCache::new());
-            let mut lazy_files = Vec::with_capacity(selected_files.len());
-            for (_, entry) in &selected_files {
+        let budget = self
+            .session
+            .scan_budget()
+            .unwrap_or_else(|| SegmentBudget::new(64 * 1024 * 1024));
+        let limits = self.session.scan_io_limits().unwrap_or_default();
+        let scheduler = Arc::new(IoScheduler::new(limits, Some(budget)));
+        let io_driver = Arc::new(VortexReadAtDriver::new());
+        // Registration is lazy with respect to I/O. All partitions share
+        // the same physical concurrency and memory ceilings.
+        let files = selected_files
+            .into_iter()
+            .map(|(index, entry)| {
                 let object_id = io_driver.register_with_profile(
                     &scheduler,
                     entry.location.as_ref(),
@@ -204,6 +210,14 @@ impl ScandalDataSource {
                     entry.byte_size,
                     entry.resolved_latency_profile(),
                 );
+                (index, entry, object_id)
+            })
+            .collect::<Vec<_>>();
+        let io_poller = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
+        if !scan_request.ordered && !request.emit().depends_on_row_idx() {
+            let shared_decoded_cache = Arc::new(DecodedSegmentCache::new());
+            let mut lazy_files = Vec::with_capacity(files.len());
+            for (_, entry, object_id) in files {
                 let mut lazy =
                     VortexLazyTableFile::new(object_id, self.dtype.clone(), self.session.clone())
                         .with_decoded_cache(Arc::clone(&shared_decoded_cache))
@@ -217,23 +231,22 @@ impl ScandalDataSource {
                 }
                 lazy_files.push(Arc::new(lazy));
             }
-            let plan = VortexLazyTableFile::build_table_plan(lazy_files, self.dtype.clone());
-            let mut builder =
-                Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::Unordered)?
-                    .with_session(self.session.clone());
-            if let Some(limit) = scan_request.limit {
-                builder = builder.with_row_limit(limit);
-            }
-            let scan = Arc::new(builder.start());
-            let io_poller = SharedIoPump::new(Arc::clone(scan.scheduler()), io_driver);
             let default_parts = get_available_parallelism().unwrap_or(1).max(1);
             let worker_count = scan_request
                 .split_concurrency
                 .map_or(default_parts, |n| n.get())
                 .min(default_parts)
                 .max(1);
-            let total_rows = self.row_count();
-            let total_bytes = self.byte_size();
+            let plan = VortexLazyTableFile::build_table_plan(lazy_files, self.dtype.clone());
+            let mut builder =
+                Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::Unordered)?
+                    .with_session(self.session.clone())
+                    .with_expected_workers(worker_count);
+            if let Some(limit) = scan_request.limit {
+                builder = builder.with_row_limit(limit);
+            }
+            let scan = Arc::new(builder.start());
+
             let partitions: Vec<PartitionRef> = (0..worker_count)
                 .map(|index| {
                     let p: PartitionRef = Box::new(SharedScanPartition {
@@ -241,16 +254,6 @@ impl ScandalDataSource {
                         resume_lease: scan.acquire_lease(),
                         io_poller: Arc::clone(&io_poller),
                         dtype: output_dtype.clone(),
-                        row_count: if index == 0 {
-                            total_rows
-                        } else {
-                            Precision::Absent
-                        },
-                        byte_size: if index == 0 {
-                            total_bytes
-                        } else {
-                            Precision::Absent
-                        },
                     });
                     p
                 })
@@ -261,12 +264,19 @@ impl ScandalDataSource {
             }));
         }
 
-        // Ordered mode: one independent `ScanOrder::RowOrdered` partition per file in file order.
-        let partitions: Vec<PartitionRef> = selected_files
+        // A concatenated root would add each preceding file's extent to row_idx.
+        // Vortex requires one global unordered limit even with independent roots.
+        let limit = match (scan_request.ordered, scan_request.limit) {
+            (false, Some(n)) => FileLimit::Shared(Arc::new(PartitionLimit::new(n))),
+            (_, n) => FileLimit::Local(n),
+        };
+        let partitions: Vec<PartitionRef> = files
             .into_iter()
-            .map(|(index, entry)| {
+            .map(|(index, entry, object_id)| {
                 let p: PartitionRef = Box::new(OrderedFilePartition {
                     index,
+                    object_id,
+                    pump: Arc::clone(&io_poller),
                     entry,
                     table_dtype: self.dtype.clone(),
                     output_dtype: output_dtype.clone(),
@@ -274,7 +284,9 @@ impl ScandalDataSource {
                     request: request.clone(),
                     row_range: scan_request.row_range.clone(),
                     selection: scan_request.selection.clone(),
-                    limit: scan_request.limit,
+                    limit: limit.clone(),
+                    exact_cardinality: scan_request.filter.is_none()
+                        && matches!(request.emit(), Emit::Project(_)),
                 });
                 p
             })
@@ -352,8 +364,6 @@ struct SharedScanPartition {
     resume_lease: ScanLease,
     io_poller: Arc<SharedIoPump>,
     dtype: DType,
-    row_count: Precision<u64>,
-    byte_size: Precision<u64>,
 }
 
 impl Partition for SharedScanPartition {
@@ -366,11 +376,12 @@ impl Partition for SharedScanPartition {
     }
 
     fn row_count(&self) -> Precision<u64> {
-        self.row_count
+        // Workers steal work. No partition owns a fixed share of the input.
+        Precision::Absent
     }
 
     fn byte_size(&self) -> Precision<u64> {
-        self.byte_size
+        Precision::Absent
     }
 
     fn execute(self: Box<Self>) -> VortexResult<SendableArrayStream> {
@@ -383,6 +394,8 @@ impl Partition for SharedScanPartition {
 }
 
 struct OrderedFilePartition {
+    object_id: ObjectId,
+    pump: Arc<SharedIoPump>,
     index: usize,
     entry: VortexFileEntry,
     table_dtype: DType,
@@ -391,7 +404,8 @@ struct OrderedFilePartition {
     request: ScanRequest,
     row_range: Option<std::ops::Range<u64>>,
     selection: Selection,
-    limit: Option<u64>,
+    limit: FileLimit,
+    exact_cardinality: bool,
 }
 
 impl Partition for OrderedFilePartition {
@@ -404,54 +418,222 @@ impl Partition for OrderedFilePartition {
     }
 
     fn row_count(&self) -> Precision<u64> {
-        self.entry
-            .cached_footer
+        let Some(footer) = &self.entry.cached_footer else {
+            return Precision::Absent;
+        };
+        let end = footer.row_count();
+        let range = self
+            .row_range
             .as_ref()
-            .map_or(Precision::Absent, |f| Precision::Exact(f.row_count()))
+            .map_or(0..end, |r| r.start.min(end)..r.end.min(end));
+        let rows = if range.is_empty() {
+            0
+        } else {
+            self.selection.row_count_in_range(&range)
+        };
+        match self.limit {
+            FileLimit::Local(limit) if self.exact_cardinality => {
+                Precision::Exact(limit.map_or(rows, |n| n.min(rows)))
+            }
+            _ => Precision::Absent,
+        }
     }
 
     fn byte_size(&self) -> Precision<u64> {
-        self.entry
-            .byte_size
-            .map_or(Precision::Absent, Precision::Exact)
+        Precision::Absent
     }
 
     fn execute(self: Box<Self>) -> VortexResult<SendableArrayStream> {
-        let budget = SegmentBudget::new(64 * 1024 * 1024);
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), Some(budget)));
-        let io_driver = Arc::new(VortexReadAtDriver::new());
-        let object_id = io_driver.register_with_profile(
-            &scheduler,
-            self.entry.location.as_ref(),
-            Arc::clone(&self.entry.read_at),
-            self.entry.byte_size,
-            self.entry.resolved_latency_profile(),
-        );
+        let dtype = self.output_dtype.clone();
+        // Opening stays inside the stream so an unpolled partition does no I/O.
+        let shared = match &self.limit {
+            FileLimit::Local(Some(0)) => {
+                return Ok(Box::pin(ArrayStreamAdapter::new(dtype, stream::empty())));
+            }
+            FileLimit::Local(_) => None,
+            FileLimit::Shared(limit) => Some(Arc::clone(limit)),
+        };
+        let batches = stream::once(self.open()).try_flatten();
+        if let Some(limit) = shared {
+            return Ok(limit.wrap(dtype, batches));
+        }
+        Ok(Box::pin(ArrayStreamAdapter::new(dtype, batches)))
+    }
+}
+
+#[derive(Clone)]
+enum FileLimit {
+    Local(Option<u64>),
+    Shared(Arc<PartitionLimit>),
+}
+
+/// Independent file roots share one post-filter quota in unordered mode.
+/// Exhaustion also interrupts siblings parked in footer or payload I/O.
+struct PartitionLimit {
+    remaining: AtomicU64,
+    done: WaitQueue,
+}
+
+impl PartitionLimit {
+    fn new(rows: u64) -> Self {
+        Self {
+            remaining: AtomicU64::new(rows),
+            done: WaitQueue::new(),
+        }
+    }
+
+    fn wrap(
+        self: Arc<Self>,
+        dtype: DType,
+        batches: impl futures::Stream<Item = VortexResult<ArrayRef>> + Send + 'static,
+    ) -> SendableArrayStream {
+        // Snapshot before checking, so a concurrent last claim cannot be missed.
+        let stop = self.done.waiter();
+        if self.remaining.load(Ordering::Acquire) == 0 {
+            return Box::pin(ArrayStreamAdapter::new(dtype, stream::empty()));
+        }
+        // TakeUntil retains its inner stream at EOF. Drop the file immediately
+        // on the last claim or stop signal, even if the host retains the wrapper.
+        let mut input = Some(Box::pin(
+            batches.take_until(async move { stop.wait().await }),
+        ));
+        let output = stream::poll_fn(move |cx| {
+            loop {
+                let Some(active) = &mut input else {
+                    return Poll::Ready(None);
+                };
+                let batch = match std::task::ready!(active.as_mut().poll_next(cx)) {
+                    Some(Ok(batch)) if batch.is_empty() => continue,
+                    Some(Ok(batch)) => batch,
+                    end => {
+                        input = None;
+                        return Poll::Ready(end);
+                    }
+                };
+                let rows = batch.len() as u64;
+                let before = self
+                    .remaining
+                    .update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        n.saturating_sub(rows)
+                    });
+                if before <= rows {
+                    input = None;
+                    if before == 0 {
+                        return Poll::Ready(None);
+                    }
+                    self.done.notify_all();
+                }
+                return Poll::Ready(Some(if before < rows {
+                    batch.slice(0..before as usize)
+                } else {
+                    Ok(batch)
+                }));
+            }
+        });
+        Box::pin(ArrayStreamAdapter::new(dtype, output))
+    }
+}
+
+impl OrderedFilePartition {
+    async fn open(self: Box<Self>) -> VortexResult<ScanArrayStream> {
+        let object_id = self.object_id;
+        let pump = self.pump;
+        let scheduler = Arc::clone(pump.scheduler());
+        // Layout windows rebase positions to zero. Row indices refer to the original file.
+        let row_idx_offset = self.row_range.as_ref().map_or(0, |range| range.start);
         let mut lazy = VortexLazyTableFile::new(object_id, self.table_dtype, self.session.clone())
             .with_known_file_size(self.entry.byte_size)
             .with_row_filter(self.row_range, self.selection);
-        let has_known_rows = self.entry.cached_footer.is_some();
-        if let Some(footer) = self.entry.cached_footer {
-            lazy = lazy.with_cached_footer(footer);
-        }
-        let plan = Arc::new(scandal::plan::Plan::Lazy(Arc::new(lazy)));
-        let order_mode = if has_known_rows {
-            ScanOrder::RowOrdered
+
+        // Ordered delivery needs an exact physical extent before binding. Even
+        // one worker can finish a later chunk while an earlier read is pending.
+        let footer = if let Some(footer) = self.entry.cached_footer {
+            footer
         } else {
-            // Single worker sequentially drains chunks in file order even without upfront row count.
-            ScanOrder::Unordered
+            let scope = scheduler.scope();
+            let mut session = scope.session();
+            let mut io = NodeIo::new(&scope, &mut session);
+            let (footer, preloaded) = pump
+                .drive_open(open_footer_sans_io(
+                    object_id,
+                    self.entry.byte_size,
+                    None,
+                    &self.session,
+                    &mut io,
+                ))
+                .await?;
+            let state =
+                VortexSharedState::with_preloaded_segments(preloaded).with_defer_canonical(true);
+            lazy = lazy.with_shared_state(Arc::new(state));
+            footer
         };
-        let mut builder = Scan::builder_with_scheduler(plan, self.request, scheduler, order_mode)?
-            .with_session(self.session);
-        if let Some(limit) = self.limit {
+        let plan = Arc::new(Plan::Lazy(Arc::new(lazy.with_cached_footer(footer))));
+        let mut builder =
+            Scan::builder_with_scheduler(plan, self.request, scheduler, ScanOrder::RowOrdered)?
+                .with_session(self.session)
+                .with_row_idx_offset(row_idx_offset);
+        if let FileLimit::Local(Some(limit)) = self.limit {
             builder = builder.with_row_limit(limit);
         }
-        let scan = Arc::new(builder.start());
-        let io_poller = SharedIoPump::new(Arc::clone(scan.scheduler()), io_driver);
-        Ok(Box::pin(ScanArrayStream::new(
-            scan,
-            io_poller,
+        Ok(ScanArrayStream::new(
+            Arc::new(builder.start()),
+            pump,
             self.output_dtype,
-        )))
+        ))
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::PartitionLimit;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    #[derive(Default)]
+    struct Signal(AtomicBool);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    use futures::{FutureExt as _, TryStreamExt as _, stream};
+    use std::sync::Arc;
+    use vortex_array::{IntoArray as _, arrays::PrimitiveArray};
+
+    #[test]
+    fn last_claim_stops_pending_and_unopened_siblings() {
+        let limit = Arc::new(PartitionLimit::new(1));
+        let batch = PrimitiveArray::from_iter([1_u64, 2]).into_array();
+        let dtype = batch.dtype().clone();
+        let resource = Arc::new(());
+        let held = Arc::clone(&resource);
+        let mut pending = limit.clone().wrap(
+            dtype.clone(),
+            stream::poll_fn(move |_| {
+                let _keep_alive = &held;
+                Poll::Pending
+            }),
+        );
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(Arc::clone(&signal));
+        let mut unopened = limit.clone().wrap(
+            dtype.clone(),
+            stream::poll_fn(|_| panic!("opened after exhaustion")),
+        );
+        let mut winner = limit.wrap(dtype, stream::iter([Ok(batch)]));
+        assert!(
+            pending
+                .as_mut()
+                .poll_next(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert_eq!(Arc::strong_count(&resource), 2);
+        assert!(!signal.0.load(Ordering::Acquire));
+        assert!(matches!(winner.try_next().now_or_never(), Some(Ok(Some(arr))) if arr.len() == 1));
+        assert!(signal.0.load(Ordering::Acquire));
+        assert!(matches!(pending.try_next().now_or_never(), Some(Ok(None))));
+        assert_eq!(Arc::strong_count(&resource), 1);
+        assert!(matches!(unopened.try_next().now_or_never(), Some(Ok(None))));
     }
 }

@@ -3,9 +3,9 @@
 use datafusion::common::Result as DFResult;
 use scandal::operator::scan::ScanBuilder;
 
-use crate::provider::{ScandalTable, TableIo};
 #[cfg(test)]
-use crate::provider::{drive_with_pump, vortex_to_df_err};
+use crate::provider::vortex_to_df_err;
+use crate::provider::{ScandalTable, TableIo};
 #[cfg(test)]
 use scandal::format::ExpansionRequest;
 #[cfg(test)]
@@ -41,11 +41,10 @@ impl OpenedPlan {
         let scope = self.io.scope();
         let mut session = scope.session();
         let mut cx = NodeIo::new(&scope, &mut session);
-        drive_with_pump(
-            self.root.expand_file_plans(&self.request, &mut cx, 1),
-            &self.io.pump,
-        )
-        .await
-        .map_err(vortex_to_df_err)
+        self.io
+            .pump
+            .drive_open(self.root.expand_file_plans(&self.request, &mut cx, 1))
+            .await
+            .map_err(vortex_to_df_err)
     }
 }

@@ -15,6 +15,8 @@ use crate::format::{ExpandedFile, ExpansionRequest, LayoutDemand, ZonePruningCou
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
 use crate::plan::{LazyLayout, LazyNode, NodeIo, PartitionRowIndex, PartitionSource, Plan};
 
+mod validation;
+
 fn int() -> DType {
     DType::Primitive(PType::I64, Nullability::NonNullable)
 }
