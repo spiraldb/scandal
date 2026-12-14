@@ -1,8 +1,8 @@
 //! `object_store::ObjectStore`-backed [`HostIoDriver`] for Tokio runtimes.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
@@ -29,10 +29,23 @@ pub fn object_revision(meta: &ObjectMeta) -> ObjectRevision {
     ObjectRevision::validated(meta.e_tag.as_deref(), meta.version.as_deref()).unwrap_or_default()
 }
 
+/// A read-only receipt for metadata captured by the pump on one isolated route.
+#[derive(Debug)]
+pub struct DiscoveryReceipt(OnceLock<ObjectMeta>);
+
+impl DiscoveryReceipt {
+    /// Consult only after the corresponding read batch succeeds.
+    #[must_use]
+    pub fn get(&self) -> Option<&ObjectMeta> {
+        self.0.get()
+    }
+}
+
 #[derive(Clone)]
 struct StorePath {
     path: ObjectPath,
     size: Option<u64>,
+    discovery: Option<Arc<DiscoveryReceipt>>,
 }
 
 /// `object_store::ObjectStore`-backed [`HostIoDriver`] for S3, GCS, Azure, HTTP, and local FS.
@@ -89,7 +102,29 @@ impl ObjectStoreDriver {
     /// Map the scheduler ID to the backend path and its expected extent.
     /// The read itself always supplies the revision, even without a route.
     pub fn register_path_with_size(&self, id: ObjectId, path: ObjectPath, size: Option<u64>) {
-        self.paths.write().insert(id, StorePath { path, size });
+        self.paths.write().insert(
+            id,
+            StorePath {
+                path,
+                size,
+                discovery: None,
+            },
+        );
+    }
+
+    /// Capture the first validated GET on an isolated discovery route.
+    /// The caller must wait for successful batch delivery before using the metadata.
+    pub fn register_discovery_path(&self, id: ObjectId, path: ObjectPath) -> Arc<DiscoveryReceipt> {
+        let discovery = Arc::new(DiscoveryReceipt(OnceLock::new()));
+        self.paths.write().insert(
+            id,
+            StorePath {
+                path,
+                size: None,
+                discovery: Some(Arc::clone(&discovery)),
+            },
+        );
+        discovery
     }
 
     /// Unregisters the [`ObjectPath`] mapping for `id`.
@@ -167,9 +202,14 @@ impl ObjectStoreDriver {
                 "object store route is no longer registered"
             )));
         }
-        let StorePath { path, size } = path_opt.unwrap_or_else(|| StorePath {
+        let StorePath {
+            path,
+            size,
+            discovery,
+        } = path_opt.unwrap_or_else(|| StorePath {
             path: ObjectPath::from(pr.identity.location.as_ref()),
             size: None,
+            discovery: None,
         });
         self.total_gets.fetch_add(1, Ordering::AcqRel);
         let opts = Self::get_options(&pr);
@@ -196,7 +236,11 @@ impl ObjectStoreDriver {
                 "conflicting length for registered object {path}"
             ))));
         }
-        self.receive(&pr, scheduler, dispatch, result).await
+        let (result, meta) = self.receive(&pr, scheduler, dispatch, result).await?;
+        if let Some(discovery) = discovery {
+            let _ = discovery.0.set(meta.clone());
+        }
+        Ok((result, meta))
     }
 
     async fn receive(

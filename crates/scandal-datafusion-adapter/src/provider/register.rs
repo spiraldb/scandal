@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result as DFResult};
-use futures::future::try_join_all;
+use futures::{StreamExt, TryStreamExt, stream};
 use rustc_hash::FxHashMap;
 use scandal::format::{Directory, FileFormat};
 use scandal::io::ObjectSpec;
@@ -13,6 +13,7 @@ use scandal::plan::{IoCx, LazyNode};
 
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
+use vortex_buffer::ByteBuffer;
 
 use super::table::{LiveRows, join_format_names};
 use super::{
@@ -66,10 +67,22 @@ impl TableIo {
         format: &dyn FileFormat,
         spec: ObjectSpec,
     ) -> DFResult<Arc<dyn LazyNode>> {
+        self.open_with_tail(format, spec, None).await
+    }
+
+    pub(super) async fn open_with_tail(
+        &self,
+        format: &dyn FileFormat,
+        spec: ObjectSpec,
+        tail: Option<ByteBuffer>,
+    ) -> DFResult<Arc<dyn LazyNode>> {
         let scope = self.scope();
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
-        io.bind_object(&spec).map_err(vortex_to_df_err)?;
+        let id = io.bind_object(&spec).map_err(vortex_to_df_err)?;
+        if let Some(bytes) = tail {
+            io.set_opening_tail(id, bytes).map_err(vortex_to_df_err)?;
+        }
         self.pump
             .drive_open(format.open(&spec, &mut io))
             .await
@@ -96,13 +109,15 @@ impl ScandalTableProvider {
                 storage.num_files()
             )));
         }
-        let opened = try_join_all(
-            files
-                .iter()
-                .zip(storage.object_specs())
-                .map(|(file, object)| io.open(file.format.as_ref(), object)),
-        )
-        .await?;
+        // Resolve and immediately consume each tail in the same bounded
+        // future. Waiting for every suffix before any open can exhaust credit.
+        let results = stream::iter(files.iter().enumerate())
+            .map(|(ordinal, file)| io.open_entry(ordinal, file.format.as_ref()))
+            .buffered(config.lazy_footer_concurrency.max(1))
+            .try_collect::<Vec<_>>()
+            .await?;
+        let (entries, opened): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+        let storage = storage.finish_registration(io, entries);
 
         let dtype = match &config.arrow_schema {
             Some(schema) => session

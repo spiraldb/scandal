@@ -18,8 +18,8 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -134,7 +134,9 @@ fn write_vortex_bytes(
 #[derive(Debug)]
 struct CountingObjectStore {
     inner: InMemory,
+    omit_validators: bool,
     gate: Option<Arc<skew::FooterGate>>,
+    suffixes: AtomicUsize,
     gets: AtomicUsize,
     heads: AtomicUsize,
     recorded_ranges: parking_lot::Mutex<Vec<(String, Range<u64>)>>,
@@ -144,7 +146,9 @@ impl CountingObjectStore {
     fn new() -> Self {
         Self {
             inner: InMemory::new(),
+            omit_validators: false,
             gate: None,
+            suffixes: AtomicUsize::new(0),
             gets: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             recorded_ranges: parking_lot::Mutex::new(Vec::new()),
@@ -211,11 +215,18 @@ impl ObjectStore for CountingObjectStore {
             self.heads.fetch_add(1, Ordering::AcqRel);
             return self.inner.get_opts(location, options).await;
         }
+        if matches!(options.range, Some(GetRange::Suffix(_))) {
+            self.suffixes.fetch_add(1, Ordering::AcqRel);
+        }
         self.gets.fetch_add(1, Ordering::AcqRel);
         if let Some(gate) = &self.gate {
             gate.before_read(location).await;
         }
-        let res = self.inner.get_opts(location, options).await?;
+        let mut res = self.inner.get_opts(location, options).await?;
+        if self.omit_validators {
+            res.meta.version = None;
+            res.meta.e_tag = None;
+        }
         if let Some(gate) = &self.gate {
             gate.after_read(location, &res.range);
         }
@@ -376,6 +387,8 @@ async fn measure(fmt: ScandalFormat, lazy: bool) -> VortexResult<Reads> {
     }
     .map_err(|e| vortex_err!("{e}"))?;
     let register = store.since(before);
+    // An absolute range against a stale caller size could fetch the wrong tail.
+    assert_eq!(store.suffixes.load(Ordering::Acquire), usize::from(!lazy));
     let ctx = make_scandal_ctx(4);
     ctx.register_table("t", Arc::new(provider))
         .map_err(|e| vortex_err!("{e}"))?;
@@ -441,11 +454,11 @@ fn expected(fmt: ScandalFormat, lazy: bool) -> Reads {
     // just before the footer), so registration is one GET of the 64 KiB tail; it used to fetch
     // them again (2 GETs, 69,956 bytes).
     let (register, query) = match (fmt, lazy) {
-        (ScandalFormat::Parquet, false) => (io(1, 1, 65_536), io(0, 1, 81_225)),
+        (ScandalFormat::Parquet, false) => (io(0, 1, 65_536), io(0, 1, 81_225)),
         (ScandalFormat::Parquet, true) => (io(0, 0, 0), io(0, 2, 146_761)),
         // The 256 KiB footer tail covers all four Vortex zone maps. Reusing
         // those segments saves a separate 1,852-byte GET on every open.
-        (ScandalFormat::Vortex, false) => (io(1, 1, 262_144), io(0, 2, 131_304)),
+        (ScandalFormat::Vortex, false) => (io(0, 1, 262_144), io(0, 2, 131_304)),
         (ScandalFormat::Vortex, true) => (io(0, 0, 0), io(0, 3, 393_448)),
         _ => unreachable!("only Parquet and Vortex are measured"),
     };

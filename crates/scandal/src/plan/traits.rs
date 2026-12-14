@@ -36,6 +36,7 @@ pub use vortex_array::scalar_fn::{
     ScalarFnId, ScalarFnVTable, ScalarFnVTableExt,
 };
 use vortex_array::{ArrayRef, Columnar, ExecutionCtx, IntoArray};
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{MetadataRequest, RowSpan, ValueBound};
@@ -563,6 +564,7 @@ pub struct IoCx<'a> {
     pub(super) dispatch: super::FormatDispatch,
     scope: &'a IoScope,
     session: &'a mut IoSession,
+    opening_tail: Option<Box<(ObjectId, ByteBuffer)>>,
     pub(super) task_inputs: Option<&'a Arc<TaskInputs>>,
     pub(crate) file_metadata_sink: Option<&'a Arc<dyn crate::format::FileMetadataSink>>,
     late_mat_gate: crate::kernel::LateMatCostGate,
@@ -575,6 +577,7 @@ impl<'a> IoCx<'a> {
         Self {
             scope,
             session,
+            opening_tail: None,
             dispatch: scope.format_dispatch.clone(),
             task_inputs: scope.task_inputs.as_ref(),
             file_metadata_sink: None,
@@ -621,6 +624,7 @@ impl<'a> IoCx<'a> {
         IoCx {
             scope: self.scope,
             session: self.session,
+            opening_tail: None,
             dispatch: self.dispatch.clone(),
             task_inputs: self.task_inputs,
             late_mat_gate: self.late_mat_gate,
@@ -649,6 +653,27 @@ impl<'a> IoCx<'a> {
     /// Without a host binding, register directly on the scheduler.
     pub fn bind_object(&self, object: &ObjectSpec) -> VortexResult<ObjectId> {
         self.scope.bind_object(object)
+    }
+
+    /// Offer an acknowledged suffix from the same object revision to this open.
+    /// A child operation cannot inherit it. The original buffer owns its charge.
+    pub fn set_opening_tail(&mut self, id: ObjectId, tail: ByteBuffer) -> VortexResult<()> {
+        if !self
+            .scheduler()
+            .object_len(id)
+            .is_some_and(|size| tail.len() as u64 <= size)
+        {
+            vortex_bail!("opening suffix needs a known extent covering its bytes");
+        }
+        self.opening_tail = Some(Box::new((id, tail)));
+        Ok(())
+    }
+
+    /// Consume the host-supplied suffix once, only for its matching binding.
+    pub fn take_opening_tail(&mut self, id: ObjectId) -> Option<ByteBuffer> {
+        self.opening_tail
+            .take_if(|tail| tail.0 == id)
+            .map(|tail| tail.1)
     }
 
     /// Isolate a nested operation's I/O lifetime while retaining the host binding.

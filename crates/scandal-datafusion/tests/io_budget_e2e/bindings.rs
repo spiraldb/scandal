@@ -5,14 +5,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::Int64Array;
+use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool};
 use futures::TryStreamExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
+use scandal_datafusion::{
+    DataFusionMemoryAccountant, ScandalFormat, ScandalObjectEntry, ScandalTableConfig,
+    ScandalTableProvider,
+};
 #[cfg(feature = "iceberg")]
 use scandal_datafusion::{IcebergDataFormat, IcebergPartitionEntry};
-use scandal_datafusion::{
-    ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
-};
 use scandal_tokio::ScanRuntimeBuilder;
 use tokio::time::timeout;
 
@@ -127,5 +129,137 @@ async fn check_routes(source: Source) -> TestResult {
         }
     })
     .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eager_discovery_binds_the_delivered_revision_before_payload() -> TestResult {
+    let input = batch()?;
+    let bytes = write_parquet_bytes(&input, super::GROUP_ROWS)?;
+    let store = Arc::new(CountingObjectStore::new());
+    let path = Path::from("table.parquet");
+    let original = store.put(&path, bytes.clone().into()).await?;
+    let runtime = ScanRuntimeBuilder::new()
+        .with_memory_budget_bytes(1 << 20)
+        .with_block_cache(1 << 16, 4096)
+        .build();
+    let provider = ScandalTableProvider::try_from_object_store(
+        ScandalFormat::Parquet,
+        Arc::<CountingObjectStore>::clone(&store),
+        [ScandalObjectEntry::new(path.clone())],
+        ScandalTableConfig::new().with_runtime(Arc::clone(&runtime)),
+    )
+    .await?;
+    let opened = store.snapshot();
+    assert_eq!((opened.heads, opened.gets), (0, 1));
+    assert_eq!(runtime.block_cache_resident_bytes(), 0);
+    let spec = provider
+        .storage()
+        .object_specs()
+        .next()
+        .ok_or("missing object")?;
+    assert_eq!(spec.object_len_bytes, Some(bytes.len() as u64));
+    assert_eq!(
+        spec.identity.revision.validators().and_then(|v| v.etag()),
+        original.e_tag.as_deref()
+    );
+    assert_eq!(runtime.io_router().registered_count(), 1);
+
+    // New ETag at the same length. The cached footer must not grant
+    // permission to read payload bytes for this different revision.
+    store.put(&path, bytes.into()).await?;
+    let ctx = make_scandal_ctx(1);
+    ctx.register_table("events", Arc::new(provider))?;
+    let error = ctx
+        .sql("SELECT a FROM events WHERE k = 42")
+        .await?
+        .collect()
+        .await
+        .err()
+        .ok_or("replacement bytes reached the query")?;
+    assert!(
+        error.to_string().contains("precondition failure"),
+        "{error}"
+    );
+    drop(ctx);
+    assert_eq!(runtime.io_router().registered_count(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eager_aliases_share_final_routes_and_isolate_objects_without_validators() -> TestResult {
+    let store = Arc::new(CountingObjectStore {
+        omit_validators: true,
+        ..CountingObjectStore::new()
+    });
+    let input = batch()?.slice(0, 64);
+    let bytes = super::write_vortex_bytes(&super::make_vortex_writer_session(), &input, 64)?;
+    let path = Path::from("short.vortex");
+    store.put(&path, bytes.clone().into()).await?;
+    let runtime = ScanRuntimeBuilder::new()
+        .with_memory_budget_bytes(1 << 19)
+        .build();
+    let open = || {
+        ScandalTableProvider::try_from_object_store(
+            ScandalFormat::Vortex,
+            Arc::<CountingObjectStore>::clone(&store),
+            [
+                ScandalObjectEntry::new(path.clone()),
+                ScandalObjectEntry::with_size(path.clone(), bytes.len() as u64),
+            ],
+            ScandalTableConfig::new()
+                .with_runtime(Arc::clone(&runtime))
+                .with_lazy_footer_concurrency(1),
+        )
+    };
+    let first = timeout(Duration::from_secs(5), open()).await??;
+    let second = timeout(Duration::from_secs(5), open()).await??;
+    let specs = first.storage().object_specs().collect::<Vec<_>>();
+    assert_eq!(specs[0].identity, specs[1].identity);
+    assert!(!specs[0].identity.revision.is_pinned());
+    assert_ne!(
+        specs[0].identity,
+        second
+            .storage()
+            .object_specs()
+            .next()
+            .ok_or("missing object")?
+            .identity
+    );
+    assert_eq!(runtime.io_router().registered_count(), 2);
+    assert_eq!(store.snapshot(), super::io(0, 4, 4 * bytes.len() as u64));
+    drop((first, second));
+    assert_eq!(runtime.io_router().registered_count(), 0);
+    assert_eq!(runtime.budget().total_bytes(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn short_footer_fits_an_exact_host_reservation() -> TestResult {
+    let input = batch()?.slice(0, 8);
+    let store = Arc::new(CountingObjectStore::new());
+    let path = Path::from("tiny.parquet");
+    let bytes = write_parquet_bytes(&input, 8)?;
+    let size = bytes.len();
+    store.put(&path, bytes.into()).await?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(size));
+    let accountant = DataFusionMemoryAccountant::new(&pool, "footer");
+    let runtime = ScanRuntimeBuilder::new()
+        .with_accountant(Arc::<DataFusionMemoryAccountant>::clone(&accountant))
+        .build();
+    let provider = timeout(
+        Duration::from_secs(5),
+        ScandalTableProvider::try_from_object_store(
+            ScandalFormat::Parquet,
+            Arc::<CountingObjectStore>::clone(&store),
+            [ScandalObjectEntry::with_size(path, size as u64)],
+            ScandalTableConfig::new().with_runtime(Arc::clone(&runtime)),
+        ),
+    )
+    .await??;
+    assert_eq!(store.snapshot(), super::io(0, 1, size as u64));
+    assert_eq!(accountant.peak_bytes(), size);
+    drop(provider);
+    assert_eq!(pool.reserved(), 0);
     Ok(())
 }

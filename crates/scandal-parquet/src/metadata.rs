@@ -676,48 +676,53 @@ impl ParquetMetadataLoader {
     /// Creates a new sans-IO metadata loader for `(object_id, file_len)`.
     #[must_use]
     pub const fn new(object_id: ObjectId, file_len: u64) -> Self {
+        Self {
+            object_id,
+            file_len,
+            tail_prefetch_bytes: Self::tail_bytes(file_len),
+            prefetched_tail: None,
+        }
+    }
+
+    pub(crate) const fn tail_bytes(file_len: u64) -> u64 {
         // Scale tail prefetch to 4 MiB on >= 256 MiB files (capturing 10,000-column ~2.5 MiB
         // Thrift footers in a single S3 RTT!) and 512 KiB on >= 16 MiB files, keeping 64 KiB on compact files!
-        let tail = if file_len >= (256 << 20) {
+        if file_len >= (256 << 20) {
             4 * 1024 * 1024
         } else if file_len >= (16 << 20) {
             512 * 1024
         } else {
             Self::DEFAULT_TAIL_PREFETCH
-        };
-        Self {
-            object_id,
-            file_len,
-            tail_prefetch_bytes: tail,
-            prefetched_tail: None,
         }
     }
 
     /// A loader for an object whose length may not be known yet.
     ///
-    /// When the scheduler doesn't know the length, one suffix read of
-    /// [`Self::DEFAULT_TAIL_PREFETCH`] bytes resolves it, and those bytes become the footer tail,
-    /// so the footer still costs a single round trip.
+    /// A supplied opening suffix already carries the first footer bytes.
+    /// Otherwise a suffix resolves an unknown length in the same read.
     pub async fn resolve(object_id: ObjectId, io: &mut IoCx<'_>) -> VortexResult<Self> {
-        if let Some(len) = io.scheduler().object_len(object_id) {
+        let tail = if let Some(tail) = io.take_opening_tail(object_id) {
+            tail
+        } else if let Some(len) = io.scheduler().object_len(object_id) {
             return Ok(Self::new(object_id, len));
-        }
-        let tail_len = io
-            .scheduler()
-            .recommended_footer_tail_bytes(object_id, None);
-        let target = ReadTarget::new(object_id, ByteRead::suffix(tail_len));
-        let handles = io
-            .submit_fetch([target], FetchPriority::Pioneer)
-            .wait()
-            .await?;
+        } else {
+            let tail_len = io
+                .scheduler()
+                .recommended_footer_tail_bytes(object_id, None);
+            let target = ReadTarget::new(object_id, ByteRead::suffix(tail_len));
+            let handles = io
+                .submit_fetch([target], FetchPriority::Pioneer)
+                .wait()
+                .await?;
+            handles
+                .first()
+                .and_then(|handle| handle.as_host_opt().cloned())
+                .ok_or_else(|| vortex_err!("expected a host buffer for the Parquet footer tail"))?
+        };
         let file_len = io
             .scheduler()
             .object_len(object_id)
             .ok_or_else(|| vortex_err!("Parquet suffix read did not resolve the object length"))?;
-        let tail = handles
-            .first()
-            .and_then(|handle| handle.as_host_opt().cloned())
-            .ok_or_else(|| vortex_err!("expected a host buffer for the Parquet footer tail"))?;
         let tail = tail.into_bytes();
         let start = file_len.saturating_sub(tail.len() as u64);
         let mut loader = Self::new(object_id, file_len);

@@ -2,6 +2,8 @@
 //! Leases are shared by scans of the same runtime-bound snapshot. A private
 //! driver instead owns its routes until the last stream releases the pump.
 
+mod discovery;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -150,6 +152,19 @@ impl ObjectBinding for Routes {
         if !Arc::ptr_eq(scheduler, &self.scheduler) {
             vortex_bail!("object binding belongs to a different scheduler");
         }
+        self.bind_or_install(object, |ordinal| self.source.spec(ordinal))
+    }
+}
+
+impl Routes {
+    /// A descriptor can come from the immutable table or a freshly checked
+    /// discovery response. Both follow the same alias and lease rules.
+    fn bind_or_install(
+        &self,
+        object: &ObjectSpec,
+        resolve: impl FnOnce(usize) -> ObjectSpec,
+    ) -> VortexResult<ObjectId> {
+        let scheduler = &self.scheduler;
         // Publish the ID only once the driver can service it. Registration is
         // synchronous, including the runtime's ownership claim.
         let mut active = self.active.lock();
@@ -165,7 +180,7 @@ impl ObjectBinding for Routes {
             .ok_or_else(|| {
                 vortex_err!("missing snapshot location for {}", object.identity.location)
             })?;
-        let mut spec = self.source.spec(ordinal);
+        let mut spec = resolve(ordinal);
         if spec.identity != object.identity {
             vortex_bail!("object does not match snapshot entry {ordinal}");
         }

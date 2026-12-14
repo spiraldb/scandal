@@ -480,7 +480,10 @@ pub(crate) async fn read_footer(
         None => ReadTarget::new(object_id, ByteRead::suffix(default_tail)),
     };
 
-    let tail_host = fetch_single_target(io, initial_target).await?;
+    let tail_host = match io.take_opening_tail(object_id) {
+        Some(bytes) => bytes,
+        None => fetch_single_target(io, initial_target).await?,
+    };
     let file_size = known_file_size
         .or_else(|| io.scheduler().object_len(object_id))
         .ok_or_else(|| {

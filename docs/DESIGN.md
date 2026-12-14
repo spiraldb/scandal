@@ -111,6 +111,16 @@ object for the same store, path and scope using `object_revision(&meta)`
 and `meta.size`. Leave the discovery registration and its cache keys
 unchanged. Without validators the snapshot still needs stable bytes.
 
+DataFusion uses this flow for eager Parquet and Vortex registration when
+a size or revision is missing. The format chooses an opening size through
+`FileFormat::opening_tail_bytes`. Scandal's `IoCx::read_opening_tail` issues
+a suffix through the scheduler, and the host pump records the returned
+metadata on the isolated route. The probe bypasses the block caches.
+The new binding receives the acknowledged bytes once, with their original
+memory charge. Larger footers and additional indexes can require follow-up
+reads under the final identity. Formats without this capability retain the
+HEAD fallback. Lazy tables still defer discovery.
+
 By default, pinned entries can share keys across clones of one store. To
 reuse them across processes, supply a stable `StoreNamespace::named` that
 uniquely identifies the store, including the bucket and any path prefix.
