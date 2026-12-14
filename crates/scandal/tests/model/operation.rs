@@ -1,7 +1,7 @@
 //! Scalar references for split scans and aggregates. Engine-free like `oracle`.
 use std::ops::Range;
 
-use super::oracle::{eligible, matching, same_rows};
+use super::oracle::{Stop, eligible, matching, same_rows};
 use super::{Aggregate, Case, Check, Finding, Float, Kind, Measure, Output, Type, Value};
 
 /// A finalized aggregate value. `None` in an answer slot is SQL NULL.
@@ -124,13 +124,15 @@ pub struct SplitOutput {
     pub range: Range<u64>,
     pub estimate: u64,
     pub rows: Vec<Output>,
+    pub stop: Stop,
 }
 
 /// Ranges are sorted, disjoint and inside the table. Every eligible row lies
 /// in exactly one range, and each split returns exactly the eligible rows of
 /// its range in the scan's order. Concatenating the splits in order (reverse
-/// order for a reverse scan) therefore reproduces the unsplit answer.
-pub fn check_splits(c: &Case, splits: &[SplitOutput], cancelled: bool) -> Check<()> {
+/// order for a reverse scan) therefore reproduces the unsplit answer. A
+/// failed split ends the run, so later ranges may go unscanned.
+pub fn check_splits(c: &Case, splits: &[SplitOutput]) -> Check<()> {
     let bad = |reason: String| Finding::new(Kind::Answer, reason);
     let n = c.rows() as u64;
     if splits.iter().any(|s| s.range.is_empty() || s.range.end > n)
@@ -141,9 +143,11 @@ pub fn check_splits(c: &Case, splits: &[SplitOutput], cancelled: bool) -> Check<
     }
     let all = eligible(c);
     let ordinal = |r: &Output| u64::from(r.ordinal.expect("split cases project ordinals"));
-    if let Some(lost) = all
-        .iter()
-        .find(|r| !splits.iter().any(|s| s.range.contains(&ordinal(r))))
+    let finished = splits.iter().all(|s| s.stop == Stop::Finished);
+    if finished
+        && let Some(lost) = all
+            .iter()
+            .find(|r| !splits.iter().any(|s| s.range.contains(&ordinal(r))))
     {
         return Err(bad(format!("no split covers eligible row {lost:?}")));
     }
@@ -161,7 +165,7 @@ pub fn check_splits(c: &Case, splits: &[SplitOutput], cancelled: bool) -> Check<
                 allowed.len()
             )));
         }
-        same_rows(c, allowed, &split.rows, cancelled).map_err(|f| {
+        same_rows(c, allowed, &split.rows, split.stop).map_err(|f| {
             Finding::new(
                 f.kind,
                 format!("split {i} over {:?}: {}", split.range, f.detail),

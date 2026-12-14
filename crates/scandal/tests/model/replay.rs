@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::generate::Choices;
 use super::host::{Action, Host, Observed};
-use super::{Case, Check, Finding, Kind, MAX_EVENTS, Node, Predicate};
+use super::{Budget, Case, Check, Finding, Kind, MAX_EVENTS, Node, Predicate};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,7 +47,7 @@ struct Driver {
 fn entity(action: Action) -> (u8, usize) {
     match action {
         Action::Poll(id) | Action::Register(id, _) | Action::Deliver(id, _) => (0, id),
-        Action::Complete(read) => (1, read),
+        Action::Complete(read) | Action::Fail(read) => (1, read),
         Action::Execute(ticket) | Action::Return(ticket) => (2, ticket),
         Action::Issue(_) | Action::Retire(_) | Action::Join(_) | Action::Cancel => (3, 0),
     }
@@ -93,7 +93,7 @@ impl Driver {
         let mut completions = enabled
             .iter()
             .copied()
-            .filter(|a| matches!(a, Action::Complete(_)));
+            .filter(|a| matches!(a, Action::Complete(_) | Action::Fail(_)));
         let completion = if c.schedule.newest_first {
             completions.next_back()
         } else {
@@ -325,12 +325,15 @@ impl Record {
                 }
             }
         };
-        for field in 0..4 {
+        for field in 0..7 {
             let mut c = best.case.clone();
             match field {
                 0 => c.workers = 1,
                 1 => c.reads = 1,
                 2 => c.merge = 0,
+                3 => c.reuse = false,
+                4 => c.faults = None,
+                5 => c.budget = Budget::Unlimited,
                 _ => c.plan = Node::leaf(c.rows()),
             }
             try_case(c, &mut best);

@@ -13,7 +13,7 @@ mod plan;
 pub use check::{Check, Finding, Kind, Output};
 pub use plan::{Node, Op, Predicate};
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 pub const MAX_EVENTS: usize = 32_768;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,6 +49,23 @@ pub struct Case {
     /// Replace row output with one answer per measure.
     #[serde(default)]
     pub aggregate: Option<Aggregate>,
+    /// Fail about one in this many issued reads with an I/O error.
+    #[serde(default)]
+    pub faults: Option<u32>,
+    #[serde(default)]
+    pub budget: Budget,
+    /// Run the whole case a second time on the same scheduler and plans.
+    #[serde(default)]
+    pub reuse: bool,
+}
+
+/// Host memory: the scheduler's in-flight byte window and, when bounded, a
+/// segment budget whose host accountant refuses to grow past the same size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Budget {
+    #[default]
+    Unlimited,
+    Bytes(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

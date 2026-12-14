@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Case, Measure, Predicate, Type, VERSION, Value};
+use super::{Budget, Case, Measure, Predicate, Type, VERSION, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Output {
@@ -58,6 +58,8 @@ impl Case {
             || self.merge > 65536
             || self.schedule.change_points.len() > 8
             || self.limit.is_some_and(|n| n > 2048)
+            || self.faults.is_some_and(|n| n < 2)
+            || self.budget == Budget::Bytes(0)
         {
             return Err(invalid(
                 "row, column, worker, read, merge or limit cap exceeded",
