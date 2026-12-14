@@ -34,9 +34,12 @@ pub enum Node {
         rows: Vec<usize>,
         child: Box<Node>,
     },
-    /// Expands to the child after reading a separate footer extent.
+    /// Expands to the child after reading a separate footer extent. Before
+    /// opening it reports `estimate` rows if set, else the exact extent.
     Lazy {
         opaque: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimate: Option<usize>,
         child: Box<Node>,
     },
 }
@@ -73,6 +76,17 @@ impl Node {
         }
     }
 
+    pub fn children_mut(&mut self) -> Vec<&mut Self> {
+        match self {
+            Self::Partitions(children) => children.iter_mut().collect(),
+            Self::Zoned { child, .. }
+            | Self::Selected { child, .. }
+            | Self::Deleted { child, .. }
+            | Self::Lazy { child, .. } => vec![child],
+            Self::Columns { .. } | Self::Empty => vec![],
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Columns { .. } => "columns",
@@ -83,6 +97,22 @@ impl Node {
             Self::Deleted { .. } => "deleted",
             Self::Lazy { .. } => "lazy",
         }
+    }
+
+    /// Drop each estimate that a position-dependent ancestor or query would
+    /// need to locate rows: an estimate, even zero, cannot locate a child.
+    /// Returns whether any estimate was dropped.
+    pub fn settle_estimates(&mut self, positional: bool) -> bool {
+        let (positional, own) = match self {
+            Self::Selected { .. } | Self::Deleted { .. } | Self::Zoned { .. } => (true, false),
+            Self::Lazy { estimate, .. } => (positional, positional && estimate.take().is_some()),
+            _ => (positional, false),
+        };
+        let mut dropped = own;
+        for child in self.children_mut() {
+            dropped |= child.settle_estimates(positional);
+        }
+        dropped
     }
 
     pub(super) fn validate(&self, fields: usize, depth: usize) -> Result<(), &'static str> {

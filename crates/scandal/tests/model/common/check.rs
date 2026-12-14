@@ -45,6 +45,14 @@ impl Case {
         self.columns.first().map_or(0, |c| c.values.len())
     }
 
+    /// Does the query locate rows by physical position?
+    pub fn positional(&self) -> bool {
+        self.address
+            || self.direction != super::Direction::Unordered
+            || self.split.is_some()
+            || self.operator.is_some()
+    }
+
     pub fn validate(&self) -> Check<()> {
         let invalid = |reason| Finding::new(Kind::InvalidCase, reason);
         if self.version != VERSION {
@@ -95,6 +103,9 @@ impl Case {
             return Err(invalid("plan extent differs from the table"));
         }
         self.plan.validate(k + 1, 1).map_err(invalid)?;
+        if self.plan.clone().settle_estimates(self.positional()) {
+            return Err(invalid("estimated extent where rows need positions"));
+        }
         if self.projection.windows(2).any(|p| p[0] >= p[1])
             || self.projection.last().is_some_and(|&i| i >= k)
             || (self.projection.is_empty() && !self.ordinal)

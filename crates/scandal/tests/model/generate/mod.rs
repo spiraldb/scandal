@@ -199,6 +199,9 @@ impl Swarm {
             },
             "lazy" => Node::Lazy {
                 opaque: c.flip(),
+                estimate: c
+                    .flip()
+                    .then(|| [0, rows / 2, rows, 2 * rows + 1][c.pick(4)]),
                 child: child(c),
             },
             _ => Node::Empty,
@@ -281,6 +284,7 @@ pub fn case(seed: u64) -> Case {
     if aggregate.as_ref().is_some_and(|a| !a.filtered) && n > 0 && layout.pick(4) != 0 {
         plan = Node::Lazy {
             opaque: layout.flip(),
+            estimate: None,
             child: Box::new(Node::Zoned {
                 zones: layout.cuts(n, 15, false),
                 child: Box::new(plan.unrestricted()),
@@ -350,5 +354,6 @@ pub fn case(seed: u64) -> Case {
             swarm.node(c, rows, k + 1, 2)
         });
     }
+    case.plan.settle_estimates(case.positional());
     case
 }

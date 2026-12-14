@@ -44,7 +44,7 @@ fn generated_cases() {
     #[cfg(feature = "merge")]
     model::generate::OPERATORS.set(true);
     let start = setting("SCANDAL_CASE_START", 0);
-    let count = setting("SCANDAL_CASE_COUNT", 32);
+    let count = setting("SCANDAL_CASE_COUNT", 256);
     let last = count
         .checked_sub(1)
         .and_then(|n| start.checked_add(n))
@@ -89,8 +89,18 @@ fn fuzzed_cases() {
 #[test]
 fn replay_case() {
     let Some(path) = env::var_os("SCANDAL_CASE") else {
-        let trace = checked(&worked());
-        trace.strict().expect("worked replay");
+        // Every checked-in case is a permanent regression: it must pass and
+        // its own trace must replay strictly.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/regressions/execution");
+        for entry in fs::read_dir(dir).expect("regression corpus") {
+            let path = entry.expect("regression entry").path();
+            eprintln!("regression {}", path.display());
+            let bytes = fs::read(&path).expect("regression case");
+            let case: Case = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            case.validate().expect("valid regression case");
+            checked(&case).strict().expect("strict regression replay");
+        }
         return;
     };
     let path = Path::new(&path);
