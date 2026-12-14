@@ -83,7 +83,7 @@ impl ScanWorker {
         generation: Option<u64>,
     ) -> Option<BindingTrace<'_>> {
         Some(BindingTrace {
-            evidence_observer: self.registration.evidence_observer.as_deref()?,
+            evidence_observer: self.registration.bindings.evidence_observer.as_deref()?,
             conjunct,
             generation,
             field_path,
@@ -303,7 +303,7 @@ impl ScanWorker {
             |_| Arc::new(self.registration.io_scope.child()),
         );
         let session = self.registration.request.session().clone();
-        let evidence_observer = self.registration.evidence_observer.clone();
+        let evidence_observer = self.registration.bindings.evidence_observer.clone();
         let node = NodeTask::for_worker(Arc::new(zones), (), scope, move |zones, _, io| {
             Box::pin(async move {
                 let evidence_observer = evidence_observer.as_deref();

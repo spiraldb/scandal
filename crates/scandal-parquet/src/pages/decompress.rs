@@ -470,6 +470,7 @@ impl PageStream {
     pub fn next_page(&mut self) -> VortexResult<Option<Page>> {
         self.inner
             .get_next_page()
+            .inspect(crate::pages::observe_fallback)
             .map_err(|e| vortex_err!("Failed to read/decompress Parquet page: {e}"))
     }
 
@@ -477,6 +478,7 @@ impl PageStream {
     pub fn take_deferred_dictionary(&mut self) -> VortexResult<Option<Page>> {
         self.inner
             .take_deferred_dictionary()
+            .inspect(crate::pages::observe_fallback)
             .map_err(|e| vortex_err!("Failed to materialize deferred Parquet dictionary: {e}"))
     }
 
@@ -494,7 +496,8 @@ impl PageStream {
             && let Ok(dict_off) = u64::try_from(dict_off_i64)
             && let Ok(dict_len) = usize::try_from(first_data_loc.offset - dict_off_i64)
             && let Ok(raw_dict) = reader.slice_range(dict_off, dict_len)
-            && let Some(page) = FastPageDecompressor::try_decode_page(&raw_dict, col_meta)?
+            && let Some(page) =
+                FastPageDecompressor::try_decode_page(&raw_dict, dict_off, col_meta)?
             && page.is_dictionary_page()
         {
             return Ok(Some(page));
@@ -732,6 +735,7 @@ impl FastPageDecompressor {
     /// headers so callers seamlessly fall back to [`PageStream`].
     pub(crate) fn try_decode_page(
         raw: &Bytes,
+        offset: u64,
         col_meta: &ColumnChunkMetaData,
     ) -> VortexResult<Option<Page>> {
         let Some((header_len, uncomp_len, comp_len, sub)) = Self::parse_header(raw.as_ref()) else {
@@ -838,6 +842,20 @@ impl FastPageDecompressor {
                 is_sorted,
             },
         };
+
+        #[cfg(feature = "page-trace")]
+        crate::page_trace::record(crate::page_trace::PageDecode::Indexed {
+            offset,
+            dictionary: page.is_dictionary_page(),
+            stored_bytes: raw.len(),
+            body_bytes: uncomp_len,
+            codec_bytes: (can_decompress
+                && uncomp_len > prefix_len
+                && !matches!(compression, Compression::UNCOMPRESSED))
+            .then_some(uncomp_len - prefix_len),
+        });
+        #[cfg(not(feature = "page-trace"))]
+        let _ = offset;
         Ok(Some(page))
     }
 

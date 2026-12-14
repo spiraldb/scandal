@@ -232,6 +232,7 @@ pub(crate) struct ComputeSnapshot {
 
 /// Clone one handle per dispatch, keeping immutable bindings separate from live generations.
 pub(crate) struct ComputeBindings {
+    pub(crate) evidence_observer: Option<Arc<super::scheduling::observe::EvidenceObserver>>,
     pub(crate) program: Arc<ScanProgram>,
     pub(crate) ewma: Arc<ConjunctEwmaTable>,
     pub(crate) dictionaries: DictionaryCache,
@@ -287,6 +288,24 @@ impl ComputeSnapshot {
     #[inline]
     pub(crate) fn needs_residual_filter(&self, execution: &MorselExecution) -> bool {
         self.has_unsatisfied_conjuncts(&execution.satisfaction_by_slot)
+    }
+
+    #[inline]
+    pub(super) fn observe_exact(
+        &self,
+        execution: &MorselExecution,
+        conjunct: usize,
+        rows: u64,
+        matches: u64,
+    ) {
+        if let Some(observer) = &self.bindings.evidence_observer {
+            observer.emit(super::EvidenceEvent::ExactEvaluated {
+                conjunct,
+                physical_start: execution.morsel.physical_row_range().start,
+                rows,
+                matches,
+            });
+        }
     }
 
     #[inline]

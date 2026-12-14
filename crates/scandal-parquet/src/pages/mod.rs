@@ -121,9 +121,11 @@ impl ParquetPageDecoder {
         dict_bytes: Bytes,
         value_dtype: &DType,
     ) -> VortexResult<ArrayRef> {
-        if let Some(page) =
-            decompress::FastPageDecompressor::try_decode_page(&dict_bytes, col_meta)?
-            && page.is_dictionary_page()
+        if let Some(page) = decompress::FastPageDecompressor::try_decode_page(
+            &dict_bytes,
+            dict_range.start,
+            col_meta,
+        )? && page.is_dictionary_page()
         {
             let decoded = ParquetDictDecoder::decode_dictionary_page(&page, descr, value_dtype)?;
             return decoded.into_eager_array();
@@ -137,6 +139,7 @@ impl ParquetPageDecoder {
             .map_err(|e| vortex_err!("Failed to open dictionary SerializedPageReader: {e}"))?;
         let Some(page) = page_reader
             .get_next_page()
+            .inspect(crate::pages::observe_fallback)
             .map_err(|e| vortex_err!("Failed to read Parquet dictionary page: {e}"))?
         else {
             vortex_bail!("Missing Parquet dictionary page at {dict_range:?}");
@@ -273,4 +276,14 @@ impl ParquetPageDecoder {
             slices,
         )
     }
+}
+
+#[inline]
+fn observe_fallback(page: &Option<Page>) {
+    #[cfg(feature = "page-trace")]
+    if page.is_some() {
+        crate::page_trace::record(crate::page_trace::PageDecode::Fallback);
+    }
+    #[cfg(not(feature = "page-trace"))]
+    let _ = page;
 }

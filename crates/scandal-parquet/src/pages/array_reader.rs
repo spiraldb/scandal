@@ -185,8 +185,9 @@ impl PooledColumnPageReader {
             let dict_len = usize::try_from(dr.end.saturating_sub(dr.start))
                 .map_err(|e| ParquetError::General(format!("Dict length overflow: {e}")))?;
             if let Ok(raw_dict) = reader.slice_range(dr.start, dict_len)
-                && let Some(page) = FastPageDecompressor::try_decode_page(&raw_dict, col_meta)
-                    .map_err(|e| ParquetError::General(e.to_string()))?
+                && let Some(page) =
+                    FastPageDecompressor::try_decode_page(&raw_dict, dr.start, col_meta)
+                        .map_err(|e| ParquetError::General(e.to_string()))?
                 && page.is_dictionary_page()
             {
                 if let Some(cell) = shared_dict_page {
@@ -237,7 +238,7 @@ impl PooledColumnPageReader {
         {
             return Ok(cached);
         }
-        if let Some(page) = FastPageDecompressor::try_decode_page(&raw, col_meta)
+        if let Some(page) = FastPageDecompressor::try_decode_page(&raw, off, col_meta)
             .map_err(|e| ParquetError::General(e.to_string()))?
         {
             if cache_page {
@@ -375,7 +376,9 @@ impl PageReader for PooledColumnPageReader {
                 )?;
                 Ok(Some(page))
             }
-            Self::Sequential { reader } => reader.get_next_page(),
+            Self::Sequential { reader } => reader
+                .get_next_page()
+                .inspect(crate::pages::observe_fallback),
         }
     }
 
@@ -477,7 +480,9 @@ impl PageReader for PooledColumnPageReader {
                 )?;
                 Ok(Some(page))
             }
-            Self::Sequential { reader } => reader.take_deferred_dictionary(),
+            Self::Sequential { reader } => reader
+                .take_deferred_dictionary()
+                .inspect(crate::pages::observe_fallback),
         }
     }
 

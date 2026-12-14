@@ -124,11 +124,7 @@ with 512 for dictionary-encoded Zstd b. The usual filter is
 `'m'`. Shared also projects a. The fixture checks page starts, ordered
 output values, reservation release and absence of reads of the unused column.
 
-To reproduce the decoder trace separately, save the patch from this branch
-before switching to the control and tip revisions. Apply
-[`predicate-pages.patch`](predicate-pages.patch) with `git apply` in a
-disposable checkout containing the test. Run only that test and keep the
-`decode,` rows. The patch records successful fast decodes by file offset,
-counts dictionary pages separately and fails on fallback reads. Its
-synchronized event log invalidates timing measurements. Production builds
-contain no trace hooks.
+The [historical decoder patch](https://github.com/spiraldb/scandal/blob/b26840a9/docs/performance/predicate-pages.patch)
+reproduces the old trace in disposable checkouts of those revisions. For
+current builds, use the [scoped page trace](evidence/baseline.md) with
+`--features page-trace`. Keep diagnostic runs separate from timing runs.

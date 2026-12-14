@@ -398,6 +398,7 @@ pub(crate) fn apply_dict_codes_filter(
         mask = Mask::from_buffer(&mask.to_bit_buffer() & &anc_mask.to_bit_buffer());
     }
     let surv = mask.true_count();
+    snapshot.observe_exact(execution, c_idx, len as u64, surv as u64);
     let cost_ns = (codes_arr.nbytes() as u64 / 64).max(250);
     let sel_ppm = (surv * 1_000_000)
         .checked_div(len)
@@ -533,6 +534,9 @@ pub(crate) fn apply_residual_filters_to_decoded(
         let eval_mask = apply_bound_rebound(input, &conj.eval)?
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
+        if snapshot.bindings.evidence_observer.is_some() {
+            snapshot.observe_exact(execution, c_idx, scope.len(), eval_mask.true_count() as u64);
+        }
         let final_mask = if partial {
             let matches = narrow_active_rows(&scope, &eval_mask, eval_mask.true_count());
             let survivors = Selection::survivors(&cur_rows, &scope, &matches);

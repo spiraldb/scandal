@@ -920,6 +920,14 @@ fn execute_single_filter_step(
         )?;
         let decoded_bytes: u64 = eval_cols.iter().map(|(_, a)| a.nbytes()).sum();
         let cost_ns = (decoded_bytes / 64).max(250);
+        if snapshot.bindings.evidence_observer.is_some() {
+            snapshot.observe_exact(
+                execution,
+                c_idx,
+                morsel_rows,
+                full_eval_mask.true_count() as u64,
+            );
+        }
         if matches!(full_eval_mask, Mask::AllTrue(_)) {
             snapshot.record_conjunct_ewma(c_idx, cost_ns, 1_000_000);
             return Ok(true);
@@ -1078,6 +1086,7 @@ fn execute_single_filter_step(
         exec_ctx,
     )?;
     let surv_eval_count = eval_mask.true_count();
+    snapshot.observe_exact(execution, c_idx, eval_rows.len(), surv_eval_count as u64);
     let decoded_bytes: u64 = eval_cols.iter().map(|(_, a)| a.nbytes()).sum();
     let cost_ns = (decoded_bytes / 64).max(250);
     let sel_ppm = (surv_eval_count * 1_000_000)

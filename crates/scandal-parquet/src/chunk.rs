@@ -501,7 +501,7 @@ impl ParquetColumnChunk {
         {
             return Ok(cached);
         }
-        if let Some(page) = FastPageDecompressor::try_decode_page(&raw, &self.col_meta)? {
+        if let Some(page) = FastPageDecompressor::try_decode_page(&raw, off, &self.col_meta)? {
             // Cache the decompressed page in thread-local LRU so if this key page matched AND is
             // projected in Stage 2, `SkippedPageDecoder` reuses `page` with 0 re-decompression!
             DecompressedPageCache::insert(
@@ -571,17 +571,18 @@ impl ParquetColumnChunk {
             .map_err(|e| vortex_err!("Invalid dictionary byte length: {e}"))?;
         let raw_dict = reader.slice_range(dict_off, dict_len)?;
 
-        let (dict_page, used_fast) =
-            if let Some(p) = FastPageDecompressor::try_decode_page(&raw_dict, &self.col_meta)? {
-                (p, true)
-            } else {
-                let mut stream =
-                    PageStream::try_new(Arc::clone(reader), &self.col_meta, self.rg_rows, None)?;
-                let p = stream.next_page()?.ok_or_else(|| {
-                    vortex_err!("Missing Parquet dictionary page at offset {dict_off}")
-                })?;
-                (p, false)
-            };
+        let (dict_page, used_fast) = if let Some(p) =
+            FastPageDecompressor::try_decode_page(&raw_dict, dict_off, &self.col_meta)?
+        {
+            (p, true)
+        } else {
+            let mut stream =
+                PageStream::try_new(Arc::clone(reader), &self.col_meta, self.rg_rows, None)?;
+            let p = stream.next_page()?.ok_or_else(|| {
+                vortex_err!("Missing Parquet dictionary page at offset {dict_off}")
+            })?;
+            (p, false)
+        };
 
         let decoded = Arc::new(ParquetDictDecoder::decode_dictionary_page(
             &dict_page,

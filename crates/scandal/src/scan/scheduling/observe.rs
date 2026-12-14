@@ -37,11 +37,49 @@ impl From<EvidenceCostInputs> for EvidenceCostSnapshot {
     }
 }
 
-/// Each ID identifies one binding within the execution. A decision may never
-/// execute if a preceding proof discharges the obligation or the scan stops.
+/// IDs are local to a scan. Planned probes keep their ID across pricing,
+/// racing and completion. Committed scopes and logical filter read batches
+/// each receive independent IDs. A scope can combine several probes or
+/// only resident facts. A logical read may share a transfer or find a hit.
+/// Physical starts use the current placement and can repeat across files.
+/// Join to transfers by object and byte range within a dispatch wave.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum EvidenceEvent {
+    /// Committed resident or deferred facts after intersecting the live selection.
+    /// A subtree can prove several slots, so newly_proven counts (row, slot) pairs.
+    ScopeApplied {
+        id: u64,
+        conjunct: Option<usize>,
+        live_before: u64,
+        live_after: u64,
+        newly_proven: u64,
+    },
+    /// An outstanding logical dependency, before fusion or coalescing. All
+    /// targets for one request share an ID. Charge physical transfers at dispatch.
+    FilterRead {
+        id: u64,
+        conjunct: usize,
+        physical_start: u64,
+        target: ReadTarget,
+    },
+    /// Rows evaluated by a direct compute mask, including inactive rows
+    /// in full-span evaluation and results invalidated later. Counts code
+    /// rows on dictionary paths, excluding value-table work, cached shortcuts
+    /// and format-specific asynchronous hooks.
+    ExactEvaluated {
+        conjunct: usize,
+        physical_start: u64,
+        rows: u64,
+        matches: u64,
+    },
+    ProofExpired {
+        conjunct: usize,
+        generation: u64,
+    },
+    Output {
+        rows: u64,
+    },
     Planned {
         id: u64,
         conjunct: usize,
@@ -93,7 +131,7 @@ pub enum EvidenceEvent {
     },
 }
 
-pub(in crate::scan) struct EvidenceObserver {
+pub(crate) struct EvidenceObserver {
     next: AtomicU64,
     sink: Box<dyn Fn(EvidenceEvent) + Send + Sync>,
 }
@@ -112,16 +150,19 @@ impl EvidenceObserver {
         })
     }
 
+    #[cold]
     pub(in crate::scan) fn emit(&self, event: EvidenceEvent) {
         (self.sink)(event);
     }
 
+    #[cold]
     pub(in crate::scan) fn start(&self, event: impl FnOnce(u64) -> EvidenceEvent) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.emit(event(id));
         id
     }
 
+    #[cold]
     pub(in crate::scan) fn finish(&self, id: u64, result: &IndexEvidence) {
         let rows = match result {
             IndexEvidence::Unknown => None,
