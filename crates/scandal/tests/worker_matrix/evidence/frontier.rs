@@ -23,7 +23,7 @@ use vortex_error::VortexResult;
 use super::{DataPage, Host, ID, PAGE_BYTES, Page, PositiveIndex, run_trace, with_fallback};
 
 const TURN_NS: u64 = 100_000;
-const PAGE_RTT_NS: u64 = 50_000_000;
+const PAGE_RTT_NS: u64 = scandal::kernel::ObjectLatencyProfile::DEFAULT_OBJECT_STORE_RTT_NS;
 const NS_PER_BYTE: u64 = 10;
 const INDEX_AT_TURN: u64 = TURN_NS - NS_PER_BYTE;
 

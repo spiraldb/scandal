@@ -1,4 +1,4 @@
-//! Wave 15C — Multi-Query Shared `ScanRuntime` Concurrent Benchmark (`NVMe` & Fair Coalesced `s3_50ms`).
+//! Wave 15C — Multi-Query Shared `ScanRuntime` Concurrent Benchmark (`NVMe` & Fair Coalesced `s3_30ms`).
 //!
 //! Benchmarks 7 concurrent DataFusion 56 TPC-H SQL queries (`Q1`, `Q3`, `Q5`, `Q6`, `Q12`, `Q14`, `Q18`)
 //! executing simultaneously against `SF=1.0` (`6M` `lineitem`, `8.66M` total rows across 8 tables) under
@@ -8,7 +8,7 @@
 //! 3. `scandal-pq(isolated)` / `scandal-vx(isolated)`: Isolated per-scan `ScandalExec` (`runtime = None`).
 //! 4. `scandal-pq(rt-cold)` / `scandal-vx(rt-cold)`: Shared process-wide `ScanRuntime`
 //!    (`IoScheduler` + `SharedIoPump` + `DataFusionMemoryAccountant` wired into `FairSpillPool`, uncached).
-//! 5. `scandal-pq(rt-warm)` / `scandal-vx(rt-warm)` (`s3_50ms`): Shared `ScanRuntime` + `S3FifoCache`
+//! 5. `scandal-pq(rt-warm)` / `scandal-vx(rt-warm)` (`s3_30ms`): Shared `ScanRuntime` + `S3FifoCache`
 //!    demonstrating cross-query & multi-wave block reuse alongside `IoScheduler` deduplication.
 //!
 //! Verifies 100% exact SQL parity across all concurrent queries and asserts `pool.reserved() == 0`
@@ -45,12 +45,12 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::collect;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::future::try_join_all;
-use futures::stream::{BoxStream, FuturesUnordered, StreamExt};
+use futures::stream::BoxStream;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use parking_lot::RwLock;
 use scandal::HostMemoryAccountant;
@@ -72,9 +72,6 @@ type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const MIB_F64: f64 = 1024.0 * 1024.0;
 const MIB_USIZE: usize = 1024 * 1024;
-const S3_TTFB: Duration = Duration::from_millis(50);
-const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
-const S3_BDP_BYTES: u64 = 5 * 1024 * 1024;
 const S3_CACHE_BLOCK_BYTES: usize = 256 * 1024;
 
 // ============================================================================
@@ -331,32 +328,8 @@ impl BenchS3Store {
         *self.active.write() = fast;
     }
 
-    async fn reset_steady_state(&self, sample_path: &ObjPath, sample_size: u64) -> BenchResult {
-        let fresh = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(&self.backing),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
-        let drain_bytes = S3_BW_BYTES_PER_SEC.saturating_sub(S3_BDP_BYTES);
-        let chunk = sample_size.clamp(1, S3_BDP_BYTES);
-        let full_chunks = drain_bytes / chunk;
-        let rem = drain_bytes % chunk;
-
-        let mut futs = FuturesUnordered::new();
-        for len in (0..full_chunks)
-            .map(|_| chunk)
-            .chain((rem > 0).then_some(rem))
-        {
-            let th_c = Arc::clone(&fresh);
-            let p_c = sample_path.clone();
-            futs.push(async move { th_c.get_range(&p_c, 0..len).await });
-        }
-        while let Some(res) = futs.next().await {
-            let _ = res?;
-        }
-        fresh.reset_metrics();
-        *self.active.write() = fresh;
-        Ok(())
+    fn reset_steady_state(&self) {
+        *self.active.write() = Arc::new(ThrottledObjectStore::s3(Arc::clone(&self.backing)));
     }
 }
 
@@ -495,14 +468,14 @@ fn concurrent_tpch_queries() -> Vec<SqlQuerySpec> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum StorageBackend {
     Nvme,
-    S350ms,
+    S3,
 }
 
 impl StorageBackend {
     const fn label(self) -> &'static str {
         match self {
             Self::Nvme => "NVMe",
-            Self::S350ms => "s3_50ms",
+            Self::S3 => "s3_30ms",
         }
     }
 }
@@ -624,8 +597,9 @@ impl CliArgs {
                 "--store" if i + 1 < raw.len() => {
                     store_mode = match raw[i + 1].as_str() {
                         "nvme" => StoreFilter::Nvme,
-                        "s3" | "s3_50ms" => StoreFilter::S3,
-                        _ => StoreFilter::All,
+                        "s3" | "s3_30ms" => StoreFilter::S3,
+                        "all" => StoreFilter::All,
+                        other => return Err(format!("unknown storage model {other}").into()),
                     };
                     i += 2;
                 }
@@ -673,7 +647,6 @@ struct ModeEngine {
     runtime: Option<Arc<ScanRuntime>>,
     accountant: Option<Arc<DataFusionMemoryAccountant>>,
     throttled_s3: Option<Arc<BenchS3Store>>,
-    s3_prime_target: Option<(ObjPath, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -748,8 +721,8 @@ fn main() -> BenchResult {
 
     let backends: Vec<StorageBackend> = match args.store_mode {
         StoreFilter::Nvme => vec![StorageBackend::Nvme],
-        StoreFilter::S3 => vec![StorageBackend::S350ms],
-        StoreFilter::All => vec![StorageBackend::Nvme, StorageBackend::S350ms],
+        StoreFilter::S3 => vec![StorageBackend::S3],
+        StoreFilter::All => vec![StorageBackend::Nvme, StorageBackend::S3],
     };
 
     for &backend in &backends {
@@ -783,7 +756,7 @@ async fn run_backend_suite(
             RuntimeBenchMode::ScandalVxIsolated,
             RuntimeBenchMode::ScandalVxRuntimeCold,
         ],
-        StorageBackend::S350ms => &[
+        StorageBackend::S3 => &[
             RuntimeBenchMode::DfParquet,
             RuntimeBenchMode::VortexDf,
             RuntimeBenchMode::ScandalPqIsolated,
@@ -942,7 +915,7 @@ async fn build_mode_engine(
         let acc = DataFusionMemoryAccountant::new(&pool, "ScandalSharedRuntime");
         let io_limits = match backend {
             StorageBackend::Nvme => IoLimits::unlimited(),
-            StorageBackend::S350ms => IoLimits::new(128 * MIB_USIZE, 128),
+            StorageBackend::S3 => IoLimits::new(128 * MIB_USIZE, 128),
         };
         let mut builder = ScanRuntimeBuilder::new()
             .with_memory_budget_bytes(runtime_budget_bytes)
@@ -993,22 +966,7 @@ async fn build_mode_engine(
 
     let ctx = SessionContext::new_with_state(state_builder.build());
 
-    let mut s3_prime_target: Option<(ObjPath, u64)> = None;
-    for t in tables {
-        let (dir_or_file, ext) = if mode.is_parquet() {
-            (&t.parquet_path, "parquet")
-        } else {
-            (&t.vortex_path, "vortex")
-        };
-        for (fpath, flen) in collect_data_files(dir_or_file, ext)? {
-            let obj_p = rel_object_path(&fpath, abs_cache_dir)?;
-            if s3_prime_target.as_ref().is_none_or(|(_, cur)| flen > *cur) {
-                s3_prime_target = Some((obj_p, flen));
-            }
-        }
-    }
-
-    let throttled_s3 = if backend == StorageBackend::S350ms {
+    let throttled_s3 = if backend == StorageBackend::S3 {
         let prefix_fs: Arc<dyn ObjectStore> =
             Arc::new(LocalFileSystem::new_with_prefix(abs_cache_dir)?);
         let bench_s3 = Arc::new(BenchS3Store::new_unthrottled_for_setup(prefix_fs));
@@ -1072,7 +1030,7 @@ async fn build_mode_engine(
                             .collect::<Result<_, _>>()?;
                         ScandalTableProvider::try_from_local_paths(format, abs_files, tcfg).await?
                     }
-                    StorageBackend::S350ms => {
+                    StorageBackend::S3 => {
                         let entries: Vec<ScandalObjectEntry> = shards
                             .into_iter()
                             .map(|(p, len)| {
@@ -1082,9 +1040,7 @@ async fn build_mode_engine(
                                 ))
                             })
                             .collect::<BenchResult<_>>()?;
-                        let s3 = throttled_s3
-                            .as_ref()
-                            .ok_or("missing BenchS3Store for S350ms")?;
+                        let s3 = throttled_s3.as_ref().ok_or("missing BenchS3Store for S3")?;
                         let store: Arc<dyn ObjectStore> = Arc::clone(s3) as Arc<dyn ObjectStore>;
                         ScandalTableProvider::try_from_object_store(format, store, entries, tcfg)
                             .await?
@@ -1102,7 +1058,6 @@ async fn build_mode_engine(
         runtime,
         accountant,
         throttled_s3,
-        s3_prime_target,
     })
 }
 
@@ -1194,10 +1149,8 @@ async fn execute_concurrent_wave(
         {
             let _ = rt.clear_caches();
         }
-        if let (Some(s3), Some((prime_path, prime_len))) =
-            (eng.throttled_s3.as_ref(), eng.s3_prime_target.as_ref())
-        {
-            s3.reset_steady_state(prime_path, *prime_len).await?;
+        if let Some(s3) = &eng.throttled_s3 {
+            s3.reset_steady_state();
         }
         let cache_before = eng.runtime.as_ref().and_then(|rt| rt.block_cache_stats());
 
@@ -1395,7 +1348,7 @@ fn print_backend_summary(backend: StorageBackend, results: &[ConcurrentWaveStats
             df_pq.median_ms / pq_rt.median_ms,
             pq_iso.median_ms / pq_rt.median_ms,
         );
-        if backend == StorageBackend::S350ms {
+        if backend == StorageBackend::S3 {
             println!(
                 "             S3 I/O: df-parquet = {} GETs ({:.1} MiB, max_if={}) -> isolated = {} GETs ({:.1} MiB, max_if={}) -> rt-shared = {} GETs ({:.1} MiB, max_if={}, {:.2}x fewer GETs vs df-pq)",
                 df_pq.s3_gets,
@@ -1436,7 +1389,7 @@ fn print_backend_summary(backend: StorageBackend, results: &[ConcurrentWaveStats
             vx_df.median_ms / vx_rt.median_ms,
             df_pq.median_ms / vx_rt.median_ms,
         );
-        if backend == StorageBackend::S350ms {
+        if backend == StorageBackend::S3 {
             println!(
                 "             S3 I/O: vortex-df  = {} GETs ({:.1} MiB, max_if={}) -> isolated = {} GETs ({:.1} MiB, max_if={}) -> rt-shared = {} GETs ({:.1} MiB, max_if={}, {:.2}x fewer GETs vs df-pq)",
                 vx_df.s3_gets,
@@ -1510,7 +1463,7 @@ fn table_url_string(
             }
             Ok(s)
         }
-        StorageBackend::S350ms => {
+        StorageBackend::S3 => {
             let obj_path = rel_object_path(&abs_file, abs_cache_dir)?;
             if is_dir {
                 Ok(format!("s3://bench/{}/", obj_path.as_ref()))

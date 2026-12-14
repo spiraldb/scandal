@@ -133,7 +133,7 @@ impl VortexReadAtDriver {
     /// - [`vortex_io::CoalesceConfig::file`] (`FileReadAt`) -> [`ObjectLatencyProfile::nvme`].
     ///   Its 1 MiB distance must not be read as object storage.
     /// - Anything else -> [`ObjectLatencyProfile::infer_from_coalesce`], so the
-    ///   [`vortex_io::CoalesceConfig::object_storage`] preset stays a `50 ms` object store and a
+    ///   [`vortex_io::CoalesceConfig::object_storage`] preset stays a `30 ms` object store and a
     ///   reader without a coalesce config is treated as in-memory.
     #[must_use]
     pub fn latency_profile_for(reader: &dyn VortexReadAt) -> ObjectLatencyProfile {

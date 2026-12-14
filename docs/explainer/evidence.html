@@ -76,7 +76,7 @@
     <div class="fig-controls" role="group" aria-label="Transfer model">
       <div class="seg" role="radiogroup" aria-label="First-byte delay">
         <button type="button" role="radio" aria-checked="true" data-value="0">No delay</button>
-        <button type="button" role="radio" aria-checked="false" data-value="50">50 ms delay</button>
+        <button type="button" role="radio" aria-checked="false" data-value="30">30 ms delay</button>
       </div>
       <label class="range">Pages needed <code>1</code><input type="range" min="1" max="8" value="1" aria-label="Consecutive pages needed"></label>
     </div>
@@ -85,10 +85,10 @@
     <figcaption><span class="fig-num">Figure 22.2</span>At 100 MiB/s, omitting seven 64 KiB pages saves 4.375 ms of transfer time. A fixed first-byte delay applies to both requests.</figcaption>
   </figure>
   <section class="prose">
-    <p>One page takes 0.625 ms to transfer. Eight take 5 ms. Adding a 50 ms wait changes the ratio from 8 to about 1.09, even though the smaller read still saves 448 KiB. If finding the selection adds another 50 ms request that cannot overlap anything else, the full read finishes first.</p>
+    <p>One page takes 0.625 ms to transfer. Eight take 5 ms. Adding a 30 ms wait changes the ratio from 8 to about 1.14, even though the smaller read still saves 448 KiB. If finding the selection adds another 30 ms request that cannot overlap anything else, the full read finishes first.</p>
 
     <h2 id="tpch">Results across queries</h2>
-    <p>Total elapsed time and the <a class="term" data-term="geomean" href="glossary.html#g-geomean">geometric mean</a> of speedups answer different questions. In this example one query drops from 100 to 50 ms and a second rises from 10 to 20 ms. Running the pair in sequence takes 70 ms instead of 110. The geometric mean of the two ratios is √(2 × 0.5) = 1. The longer query accounts for most of the time saved.</p>
+    <p>Total elapsed time and the <a class="term" data-term="geomean" href="glossary.html#g-geomean">geometric mean</a> of speedups answer different questions. In this example one query drops from 60 to 30 ms and a second rises from 5 to 10 ms. Running the pair in sequence takes 40 ms instead of 65. The geometric mean of the two ratios is √(2 × 0.5) = 1. The longer query accounts for most of the time saved.</p>
 
     <h3 id="clickbench">Metadata costs</h3>
     <p>A scan can answer <code>COUNT(*)</code> from exact visible row counts. Zero data reads is consistent with a cold start that opens every footer. The trace distinguishes metadata requests from data requests and records actual transferred bytes separately from object size. A simulator that charges the full file size for a metadata lookup can make the cost of discovery dominate the comparison.</p>
@@ -97,20 +97,10 @@
     <p>Replaying the same request and completion sequence with equal grants helps isolate the cost of driving the scan under two hosts. Comparing complete SQL queries answers a broader question because expression translation, output conversion and the operators that remain in each engine can all change elapsed time.</p>
     <p>A drop in <a href="parallel.html#scale">scaling efficiency</a> has several possible causes. One busy worker at the end of a trace points to skew or a serial merge. Four workers waiting for the same read point to a shared dependency.</p>
 
-    <h3 id="measured-overlap">One hundred reads, one at a time</h3>
-    <p>We ran <code>SELECT SUM(adv_engine_id), COUNT(*), AVG(region_id) FROM hits</code> on ten million synthetic rows. We kept the Parquet file, DataFusion session settings and Scandal reader fixed. With Scandal’s optimizer rules disabled, DataFusion computed the partial aggregates. Enabling the rules moved that work into the scan.</p>
-    <div class="tbl-scroll"><table class="tbl stack">
-      <thead><tr><th>Partial aggregates</th><th>GETs</th><th>Bytes requested</th><th>Peak requests in flight</th><th>Elapsed</th></tr></thead>
-      <tbody>
-        <tr><td data-th="Partial aggregates">DataFusion, original run</td><td data-th="GETs">100</td><td data-th="Bytes requested">3,286,191</td><td data-th="Peak requests in flight">92</td><td data-th="Elapsed">112 ms</td></tr>
-        <tr><td data-th="Partial aggregates">Scandal, original run</td><td data-th="GETs">100</td><td data-th="Bytes requested">3,286,191</td><td data-th="Peak requests in flight">1</td><td data-th="Elapsed">5,349 ms</td></tr>
-        <tr><td data-th="Partial aggregates">DataFusion, rerun</td><td data-th="GETs">100</td><td data-th="Bytes requested">3,286,191</td><td data-th="Peak requests in flight">88</td><td data-th="Elapsed">116 ms</td></tr>
-        <tr><td data-th="Partial aggregates">Scandal, rerun</td><td data-th="GETs">100</td><td data-th="Bytes requested">3,286,191</td><td data-th="Peak requests in flight">90</td><td data-th="Elapsed">118 ms</td></tr>
-      </tbody>
-    </table></div>
-    <p>These are the median-time runs of three warm executions with eight workers and a simulated 50 ms delay per GET. In the original run, Scandal preserved the order of addition by admitting one region at a time. A hundred consecutive waits account for five seconds.</p>
-    <p>The rerun used the row count and column bounds to prove that the additions could happen in any order. Ten million Int32 values fit in an Int64 sum. The region IDs range from 0 to 249, so even their largest possible sum here is exactly representable in Float64. The scan overlapped 100 GETs for the same total bytes and finished in 118 ms. The experiment leaves open how much overlap we can recover when the accumulator really does need its inputs in order.</p>
-    <p>On local files, raising DuckDB’s thread setting from one to 18 originally increased Scandal’s Vortex time for the aggregate from 8.84 to 19.22 ms. In the rerun it fell from 9.65 to 2.01 ms. Upstream Vortex v1 still finished sooner at both settings, in 2.57 and 1.51 ms. These are five-run warm medians on an Apple M5 Max. The <a href="https://github.com/spiraldb/scandal/blob/develop/docs/V1.md">measurements and reproduction steps</a> separate local files, simulated storage and public S3 accessed from outside the region. Same-region cloud performance and scaling on servers with many more cores remain open questions.</p>
+    <h3 id="measured-overlap">When an aggregate limits parallelism</h3>
+    <p>We ran <code>SELECT SUM(adv_engine_id), COUNT(*), AVG(region_id) FROM hits</code> on ten million synthetic rows. In the original run, Scandal preserved the order of addition by admitting one region at a time.</p>
+    <p>The rerun used the row count and column bounds to prove that the additions could happen in any order. Ten million Int32 values fit in an Int64 sum. The region IDs range from 0 to 249, so even their largest possible sum here is exactly representable in Float64.</p>
+    <p>On local files, raising DuckDB’s thread setting from one to 18 originally increased Scandal’s Vortex time for the aggregate from 8.84 to 19.22 ms. In the rerun it fell from 9.65 to 2.01 ms. Upstream Vortex v1 still finished sooner at both settings, in 2.57 and 1.51 ms. These are five-run warm medians on an Apple M5 Max. The <a href="https://github.com/spiraldb/scandal/blob/develop/docs/V1.md">measurements and reproduction steps</a> separate local files and public S3 accessed from outside the region. Same-region cloud performance and scaling on servers with many more cores remain open questions.</p>
 
     <h2 id="rules">The cost of an optimization</h2>
     <p>A comparison between a Bloom lookup and a direct scan holds the snapshot, predicate, cache state, memory grant and storage conditions fixed. The fraction of negative lookups tells us how often the index avoids data reads. A possible hit still requires a data read. Its timing shows how much delay the lookup adds when it fails to exclude the block. Repeating the comparison with a busy queue and an empty one separates the work saved from the latency hidden.</p>

@@ -7,7 +7,7 @@
 # Usage:
 #   ./scripts/toxiproxy.sh check                  # Run full Rung-1 + Rung-2 S8 fault & latency bench/assertions
 #   ./scripts/toxiproxy.sh serve [args...]        # Start standalone Rung-2 HTTP Range + Fault Proxy daemon
-#                                                 # e.g. ./scripts/toxiproxy.sh serve --dir target/bench-data --bind 127.0.0.1:18080 --ttfb-ms 40 --jitter-ms 10 --reset-every 5
+#                                                 # e.g. ./scripts/toxiproxy.sh serve --dir target/bench-data --bind 127.0.0.1:18080 --ttfb-ms 30 --jitter-ms 10 --reset-every 5
 
 set -euo pipefail
 

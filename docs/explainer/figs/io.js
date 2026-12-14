@@ -84,7 +84,7 @@
 
   // ======================================================================= F15.1
   // Byte offsets of the four Q6 column chunks in the benchmark's Parquet lineitem file with
-  // 1,000,000-row row groups (the S3 headline file), read with DuckDB's parquet_metadata
+  // 1,000,000-row row groups, read with DuckDB's parquet_metadata
   // (dictionary page offset, total compressed size). Q6 keeps row groups 1 and 2 (0-based) of 7.
   // Within a row group, quantity, price and discount are contiguous; ship date follows a ~166 KiB gap.
   var CHUNKS = [

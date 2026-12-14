@@ -114,7 +114,7 @@ impl ObjectSpec {
         )
     }
 
-    /// Preset for an object on high-TTFB cloud object storage (`S3`/`GCS`, `50 ms` RTT, `100 MiB/s` bandwidth).
+    /// Preset for an object on high-TTFB cloud object storage (`S3`/`GCS`, `30 ms` RTT, `100 MiB/s` bandwidth).
     #[must_use]
     pub fn object_storage(location: impl Into<Arc<str>>, object_len_bytes: Option<u64>) -> Self {
         Self::new(
@@ -158,7 +158,7 @@ impl ObjectSpec {
 
     /// Resolves the sans-IO [`ObjectLatencyProfile`] for this object: returns the explicit
     /// [`Self::with_latency_profile`] override if configured, otherwise infers a conservative
-    /// profile from [`Self::coalesce`] (`object_store` -> `50 ms` / `100 MiB/s`, `nvme` ->
+    /// profile from [`Self::coalesce`] (`object_store` -> `30 ms` / `100 MiB/s`, `nvme` ->
     /// `50 µs` / `3 GiB/s`, `in_memory` / `None` -> `0 ns`).
     #[must_use]
     pub fn latency_profile(&self) -> ObjectLatencyProfile {

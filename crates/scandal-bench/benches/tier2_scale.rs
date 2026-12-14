@@ -1,12 +1,12 @@
 //! Tier-2 Extreme-Scale Standalone Validation (`DESIGN.md` §7.3 & `S2`/`S4`):
 //! 1. `wide_10k` (`10,000` columns × `10,000` rows, projecting $K=5$, `S2` ultra-wide gate):
-//!    `scandal-parquet` vs `parquet-rs` and `scandal-vortex` vs `vortex-v1`/`vortex-v2` (NVMe & `s3_50ms`),
+//!    `scandal-parquet` vs `parquet-rs` and `scandal-vortex` vs `vortex-v1`/`vortex-v2` (NVMe & `s3_30ms`),
 //!    plus $O(K)$ open+scan scaling comparison against `wide_1k` (`1,000` cols -> `10,000` cols).
 //! 2. `lineitem_sf1` (`6,000,000` rows, ~1 GB uncompressed, Zstd-3 Parquet & Vortex):
-//!    Full projection (`1 / 4 / 8 / 16T` NVMe + `s3_50ms`), selective `lineitem_sf1_flt`,
+//!    Full projection (`1 / 4 / 8 / 16T` NVMe + `s3_30ms`), selective `lineitem_sf1_flt`,
 //!    and 0-I/O `lineitem_sf1_agg` (`0` leaf reads asserted!).
 //! 3. `polarsignals_nested` (`25,000` rows, `List<Struct<id: i32, samples: List<i64>>>`, `S4` doubly-nested):
-//!    `scandal-parquet` (100% zero-Arrow `dremel.rs`) vs `parquet-rs` (`1 / 4 / 8 / 16T` NVMe + `s3_50ms`).
+//!    `scandal-parquet` (100% zero-Arrow `dremel.rs`) vs `parquet-rs` (`1 / 4 / 8 / 16T` NVMe + `s3_30ms`).
 //!
 //! Supports `--only wide_10k`, `--only lineitem_sf1`, `--only polarsignals`, `--iters N` for fast bail-early checks.
 
@@ -66,8 +66,6 @@ use vortex_file::{OpenOptionsSessionExt, VortexFile};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
-const S3_TTFB: Duration = Duration::from_millis(50);
-const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 const SCALE_THREADS: [usize; 4] = [1, 4, 8, 16];
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -221,7 +219,7 @@ fn run_wide_10k_suite(
 
     print_table_header();
 
-    // Baseline `wide_1k` vs `wide_10k` on Parquet (`parquet-rs` vs `scandal-pq`, NVMe & S3 50ms)
+    // Baseline `wide_1k` vs `wide_10k` on Parquet (`parquet-rs` vs `scandal-pq`, NVMe & S3 30ms)
     let _ = rt.block_on(bench_parquet_rs(
         "wide_1k",
         "nvme",
@@ -274,14 +272,10 @@ fn run_wide_10k_suite(
         iters,
     ))?;
 
-    let th_pq_rs = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_pq_rs = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let _ = rt.block_on(bench_parquet_rs(
         "wide_10k",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_pq_rs) as Arc<dyn ObjectStore>,
         Some(&th_pq_rs),
         &pq_10k_obj,
@@ -290,15 +284,11 @@ fn run_wide_10k_suite(
         iters,
     ))?;
 
-    let th_spq = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_spq = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let _ = rt.block_on(bench_scandal_parquet(
         pq_session,
         "wide_10k",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_spq) as Arc<dyn ObjectStore>,
         Some(&th_spq),
         &pq_10k_obj,
@@ -359,16 +349,12 @@ fn run_wide_10k_suite(
                     Err(e) => println!("wide_10k        | {eng_label:<15} | nvme     | ERROR: {e}"),
                 }
 
-                let th_vx = Arc::new(ThrottledObjectStore::new(
-                    Arc::clone(local),
-                    S3_TTFB,
-                    S3_BW_BYTES_PER_SEC,
-                ));
+                let th_vx = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
                 match rt.block_on(bench_native_vortex(
                     vx_session,
                     use_v2,
                     "wide_10k",
-                    "s3_50ms",
+                    "s3_30ms",
                     Arc::clone(&th_vx) as Arc<dyn ObjectStore>,
                     Some(&th_vx),
                     &vx_10k_obj,
@@ -378,7 +364,7 @@ fn run_wide_10k_suite(
                     iters,
                 )) {
                     Ok(()) => {}
-                    Err(e) => println!("wide_10k        | {eng_label:<15} | s3_50ms  | ERROR: {e}"),
+                    Err(e) => println!("wide_10k        | {eng_label:<15} | s3_30ms  | ERROR: {e}"),
                 }
             }
 
@@ -402,15 +388,11 @@ fn run_wide_10k_suite(
                 Err(e) => println!("wide_10k        | scandal-vortex  | nvme     | ERROR: {e}"),
             }
 
-            let th_svx = Arc::new(ThrottledObjectStore::new(
-                Arc::clone(local),
-                S3_TTFB,
-                S3_BW_BYTES_PER_SEC,
-            ));
+            let th_svx = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
             match rt.block_on(bench_scandal_vortex(
                 vx_session,
                 "wide_10k",
-                "s3_50ms",
+                "s3_30ms",
                 Arc::clone(&th_svx) as Arc<dyn ObjectStore>,
                 Some(&th_svx),
                 &vx_10k_obj,
@@ -424,7 +406,7 @@ fn run_wide_10k_suite(
                 10_000,
             )) {
                 Ok(()) => {}
-                Err(e) => println!("wide_10k        | scandal-vortex  | s3_50ms  | ERROR: {e}"),
+                Err(e) => println!("wide_10k        | scandal-vortex  | s3_30ms  | ERROR: {e}"),
             }
         }
         Err(e) => {
@@ -484,14 +466,10 @@ fn run_polarsignals_suite(
     ))?;
     assert_eq!(got_nvme, expected_rows, "polarsignals NVMe row mismatch");
 
-    let th_rs = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_rs = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let _ = rt.block_on(bench_parquet_rs(
         "polarsignals",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_rs) as Arc<dyn ObjectStore>,
         Some(&th_rs),
         &pq_obj,
@@ -500,15 +478,11 @@ fn run_polarsignals_suite(
         iters,
     ))?;
 
-    let th_spq = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_spq = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let got_s3 = rt.block_on(bench_scandal_parquet(
         pq_session,
         "polarsignals",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_spq) as Arc<dyn ObjectStore>,
         Some(&th_spq),
         &pq_obj,
@@ -613,14 +587,10 @@ fn run_lineitem_sf1_suite(
     ))?;
     assert_eq!(got_spq, 6_000_000);
 
-    let th_pq_proj = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_pq_proj = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let _ = rt.block_on(bench_parquet_rs(
         "sf1_proj",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_pq_proj) as Arc<dyn ObjectStore>,
         Some(&th_pq_proj),
         &pq_obj,
@@ -629,15 +599,11 @@ fn run_lineitem_sf1_suite(
         iters,
     ))?;
 
-    let th_spq_proj = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_spq_proj = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let _ = rt.block_on(bench_scandal_parquet(
         pq_session,
         "sf1_proj",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_spq_proj) as Arc<dyn ObjectStore>,
         Some(&th_spq_proj),
         &pq_obj,
@@ -664,16 +630,12 @@ fn run_lineitem_sf1_suite(
             6_000_000,
             iters,
         ))?;
-        let th_vx = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let th_vx = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
         rt.block_on(bench_native_vortex(
             vx_session,
             use_v2,
             "sf1_proj",
-            "s3_50ms",
+            "s3_30ms",
             Arc::clone(&th_vx) as Arc<dyn ObjectStore>,
             Some(&th_vx),
             &vx_obj,
@@ -701,15 +663,11 @@ fn run_lineitem_sf1_suite(
         6_000_000,
     ))?;
 
-    let th_svx_proj = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_svx_proj = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     rt.block_on(bench_scandal_vortex(
         vx_session,
         "sf1_proj",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_svx_proj) as Arc<dyn ObjectStore>,
         Some(&th_svx_proj),
         &vx_obj,
@@ -751,14 +709,10 @@ fn run_lineitem_sf1_suite(
     ))?;
     assert_eq!(got_spq_flt, flt_rows);
 
-    let th_pq_flt = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_pq_flt = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let _ = rt.block_on(bench_parquet_rs(
         "sf1_flt",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_pq_flt) as Arc<dyn ObjectStore>,
         Some(&th_pq_flt),
         &pq_obj,
@@ -766,15 +720,11 @@ fn run_lineitem_sf1_suite(
         QueryMode::LineitemFilter,
         iters,
     ))?;
-    let th_spq_flt = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_spq_flt = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let _ = rt.block_on(bench_scandal_parquet(
         pq_session,
         "sf1_flt",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_spq_flt) as Arc<dyn ObjectStore>,
         Some(&th_spq_flt),
         &pq_obj,
@@ -801,16 +751,12 @@ fn run_lineitem_sf1_suite(
             flt_rows,
             iters,
         ))?;
-        let th_vx_flt = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let th_vx_flt = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
         rt.block_on(bench_native_vortex(
             vx_session,
             use_v2,
             "sf1_flt",
-            "s3_50ms",
+            "s3_30ms",
             Arc::clone(&th_vx_flt) as Arc<dyn ObjectStore>,
             Some(&th_vx_flt),
             &vx_obj,
@@ -837,15 +783,11 @@ fn run_lineitem_sf1_suite(
         iters,
         flt_rows,
     ))?;
-    let th_svx_flt = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_svx_flt = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     rt.block_on(bench_scandal_vortex(
         vx_session,
         "sf1_flt",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_svx_flt) as Arc<dyn ObjectStore>,
         Some(&th_svx_flt),
         &vx_obj,
@@ -888,14 +830,10 @@ fn run_lineitem_sf1_suite(
         16,
         iters,
     ))?;
-    let th_pq_agg = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_pq_agg = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let _ = rt.block_on(bench_parquet_rs(
         "sf1_agg",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_pq_agg) as Arc<dyn ObjectStore>,
         Some(&th_pq_agg),
         &pq_obj,
@@ -903,15 +841,11 @@ fn run_lineitem_sf1_suite(
         agg_mode,
         iters,
     ))?;
-    let th_spq_agg = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_spq_agg = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let _ = rt.block_on(bench_scandal_parquet(
         pq_session,
         "sf1_agg",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_spq_agg) as Arc<dyn ObjectStore>,
         Some(&th_spq_agg),
         &pq_obj,
@@ -938,16 +872,12 @@ fn run_lineitem_sf1_suite(
             6_000_000,
             iters,
         ))?;
-        let th_vx_agg = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let th_vx_agg = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
         rt.block_on(bench_native_vortex(
             vx_session,
             use_v2,
             "sf1_agg",
-            "s3_50ms",
+            "s3_30ms",
             Arc::clone(&th_vx_agg) as Arc<dyn ObjectStore>,
             Some(&th_vx_agg),
             &vx_obj,
@@ -974,15 +904,11 @@ fn run_lineitem_sf1_suite(
         iters,
         6_000_000,
     ))?;
-    let th_svx_agg = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_svx_agg = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     rt.block_on(bench_scandal_vortex(
         vx_session,
         "sf1_agg",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_svx_agg) as Arc<dyn ObjectStore>,
         Some(&th_svx_agg),
         &vx_obj,
@@ -2913,14 +2839,10 @@ fn run_vector_1536_suite(
         assert_eq!(r_pq_nvme, expected_rows);
         assert_eq!(r_sc_nvme, expected_rows);
 
-        let th_pq = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let th_pq = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
         let r_pq_s3 = rt.block_on(bench_parquet_rs(
             label,
-            "s3_50ms",
+            "s3_30ms",
             Arc::clone(&th_pq) as Arc<dyn ObjectStore>,
             Some(&th_pq),
             &pq_obj,
@@ -2928,15 +2850,11 @@ fn run_vector_1536_suite(
             mode,
             iters,
         ))?;
-        let th_sc = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let th_sc = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
         let r_sc_s3 = rt.block_on(bench_scandal_parquet(
             pq_session,
             label,
-            "s3_50ms",
+            "s3_30ms",
             Arc::clone(&th_sc) as Arc<dyn ObjectStore>,
             Some(&th_sc),
             &pq_obj,
@@ -3156,14 +3074,10 @@ fn run_variant_shredded_suite(
     ))?;
     assert_eq!(r_flt_pq_nvme, r_flt_sc_nvme);
 
-    let th_flt_pq = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_flt_pq = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let r_flt_pq_s3 = rt.block_on(bench_parquet_rs(
         "var_shred_flt",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_flt_pq) as Arc<dyn ObjectStore>,
         Some(&th_flt_pq),
         &pq_obj,
@@ -3171,15 +3085,11 @@ fn run_variant_shredded_suite(
         flt_mode,
         iters,
     ))?;
-    let th_flt_sc = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_flt_sc = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let r_flt_sc_s3 = rt.block_on(bench_scandal_parquet(
         pq_session,
         "var_shred_flt",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_flt_sc) as Arc<dyn ObjectStore>,
         Some(&th_flt_sc),
         &pq_obj,
@@ -3223,14 +3133,10 @@ fn run_variant_shredded_suite(
     assert_eq!(r_proj_pq_nvme, 200_000);
     assert_eq!(r_proj_sc_nvme, 200_000);
 
-    let th_proj_pq = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_proj_pq = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let _ = rt.block_on(bench_parquet_rs(
         "var_shred_proj",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_proj_pq) as Arc<dyn ObjectStore>,
         Some(&th_proj_pq),
         &pq_obj,
@@ -3238,15 +3144,11 @@ fn run_variant_shredded_suite(
         QueryMode::Project,
         iters,
     ))?;
-    let th_proj_sc = Arc::new(ThrottledObjectStore::new(
-        Arc::clone(local),
-        S3_TTFB,
-        S3_BW_BYTES_PER_SEC,
-    ));
+    let th_proj_sc = Arc::new(ThrottledObjectStore::s3(Arc::clone(local)));
     let _ = rt.block_on(bench_scandal_parquet(
         pq_session,
         "var_shred_proj",
-        "s3_50ms",
+        "s3_30ms",
         Arc::clone(&th_proj_sc) as Arc<dyn ObjectStore>,
         Some(&th_proj_sc),
         &pq_obj,

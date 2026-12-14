@@ -76,10 +76,8 @@ use vortex_datafusion::{VortexFormat, VortexFormatFactory, VortexTableOptions};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
-const S3_TTFB: Duration = Duration::from_millis(30);
-const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
-/// 1 physical BDP at `30 ms × 100 MiB/s = 3 MiB`.
-const S3_BDP_BYTES: u64 = 3 * 1024 * 1024;
+const S3_TTFB: Duration =
+    Duration::from_nanos(scandal::kernel::ObjectLatencyProfile::DEFAULT_OBJECT_STORE_RTT_NS);
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -509,9 +507,7 @@ impl BenchS3Store {
         // No priming reads. Use exactly one bandwidth-delay product of
         // burst credit and a separate bandwidth budget for each sample.
         let store =
-            ThrottledObjectStore::new(Arc::clone(&self.backing), S3_TTFB, S3_BW_BYTES_PER_SEC)
-                .with_burst_bytes(S3_BDP_BYTES)
-                .with_head_latency(head_latency);
+            ThrottledObjectStore::s3(Arc::clone(&self.backing)).with_head_latency(head_latency);
         *self.active.write() = Arc::new(store);
     }
 }

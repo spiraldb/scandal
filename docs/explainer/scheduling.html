@@ -51,11 +51,11 @@ B directly        B     0–15   A 15–30              30 ms</code></pre>
 
     <h2 id="slots">Queue capacity</h2>
     <p>The queue model below assigns one MiB of input capacity to each request, including metadata. That simplifying assumption lets us express both the memory grant and the CPU’s demand for input in units of requests. Scratch and output have separate reservations. The limits on discovery and speculation are illustrative policy choices.</p>
-    <p>At the initial settings, the link transfers 100 MiB/s × 0.05 s = 5 MiB during one first-byte delay. The model uses this estimate for five discovery requests. It also reserves one slot for mandatory work and admits 24 inputs for filtering. At 10% survival it rounds 2.4 expected survivors up to three speculative reads. That leaves 64 − 1 − 5 − 24 − 3 = 31 slots idle.</p>
+    <p>At the initial settings, the link transfers 100 MiB/s × 0.03 s = 3 MiB during one first-byte delay. The model uses this estimate for three discovery requests. It also reserves one slot for mandatory work and admits 24 inputs for filtering. At 10% survival it rounds 2.4 expected survivors up to three speculative reads. That leaves 64 − 1 − 3 − 24 − 3 = 33 slots idle.</p>
   </section>
   <figure class="fig" id="fig-admit" data-fig="14.1" data-illustrative data-h="220" data-h-sm="220">
     <div class="fig-controls" role="group" aria-label="Scheduling inputs">
-      <label class="range">Latency <code>50 ms</code><input type="range" aria-label="First-byte latency in milliseconds" min="0" max="100" step="5" value="50"></label>
+      <label class="range">Latency <code>30 ms</code><input type="range" aria-label="First-byte latency in milliseconds" min="0" max="100" step="5" value="30"></label>
       <label class="range">Bandwidth <code>100 MiB/s</code><input type="range" aria-label="Bandwidth in MiB per second" min="50" max="1000" step="50" value="100"></label>
       <label class="range">Slots <code>64</code><input type="range" aria-label="Concurrent request slots" min="1" max="64" value="64"></label>
       <label class="range">CPU <code>24</code><input type="range" aria-label="Ready input target in requests" min="1" max="64" value="24"></label>

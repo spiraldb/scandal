@@ -1,5 +1,5 @@
 //! Head-to-head benchmark: `scandal-parquet` vs `parquet-rs` across NVMe (`1..16` threads)
-//! and `ThrottledObjectStore` (`s3_50ms`: 50ms TTFB, 100 MB/s), including:
+//! and `ThrottledObjectStore` (`s3_30ms`: 30ms TTFB, 100 MiB/s), including:
 //! - Selective `l_shipdate + l_discount` float pruning (`FloatOrder::Ieee754` without `NanCount`),
 //! - ClickBench `LIKE '%vortex%'` (`Plan::Dict` + `memchr::memmem::Finder` + skipped string decode),
 //! - Tier-1.5 `clickbench_10m` (`10,000,000` rows) 1..16T NVMe scaling with `IoIntent::Hint(ReadHint::Prefetch)`.
@@ -50,8 +50,6 @@ use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
-const S3_TTFB: Duration = Duration::from_millis(50);
-const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 const NVME_THREADS: [usize; 5] = [1, 2, 4, 8, 16];
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -244,7 +242,7 @@ fn main() -> BenchResult {
         });
     }
 
-    println!("=== 1. Head-to-Head (`parquet-rs` vs `scandal-parquet`, NVMe 16T & S3 50ms) ===");
+    println!("=== 1. Head-to-Head (`parquet-rs` vs `scandal-parquet`, NVMe 16T & S3 30ms) ===");
     println!(
         "{:<15} | {:<15} | {:<8} | {:>9} | {:>12} | {:>5} | {:>10} | {:>6} | {:>6} | {:>6}",
         "query", "engine", "store", "wall_ms", "rows/s", "gets", "bytes", "max_if", "cpu%", "io_w%"
@@ -287,14 +285,10 @@ fn main() -> BenchResult {
             spec.label
         );
 
-        let throttled_pq = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(&local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let throttled_pq = Arc::new(ThrottledObjectStore::s3(Arc::clone(&local)));
         let pq_s3_rows = rt.block_on(bench_parquet_rs(
             &spec,
-            "s3_50ms",
+            "s3_30ms",
             Arc::clone(&throttled_pq) as Arc<dyn ObjectStore>,
             Some(&throttled_pq),
             &pq_obj_path,
@@ -304,15 +298,11 @@ fn main() -> BenchResult {
             "parquet-rs NVMe vs S3 row count mismatch"
         );
 
-        let throttled_sc = Arc::new(ThrottledObjectStore::new(
-            Arc::clone(&local),
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let throttled_sc = Arc::new(ThrottledObjectStore::s3(Arc::clone(&local)));
         let sc_s3_rows = rt.block_on(bench_scandal_parquet(
             &pq_session,
             &spec,
-            "s3_50ms",
+            "s3_30ms",
             Arc::clone(&throttled_sc) as Arc<dyn ObjectStore>,
             Some(&throttled_sc),
             &pq_obj_path,
