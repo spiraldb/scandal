@@ -96,7 +96,6 @@ impl VortexLayoutLowerer for FlatLowerer {
             array_ctx: flat.array_ctx().clone(),
             array_tree: flat.array_tree().cloned(),
             cache_segment: cx.retain_segments(),
-            in_list_elements: cx.in_list_elements(),
             defer_canonical: cx.shared_state().defer_canonical(),
             decoded_cache: Arc::clone(cx.shared_state().decoded_segments()),
             object_id: cx.object_id(),
@@ -123,7 +122,6 @@ pub struct VortexFlatLeaf {
     array_ctx: ReadContext,
     array_tree: Option<ByteBuffer>,
     cache_segment: bool,
-    in_list_elements: bool,
     defer_canonical: bool,
     decoded_cache: Arc<DecodedSegmentCache>,
     object_id: ObjectId,
@@ -156,29 +154,15 @@ impl VortexFlatLeaf {
         &self.segment_ids
     }
 
-    #[inline]
-    fn consumed_span(&self, rows: Option<&RowSet>) -> u64 {
-        if self.in_list_elements
-            && let Some(rs) = rows
-        {
-            rs.bounds()
-                .map_or(self.row_count, |b| b.end.saturating_sub(b.start))
-                .min(self.row_count)
-        } else {
-            self.row_count
-        }
-    }
-
-    #[inline]
+    // A split can arrive as a lowered window or as a selection in a
+    // shared leaf (ranked spans, list elements, or WindowedPlan). In each
+    // case a later consumer can still need the rest of the same segment.
     fn should_cache_segment(&self, rows: Option<&RowSet>) -> bool {
         self.cache_segment
-            || self.row_window.start > 0
-            || self.row_window.end < self.full_row_count
-            || (self.in_list_elements
-                && rows.is_some_and(|rs| {
-                    rs.bounds()
-                        .is_some_and(|b| b.start > 0 || b.end < self.row_count)
-                }))
+            || self.row_count < self.full_row_count
+            || rows
+                .and_then(RowSet::bounds)
+                .is_some_and(|bounds| bounds.start > 0 || bounds.end < self.row_count)
     }
 
     fn decode_raw_segment(
@@ -214,11 +198,20 @@ impl VortexFlatLeaf {
             .map_err(|e| vortex_err!("FlatLayout row count overflow: {e}"))?;
 
         let decode_fn = || -> VortexResult<ArrayRef> {
+            // An array can retain a view of its input. The decoded cache
+            // has an independent lifetime and cannot hold the scheduler's
+            // reservation after the last read consumer releases it.
+            let buf = if use_cache
+                && self.preloaded.is_none()
+                && let Some(host) = buf.as_host_opt()
+            {
+                BufferHandle::new_host(host.detach())
+            } else {
+                buf.clone()
+            };
             let parts = match &self.array_tree {
-                Some(tree) => {
-                    SerializedArray::from_flatbuffer_and_segment(tree.clone(), buf.clone())?
-                }
-                None => SerializedArray::try_from(buf.clone())?,
+                Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), buf)?,
+                None => SerializedArray::try_from(buf)?,
             };
             let mut raw = parts.decode(&self.dtype, full_rows, &self.array_ctx, &self.session)?;
             // For shared cached segments when eager canonicalization is requested (`!defer_canonical`),
@@ -248,10 +241,11 @@ impl VortexFlatLeaf {
         };
 
         if use_cache {
-            self.decoded_cache.get_or_try_insert_for_object_opts(
+            self.decoded_cache.decode_segment(
                 self.object_id,
                 *seg_id,
                 self.cache_segment,
+                buf.len(),
                 decode_fn,
             )
         } else {
@@ -294,9 +288,7 @@ impl LeafNode for VortexFlatLeaf {
         {
             return;
         }
-        let use_cache = self.should_cache_segment(Some(rows));
-        let consumed_span = self.consumed_span(Some(rows));
-        let retain_raw = self.cache_segment || (use_cache && consumed_span < self.full_row_count);
+        let retain_raw = self.should_cache_segment(Some(rows));
         for spec in &self.segment_specs {
             let target = ReadTarget::new(
                 self.object_id,

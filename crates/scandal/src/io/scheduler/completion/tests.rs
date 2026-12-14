@@ -248,3 +248,55 @@ fn sparse_retained_delivery_outlives_the_slab_without_pinning_it() {
         assert_eq!(retained.as_host().as_slice(), vec![5; size as usize]);
     }
 }
+
+#[test]
+fn shared_segments_without_a_host_budget_stay_bounded_and_leave_delivered_bytes_live() {
+    for budget in [None, Some(SegmentBudget::new(usize::MAX))] {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), budget));
+        let object = scheduler.register(ObjectSpec::nvme("long-scan", None));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let mut first = None;
+        // Use the same subshard on successive passes through the object.
+        let len = 1 << 20;
+        for wave in 0..10_u64 {
+            let target = ReadTarget::new(object, ByteRead::range(wave << 28, len));
+            let mut builder = ReadBatchBuilder::with_capacity(1);
+            builder.add_fetch_retained(target, true);
+            let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
+            let mut reads = Vec::new();
+            assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+            let bytes = BufferHandle::new_host(ByteBuffer::full(wave as u8, len as usize));
+            scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
+            assert!(batch.is_ready());
+            if wave == 0 {
+                first = Some(batch);
+            }
+            let retained = scheduler.resource_snapshot().reclaimable_host_bytes;
+            // One stripe of exact transfers plus the two most recent waves.
+            assert!(retained <= 6 * len as usize);
+        }
+        // A large segment still has a rotating slot even when exact
+        // retention cannot admit it. Its immediate sibling must hit.
+        let large = ReadTarget::new(object, ByteRead::range(10 << 28, 5 * len));
+        for wave in 0..2 {
+            let mut builder = ReadBatchBuilder::with_capacity(1);
+            builder.add_fetch_retained(large, true);
+            let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
+            let mut reads = Vec::new();
+            assert_eq!(scheduler.take_reads(1, &mut reads), usize::from(wave == 0));
+            if let Some(read) = reads.first() {
+                let bytes = BufferHandle::new_host(ByteBuffer::full(5, 5 * len as usize));
+                scheduler.complete(read.id, Ok(PhysicalReadResult::new(bytes, None)));
+            }
+            assert!(batch.is_ready());
+        }
+        drop(scope);
+        assert_eq!(scheduler.resource_snapshot().reclaimable_host_bytes, 0);
+        let ReadBatchStep::Ready(Ok(bytes)) = first.expect("first delivery").poll() else {
+            panic!("eviction lost an acknowledged read")
+        };
+        assert_eq!(bytes[0].len(), len as usize);
+        assert!(bytes[0].as_host().as_slice().iter().all(|&b| b == 0));
+    }
+}

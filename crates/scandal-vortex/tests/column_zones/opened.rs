@@ -4,13 +4,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
+use scandal::SegmentBudget;
 use scandal::format::ZoneRankingHint;
-use scandal::io::{ObjectIdentity, ObjectSpec};
-use scandal::operator::scan::ScanRequest;
-use scandal::plan::{FieldId, IoCx, Plan};
+use scandal::host::{HostIoDriver, MemoryObjectDriver};
+use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
+use scandal::plan::{Emit, FieldId, IoCx, Plan, root};
 use scandal::split::WindowedPlan;
 use scandal_vortex::{VortexFileNode, VortexLowerCx, VortexScanParams, builtin_lowerer_registry};
-use vortex_error::VortexResult;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_error::{VortexResult, vortex_err};
 use vortex_file::VortexFile;
 use vortex_session::VortexSession;
 
@@ -22,6 +26,8 @@ pub(super) async fn check_opened(
     bytes: &Bytes,
 ) -> VortexResult<()> {
     let footer = file.footer();
+    check_segment_budget(session, file, bytes, 1)?;
+    check_segment_budget(session, file, bytes, 2)?;
     // Disable gap coalescing so a range touching a rejected chunk signals a real read.
     let spec = ObjectSpec::new(
         ObjectIdentity::named("misaligned-opened"),
@@ -96,6 +102,34 @@ pub(super) async fn check_opened(
         assert_eq!(reads.counts(&reads.payload[rejected..=rejected]), (0, 0));
     }
 
+    // Independent split planning must not turn the same physical segment
+    // into a new read at every work boundary.
+    for case in [Case::Cross, Case::Independent] {
+        let run = ScanRun::new(session, footer, bytes, spec.clone())?;
+        let request = case.request(footer.dtype(), &run.limit)?;
+        let cx = VortexLowerCx::new(
+            builtin_lowerer_registry(),
+            file.segment_source(),
+            Arc::clone(footer.segment_map()),
+            session,
+            run.object,
+            Arc::new(AtomicU64::new(1)),
+        )
+        .with_partitioned_struct();
+        let parent = cx.lower(footer.layout())?;
+        let children = CLIP
+            .step_by(super::BLOCK)
+            .map(|start| {
+                WindowedPlan::slice(&parent, start..CLIP.end.min(start + super::BLOCK as u64))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let splits = Plan::try_from_partitions(footer.dtype().clone(), children)?;
+        let windows = window_rows(&splits)?;
+        assert_eq!(windows.len(), 19);
+        let reads = run.check(splits, request, Split::Windowed, case, CLIP, &windows)?;
+        assert_eq!(reads.counts(&reads.payload).1, 0, "refetched payload");
+        assert_eq!(reads.counts(&reads.metadata).1, 0, "refetched metadata");
+    }
     for case in [Case::Independent, Case::Cross, Case::Aggregate] {
         let run = ScanRun::new(session, footer, bytes, spec.clone())?;
         let request = case.request(footer.dtype(), &run.limit)?;
@@ -114,6 +148,91 @@ pub(super) async fn check_opened(
         let windows = window_rows(&split)?;
         assert_eq!(windows, [CLIP.end - CLIP.start]);
         run.check(split, request, Split::Windowed, case, CLIP, &windows)?;
+    }
+    Ok(())
+}
+
+// Keep decoded segments alive across scans. Each scan drops its output and
+// scope before the next physical read must fit in the same host budget.
+fn check_segment_budget(
+    session: &VortexSession,
+    file: &VortexFile,
+    bytes: &Bytes,
+    slots: usize,
+) -> VortexResult<()> {
+    let footer = file.footer();
+    let chunks = footer.layout().children()?[0].children()?[0].children()?;
+    let lengths = [0, 1].map(|i| {
+        let id = *chunks[i].segment_ids()[0];
+        footer.segment_map()[id as usize].length as usize
+    });
+    let capacity = slots * lengths[0].max(lengths[1]);
+    let budget = SegmentBudget::new(capacity);
+    let scheduler = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(budget.clone()),
+    ));
+    let object = scheduler.register(ObjectSpec::nvme("one-segment", Some(bytes.len() as u64)));
+    let driver = MemoryObjectDriver::new();
+    driver.insert(object, bytes.clone());
+    let cx = VortexLowerCx::new(
+        builtin_lowerer_registry(),
+        file.segment_source(),
+        Arc::clone(footer.segment_map()),
+        session,
+        object,
+        Arc::new(AtomicU64::new(1)),
+    );
+    let mut base = 0_i64;
+    for (i, chunk) in chunks.iter().take(2).enumerate() {
+        let leaf = cx.lower(chunk)?;
+        let plan = Plan::try_from_partitions(
+            chunk.dtype().clone(),
+            vec![
+                WindowedPlan::slice(&leaf, 17..129)?,
+                WindowedPlan::slice(&leaf, 129..257)?,
+            ],
+        )?;
+        let request = ScanRequest::new(None, Emit::Project(root().bind(chunk.dtype())?));
+        let scan = Scan::builder_with_scheduler(
+            plan,
+            request,
+            Arc::clone(&scheduler),
+            ScanOrder::RowOrdered,
+        )?
+        .with_session(session.clone())
+        .start();
+        let mut worker = scan.worker();
+        let mut ctx = session.create_execution_ctx();
+        let mut got = Vec::new();
+        for step in 0..128 {
+            match worker.step()? {
+                ScanWorkerProgress::Batch(arr) => got
+                    .extend_from_slice(arr.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>()),
+                ScanWorkerProgress::Done => break,
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            }
+            driver.drive_sync(&scheduler, 1);
+            assert!(budget.total_bytes() <= capacity);
+            if step == 127 {
+                return Err(vortex_err!("stalled reading primitive segment {i}"));
+            }
+        }
+        assert!(got.into_iter().eq(base + 17..base + 257));
+        base += chunk.row_count() as i64;
+        // The scheduler declines optional entries larger than half the
+        // budget. Only require reuse when the transfer qualifies.
+        if slots == 2 {
+            assert_eq!(
+                driver.total_gets(),
+                i + 1,
+                "each window refetched its segment"
+            );
+        }
+        assert_eq!(cx.shared_state().decoded_segments().transient_len(), i + 1);
+        drop(worker);
+        drop(scan);
+        assert_eq!(budget.total_bytes(), 0, "decoded cache pinned host I/O");
     }
     Ok(())
 }

@@ -292,10 +292,17 @@ impl IoScheduler {
                     stripe_demand.entries.insert(key, entry);
                     continue;
                 }
-                if let Some(cache) = &mut cache {
+                let exact = cache.as_mut().is_some_and(|cache| {
                     entry.commit_retention();
+                    if group.member_keys.len() == 1
+                        && key.0 == group.physical_read
+                        && cache.publish_exact(&mut entry, stripe_demand.retained, self)
+                    {
+                        return true;
+                    }
                     cache.observe(key.0, &entry);
-                }
+                    false
+                });
                 let subscribers = std::mem::take(&mut entry.subscribers);
                 if !subscribers.is_empty() {
                     entry.retainers.retain(|r| {
@@ -304,9 +311,10 @@ impl IoScheduler {
                             .any(|subscriber| r.consumed_by(subscriber.scope_id))
                     });
                 }
-                let held = cache
-                    .as_mut()
-                    .is_some_and(|cache| cache.publish_member(index, &mut entry, &mut ack));
+                let held = exact
+                    || cache
+                        .as_mut()
+                        .is_some_and(|cache| cache.publish_member(index, &mut entry, &mut ack));
                 if !subscribers.is_empty() {
                     fanout.push(key.0, &entry, subscribers);
                 }

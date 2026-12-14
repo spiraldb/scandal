@@ -257,6 +257,36 @@ pub(super) struct Retention {
 }
 
 impl Retention {
+    /// An exact shared transfer already has one key, one backing and one
+    /// grant. Give it to the entry instead of making it compete with gaps.
+    /// Without a finite host budget, admit up to one minimum stripe per
+    /// subshard here. Larger or later reads keep the two rotating slabs.
+    pub(super) fn publish_exact(
+        &mut self,
+        entry: &mut DemandEntry,
+        retained: usize,
+        scheduler: &IoScheduler,
+    ) -> bool {
+        let Some(slab) = &self.slab else { return false };
+        if self.gap.is_some()
+            || entry.shared_scopes.is_empty()
+            || (unmetered(scheduler)
+                && retained.saturating_add(slab.buffer.len()) > 4 * 1024 * 1024)
+        {
+            return false;
+        }
+        let Some(slab) = self.slab.take() else {
+            return false;
+        };
+        entry.state = DemandEntryState::Held {
+            alignment: slab.buffer.alignment(),
+            backing_bytes: slab.backing_bytes,
+            buffer: slab.buffer,
+            _permit: slab._permit,
+        };
+        true
+    }
+
     pub(super) fn observe(&mut self, read: ByteRead, entry: &DemandEntry) {
         let Some(slab) = &mut self.slab else {
             return;
@@ -338,7 +368,7 @@ impl Retention {
         };
         let slabs = &mut stripe_demand.gap_slabs;
         let mut released = 0usize;
-        if scheduler.budget.is_none() {
+        if unmetered(scheduler) {
             while slabs.len() >= 2 {
                 if let Some(old) = slabs.pop_front() {
                     released += old.buffer.len();
@@ -371,4 +401,10 @@ impl Retention {
         stripe_demand.retained += slab.buffer.len();
         slabs.push_back(slab);
     }
+}
+
+fn unmetered(scheduler: &IoScheduler) -> bool {
+    scheduler
+        .budget()
+        .is_none_or(|budget| budget.capacity_bytes() == usize::MAX)
 }

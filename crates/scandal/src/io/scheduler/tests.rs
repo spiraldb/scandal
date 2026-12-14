@@ -367,7 +367,7 @@ fn stronger_fetch_after_announcement_realigns_cached_ranges_and_suffixes() {
             let scope = sched.scope();
             let mut session = scope.session();
             let weak = ReadTarget::new(obj, ByteRead::range(8, 8));
-            // Shared host reads use gap slabs. Prefetch exercises Held directly.
+            // Scope retention and one-shot prefetch have different consumers.
             let batch = if retained {
                 let mut builder = ReadBatchBuilder::with_capacity(1);
                 builder.add_fetch_retained(weak, true);
@@ -424,7 +424,10 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     sched.complete(
         phys[0].id,
         Ok(PhysicalReadResult::new(
-            BufferHandle::new_host(ByteBuffer::full(0x7A, 65_536)),
+            BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                vec![0x7A; 65_536],
+                Alignment::of::<u64>(),
+            )),
             None,
         )),
     );
@@ -432,6 +435,27 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     assert_eq!(budget.resident_bytes(), 65_536);
 
     // Sibling workers sharing `scope` hit `DemandEntryState::Held` synchronously with 0 physical reads!
+    // Independent exact requests may separate two windows of the same
+    // segment. None of these is a gap in a coalesced transfer.
+    for wave in 1..=3 {
+        let other = ReadTarget::new(obj, ByteRead::range(4096 + wave * 65_536, 65_536));
+        let mut builder = ReadBatchBuilder::with_capacity(1);
+        builder.add_fetch_retained(other, true);
+        let batch = scope.submit_batch(&mut s1, builder, FetchPriority::Normal);
+        phys.clear();
+        assert_eq!(sched.take_reads(4, &mut phys), 1);
+        sched.complete(
+            phys[0].id,
+            Ok(PhysicalReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(0x32, 65_536)),
+                None,
+            )),
+        );
+        assert!(batch.is_ready());
+        assert_eq!(budget.resident_bytes(), (wave as usize + 1) * 65_536);
+    }
+
+    let target = target.with_alignment(Alignment::of::<u64>());
     let mut b2 = ReadBatchBuilder::with_capacity(1);
     b2.add_fetch_retained(target, true);
     let batch2 = scope.submit_batch(&mut s2, b2, FetchPriority::Normal);
