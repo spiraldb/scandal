@@ -12,7 +12,7 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use scandal::io::ByteRead;
 use scandal::io::PhysicalReadResult;
-use scandal::io::{ObjectId, ObjectIdentity};
+use scandal::io::{ObjectId, ObjectIdentity, ObjectRevision};
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::session::VortexSession;
@@ -177,6 +177,28 @@ impl DuckDbFileSystem {
         drop(evicted);
     }
 
+    /// Check a candidate hit on a fresh handle and reuse it on a miss.
+    /// Cold opens learn the tag from the handle that served Scandal's read.
+    pub(crate) fn footer_version(
+        &self,
+        id: ObjectId,
+        validate: Option<&str>,
+    ) -> VortexResult<Option<(ObjectRevision, u64)>> {
+        let file = match validate {
+            Some(path) => FsFile::open(self.client_context.0, path)?,
+            None => match self.take_idle_exclusive(id) {
+                Some(opened) => opened,
+                None => return Ok(None),
+            },
+        };
+        let version = file
+            .version()?
+            .map(|revision| file.size().map(|len| (revision, len)))
+            .transpose()?;
+        self.give_back_exclusive(id, file);
+        Ok(version)
+    }
+
     fn read_shared(
         &self,
         object_id: ObjectId,
@@ -308,6 +330,27 @@ impl FsFile {
     fn is_local_parallel_safe(&self) -> bool {
         // SAFETY: `self.0` is a live `VortexFsFile` opened by `duckdb_vx_fs_open`.
         unsafe { cpp::duckdb_vx_fs_is_local_parallel_safe(self.0) }
+    }
+
+    fn version(&self) -> VortexResult<Option<ObjectRevision>> {
+        let mut error = ptr::null_mut();
+        let mut tag = ptr::null();
+        let mut len = 0;
+        // SAFETY: the exclusive live handle owns the returned tag. Copy it
+        // into the revision before returning this handle to the idle pool.
+        unsafe {
+            let _state =
+                cpp::duckdb_vx_fs_version(self.0, &raw mut tag, &raw mut len, &raw mut error);
+            check_vx_error(error)?;
+            if len == 0 {
+                return Ok(None);
+            }
+            let bytes = std::slice::from_raw_parts(tag.cast::<u8>(), len);
+            Ok(ObjectRevision::validated(
+                std::str::from_utf8(bytes).ok(),
+                None,
+            ))
+        }
     }
 
     fn size(&self) -> VortexResult<u64> {

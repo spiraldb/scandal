@@ -24,6 +24,15 @@ the first file's metadata for the schema. Each execution scans one directory of 
 per-file plans. DuckDB workers open files as needed and share work across files. HTTP
 and S3 paths use DuckDB's filesystem and need `httpfs`.
 
+The remote Parquet and Vortex registrations opt into
+`TableScan::with_remote_footer_reuse`. The binding query can use the first
+file's parsed metadata directly. A later single-file bind validates the
+connection, path, arguments, strong version tag and size before reuse.
+The registration keeps one entry. An eviction or a later EXECUTE of a
+prepared statement falls back to lazy opening. Formats with independently
+mutable sidecars should leave reuse disabled. The [30 ms measurements](../../docs/performance/footer-opening.md)
+separate the host's open from the suffix read and payload traffic.
+
 To add a format in your own extension, depend on `scandal-duckdb-adapter` and
 register your reader or plan with `DatabaseRef::register_table_scan`. See the
 [consumer tests](consumer/tests/plugin.rs). For the bundled extension, the alias

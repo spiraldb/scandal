@@ -17,6 +17,7 @@ namespace {
 
 struct VortexFsFile {
     unique_ptr<FileHandle> handle;
+    string version;
 };
 
 // A Rust I/O task. It is freed, completing its read with an error if it never ran, when DuckDB
@@ -67,12 +68,43 @@ extern "C" duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_cont
             flags.SetRequestSizing(RequestSizing::BY_READER);
         }
         auto handle = fs.OpenFile(name, flags);
-        result = new VortexFsFile {std::move(handle)};
+        result = new VortexFsFile {std::move(handle), {}};
     });
     if (state != DuckDBSuccess) {
         return nullptr;
     }
     return reinterpret_cast<duckdb_vx_fs_file>(result);
+}
+
+extern "C" duckdb_state duckdb_vx_fs_version(duckdb_vx_fs_file file,
+                                               const char **tag,
+                                               size_t *len,
+                                               duckdb_vx_error *error_out) {
+    return TryWrap(error_out, [&] {
+        auto &opened = *reinterpret_cast<VortexFsFile *>(file);
+        try {
+            opened.version = opened.handle->file_system.GetVersionTag(*opened.handle);
+        } catch (const NotImplementedException &) {
+            opened.version.clear();
+        }
+        *tag = opened.version.data();
+        *len = opened.version.size();
+    });
+}
+
+extern "C" bool duckdb_vx_active_query(duckdb_client_context client_context, idx_t *connection, idx_t *query) {
+    try {
+        auto &context = *reinterpret_cast<ClientContext *>(client_context);
+        if (!context.HasActiveTransaction()) {
+            return false;
+        }
+        *connection = context.GetConnectionId();
+        *query = context.transaction.GetActiveQuery();
+        return *query != MAXIMUM_QUERY_ID;
+    } catch (...) {
+        // Unknown query identity always forces a fresh open.
+        return false;
+    }
 }
 
 extern "C" duckdb_state duckdb_vx_fs_read(duckdb_vx_fs_file file,
