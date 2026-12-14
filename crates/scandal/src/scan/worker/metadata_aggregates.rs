@@ -112,6 +112,8 @@ impl ScanWorker {
             return Ok(None);
         }
         let live_count = decision.live_zones.count() as u64;
+        let report = !subtree.subtree_context.reported_aggregate_zones;
+        subtree.subtree_context.reported_aggregate_zones = true;
         let requests = program.aggregates();
         let demand = &mut subtree.subtree_context.residual_aggregate_rows;
         let measures = MeasureRequests::select(requests, |slot| {
@@ -158,15 +160,19 @@ impl ScanWorker {
                 );
                 self.reduce_ready(&position, None, |state, _| state.merge_partials(&inputs))?;
                 let residual_rows = inputs.split(&decision.candidate_rows, demand);
-                self.record_zone_reduction(bounds, live_count, &residual_rows);
+                if report {
+                    self.record_zone_reduction(bounds, live_count, &residual_rows);
+                }
                 return Ok(Some(ZoneAggregateResult {
                     batch: None,
                     residual_rows,
                 }));
             }
         }
-        // A declined probe leaves every obligation with the child. Its
-        // field partitions may answer the same rows after filtering.
+        if report {
+            self.stats.zones_with_residual_rows += live_count;
+            self.flush_telemetry();
+        }
         Ok(None)
     }
 
@@ -326,7 +332,8 @@ impl ScanWorker {
             }
             // Count each live zone once across measures. Differently cut
             // fields have no common ordinal, but still reduce independently.
-            if let Some(bounds) = fields.common_bounds(requests.len())
+            if !morsel.subtree_context.reported_aggregate_zones
+                && let Some(bounds) = fields.common_bounds(requests.len())
                 && bounds.covers(physical_rows)
                 && (inputs.complete() || !self.planner.has_any_dynamic_conjunct())
             {

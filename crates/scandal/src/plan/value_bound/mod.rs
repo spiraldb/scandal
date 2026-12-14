@@ -124,7 +124,8 @@ impl MetadataRequest {
 
     /// After validating a physical field mapping, ask the same question
     /// against the decoded field as a standalone column.
-    pub(crate) fn on_field(&self) -> Option<Self> {
+    #[must_use]
+    pub fn on_field(&self) -> Option<Self> {
         let root = BoundExpression::new_root(self.input()?.dtype().clone());
         Some(match self {
             Self::Exact(req) => Self::Exact(AggRequest::expr(root, req.func.clone())),

@@ -1135,9 +1135,9 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
     let pred_boundary = bound::gt_eq(bound::col("k", schema_dt.clone()), bound::lit(6_i64));
     let program_boundary = Arc::new(ScanProgram::compile_aggregates(Some(pred_boundary), aggs));
     let scan_boundary = Scan::open_with_scheduler(
-        zoned_plan,
+        Arc::clone(&zoned_plan),
         ScanRequest::from(program_boundary),
-        scheduler,
+        Arc::clone(&scheduler),
         ScanOrder::Unordered,
     )?;
     let (boundary_out, boundary_reads) = drive_aggregate_scan(&scan_boundary, 2)?;
@@ -1169,6 +1169,24 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
             Scalar::from(2_u64), // 0 (in k=6,7) + 2 (in Z2)
         ]
     );
+
+    // Only one live zone and no complete answer. The resident decision
+    // still owes that zone even when no field offers further evidence.
+    let partial = bound::gt_eq(bound::col("k", schema_dt.clone()), bound::lit(10_i64));
+    let scan = Scan::open_with_scheduler(
+        zoned_plan,
+        ScanRequest::from(Arc::new(ScanProgram::compile_aggregates(
+            Some(partial),
+            vec![AggRequest::row_count()],
+        ))),
+        scheduler,
+        ScanOrder::Unordered,
+    )?;
+    let (counts, reads) = drive_aggregate_scan(&scan, 2)?;
+    assert_eq!(counts, vec![Scalar::from(2_u64)]);
+    assert!(!reads.is_empty());
+    assert_eq!(scan.telemetry().zones_with_residual_rows, 1);
+    assert_eq!(scan.telemetry().zones_answered_from_metadata, 0);
 
     // Part D: Checked `SUM(Int64)` overflow (`SumV2` and legacy `Sum`) MUST return `Err`, never silent `NULL`!
     let i64_dt = DType::Primitive(PType::I64, Nullability::NonNullable);

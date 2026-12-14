@@ -50,7 +50,7 @@ pub(super) async fn check_opened(
         nulls_first: false,
     });
     let plan = run.open_plan(&node, &request).await?;
-    assert!(matches!(plan.as_ref(), Plan::Struct { .. }));
+    assert_eq!(window_rows(&plan)?, vec![8_192; 5]);
     run.check(plan, request, Split::Warm, Case::Tighten, 0..40_000, &[])?;
 
     for case in [

@@ -7,16 +7,33 @@ use std::sync::Arc;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::{LayoutId, LayoutRef};
 
 use scandal::format::SubtreeDemand;
-use scandal::plan::{PartitionRowIndex, PartitionSource, Plan};
+use scandal::plan::{
+    FieldId, MetadataRequest, PartitionRowIndex, PartitionSource, Plan, ZoneSource,
+};
 
 use crate::field_source::{SharedFieldDemands, VortexFieldSource};
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
 use crate::splits::{compute_natural_chunk_windows, compute_struct_morsel_windows};
+
+enum StructWindows {
+    Chunks(Arc<[Range<u64>]>),
+    Ranked(FieldId, Arc<dyn ZoneSource>),
+}
+
+impl StructWindows {
+    fn rows(&self, index: usize) -> Option<Range<u64>> {
+        match self {
+            Self::Chunks(windows) => windows.get(index).cloned(),
+            Self::Ranked(_, source) => source.zone_bounds().zone_row_range(index),
+        }
+    }
+}
 
 /// On-demand synchronous [`PartitionSource`] over the morsel windows of a multi-chunk `StructLayout`.
 ///
@@ -32,7 +49,7 @@ struct VortexStructSequence {
     /// 1-entry cache so consecutive windows sharing the same late-narrowed runtime `SubtreeDemand`
     /// (e.g. after a file-level zone map satisfied a filter conjunct) share one memoized table.
     last_runtime_demands: Mutex<Option<(Arc<SubtreeDemand>, SharedFieldDemands)>>,
-    windows: Arc<[Range<u64>]>,
+    windows: StructWindows,
     /// Indices into the shared split index and the file rows covered by this view.
     indices: Range<usize>,
     rows: Range<u64>,
@@ -66,6 +83,24 @@ impl PartitionSource for VortexStructSequence {
         self.indices.len()
     }
 
+    fn partition_ranking_hints(
+        &self,
+        request: &MetadataRequest,
+        ordinals: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        let StructWindows::Ranked(key, source) = &self.windows else {
+            return None;
+        };
+        if request.physical_field(self.dtype())? != *key {
+            return None;
+        }
+        let indices = ordinals
+            .iter()
+            .map(|&i| (i < self.indices.len()).then(|| self.indices.start + i))
+            .collect::<Option<Vec<_>>>()?;
+        source.zone_ranking_hints(&request.on_field()?, &indices)
+    }
+
     fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
@@ -79,7 +114,12 @@ impl PartitionSource for VortexStructSequence {
         idx: usize,
         runtime_demand: Option<&SubtreeDemand>,
     ) -> VortexResult<Arc<Plan>> {
-        let Some(win) = self.windows[self.indices.clone()].get(idx) else {
+        let Some(win) = self
+            .indices
+            .clone()
+            .nth(idx)
+            .and_then(|i| self.windows.rows(i))
+        else {
             vortex_bail!(
                 "VortexStructSequence index {idx} out of bounds (len={})",
                 self.partition_count()
@@ -137,7 +177,10 @@ impl PartitionRowIndex for VortexStructSequence {
     }
 
     fn partition_row_range(&self, idx: usize) -> Range<u64> {
-        let win = &self.windows[self.indices.clone()][idx];
+        let win = self
+            .windows
+            .rows(self.indices.start + idx)
+            .expect("valid partition index");
         win.start.saturating_sub(self.rows.start)..win.end.min(self.rows.end) - self.rows.start
     }
 }
@@ -150,6 +193,48 @@ impl PartitionRowIndex for VortexStructSequence {
 /// with one shared split index.
 #[derive(Debug, Default)]
 pub struct StructLowerer;
+
+impl StructLowerer {
+    /// A dynamic ordering key exposes its native cuts lazily. Even a tied
+    /// ranking window can make progress one physical partition at a time.
+    pub(crate) fn ranked(
+        layout: &LayoutRef,
+        cx: &VortexLowerCx,
+        rows: Range<u64>,
+        key: FieldId,
+        source: Arc<dyn ZoneSource>,
+    ) -> Arc<Plan> {
+        let indices = source.zone_bounds().overlapping(rows.clone());
+        Self::sequence(
+            layout,
+            cx,
+            StructWindows::Ranked(key, source),
+            indices,
+            rows,
+            false,
+        )
+    }
+
+    fn sequence(
+        layout: &LayoutRef,
+        cx: &VortexLowerCx,
+        windows: StructWindows,
+        indices: Range<usize>,
+        rows: Range<u64>,
+        exhaustive_morsel_split: bool,
+    ) -> Arc<Plan> {
+        Plan::from_partition_source(Arc::new(VortexStructSequence {
+            layout: Arc::clone(layout),
+            physical: cx.clone().with_demand(None),
+            exhaustive_morsel_split,
+            restrictions: cx.demand().map(SubtreeDemand::restrictions),
+            last_runtime_demands: Mutex::new(None),
+            windows,
+            indices,
+            rows,
+        }))
+    }
+}
 
 impl VortexLayoutLowerer for StructLowerer {
     fn id(&self) -> LayoutId {
@@ -234,18 +319,14 @@ impl VortexLayoutLowerer for StructLowerer {
             }));
         }
 
-        Ok(Plan::from_partition_source(Arc::new(
-            VortexStructSequence {
-                layout: Arc::clone(layout),
-                physical: cx.clone().with_demand(None),
-                exhaustive_morsel_split,
-                restrictions: cx.demand().map(SubtreeDemand::restrictions),
-                last_runtime_demands: Mutex::new(None),
-                windows,
-                indices,
-                rows,
-            },
-        )))
+        Ok(Self::sequence(
+            layout,
+            cx,
+            StructWindows::Chunks(windows),
+            indices,
+            rows,
+            exhaustive_morsel_split,
+        ))
     }
 }
 

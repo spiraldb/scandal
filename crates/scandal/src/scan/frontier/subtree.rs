@@ -58,6 +58,9 @@ pub(crate) struct SubtreeContext {
     pub(crate) row_placement: RowPlacement,
     pub(crate) root_index: Option<Arc<dyn RootIndex>>,
     pub(crate) residual_aggregate_rows: ResidualAggregateRows,
+    /// The first resident aggregate decision owns zone telemetry across
+    /// descendants. Later field answers can still reduce residual rows.
+    pub(crate) reported_aggregate_zones: bool,
     pub(crate) position: SourcePosition,
     /// A physical child may have its own exact extent without covering the scan.
     pub(crate) partitioned: bool,

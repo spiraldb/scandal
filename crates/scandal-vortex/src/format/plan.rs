@@ -13,8 +13,8 @@ use vortex_layout::segments::SegmentSource;
 use super::{VortexFileNode, VortexScanParams};
 use crate::stats::{VortexFileZoneSource, VortexZonePruner, VortexZoneSource};
 use crate::{
-    UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
-    VortexSharedState,
+    StructLowerer, UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry,
+    VortexPlanBuilder, VortexSharedState,
 };
 
 /// Rows a pruned zone stands for when counting dynamically pruned zones.
@@ -49,17 +49,27 @@ impl VortexFileNode {
 
         let base_cx = self.lower_cx(object, params, io);
         // Ordered readers require independently addressable key windows.
-        // For advisory ranking, let the core's bounded span cursor visit the
-        // warmed column directly, even when a zone spans several data chunks.
+        // The core ranks a bounded set of physical partitions at a time.
+        // A key zone can cross data chunks without expanding their plans.
         let key_rows = params.ordered_key.and_then(|key| self.zone_len(key));
         if let Some(key) = params.ranking_key
+            && root.encoding_id() == crate::layout_ids::struct_()
             && let Some(field) = self.field_layout(key)
+            && field.row_count() == full_rows
             && let Some(source) = VortexZoneSource::for_layout(&field, &base_cx)?
         {
             source.prepare_stats(io).await?;
-            let data =
-                self.lower_windows(base_cx.with_partitioned_struct(), pruned.windows, params)?;
-            return Ok((data, dyn_pruned));
+            let source: Arc<dyn scandal::plan::ZoneSource> = Arc::new(source);
+            let children = pruned
+                .windows
+                .into_iter()
+                .map(|rows| {
+                    let first = rows.start;
+                    StructLowerer::ranked(root, &base_cx, rows, key, Arc::clone(&source))
+                        .with_file_deletes(params.deletes, first)
+                })
+                .collect::<VortexResult<Vec<_>>>()?;
+            return Ok((self.concat(children)?, dyn_pruned));
         }
 
         if key_rows.is_none() && pruned.windows.len() == 1 && pruned.windows[0] == (0..full_rows) {
