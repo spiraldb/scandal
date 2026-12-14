@@ -317,7 +317,7 @@ impl EvidenceAction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{ByteRead, IoIntent, ObjectId, Priority, ReadTarget};
+    use crate::io::{ByteRead, FetchPriority, IoIntent, ObjectId, ReadTarget};
 
     #[test]
     fn overlapping_read_or_useful_work_changes_the_same_remote_decision() {
@@ -339,7 +339,7 @@ mod tests {
         cost_inputs.independent_work = false;
         cost_inputs.overlap = Some(IoRequest::new(
             ReadTarget::new(ObjectId(0), ByteRead::range(0, 4096)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         ));
         assert!(pick(cost_inputs).should_probe());
         cost_inputs.cold_bytes = 0;

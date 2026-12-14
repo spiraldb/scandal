@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 use scandal::host::HostIoDriver;
 #[cfg(not(target_arch = "wasm32"))]
 use scandal::host::LocalFileDriver;
-use scandal::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, ReadResult};
+use scandal::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadResult};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::time::Instant;
 use vortex_array::buffer::BufferHandle;
@@ -154,7 +154,7 @@ impl ObjectStoreDriver {
         &self,
         pr: PhysicalRead,
         scheduler: Option<&IoScheduler>,
-    ) -> SharedVortexResult<ReadResult> {
+    ) -> SharedVortexResult<PhysicalReadResult> {
         let path_opt = self.paths.read().get(&pr.object).cloned();
         // A retired scoped route must never fall back to an unconditional GET.
         // Standalone drivers can still use unscoped locations without registration.
@@ -200,7 +200,7 @@ impl ObjectStoreDriver {
         scheduler: Option<&IoScheduler>,
         dispatch: Instant,
         result: GetResult,
-    ) -> SharedVortexResult<ReadResult> {
+    ) -> SharedVortexResult<PhysicalReadResult> {
         let obj_len = result.meta.size;
         let align = pr.read.alignment();
         let expected = pr
@@ -281,7 +281,7 @@ impl ObjectStoreDriver {
         };
         self.total_bytes
             .fetch_add(u64::try_from(bytes.len()).unwrap_or(0), Ordering::AcqRel);
-        Ok(ReadResult {
+        Ok(PhysicalReadResult {
             bytes: BufferHandle::new_host(bytes),
             object_len: Some(obj_len),
         })
@@ -292,7 +292,7 @@ impl HostIoDriver for ObjectStoreDriver {
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         self.execute_read_with_scheduler(pr, None)
     }
 
@@ -300,7 +300,7 @@ impl HostIoDriver for ObjectStoreDriver {
         &'a self,
         pr: PhysicalRead,
         scheduler: Option<&'a IoScheduler>,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         Box::pin(self.fetch_result(pr, scheduler))
     }
 

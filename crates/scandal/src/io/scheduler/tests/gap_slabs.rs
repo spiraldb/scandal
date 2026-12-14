@@ -12,8 +12,8 @@ use crate::io::object::ObjectSpec;
 use crate::io::read_batch::{ReadBatchBuilder, ReadBatchStep};
 use crate::io::scheduler::{IoScheduler, ObjectShard};
 use crate::io::types::{
-    ByteRead, DeviceId, IoIntent, IoLimits, IoRequest, MemoryPlacement, Priority, ReadResult,
-    ReadTarget,
+    ByteRead, DeviceId, FetchPriority, IoIntent, IoLimits, IoRequest, MemoryPlacement,
+    PhysicalReadResult, ReadHint, ReadTarget,
 };
 
 struct BudgetWake {
@@ -25,7 +25,7 @@ impl Wake for BudgetWake {
     fn wake(self: Arc<Self>) {
         // A synchronous callback must be able to reenter without deadlocking.
         for stripe in &self.shard.sub_shards {
-            assert!(stripe.demand.try_lock().is_some());
+            assert!(stripe.stripe_demand.try_lock().is_some());
         }
         self.woke.store(true, Ordering::Relaxed);
     }
@@ -54,20 +54,20 @@ fn budget_wakes_after_unlocking_withdrawn_and_consumed_cache_entries() {
         let scope = scheduler.scope();
         let mut session = scope.session();
         let target = ReadTarget::new(object, ByteRead::range(0, 8));
-        let fetch = IoIntent::Fetch(Priority::Demand);
+        let fetch = IoIntent::Fetch(FetchPriority::Normal);
         let len = if matches!(action, Action::DropSlab) {
             let _ = session.submit(target, fetch);
             let _ = session.submit(ReadTarget::new(object, ByteRead::range(56, 8)), fetch);
             64
         } else {
-            let _ = session.submit(target, IoIntent::Prefetch);
+            let _ = session.submit(target, IoIntent::Hint(ReadHint::Prefetch));
             8
         };
         scope.flush(&mut session);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(2, &mut reads), 1);
         let bytes = BufferHandle::new_host(ByteBuffer::full(1, len));
-        scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+        scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
         assert_eq!(budget.external_cached_bytes(), len);
 
         let wake = Arc::new(BudgetWake {
@@ -106,7 +106,7 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
     let object = scheduler.register(ObjectSpec::object_storage("gap", Some(72)));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let fetch = IoIntent::Fetch(Priority::Demand);
+    let fetch = IoIntent::Fetch(FetchPriority::Normal);
     let target = |read| ReadTarget::new(object, read);
     let request = |read| IoRequest::new(target(read), fetch);
     for offset in [8, 64] {
@@ -120,9 +120,9 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
     // The gap has no logical entry. Stage speculation before the physical read completes.
     let gap = ByteRead::range_aligned(17, 16, Alignment::of::<u64>());
     assert!(!scheduler.read_commitment_hint(request(gap)));
-    let _ = session.submit(target(gap), IoIntent::Prefetch);
+    let _ = session.submit(target(gap), IoIntent::Hint(ReadHint::Prefetch));
     let bytes = BufferHandle::new_host(ByteBuffer::from((8_u8..72).collect::<Vec<_>>()));
-    scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+    scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
     assert_eq!(session.poll_completions(&mut Vec::new()), 2);
 
     for read in [gap, ByteRead::range(8, 64), ByteRead::suffix(16)] {
@@ -139,7 +139,10 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
     let device = request(gap).with_placement(MemoryPlacement::Device(DeviceId(0)));
     assert!(!scheduler.read_commitment_hint(device));
 
-    let _ = session.submit(target(ByteRead::suffix(16)), IoIntent::Announce);
+    let _ = session.submit(
+        target(ByteRead::suffix(16)),
+        IoIntent::Hint(ReadHint::Announce),
+    );
     scope.flush(&mut session);
     assert_eq!(scheduler.take_reads(1, &mut reads), 0);
     let gap_id = session.submit(target(gap), fetch);
@@ -163,13 +166,13 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
 
     // A neighboring miss still seeds speculation.
     let outside = ByteRead::range(0, 8);
-    let _ = session.submit(target(outside), IoIntent::Prefetch);
+    let _ = session.submit(target(outside), IoIntent::Hint(ReadHint::Prefetch));
     scope.flush(&mut session);
     reads.clear();
     assert_eq!(scheduler.take_reads(1, &mut reads), 1);
     assert_eq!(reads[0].read, outside);
     let bytes = BufferHandle::new_host(ByteBuffer::full(0, 8));
-    scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+    scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
 
     // A single-key scope can hold a slab without any corresponding entry.
     // It must outlive the original consumers, then release the last interest.
@@ -177,7 +180,7 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
     let mut peer = child.session();
     let mut builder = ReadBatchBuilder::with_capacity(1);
     builder.add_fetch_retained(target(gap), true);
-    let batch = child.submit_batch(&mut peer, builder, Priority::Prefetch);
+    let batch = child.submit_batch(&mut peer, builder, FetchPriority::Normal);
     assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
     scope.clear();
     assert!(scheduler.read_residency_hint(request(gap)));

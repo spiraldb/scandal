@@ -1,4 +1,4 @@
-//! Swap-buffer `IoSession` flush, `EntryState::Held` & `gap_slabs` zero-I/O hits, and seed promotion.
+//! Swap-buffer `IoSession` flush, `DemandEntryState::Held` & `gap_slabs` zero-I/O hits, and seed promotion.
 
 use crate::io::read_batch::unclaimed::Extent;
 use crate::sync::Callbacks;
@@ -9,21 +9,21 @@ use std::sync::atomic::Ordering;
 use smallvec::SmallVec;
 use vortex_error::vortex_err;
 
-use crate::io::scope::{FetchAdmission, IoScope, ScopeId};
-use crate::io::session::{Destination, IoSession, SessionRoute};
-use crate::io::types::{ByteRead, IoIntent, IoRequest, MemoryPlacement, Priority};
+use crate::io::scope::{IoScope, ScopeId};
+use crate::io::session::{Destination, IoSession, SessionRoute, StagedReads};
+use crate::io::types::{ByteRead, DispatchPriority, IoIntent, MemoryPlacement, ReadHint};
 
 use super::demand::{
-    CoalescedSlab, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter, Hint, ImmediateHit,
-    Retainer,
+    CoalescedSlab, DemandEntry, DemandEntryState, DemandKey, FetchSubscriber, ImmediateResponse,
+    Retainer, RetentionInterest, StripeDemand,
 };
-use super::{IoScheduler, Settlement};
+use super::{IoScheduler, PendingNotifications};
 
 impl IoScheduler {
     /// Flushes staged submits and releases from `session` into per-object shards using swap-buffers.
     ///
-    /// Hits against `EntryState::Held` resolve synchronously into `session` (`0` extra physical I/O!).
-    /// Groups consecutive submits targeting the same `ObjectId` into a single `shard.demand.lock()`
+    /// Hits against `DemandEntryState::Held` resolve synchronously into `session` (`0` extra physical I/O!).
+    /// Groups consecutive submits targeting the same `ObjectId` into a single `shard.stripe_demand.lock()`
     /// acquisition so 5,000-column `ReadBatch` flushes take 1 lock instead of 5,000!
     pub(in crate::io) fn flush(
         &self,
@@ -48,22 +48,22 @@ impl IoScheduler {
 
         let scope_id = generation.unwrap_or_else(|| scope.generation());
 
-        let mut settlement = Settlement::default();
+        let mut notifications = PendingNotifications::default();
         self.withdraw_targets(
             session.releasing.drain(..),
             Some(scope_id),
-            &mut settlement,
+            &mut notifications,
             |entry, cancelled| entry.remove_scope(scope_id, cancelled),
         );
         // Old releases close staged siblings before this flush can publish them.
-        settlement.drain(Some(self));
+        notifications.drain(Some(self));
 
         self.publish(
             scope,
             scope_id,
             &session.route,
             &mut session.flushing,
-            settlement,
+            notifications,
         );
     }
 
@@ -74,17 +74,16 @@ impl IoScheduler {
         scope: &IoScope,
         scope_id: ScopeId,
         route: &SessionRoute,
-        submits: &mut Vec<(IoRequest, Destination)>,
-        mut settlement: Settlement,
+        submits: &mut StagedReads,
+        mut notifications: PendingNotifications,
     ) {
         let session_id = route.id;
-        let optional = scope.admission != FetchAdmission::Normal;
         // Batch consecutive submissions to the same stripe.
         if !submits.is_empty() {
             let mut fetch_cnt = 0;
-            let mut immediate_hits: SmallVec<[ImmediateHit; 4]> = SmallVec::new();
+            let mut immediate_responses: SmallVec<[ImmediateResponse; 4]> = SmallVec::new();
 
-            let mut pending = submits.drain(..);
+            let mut pending = submits.drain();
             while let Some(&(first, _)) = pending.as_slice().first() {
                 let obj_id = first.target.object;
                 let guard = self.shards.get(obj_id).map(|slot| slot.load());
@@ -106,10 +105,10 @@ impl IoScheduler {
                 let run = pending.by_ref().take(run_len);
 
                 // The slot guard can outlive unregistration. Either the drain will see
-                // our fetches under this lock, or we must reject them here.
+                // our subscribers under this lock, or we must reject them here.
                 let live = shard_opt.and_then(|shard| {
-                    let demand = shard.sub_shards[sub_idx].demand.lock();
-                    (!demand.retired).then_some((shard, demand))
+                    let stripe_demand = shard.sub_shards[sub_idx].stripe_demand.lock();
+                    (!stripe_demand.retired).then_some((shard, stripe_demand))
                 });
                 let registered = live.is_some();
                 let Some((shard, live_demand)) = live.filter(|_| {
@@ -129,7 +128,7 @@ impl IoScheduler {
                     for (req, destination) in run {
                         if req.intent.delivers_completion() && destination.live() {
                             fetch_cnt += 1;
-                            immediate_hits
+                            immediate_responses
                                 .push((destination.into_sink(route), Err(Arc::clone(&error))));
                         }
                     }
@@ -138,16 +137,16 @@ impl IoScheduler {
 
                 let mut dispatch_changed = false;
                 {
-                    let mut demand = self.retained.edit(
+                    let mut stripe_demand = self.retained_stripes.edit(
                         shard,
                         sub_idx,
                         live_demand,
-                        &mut settlement.deferred,
+                        &mut notifications.deferred,
                         self.budget(),
                     );
 
                     let has_coalesce = shard.spec.coalesce.is_some();
-                    demand.entries.reserve(run_len);
+                    stripe_demand.entries.reserve(run_len);
 
                     for (req, destination) in run {
                         // The last consumer either disappeared before this
@@ -155,14 +154,14 @@ impl IoScheduler {
                         if !destination.live() {
                             continue;
                         }
-                        fetch_cnt += usize::from(req.intent.delivers_completion());
+                        let is_fetch = req.intent.delivers_completion();
+                        fetch_cnt += usize::from(is_fetch);
                         let placement = req.placement();
-                        let may_seed = scope.admission != FetchAdmission::ExistingOnly;
-                        if !may_seed && !req.intent.delivers_completion() {
+                        if !is_fetch && !scope.fetch_policy.accepts_hints() {
                             continue;
                         }
                         let norm_read = req.target.read.resolve_suffix(object_len);
-                        if req.intent == IoIntent::Prefetch
+                        if req.intent == IoIntent::Hint(ReadHint::Prefetch)
                             && self.budget.as_ref().is_some_and(|budget| {
                                 !budget.allows_prefetch_for(norm_read.len(), placement)
                             })
@@ -170,39 +169,30 @@ impl IoScheduler {
                             continue;
                         }
 
-                        let seed_priority = if optional && req.intent.delivers_completion() {
-                            Some(Priority::Prefetch)
-                        } else {
-                            req.intent.seed_priority()
-                        };
+                        let seed_priority = scope.fetch_policy.dispatch_priority(req.intent);
                         let req_align = norm_read.alignment();
                         let d_key: DemandKey = (norm_read, placement);
-                        let hint = Retainer {
+                        let retainer = |hint| Retainer {
                             alignment: req_align,
                             scope: scope_id,
-                            hint: match &destination {
-                                Destination::Ahead(read) => read.hint(req.intent),
-                                _ if req.intent == IoIntent::Prefetch => Hint::Prefetch,
-                                _ => Hint::Announce,
+                            interest: match &destination {
+                                Destination::Ahead(read) => read.interest(hint),
+                                _ => RetentionInterest::Scope(hint),
                             },
                         };
-                        let fetch_priority =
-                            seed_priority.filter(|_| req.intent.delivers_completion());
-                        let extent = if self.hard_host(placement)
-                            && !norm_read.is_empty()
-                            && fetch_priority.is_some()
-                        {
-                            match &destination {
-                                Destination::Batch(batch, slot) => batch.extent(*slot),
-                                Destination::Session(_) => Extent::Covered,
-                                Destination::Ahead(_) => Extent::Flexible,
-                            }
-                        } else {
-                            Extent::Flexible
-                        };
+                        let extent =
+                            if self.hard_host(placement) && !norm_read.is_empty() && is_fetch {
+                                match &destination {
+                                    Destination::Batch(batch, slot) => batch.extent(*slot),
+                                    Destination::Session(_) => Extent::Covered,
+                                    Destination::Ahead(_) => Extent::Flexible,
+                                }
+                            } else {
+                                Extent::Flexible
+                            };
                         let exact = extent != Extent::Flexible;
-                        let subscriber = |priority, sink| FetchWaiter {
-                            priority: may_seed.then_some(priority),
+                        let subscriber = |sink| FetchSubscriber {
+                            priority: seed_priority,
                             extent,
                             live: super::LiveFetch::acquire(&self.pending_fetches),
                             alignment: req_align,
@@ -212,28 +202,32 @@ impl IoScheduler {
                             sink,
                         };
 
-                        let Demand {
+                        let StripeDemand {
                             retained,
                             entries,
                             wanted_ranges,
                             seeds,
                             gap_slabs,
                             ..
-                        } = &mut *demand;
+                        } = &mut *stripe_demand;
 
                         // Charge only for starting a new read. A fetch joining an
                         // existing seed, flight or cache hit needs no extra credit.
-                        let decline = || {
-                            if !optional || !req.intent.delivers_completion() {
-                                return false;
+                        let decline = || match (req.intent, seed_priority) {
+                            (IoIntent::Hint(_), _) => false,
+                            (IoIntent::Fetch(_), None) => true,
+                            (IoIntent::Fetch(_), Some(DispatchPriority::Speculative)) => {
+                                let bytes = norm_read.len();
+                                let limit = self.limits.in_flight_bytes;
+                                (limit != 0 && bytes > limit)
+                                    || self.budget.as_ref().is_some_and(|budget| {
+                                        !budget.allows_prefetch_for(bytes, placement)
+                                    })
                             }
-                            let bytes = norm_read.len();
-                            let limit = self.limits.in_flight_bytes;
-                            scope.admission == FetchAdmission::ExistingOnly
-                                || (limit != 0 && bytes > limit)
-                                || self.budget.as_ref().is_some_and(|budget| {
-                                    !budget.allows_prefetch_for(bytes, placement)
-                                })
+                            (
+                                IoIntent::Fetch(_),
+                                Some(DispatchPriority::Pioneer | DispatchPriority::Demand),
+                            ) => false,
                         };
                         let refused = |destination: Destination| {
                             (
@@ -243,44 +237,44 @@ impl IoScheduler {
                         };
                         if let Some(entry) = entries.get_mut(&d_key) {
                             // Reopen inadequate hits without losing live retainers.
-                            if let Some(priority) = fetch_priority
-                                && matches!(&entry.state, EntryState::Held { alignment, backing, .. } if !self.cache_fits(d_key,*alignment,0,*backing,exact))
+                            if is_fetch
+                                && matches!(&entry.state, DemandEntryState::Held { alignment, backing, .. } if !self.cache_fits(d_key,*alignment,0,*backing,exact))
                             {
-                                if !may_seed || priority == Priority::Prefetch {
-                                    immediate_hits.push(refused(destination));
+                                if !seed_priority.is_some_and(|priority| priority.is_required()) {
+                                    immediate_responses.push(refused(destination));
                                     continue;
                                 }
                                 let held = entry.reopen(None);
-                                if let EntryState::Held {
+                                if let DemandEntryState::Held {
                                     buffer, _permit, ..
                                 } = held
                                 {
                                     if placement.is_host() {
                                         *retained -= buffer.len();
                                     }
-                                    settlement.deferred.buffer(buffer, _permit);
+                                    notifications.deferred.buffer(buffer, _permit);
                                 }
                             }
-                            if matches!(entry.state, EntryState::Wanted { seed_key: None })
+                            if matches!(entry.state, DemandEntryState::Wanted { seed_key: None })
                                 && decline()
                             {
-                                immediate_hits.push(refused(destination));
+                                immediate_responses.push(refused(destination));
                                 continue;
                             }
                             if req.scope_retain()
-                                && (!req.intent.delivers_completion()
-                                    || matches!(entry.state, EntryState::Held { .. }))
+                                && (!is_fetch
+                                    || matches!(entry.state, DemandEntryState::Held { .. }))
                                 && !entry.shared_scopes.contains(&scope_id)
                             {
                                 entry.shared_scopes.push(scope_id);
                             }
 
-                            if !req.intent.delivers_completion() {
-                                entry.retain(hint);
+                            if let IoIntent::Hint(hint) = req.intent {
+                                entry.retain(retainer(hint));
                             }
                             match &mut entry.state {
-                                EntryState::Held { buffer, .. } => {
-                                    if req.intent.delivers_completion() {
+                                DemandEntryState::Held { buffer, .. } => {
+                                    if is_fetch {
                                         let buf_clone = buffer.clone();
                                         let should_evict_held = entry.shared_scopes.is_empty()
                                             && (entry.retainers.is_empty()
@@ -290,43 +284,41 @@ impl IoScheduler {
                                             if placement == MemoryPlacement::Host {
                                                 *retained -= buf_clone.len();
                                             }
-                                            settlement.deferred.entry(entries.remove(&d_key));
+                                            notifications.deferred.entry(entries.remove(&d_key));
                                         } else {
                                             entry.retainers.retain(|r| !r.consumed_by(scope_id));
                                         }
-                                        immediate_hits.push((
+                                        immediate_responses.push((
                                             destination.into_sink(route),
                                             Ok((buf_clone, req_align, None)),
                                         ));
                                     }
                                 }
-                                EntryState::InFlight => {
-                                    if let Some(priority) = fetch_priority {
-                                        entry.fetches.push(subscriber(
-                                            priority,
-                                            destination.into_sink(route),
-                                        ));
+                                DemandEntryState::InFlight => {
+                                    if is_fetch {
+                                        entry
+                                            .subscribers
+                                            .push(subscriber(destination.into_sink(route)));
                                     }
                                 }
-                                EntryState::Wanted { seed_key } => {
-                                    if let Some(priority) = fetch_priority {
+                                DemandEntryState::Wanted { seed_key } => {
+                                    if is_fetch {
                                         // A driver can be parked on an idle worker
                                         // even though this exact ticket is queued.
-                                        dispatch_changed |=
-                                            may_seed && priority != Priority::Prefetch;
-                                        entry.fetches.push(subscriber(
-                                            priority,
-                                            destination.into_sink(route),
-                                        ));
+                                        dispatch_changed |= seed_priority
+                                            .is_some_and(|priority| priority.is_required());
+                                        entry
+                                            .subscribers
+                                            .push(subscriber(destination.into_sink(route)));
                                     }
 
-                                    if let Some(new_prio) = seed_priority.filter(|_| may_seed) {
+                                    if let Some(new_priority) = seed_priority {
                                         let should_upgrade = match *seed_key {
                                             None => true,
-                                            Some((old_prio, _)) => new_prio < old_prio,
+                                            Some((old_priority, _)) => new_priority < old_priority,
                                         };
                                         if should_upgrade {
-                                            seeds.replace(seed_key, d_key, Some(new_prio));
+                                            seeds.replace(seed_key, d_key, Some(new_priority));
                                             dispatch_changed = true;
                                         }
                                     }
@@ -345,8 +337,8 @@ impl IoScheduler {
                                     slab.owners.insert((scope_id, norm_read));
                                 }
                                 let buffer = &slab.buffer;
-                                if req.intent.delivers_completion() {
-                                    immediate_hits.push((
+                                if is_fetch {
+                                    immediate_responses.push((
                                         destination.into_sink(route),
                                         Ok((buffer.clone(), req_align, Some(range))),
                                     ));
@@ -355,25 +347,25 @@ impl IoScheduler {
                             }
 
                             if decline() {
-                                immediate_hits.push(refused(destination));
+                                immediate_responses.push(refused(destination));
                                 continue;
                             }
 
-                            let seed_key = seed_priority.map(|prio| {
+                            let seed_key = seed_priority.map(|priority| {
                                 dispatch_changed = true;
-                                seeds.insert(d_key, prio)
+                                seeds.insert(d_key, priority)
                             });
 
-                            let mut fetches = SmallVec::new();
+                            let mut subscribers = SmallVec::new();
                             let mut retainers = SmallVec::new();
                             let mut shared_scopes = SmallVec::new();
-                            if req.scope_retain() && fetch_priority.is_none() {
+                            if req.scope_retain() && !is_fetch {
                                 shared_scopes.push(scope_id);
                             }
-                            if let Some(priority) = fetch_priority {
-                                fetches.push(subscriber(priority, destination.into_sink(route)));
-                            } else {
-                                retainers.push(hint);
+                            if is_fetch {
+                                subscribers.push(subscriber(destination.into_sink(route)));
+                            } else if let IoIntent::Hint(hint) = req.intent {
+                                retainers.push(retainer(hint));
                             }
 
                             if has_coalesce && let ByteRead::Range { offset, len, .. } = norm_read {
@@ -383,8 +375,8 @@ impl IoScheduler {
                             entries.insert(
                                 d_key,
                                 DemandEntry {
-                                    state: EntryState::Wanted { seed_key },
-                                    fetches,
+                                    state: DemandEntryState::Wanted { seed_key },
+                                    subscribers,
                                     retainers,
                                     shared_scopes,
                                 },
@@ -393,7 +385,8 @@ impl IoScheduler {
                     }
 
                     if dispatch_changed {
-                        settlement.driver_changed |= self.reconcile(shard, sub_idx, &mut demand);
+                        notifications.driver_changed |=
+                            self.reconcile(shard, sub_idx, &mut stripe_demand);
                     }
                 }
             }
@@ -404,7 +397,7 @@ impl IoScheduler {
                     .fetch_add(fetch_cnt, Ordering::Release);
             }
 
-            for (sink, res) in immediate_hits {
+            for (sink, res) in immediate_responses {
                 // Announcements can raise the demand's alignment without changing
                 // its held handle. Check the actual handle, and copy only after
                 // releasing the shard lock.
@@ -412,10 +405,10 @@ impl IoScheduler {
                     Some(range) => self.delivery_slice(&buffer, range, alignment, true),
                     None => self.aligned_handle(&buffer, alignment),
                 });
-                settlement.queue(session_id, sink, res);
+                notifications.queue(session_id, sink, res);
             }
         }
 
-        settlement.finish(Some(self));
+        notifications.finish(Some(self));
     }
 }

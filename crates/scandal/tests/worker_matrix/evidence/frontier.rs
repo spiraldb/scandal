@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, ReadResult, ReadTarget,
+    ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, WorkerStep};
@@ -144,7 +144,7 @@ impl Link {
             self.case.value
         };
         let bytes = BufferHandle::new_host(ByteBuffer::from(vec![value; read.read.len()]));
-        io.complete(read.id, Ok(ReadResult::new(bytes, None)));
+        io.complete(read.id, Ok(PhysicalReadResult::new(bytes, None)));
         self.sample_io(io);
     }
 }

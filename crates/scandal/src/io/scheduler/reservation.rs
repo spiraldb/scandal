@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::budget::segment_budget::{Publication, guard_host, import_host};
 use crate::budget::{CachedPermit, SegmentPermit};
 use crate::io::object::{ObjectId, ObjectIdentity};
-use crate::io::types::ReadResult;
+use crate::io::types::PhysicalReadResult;
 use crate::sync::WaitQueue;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
@@ -162,9 +162,9 @@ impl Acknowledging<'_> {
 
     pub(super) fn publish_host(
         &mut self,
-        read: &mut ReadResult,
+        read: &mut PhysicalReadResult,
         alignment: Alignment,
-        retired: &mut Option<ReadResult>,
+        retired: &mut Option<PhysicalReadResult>,
     ) -> Option<Publication> {
         let bytes = read.bytes.as_host_opt()?;
         if let Some(permit) = self.charge.permit.take_if(|_| !bytes.is_empty()) {
@@ -172,8 +172,9 @@ impl Acknowledging<'_> {
                 std::mem::replace(&mut read.bytes, BufferHandle::new_host(ByteBuffer::empty()))
                     .unwrap_host();
             let (owned, foreign) = import_host(raw, alignment);
-            *retired = foreign
-                .map(|bytes| ReadResult::new(BufferHandle::new_host(bytes), read.object_len));
+            *retired = foreign.map(|bytes| {
+                PhysicalReadResult::new(BufferHandle::new_host(bytes), read.object_len)
+            });
             let (buffer, pin) = permit.publish(owned);
             read.bytes = BufferHandle::new_host(buffer);
             Some(pin)

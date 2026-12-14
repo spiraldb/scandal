@@ -15,7 +15,7 @@ use vortex_session::VortexSession;
 
 use scandal::budget::DetachPolicy;
 use scandal::compile::CompiledConjunct;
-use scandal::io::{ByteRead, ObjectId, ObjectIdentity, Priority, ReadTarget};
+use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::plan::{ColMask, Field, FieldMask, FieldMaskOps, IoCx, Plan};
 
 use crate::DEFAULT_VORTEX_MORSEL_ROWS;
@@ -275,7 +275,7 @@ impl VortexPlanBuilder {
     /// Sans-IO Vortex footer opener through `IoCx` / `IoScheduler`:
     ///
     /// 1. Issues a single `Suffix` read (`64 KiB` on NVMe or `1 MiB` on cloud object storage,
-    ///    or `Range` when `known_file_size` is provided) through `IoScheduler` (`Priority::Pioneer`).
+    ///    or `Range` when `known_file_size` is provided) through `IoScheduler` (`FetchPriority::Pioneer`).
     /// 2. Drives `Footer::deserializer` (fetching at most one prefix extension if footer metadata
     ///    exceeds the initial tail read).
     /// 3. Pre-populates `VortexSharedState` with detached slices of every segment already covered
@@ -531,7 +531,7 @@ pub(crate) async fn read_footer(
 }
 
 async fn fetch_single_target(io: &mut IoCx<'_>, target: ReadTarget) -> VortexResult<ByteBuffer> {
-    io.submit_fetch([target], Priority::Pioneer)
+    io.submit_fetch([target], FetchPriority::Pioneer)
         .wait()
         .await?
         .into_iter()

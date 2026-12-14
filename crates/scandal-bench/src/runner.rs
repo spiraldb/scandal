@@ -119,8 +119,8 @@ impl ScandalRunner {
         let stop_prefetch = Arc::new(AtomicBool::new(false));
         #[cfg(unix)]
         if let Some((ref file, file_len)) = local_file {
-            // Drain any pre-seeded `IoIntent::Prefetch` / `Demand` reads upfront so sub-ms NVMe
-            // scans hit `EntryState::Held` immediately with 0 `WorkerProgress::Blocked` transitions!
+            // Drain any pre-seeded `IoIntent::Hint(ReadHint::Prefetch)` / `Demand` reads upfront so sub-ms NVMe
+            // scans hit `DemandEntryState::Held` immediately with 0 `WorkerProgress::Blocked` transitions!
             while Self::drive_local(scan.scheduler(), file, file_len, 32) {}
         }
 
@@ -247,7 +247,7 @@ impl ScandalRunner {
                         Either::Left((Some((ack, res)), _)) => match res {
                             Ok((bytes, object_len)) => {
                                 let buf = ByteBuffer::from(bytes);
-                                ack.complete(Ok(scandal::ReadResult {
+                                ack.complete(Ok(scandal::PhysicalReadResult {
                                     bytes: BufferHandle::new_host(buf),
                                     object_len,
                                 }));
@@ -384,7 +384,7 @@ fn exec_local_pread_fast(
     file: &std::fs::File,
     file_len: u64,
     read: scandal::ByteRead,
-) -> Result<scandal::ReadResult, Arc<vortex::error::VortexError>> {
+) -> Result<scandal::PhysicalReadResult, Arc<vortex::error::VortexError>> {
     let (offset, len, align, obj_len) = match read {
         scandal::ByteRead::Range {
             offset,
@@ -404,7 +404,7 @@ fn exec_local_pread_fast(
     let vec = pread_exact_uninit(file, len, offset)
         .map_err(|e| Arc::new(vortex_err!("local pread failed: {e}")))?;
     let bb = ByteBuffer::from(vec).aligned(align);
-    Ok(scandal::ReadResult {
+    Ok(scandal::PhysicalReadResult {
         bytes: BufferHandle::new_host(bb),
         object_len: obj_len,
     })

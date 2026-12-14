@@ -240,7 +240,7 @@ fn host_completion_wakes_a_worker_parked_on_unrelated_io() -> VortexResult<()> {
     assert!(waiter.has_advanced());
     scheduler.complete(
         reads[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(8)),
             None,
         )),

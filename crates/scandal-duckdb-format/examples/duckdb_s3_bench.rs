@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::host::HostIoDriver;
 use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, ReadResult,
+    ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, PhysicalReadResult,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, WorkerProgress};
@@ -168,7 +168,7 @@ impl HostIoDriver for SimS3Driver {
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         Box::pin(async move {
             let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
             let _ = self.max_in_flight.fetch_max(cur, Ordering::AcqRel);
@@ -188,7 +188,7 @@ impl HostIoDriver for SimS3Driver {
             }
 
             let aligned = ByteBuffer::from(slice).aligned(pr.read.alignment());
-            Ok(ReadResult {
+            Ok(PhysicalReadResult {
                 bytes: BufferHandle::new_host(aligned),
                 object_len: Some(total),
             })

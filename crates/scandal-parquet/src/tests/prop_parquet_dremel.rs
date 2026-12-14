@@ -21,7 +21,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
+    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
@@ -71,7 +71,7 @@ fn drive_scheduler(scheduler: &IoScheduler, obj_id: scandal::io::ObjectId, data:
         };
         scheduler.complete(
             pr.id,
-            Ok(ReadResult {
+            Ok(PhysicalReadResult {
                 bytes: BufferHandle::new_host(ByteBuffer::from(slice)),
                 object_len: Some(total),
             }),

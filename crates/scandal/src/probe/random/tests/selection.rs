@@ -9,8 +9,8 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec, Priority,
-    ReadResult, ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectIdentity,
+    ObjectSpec, PhysicalReadResult, ReadTarget,
 };
 use crate::kernel::SortOrder;
 use crate::plan::{ColMask, EvalCx, FieldId, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
@@ -93,7 +93,7 @@ impl LeafNode for PagedKey {
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
         out.push(
-            IoRequest::new(self.target(rows), IoIntent::Fetch(Priority::Demand))
+            IoRequest::new(self.target(rows), IoIntent::Fetch(FetchPriority::Normal))
                 .with_scope_retain(true),
         );
     }
@@ -157,7 +157,7 @@ fn assert_middle_read(mut probe: RandomProbe, io: &IoScheduler, index: u32) -> V
     assert_eq!(io.take_reads(2, &mut reads), 1);
     assert_eq!(reads[0].read, ByteRead::range(1, 1));
     let buffer = BufferHandle::new_host(ByteBuffer::full(1, 1));
-    io.complete(reads[0].id, Ok(ReadResult::new(buffer, None)));
+    io.complete(reads[0].id, Ok(PhysicalReadResult::new(buffer, None)));
     let RandomProbeProgress::Batch(batch) = probe.step()? else {
         panic!("expected the middle row after one read");
     };
@@ -226,7 +226,7 @@ fn only_the_probe_cache_can_keep_bytes_across_waves() -> VortexResult<()> {
                 let mut reads = Vec::new();
                 assert_eq!(io.take_reads(2, &mut reads), 1);
                 let buffer = BufferHandle::new_host(ByteBuffer::full(1, 1));
-                io.complete(reads[0].id, Ok(ReadResult::new(buffer, None)));
+                io.complete(reads[0].id, Ok(PhysicalReadResult::new(buffer, None)));
             }
             assert!(matches!(probe.step()?, RandomProbeProgress::Batch(_)));
         }

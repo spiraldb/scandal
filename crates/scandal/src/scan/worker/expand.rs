@@ -266,12 +266,7 @@ impl ScanWorker {
                     return Ok(());
                 }
             }
-            let task = self.open_metadata(lazy.clone(), speculative);
-            let step = if speculative {
-                LazyStep::Prefetch
-            } else {
-                LazyStep::Metadata
-            };
+            let (step, task) = self.open_metadata(lazy.clone(), speculative);
             self.poll_pending_node_slot(
                 PendingNodeTask::Lazy {
                     subtree,
@@ -411,7 +406,7 @@ impl ScanWorker {
                 subtree,
                 discovery_guard,
                 task,
-                step: LazyStep::Expand(cache),
+                step: OpenStep::Expand(cache),
             },
             0,
         )?;

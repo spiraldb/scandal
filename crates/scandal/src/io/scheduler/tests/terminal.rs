@@ -2,7 +2,6 @@
 
 use crate::io::MemoryPlacement;
 use crate::io::read_batch::ReadBatch;
-use crate::io::session::Destination;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Wake, Waker};
@@ -16,8 +15,8 @@ use vortex_error::vortex_err;
 use super::IoScheduler;
 use crate::budget::SegmentBudget;
 use crate::io::{
-    ByteRead, IoLimits, ObjectSpec, Priority, ReadBatchBuilder, ReadBatchStep, ReadResult,
-    ReadTarget,
+    ByteRead, DispatchPriority, FetchPriority, IoLimits, ObjectSpec, PhysicalReadResult,
+    ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 
 struct CheckClosed {
@@ -50,7 +49,7 @@ fn cancellation_and_read_error_close_the_wave_before_callbacks() {
         let first = target("first");
         b.add_fetch_retained(first, event == "short");
         b.add_fetch(target("second"));
-        let batch = scope.submit_batch(&mut session, b, Priority::Demand);
+        let batch = scope.submit_batch(&mut session, b, FetchPriority::Normal);
         let mut reads = Vec::new();
         let waiter = match event {
             "scope" => batch.waiter().unwrap_or_else(|| unreachable!()),
@@ -79,7 +78,7 @@ fn cancellation_and_read_error_close_the_wave_before_callbacks() {
             }
             "short" => io.complete(
                 reads[0].id,
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::full(1, 16)),
                     None,
                 )),
@@ -103,12 +102,12 @@ fn a_subscriber_can_request_alignment_but_cannot_enlarge_a_read() {
         let obj = io.register(ObjectSpec::nvme("passive", Some(64)));
         let mut b = ReadBatchBuilder::default();
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 32)));
-        let sponsor = scope.submit_batch(&mut owner, b, Priority::Demand);
+        let sponsor = scope.submit_batch(&mut owner, b, FetchPriority::Normal);
         let align = Alignment::new(8);
         let mut b = ReadBatchBuilder::default();
         b.add_fetch(ReadTarget::new(obj, ByteRead::range_aligned(0, 32, align)));
         b.add_announce(ReadTarget::new(obj, ByteRead::range(32, 32)));
-        let joined = child.submit_batch(&mut passive, b, Priority::Demand);
+        let joined = child.submit_batch(&mut passive, b, FetchPriority::Normal);
         let mut reads = Vec::new();
         let count = if scoped {
             io.take_reads_for_session(owner.id(), 1, &mut reads)
@@ -120,7 +119,7 @@ fn a_subscriber_can_request_alignment_but_cannot_enlarge_a_read() {
         let bytes = ByteBuffer::full(17, 33).slice(1..33);
         let buffer = BufferHandle::new_host(bytes);
         assert!(!buffer.is_aligned_to(align));
-        io.complete(reads[0].id, Ok(ReadResult::new(buffer, None)));
+        io.complete(reads[0].id, Ok(PhysicalReadResult::new(buffer, None)));
         assert!(matches!(sponsor.poll(), ReadBatchStep::Ready(Ok(_))));
         let ReadBatchStep::Ready(Ok(buf)) = joined.poll() else {
             unreachable!()
@@ -148,15 +147,15 @@ fn a_cached_transfer_belongs_only_to_retaining_targets() {
         for i in 0..count {
             b.add_fetch_retained(target(i), true);
         }
-        let sponsor = scope.submit_batch(&mut owner, b, Priority::Demand);
+        let sponsor = scope.submit_batch(&mut owner, b, FetchPriority::Normal);
         let mut b = ReadBatchBuilder::default();
         b.add_fetch(target(0));
-        let joined = other.submit_batch(&mut peer, b, Priority::Demand);
+        let joined = other.submit_batch(&mut peer, b, FetchPriority::Normal);
         let mut reads = Vec::new();
         assert_eq!(io.take_reads(2, &mut reads), 1);
         let size = 32 * count as usize;
         let bytes = BufferHandle::new_host(ByteBuffer::full(1, size));
-        io.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+        io.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
         assert!(matches!(sponsor.poll(), ReadBatchStep::Ready(Ok(_))));
         assert!(matches!(joined.poll(), ReadBatchStep::Ready(Ok(_))));
         for i in 0..count {
@@ -178,14 +177,14 @@ fn suffix_ownership_survives_a_conflicting_length_report() {
     let obj = io.register(ObjectSpec::nvme("immutable", Some(128)));
     let mut b = ReadBatchBuilder::default();
     b.add_fetch(ReadTarget::new(obj, ByteRead::range(0, 8)));
-    let first = scope.submit_batch(&mut session, b, Priority::Demand);
+    let first = scope.submit_batch(&mut session, b, FetchPriority::Normal);
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(1, &mut reads), 1);
     let mut b = ReadBatchBuilder::default();
     b.add_fetch(ReadTarget::new(obj, ByteRead::suffix(16)));
-    let suffix = scope.submit_batch(&mut session, b, Priority::Demand);
+    let suffix = scope.submit_batch(&mut session, b, FetchPriority::Normal);
     let bytes = BufferHandle::new_host(ByteBuffer::full(0, 8));
-    io.complete(reads[0].id, Ok(ReadResult::new(bytes, Some(256))));
+    io.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, Some(256))));
     drop(suffix);
     assert!(!io.has_live_io());
     assert_eq!(io.take_reads(1, &mut reads), 0);
@@ -209,11 +208,11 @@ fn retry_needs_a_sponsor_but_issued_bytes_survive_its_departure() {
             let mut builder = ReadBatchBuilder::default();
             builder.add_fetch_retained(page, true);
             builder.add_announce(ReadTarget::new(obj, ByteRead::range(0, 32)));
-            let mut sponsor = Some(scope.submit_batch(&mut owner, builder, Priority::Demand));
+            let mut sponsor = Some(scope.submit_batch(&mut owner, builder, FetchPriority::Normal));
             let mut listener = ReadBatchBuilder::default();
             let align = Alignment::new(8);
             listener.add_fetch(page.with_alignment(align));
-            let passive = join.submit_batch(&mut peer, listener, Priority::Demand);
+            let passive = join.submit_batch(&mut peer, listener, FetchPriority::Normal);
             let mut reads = Vec::new();
             assert_eq!(io.take_reads(2, &mut reads), 1);
             assert_eq!(reads[0].read, ByteRead::range(0, 64));
@@ -229,7 +228,7 @@ fn retry_needs_a_sponsor_but_issued_bytes_survive_its_departure() {
                 drop(sponsor.take());
             }
             let failed = if short {
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::full(3, 16)),
                     None,
                 ))
@@ -260,7 +259,7 @@ fn retry_needs_a_sponsor_but_issued_bytes_survive_its_departure() {
                 .slice_unaligned(1..33);
             io.complete(
                 reads[1].id,
-                Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),
+                Ok(PhysicalReadResult::new(BufferHandle::new_host(bytes), None)),
             );
             let ReadBatchStep::Ready(Ok(output)) = passive.poll() else {
                 panic!("missing shared delivery")
@@ -291,16 +290,18 @@ fn a_speculative_subscriber_can_share_but_cannot_fund_a_second_attempt() {
         let mut required = ReadBatchBuilder::default();
         required.add_fetch(key);
         required.add_announce(ReadTarget::new(obj, ByteRead::range(0, 32)));
-        let mut owner = Some(scope.submit_batch(&mut scope.session(), required, Priority::Demand));
+        let mut owner =
+            Some(scope.submit_batch(&mut scope.session(), required, FetchPriority::Normal));
         let optional = scope.speculative_child();
         let mut subscriber = ReadBatchBuilder::default();
         subscriber.add_fetch(key);
-        let listener = optional.submit_batch(&mut optional.session(), subscriber, Priority::Demand);
+        let listener =
+            optional.submit_batch(&mut optional.session(), subscriber, FetchPriority::Normal);
         let passive_scope = scope.subscribing_child();
         let mut join = ReadBatchBuilder::default();
         join.add_fetch(key);
         let passive =
-            passive_scope.submit_batch(&mut passive_scope.session(), join, Priority::Demand);
+            passive_scope.submit_batch(&mut passive_scope.session(), join, FetchPriority::Normal);
         let mut reads = Vec::new();
         assert_eq!(io.take_reads(1, &mut reads), 1);
         assert_eq!(reads[0].read.len(), 64);
@@ -317,9 +318,9 @@ fn a_speculative_subscriber_can_share_but_cannot_fund_a_second_attempt() {
         } else {
             assert_eq!(io.take_reads(1, &mut reads), 1);
             assert_eq!(reads[1].read, key.read);
-            assert_eq!(reads[1].priority, Priority::Demand);
+            assert_eq!(reads[1].priority, DispatchPriority::Demand);
             let bytes = BufferHandle::new_host(ByteBuffer::full(7, 32));
-            io.complete(reads[1].id, Ok(ReadResult::new(bytes, None)));
+            io.complete(reads[1].id, Ok(PhysicalReadResult::new(bytes, None)));
             assert!(matches!(listener.poll(), ReadBatchStep::Ready(Ok(_))));
             assert!(matches!(passive.poll(), ReadBatchStep::Ready(Ok(_))));
         }
@@ -347,7 +348,7 @@ fn shared_failure_and_group_cancellation_retire_all_consumers_before_wake() {
             let mut b = ReadBatchBuilder::default();
             b.add_fetch(shared);
             b.add_fetch(page(other));
-            scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+            scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal)
         };
         let first = submit(&root, "first");
         let second = submit(&child, "second");
@@ -396,7 +397,7 @@ fn declined_seed_cannot_dispatch_its_sibling_during_the_same_drain() {
     let mut b = ReadBatchBuilder::default();
     b.add_fetch(target("oversized", 64));
     b.add_fetch(target("sibling", 32));
-    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
     // Both requests fit at publication. Before dispatch the remaining
     // prefetch headroom falls to 48 bytes, enough for only the sibling.
     let _pressure = budget.try_force_acquire(720).expect("concurrent use");
@@ -407,11 +408,11 @@ fn declined_seed_cannot_dispatch_its_sibling_during_the_same_drain() {
     assert!(!io.has_live_io());
     let mut b = ReadBatchBuilder::default();
     b.add_fetch(target("independent", 32));
-    let peer = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let peer = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
     assert_eq!(io.take_reads(1, &mut reads), 1);
     io.complete(
         reads[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(1, 32)),
             None,
         )),
@@ -431,17 +432,15 @@ fn an_independent_poller_cannot_claim_failure_during_sibling_withdrawal() {
                 ByteRead::range(0, 32),
             )
         });
-        let mut batch = Some(ReadBatch::stage(
+        let batch = ReadBatch::stage(
             &mut session,
-            Priority::Demand,
+            FetchPriority::Normal,
             targets
                 .into_iter()
                 .map(|target| (target, MemoryPlacement::Host, false)),
-        ));
-        let Destination::Batch(sink, _) = &session.submits[0].1 else {
-            unreachable!()
-        };
-        let sink = sink.clone();
+        );
+        let sink = batch.sink();
+        let mut batch = Some(batch);
         scope.flush(&mut session);
         let mut reads = Vec::new();
         assert_eq!(io.take_reads(1, &mut reads), 1);
@@ -452,7 +451,7 @@ fn an_independent_poller_cannot_claim_failure_during_sibling_withdrawal() {
             .expect("other target");
         let shard = io.shard(sibling.object).expect("sibling object");
         let held = shard.sub_shards[shard.sub_shard_for_read(sibling.read)]
-            .demand
+            .stripe_demand
             .lock();
         let driver = Arc::clone(&io);
         let completion = thread::spawn(move || {

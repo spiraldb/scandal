@@ -29,7 +29,7 @@ fn groups(scheduler: &IoScheduler, i: usize) -> Arc<Plan> {
 fn complete(scheduler: &IoScheduler, read: PhysicalRead) {
     scheduler.complete(
         read.id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(16)),
             None,
         )),

@@ -46,23 +46,31 @@ impl ScanWorker {
         &self,
         lazy: Arc<dyn LazyNode>,
         speculative: bool,
-    ) -> NodeTask<Arc<Plan>> {
-        NodeTask::for_worker(
+    ) -> (OpenStep, NodeTask<Arc<Plan>>) {
+        // Keep the scope's funding policy paired with the failure path.
+        let (step, scope) = if speculative {
+            // A declined batch may still have other published slots.
+            // Drop just this subtree's remaining interest on completion.
+            (
+                OpenStep::SpeculativeMetadata,
+                Arc::new(self.registration.io_scope.speculative_child()),
+            )
+        } else {
+            (
+                OpenStep::RequiredMetadata,
+                Arc::clone(&self.registration.io_scope),
+            )
+        };
+        let task = NodeTask::for_worker(
             lazy,
             self.planner.request.file_metadata_sink.clone(),
-            if speculative {
-                // A declined batch may still have other published slots.
-                // Drop just this subtree's remaining interest on completion.
-                Arc::new(self.registration.io_scope.speculative_child())
-            } else {
-                Arc::clone(&self.registration.io_scope)
-            },
-            |node, keep, io| {
+            scope,
+            |node, sink, io| {
                 Box::pin(async move {
                     let LazyLayout::Descriptor(source) = node.layout() else {
                         vortex_bail!("file no longer offers metadata discovery");
                     };
-                    let file = source.open(keep.as_deref(), io).await?;
+                    let file = source.open(sink.as_deref(), io).await?;
                     if file.dtype() != node.dtype() {
                         vortex_bail!(
                             "opened metadata changed the descriptor type from {} to {}",
@@ -74,7 +82,8 @@ impl ScanWorker {
                     Ok(Arc::new(Plan::Lazy(file)))
                 })
             },
-        )
+        );
+        (step, task)
     }
 
     pub(super) fn spawn_lazy_task(

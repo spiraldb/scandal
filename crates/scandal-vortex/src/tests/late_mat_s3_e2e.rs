@@ -31,7 +31,7 @@ use vortex_session::VortexSession;
 use crate::VortexPlanBuilder;
 use scandal::compile::ScanProgram;
 use scandal::host::HostScanTelemetry;
-use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult};
+use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult};
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
@@ -67,7 +67,7 @@ struct VortexSimStats {
 fn slice_vortex_read(
     file_bytes: &ByteBuffer,
     read: &ByteRead,
-) -> Result<ReadResult, Arc<VortexError>> {
+) -> Result<PhysicalReadResult, Arc<VortexError>> {
     let total_len = u64::try_from(file_bytes.len()).unwrap_or(u64::MAX);
     let (start, end, align) = match *read {
         ByteRead::Range {
@@ -89,7 +89,7 @@ fn slice_vortex_read(
         )));
     }
     let sliced = file_bytes.slice(s..e).aligned(align);
-    Ok(ReadResult::new(
+    Ok(PhysicalReadResult::new(
         BufferHandle::new_host(sliced),
         Some(total_len),
     ))

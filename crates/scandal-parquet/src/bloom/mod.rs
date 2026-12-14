@@ -16,7 +16,7 @@ use vortex_error::VortexResult;
 
 use scandal::compile::MembershipClause;
 use scandal::format::IndexProbeCounters;
-use scandal::io::{ObjectId, Priority};
+use scandal::io::{FetchPriority, ObjectId};
 use scandal::plan::{EvidenceCost, FieldId, IoCx};
 
 use crate::metadata::{ParquetRangeSlicer, ParquetSchemaMap, pq_err};
@@ -254,7 +254,7 @@ impl ParquetBloomStore {
                         let bufs = ParquetRangeSlicer::fetch_ranges(
                             self.object_id,
                             &ranges,
-                            Priority::Demand,
+                            FetchPriority::Normal,
                             io,
                         )
                         .await?;

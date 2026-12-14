@@ -21,7 +21,7 @@ use crate::ObjectStoreDriver;
 use crate::object_store_driver::ObjectRevision;
 use scandal::cache::{CacheKey, ScanKvCache};
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
-use scandal::io::{IoScheduler, MemoryPlacement, ObjectId, PhysicalRead, ReadResult};
+use scandal::io::{IoScheduler, MemoryPlacement, ObjectId, PhysicalRead, PhysicalReadResult};
 use scandal::kernel::ObjectLatencyProfile;
 
 /// Versioned blocks outlive the route that filled them. Other blocks are private
@@ -361,7 +361,10 @@ impl HostIoDriver for RuntimeIoRouter {
         let _ = self.unregister(id);
     }
 
-    fn execute_read_sync(&self, pr: PhysicalRead) -> Option<SharedVortexResult<ReadResult>> {
+    fn execute_read_sync(
+        &self,
+        pr: PhysicalRead,
+    ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         let obj = pr.object;
         let Some(RegisteredRoute {
             driver: drv, meta, ..
@@ -389,7 +392,7 @@ impl HostIoDriver for RuntimeIoRouter {
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         self.execute_read_with_scheduler(pr, None)
     }
 
@@ -397,7 +400,7 @@ impl HostIoDriver for RuntimeIoRouter {
         &'a self,
         pr: PhysicalRead,
         scheduler: Option<&'a IoScheduler>,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         let obj = pr.object;
         let Some(RegisteredRoute {
             driver: drv, meta, ..

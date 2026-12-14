@@ -61,7 +61,7 @@ use vortex_session::registry::ReadContext;
 use scandal::Waiter;
 use scandal::budget::SegmentBudget;
 use scandal::host::HostIoDriver;
-use scandal::io::{ByteRead, IoScheduler, Priority, ReadBatchBuilder, ReadBatchStep};
+use scandal::io::{ByteRead, FetchPriority, IoScheduler, ReadBatchBuilder, ReadBatchStep};
 use scandal::kernel::ZoneGallop;
 use scandal::operator::merge::{Merge, MergeKey, MergeProgress, MergeStats};
 
@@ -1706,7 +1706,7 @@ async fn fetch_raw_segments(
             ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
         ));
     }
-    let batch = scope.submit_batch(&mut io_sess, builder, Priority::Demand);
+    let batch = scope.submit_batch(&mut io_sess, builder, FetchPriority::Normal);
 
     loop {
         match batch.poll() {
@@ -1934,7 +1934,7 @@ impl vortex_layout::segments::SegmentSource for FetchedMapSegmentSource {
 mod tests {
     use futures::FutureExt;
     use scandal::host::MemoryObjectDriver;
-    use scandal::io::{IoLimits, ObjectSpec, ReadResult, ReadTarget};
+    use scandal::io::{IoLimits, ObjectSpec, PhysicalReadResult, ReadTarget};
 
     use super::*;
 
@@ -1947,7 +1947,7 @@ mod tests {
             let mut session = scope.session();
             let mut builder = ReadBatchBuilder::with_capacity(1);
             builder.add_fetch(ReadTarget::new(object, ByteRead::range(0, 64)));
-            let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
+            let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
             let ReadBatchStep::Blocked(waiter) = batch.poll() else {
                 vortex_bail!("expected an outstanding read");
             };
@@ -1960,7 +1960,7 @@ mod tests {
                 assert!(progress.as_mut().now_or_never().is_none());
             }
             let payload = BufferHandle::new_host(ByteBuffer::full(42, 64));
-            scheduler.complete(reads[0].id, Ok(ReadResult::new(payload, None)));
+            scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(payload, None)));
             assert_eq!(progress.now_or_never(), Some(()));
             assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
         }

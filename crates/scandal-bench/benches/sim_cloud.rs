@@ -4,8 +4,8 @@
 //! Exercises and verifies:
 //! 1. **S3 Coalescing (`CoalesceConfig::object_store()`)**: 64 adjacent 16 KiB column segments
 //!    collapsed into 1 `PhysicalRead` (`SimObjectStore` GET amplification = 64 -> 1!).
-//! 2. **`IoIntent::Announce` Piggybacking**: Sibling projected columns announced without seeding
-//!    their own reads coalesce into nearby `Fetch` reads (`EntryState::Held` + Detach-on-Retain),
+//! 2. **`IoIntent::Hint(ReadHint::Announce)` Piggybacking**: Sibling projected columns announced without seeding
+//!    their own reads coalesce into nearby `Fetch` reads (`DemandEntryState::Held` + Detach-on-Retain),
 //!    achieving zero extra S3 GETs on subsequent projection fetch!
 //! 3. **`RowOrdered` `LIMIT 100` Early Cutoff**: Multi-morsel `RowOrdered` scan stops at exact
 //!    row `100` in strict ordinal order without reading tail morsels!
@@ -50,9 +50,9 @@ use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, EvalCx, FieldId, FieldTable, IoCx, IoIntent, IoLimits,
-    IoRequest, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec, Plan, Priority,
-    ReadBuffers, ReadResult, ReadTarget, RowSet,
+    ByteRead, CoalesceConfig, ColMask, EvalCx, FetchPriority, FieldId, FieldTable, IoCx, IoIntent,
+    IoLimits, IoRequest, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec,
+    PhysicalReadResult, Plan, ReadBuffers, ReadHint, ReadTarget, RowSet,
 };
 use scandal_bench::open::open_planned;
 use scandal_bench::{
@@ -100,7 +100,7 @@ impl LeafNode for CloudColumnLeaf {
         let byte_len = u32::try_from(self.rows * 4).unwrap_or(u32::MAX);
         out.push(IoRequest::new(
             ReadTarget::new(self.object, ByteRead::range(self.offset, byte_len)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         ));
     }
 
@@ -287,9 +287,9 @@ async fn verify_and_bench_s3_coalescing() -> BenchResult {
     Ok(())
 }
 
-/// 2. `IoIntent::Announce` piggybacking assertion: filter column `Fetch` + 8 announced sibling
+/// 2. `IoIntent::Hint(ReadHint::Announce)` piggybacking assertion: filter column `Fetch` + 8 announced sibling
 ///    projection columns coalesce into 1 S3 GET, and subsequent `Fetch` on those 8 columns hits
-///    `EntryState::Held` with **0 additional S3 GETs**!
+///    `DemandEntryState::Held` with **0 additional S3 GETs**!
 async fn verify_and_bench_announce_piggyback() -> BenchResult {
     let mem = Arc::new(InMemory::new());
     let loc = ObjPath::from("announce.bin");
@@ -311,12 +311,12 @@ async fn verify_and_bench_announce_piggyback() -> BenchResult {
     // Stage 1: Fetch filter column at [0..8192) + Announce 8 projection columns across [16K..144K).
     let _ = session.submit(
         ReadTarget::new(obj, ByteRead::range(0, 8192)),
-        IoIntent::Fetch(Priority::Pioneer),
+        IoIntent::Fetch(FetchPriority::Pioneer),
     );
     for p in 1..=8u64 {
         let _ = session.submit(
             ReadTarget::new(obj, ByteRead::range(p * 16_384, 8192)),
-            IoIntent::Announce,
+            IoIntent::Hint(ReadHint::Announce),
         );
     }
     scope.flush(&mut session);
@@ -331,7 +331,7 @@ async fn verify_and_bench_announce_piggyback() -> BenchResult {
             let b = sim.get_range(&loc, offset..offset + u64::from(len)).await?;
             sched.complete(
                 pr.id,
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::from(b)),
                     None,
                 )),
@@ -340,11 +340,11 @@ async fn verify_and_bench_announce_piggyback() -> BenchResult {
     }
 
     // Stage 2: Now issue `Fetch` on all 8 announced projection columns — all 8 MUST resolve
-    // immediately from `EntryState::Held` with 0 additional `PhysicalRead`s / 0 S3 GETs!
+    // immediately from `DemandEntryState::Held` with 0 additional `PhysicalRead`s / 0 S3 GETs!
     for p in 1..=8u64 {
         let _ = session.submit(
             ReadTarget::new(obj, ByteRead::range(p * 16_384, 8192)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
     }
     scope.flush(&mut session);
@@ -453,7 +453,7 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
                         let b = sim.get_range(&loc, offset..offset + u64::from(len)).await?;
                         sched.complete(
                             pr.id,
-                            Ok(ReadResult::new(
+                            Ok(PhysicalReadResult::new(
                                 BufferHandle::new_host(ByteBuffer::from(b)),
                                 None,
                             )),
@@ -729,7 +729,7 @@ async fn bench_rung2_native_vs_http_range() -> BenchResult {
             spec.expected_rows,
         );
 
-        // 3. scandal-parquet (`ParquetFormat` + `IoIntent::Announce` + `Scan`)
+        // 3. scandal-parquet (`ParquetFormat` + `IoIntent::Hint(ReadHint::Announce)` + `Scan`)
         let (ms, cm, sum_ret) = measure_rung2_3x(&http_store, spec.expected_rows, || {
             let st = Arc::clone(&http_store) as Arc<dyn ObjectStore>;
             let p = pq_rel.clone();
@@ -1079,7 +1079,7 @@ async fn run_scandal_parquet_once(
     collect_announce_reads(&plan, &program.masks().total_cols, &mut announce_reqs)?;
     if !announce_reqs.is_empty() {
         for r in announce_reqs {
-            let _ = retain_sess.submit(r.target, IoIntent::Announce);
+            let _ = retain_sess.submit(r.target, IoIntent::Hint(ReadHint::Announce));
         }
         retain_scope.flush(&mut retain_sess);
     }
@@ -1321,7 +1321,7 @@ async fn exec_store_read(
     store: &Arc<dyn ObjectStore>,
     loc: &ObjPath,
     read: ByteRead,
-) -> Result<ReadResult, Arc<vortex::error::VortexError>> {
+) -> Result<PhysicalReadResult, Arc<vortex::error::VortexError>> {
     match read {
         ByteRead::Range {
             offset,
@@ -1334,7 +1334,7 @@ async fn exec_store_read(
                 .await
                 .map_err(|e| Arc::new(vortex_err!("{e}")))?;
             let bb = ByteBuffer::from(bytes).aligned(alignment);
-            Ok(ReadResult::new(BufferHandle::new_host(bb), None))
+            Ok(PhysicalReadResult::new(BufferHandle::new_host(bb), None))
         }
         ByteRead::Suffix { len } => {
             let resp = store
@@ -1353,7 +1353,7 @@ async fn exec_store_read(
                 .await
                 .map_err(|e| Arc::new(vortex_err!("{e}")))?;
             let bb = ByteBuffer::from(bytes).aligned(read.alignment());
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(bb),
                 Some(total_size),
             ))

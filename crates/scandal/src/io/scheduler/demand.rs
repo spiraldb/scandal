@@ -1,4 +1,4 @@
-//! Per-object `Demand` state machine, ordered seed index, and bidirectional range coalescing.
+//! Per-stripe `StripeDemand` state machine, ordered seed index, and bidirectional range coalescing.
 
 #[cfg(test)]
 mod properties;
@@ -21,7 +21,7 @@ use crate::io::read_batch::{BatchSink, BatchSlotId};
 use crate::io::scope::ScopeId;
 use crate::io::session::{CompletionSink, SessionId, SessionInbox};
 use crate::io::types::{
-    ByteRead, CoalesceConfig, Completion, IoIntent, IoRequestId, MemoryPlacement, Priority,
+    ByteRead, CoalesceConfig, DispatchPriority, IoRequestId, IoResponse, MemoryPlacement, ReadHint,
 };
 use crate::sync::Callbacks;
 
@@ -30,10 +30,10 @@ use super::reservation::ReadReservation;
 use super::seeds::{Seeds, Ticket};
 
 pub(super) type DemandKey = (ByteRead, MemoryPlacement);
-pub(super) type Members = SmallVec<[DemandKey; 1]>;
-pub(super) type SessionDeliveries = SmallVec<[(SessionId, Arc<SessionInbox>, Vec<Completion>); 2]>;
+pub(super) type ReadMemberKeys = SmallVec<[DemandKey; 1]>;
+pub(super) type ResponsesBySession = SmallVec<[(SessionId, Arc<SessionInbox>, Vec<IoResponse>); 2]>;
 pub(super) type BatchSlotCompletion = (BatchSlotId, SharedVortexResult<BufferHandle>);
-pub(super) type BatchDeliveries =
+pub(super) type ResponsesByBatch =
     SmallVec<[(usize, BatchSink, SmallVec<[BatchSlotCompletion; 1]>); 2]>;
 
 /// Buffer owners and budget wakers can reenter the scheduler. Keep both
@@ -73,7 +73,7 @@ impl DeferredCacheDrops {
 
     pub(super) fn entry(&mut self, removed: Option<DemandEntry>) {
         if let Some(entry) = removed
-            && let EntryState::Held {
+            && let DemandEntryState::Held {
                 buffer, _permit, ..
             } = entry.state
         {
@@ -86,14 +86,14 @@ impl DeferredCacheDrops {
     }
 }
 
-pub(super) type ImmediateHit = (
+pub(super) type ImmediateResponse = (
     CompletionSink,
     SharedVortexResult<(BufferHandle, Alignment, Option<std::ops::Range<usize>>)>,
 );
 
 /// Explicit lifecycle state of a logical [`ByteRead`] entry inside an `ObjectShard` (`AGENTS.md` #3).
-pub(super) enum EntryState {
-    /// Queued in `Demand`, optionally seeded in `Demand::seeds` at `(Priority, seq)`.
+pub(super) enum DemandEntryState {
+    /// Queued in `StripeDemand`, optionally seeded in `StripeDemand::seeds` at `(DispatchPriority, seq)`.
     Wanted { seed_key: Option<Ticket> },
     /// Merged into an active `PhysicalRead` currently dispatched to the external I/O driver.
     InFlight,
@@ -107,11 +107,11 @@ pub(super) enum EntryState {
     },
 }
 
-pub(super) struct FetchWaiter {
+pub(super) struct FetchSubscriber {
     /// The highest priority among live subscribers determines the credit
     /// available to a queued transfer.
     /// A passive join has no authority to start a transfer.
-    pub(super) priority: Option<Priority>,
+    pub(super) priority: Option<DispatchPriority>,
     /// This consumer cannot shed a wider allocation under hard pressure.
     pub(super) extent: Extent,
     pub(super) live: super::LiveFetch,
@@ -126,48 +126,65 @@ pub(super) struct FetchWaiter {
 /// A one-shot cache interest. Announcements may piggyback on another
 /// transfer, whereas a prefetch may also start one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Hint {
-    Announce,
-    Prefetch,
-    Ahead(SessionId, IoRequestId, IoIntent),
+pub(super) enum RetentionInterest {
+    Scope(ReadHint),
+    ReadAhead {
+        owner: (SessionId, IoRequestId),
+        hint: ReadHint,
+    },
+}
+
+impl RetentionInterest {
+    fn hint(self) -> ReadHint {
+        match self {
+            Self::Scope(hint) | Self::ReadAhead { hint, .. } => hint,
+        }
+    }
+
+    pub(super) fn owner(self) -> Option<(SessionId, IoRequestId)> {
+        match self {
+            Self::Scope(_) => None,
+            Self::ReadAhead { owner, .. } => Some(owner),
+        }
+    }
 }
 
 pub(super) struct Retainer {
     pub alignment: Alignment,
     pub scope: ScopeId,
-    pub hint: Hint,
+    pub interest: RetentionInterest,
 }
 
 impl Retainer {
     pub fn consumed_by(&self, scope: ScopeId) -> bool {
-        !matches!(self.hint, Hint::Ahead(..)) && self.scope == scope
+        self.interest.owner().is_none() && self.scope == scope
     }
 }
 
 pub(super) struct DemandEntry {
-    pub(super) state: EntryState,
+    pub(super) state: DemandEntryState,
     /// Active `Fetch` subscribers awaiting completion delivery.
-    pub(super) fetches: SmallVec<[FetchWaiter; 2]>,
-    /// One-shot retaining scopes (`Announce` or `Prefetch`) keeping coalesced hits in `EntryState::Held`
+    pub(super) subscribers: SmallVec<[FetchSubscriber; 2]>,
+    /// One-shot retaining scopes (`Announce` or `Prefetch`) keeping coalesced hits in `DemandEntryState::Held`
     /// until the first `Fetch` from that scope consumes them.
     pub(super) retainers: SmallVec<[Retainer; 2]>,
     /// Multi-consumer retaining scopes (`IoRequest::scope_retain`) keeping shared segments (e.g.
     /// multi-morsel column chunks, `Dict::values`, straddled `List` elements, zone stats) in
-    /// `EntryState::Held` across sibling workers sharing one `IoScope` until budget-evicted or dropped.
+    /// `DemandEntryState::Held` across sibling workers sharing one `IoScope` until budget-evicted or dropped.
     pub(super) shared_scopes: SmallVec<[ScopeId; 2]>,
 }
 
 impl DemandEntry {
     pub(super) fn has_retry(&self) -> bool {
-        self.fetches
+        self.subscribers
             .iter()
-            .any(|fetch| fetch.extent == Extent::Retry)
+            .any(|subscriber| subscriber.extent == Extent::Retry)
     }
 
     pub(super) fn required_alignment(&self) -> Option<Alignment> {
-        self.fetches
+        self.subscribers
             .iter()
-            .filter(|f| f.priority.is_some_and(|p| p != Priority::Prefetch))
+            .filter(|f| f.priority.is_some_and(|p| p.is_required()))
             .map(|f| f.alignment)
             .max()
     }
@@ -177,7 +194,7 @@ impl DemandEntry {
     pub(super) fn alignment(&self) -> Alignment {
         self.required_alignment()
             .or_else(|| {
-                self.fetches
+                self.subscribers
                     .iter()
                     .filter(|f| f.priority.is_some())
                     .map(|f| f.alignment)
@@ -188,90 +205,87 @@ impl DemandEntry {
     }
 
     pub(super) fn commit_retention(&mut self) {
-        for fetch in &self.fetches {
-            if fetch.retain && !self.shared_scopes.contains(&fetch.scope_id) {
-                self.shared_scopes.push(fetch.scope_id);
+        for subscriber in &self.subscribers {
+            if subscriber.retain && !self.shared_scopes.contains(&subscriber.scope_id) {
+                self.shared_scopes.push(subscriber.scope_id);
             }
         }
     }
 
-    pub(super) fn retain(&mut self, hint: Retainer) {
+    pub(super) fn retain(&mut self, retainer: Retainer) {
         for previous in &mut self.retainers {
-            if previous.scope != hint.scope {
+            if previous.scope != retainer.scope {
                 continue;
             }
-            if previous.hint == hint.hint {
-                previous.alignment = previous.alignment.max(hint.alignment);
+            if previous.interest == retainer.interest {
+                previous.alignment = previous.alignment.max(retainer.alignment);
                 return;
             }
-            if !matches!(previous.hint, Hint::Ahead(..)) && !matches!(hint.hint, Hint::Ahead(..)) {
-                previous.alignment = previous.alignment.max(hint.alignment);
-                previous.hint = Hint::Prefetch;
+            if previous.interest.owner().is_none() && retainer.interest.owner().is_none() {
+                previous.alignment = previous.alignment.max(retainer.alignment);
+                previous.interest = RetentionInterest::Scope(ReadHint::Prefetch);
                 return;
             }
         }
-        self.retainers.push(hint);
+        self.retainers.push(retainer);
     }
 
     /// A hint sponsors one attempt. After a decline, an incompatible
     /// cache hit or an isolated retry it may still share the next result,
     /// but only a surviving required consumer may fund that retry.
     #[must_use]
-    pub(super) fn reopen(&mut self, seed_key: Option<Ticket>) -> EntryState {
-        for fetch in &mut self.fetches {
-            if fetch.priority == Some(Priority::Prefetch) {
-                fetch.priority = None;
+    pub(super) fn reopen(&mut self, seed_key: Option<Ticket>) -> DemandEntryState {
+        for subscriber in &mut self.subscribers {
+            if subscriber.priority == Some(DispatchPriority::Speculative) {
+                subscriber.priority = None;
             }
         }
         for retainer in &mut self.retainers {
-            retainer.hint = match retainer.hint {
-                Hint::Ahead(session, id, _) => Hint::Ahead(session, id, IoIntent::Announce),
-                Hint::Announce | Hint::Prefetch => Hint::Announce,
-            };
+            match &mut retainer.interest {
+                RetentionInterest::ReadAhead { hint, .. } | RetentionInterest::Scope(hint) => {
+                    *hint = ReadHint::Announce;
+                }
+            }
         }
-        std::mem::replace(&mut self.state, EntryState::Wanted { seed_key })
+        std::mem::replace(&mut self.state, DemandEntryState::Wanted { seed_key })
     }
 
     /// A passive sibling can join this session's wave, never initiate it.
     pub(super) fn seeds_for(&self, id: SessionId) -> bool {
-        self.fetches
+        self.subscribers
             .iter()
             .any(|w| w.priority.is_some() && w.session_id == id)
-            || self.retainers.iter().any(
-                |r| matches!(r.hint, Hint::Ahead(session, _, IoIntent::Prefetch) if session == id),
-            )
+            || self.retainers.iter().any(|r| {
+                r.interest.hint() == ReadHint::Prefetch
+                    && r.interest.owner().is_some_and(|(session, _)| session == id)
+            })
     }
 
     pub(super) fn has_session(&self, id: SessionId) -> bool {
-        self.fetches
+        self.subscribers
             .iter()
             .any(|w| w.priority.is_some() && w.session_id == id)
             || self
                 .retainers
                 .iter()
-                .any(|r| matches!(r.hint, Hint::Ahead(session, _, _) if id == session))
+                .any(|r| r.interest.owner().is_some_and(|(session, _)| session == id))
     }
 
     /// An issued transfer can outlive its sponsor while a subscriber waits.
     pub(super) fn needs_flight(&self) -> bool {
-        !self.fetches.is_empty() || self.live_priority().is_some()
+        !self.subscribers.is_empty() || self.live_priority().is_some()
     }
 
-    pub(super) fn live_priority(&self) -> Option<Priority> {
-        self.fetches
+    pub(super) fn live_priority(&self) -> Option<DispatchPriority> {
+        self.subscribers
             .iter()
-            .filter_map(|fetch| fetch.priority)
+            .filter_map(|subscriber| subscriber.priority)
             .min()
             .or_else(|| {
                 self.retainers
                     .iter()
-                    .any(|r| {
-                        matches!(
-                            r.hint,
-                            Hint::Prefetch | Hint::Ahead(_, _, IoIntent::Prefetch)
-                        )
-                    })
-                    .then_some(Priority::Prefetch)
+                    .any(|r| r.interest.hint() == ReadHint::Prefetch)
+                    .then_some(DispatchPriority::Speculative)
             })
     }
 
@@ -280,14 +294,14 @@ impl DemandEntry {
     pub(super) fn has_required_seed(&self) -> bool {
         matches!(
             self.state,
-            EntryState::Wanted {
-                seed_key: Some((Priority::Pioneer | Priority::Demand, _)),
+            DemandEntryState::Wanted {
+                seed_key: Some((DispatchPriority::Pioneer | DispatchPriority::Demand, _)),
             }
         )
     }
 
     pub(super) fn has_consumers(&self) -> bool {
-        !self.fetches.is_empty() || !self.retainers.is_empty() || !self.shared_scopes.is_empty()
+        !self.subscribers.is_empty() || !self.retainers.is_empty() || !self.shared_scopes.is_empty()
     }
 }
 
@@ -295,7 +309,7 @@ pub(super) struct InFlightGroup {
     pub(super) physical_read: ByteRead,
     pub(super) placement: MemoryPlacement,
     pub(super) reservation: ReadReservation,
-    pub(super) members: Members,
+    pub(super) member_keys: ReadMemberKeys,
     /// A hint may disappear before completion, but its bytes are still
     /// part of the physical transfer the driver was asked to perform.
     pub(super) speculative_span: bool,
@@ -372,7 +386,7 @@ impl CoalescedSlab {
     }
 }
 
-pub(super) struct Demand {
+pub(super) struct StripeDemand {
     /// Set under the demand lock before draining, including for flushes that pinned the old shard.
     pub(super) retired: bool,
     pub(super) retained: usize,
@@ -394,7 +408,7 @@ pub(super) struct Demand {
     pub(super) gap_slabs: VecDeque<CoalescedSlab>,
 }
 
-impl Demand {
+impl StripeDemand {
     pub(super) fn new() -> Self {
         Self {
             retired: false,
@@ -421,10 +435,10 @@ impl Demand {
     pub(super) fn accepts_backing(
         &self,
         physical: ByteRead,
-        members: &[DemandKey],
+        member_keys: &[DemandKey],
         available: usize,
     ) -> bool {
-        if members.len() <= 1 {
+        if member_keys.len() <= 1 {
             return true;
         }
         let ByteRead::Range {
@@ -435,7 +449,7 @@ impl Demand {
         };
         let mut owner = None;
         let mut spans = SmallVec::<[(u64, u64); 4]>::new();
-        for key in members {
+        for key in member_keys {
             // Coverage comes only from slots which can take this result.
             // An uncovered suffix may be reissued under a separate grant.
             if !physical.covers(key.0, available) {
@@ -448,14 +462,16 @@ impl Demand {
                 return false;
             };
             let mut direct = false;
-            for fetch in &entry.fetches {
-                // Optional waiters cannot expand or veto a required transfer.
-                if fetch.extent != Extent::Covered
-                    || fetch.priority.is_none_or(|p| p == Priority::Prefetch)
+            for subscriber in &entry.subscribers {
+                // Optional subscribers cannot expand or veto a required transfer.
+                if subscriber.extent != Extent::Covered
+                    || subscriber
+                        .priority
+                        .is_none_or(|p| p == DispatchPriority::Speculative)
                 {
                     continue;
                 }
-                let CompletionSink::Batch { batch, .. } = &fetch.sink else {
+                let CompletionSink::Batch { batch, .. } = &subscriber.sink else {
                     if key.0.len() < physical.len() {
                         return false;
                     }
@@ -510,18 +526,21 @@ impl Demand {
         seed_align: Alignment,
         cfg: Option<CoalesceConfig>,
         session_filter: Option<SessionId>,
-    ) -> (ByteRead, Members) {
+    ) -> (ByteRead, ReadMemberKeys) {
         let mut start = seed_offset;
         let mut end = seed_offset.saturating_add(u64::from(seed_len));
         let mut max_align = seed_align;
-        let mut members = Members::new();
-        members.push((
+        let mut member_keys = ReadMemberKeys::new();
+        member_keys.push((
             ByteRead::range_aligned(seed_offset, seed_len, seed_align),
             seed_placement,
         ));
 
         let Some(config) = cfg else {
-            return (ByteRead::range_aligned(start, seed_len, max_align), members);
+            return (
+                ByteRead::range_aligned(start, seed_len, max_align),
+                member_keys,
+            );
         };
 
         if u64::from(seed_len) < config.max_size {
@@ -582,14 +601,15 @@ impl Demand {
                         gap <= config.unconditional_gap || span <= total_useful.saturating_mul(2);
                     if allows {
                         for (so, sl, sa) in skipped_right.drain(..) {
-                            members.push((ByteRead::range_aligned(so, sl, sa), seed_placement));
+                            member_keys.push((ByteRead::range_aligned(so, sl, sa), seed_placement));
                         }
                         start = aligned_start;
                         end = cand_end;
                         max_align = cand_align;
                         useful_bytes = total_useful;
                         right_cov_end = cov_e;
-                        members.push((ByteRead::range_aligned(off, len, align), seed_placement));
+                        member_keys
+                            .push((ByteRead::range_aligned(off, len, align), seed_placement));
                     } else {
                         skipped_right.push((off, len, align));
                     }
@@ -634,14 +654,15 @@ impl Demand {
                         gap <= config.unconditional_gap || span <= total_useful.saturating_mul(2);
                     if allows {
                         for (so, sl, sa) in skipped_left.drain(..) {
-                            members.push((ByteRead::range_aligned(so, sl, sa), seed_placement));
+                            member_keys.push((ByteRead::range_aligned(so, sl, sa), seed_placement));
                         }
                         start = aligned_start;
                         end = cand_end;
                         max_align = cand_align;
                         useful_bytes = total_useful;
                         left_cov_start = cov_s;
-                        members.push((ByteRead::range_aligned(off, len, align), seed_placement));
+                        member_keys
+                            .push((ByteRead::range_aligned(off, len, align), seed_placement));
                     } else {
                         skipped_left.push((off, len, align));
                     }
@@ -651,33 +672,30 @@ impl Demand {
 
         let phys_len = u32::try_from(end - start).unwrap_or(u32::MAX);
         let physical = ByteRead::range_aligned(start, phys_len, max_align);
-        (physical, members)
+        (physical, member_keys)
     }
 
-    /// Commits `members` to `EntryState::InFlight` and strips them from `wanted_ranges`.
-    pub(super) fn commit_coalesced_members(&mut self, members: &[DemandKey]) -> bool {
-        let mut speculative_span = false;
-        for &m in members {
+    /// Commits `members` to `DemandEntryState::InFlight` and strips them from `wanted_ranges`.
+    pub(super) fn commit_coalesced_members(&mut self, member_keys: &[DemandKey]) {
+        for &m in member_keys {
             if let Some(m_entry) = self.entries.get_mut(&m) {
-                speculative_span |= !m_entry.has_required_seed();
-                if let EntryState::Wanted {
+                if let DemandEntryState::Wanted {
                     seed_key: Some(ticket),
                 } = m_entry.state
                 {
                     self.seeds.remove(ticket);
                 }
-                m_entry.state = EntryState::InFlight;
+                m_entry.state = DemandEntryState::InFlight;
             }
         }
         if !self.wanted_ranges.is_empty() {
-            for &member in members {
+            for &member in member_keys {
                 self.remove_wanted(member);
             }
         }
-        speculative_span
     }
 
-    /// Evicts retained `gap_slabs` (first) and `EntryState::Held` Host slices up to `target_bytes`.
+    /// Evicts retained `gap_slabs` (first) and `DemandEntryState::Held` Host slices up to `target_bytes`.
     pub(super) fn evict_held_host_bytes(
         &mut self,
         target_bytes: usize,
@@ -699,7 +717,7 @@ impl Demand {
         let target_bytes = self.retained - target;
         for (&key, entry) in &self.entries {
             if key.1 == MemoryPlacement::Host
-                && let EntryState::Held { buffer, .. } = &entry.state
+                && let DemandEntryState::Held { buffer, .. } = &entry.state
             {
                 held_keys.push(key);
                 planned_reclaim = planned_reclaim.saturating_add(buffer.len());
@@ -710,7 +728,8 @@ impl Demand {
         }
         for key in held_keys {
             let removed = self.entries.remove(&key);
-            if let Some(EntryState::Held { buffer, .. }) = removed.as_ref().map(|e| &e.state) {
+            if let Some(DemandEntryState::Held { buffer, .. }) = removed.as_ref().map(|e| &e.state)
+            {
                 self.retained -= buffer.len();
             }
             retired.entry(removed);

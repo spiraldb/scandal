@@ -17,7 +17,7 @@ use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
 use crate::stream::{COMPUTE_PER_TURN, PumpExecutor};
 use scandal::budget::SegmentBudget;
-use scandal::io::{IoScheduler, PhysicalRead, PhysicalReadId, ReadResult};
+use scandal::io::{IoScheduler, PhysicalRead, PhysicalReadId, PhysicalReadResult};
 use scandal::operator::scan::{AccumulatorSet, Scan, WorkerProgress};
 use scandal::sync::Waiter;
 use vortex_array::ExecutionCtx;
@@ -606,7 +606,7 @@ impl PumpRead {
         self.complete(result);
     }
 
-    fn complete(self, result: SharedVortexResult<ReadResult>) {
+    fn complete(self, result: SharedVortexResult<PhysicalReadResult>) {
         let bytes = self.ack.complete(result);
         self.task.0.record_bytes(bytes);
     }
@@ -826,8 +826,8 @@ mod tests {
     use scandal::budget::SegmentBudget;
     use scandal::host::{HostIoDriver, MemoryObjectDriver};
     use scandal::io::{
-        ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead,
-        Priority, ReadBatchBuilder, ReadResult, ReadTarget,
+        ByteRead, FetchPriority, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec,
+        PhysicalRead, PhysicalReadResult, ReadBatchBuilder, ReadTarget,
     };
     use scandal::operator::scan::ScanRequest;
     use scandal::operator::scan::{Scan, ScanOrder};
@@ -848,11 +848,11 @@ mod tests {
         fn execute_read<'a>(
             &'a self,
             _pr: PhysicalRead,
-        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+        ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
             Box::pin(async {
                 self.started.notify_one();
                 self.finish.notified().await;
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::full(0x55, 64)),
                     None,
                 ))
@@ -874,18 +874,24 @@ mod tests {
             true
         }
 
-        fn execute_read_sync(&self, read: PhysicalRead) -> Option<SharedVortexResult<ReadResult>> {
+        fn execute_read_sync(
+            &self,
+            read: PhysicalRead,
+        ) -> Option<SharedVortexResult<PhysicalReadResult>> {
             if self.fallback_first && read.read == ByteRead::range(0, 32) {
                 return None;
             }
             assert_ne!(read.read, ByteRead::range(32, 32), "injected storage panic");
-            Some(Ok(ReadResult::new(
+            Some(Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(0, 32)),
                 None,
             )))
         }
 
-        fn execute_read(&self, _: PhysicalRead) -> BoxFuture<'_, SharedVortexResult<ReadResult>> {
+        fn execute_read(
+            &self,
+            _: PhysicalRead,
+        ) -> BoxFuture<'_, SharedVortexResult<PhysicalReadResult>> {
             unreachable!()
         }
     }
@@ -918,7 +924,7 @@ mod tests {
         for i in 0..4 {
             let _ = session.submit(
                 ReadTarget::new(obj, ByteRead::range(i * 32, 32)),
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             );
         }
         scope.flush(&mut session);
@@ -936,7 +942,7 @@ mod tests {
         assert_eq!(budget.total_bytes(), 0);
         let _ = session.submit(
             ReadTarget::new(obj, ByteRead::range(64, 32)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         scope.flush(&mut session);
         assert_eq!(pump.drive_inline_sync(4, None), 1);
@@ -966,7 +972,7 @@ mod tests {
         let mut session = scope.session();
         let _ = session.submit(
             ReadTarget::new(object, ByteRead::range(0, 64)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         scope.flush(&mut session);
 
@@ -1024,7 +1030,7 @@ mod tests {
                     let _activity = pump.acquire_activity();
                     let _ = session.submit(
                         ReadTarget::new(object, ByteRead::range(0, 64)),
-                        IoIntent::Fetch(Priority::Demand),
+                        IoIntent::Fetch(FetchPriority::Normal),
                     );
                     scope.flush(&mut session);
                     pump.kick();
@@ -1095,7 +1101,7 @@ mod tests {
                 let mut session = scope.session();
                 let _ = session.submit(
                     ReadTarget::new(object, ByteRead::range(0, 64)),
-                    IoIntent::Fetch(Priority::Demand),
+                    IoIntent::Fetch(FetchPriority::Normal),
                 );
                 scope.flush(&mut session);
                 pump.kick();
@@ -1186,7 +1192,7 @@ mod tests {
         for shutdown in [false, true] {
             let _ = session.submit(
                 ReadTarget::new(object, ByteRead::range(0, 64)),
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             );
             scope.flush(&mut session);
             pump.kick();
@@ -1229,7 +1235,7 @@ mod tests {
         let mut session = scope.session();
         let _ = session.submit(
             ReadTarget::new(obj, ByteRead::range(0, 64)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         scope.flush(&mut session);
         let (read, ack) = sched
@@ -1250,7 +1256,7 @@ mod tests {
         pump.shutdown();
         let _ = session.submit(
             ReadTarget::new(obj, ByteRead::range(0, 64)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         scope.flush(&mut session);
         pump.kick_for_session(session.id());
@@ -1273,7 +1279,7 @@ mod tests {
         let mut session = scope.session();
         let _ = session.submit(
             ReadTarget::new(obj, ByteRead::range(0, 64)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         scope.flush(&mut session);
         let (pr, ack) = sched
@@ -1306,7 +1312,7 @@ mod tests {
             let mut reads = ReadBatchBuilder::default();
             reads.add_announce(ReadTarget::new(object, ByteRead::range(0, 32)));
             reads.add_fetch(key);
-            let batch = first.submit_batch(&mut first.session(), reads, Priority::Demand);
+            let batch = first.submit_batch(&mut first.session(), reads, FetchPriority::Normal);
             let (read, ack) = io
                 .issue_owned_reads(None, 1)
                 .next()
@@ -1314,13 +1320,13 @@ mod tests {
             assert_eq!(read.read.len(), 64);
             let mut join = ReadBatchBuilder::default();
             join.add_fetch(key);
-            let late = second.submit_batch(&mut second.session(), join, Priority::Demand);
+            let late = second.submit_batch(&mut second.session(), join, FetchPriority::Normal);
             assert!(!io.has_formable_io());
             pump.kick();
             if retry {
                 ack.complete(Err(Arc::new(vortex_err!("wider transfer unavailable"))));
             } else {
-                ack.complete(Ok(ReadResult::new(
+                ack.complete(Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::full(7, 64)),
                     None,
                 )));
@@ -1357,7 +1363,7 @@ mod tests {
         let submit = |at| {
             let mut requests = ReadBatchBuilder::default();
             requests.add_fetch(ReadTarget::new(object, ByteRead::range(at, 64)));
-            scope.submit_batch(&mut scope.session(), requests, Priority::Demand)
+            scope.submit_batch(&mut scope.session(), requests, FetchPriority::Normal)
         };
         let first = submit(0);
         let (_, ack) = scheduler
@@ -1405,7 +1411,7 @@ mod tests {
                 let off = u64::try_from(i * 4096).unwrap_or(0);
                 builder.add_fetch(ReadTarget::new(obj, ByteRead::range(off, 64)));
             }
-            let batch = scope.submit_batch(&mut sess, builder, Priority::Demand);
+            let batch = scope.submit_batch(&mut sess, builder, FetchPriority::Normal);
 
             // Single `kick()` drains `INLINE_SYNC_KICK_BUDGET` inline and hands remaining reads
             // to the background pump without losing wakeups even if the caller never kicks again!

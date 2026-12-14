@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
-use scandal::io::{ByteRead, ObjectId, Priority, ReadTarget};
+use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadTarget};
 use scandal::plan::{FieldId, IoCx};
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
@@ -55,7 +55,7 @@ impl VortexFileNode {
                     Some(handle) => handle.clone(),
                     None => {
                         let target = ReadTarget::new(object, map.read);
-                        io.submit_fetch([target], Priority::Pioneer)
+                        io.submit_fetch([target], FetchPriority::Pioneer)
                             .wait()
                             .await?
                             .pop()
@@ -253,7 +253,10 @@ impl VortexFileNode {
         drop(tail);
         if !wanted.is_empty() {
             let targets = wanted.iter().map(|&(_, target)| target);
-            let handles = io.submit_fetch(targets, Priority::Pioneer).wait().await?;
+            let handles = io
+                .submit_fetch(targets, FetchPriority::Pioneer)
+                .wait()
+                .await?;
             segments.extend(wanted.into_iter().map(|(id, _)| id).zip(handles));
         }
         Ok(segments)

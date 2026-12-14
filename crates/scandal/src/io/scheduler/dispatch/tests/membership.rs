@@ -2,7 +2,7 @@
 use crate::budget::SegmentBudget;
 use crate::io::scheduler::tests::Host;
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, Priority,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec,
     ReadBatchBuilder, ReadTarget,
 };
 use std::sync::Arc;
@@ -26,7 +26,7 @@ fn pricing_cannot_spend_a_withdrawn_siblings_turn_on_its_replacement() {
     let submit = move |offset| {
         let mut builder = ReadBatchBuilder::default();
         builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset, 8)));
-        scope.submit_batch(&mut scope.session(), builder, Priority::Demand)
+        scope.submit_batch(&mut scope.session(), builder, FetchPriority::Normal)
     };
     let first = submit(0);
     let second = submit(64);
@@ -60,7 +60,7 @@ fn memory_blocked_pioneer_does_not_wake_its_own_driver() {
     let mut session = scope.session();
     let _ = session.submit(
         ReadTarget::new(object, ByteRead::range(0, 60)),
-        IoIntent::Fetch(Priority::Pioneer),
+        IoIntent::Fetch(FetchPriority::Pioneer),
     );
     scope.flush(&mut session);
     let memory = budget.waiter();

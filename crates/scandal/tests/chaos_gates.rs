@@ -200,7 +200,7 @@ fn s4_large_list_statpopgen_fanout_drops_offsets_permit() {
     let budget = SegmentBudget::new(1024 * 1024);
     let permit = match budget.try_acquire(
         4096,
-        scandal::budget::BudgetIntent::Demand(scandal::budget::PioneerKey::new(0, 0, 0)),
+        scandal::budget::BudgetIntent::RankedDemand(scandal::budget::PioneerKey::new(0, 0, 0)),
     ) {
         scandal::budget::BudgetAcquire::Granted(p) => Some(p),
         _ => panic!("expected permit"),

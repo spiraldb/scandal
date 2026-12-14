@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use super::demand::DemandKey;
-use crate::io::Priority;
+use crate::io::DispatchPriority;
 
-pub(super) type Ticket = (Priority, u64);
+pub(super) type Ticket = (DispatchPriority, u64);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Pass {
@@ -18,7 +18,7 @@ pub(super) enum Pass {
 
 impl Pass {
     fn bounds(self) -> (std::ops::Bound<Ticket>, std::ops::Bound<Ticket>) {
-        let start = (Priority::Demand, 0);
+        let start = (DispatchPriority::Demand, 0);
         match self {
             Self::Pioneer => (Unbounded, Excluded(start)),
             Self::Ordinary => (Included(start), Unbounded),
@@ -48,7 +48,7 @@ impl Seeds {
     pub(super) fn has_pioneer(&self) -> bool {
         matches!(
             self.index.first_key_value(),
-            Some(((Priority::Pioneer, _), _))
+            Some(((DispatchPriority::Pioneer, _), _))
         )
     }
 
@@ -56,7 +56,7 @@ impl Seeds {
         self.index.values().copied()
     }
 
-    pub(super) fn insert(&mut self, key: DemandKey, priority: Priority) -> Ticket {
+    pub(super) fn insert(&mut self, key: DemandKey, priority: DispatchPriority) -> Ticket {
         let ticket = (priority, self.next);
         self.next = self.next.wrapping_add(1);
         self.restore(ticket, key);
@@ -81,7 +81,7 @@ impl Seeds {
         &mut self,
         token: &mut Option<Ticket>,
         key: DemandKey,
-        priority: Option<Priority>,
+        priority: Option<DispatchPriority>,
     ) {
         if let Some(old) = token.take() {
             self.remove(old);

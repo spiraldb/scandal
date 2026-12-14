@@ -6,7 +6,7 @@ use std::sync::Arc;
 use vortex_error::VortexResult;
 
 use crate::io::{
-    IoRequest, IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder,
+    FetchPriority, IoRequest, IoScheduler, IoScope, IoSession, ReadBatch, ReadBatchBuilder,
 };
 use crate::plan::ReadBuffers;
 use crate::sync::Waiter;
@@ -81,7 +81,7 @@ impl PageReads {
         }
         let batch = next
             .scope
-            .submit_batch(&mut next.session, builder, Priority::Demand);
+            .submit_batch(&mut next.session, builder, FetchPriority::Normal);
         if empty {
             if let Some(active) = &self.active {
                 active.scope.clear();

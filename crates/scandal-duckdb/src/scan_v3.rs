@@ -311,7 +311,7 @@ mod tests {
     use scandal::io::IoLimits;
     use scandal::io::IoScheduler;
     use scandal::io::ObjectSpec;
-    use scandal::io::ReadResult;
+    use scandal::io::PhysicalReadResult;
     use scandal::operator::scan::Scan;
     use scandal::operator::scan::ScanOrder;
     use scandal::operator::scan::ScanRequest;
@@ -366,7 +366,7 @@ mod tests {
             _object_id: scandal::io::ObjectId,
             location: &str,
             read: ByteRead,
-        ) -> VortexResult<ReadResult> {
+        ) -> VortexResult<PhysicalReadResult> {
             read_with(
                 read,
                 || Ok(fs::metadata(location)?.len()),

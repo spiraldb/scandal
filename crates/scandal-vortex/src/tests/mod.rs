@@ -59,7 +59,7 @@ use vortex_session::VortexSession;
 use scandal::budget::SegmentBudget;
 use scandal::compile::ScanProgram;
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
+    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
@@ -96,7 +96,7 @@ pub(super) fn slice_in_memory_read(
     file_bytes: &ByteBuffer,
     total_len: u64,
     read: &ByteRead,
-) -> Result<ReadResult, Arc<VortexError>> {
+) -> Result<PhysicalReadResult, Arc<VortexError>> {
     let (start, end, align) = match *read {
         ByteRead::Range {
             offset,
@@ -117,7 +117,7 @@ pub(super) fn slice_in_memory_read(
         )));
     }
     let sliced = file_bytes.slice(s..e).aligned(align);
-    Ok(ReadResult::new(
+    Ok(PhysicalReadResult::new(
         BufferHandle::new_host(sliced),
         Some(total_len),
     ))

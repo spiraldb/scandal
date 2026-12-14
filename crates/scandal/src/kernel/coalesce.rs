@@ -1,5 +1,30 @@
 //! Physical read coalescing configuration (`CoalesceConfig`).
 
+use std::ops::Range;
+
+use smallvec::SmallVec;
+
+/// Does the union of required members cover every optional byte?
+/// A hint that bridges a gap between two required ranges still adds risk.
+/// Only mixed, multi-member ranges need this check.
+pub(crate) fn covered_by_demand(members: impl Iterator<Item = (Range<u64>, bool)>) -> bool {
+    let mut spans: SmallVec<[_; 8]> = members.collect();
+    spans.sort_unstable_by_key(|(span, required)| (span.start, !required));
+    let mut covered_end = 0;
+    let mut needed_end = 0;
+    for (span, required) in spans {
+        if span.start > covered_end && (needed_end > covered_end || !required) {
+            return false;
+        }
+        if required {
+            covered_end = covered_end.max(span.end);
+        } else {
+            needed_end = needed_end.max(span.end);
+        }
+    }
+    covered_end >= needed_end
+}
+
 /// Byte-distance, total-span, and read-amplification bounds for physical read coalescing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CoalesceConfig {
@@ -69,5 +94,32 @@ impl CoalesceConfig {
     #[must_use]
     pub const fn object_storage() -> Self {
         Self::object_store()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::covered_by_demand;
+
+    #[test]
+    fn mixed_membership_matches_individual_bytes() {
+        let ranges: Vec<_> = (0..6)
+            .flat_map(|start| (start + 1..=6).map(move |end| start..end))
+            .collect();
+        for left in &ranges {
+            for right in &ranges {
+                for hint in &ranges {
+                    let expected = hint
+                        .clone()
+                        .all(|pos| left.contains(&pos) || right.contains(&pos));
+                    let members = [
+                        (hint.clone(), false),
+                        (left.clone(), true),
+                        (right.clone(), true),
+                    ];
+                    assert_eq!(covered_by_demand(members.into_iter()), expected);
+                }
+            }
+        }
     }
 }

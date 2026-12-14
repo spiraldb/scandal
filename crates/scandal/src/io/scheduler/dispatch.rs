@@ -7,11 +7,11 @@ use std::sync::Arc;
 use vortex_error::vortex_err;
 
 use crate::io::session::SessionId;
-use crate::io::types::{PhysicalRead, Priority};
+use crate::io::types::{DispatchPriority, PhysicalRead};
 
 use self::offer::{ReadFunding, ReadOffer};
-use super::demand::{Demand, DemandKey, EntryState};
-use super::{IoScheduler, Settlement};
+use super::demand::{DemandEntryState, DemandKey, StripeDemand};
+use super::{IoScheduler, PendingNotifications};
 
 mod offer;
 
@@ -25,7 +25,7 @@ impl IoScheduler {
     ///
     /// Pulls up to `max` coalesced [`PhysicalRead`]s ready for execution, respecting per-object
     /// concurrency, global `IoLimits::concurrency`, and `IoLimits::in_flight_bytes` (with Pioneer
-    /// priority ordering `(Priority::{Pioneer, Demand, Prefetch}, seq)`).
+    /// priority ordering `(DispatchPriority, seq)`).
     pub fn take_reads(&self, max: usize, out: &mut Vec<PhysicalRead>) -> usize {
         self.take_raw(None, max, out)
     }
@@ -71,7 +71,10 @@ impl IoScheduler {
         out: &mut Vec<T>,
         bind: impl Fn(PhysicalRead) -> T,
     ) -> usize {
-        if max == 0 || self.ready.len() == 0 || self.in_flight_reads() >= self.limits.concurrency {
+        if max == 0
+            || self.ready_stripes.len() == 0
+            || self.in_flight_reads() >= self.limits.concurrency
+        {
             return 0;
         }
         let _callbacks = Callbacks::enter();
@@ -79,12 +82,12 @@ impl IoScheduler {
 
         let start_len = out.len();
 
-        let mut rejected = Settlement::default();
+        let mut rejected = PendingNotifications::default();
         let mut retry_capacity_after_drain = false;
         let mut restored = false;
         let mut waiting_for_memory = false;
         let memory = self.budget().map(crate::budget::SegmentBudget::waiter);
-        let mut candidates = self.ready.candidates();
+        let mut candidates = self.ready_stripes.candidates();
         let mut invalidated = BTreeSet::new();
         while out.len() - start_len < max && self.in_flight_reads() < self.limits.concurrency {
             let Some((pass, (object, sub_idx), membership)) = candidates.next() else {
@@ -97,7 +100,7 @@ impl IoScheduler {
                 continue;
             };
             let stripe = &shard.sub_shards[sub_idx];
-            let mut demand = stripe.demand.lock();
+            let mut stripe_demand = stripe.stripe_demand.lock();
             let mut refund = None;
             // Another driver can spend the last credit before funding.
             let mut retry_capacity = true;
@@ -105,11 +108,11 @@ impl IoScheduler {
             // a synchronous callback that publishes replacement work.
             let mut after = None;
             let mut attempted = None;
-            for turn in 0..demand.seeds.len() {
+            for turn in 0..stripe_demand.seeds.len() {
                 // A page or a preceding host callback may predate the
                 // withdrawal and republication of this stripe. Never
                 // spend an earlier membership on the replacement.
-                if !demand
+                if !stripe_demand
                     .position
                     .is_some_and(|p| p.contains(pass, membership))
                 {
@@ -132,7 +135,7 @@ impl IoScheduler {
                             .saturating_sub(self.in_flight_bytes())
                     });
                 let Some(mut offer) = ReadOffer::take(
-                    &mut demand,
+                    &mut stripe_demand,
                     session_filter,
                     remaining,
                     pass,
@@ -140,34 +143,39 @@ impl IoScheduler {
                     shard.spec.coalesce,
                     self,
                 ) else {
-                    retry_capacity = !demand.seeds.is_empty() && remaining.is_some();
+                    retry_capacity = !stripe_demand.seeds.is_empty() && remaining.is_some();
                     break;
                 };
                 if turn == 0 {
                     attempted = Some(pass);
                 }
                 // Idle progress credit exists only to unblock a consumer.
-                // No future completion can make this hint fit the window.
+                // No future completion can make this speculative seed fit the window.
                 let limit = self.limits.in_flight_bytes;
                 let mut refusing = None;
                 let mut handoff = false;
-                let funding = if offer.seed.priority == Priority::Prefetch
+                let funding = if offer.seed.priority == DispatchPriority::Speculative
                     && limit != 0
                     && offer.seed.key.0.len() > limit
                 {
-                    ReadFunding::DeclineHint
+                    ReadFunding::DeclineSpeculation
                 } else if let Some(budget) = offer.budget(self) {
                     // A refusal cannot bind a pull that began while the
                     // host was pricing an earlier wave. Revalidate below.
                     let metered = budget.accountant().is_some();
                     let required = if metered {
-                        offer.required_by(&demand, session_filter)
+                        offer.required_by(&stripe_demand, session_filter)
                     } else {
                         None
                     };
-                    let retry = metered && demand.entries[&offer.seed.key].has_retry();
-                    self.reconcile_after_offer(&shard, sub_idx, &mut demand, attempted.take());
-                    drop(demand);
+                    let retry = metered && stripe_demand.entries[&offer.seed.key].has_retry();
+                    self.reconcile_after_offer(
+                        &shard,
+                        sub_idx,
+                        &mut stripe_demand,
+                        attempted.take(),
+                    );
+                    drop(stripe_demand);
                     let mut decision = if retry && required.is_none() {
                         ReadFunding::Wait
                     } else {
@@ -198,20 +206,20 @@ impl IoScheduler {
                             restored |= released;
                         }
                     }
-                    demand = stripe.demand.lock();
-                    if !offer.valid(&demand, session_filter) {
+                    stripe_demand = stripe.stripe_demand.lock();
+                    if !offer.valid(&stripe_demand, session_filter) {
                         // A callback changed the dependencies of this offer.
                         // Reprice on the next drain before dispatching a
                         // speculative neighbor in the ordinary pass.
                         invalidated.insert((object, sub_idx));
-                        restored |= offer.seed.restore(&mut demand);
+                        restored |= offer.seed.restore(&mut stripe_demand);
                         if let ReadFunding::Funded(charge) = decision {
                             refund = Some(charge);
                         }
                         break;
                     }
                     if metered && matches!(decision, ReadFunding::Denied(_) | ReadFunding::Wait) {
-                        let current = offer.required_by(&demand, session_filter);
+                        let current = offer.required_by(&stripe_demand, session_filter);
                         let changed = match (&required, &current) {
                             (Some((_, a)), Some((_, b))) => !a.same_pull(b),
                             (None, None) => false,
@@ -220,7 +228,7 @@ impl IoScheduler {
                         if changed {
                             // A new pull may have kicked the driver while
                             // its ticket was temporarily off the queue.
-                            restored |= offer.seed.restore(&mut demand);
+                            restored |= offer.seed.restore(&mut stripe_demand);
                             invalidated.insert((object, sub_idx));
                             break;
                         }
@@ -229,7 +237,7 @@ impl IoScheduler {
                         // this offer held the only visible ticket.
                         handoff = session_filter.is_some()
                             && current.is_none()
-                            && offer.required_by(&demand, None).is_some();
+                            && offer.required_by(&stripe_demand, None).is_some();
                         if matches!(decision, ReadFunding::Denied(_)) {
                             refusing = current
                                 .filter(|(_, s)| {
@@ -254,57 +262,67 @@ impl IoScheduler {
                         // Restore immediately for a competing driver, but
                         // advance this turn past the blocked operation.
                         after = Some(offer.seed.ticket());
-                        restored |= offer.seed.restore(&mut demand) && handoff;
+                        restored |= offer.seed.restore(&mut stripe_demand) && handoff;
                         continue;
                     }
-                    ReadFunding::DeclineHint | ReadFunding::Denied(_) => {
+                    ReadFunding::DeclineSpeculation | ReadFunding::Denied(_) => {
                         let key = offer.seed.key;
                         if let ReadFunding::Denied(error) = funding {
                             if let Some(index) = refusing {
                                 // Reuse withdrawal to reprice every surviving
                                 // sponsor and retire unsupported passive joins.
-                                offer.seed.restore(&mut demand);
-                                let mut failed = Vec::new();
-                                Self::withdraw(&mut demand, key, &mut rejected.deferred, |entry| {
-                                    failed.push(entry.fetches.remove(index));
-                                    entry.reject_unfunded(&mut failed);
-                                });
-                                rejected.reject(failed, Arc::new(error));
-                                restored |= !demand.seeds.is_empty();
-                            } else if let Some(entry) = demand.entries.remove(&key) {
-                                demand.remove_wanted(key);
-                                rejected.reject(entry.fetches, Arc::new(error));
+                                offer.seed.restore(&mut stripe_demand);
+                                let mut sponsor = None;
+                                Self::withdraw(
+                                    &mut stripe_demand,
+                                    key,
+                                    &mut rejected.deferred,
+                                    |entry| {
+                                        sponsor = Some(entry.subscribers.remove(index));
+                                        entry.reject_unfunded(&mut rejected.cancelled);
+                                    },
+                                );
+                                rejected.reject(sponsor, Arc::new(error));
+                                restored |= !stripe_demand.seeds.is_empty();
+                            } else if let Some(entry) = stripe_demand.entries.remove(&key) {
+                                stripe_demand.remove_wanted(key);
+                                rejected.reject(entry.subscribers, Arc::new(error));
                             }
                         } else {
-                            Self::decline_hint(&mut demand, key, &mut rejected);
+                            Self::decline_speculation(&mut stripe_demand, key, &mut rejected);
                         }
                         // An error can withdraw the very next candidate.
-                        self.reconcile_after_offer(&shard, sub_idx, &mut demand, attempted.take());
-                        drop(demand);
+                        self.reconcile_after_offer(
+                            &shard,
+                            sub_idx,
+                            &mut stripe_demand,
+                            attempted.take(),
+                        );
+                        drop(stripe_demand);
                         rejected.drain(Some(self));
-                        demand = stripe.demand.lock();
+                        stripe_demand = stripe.stripe_demand.lock();
                         continue;
                     }
                 };
                 match self.try_admit_read(&shard, charge, offer.can_borrow_bytes()) {
                     Ok(reservation) => {
                         out.push(bind(offer.commit(
-                            &mut demand,
+                            &mut stripe_demand,
                             &shard,
                             sub_idx,
                             reservation,
                         )));
                     }
                     Err(charge) => {
-                        restored |= offer.seed.restore(&mut demand);
+                        restored |= offer.seed.restore(&mut stripe_demand);
                         refund = Some(charge);
                         break;
                     }
                 }
             }
             let pending =
-                self.reconcile_after_offer(&shard, sub_idx, &mut demand, attempted.take());
-            drop(demand);
+                self.reconcile_after_offer(&shard, sub_idx, &mut stripe_demand, attempted.take());
+            drop(stripe_demand);
             drop(refund);
             if retry_capacity && pending {
                 retry_capacity_after_drain = true;
@@ -323,22 +341,31 @@ impl IoScheduler {
 
     /// A declined seed can still be a passive coalescing target. Only
     /// subscribers need a terminal response, delivered after unlocking.
-    fn decline_hint(demand: &mut Demand, key: DemandKey, rejected: &mut Settlement) {
-        let Some(entry) = demand.entries.get_mut(&key) else {
+    fn decline_speculation(
+        stripe_demand: &mut StripeDemand,
+        key: DemandKey,
+        rejected: &mut PendingNotifications,
+    ) {
+        let Some(entry) = stripe_demand.entries.get_mut(&key) else {
             return;
         };
         let previous = entry.reopen(None);
-        debug_assert!(matches!(previous, EntryState::Wanted { .. }));
-        if !entry.fetches.is_empty() {
-            debug_assert!(entry.fetches.iter().all(|fetch| fetch.priority.is_none()));
+        debug_assert!(matches!(previous, DemandEntryState::Wanted { .. }));
+        if !entry.subscribers.is_empty() {
+            debug_assert!(
+                entry
+                    .subscribers
+                    .iter()
+                    .all(|subscriber| subscriber.priority.is_none())
+            );
             rejected.reject(
-                entry.fetches.drain(..),
+                entry.subscribers.drain(..),
                 Arc::new(vortex_err!("optional I/O declined")),
             );
         }
         if !entry.has_consumers() {
-            demand.entries.remove(&key);
-            demand.remove_wanted(key);
+            stripe_demand.entries.remove(&key);
+            stripe_demand.remove_wanted(key);
         }
     }
 }

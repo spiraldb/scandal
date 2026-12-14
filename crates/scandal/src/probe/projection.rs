@@ -228,7 +228,7 @@ impl ProjectionBatch {
         )?;
         if !requests
             .iter()
-            .all(|r| !r.intent.delivers_completion() || self.reads.buffers.get_request(r).is_some())
+            .all(|r| self.reads.buffers.get_request(r).is_some())
         {
             return Ok(false);
         }

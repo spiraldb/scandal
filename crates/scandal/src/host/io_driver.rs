@@ -21,11 +21,14 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
 
-use crate::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadId, ReadResult};
+use crate::io::{
+    ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadId, PhysicalReadResult,
+};
 
-/// Stream of `(PhysicalReadId, SharedVortexResult<ReadResult>)` completions yielded as each
+/// Stream of `(PhysicalReadId, SharedVortexResult<PhysicalReadResult>)` completions yielded as each
 /// individual read in a [`HostIoDriver::execute_batch`] submission finishes.
-pub type HostIoBatchStream = BoxStream<'static, (PhysicalReadId, SharedVortexResult<ReadResult>)>;
+pub type HostIoBatchStream =
+    BoxStream<'static, (PhysicalReadId, SharedVortexResult<PhysicalReadResult>)>;
 
 impl IoScheduler {
     /// Drive one batch of reads, acknowledging every issued ID even if the
@@ -36,7 +39,7 @@ impl IoScheduler {
         execute: impl Fn(PhysicalRead) -> F,
     ) -> usize
     where
-        F: Future<Output = SharedVortexResult<ReadResult>>,
+        F: Future<Output = SharedVortexResult<PhysicalReadResult>>,
     {
         let reads = self.issue_reads(None, max_batch);
         let count = reads.len();
@@ -67,17 +70,20 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
 
     /// Executes a single popped [`PhysicalRead`] synchronously without boxing a future when supported
     /// (`Some(res)` when [`Self::is_synchronous`] is `true`, `None` for async drivers).
-    fn execute_read_sync(&self, _pr: PhysicalRead) -> Option<SharedVortexResult<ReadResult>> {
+    fn execute_read_sync(
+        &self,
+        _pr: PhysicalRead,
+    ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         None
     }
 
-    /// Executes a single popped [`PhysicalRead`] and returns its [`ReadResult`] without completing it
+    /// Executes a single popped [`PhysicalRead`] and returns its [`PhysicalReadResult`] without completing it
     /// on `scheduler` yet (used by [`super::SharedIoPump`] for continuous `FuturesUnordered` pipelining
     /// and exact `physical_gets` / `bytes_read` / `max_in_flight_reads` accounting).
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>>;
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>>;
 
     /// Executes a read with an optional scheduler for reporting physical transfer samples.
     /// Wrappers should forward the scheduler on cache misses. Completion stays with the caller.
@@ -85,7 +91,7 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
         &'a self,
         pr: PhysicalRead,
         _scheduler: Option<&'a IoScheduler>,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         self.execute_read(pr)
     }
 
@@ -213,7 +219,7 @@ impl MemoryObjectDriver {
             .map_or(0, |(_, c)| c.bytes.load(Ordering::Acquire))
     }
 
-    fn exec_sync_one(&self, pr: &PhysicalRead) -> SharedVortexResult<ReadResult> {
+    fn exec_sync_one(&self, pr: &PhysicalRead) -> SharedVortexResult<PhysicalReadResult> {
         let map = self.objects.read();
         let Some((data, counter)) = map.get(&pr.object) else {
             return Err(Arc::new(vortex_err!(
@@ -241,7 +247,7 @@ impl MemoryObjectDriver {
         self.total_gets.fetch_add(1, Ordering::AcqRel);
         self.total_bytes.fetch_add(nbytes, Ordering::AcqRel);
         let aligned = ByteBuffer::from(slice).aligned(pr.read.alignment());
-        Ok(ReadResult {
+        Ok(PhysicalReadResult {
             bytes: BufferHandle::new_host(aligned),
             object_len: Some(total),
         })
@@ -253,14 +259,17 @@ impl HostIoDriver for MemoryObjectDriver {
         true
     }
 
-    fn execute_read_sync(&self, pr: PhysicalRead) -> Option<SharedVortexResult<ReadResult>> {
+    fn execute_read_sync(
+        &self,
+        pr: PhysicalRead,
+    ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         Some(self.exec_sync_one(&pr))
     }
 
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         let res = self.exec_sync_one(&pr);
         Box::pin(async move { res })
     }
@@ -335,7 +344,7 @@ impl LocalFileDriver {
         self.total_bytes.load(Ordering::Acquire)
     }
 
-    fn pread_one(&self, pr: &PhysicalRead) -> SharedVortexResult<ReadResult> {
+    fn pread_one(&self, pr: &PhysicalRead) -> SharedVortexResult<PhysicalReadResult> {
         let (file_ptr, file_len) = {
             let guard = self.files.read();
             let Some((file, file_len)) = guard.get(&pr.object) else {
@@ -366,7 +375,10 @@ impl LocalFileDriver {
         self.total_gets.fetch_add(1, Ordering::AcqRel);
         self.total_bytes
             .fetch_add(u64::try_from(length).unwrap_or(0), Ordering::AcqRel);
-        Ok(ReadResult::new(BufferHandle::new_host(buf), obj_len))
+        Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(buf),
+            obj_len,
+        ))
     }
 
     /// Read into one aligned allocation without moving the file cursor.
@@ -508,14 +520,17 @@ impl HostIoDriver for LocalFileDriver {
         true
     }
 
-    fn execute_read_sync(&self, pr: PhysicalRead) -> Option<SharedVortexResult<ReadResult>> {
+    fn execute_read_sync(
+        &self,
+        pr: PhysicalRead,
+    ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         Some(self.pread_one(&pr))
     }
 
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         let res = self.pread_one(&pr);
         Box::pin(async move { res })
     }
@@ -549,8 +564,9 @@ mod tests {
     use vortex_error::SharedVortexResult;
 
     use crate::io::{
-        ByteRead, IoIntent, IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec,
-        PhysicalRead, PhysicalReadId, Priority, ReadResult, ReadTarget,
+        ByteRead, DispatchPriority, FetchPriority, IoIntent, IoScheduler, MemoryPlacement,
+        ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadId, PhysicalReadResult,
+        ReadTarget,
     };
 
     use super::{Bytes, HostIoDriver, LocalFileDriver, MemoryObjectDriver};
@@ -588,7 +604,7 @@ mod tests {
         fn execute_read<'a>(
             &'a self,
             _pr: PhysicalRead,
-        ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+        ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
             Box::pin(pending())
         }
 
@@ -608,7 +624,7 @@ mod tests {
             objects.push(object);
             let _ = session.submit(
                 ReadTarget::new(object, ByteRead::range(0, 64)),
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             );
         }
         scope.flush(&mut session);
@@ -673,7 +689,7 @@ mod tests {
             object: obj,
             identity: ObjectIdentity::unique("local_test"),
             read,
-            priority: Priority::Demand,
+            priority: DispatchPriority::Demand,
             placement: MemoryPlacement::Host,
         };
 

@@ -8,10 +8,10 @@ use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::budget::SegmentBudget;
-use crate::io::Priority;
-use crate::io::scheduler::{IoScheduler, Settlement};
-use crate::io::scope::{FetchAdmission, IoScope, ScopeId};
-use crate::io::session::{IoSession, SessionRoute};
+use crate::io::FetchPriority;
+use crate::io::scheduler::{IoScheduler, PendingNotifications};
+use crate::io::scope::{FetchPolicy, IoScope, ScopeId};
+use crate::io::session::{IoSession, SessionRoute, StagedReads};
 use crate::sync::{Callbacks, WaitQueue, WaitRegistration, Waiter};
 
 use super::unclaimed::Claim;
@@ -110,13 +110,13 @@ impl<'scope> FormatBatch<'scope> {
         session: &mut IoSession,
         task: Option<&'scope TaskInputs>,
         builder: ReadBatchBuilder,
-        priority: Priority,
+        priority: FetchPriority,
     ) -> Self {
         let batch = builder.submit_into(session, priority);
         let replay = scope
             .scheduler()
             .budget()
-            .filter(|b| b.accountant().is_some() && scope.admission == FetchAdmission::Normal)
+            .filter(|b| b.accountant().is_some() && scope.fetch_policy == FetchPolicy::Normal)
             .map(|budget| {
                 batch.track();
                 let mut replay = Box::new(Replay {
@@ -161,7 +161,7 @@ impl<'scope> FormatBatch<'scope> {
         let _callbacks = Callbacks::enter();
         let _turn = replay.budget.consumer_turn();
         replay.disarm();
-        let mut submits = Vec::new();
+        let mut submits = StagedReads::default();
         match self.batch.claim_into(replay.route.id, &mut submits) {
             Err(err) => ReadBatchStep::Ready(Err(Arc::new(err))),
             Ok(Claim::Ready(entries, _)) => ReadBatchStep::Ready(Ok(entries)),
@@ -173,7 +173,7 @@ impl<'scope> FormatBatch<'scope> {
                     replay.generation,
                     &replay.route,
                     &mut submits,
-                    Settlement::default(),
+                    PendingNotifications::default(),
                 );
                 ReadBatchStep::Blocked(waiter)
             }

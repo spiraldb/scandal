@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use scandal::compile::ScanProgram;
-use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
+use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
     EvidenceAction, EvidenceEvent, EvidenceSkip, Scan, ScanOrder, WorkerStep,
@@ -102,7 +102,7 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
     let payload = dispatch(page);
     assert!(!io.retire_if_unused(probe));
     let bytes = BufferHandle::new_host(ByteBuffer::from(vec![value; PAGE_BYTES as usize]));
-    io.complete(payload, Ok(ReadResult::new(bytes, None)));
+    io.complete(payload, Ok(PhysicalReadResult::new(bytes, None)));
     waiter.wait().await;
 
     let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -203,7 +203,7 @@ fn independent_field_probes_cannot_both_claim_the_same_speculative_slot() -> Vor
         );
         io.complete(
             read.id,
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(1, PAGE_BYTES as usize)),
                 None,
             )),

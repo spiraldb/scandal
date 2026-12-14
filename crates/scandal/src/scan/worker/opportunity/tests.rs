@@ -2,7 +2,8 @@ use super::*;
 use crate::ScanRequest;
 use crate::budget::SegmentBudget;
 use crate::io::{
-    ByteRead, DeviceId, IoLimits, IoScheduler, MemoryPlacement, ObjectSpec, ReadResult, ReadTarget,
+    ByteRead, DeviceId, IoLimits, IoScheduler, MemoryPlacement, ObjectSpec, PhysicalReadResult,
+    ReadTarget,
 };
 use crate::plan::{FieldTable, col, gt, lit};
 use crate::scan::{Morsel, Scan, ScanOrder};
@@ -22,13 +23,13 @@ fn race_needs_free_bytes_and_two_object_slots() {
         let mut session = scope.session();
         let _ = session.submit(
             ReadTarget::new(other, ByteRead::range(0, retained)),
-            IoIntent::Prefetch,
+            IoIntent::Hint(ReadHint::Prefetch),
         );
         scope.flush(&mut session);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
         let page = BufferHandle::new_host(ByteBuffer::full(0, retained as usize));
-        scheduler.complete(reads[0].id, Ok(ReadResult::new(page, None)));
+        scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(page, None)));
         assert_eq!(
             scheduler.resource_snapshot().retained_bytes,
             retained as usize
@@ -39,7 +40,7 @@ fn race_needs_free_bytes_and_two_object_slots() {
         let object = scheduler.register(spec);
         let key = IoRequest::new(
             ReadTarget::new(object, ByteRead::range(0, 4096)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         let mut cost_inputs = EvidenceCostInputs::test(4096, true);
         cost_inputs.overlap = Some(key);
@@ -86,7 +87,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     let scheduler = Arc::new(IoScheduler::new(IoLimits::new(2048, 2), None));
     let object = scheduler.register(ObjectSpec::object_storage("s3://preview", Some(4096)));
     let target = ReadTarget::new(object, ByteRead::range(512, 1024));
-    let intent = IoIntent::Fetch(Priority::Demand);
+    let intent = IoIntent::Fetch(FetchPriority::Normal);
     let read = IoRequest::new(target, intent);
     let key = DType::Primitive(PType::I64, Nullability::NonNullable);
     let physical = DType::struct_(

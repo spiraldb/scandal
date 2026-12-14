@@ -1,6 +1,6 @@
-//! Both kinds of drain visit the same live directory. Selecting a stripe
+//! Both kinds of drain visit the same live schedule. Selecting a stripe
 //! never hides it from another session. Only taking a seed moves ownership.
-//! Lock order is demand then directory. Iteration releases the directory
+//! Lock order is demand then schedule. Iteration releases the schedule
 //! before entering demand or calling out to the host.
 
 use std::collections::BTreeSet;
@@ -14,11 +14,11 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use super::seeds::Pass;
-use super::{Demand, IoScheduler, ObjectId, ObjectShard};
+use super::{IoScheduler, ObjectId, ObjectShard, StripeDemand};
 
-type Key = (ObjectId, usize);
-type Candidate = (Pass, Key, NonZeroU64);
-type Rank = (Pass, u64, Key, NonZeroU64);
+type StripeKey = (ObjectId, usize);
+type Candidate = (Pass, StripeKey, NonZeroU64);
+type StripeRank = (Pass, u64, StripeKey, NonZeroU64);
 const PREFIX: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,63 +51,63 @@ impl Position {
         self.joined[pass as usize] == Some(id)
     }
 
-    fn rank(self, pass: Pass, key: Key) -> Option<Rank> {
+    fn stripe_rank(self, pass: Pass, stripe_key: StripeKey) -> Option<StripeRank> {
         Some((
             pass,
             self.age[pass as usize],
-            key,
+            stripe_key,
             self.joined[pass as usize]?,
         ))
     }
 }
 
 #[derive(Default)]
-struct Directory {
-    order: BTreeSet<Rank>,
+struct StripeSchedule {
+    order: BTreeSet<StripeRank>,
     joined: u64,
     seeded: usize,
     sequence: u64,
 }
 
-impl Directory {
+impl StripeSchedule {
     #[expect(
         clippy::expect_used,
         reason = "exhausting 64-bit membership IDs would alias live drains"
     )]
     fn join(&mut self) -> NonZeroU64 {
         self.joined += 1;
-        NonZeroU64::new(self.joined).expect("directory membership exhausted")
+        NonZeroU64::new(self.joined).expect("schedule membership exhausted")
     }
 
-    fn replace(&mut self, old: Option<Rank>, new: Option<Rank>) {
+    fn replace(&mut self, old: Option<StripeRank>, new: Option<StripeRank>) {
         if old == new {
             return;
         }
-        if let Some(rank) = old {
-            let removed = self.order.remove(&rank);
+        if let Some(stripe_rank) = old {
+            let removed = self.order.remove(&stripe_rank);
             debug_assert!(removed);
         }
-        if let Some(rank) = new {
-            let inserted = self.order.insert(rank);
+        if let Some(stripe_rank) = new {
+            let inserted = self.order.insert(stripe_rank);
             debug_assert!(inserted);
         }
     }
 }
 
 #[derive(Default)]
-pub(super) struct Ready {
-    directory: Mutex<Directory>,
+pub(super) struct ReadyStripes {
+    schedule: Mutex<StripeSchedule>,
     len: AtomicUsize,
 }
 
-impl Ready {
+impl ReadyStripes {
     pub(super) fn len(&self) -> usize {
         self.len.load(Ordering::Acquire)
     }
 
     fn update(
         &self,
-        key: Key,
+        stripe_key: StripeKey,
         position: &mut Option<Position>,
         next: Option<Eligibility>,
         attempted: Option<Pass>,
@@ -116,13 +116,13 @@ impl Ready {
         if attempted.is_none() && old.map(Position::eligibility) == next {
             return;
         }
-        let mut directory = self.directory.lock();
-        // A session miss preserves the rank. Apply an offer's age together
+        let mut schedule = self.schedule.lock();
+        // A session miss preserves the stripe rank. Apply an offer's age together
         // with its new eligibility, before releasing the demand lock.
-        let mut age = old.map_or([directory.sequence; 2], |p| p.age);
+        let mut age = old.map_or([schedule.sequence; 2], |p| p.age);
         if let Some(pass) = attempted {
-            directory.sequence += 1;
-            age[pass as usize] = directory.sequence;
+            schedule.sequence += 1;
+            age[pass as usize] = schedule.sequence;
         }
         let new = next.map(|eligibility| {
             // Ordinary membership survives promotion and demotion. Only
@@ -135,7 +135,7 @@ impl Ready {
                 };
                 let slot = &mut joined[pass as usize];
                 if active {
-                    slot.get_or_insert_with(|| directory.join());
+                    slot.get_or_insert_with(|| schedule.join());
                 } else {
                     *slot = None;
                 }
@@ -143,14 +143,14 @@ impl Ready {
             Position { age, joined }
         });
         if old.is_none() {
-            directory.seeded += 1;
+            schedule.seeded += 1;
         } else if new.is_none() {
-            directory.seeded -= 1;
+            schedule.seeded -= 1;
         }
         for pass in [Pass::Pioneer, Pass::Ordinary] {
-            let from = old.and_then(|p| p.rank(pass, key));
-            let to = new.and_then(|p| p.rank(pass, key));
-            directory.replace(from, to);
+            let from = old.and_then(|p| p.stripe_rank(pass, stripe_key));
+            let to = new.and_then(|p| p.stripe_rank(pass, stripe_key));
+            schedule.replace(from, to);
             if pass == Pass::Ordinary && from.is_some() != to.is_some() {
                 if to.is_some() {
                     self.len.fetch_add(1, Ordering::Release);
@@ -162,18 +162,18 @@ impl Ready {
         *position = new;
     }
 
-    /// Freeze membership without copying every stripe. An existing rank
+    /// Freeze membership without copying every stripe. An existing stripe rank
     /// can only move forward within its pass. Once we need a second page,
     /// remember the memberships already visited so concurrent repricing
     /// cannot extend a turn. Each refill finds new members or ends the drain.
     pub(super) fn candidates(&self) -> impl Iterator<Item = Candidate> + '_ {
-        let directory = self.directory.lock();
-        let horizon = directory.joined;
-        let initial_age = directory.sequence;
-        let mut page: SmallVec<[Rank; PREFIX]> =
-            directory.order.iter().take(PREFIX).copied().collect();
-        let mut more = directory.order.len() > page.len();
-        drop(directory);
+        let schedule = self.schedule.lock();
+        let horizon = schedule.joined;
+        let initial_age = schedule.sequence;
+        let mut page: SmallVec<[StripeRank; PREFIX]> =
+            schedule.order.iter().take(PREFIX).copied().collect();
+        let mut more = schedule.order.len() > page.len();
+        drop(schedule);
 
         let mut cursor = 0;
         // Session misses can walk many untouched ranks. Keep their IDs
@@ -189,9 +189,9 @@ impl Ready {
                 } else {
                     prior.extend(ids);
                 }
-                let directory = self.directory.lock();
-                for &rank in directory.order.range((Excluded(last), Unbounded)) {
-                    let (_, age, _, id) = rank;
+                let schedule = self.schedule.lock();
+                for &stripe_rank in schedule.order.range((Excluded(last), Unbounded)) {
+                    let (_, age, _, id) = stripe_rank;
                     if id.get() > horizon {
                         continue;
                     }
@@ -202,7 +202,7 @@ impl Ready {
                     {
                         continue;
                     }
-                    page.push(rank);
+                    page.push(stripe_rank);
                     if page.len() == PREFIX {
                         break;
                     }
@@ -210,9 +210,9 @@ impl Ready {
                 more = page.len() == PREFIX;
                 cursor = 0;
             }
-            let &(pass, _, key, id) = page.get(cursor)?;
+            let &(pass, _, stripe_key, id) = page.get(cursor)?;
             cursor += 1;
-            Some((pass, key, id))
+            Some((pass, stripe_key, id))
         })
     }
 }
@@ -225,33 +225,33 @@ impl IoScheduler {
     pub fn needs_driver(&self) -> bool {
         // A drain publishes its Activity before removing a seed, and
         // republishes any restored seed before retirement. Sample under
-        // the directory lock to include both sides of that handoff.
-        let directory = self.ready.directory.lock();
-        directory.seeded != 0
+        // the schedule lock to include both sides of that handoff.
+        let schedule = self.ready_stripes.schedule.lock();
+        schedule.seeded != 0
             || self.forming_reads.0.load(Ordering::Acquire) != 0
             || self.has_live_io()
     }
 
-    /// The seed mask is a directory of potential work, including stripes
+    /// The seed mask is a schedule of potential work, including stripes
     /// blocked on object credit. Publish it before the slot-release handshake.
     pub(super) fn reconcile(
         &self,
         shard: &Arc<ObjectShard>,
         index: usize,
-        demand: &mut Demand,
+        stripe_demand: &mut StripeDemand,
     ) -> bool {
-        self.reconcile_after_offer(shard, index, demand, None)
+        self.reconcile_after_offer(shard, index, stripe_demand, None)
     }
 
     pub(super) fn reconcile_after_offer(
         &self,
         shard: &Arc<ObjectShard>,
         index: usize,
-        demand: &mut Demand,
+        stripe_demand: &mut StripeDemand,
         attempted: Option<Pass>,
     ) -> bool {
         let bit = 1u16 << index;
-        let seeded = !demand.seeds.is_empty();
+        let seeded = !stripe_demand.seeds.is_empty();
         let active = if seeded {
             shard.seeded_mask.fetch_or(bit, Ordering::Release);
             shard.slots.should_requeue(shard)
@@ -265,20 +265,24 @@ impl IoScheduler {
             None
         } else if !active {
             Some(Eligibility::Parked)
-        } else if demand.seeds.has_pioneer() {
+        } else if stripe_demand.seeds.has_pioneer() {
             Some(Eligibility::Pioneer)
         } else {
             Some(Eligibility::Ordinary)
         };
-        self.ready
-            .update((shard.id, index), &mut demand.position, next, attempted);
+        self.ready_stripes.update(
+            (shard.id, index),
+            &mut stripe_demand.position,
+            next,
+            attempted,
+        );
         active
     }
 
     pub(super) fn revisit(&self, shard: &Arc<ObjectShard>, index: usize) {
         if shard.seeded_mask.load(Ordering::Acquire) & (1 << index) != 0 {
-            let mut demand = shard.sub_shards[index].demand.lock();
-            self.reconcile(shard, index, &mut demand);
+            let mut stripe_demand = shard.sub_shards[index].stripe_demand.lock();
+            self.reconcile(shard, index, &mut stripe_demand);
         }
     }
 }

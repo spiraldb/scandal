@@ -58,7 +58,9 @@ use crate::{
     VortexCompositeSortedProbeExt, VortexKeySpans, VortexPlanBuilder, VortexRun,
     VortexSortedProbeExt,
 };
-use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult};
+use scandal::io::{
+    ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
+};
 use scandal::kernel::{
     CompositeKeySpec, NullsOrder, RowKey, SortDirection, SortKeyColumn, SortOrder, ZoneKeySpan,
 };
@@ -126,7 +128,7 @@ fn pump_scheduler_counted(scheduler: &IoScheduler, file_bytes: &ByteBuffer) -> P
 
     for pr in reads {
         stats.gets += 1;
-        let res: Result<ReadResult, Arc<VortexError>> = match pr.read {
+        let res: Result<PhysicalReadResult, Arc<VortexError>> = match pr.read {
             ByteRead::Range {
                 offset,
                 len,
@@ -137,7 +139,7 @@ fn pump_scheduler_counted(scheduler: &IoScheduler, file_bytes: &ByteBuffer) -> P
                 let e = s.saturating_add(usize::try_from(len).unwrap_or(0));
                 if e <= file_bytes.len() {
                     let sliced = file_bytes.slice(s..e).aligned(alignment);
-                    Ok(ReadResult::new(
+                    Ok(PhysicalReadResult::new(
                         BufferHandle::new_host(sliced),
                         Some(total_len),
                     ))
@@ -152,7 +154,7 @@ fn pump_scheduler_counted(scheduler: &IoScheduler, file_bytes: &ByteBuffer) -> P
                 let sliced = file_bytes
                     .slice(s..file_bytes.len())
                     .aligned(pr.read.alignment());
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(sliced),
                     Some(total_len),
                 ))
@@ -894,7 +896,7 @@ fn sorted_probe_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
                         let sliced = src_buf.slice(s..e).aligned(alignment);
                         scheduler.complete(
                             pr.id,
-                            Ok(ReadResult::new(
+                            Ok(PhysicalReadResult::new(
                                 BufferHandle::new_host(sliced),
                                 Some(src_buf.len() as u64),
                             )),

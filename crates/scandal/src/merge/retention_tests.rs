@@ -11,8 +11,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::budget::SegmentBudget;
 use crate::io::{
-    ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, Priority, ReadResult,
-    ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec,
+    PhysicalReadResult, ReadTarget,
 };
 use crate::kernel::{DuplicateKeyPolicy, SortOrder};
 use crate::plan::combinators::ConstantLeaf;
@@ -37,7 +37,10 @@ impl LeafNode for Segment {
     }
 
     fn reads(&self, _: &RowSet, out: &mut Vec<IoRequest>) {
-        out.push(IoRequest::new(self.0, IoIntent::Fetch(Priority::Demand)));
+        out.push(IoRequest::new(
+            self.0,
+            IoIntent::Fetch(FetchPriority::Normal),
+        ));
     }
 
     fn decode(
@@ -111,7 +114,10 @@ fn refills_reuse_one_segment_then_yield_the_entire_budget_to_the_tail() -> Vorte
         };
         let complete = |id, keys: Range<u8>| {
             let bytes = ByteBuffer::from(keys.collect::<Vec<_>>());
-            scheduler.complete(id, Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
+            scheduler.complete(
+                id,
+                Ok(PhysicalReadResult::new(BufferHandle::new_host(bytes), None)),
+            );
         };
         assert!(matches!(merge.step()?, MergeProgress::Blocked(_)));
         complete(dispatch(head), 0..16);
@@ -171,7 +177,7 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
         let bytes = ByteBuffer::from(vec![index; 16]);
         scheduler.complete(
             reads[0].id,
-            Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),
+            Ok(PhysicalReadResult::new(BufferHandle::new_host(bytes), None)),
         );
         expect_keys(&mut merge, &[i64::from(index)])?;
         assert!(scheduler.resource_snapshot().retained_bytes <= 16);

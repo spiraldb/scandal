@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
+use scandal::io::{
+    ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget,
+};
 use scandal::kernel::LateMaterializationMode::{AlwaysFuseSingleRtt, AlwaysLate};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerStep};
@@ -128,7 +130,7 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
         };
         assert_eq!(issued, metadata_count + 2 * usize::from(fused));
         let ready = || {
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::from(vec![1])),
                 None,
             ))

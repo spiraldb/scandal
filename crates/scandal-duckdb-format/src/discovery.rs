@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use scandal::budget::PinnedKind;
-use scandal::io::{ByteRead, ObjectId, Priority, ReadTarget};
+use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadTarget};
 use scandal::operator::probe::ProbeCache;
 use scandal::plan::IoCx;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -238,7 +238,7 @@ impl DuckDbDatabase {
         });
         let targets = std::iter::once(first)
             .chain(tail.map(|(off, len)| ReadTarget::new(object, ByteRead::range(off, len))));
-        let batch = io.submit_fetch(targets, Priority::Pioneer);
+        let batch = io.submit_fetch(targets, FetchPriority::Pioneer);
         async move {
             let (header, tail) = {
                 let handles = batch.wait().await?;

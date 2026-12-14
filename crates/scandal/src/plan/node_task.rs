@@ -197,7 +197,7 @@ mod tests {
 
     use super::NodeTask;
     use crate::io::{
-        ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
+        ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult,
         ReadTarget,
     };
 
@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(scheduler.active_sessions(), 1);
 
         let buffer = BufferHandle::new_host(ByteBuffer::full(42, 8));
-        scheduler.complete(reads[0].id, Ok(ReadResult::new(buffer, None)));
+        scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(buffer, None)));
         assert!(flag.0.load(Ordering::Acquire));
         assert!(matches!(survivor.poll(&mut cx), Poll::Ready(Ok(8))));
         assert_eq!(scheduler.active_sessions(), 0);
@@ -305,12 +305,12 @@ mod tests {
         let mut peer = scope.session();
         let _ = peer.submit(
             ReadTarget::new(object, ByteRead::range(8, 8)),
-            crate::io::IoIntent::Fetch(crate::io::Priority::Demand),
+            crate::io::IoIntent::Fetch(crate::io::FetchPriority::Normal),
         );
         scope.flush(&mut peer);
         scheduler.complete(
             reads[0].id,
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(5, 8)),
                 None,
             )),

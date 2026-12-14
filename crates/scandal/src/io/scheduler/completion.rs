@@ -13,17 +13,17 @@ use vortex_error::{SharedVortexResult, vortex_err};
 use crate::budget::DetachPolicy;
 use crate::io::object::ObjectId;
 use crate::io::scope::ScopeId;
-use crate::io::types::{ByteRead, PhysicalReadId, ReadResult};
+use crate::io::types::{ByteRead, PhysicalReadId, PhysicalReadResult};
 
 mod delivery;
 mod retention;
 #[cfg(test)]
 mod tests;
 
-use self::delivery::Deliveries;
+use self::delivery::ReadFanout;
 use self::retention::Interest;
-use super::Settlement;
-use super::demand::{Demand, DemandKey, EntryState};
+use super::PendingNotifications;
+use super::demand::{DemandEntryState, DemandKey, StripeDemand};
 use super::{IoScheduler, ObjectShard};
 
 /// A cached member charged by its own size must own its backing allocation.
@@ -60,24 +60,24 @@ impl IoScheduler {
         };
         let seq = id.read_seq();
         let index = (seq as usize) & (super::NUM_SUB_SHARDS - 1);
-        let mut demand = shard.sub_shards[index].demand.lock();
-        let Demand {
+        let mut stripe_demand = shard.sub_shards[index].stripe_demand.lock();
+        let StripeDemand {
             entries,
             in_flight,
             retired,
             ..
-        } = &mut *demand;
+        } = &mut *stripe_demand;
         let Some(group) = in_flight.get_mut(&seq) else {
             return *retired;
         };
         if group
-            .members
+            .member_keys
             .iter()
             .any(|key| entries.get(key).is_some_and(|entry| entry.needs_flight()))
         {
             return false;
         }
-        for key in group.members.drain(..) {
+        for key in group.member_keys.drain(..) {
             entries.remove(&key);
         }
         true
@@ -85,7 +85,7 @@ impl IoScheduler {
 
     // Removal is the exactly-once boundary, including a duplicate completion
     // after a cancellation acknowledgement. Never wake a driver under this lock.
-    fn complete_retired(&self, id: PhysicalReadId, result: SharedVortexResult<ReadResult>) {
+    fn complete_retired(&self, id: PhysicalReadId, result: SharedVortexResult<PhysicalReadResult>) {
         let reservation = self.retired_reads.lock().remove(&id);
         let _ack = reservation.map(|r| r.acknowledge(self, None));
         let _ = Callbacks::invoke(|| drop(result));
@@ -123,16 +123,16 @@ impl IoScheduler {
     }
 
     /// Completes an in-flight [`PhysicalReadId`], slicing member ranges with **Detach-on-Retain**
-    /// (`slice_len * 4 < parent_len`, `R4`, `S9`) when retaining into `EntryState::Held` and
-    /// delivering completions in batched per-session calls (`R12`, `S2`).
-    pub fn complete(&self, id: PhysicalReadId, result: SharedVortexResult<ReadResult>) {
+    /// (`slice_len * 4 < parent_len`, `R4`, `S9`) when retaining into `DemandEntryState::Held` and
+    /// delivering responses in batched per-session calls (`R12`, `S2`).
+    pub fn complete(&self, id: PhysicalReadId, result: SharedVortexResult<PhysicalReadResult>) {
         self.complete_measured(id, result);
     }
 
     pub(crate) fn complete_measured(
         &self,
         id: PhysicalReadId,
-        result: SharedVortexResult<ReadResult>,
+        result: SharedVortexResult<PhysicalReadResult>,
     ) -> usize {
         let object_id = id.object();
         let read_seq = id.read_seq();
@@ -156,9 +156,9 @@ impl IoScheduler {
         let len = measured.unwrap_or_default();
         let device_result = result.as_ref().ok().map(|read| read.bytes.is_on_device());
         let (group, interest, conflict, invalid) = {
-            let mut demand = stripe.demand.lock();
-            let Some(group) = demand.in_flight.remove(&read_seq) else {
-                drop(demand);
+            let mut stripe_demand = stripe.stripe_demand.lock();
+            let Some(group) = stripe_demand.in_flight.remove(&read_seq) else {
+                drop(stripe_demand);
                 self.complete_retired(id, result);
                 return 0;
             };
@@ -168,7 +168,7 @@ impl IoScheduler {
             let valid = |extent| group.physical_read.accepts(len, extent);
             let mut conflict = match &result {
                 Ok(read) => read.check_extent(shard.object_len()).is_err(),
-                Err(error) => ReadResult::conflicts(error),
+                Err(error) => PhysicalReadResult::conflicts(error),
             };
             let invalid = if measured.is_none() {
                 Some(vortex_err!("device measurement failed"))
@@ -200,7 +200,7 @@ impl IoScheduler {
             });
             let interest = result.as_ref().ok().and_then(|read| {
                 // A short range can fail a required member. No cache transaction
-                // may refund the grant before settlement of such failures.
+                // may refund the grant before notifications of such failures.
                 if invalid.is_some()
                     || (matches!(group.physical_read, ByteRead::Range { .. })
                         && len < group.physical_read.len())
@@ -216,7 +216,7 @@ impl IoScheduler {
                 // The same extent must govern validation, stripe and cache
                 // identity even if a sibling publishes a length concurrently.
                 let paid = group.placement.is_host() && self.requires_in_place(group.placement);
-                Interest::snapshot(&group, &demand, len, extent, paid.then_some(read))
+                Interest::snapshot(&group, &stripe_demand, len, extent, paid.then_some(read))
             });
             (group, interest, conflict, invalid)
         };
@@ -239,24 +239,24 @@ impl IoScheduler {
             (Some(interest), Ok(read)) => Some(interest.acquire(
                 self,
                 group.physical_read,
-                &group.members,
+                &group.member_keys,
                 &read.bytes,
                 publication.is_some(),
             )),
             _ => None,
         };
-        let mut deliveries = Deliveries::new(publication.is_some());
+        let mut fanout = ReadFanout::new(publication.is_some());
         let mut superseded = super::demand::DeferredCacheDrops::default();
         {
-            let mut demand = self.retained.edit(
+            let mut stripe_demand = self.retained_stripes.edit(
                 &shard,
                 sub_idx,
-                stripe.demand.lock(),
+                stripe.stripe_demand.lock(),
                 &mut superseded,
                 self.budget(),
             );
-            if demand.retired {
-                drop(demand);
+            if stripe_demand.retired {
+                drop(stripe_demand);
                 drop(retention);
                 let _ = Callbacks::invoke(|| drop((retired, result)));
                 return 0;
@@ -267,14 +267,19 @@ impl IoScheduler {
             // while the same batch waits for a stronger late subscriber.
             let retry = publication.is_some()
                 && result.as_ref().is_ok_and(|read| {
-                    Deliveries::needs_reissue(&demand, group.physical_read, &group.members, read)
+                    ReadFanout::needs_reissue(
+                        &stripe_demand,
+                        group.physical_read,
+                        &group.member_keys,
+                        read,
+                    )
                 });
             let mut cache = retention.as_mut().filter(|_| !retry);
-            for (index, &key) in group.members.iter().enumerate() {
-                let Some(mut entry) = demand.entries.remove(&key) else {
+            for (index, &key) in group.member_keys.iter().enumerate() {
+                let Some(mut entry) = stripe_demand.entries.remove(&key) else {
                     continue;
                 };
-                if let Some(priority) = deliveries.select(
+                if let Some(priority) = fanout.select(
                     group.physical_read,
                     key,
                     &mut entry,
@@ -282,46 +287,48 @@ impl IoScheduler {
                     retry,
                     group.speculative_span && !conflict,
                 ) {
-                    let previous = entry.reopen(Some(demand.seeds.insert(key, priority)));
-                    debug_assert!(matches!(previous, EntryState::InFlight));
-                    demand.entries.insert(key, entry);
+                    let previous = entry.reopen(Some(stripe_demand.seeds.insert(key, priority)));
+                    debug_assert!(matches!(previous, DemandEntryState::InFlight));
+                    stripe_demand.entries.insert(key, entry);
                     continue;
                 }
                 if let Some(cache) = &mut cache {
                     entry.commit_retention();
                     cache.observe(key.0, &entry);
                 }
-                let fetches = std::mem::take(&mut entry.fetches);
-                if !fetches.is_empty() {
-                    entry
-                        .retainers
-                        .retain(|r| !fetches.iter().any(|fetch| r.consumed_by(fetch.scope_id)));
+                let subscribers = std::mem::take(&mut entry.subscribers);
+                if !subscribers.is_empty() {
+                    entry.retainers.retain(|r| {
+                        !subscribers
+                            .iter()
+                            .any(|subscriber| r.consumed_by(subscriber.scope_id))
+                    });
                 }
                 let held = cache
                     .as_mut()
                     .is_some_and(|cache| cache.publish_member(index, &mut entry, &mut ack));
-                if !fetches.is_empty() {
-                    deliveries.push(key.0, &entry, fetches);
+                if !subscribers.is_empty() {
+                    fanout.push(key.0, &entry, subscribers);
                 }
                 if held {
                     if key.1.is_host()
-                        && let EntryState::Held { buffer, .. } = &entry.state
+                        && let DemandEntryState::Held { buffer, .. } = &entry.state
                     {
-                        demand.retained += buffer.len();
+                        stripe_demand.retained += buffer.len();
                     }
-                    demand.entries.insert(key, entry);
+                    stripe_demand.entries.insert(key, entry);
                 }
             }
             if let Some(cache) = cache {
-                cache.publish_slab(self, &mut demand, &mut superseded);
+                cache.publish_slab(self, &mut stripe_demand, &mut superseded);
             }
 
-            self.reconcile(&shard, sub_idx, &mut demand);
+            self.reconcile(&shard, sub_idx, &mut stripe_demand);
         }
         // No provisional cache grant may compete with required fan-out.
         drop(retention);
         drop(superseded);
-        let settlement = deliveries.settle(self, group.physical_read, len, result);
+        let notifications = fanout.settle(self, group.physical_read, len, result);
         let _ = Callbacks::invoke(|| drop(retired));
         drop(ack);
         // A synchronous wake can immediately consume the final alias.
@@ -331,7 +338,7 @@ impl IoScheduler {
             .as_ref()
             .and_then(|_| self.budget()?.consumer_turn());
         drop(publication);
-        settlement.notify(Some(self));
+        notifications.notify(Some(self));
         len
     }
 
@@ -340,7 +347,7 @@ impl IoScheduler {
         scope_id: ScopeId,
         objects: impl IntoIterator<Item = ObjectId>,
         exact: Option<DemandKey>,
-        settlement: &mut Settlement,
+        notifications: &mut PendingNotifications,
     ) {
         for obj_id in objects {
             let Some(shard) = self.shard(obj_id) else {
@@ -355,29 +362,35 @@ impl IoScheduler {
             };
             for index in stripes {
                 let sub = &shard.sub_shards[index];
-                let mut demand = self.retained.edit(
+                let mut stripe_demand = self.retained_stripes.edit(
                     &shard,
                     index,
-                    sub.demand.lock(),
-                    &mut settlement.deferred,
+                    sub.stripe_demand.lock(),
+                    &mut notifications.deferred,
                     self.budget(),
                 );
 
                 let keys: SmallVec<[DemandKey; 1]> = match exact {
                     Some(key) => smallvec![key],
-                    None => demand.entries.keys().copied().collect(),
+                    None => stripe_demand.entries.keys().copied().collect(),
                 };
                 for key in keys {
-                    let (changed, lost_consumers) =
-                        Self::withdraw(&mut demand, key, &mut settlement.deferred, |entry| {
-                            entry.remove_scope(scope_id, &mut settlement.cancelled)
-                        });
-                    settlement.orphaned |= lost_consumers;
-                    settlement.driver_changed |= changed;
+                    let (changed, lost_consumers) = Self::withdraw(
+                        &mut stripe_demand,
+                        key,
+                        &mut notifications.deferred,
+                        |entry| entry.remove_scope(scope_id, &mut notifications.cancelled),
+                    );
+                    notifications.orphaned |= lost_consumers;
+                    notifications.driver_changed |= changed;
                 }
-                self.reconcile(&shard, index, &mut demand);
-                settlement.driver_changed |=
-                    self.withdraw_slabs(&mut demand, scope_id, None, &mut settlement.deferred);
+                self.reconcile(&shard, index, &mut stripe_demand);
+                notifications.driver_changed |= self.withdraw_slabs(
+                    &mut stripe_demand,
+                    scope_id,
+                    None,
+                    &mut notifications.deferred,
+                );
             }
         }
     }
@@ -527,7 +540,7 @@ impl IoScheduler {
             ));
         }
         if !matches!(usage, SliceUse::Independent) {
-            // Preserve the natural view first. The live waiters decide
+            // Preserve the natural view first. The live subscribers decide
             // whether a stronger alignment still warrants a copy.
             let alignment = match parent.as_host_opt() {
                 Some(host)

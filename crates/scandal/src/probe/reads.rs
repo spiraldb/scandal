@@ -10,7 +10,7 @@ use vortex_error::VortexResult;
 
 use crate::budget::{CacheTier, PinnedKind};
 use crate::io::{
-    ByteRead, IoRequest, IoScope, IoSession, MemoryPlacement, Priority, ReadBatch,
+    ByteRead, FetchPriority, IoRequest, IoScope, IoSession, MemoryPlacement, ReadBatch,
     ReadDependencies, ReadTarget,
 };
 use crate::plan::{LeafNode, ReadBuffers};
@@ -66,14 +66,10 @@ impl Reads {
         if keys.is_empty() || self.requests.is_empty() {
             return;
         }
-        let hits = self
-            .requests
-            .iter()
-            .filter(|r| r.intent.delivers_completion())
-            .filter_map(|r| {
-                keys.get_request(r)
-                    .map(|buf| ((r.target, r.placement()), buf.clone()))
-            });
+        let hits = self.requests.iter().filter_map(|r| {
+            keys.get_request(r)
+                .map(|buf| ((r.target, r.placement()), buf.clone()))
+        });
         let mut entries = mem::take(&mut self.buffers).into_placed_entries();
         entries.extend(hits);
         self.buffers = ReadBuffers::from_placed_entries(entries);
@@ -81,7 +77,7 @@ impl Reads {
 
     fn satisfy(&mut self, cache: &ProbeCache) {
         self.requests
-            .retain(|r| r.intent.delivers_completion() && self.buffers.get_request(r).is_none());
+            .retain(|r| self.buffers.get_request(r).is_none());
         self.requests = ReadDependencies::new(mem::take(&mut self.requests)).into_required();
         if self.requests.is_empty() || cache.index.is_disabled() {
             return;
@@ -123,7 +119,7 @@ impl Reads {
         dictionary: bool,
     ) {
         let start = self.requests.len();
-        leaf.reads(rows, &mut self.requests);
+        leaf.collect_fetches(rows, &mut self.requests);
         if dictionary {
             self.pinned
                 .extend(self.requests[start..].iter().map(|r| r.target));
@@ -157,7 +153,7 @@ impl Reads {
             // these bytes beyond this batch, including for windowed leaves.
             self.pending = Some(ReadBatch::stage(
                 session,
-                Priority::Demand,
+                FetchPriority::Normal,
                 self.requests
                     .drain(..)
                     .map(|req| (req.target, req.placement(), false)),

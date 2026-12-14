@@ -8,14 +8,14 @@ use vortex_buffer::Alignment;
 use super::super::reservation::Acknowledging;
 use crate::budget::{CachedPermit, DetachPolicy};
 use crate::io::scope::ScopeId;
-use crate::io::types::{ByteRead, MemoryPlacement, ReadResult};
+use crate::io::types::{ByteRead, MemoryPlacement, PhysicalReadResult};
 use crate::sync::Callbacks;
 
 use super::super::demand::{
-    CoalescedSlab, DeferredCacheDrops, Demand, DemandEntry, DemandKey, EntryState, FetchWaiter,
-    Hint, InFlightGroup,
+    CoalescedSlab, DeferredCacheDrops, DemandEntry, DemandEntryState, DemandKey, FetchSubscriber,
+    InFlightGroup, StripeDemand,
 };
-use super::delivery::Recipient;
+use super::delivery::SliceDisposition;
 use super::{IoScheduler, SliceUse};
 
 #[derive(Default)]
@@ -26,12 +26,12 @@ pub(super) struct Interest {
 }
 
 impl DemandEntry {
-    fn hint_alignment(&self, view: impl Fn(&FetchWaiter) -> bool) -> Option<Alignment> {
+    fn hint_alignment(&self, view: impl Fn(&FetchSubscriber) -> bool) -> Option<Alignment> {
         self.retainers
             .iter()
             .filter(|r| {
                 !self
-                    .fetches
+                    .subscribers
                     .iter()
                     .any(|f| r.consumed_by(f.scope_id) && view(f))
             })
@@ -43,39 +43,36 @@ impl DemandEntry {
 impl Interest {
     pub(super) fn snapshot(
         group: &InFlightGroup,
-        demand: &Demand,
+        stripe_demand: &StripeDemand,
         len: usize,
         object_len: Option<u64>,
-        paid: Option<&ReadResult>,
+        paid: Option<&PhysicalReadResult>,
     ) -> Option<Self> {
         let mut interest = Self::default();
         let mut useful = 0usize;
         let mut retained = 0usize;
         let mut shared = false;
         let mut scope_owned = false;
-        for (index, key) in group.members.iter().enumerate() {
+        for (index, key) in group.member_keys.iter().enumerate() {
             useful = useful.saturating_add(key.0.len());
-            let Some(entry) = demand.entries.get(key) else {
+            let Some(entry) = stripe_demand.entries.get(key) else {
                 continue;
             };
-            let view = |f: &FetchWaiter| {
+            let view = |f: &FetchSubscriber| {
                 paid.is_none_or(|read| {
                     matches!(
-                        f.recipient(group.physical_read, key.0, read),
-                        Recipient::View
+                        f.disposition(group.physical_read, key.0, read),
+                        SliceDisposition::View
                     )
                 })
             };
             // A lease can withdraw only individual ranges. It must not pin
             // a whole slab for the rest of the scan.
-            scope_owned |= entry.fetches.iter().any(view)
+            scope_owned |= entry.subscribers.iter().any(view)
                 || !entry.shared_scopes.is_empty()
-                || entry
-                    .retainers
-                    .iter()
-                    .any(|r| !matches!(r.hint, Hint::Ahead(..)));
+                || entry.retainers.iter().any(|r| r.interest.owner().is_none());
             let requested = entry
-                .fetches
+                .subscribers
                 .iter()
                 .filter(|f| f.retain && view(f))
                 .map(|f| f.alignment)
@@ -119,7 +116,7 @@ impl Interest {
         self,
         scheduler: &IoScheduler,
         physical: ByteRead,
-        members: &[DemandKey],
+        member_keys: &[DemandKey],
         parent: &BufferHandle,
         funded: bool,
     ) -> Retention {
@@ -130,12 +127,12 @@ impl Interest {
             if let Some((index, _)) = self
                 .slices
                 .into_iter()
-                .find(|(i, _)| members[*i].0 == physical)
+                .find(|(i, _)| member_keys[*i].0 == physical)
                 && let Some(alignment) = Callbacks::invoke(|| parent.alignment())
             {
                 retention.held.push((
                     index,
-                    Some(EntryState::Held {
+                    Some(DemandEntryState::Held {
                         backing: physical.len(),
                         buffer: parent.clone(),
                         alignment,
@@ -168,7 +165,7 @@ impl Interest {
 
         // A denied slab needn't cost a small retained member its cache hit.
         for (index, alignment) in self.slices {
-            let (read, placement) = members[index];
+            let (read, placement) = member_keys[index];
             let len = read.len().min(parent.len());
             if len == 0 {
                 continue;
@@ -205,7 +202,7 @@ impl Interest {
                 };
                 retention.held.push((
                     index,
-                    Some(EntryState::Held {
+                    Some(DemandEntryState::Held {
                         backing: if shared { physical.len() } else { len },
                         alignment: buffer.alignment(),
                         buffer,
@@ -243,7 +240,7 @@ impl Grant {
 }
 
 // A provisional slab grant carries no authority to pin bytes on behalf
-// of a one-shot reader. Decide that only after selecting every recipient.
+// of a one-shot reader. Decide that only after selecting every disposition.
 #[derive(Default)]
 struct Gap {
     candidates: SmallVec<[(ScopeId, ByteRead); 2]>,
@@ -254,7 +251,7 @@ struct Gap {
 pub(super) struct Retention {
     slab: Option<CoalescedSlab>,
     gap: Option<Gap>,
-    held: SmallVec<[(usize, Option<EntryState>); 2]>,
+    held: SmallVec<[(usize, Option<DemandEntryState>); 2]>,
     next: usize,
 }
 
@@ -277,9 +274,9 @@ impl Retention {
                 entry
                     .retainers
                     .iter()
-                    .filter(|r| !matches!(r.hint, Hint::Ahead(..)))
+                    .filter(|r| r.interest.owner().is_none())
                     .map(|r| (r.scope, read))
-                    .chain(entry.fetches.iter().map(|f| (f.scope_id, read))),
+                    .chain(entry.subscribers.iter().map(|f| (f.scope_id, read))),
             );
         }
     }
@@ -308,7 +305,7 @@ impl Retention {
         if !entry.has_consumers() {
             return false;
         }
-        if let Some(EntryState::Held {
+        if let Some(DemandEntryState::Held {
             buffer, _permit, ..
         }) = state
             && buffer.is_on_device()
@@ -326,7 +323,7 @@ impl Retention {
     pub(super) fn publish_slab(
         &mut self,
         scheduler: &IoScheduler,
-        demand: &mut Demand,
+        stripe_demand: &mut StripeDemand,
         superseded: &mut DeferredCacheDrops,
     ) {
         if let Some(gap) = self.gap.take()
@@ -338,7 +335,7 @@ impl Retention {
         let Some(slab) = self.slab.take_if(|slab| !slab.owners.is_empty()) else {
             return;
         };
-        let slabs = &mut demand.gap_slabs;
+        let slabs = &mut stripe_demand.gap_slabs;
         let mut released = 0usize;
         if scheduler.budget.is_none() {
             while slabs.len() >= 2 {
@@ -369,8 +366,8 @@ impl Retention {
                 }
             }
         }
-        demand.retained -= released;
-        demand.retained += slab.buffer.len();
+        stripe_demand.retained -= released;
+        stripe_demand.retained += slab.buffer.len();
         slabs.push_back(slab);
     }
 }

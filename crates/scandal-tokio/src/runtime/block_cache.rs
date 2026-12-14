@@ -14,7 +14,9 @@ use scandal::cache::{
     CanonicalFingerprint, ScanKvCache,
 };
 use scandal::host::HostIoDriver;
-use scandal::io::{ByteRead, IoScheduler, ObjectIdentity, PhysicalRead, ReadExpansion, ReadResult};
+use scandal::io::{
+    ByteRead, IoScheduler, ObjectIdentity, PhysicalRead, PhysicalReadResult, ReadExpansion,
+};
 
 use super::RuntimeBlockCache;
 use super::router::{RegisteredObjectMeta, RuntimeBlockKey, RuntimeIoRouter};
@@ -82,9 +84,9 @@ impl Fill {
         Some(())
     }
 
-    fn finish(self, size: Option<u64>) -> Option<ReadResult> {
+    fn finish(self, size: Option<u64>) -> Option<PhysicalReadResult> {
         (self.out.len() as u64 == self.range.end - self.range.start)
-            .then(|| ReadResult::new(BufferHandle::new_host(self.out.freeze()), size))
+            .then(|| PhysicalReadResult::new(BufferHandle::new_host(self.out.freeze()), size))
     }
 }
 
@@ -187,7 +189,7 @@ impl<'a> ReadThrough<'a> {
         None
     }
 
-    async fn cached(&self, scheduler: Option<&IoScheduler>) -> Option<ReadResult> {
+    async fn cached(&self, scheduler: Option<&IoScheduler>) -> Option<PhysicalReadResult> {
         let mut fill = self.lookup(false)?;
         let mut missing = self.next_miss(&mut fill, false);
         if missing.is_none() {
@@ -275,14 +277,14 @@ impl<'a> ReadThrough<'a> {
     // A different object extent is terminal even for that request.
     fn expanded(
         &self,
-        response: SharedVortexResult<ReadResult>,
+        response: SharedVortexResult<PhysicalReadResult>,
         expansion: Expansion<'_>,
-    ) -> Option<SharedVortexResult<ReadResult>> {
+    ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         // The optional allocation and its window must outlive even a
         // malformed response. Bind the payload last and move its grant
         // only when the cache takes ownership of both.
         let read = match response {
-            Err(error) if ReadResult::conflicts(&error) => return Some(Err(error)),
+            Err(error) if PhysicalReadResult::conflicts(&error) => return Some(Err(error)),
             Err(_) => return None,
             Ok(read) => read,
         };
@@ -312,10 +314,13 @@ impl<'a> ReadThrough<'a> {
                 self.tier(expansion.block, self.size),
             );
         }
-        Some(Ok(ReadResult::new(BufferHandle::new_host(out), self.size)))
+        Some(Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(out),
+            self.size,
+        )))
     }
 
-    fn publish(&self, read: ReadResult) -> SharedVortexResult<ReadResult> {
+    fn publish(&self, read: PhysicalReadResult) -> SharedVortexResult<PhysicalReadResult> {
         read.check_extent(self.size)?;
         let size = self.size.or(read.object_len);
         if size == Some(u64::MAX) {
@@ -374,7 +379,7 @@ impl RuntimeIoRouter {
         block_size: u64,
         meta: RegisteredObjectMeta,
         pr: PhysicalRead,
-    ) -> Option<SharedVortexResult<ReadResult>> {
+    ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         let plan = ReadThrough::new(self, &pr, meta, block_size, Some(cache));
         // A synchronous lookup has no backend and can only inspect L1.
         if let Some(mut fill) = plan.lookup(meta.is_async)
@@ -408,7 +413,7 @@ impl RuntimeIoRouter {
         meta: RegisteredObjectMeta,
         pr: PhysicalRead,
         scheduler: Option<&'a IoScheduler>,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         Box::pin(async move {
             let plan = ReadThrough::new(self, &pr, meta, block_size, cache.as_deref());
             if plan.cache.is_none() && plan.kv.is_none() {

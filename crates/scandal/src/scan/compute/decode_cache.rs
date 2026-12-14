@@ -27,7 +27,7 @@ pub(crate) trait DecodeInputCollector {
 
 impl DecodeInputCollector for Vec<IoRequest> {
     fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
-        leaf.reads(rows, self);
+        leaf.collect_fetches(rows, self);
     }
 }
 

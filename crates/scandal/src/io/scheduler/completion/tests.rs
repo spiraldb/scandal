@@ -13,7 +13,9 @@ use crate::io::object::ObjectSpec;
 use crate::io::read_batch::{ReadBatchBuilder, ReadBatchStep};
 use crate::io::scheduler::tests::Host;
 use crate::io::scheduler::{IoScheduler, ObjectShard};
-use crate::io::types::{ByteRead, IoIntent, IoLimits, Priority, ReadResult, ReadTarget};
+use crate::io::types::{
+    ByteRead, FetchPriority, IoIntent, IoLimits, PhysicalReadResult, ReadTarget,
+};
 
 #[test]
 fn unregister_retires_the_last_subscriber_after_physical_removal() {
@@ -23,7 +25,7 @@ fn unregister_retires_the_last_subscriber_after_physical_removal() {
     let mut session = scope.session();
     let _ = session.submit(
         ReadTarget::new(object, ByteRead::range(0, 8)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     scope.flush(&mut session);
     let mut reads = Vec::new();
@@ -36,7 +38,7 @@ fn unregister_retires_the_last_subscriber_after_physical_removal() {
         .iter()
         .find_map(|stripe| {
             stripe
-                .demand
+                .stripe_demand
                 .lock()
                 .in_flight
                 .drain()
@@ -74,7 +76,7 @@ fn cache_grant_rechecks_registration_and_new_waiters() {
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch_retained(target, true);
         builder.add_fetch(ReadTarget::new(object, ByteRead::range(8, 56)));
-        let original = scope.submit_batch(&mut session, builder, Priority::Demand);
+        let original = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
 
@@ -86,19 +88,19 @@ fn cache_grant_rechecks_registration_and_new_waiters() {
         *host.on_grant.lock() = Some(Box::new(move || {
             let shard = sched.shard(object).unwrap_or_else(|| unreachable!());
             for sub in &shard.sub_shards {
-                assert!(sub.demand.try_lock().is_some());
+                assert!(sub.stripe_demand.try_lock().is_some());
             }
             if unregister {
                 assert!(sched.unregister(object));
             } else {
                 scope.clear();
                 let mut other = joined.lock();
-                let _ = other.submit(target, IoIntent::Fetch(Priority::Demand));
+                let _ = other.submit(target, IoIntent::Fetch(FetchPriority::Normal));
                 next_scope.flush(&mut other);
             }
         }));
         let bytes = BufferHandle::new_host(ByteBuffer::full(7, 64));
-        scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+        scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
         assert!(host.on_grant.lock().is_none());
         assert!(matches!(original.poll(), ReadBatchStep::Ready(Err(_))));
         assert_eq!(budget.total_bytes(), 0);
@@ -108,12 +110,12 @@ fn cache_grant_rechecks_registration_and_new_waiters() {
             usize::from(!unregister)
         );
         assert_eq!(scheduler.resource_snapshot().retained_bytes, 0);
-        assert!(scheduler.retained.is_empty());
+        assert!(scheduler.retained_stripes.is_empty());
         if !unregister {
             assert_eq!(replacements[0].read, target.read);
             scheduler.complete(
                 replacements[0].id,
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::full(7, 8)),
                     None,
                 )),
@@ -137,7 +139,7 @@ struct CheckUnlocked {
 impl Wake for CheckUnlocked {
     fn wake(self: Arc<Self>) {
         for sub in &self.shard.sub_shards {
-            assert!(sub.demand.try_lock().is_some());
+            assert!(sub.stripe_demand.try_lock().is_some());
         }
         self.wakes.fetch_add(1, Ordering::Relaxed);
     }
@@ -162,7 +164,7 @@ fn full_cache_preserves_live_slabs_and_supersession_wakes_outside_lock() {
             let mut builder = ReadBatchBuilder::with_capacity(2);
             builder.add_fetch_retained(ReadTarget::new(object, ByteRead::range(offset, 32)), true);
             builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset + 56, 8)));
-            let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
+            let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
             let mut reads = Vec::new();
             assert_eq!(scheduler.take_reads(2, &mut reads), 1);
             let waiter = budget.waiter();
@@ -172,7 +174,7 @@ fn full_cache_preserves_live_slabs_and_supersession_wakes_outside_lock() {
                     .expect("park")
             });
             let bytes = BufferHandle::new_host(ByteBuffer::full(9, 64));
-            scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+            scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
             assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
             assert_eq!(
                 budget.external_cached_bytes(),
@@ -185,7 +187,7 @@ fn full_cache_preserves_live_slabs_and_supersession_wakes_outside_lock() {
         assert_eq!(wake.wakes.load(Ordering::Relaxed), usize::from(!full));
         let offset = if full { 0 } else { 128 };
         let target = ReadTarget::new(object, ByteRead::range(offset + 40, 8));
-        let _ = session.submit(target, IoIntent::Fetch(Priority::Demand));
+        let _ = session.submit(target, IoIntent::Fetch(FetchPriority::Normal));
         scope.flush(&mut session);
         assert_eq!(session.poll_completions(&mut Vec::new()), 1);
         assert_eq!(scheduler.take_reads(1, &mut Vec::new()), 0);
@@ -210,14 +212,14 @@ fn sparse_retained_delivery_outlives_the_slab_without_pinning_it() {
         let mut builder = ReadBatchBuilder::with_capacity(2);
         builder.add_fetch(ReadTarget::new(object, ByteRead::range(0, 48)));
         builder.add_fetch_retained(shared, true);
-        let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
+        let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(2, &mut reads), 1);
         assert_eq!(reads[0].read.len(), 64);
         let parent = ByteBuffer::full(5, 64);
         let start = parent.as_ptr().addr();
         let bytes = BufferHandle::new_host(parent);
-        scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
+        scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(bytes, None)));
         let ReadBatchStep::Ready(Ok(mut buffers)) = batch.poll() else {
             unreachable!("expected both members");
         };
@@ -228,7 +230,7 @@ fn sparse_retained_delivery_outlives_the_slab_without_pinning_it() {
         assert_eq!(scheduler.resource_snapshot().retained_bytes, cached);
 
         if cached != 0 {
-            let _ = session.submit(shared, IoIntent::Fetch(Priority::Demand));
+            let _ = session.submit(shared, IoIntent::Fetch(FetchPriority::Normal));
             scope.flush(&mut session);
             let mut done = Vec::new();
             assert_eq!(session.poll_completions(&mut done), 1);
@@ -244,7 +246,7 @@ fn sparse_retained_delivery_outlives_the_slab_without_pinning_it() {
         drop(scope);
         assert_eq!(budget.external_cached_bytes(), 0);
         assert_eq!(scheduler.resource_snapshot().retained_bytes, 0);
-        assert!(scheduler.retained.is_empty());
+        assert!(scheduler.retained_stripes.is_empty());
         assert!(!(start..start + 64).contains(&retained.as_host().as_ptr().addr()));
         assert_eq!(retained.as_host().as_slice(), vec![5; size as usize]);
     }

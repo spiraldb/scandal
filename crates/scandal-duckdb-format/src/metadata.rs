@@ -2,7 +2,7 @@
 //! parsed segment descriptors, never execution-funded raw fills.
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use scandal::io::{ByteRead, FormatBatch, ObjectId, Priority, ReadTarget};
+use scandal::io::{ByteRead, FetchPriority, FormatBatch, ObjectId, ReadTarget};
 use scandal::plan::IoCx;
 use std::sync::Arc;
 use vortex_array::buffer::BufferHandle;
@@ -84,7 +84,7 @@ impl Block {
         debug_assert!(!blocks.is_empty());
         let batch = io.submit_fetch(
             blocks.iter().map(|block| block.target(object)),
-            Priority::Pioneer,
+            FetchPriority::Pioneer,
         );
         Pending { blocks, batch }
     }

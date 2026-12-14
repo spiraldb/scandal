@@ -11,7 +11,7 @@ use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::host::HostIoDriver;
-use scandal::io::{ObjectId, PhysicalRead, ReadResult};
+use scandal::io::{ObjectId, PhysicalRead, PhysicalReadResult};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
@@ -171,12 +171,12 @@ impl CallbackIoDriver {
         Ok(BufferHandle::new_host(buf.freeze()))
     }
 
-    fn exec_sync_one(&self, pr: &PhysicalRead) -> SharedVortexResult<ReadResult> {
+    fn exec_sync_one(&self, pr: &PhysicalRead) -> SharedVortexResult<PhysicalReadResult> {
         match pr.read {
             scandal::io::ByteRead::Range { offset, .. } => {
                 let len = pr.read.len();
                 let buffer = self.read_range_sync_raw(pr.object, offset, len)?;
-                Ok(ReadResult::new(buffer, None))
+                Ok(PhysicalReadResult::new(buffer, None))
             }
             scandal::io::ByteRead::Suffix { len, .. } => {
                 let size = self
@@ -186,7 +186,7 @@ impl CallbackIoDriver {
                 let offset = size.saturating_sub(want);
                 let read_len = usize::try_from(want).unwrap_or(usize::MAX);
                 let buffer = self.read_range_sync_raw(pr.object, offset, read_len)?;
-                Ok(ReadResult::new(buffer, Some(size)))
+                Ok(PhysicalReadResult::new(buffer, Some(size)))
             }
         }
     }
@@ -209,14 +209,17 @@ impl HostIoDriver for CallbackIoDriver {
         true
     }
 
-    fn execute_read_sync(&self, pr: PhysicalRead) -> Option<SharedVortexResult<ReadResult>> {
+    fn execute_read_sync(
+        &self,
+        pr: PhysicalRead,
+    ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         Some(self.exec_sync_one(&pr))
     }
 
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         let res = self.exec_sync_one(&pr);
         Box::pin(async move { res })
     }

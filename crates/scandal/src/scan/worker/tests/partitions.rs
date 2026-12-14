@@ -108,7 +108,7 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
     scan.cancel();
     scheduler.complete(
         reads[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(16)),
             None,
         )),
@@ -385,7 +385,7 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
                     assert_eq!(parts.materializations.load(Ordering::Relaxed), 0);
                     scheduler.complete(
                         read.id,
-                        Ok(ReadResult::new(
+                        Ok(PhysicalReadResult::new(
                             BufferHandle::new_host(ByteBuffer::zeroed(12)),
                             None,
                         )),

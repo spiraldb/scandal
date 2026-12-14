@@ -32,7 +32,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use scandal::compile::ScanProgram;
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
+    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
@@ -694,7 +694,7 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
                             ByteBuffer::copy_from(&file_bytes[s..e]).aligned(rd.read.alignment());
                         scheduler.complete(
                             rd.id,
-                            Ok(ReadResult::new(
+                            Ok(PhysicalReadResult::new(
                                 BufferHandle::new_host(sliced),
                                 Some(file_len),
                             )),

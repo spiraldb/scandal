@@ -1,11 +1,23 @@
+use std::sync::Arc;
+
+use vortex_array::ArrayRef;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
 use vortex_buffer::{Alignment, ByteBuffer};
+use vortex_error::VortexResult;
 
 use super::ReadDependencies;
 use crate::io::{
-    ByteRead, DeviceId, IoIntent, IoRequest, MemoryPlacement, ObjectId, Priority, ReadTarget,
+    ByteRead, DeviceId, FetchPriority, IoIntent, IoRequest, MemoryPlacement, ObjectId, ReadHint,
+    ReadTarget,
 };
-use crate::plan::ReadBuffers;
+#[cfg(feature = "merge")]
+use crate::merge::plan_io::MergePlanIo;
+#[cfg(feature = "merge")]
+use crate::plan::ColMask;
+use crate::plan::{EvalCx, FieldMask, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::scan::compute::MorselExecution;
+use crate::split::WindowedPlan;
 
 fn request(i: u64, width: u64) -> IoRequest {
     let slot = i % width;
@@ -19,10 +31,13 @@ fn request(i: u64, width: u64) -> IoRequest {
     } else {
         ByteRead::range(slot * 64, 64)
     };
-    IoRequest::new(ReadTarget::new(ObjectId(1), read), IoIntent::Prefetch)
-        .with_placement(placement)
-        .with_alignment(Alignment::new(1 << (i % 7)))
-        .with_scope_retain(i % 5 == 1)
+    IoRequest::new(
+        ReadTarget::new(ObjectId(1), read),
+        IoIntent::Fetch(FetchPriority::Normal),
+    )
+    .with_placement(placement)
+    .with_alignment(Alignment::new(1 << (i % 7)))
+    .with_scope_retain(i % 5 == 1)
 }
 
 fn linear_merge(expected: &mut Vec<IoRequest>, wave: &[IoRequest], required: bool) {
@@ -82,7 +97,8 @@ fn demand_keeps_exact_slices_across_partial_misses() {
     let data =
         |start: u8, end| BufferHandle::new_host(ByteBuffer::from((start..end).collect::<Vec<_>>()));
     let cached = ReadBuffers::from_entries(vec![(target(0, 16), data(0, 16))]);
-    let request = |offset| IoRequest::new(target(offset, 4), IoIntent::Fetch(Priority::Demand));
+    let request =
+        |offset| IoRequest::new(target(offset, 4), IoIntent::Fetch(FetchPriority::Normal));
     for requests in [
         vec![request(1), request(32)],
         vec![request(32), request(1), request(1)],
@@ -118,4 +134,83 @@ fn failed_optional_collection_cannot_upgrade_demand_or_erase_prior_candidates() 
     batch.extend_missing(candidates, &ReadBuffers::empty());
     assert_eq!(batch.required()[0].alignment(), demand.alignment());
     assert_eq!(batch.optional(), [request(1, 4)]);
+}
+
+#[derive(Debug)]
+struct HintedLeaf([IoRequest; 3]);
+
+impl LeafNode for HintedLeaf {
+    fn row_count(&self) -> u64 {
+        2
+    }
+
+    fn dtype(&self) -> &DType {
+        &DType::Null
+    }
+
+    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        if rows.contains(0) {
+            out.extend(self.0);
+        }
+        if rows.contains(1) {
+            out.push(request(2, 4));
+        }
+    }
+
+    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut EvalCx<'_>) -> VortexResult<ArrayRef> {
+        unreachable!("only collecting dependencies")
+    }
+}
+
+#[test]
+fn scan_and_merge_ignore_leaf_hints_before_deduplication() -> VortexResult<()> {
+    let rows = RowSet::from_range(0..1);
+    let fetch = request(2, 4);
+    let same = IoRequest::new(fetch.target, IoIntent::Hint(ReadHint::Announce))
+        .with_alignment(Alignment::new(64))
+        .with_scope_retain(true);
+    let other = IoRequest::new(request(3, 4).target, IoIntent::Hint(ReadHint::Prefetch));
+    let mut hint = other;
+    hint.target.object = ObjectId(2);
+    let sample = Plan::Leaf(Arc::new(HintedLeaf([hint; 3])));
+    assert_eq!(
+        WindowedPlan::discover_single_object(&sample),
+        Some(fetch.target.object)
+    );
+    for inputs in [
+        [same, fetch, other],
+        [fetch, other, same],
+        [same, other, same],
+    ] {
+        let leaf = Arc::new(HintedLeaf(inputs));
+        let mut scan = vec![request(1, 4)];
+        #[cfg(feature = "merge")]
+        let mut merge = scan.clone();
+        MorselExecution::collect_leaf_reads_masked(
+            leaf.as_ref(),
+            &rows,
+            &[FieldMask::All],
+            &mut scan,
+        );
+        #[cfg(feature = "merge")]
+        MergePlanIo::collect_plan_reads(
+            &Plan::Leaf(leaf),
+            &rows,
+            &ColMask::all(),
+            true,
+            &mut merge,
+        )?;
+        let mut expected = vec![request(1, 4)];
+        if inputs.contains(&fetch) {
+            expected.push(fetch);
+        }
+        #[cfg(feature = "merge")]
+        assert_eq!(merge, expected);
+        let (_, missing) = ReadBuffers::empty().prepare_reads(scan);
+        assert_eq!(missing.required(), expected);
+        for (actual, wanted) in missing.required().iter().zip(&expected) {
+            assert_eq!(actual.alignment(), wanted.alignment());
+        }
+    }
+    Ok(())
 }

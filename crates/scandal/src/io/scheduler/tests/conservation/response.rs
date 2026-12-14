@@ -29,10 +29,10 @@ fn foreign_cleanup_cannot_interrupt_sibling_retirement_or_wake() {
                 let object = io.register(ObjectSpec::nvme(name, None));
                 builder.add_fetch(ReadTarget::new(object, ByteRead::range(0, 8)));
             }
-            let wave = scope.submit_batch(&mut scope.session(), builder, Priority::Demand);
+            let wave = scope.submit_batch(&mut scope.session(), builder, FetchPriority::Normal);
             let waiter = wave.waiter().unwrap();
             // Keep the second transfer active while a copied owner reenters
-            // the driver. No capacity can be returned before settlement.
+            // the driver. No capacity can be returned before notifications.
             let mut pair = io.issue_reads(None, 2);
             let (read, ack) = pair.next().unwrap();
             let (_, other) = pair.next().unwrap();
@@ -42,7 +42,7 @@ fn foreign_cleanup_cannot_interrupt_sibling_retirement_or_wake() {
                 io.clone(),
                 issued.clone(),
             );
-            let response = ReadResult::new(
+            let response = PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::from(Bytes::from_owner(owner))),
                 Some(42),
             );
@@ -65,9 +65,9 @@ fn foreign_cleanup_cannot_interrupt_sibling_retirement_or_wake() {
             assert!(!io.has_pending_io());
             let mut next = ReadBatchBuilder::default();
             next.add_fetch(ReadTarget::new(read.object, ByteRead::range(0, 8)));
-            let live = scope.submit_batch(&mut scope.session(), next, Priority::Demand);
+            let live = scope.submit_batch(&mut scope.session(), next, FetchPriority::Normal);
             let (_, ack) = io.issue_reads(None, 1).next().unwrap();
-            ack.complete(Ok(ReadResult::new(
+            ack.complete(Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(4, 8)),
                 Some(42),
             )));

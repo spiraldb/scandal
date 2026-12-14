@@ -4,7 +4,7 @@
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
-use scandal::io::{ByteRead, ObjectSpec, Priority, ReadTarget};
+use scandal::io::{ByteRead, FetchPriority, ObjectSpec, ReadTarget};
 use scandal::plan::{DeleteSource, IoCx, RowSet};
 use vortex_buffer::Alignment;
 use vortex_error::{VortexResult, vortex_err};
@@ -77,7 +77,10 @@ impl LazyPuffinDv {
                 alignment: Alignment::new(1),
             },
         };
-        let mut handles = io.submit_fetch([target], Priority::Pioneer).wait().await?;
+        let mut handles = io
+            .submit_fetch([target], FetchPriority::Pioneer)
+            .wait()
+            .await?;
         let handle = handles
             .pop()
             .ok_or_else(|| vortex_err!("Puffin deletion vector read returned no buffer"))?;

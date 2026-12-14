@@ -614,7 +614,7 @@ impl<'a> IoCx<'a> {
     pub fn submit_batch(
         &mut self,
         builder: crate::io::ReadBatchBuilder,
-        priority: crate::io::Priority,
+        priority: crate::io::FetchPriority,
     ) -> FormatBatch<'a> {
         FormatBatch::submit(
             self.scope,
@@ -630,7 +630,7 @@ impl<'a> IoCx<'a> {
     pub fn submit_detached(
         &mut self,
         target: ReadTarget,
-        priority: crate::io::Priority,
+        priority: crate::io::FetchPriority,
     ) -> ReadBatch {
         let mut builder = crate::io::ReadBatchBuilder::with_capacity(1);
         builder.add_fetch(target);
@@ -643,7 +643,7 @@ impl<'a> IoCx<'a> {
     pub fn submit_fetch<T: IntoIterator<Item = ReadTarget>>(
         &mut self,
         targets: T,
-        priority: crate::io::Priority,
+        priority: crate::io::FetchPriority,
     ) -> FormatBatch<'a> {
         self.submit_fetches(targets, priority, false)
     }
@@ -651,7 +651,7 @@ impl<'a> IoCx<'a> {
     fn submit_fetches<T: IntoIterator<Item = ReadTarget>>(
         &mut self,
         targets: T,
-        priority: crate::io::Priority,
+        priority: crate::io::FetchPriority,
         retain: bool,
     ) -> FormatBatch<'a> {
         let targets = targets.into_iter();
@@ -668,7 +668,7 @@ impl<'a> IoCx<'a> {
         &mut self,
         targets: impl IntoIterator<Item = ReadTarget>,
     ) -> VortexResult<ReadBuffers> {
-        self.fetch_with_options(targets, crate::io::Priority::Demand, false)
+        self.fetch_with_options(targets, crate::io::FetchPriority::Normal, false)
             .await
     }
 
@@ -678,7 +678,7 @@ impl<'a> IoCx<'a> {
         &mut self,
         targets: impl IntoIterator<Item = ReadTarget>,
     ) -> VortexResult<ReadBuffers> {
-        self.fetch_with_options(targets, crate::io::Priority::Demand, true)
+        self.fetch_with_options(targets, crate::io::FetchPriority::Normal, true)
             .await
     }
 
@@ -687,7 +687,7 @@ impl<'a> IoCx<'a> {
     pub async fn fetch_with_options(
         &mut self,
         targets: impl IntoIterator<Item = ReadTarget>,
-        priority: crate::io::Priority,
+        priority: crate::io::FetchPriority,
         retain_in_scope: bool,
     ) -> VortexResult<ReadBuffers> {
         let batch = self.submit_fetches(targets, priority, retain_in_scope);
@@ -1998,6 +1998,9 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     fn prefers_full_span_eval(&self) -> bool {
         self.seekable_granularity() == SeekGranularity::RowGroup
     }
+    /// Append the physical inputs needed to decode `rows`. Describe each
+    /// required buffer with a fetch. Scan, Merge and Probe ignore hints here,
+    /// even when a hint names the same target and placement as a fetch.
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>);
     fn decode(
         &self,
@@ -2017,6 +2020,18 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     /// Optional physical storage identity for KV caching (`None` disables KV cache on this leaf).
     fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
         None
+    }
+}
+
+impl dyn LeafNode {
+    /// Filter only this leaf's additions before pricing, cache lookup or
+    /// deduplication. A hint must never strengthen a fetch's alignment or
+    /// retention requirements. The planner can still speculate on fetches.
+    pub(crate) fn collect_fetches(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        let start = out.len();
+        self.reads(rows, out);
+        out.extract_if(start.., |req| !req.intent.delivers_completion())
+            .for_each(drop);
     }
 }
 
@@ -2985,7 +3000,7 @@ mod tests {
     use vortex_buffer::{Alignment, ByteBuffer};
 
     use super::*;
-    use crate::io::{ByteRead, IoIntent, IoRequest, ObjectId, Priority, ReadTarget};
+    use crate::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
 
     #[test]
     fn carried_buffer_is_replaced_by_stronger_alignment() {
@@ -2993,7 +3008,7 @@ mod tests {
         let bytes = ByteBuffer::copy_from_aligned([0; 9], alignment);
         let weak = ReadTarget::new(ObjectId(1), ByteRead::range(0, 8));
         let strong = ReadTarget::new(ObjectId(1), ByteRead::range_aligned(0, 8, alignment));
-        let req = IoRequest::new(strong, IoIntent::Fetch(Priority::Demand));
+        let req = IoRequest::new(strong, IoIntent::Fetch(FetchPriority::Normal));
         // The pointer happens to be aligned, but the handle makes no such guarantee.
         let mut lucky = ReadBuffers::from_entries(vec![(
             weak,
@@ -3038,7 +3053,7 @@ mod tests {
                 obj,
                 ByteRead::range_aligned(100, 64, Alignment::of::<u64>()),
             ),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         let mut bufs = ReadBuffers::from_entries(vec![(
             parent_req.target,
@@ -3050,13 +3065,13 @@ mod tests {
 
         let exact = IoRequest::new(
             ReadTarget::new(obj, ByteRead::range(100, 64)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         assert!(bufs.satisfies_request(&exact));
 
         let inner = IoRequest::new(
             ReadTarget::new(obj, ByteRead::range(110, 16)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         assert!(bufs.satisfies_request(&inner));
         // A covering buffer's alignment does not apply at arbitrary offsets.
@@ -3072,21 +3087,21 @@ mod tests {
                 obj,
                 ByteRead::range_aligned(110, 16, Alignment::of::<u64>()),
             ),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         assert!(!bufs.satisfies_request(&aligned_inner));
         assert!(!bufs.ensure_subrange_entry(&aligned_inner));
 
         let oob = IoRequest::new(
             ReadTarget::new(obj, ByteRead::range(150, 32)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         assert!(!bufs.satisfies_request(&oob));
         assert!(!bufs.ensure_subrange_entry(&oob));
 
         let wrong_obj = IoRequest::new(
             ReadTarget::new(other_obj, ByteRead::range(110, 16)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         assert!(!bufs.satisfies_request(&wrong_obj));
         assert!(!bufs.ensure_subrange_entry(&wrong_obj));

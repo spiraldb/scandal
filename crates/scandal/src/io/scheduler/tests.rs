@@ -17,8 +17,8 @@ use crate::budget::{BudgetAcquire, BudgetIntent, PioneerKey, SegmentBudget};
 use crate::io::object::{ObjectId, ObjectIdentity, ObjectSpec};
 use crate::io::read_batch::{ReadBatchBuilder, ReadBatchStep};
 use crate::io::types::{
-    ByteRead, CoalesceConfig, DeviceId, IoIntent, IoLimits, MemoryPlacement, Priority, ReadResult,
-    ReadTarget,
+    ByteRead, CoalesceConfig, DeviceId, DispatchPriority, FetchPriority, IoIntent, IoLimits,
+    MemoryPlacement, PhysicalReadResult, ReadHint, ReadTarget,
 };
 
 use super::IoScheduler;
@@ -110,23 +110,23 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     //    then Pioneer Fetch at 0..4 KiB + distant Fetch at 16 MiB - 4 KiB (coalescing 16 MiB span!).
     let _ = session.submit(
         ReadTarget::new(obj_a, ByteRead::range(32 * 1024 * 1024, 4096)),
-        IoIntent::Prefetch,
+        IoIntent::Hint(ReadHint::Prefetch),
     );
     let announced_target = ReadTarget::new(
         obj_a,
         ByteRead::range_aligned(4096, 4096, Alignment::new(64)),
     );
-    let _ = session.submit(announced_target, IoIntent::Announce);
+    let _ = session.submit(announced_target, IoIntent::Hint(ReadHint::Announce));
     let fetch_pioneer = session.submit(
         ReadTarget::new(obj_a, ByteRead::range(0, 4096)),
-        IoIntent::Fetch(Priority::Pioneer),
+        IoIntent::Fetch(FetchPriority::Pioneer),
     );
     // Bridge intermediate ranges within a 1 MiB stripe so the coalesced read is 512 KiB
     // (`slice_len * 4 < parent_len` -> 128x ratio triggers `S9` detach-on-retain).
     for step in 1..=8u64 {
         let _ = session.submit(
             ReadTarget::new(obj_a, ByteRead::range(step * 64 * 1024 - 4096, 4096)),
-            IoIntent::Announce,
+            IoIntent::Hint(ReadHint::Announce),
         );
     }
 
@@ -140,7 +140,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     let mut phys = Vec::new();
     assert_eq!(sched.take_reads(1, &mut phys), 1);
     // Pioneer MUST win over earlier FIFO Prefetch!
-    assert_eq!(phys[0].priority, Priority::Pioneer);
+    assert_eq!(phys[0].priority, DispatchPriority::Pioneer);
     assert_eq!(phys[0].read.len(), 512 * 1024);
 
     let dispatched = sched.resource_snapshot();
@@ -156,7 +156,10 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     let giant_addr_range = giant_buf.as_ptr().addr()..(giant_buf.as_ptr().addr() + giant_buf.len());
     sched.complete(
         phys[0].id,
-        Ok(ReadResult::new(BufferHandle::new_host(giant_buf), None)),
+        Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(giant_buf),
+            None,
+        )),
     );
 
     let completed = sched.resource_snapshot();
@@ -169,15 +172,15 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
         completed.retained_bytes + phys[0].read.len()
     );
 
-    let mut completions = Vec::new();
-    assert_eq!(session.poll_completions(&mut completions), 1);
-    assert_eq!(completions[0].request_id, fetch_pioneer);
-    drop(completions);
+    let mut responses = Vec::new();
+    assert_eq!(session.poll_completions(&mut responses), 1);
+    assert_eq!(responses[0].request_id, fetch_pioneer);
+    drop(responses);
     assert_eq!(budget.resident_bytes(), completed.retained_bytes);
 
-    // Now Fetch the previously `Announce`d 4 KiB slice -> MUST hit `EntryState::Held` in 0 I/O
+    // Now Fetch the previously `Announce`d 4 KiB slice -> MUST hit `DemandEntryState::Held` in 0 I/O
     // AND its pointer MUST be detached outside `giant_addr_range` (`S9`!).
-    let hit_req = session.submit(announced_target, IoIntent::Fetch(Priority::Demand));
+    let hit_req = session.submit(announced_target, IoIntent::Fetch(FetchPriority::Normal));
     scope.flush(&mut session);
 
     let mut hit_out = Vec::new();
@@ -192,7 +195,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     assert!(held_slice.is_aligned(Alignment::new(64)));
     assert!(
         !giant_addr_range.contains(&held_slice.as_ptr().addr()),
-        "EntryState::Held pinned coalesced 14 MiB backing instead of detaching!"
+        "DemandEntryState::Held pinned coalesced 14 MiB backing instead of detaching!"
     );
 
     drop(scope);
@@ -211,7 +214,7 @@ fn s2_read_batch_5000_columns_wakes_exactly_once() {
     let obj = sched.register(ObjectSpec::new(
         ObjectIdentity::named("s3://bucket/wide_5000.vortex"),
         5_000,
-        None, // Keep all 5,000 reads distinct to stress 5,000 independent completions!
+        None, // Keep all 5,000 reads distinct to stress 5,000 independent responses!
         Some(COLS * 4096),
     ));
 
@@ -223,7 +226,7 @@ fn s2_read_batch_5000_columns_wakes_exactly_once() {
         let _ = builder.add_fetch(ReadTarget::new(obj, ByteRead::range(c * 4096, 64)));
     }
 
-    let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
+    let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let _subscription = batch
@@ -239,7 +242,10 @@ fn s2_read_batch_5000_columns_wakes_exactly_once() {
         let payload = ByteBuffer::full((i & 0xFF) as u8, 64);
         sched.complete(
             p.id,
-            Ok(ReadResult::new(BufferHandle::new_host(payload), None)),
+            Ok(PhysicalReadResult::new(
+                BufferHandle::new_host(payload),
+                None,
+            )),
         );
         if (i as u64) + 1 < COLS {
             assert_eq!(
@@ -250,7 +256,7 @@ fn s2_read_batch_5000_columns_wakes_exactly_once() {
         }
     }
 
-    // Exactly 1 wake across all 5,000 column completions!
+    // Exactly 1 wake across all 5,000 column responses!
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     match batch.poll() {
         ReadBatchStep::Ready(Ok(buffers)) => {
@@ -279,15 +285,15 @@ fn object_store_overlapping_skipped_right_never_truncates_physical_read() {
     // and required end is 380k -> must NOT falsely admit with truncated 0..350k read!).
     let r_seed = session.submit(
         ReadTarget::new(obj, ByteRead::range(0, 100_000)),
-        IoIntent::Fetch(Priority::Pioneer),
+        IoIntent::Fetch(FetchPriority::Pioneer),
     );
     let r_c1 = session.submit(
         ReadTarget::new(obj, ByteRead::range(300_000, 80_000)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     let r_c2 = session.submit(
         ReadTarget::new(obj, ByteRead::range(310_000, 40_000)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     scope.flush(&mut session);
 
@@ -299,7 +305,10 @@ fn object_store_overlapping_skipped_right_never_truncates_physical_read() {
 
     for p in phys.drain(..) {
         let buf = ByteBuffer::full(0xAB, p.read.len());
-        sched.complete(p.id, Ok(ReadResult::new(BufferHandle::new_host(buf), None)));
+        sched.complete(
+            p.id,
+            Ok(PhysicalReadResult::new(BufferHandle::new_host(buf), None)),
+        );
     }
     let mut done = Vec::new();
     assert_eq!(session.poll_completions(&mut done), 3);
@@ -311,19 +320,19 @@ fn object_store_overlapping_skipped_right_never_truncates_physical_read() {
     // and `cand3` are all drained AND physical read spans full `0..500_000`!
     let _ = session.submit(
         ReadTarget::new(obj, ByteRead::range(0, 100_000)),
-        IoIntent::Fetch(Priority::Pioneer),
+        IoIntent::Fetch(FetchPriority::Pioneer),
     );
     let _ = session.submit(
         ReadTarget::new(obj, ByteRead::range(300_000, 80_000)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     let _ = session.submit(
         ReadTarget::new(obj, ByteRead::range(310_000, 40_000)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     let _ = session.submit(
         ReadTarget::new(obj, ByteRead::range(380_000, 120_000)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     scope.flush(&mut session);
 
@@ -332,7 +341,7 @@ fn object_store_overlapping_skipped_right_never_truncates_physical_read() {
     let buf = ByteBuffer::full(0xCD, 500_000);
     sched.complete(
         phys[0].id,
-        Ok(ReadResult::new(BufferHandle::new_host(buf), None)),
+        Ok(PhysicalReadResult::new(BufferHandle::new_host(buf), None)),
     );
     done.clear();
     assert_eq!(session.poll_completions(&mut done), 4);
@@ -356,9 +365,9 @@ fn stronger_fetch_after_announcement_realigns_cached_ranges_and_suffixes() {
             let batch = if retained {
                 let mut builder = ReadBatchBuilder::with_capacity(1);
                 builder.add_fetch_retained(weak, true);
-                Some(builder.submit_into(&mut session, Priority::Demand))
+                Some(builder.submit_into(&mut session, FetchPriority::Normal))
             } else {
-                let _ = session.submit(weak, IoIntent::Prefetch);
+                let _ = session.submit(weak, IoIntent::Hint(ReadHint::Prefetch));
                 None
             };
             scope.flush(&mut session);
@@ -367,15 +376,15 @@ fn stronger_fetch_after_announcement_realigns_cached_ranges_and_suffixes() {
             let bytes = ByteBuffer::copy_from_aligned([42; 9], alignment);
             let parent = BufferHandle::new_host(bytes.slice_unaligned(1..));
             assert!(!parent.is_ptr_aligned(alignment));
-            sched.complete(phys[0].id, Ok(ReadResult::new(parent, None)));
+            sched.complete(phys[0].id, Ok(PhysicalReadResult::new(parent, None)));
             assert!(batch.is_none_or(|batch| batch.is_ready()));
 
             let strong = ReadTarget::new(obj, read);
             if !retained {
-                let _ = session.submit(strong, IoIntent::Announce);
+                let _ = session.submit(strong, IoIntent::Hint(ReadHint::Announce));
                 scope.flush(&mut session);
             }
-            let _ = session.submit(strong, IoIntent::Fetch(Priority::Demand));
+            let _ = session.submit(strong, IoIntent::Fetch(FetchPriority::Normal));
             scope.flush(&mut session);
             let mut done = Vec::new();
             assert_eq!(session.poll_completions(&mut done), 1);
@@ -402,13 +411,13 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     let target = ReadTarget::new(obj, ByteRead::range(4096, 65_536));
     let mut b1 = ReadBatchBuilder::with_capacity(1);
     b1.add_fetch_retained(target, true);
-    let batch1 = scope.submit_batch(&mut s1, b1, Priority::Demand);
+    let batch1 = scope.submit_batch(&mut s1, b1, FetchPriority::Normal);
 
     let mut phys = Vec::new();
     assert_eq!(sched.take_reads(4, &mut phys), 1);
     sched.complete(
         phys[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(0x7A, 65_536)),
             None,
         )),
@@ -416,17 +425,17 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     assert!(batch1.is_ready());
     assert_eq!(budget.cached_bytes(), 65_536);
 
-    // Sibling workers sharing `scope` hit `EntryState::Held` synchronously with 0 physical reads!
+    // Sibling workers sharing `scope` hit `DemandEntryState::Held` synchronously with 0 physical reads!
     let mut b2 = ReadBatchBuilder::with_capacity(1);
     b2.add_fetch_retained(target, true);
-    let batch2 = scope.submit_batch(&mut s2, b2, Priority::Demand);
+    let batch2 = scope.submit_batch(&mut s2, b2, FetchPriority::Normal);
     assert!(batch2.is_ready());
     phys.clear();
     assert_eq!(sched.take_reads(4, &mut phys), 0);
 
     let mut b3 = ReadBatchBuilder::with_capacity(1);
     b3.add_fetch_retained(target, true);
-    let batch3 = scope.submit_batch(&mut s3, b3, Priority::Demand);
+    let batch3 = scope.submit_batch(&mut s3, b3, FetchPriority::Normal);
     assert!(batch3.is_ready());
     assert_eq!(sched.take_reads(4, &mut phys), 0);
 
@@ -457,7 +466,7 @@ fn device_coalescing_falls_back_to_uncoalesced_seed_under_tight_vram_without_ove
     let held_permit = match budget.try_acquire_for(
         8 * 1024,
         MemoryPlacement::Device(dev),
-        BudgetIntent::Demand(PioneerKey::new(0, 0, 0)),
+        BudgetIntent::RankedDemand(PioneerKey::new(0, 0, 0)),
     ) {
         BudgetAcquire::Granted(p) => p,
         other => unreachable!("expected Granted, got {other:?}"),
@@ -466,12 +475,12 @@ fn device_coalescing_falls_back_to_uncoalesced_seed_under_tight_vram_without_ove
     // Submit two adjacent 8 KiB Device reads (coalesced 16 KiB would exceed remaining 8 KiB VRAM!).
     let r0 = session.submit_placed(
         ReadTarget::new(obj, ByteRead::range(0, 8 * 1024)),
-        IoIntent::Fetch(Priority::Pioneer),
+        IoIntent::Fetch(FetchPriority::Pioneer),
         MemoryPlacement::Device(dev),
     );
     let r1 = session.submit_placed(
         ReadTarget::new(obj, ByteRead::range(8 * 1024, 8 * 1024)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
         MemoryPlacement::Device(dev),
     );
     scope.flush(&mut session);
@@ -484,7 +493,7 @@ fn device_coalescing_falls_back_to_uncoalesced_seed_under_tight_vram_without_ove
     // Completing the first 8 KiB read frees 8 KiB VRAM so the second 8 KiB read dispatches cleanly!
     sched.complete(
         phys[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(0x11, 8 * 1024)),
             None,
         )),
@@ -496,7 +505,7 @@ fn device_coalescing_falls_back_to_uncoalesced_seed_under_tight_vram_without_ove
 
     sched.complete(
         phys[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(0x22, 8 * 1024)),
             None,
         )),
@@ -531,7 +540,7 @@ fn take_reads_for_session_isolates_workers_and_coalesces_adjacent_ranges() {
     let sid_a = session_a.id();
     let sid_b = session_b.id();
 
-    let intent = IoIntent::Fetch(Priority::Demand);
+    let intent = IoIntent::Fetch(FetchPriority::Normal);
 
     // Worker B submits first on obj_b, then Worker A submits two adjacent ranges on obj_a.
     let _ = session_b.submit(ReadTarget::new(obj_b, ByteRead::range(0, 4096)), intent);
@@ -570,7 +579,7 @@ fn take_reads_for_session_does_not_coalesce_across_sessions_on_same_object() {
     let sid_a = session_a.id();
     let sid_b = session_b.id();
 
-    let intent = IoIntent::Fetch(Priority::Demand);
+    let intent = IoIntent::Fetch(FetchPriority::Normal);
     let _ = session_a.submit(ReadTarget::new(obj, ByteRead::range(0, 4096)), intent);
     scope.flush(&mut session_a);
 
@@ -605,7 +614,7 @@ fn bounded_lookahead_admits_smaller_read_behind_oversized_head() {
     ));
     let scope = sched.scope();
     let mut session = scope.session();
-    let intent = IoIntent::Fetch(Priority::Demand);
+    let intent = IoIntent::Fetch(FetchPriority::Normal);
 
     // 4096-byte read + 6144-byte oversized head + 2048-byte small read.
     let _ = session.submit(ReadTarget::new(obj, ByteRead::range(0, 4096)), intent);
@@ -615,7 +624,7 @@ fn bounded_lookahead_admits_smaller_read_behind_oversized_head() {
     for _ in 0..256 {
         let mut b = ReadBatchBuilder::default();
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(20_000, 1)));
-        drop(scope.submit_batch(&mut session, b, Priority::Demand));
+        drop(scope.submit_batch(&mut session, b, FetchPriority::Normal));
     }
     assert_eq!(sched.resource_snapshot().queued_reads, 2);
     let _ = session.submit(ReadTarget::new(obj, ByteRead::range(30_000, 2048)), intent);
@@ -648,7 +657,7 @@ fn large_head_read_is_not_starved_under_continuous_small_reads() {
     ));
     let scope = sched.scope();
     let mut session = scope.session();
-    let intent = IoIntent::Fetch(Priority::Demand);
+    let intent = IoIntent::Fetch(FetchPriority::Normal);
 
     // Initial 4096-byte read leaves 4096 bytes of credit, then a 6144-byte head read,
     // followed by more small 256-byte reads than `MAX_HEAD_BYPASSES` (8).
@@ -672,7 +681,7 @@ fn large_head_read_is_not_starved_under_continuous_small_reads() {
     for p in phys.drain(..) {
         sched.complete(
             p.id,
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(vec![0u8; p.read.len()].into()),
                 None,
             )),
@@ -740,7 +749,7 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
         let id = sched.register(ObjectSpec::nvme(name, Some(64)));
         let _ = session.submit(
             ReadTarget::new(id, ByteRead::range(0, 64)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
         );
         scope.flush(&mut session);
         if reads.is_empty() {
@@ -749,12 +758,12 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
     }
     let waiter = sched.driver_waiter();
     // Inspecting a candidate never hides it from an independent driver.
-    let (_, (object, index), _) = sched.ready.candidates().next().unwrap();
+    let (_, (object, index), _) = sched.ready_stripes.candidates().next().unwrap();
     assert!(sched.has_formable_io());
     assert_eq!(budget.in_use_bytes(), 64);
     sched.complete(
         reads[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(0, 64)),
             None,
         )),
@@ -764,7 +773,7 @@ fn release_wakes_a_drain_while_its_only_seed_is_off_queue() {
     assert_eq!(sched.take_reads(1, &mut reads), 1);
     sched.complete(
         reads[1].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::full(0, 64)),
             None,
         )),
@@ -780,7 +789,7 @@ fn retirement_retains_physical_credit_until_host_completion() {
     let b = sched.register(ObjectSpec::nvme("b", Some(64)));
     let scope = sched.scope();
     let mut session = scope.session();
-    let intent = IoIntent::Fetch(Priority::Demand);
+    let intent = IoIntent::Fetch(FetchPriority::Normal);
     let read = ByteRead::range(0, 64);
     let first = session.submit(ReadTarget::new(a, read), intent);
     scope.flush(&mut session);
@@ -807,7 +816,7 @@ fn retirement_retains_physical_credit_until_host_completion() {
     let finish = |id| {
         sched.complete(
             id,
-            Ok(ReadResult::new(
+            Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::full(42, 64)),
                 None,
             )),
@@ -847,7 +856,7 @@ fn retirement_and_host_cancellation_release_each_stripe_once() {
         for stripe in 0..3 {
             let _ = session.submit(
                 ReadTarget::new(id, ByteRead::range(stripe << 23, 64)),
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             );
         }
         scope.flush(&mut session);
@@ -883,10 +892,10 @@ fn flush_with_a_pinned_retired_shard_rejects_inbox_and_batch_fetches() {
     let scope = sched.scope();
     let mut session = scope.session();
     let target = ReadTarget::new(id, ByteRead::range(0, 64));
-    let request = session.submit(target, IoIntent::Fetch(Priority::Demand));
+    let request = session.submit(target, IoIntent::Fetch(FetchPriority::Normal));
     let mut builder = ReadBatchBuilder::with_capacity(1);
     let _ = builder.add_fetch(target);
-    let batch = builder.submit_into(&mut session, Priority::Demand);
+    let batch = builder.submit_into(&mut session, FetchPriority::Normal);
 
     // Replay the interleaving where flush already loaded the shard but unregister
     // took the demand lock first. Give only this flush the pinned pre-drain view.
@@ -910,7 +919,7 @@ fn orphan_retirement_detaches_only_unused_reads_until_acknowledged() {
     let sched = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
     let object = sched.register(ObjectSpec::nvme("cancel", Some(64)));
     let target = ReadTarget::new(object, ByteRead::range(0, 64));
-    let intent = IoIntent::Fetch(Priority::Demand);
+    let intent = IoIntent::Fetch(FetchPriority::Normal);
     let first = sched.scope();
     let mut a = first.session();
     let _ = a.submit(target, intent);
@@ -947,7 +956,7 @@ fn orphan_retirement_detaches_only_unused_reads_until_acknowledged() {
     );
     assert_eq!(sched.take_reads(1, &mut issued), 1);
     let bytes = BufferHandle::new_host(ByteBuffer::from(vec![9; 64]));
-    sched.complete(issued[0].id, Ok(ReadResult::new(bytes, None)));
+    sched.complete(issued[0].id, Ok(PhysicalReadResult::new(bytes, None)));
     let mut done = Vec::new();
     assert_eq!(c.poll_completions(&mut done), 1);
     assert_eq!(done[0].request_id, next);

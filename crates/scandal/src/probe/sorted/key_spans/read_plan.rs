@@ -8,7 +8,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::ZoneKeySpans;
 use crate::io::{
-    IoScheduler, IoScope, IoSession, Priority, ReadBatch, ReadBatchBuilder, ReadBatchStep,
+    FetchPriority, IoScheduler, IoScope, IoSession, ReadBatch, ReadBatchBuilder, ReadBatchStep,
     ReadTarget,
 };
 use crate::kernel::{CompositeKeySpec, SortOrder};
@@ -114,7 +114,7 @@ impl<K> PendingKeySpanReads<K> {
             return Ok(None);
         }
         *requests += builder.fetch_len();
-        let batch = scope.submit_batch(session, builder, Priority::Pioneer);
+        let batch = scope.submit_batch(session, builder, FetchPriority::Pioneer);
         Ok(Some(Self { batch, runs }))
     }
 
@@ -163,8 +163,8 @@ mod tests {
 
     use super::{Decoder, KeySpanReadPlan, PendingKeySpanReads};
     use crate::io::{
-        ByteRead, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, Priority, ReadBatchBuilder,
-        ReadResult, ReadTarget,
+        ByteRead, FetchPriority, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+        PhysicalReadResult, ReadBatchBuilder, ReadTarget,
     };
     use crate::kernel::{SortOrder, ZoneKeySpan};
     use crate::plan::{FieldId, Plan};
@@ -244,7 +244,7 @@ mod tests {
         for offset in 0..5 {
             builder.add_fetch(ReadTarget::new(object, ByteRead::range(offset, 1)));
         }
-        let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
+        let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
         let mut reads = Vec::new();
         assert_eq!(io.take_reads(5, &mut reads), 5);
         let mut wave = PendingKeySpanReads {
@@ -268,7 +268,7 @@ mod tests {
                 .expect("published key group");
             io.complete(
                 read.id,
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_host(ByteBuffer::full(key, 1)),
                     None,
                 )),

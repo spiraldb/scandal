@@ -71,7 +71,7 @@ fn cancellation_is_local_even_on_a_single_shared_transfer() -> VortexResult<()> 
             );
             let ack = pending.unwrap_or_else(issue);
             let values = [9_u8, 0, 17, 9];
-            ack.complete(Ok(ReadResult::new(
+            ack.complete(Ok(PhysicalReadResult::new(
                 BufferHandle::new_host(ByteBuffer::from(values.to_vec())),
                 None,
             )));

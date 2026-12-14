@@ -48,8 +48,8 @@ mod tests {
     use crate::ScanRequest;
     use crate::compile::{ScanProgram, ZoneStats};
     use crate::io::{
-        ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ObjectSpec, Priority, ReadResult,
-        ReadTarget,
+        ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ObjectIdentity, ObjectSpec,
+        PhysicalReadResult, ReadTarget,
     };
     use crate::plan::{
         AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColMask, EvalCx,
@@ -86,7 +86,7 @@ mod tests {
                         alignment: Alignment::new(1),
                     },
                 },
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
             ));
         }
 
@@ -246,7 +246,7 @@ mod tests {
                 let buf = ByteBuffer::from(Bytes::from(raw));
                 scan.scheduler().complete(
                     pr.id,
-                    Ok(ReadResult {
+                    Ok(PhysicalReadResult {
                         bytes: BufferHandle::new_host(buf),
                         object_len: None,
                     }),
@@ -420,7 +420,7 @@ mod tests {
                 let buf = ByteBuffer::from(Bytes::from(raw));
                 scan.scheduler().complete(
                     pr.id,
-                    Ok(ReadResult {
+                    Ok(PhysicalReadResult {
                         bytes: BufferHandle::new_host(buf),
                         object_len: None,
                     }),
@@ -665,7 +665,7 @@ mod tests {
                 let buf = ByteBuffer::from(Bytes::from(raw));
                 scan.scheduler().complete(
                     pr.id,
-                    Ok(ReadResult {
+                    Ok(PhysicalReadResult {
                         bytes: BufferHandle::new_host(buf),
                         object_len: None,
                     }),
@@ -754,7 +754,7 @@ mod tests {
                 let buf = ByteBuffer::from(Bytes::from(raw));
                 scan.scheduler().complete(
                     pr.id,
-                    Ok(ReadResult {
+                    Ok(PhysicalReadResult {
                         bytes: BufferHandle::new_host(buf),
                         object_len: None,
                     }),
@@ -929,7 +929,7 @@ mod tests {
                 }
                 scheduler_b.complete(
                     pr.id,
-                    Ok(ReadResult {
+                    Ok(PhysicalReadResult {
                         bytes: BufferHandle::new_host(ByteBuffer::from(Bytes::from(raw))),
                         object_len: None,
                     }),
@@ -1058,7 +1058,7 @@ mod tests {
                 }
                 scheduler.complete(
                     pr.id,
-                    Ok(ReadResult {
+                    Ok(PhysicalReadResult {
                         bytes: BufferHandle::new_host(ByteBuffer::from(Bytes::from(raw))),
                         object_len: None,
                     }),

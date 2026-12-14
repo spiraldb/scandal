@@ -9,14 +9,15 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{BatchSink, BatchState, Consumer, Outcome, PlacedBuffer, ReadBatch, Slot};
+use super::{
+    BatchSink, BatchState, Consumer, PlacedBuffer, ReadBatch, ReadBatchOutcome, ReadBatchSlot,
+};
 use crate::budget::SegmentBudget;
 use crate::budget::segment_budget::InputWait;
+use crate::io::IoSession;
 use crate::io::scheduler::IoScheduler;
 use crate::io::scheduler::ReadAhead;
-use crate::io::session::Destination;
-use crate::io::session::SessionId;
-use crate::io::{IoRequest, IoSession};
+use crate::io::session::{SessionId, StagedReads};
 
 mod pulls;
 pub(crate) use pulls::ParkedPulls;
@@ -126,16 +127,18 @@ impl Binding {
 
     // Only reissued host inputs use exact, non-coalesced transfers.
     // One lost slot already commits the wave to another restage.
-    fn partial(&self, slots: &[Slot]) -> Option<u64> {
+    fn partial(&self, slots: &[ReadBatchSlot]) -> Option<u64> {
         self.retry.as_ref()?;
         (slots
             .iter()
-            .any(|s| matches!(s, Slot::Filled(req, _) if req.placement().is_host()))
-            && !slots.iter().any(|s| matches!(s, Slot::Reclaimed(_))))
+            .any(|s| matches!(s, ReadBatchSlot::Filled(req, _) if req.placement().is_host()))
+            && !slots
+                .iter()
+                .any(|s| matches!(s, ReadBatchSlot::Reclaimed(_))))
         .then_some(self.registration.key)
     }
 
-    pub(super) fn required_by(&self, slots: &[Slot]) -> Option<RequiredBy> {
+    pub(super) fn required_by(&self, slots: &[ReadBatchSlot]) -> Option<RequiredBy> {
         let pull = self.waits.iter().find_map(Sponsors::first_pending)?;
         Some(RequiredBy::Pull(pull, self.partial(slots)))
     }
@@ -186,9 +189,9 @@ impl SegmentBudget {
                 continue;
             };
             let mut wave = batch.wave.lock();
-            let super::Wave {
+            let super::ReadBatchWave {
                 consumer: Consumer::Replay(owner),
-                output: Outcome::Slots(slots),
+                output: ReadBatchOutcome::Slots(slots),
                 ..
             } = &mut *wave
             else {
@@ -215,14 +218,14 @@ impl SegmentBudget {
                 }
             }
             for slot in slots {
-                if let Slot::Filled(req, _) = slot
+                if let ReadBatchSlot::Filled(req, _) = slot
                     && req.placement().is_host()
                 {
                     if refund.is_none() {
                         refund = self.consumer_turn();
                     }
                     let req = *req;
-                    retired.push(std::mem::replace(slot, Slot::Reclaimed(req)));
+                    retired.push(std::mem::replace(slot, ReadBatchSlot::Reclaimed(req)));
                 }
             }
             drop(wave);
@@ -322,7 +325,7 @@ impl ReadBatch {
     pub(super) fn claim_into(
         &self,
         id: SessionId,
-        submits: &mut Vec<(IoRequest, Destination)>,
+        submits: &mut StagedReads,
     ) -> VortexResult<Claim> {
         debug_assert!(self.is_ready());
         let mut wave = self.0.wave.lock();
@@ -330,11 +333,14 @@ impl ReadBatch {
         let hints = wave.hints.take();
         let consumer = std::mem::replace(&mut wave.consumer, Consumer::Direct(None));
         drop(wave);
-        if !slots.iter().any(|s| matches!(s, Slot::Reclaimed(_))) {
+        if !slots
+            .iter()
+            .any(|s| matches!(s, ReadBatchSlot::Reclaimed(_)))
+        {
             let delivered = slots
                 .into_iter()
                 .map(|slot| {
-                    let Slot::Filled(req, buf) = slot else {
+                    let ReadBatchSlot::Filled(req, buf) = slot else {
                         unreachable!("claim requires completed fetch slots")
                     };
                     ((req.target, req.placement()), buf)
@@ -350,17 +356,17 @@ impl ReadBatch {
         let mut retained = 0usize;
         for slot in &mut slots {
             let req = match slot {
-                Slot::Filled(req, _) if !req.placement().is_host() => {
+                ReadBatchSlot::Filled(req, _) if !req.placement().is_host() => {
                     // Replay estimates are request weights. Never re-enter a device
                     // implementation just to size an already completed slot.
                     retained = retained.saturating_add(req.target.read.len());
                     continue;
                 }
-                Slot::Filled(req, _) | Slot::Reclaimed(req) => *req,
+                ReadBatchSlot::Filled(req, _) | ReadBatchSlot::Reclaimed(req) => *req,
                 _ => unreachable!("claim requires completed fetch slots"),
             };
             bytes = bytes.saturating_add(req.target.read.len() as u64);
-            *slot = Slot::Fetch(req);
+            *slot = ReadBatchSlot::AwaitBuffer(req);
         }
         let batch = Self::stage_ordered(
             &self.0.scheduler,
@@ -397,7 +403,7 @@ impl BatchSink {
         let wave = batch.wave.lock();
         match &wave.consumer {
             Consumer::Replay(b) if b.retry.is_some() => Extent::Retry,
-            _ if matches!(&wave.output, Outcome::Slots(slots) if matches!(slots[slot.0],Slot::Fetch(_))) => {
+            _ if matches!(&wave.output, ReadBatchOutcome::Slots(slots) if matches!(slots[slot.0],ReadBatchSlot::AwaitBuffer(_))) => {
                 Extent::Covered
             }
             _ => Extent::Flexible,

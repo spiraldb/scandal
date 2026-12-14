@@ -2,7 +2,9 @@
 
 use super::{BatchSlotId, ReadBatch};
 use crate::io::scheduler::ReadAhead;
-use crate::io::{IoIntent, IoRequest, IoSession, MemoryPlacement, Priority, ReadTarget};
+use crate::io::{
+    FetchPriority, IoIntent, IoRequest, IoSession, MemoryPlacement, ReadHint, ReadTarget,
+};
 
 /// Builder staging `Fetch` slots and sibling `Announce` hints for a single [`ReadBatch`].
 #[derive(Debug, Default)]
@@ -27,7 +29,7 @@ impl ReadBatchBuilder {
         self.add_fetch_placed_opts(target, MemoryPlacement::Host, false)
     }
 
-    /// Adds a required `Fetch` read with optional scope-shared `EntryState::Held` retention.
+    /// Adds a required `Fetch` read with optional scope-shared `DemandEntryState::Held` retention.
     pub fn add_fetch_retained(&mut self, target: ReadTarget, retain_in_scope: bool) -> BatchSlotId {
         self.add_fetch_placed_opts(target, MemoryPlacement::Host, retain_in_scope)
     }
@@ -55,7 +57,7 @@ impl ReadBatchBuilder {
 
     /// Submits all staged `Fetch` reads (preserving per-slot `retain_in_scope` flags) and sibling
     /// `Announce` hints into `session` at `priority`, returning the owning [`ReadBatch`].
-    pub(crate) fn submit_into(self, session: &mut IoSession, priority: Priority) -> ReadBatch {
+    pub(crate) fn submit_into(self, session: &mut IoSession, priority: FetchPriority) -> ReadBatch {
         let batch = ReadBatch::stage(session, priority, self.fetches.into_iter());
         if !self.announces.is_empty()
             && let Some(io) = session.scheduler.upgrade()
@@ -70,15 +72,16 @@ impl ReadBatchBuilder {
         batch
     }
 
-    /// Adds a coalescing-only `IoIntent::Announce` hint (occupies zero completion slots).
+    /// Adds a coalescing-only `IoIntent::Hint(ReadHint::Announce)` hint (occupies zero completion slots).
     pub fn add_announce(&mut self, target: ReadTarget) {
         self.add_announce_placed(target, MemoryPlacement::Host);
     }
 
-    /// Adds a coalescing-only `IoIntent::Announce` hint with explicit [`MemoryPlacement`].
+    /// Adds a coalescing-only `IoIntent::Hint(ReadHint::Announce)` hint with explicit [`MemoryPlacement`].
     pub fn add_announce_placed(&mut self, target: ReadTarget, placement: MemoryPlacement) {
-        self.announces
-            .push(IoRequest::new(target, IoIntent::Announce).with_placement(placement));
+        self.announces.push(
+            IoRequest::new(target, IoIntent::Hint(ReadHint::Announce)).with_placement(placement),
+        );
     }
 
     /// Number of active `Fetch` reads staged.

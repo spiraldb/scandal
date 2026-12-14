@@ -52,9 +52,9 @@ use scandal::budget::{HostMemoryAccountant, SegmentBudget};
 use scandal::compile::ScanProgram;
 use scandal::host::HostIoDriver;
 use scandal::io::{
-    ByteRead, CoalesceConfig, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoScheduler,
-    MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
-    ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, DeviceId, DispatchPriority, FetchPriority, IoIntent, IoLimits,
+    IoRequest, IoResponse, IoScheduler, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec,
+    PhysicalRead, PhysicalReadResult, ReadBatchBuilder, ReadBatchStep, ReadHint, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
@@ -230,7 +230,7 @@ impl HostIoDriver for MockDeviceIoDriver {
     fn execute_read<'a>(
         &'a self,
         pr: PhysicalRead,
-    ) -> BoxFuture<'a, SharedVortexResult<ReadResult>> {
+    ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         let data = self.objects.lock().get(&pr.object).cloned();
         self.dispatched
             .lock()
@@ -266,7 +266,7 @@ impl HostIoDriver for MockDeviceIoDriver {
                         MockDeviceBuffer::new(dev, slice_bytes, align, host_copy_count),
                     ),
                 };
-            Ok(ReadResult::new(handle, Some(total_len)))
+            Ok(PhysicalReadResult::new(handle, Some(total_len)))
         })
     }
 
@@ -330,7 +330,7 @@ impl LeafNode for PlacedI64Leaf {
             return;
         }
         out.push(
-            IoRequest::new(self.target(), IoIntent::Fetch(Priority::Demand))
+            IoRequest::new(self.target(), IoIntent::Fetch(FetchPriority::Normal))
                 .with_placement(self.placement)
                 .with_alignment(self.alignment),
         );
@@ -582,10 +582,11 @@ mod tests {
         for &id in &devices {
             let mut session = scope.session();
             let placement = MemoryPlacement::Device(id);
-            let _ = session.submit_placed(target, IoIntent::Fetch(Priority::Demand), placement);
+            let _ =
+                session.submit_placed(target, IoIntent::Fetch(FetchPriority::Normal), placement);
             let mut b = ReadBatchBuilder::default();
             b.add_fetch_placed(target, placement);
-            let batch = scope.submit_batch(&mut session, b, Priority::Demand);
+            let batch = scope.submit_batch(&mut session, b, FetchPriority::Normal);
             drop(session);
             assert_eq!(io.resource_snapshot().queued_reads, 1);
             drop(batch);
@@ -596,7 +597,7 @@ mod tests {
         for id in devices {
             b.add_fetch_placed(target, MemoryPlacement::Device(id));
         }
-        let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+        let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
         let mut reads = Vec::new();
         assert_eq!(io.take_reads(3, &mut reads), 3);
         for id in devices {
@@ -607,7 +608,7 @@ mod tests {
             let value = devices.iter().position(|&d| d == id).unwrap() as u8;
             io.complete(
                 read.id,
-                Ok(ReadResult::new(
+                Ok(PhysicalReadResult::new(
                     BufferHandle::new_device(MockDeviceBuffer::new(
                         id,
                         vec![value; 32],
@@ -646,13 +647,13 @@ mod tests {
             ReadTarget::new(object, ByteRead::range(0, 8)),
             MemoryPlacement::Device(device),
         );
-        let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+        let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
         let waiter = batch.waiter().unwrap();
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
         let mut device_buffer =
             MockDeviceBuffer::new(device, vec![7; 8], Alignment::new(1), Arc::default());
         Arc::get_mut(&mut device_buffer).unwrap().fault = Some(Fault::Measure);
-        let read = ReadResult::new(BufferHandle::new_device(device_buffer), None);
+        let read = PhysicalReadResult::new(BufferHandle::new_device(device_buffer), None);
         assert!(catch_unwind(AssertUnwindSafe(|| ack.complete(Ok(read)))).is_err());
         assert!(waiter.has_advanced());
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
@@ -676,7 +677,7 @@ mod tests {
                 MemoryPlacement::Device(device),
                 retain,
             );
-            let pending = scope.submit_batch(&mut scope.session(), batch, Priority::Demand);
+            let pending = scope.submit_batch(&mut scope.session(), batch, FetchPriority::Normal);
             (scope, pending)
         };
         let (owner, first) = submit(&a, 8, true);
@@ -686,7 +687,10 @@ mod tests {
         assert_eq!(b.issue_reads(None, 1).len(), 0);
         assert!(!waiting.has_advanced());
         let bytes = MockDeviceBuffer::new(device, vec![7; 8], Alignment::new(1), Arc::default());
-        ack.complete(Ok(ReadResult::new(BufferHandle::new_device(bytes), None)));
+        ack.complete(Ok(PhysicalReadResult::new(
+            BufferHandle::new_device(bytes),
+            None,
+        )));
         assert!(waiting.has_advanced());
         assert!(matches!(first.poll(), ReadBatchStep::Ready(Ok(_))));
         assert_eq!(pool.device_in_use_bytes(device), 0);
@@ -721,7 +725,7 @@ mod tests {
                     MemoryPlacement::Device(device),
                     retain,
                 );
-                scope.submit_batch(&mut scope.session(), b, Priority::Demand)
+                scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal)
             };
             let original = submit(0, 1, true);
             let mut second = (fault == Fault::Slice).then(|| submit(8, 1, false));
@@ -739,7 +743,7 @@ mod tests {
                 Arc::default(),
             );
             Arc::get_mut(&mut bytes).unwrap().fault = Some(fault);
-            let parent = ReadResult::new(BufferHandle::new_device(bytes), None);
+            let parent = PhysicalReadResult::new(BufferHandle::new_device(bytes), None);
             assert!(catch_unwind(AssertUnwindSafe(|| ack.complete(Ok(parent)))).is_err());
             assert!(signal.has_advanced());
             assert!(matches!(second.poll(), ReadBatchStep::Ready(Err(_))));
@@ -797,7 +801,7 @@ mod tests {
         b.add_fetch_placed(a, MemoryPlacement::Device(device));
         b.add_fetch(a);
         let mut cx = IoCx::new(&scope, &mut session);
-        let mut batch = cx.submit_batch(b, Priority::Demand);
+        let mut batch = cx.submit_batch(b, FetchPriority::Normal);
         let drive = |count| {
             let reads = io.issue_reads(None, count);
             assert_eq!(reads.len(), count);
@@ -806,7 +810,7 @@ mod tests {
             }
         };
         drive(2);
-        let mut other = cx.submit_fetch([target("evict")], Priority::Pioneer);
+        let mut other = cx.submit_fetch([target("evict")], FetchPriority::Pioneer);
         drive(1);
         assert!(matches!(other.poll(), ReadBatchStep::Ready(Ok(_))));
         assert!(matches!(batch.poll(), ReadBatchStep::Blocked(_)));
@@ -905,7 +909,7 @@ mod tests {
             let device = DeviceId(0);
             let placement = MemoryPlacement::Device(device);
             let weak = ReadTarget::new(obj, ByteRead::range(0, 8));
-            let strong = IoRequest::new(weak, IoIntent::Fetch(Priority::Demand))
+            let strong = IoRequest::new(weak, IoIntent::Fetch(FetchPriority::Normal))
                 .with_placement(placement)
                 .with_alignment(Alignment::new(128));
             let handle = BufferHandle::new_device(MockDeviceBuffer::new(
@@ -920,12 +924,15 @@ mod tests {
             assert!(!carried.satisfies_request(&strong));
             assert!(!carried.ensure_subrange_entry(&strong));
 
-            session.submit_placed(weak, IoIntent::Prefetch, placement);
+            session.submit_placed(weak, IoIntent::Hint(ReadHint::Prefetch), placement);
             scope.flush(&mut session);
             let mut reads = Vec::new();
             assert_eq!(scheduler.take_reads(1, &mut reads), 1);
             if cached {
-                scheduler.complete(reads[0].id, Ok(ReadResult::new(handle.clone(), None)));
+                scheduler.complete(
+                    reads[0].id,
+                    Ok(PhysicalReadResult::new(handle.clone(), None)),
+                );
             }
             session.submit_placed(strong.target, strong.intent, placement);
             scope.flush(&mut session);
@@ -935,20 +942,23 @@ mod tests {
                     if failed {
                         Err(Arc::new(vortex_err!("prefetch failed")))
                     } else {
-                        Ok(ReadResult::new(handle, None))
+                        Ok(PhysicalReadResult::new(handle, None))
                     },
                 );
             }
             let mut done = Vec::new();
             assert_eq!(session.poll_completions(&mut done), 0);
             assert_eq!(scheduler.take_reads(1, &mut reads), 1);
-            assert_eq!(reads[1].priority, Priority::Demand);
+            assert_eq!(reads[1].priority, DispatchPriority::Demand);
             assert_eq!(reads[1].read.alignment(), strong.alignment());
             let aligned =
                 MockDeviceBuffer::new(device, vec![42; 8], strong.alignment(), Arc::clone(&copies));
             scheduler.complete(
                 reads[1].id,
-                Ok(ReadResult::new(BufferHandle::new_device(aligned), None)),
+                Ok(PhysicalReadResult::new(
+                    BufferHandle::new_device(aligned),
+                    None,
+                )),
             );
             assert_eq!(session.poll_completions(&mut done), 1);
             let buffer = done[0].result.as_ref().map_err(|e| vortex_err!("{e}"))?;
@@ -961,50 +971,57 @@ mod tests {
 
     #[test]
     fn a_late_device_alignment_upgrade_isolates_just_the_affected_member() {
-        let io = Arc::new(IoScheduler::default());
-        let object = io.register(ObjectSpec::nvme("upgrade", Some(256)));
-        let scope = io.scope();
-        let mut session = scope.session();
-        let device = MemoryPlacement::Device(DeviceId(0));
-        let fetch = IoIntent::Fetch(Priority::Demand);
-        let key = ReadTarget::new(object, ByteRead::range(8, 8));
-        let weak = session.submit_placed(key, fetch, device);
-        let _ = session.submit_placed(
-            ReadTarget::new(object, ByteRead::range(0, 8)),
-            IoIntent::Announce,
-            device,
-        );
-        scope.flush(&mut session);
-        let mut reads = Vec::new();
-        assert_eq!(io.take_reads(1, &mut reads), 1);
-        assert_eq!(reads[0].read.len(), 16);
-        let strong = session.submit_placed(key.with_alignment(Alignment::new(128)), fetch, device);
-        scope.flush(&mut session);
-        let copies = Arc::new(AtomicUsize::new(0));
-        let bytes = MockDeviceBuffer::new(
-            DeviceId(0),
-            vec![1; 16],
-            Alignment::of::<u8>(),
-            Arc::clone(&copies),
-        );
-        io.complete(
-            reads[0].id,
-            Ok(ReadResult::new(BufferHandle::new_device(bytes), None)),
-        );
-        let mut done = Vec::new();
-        assert_eq!(session.poll_completions(&mut done), 1);
-        assert_eq!(done[0].request_id, weak);
-        assert!(done[0].result.as_ref().is_ok_and(|buf| buf.is_on_device()));
-        assert_eq!(io.take_reads(1, &mut reads), 1);
-        assert_eq!(reads[1].read, key.read);
-        assert_eq!(reads[1].read.alignment(), Alignment::new(128));
-        assert_eq!(reads[1].placement, device);
-        io.complete(reads[1].id, Err(Arc::new(vortex_err!("isolated failure"))));
-        assert_eq!(session.poll_completions(&mut done), 1);
-        assert_eq!(done[1].request_id, strong);
-        assert!(done[1].result.is_err());
-        assert_eq!(copies.load(Ordering::Acquire), 0);
-        assert!(!io.has_pending_io());
+        for contained in [false, true] {
+            let io = Arc::new(IoScheduler::default());
+            let object = io.register(ObjectSpec::nvme("upgrade", Some(256)));
+            let scope = io.scope();
+            let mut session = scope.session();
+            let device = MemoryPlacement::Device(DeviceId(0));
+            let fetch = IoIntent::Fetch(FetchPriority::Normal);
+            let key = ReadTarget::new(object, ByteRead::range(8, 8));
+            let (required, announcement) = if contained {
+                (ReadTarget::new(object, ByteRead::range(0, 16)), key)
+            } else {
+                (key, ReadTarget::new(object, ByteRead::range(0, 8)))
+            };
+            let weak = session.submit_placed(required, fetch, device);
+            let _ = session.submit_placed(announcement, IoIntent::Hint(ReadHint::Announce), device);
+            scope.flush(&mut session);
+            let mut reads = Vec::new();
+            assert_eq!(io.take_reads(1, &mut reads), 1);
+            assert_eq!(reads[0].read.len(), 16);
+            let strong =
+                session.submit_placed(key.with_alignment(Alignment::new(128)), fetch, device);
+            scope.flush(&mut session);
+            let copies = Arc::new(AtomicUsize::new(0));
+            let bytes = MockDeviceBuffer::new(
+                DeviceId(0),
+                vec![1; 16],
+                Alignment::of::<u8>(),
+                Arc::clone(&copies),
+            );
+            io.complete(
+                reads[0].id,
+                Ok(PhysicalReadResult::new(
+                    BufferHandle::new_device(bytes),
+                    None,
+                )),
+            );
+            let mut done = Vec::new();
+            assert_eq!(session.poll_completions(&mut done), 1);
+            assert_eq!(done[0].request_id, weak);
+            assert!(done[0].result.as_ref().is_ok_and(|buf| buf.is_on_device()));
+            assert_eq!(io.take_reads(1, &mut reads), 1);
+            assert_eq!(reads[1].read, key.read);
+            assert_eq!(reads[1].read.alignment(), Alignment::new(128));
+            assert_eq!(reads[1].placement, device);
+            io.complete(reads[1].id, Err(Arc::new(vortex_err!("isolated failure"))));
+            assert_eq!(session.poll_completions(&mut done), 1);
+            assert_eq!(done[1].request_id, strong);
+            assert!(done[1].result.is_err());
+            assert_eq!(copies.load(Ordering::Acquire), 0);
+            assert!(!io.has_pending_io());
+        }
     }
 
     #[test]
@@ -1021,7 +1038,7 @@ mod tests {
             let scope = io.scope();
             let mut session = scope.session();
             let key = ReadTarget::new(obj, ByteRead::range(0, 8));
-            let _ = session.submit_placed(key, IoIntent::Prefetch, placement);
+            let _ = session.submit_placed(key, IoIntent::Hint(ReadHint::Prefetch), placement);
             scope.flush(&mut session);
             let mut reads = Vec::new();
             assert_eq!(io.take_reads(1, &mut reads), 1);
@@ -1030,7 +1047,10 @@ mod tests {
                     MockDeviceBuffer::new(device, vec![1; 8], Alignment::new(1), Arc::default());
                 io.complete(
                     reads[0].id,
-                    Ok(ReadResult::new(BufferHandle::new_device(bytes), None)),
+                    Ok(PhysicalReadResult::new(
+                        BufferHandle::new_device(bytes),
+                        None,
+                    )),
                 );
             };
             if cached {
@@ -1038,7 +1058,7 @@ mod tests {
             }
             let mut builder = ReadBatchBuilder::default();
             builder.add_fetch_placed(key.with_alignment(Alignment::new(128)), placement);
-            let owner = scope.submit_batch(&mut session, builder, Priority::Demand);
+            let owner = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
             if !cached {
                 finish();
             }
@@ -1049,7 +1069,7 @@ mod tests {
             assert_eq!(budget.device_in_use_bytes(device), 0);
             assert_eq!(budget.device_cached_bytes(device), 0);
             // A fresh publication can fund another attempt.
-            let _ = session.submit_placed(key, IoIntent::Prefetch, placement);
+            let _ = session.submit_placed(key, IoIntent::Hint(ReadHint::Prefetch), placement);
             scope.flush(&mut session);
             assert_eq!(io.take_reads(1, &mut reads), 1);
             io.complete(reads[1].id, Err(Arc::new(vortex_err!("finished"))));
@@ -1064,14 +1084,14 @@ mod tests {
         let scope = scheduler.scope();
         let mut session = scope.session();
         let placement = MemoryPlacement::Device(DeviceId(0));
-        let demand = IoIntent::Fetch(Priority::Demand);
+        let demand = IoIntent::Fetch(FetchPriority::Normal);
         let weak = ReadTarget::new(object, ByteRead::range(0, 8));
         let strong = ReadTarget::new(object, ByteRead::range_aligned(0, 8, Alignment::new(128)));
         let id = session.submit_placed(weak, demand, placement);
         scope.flush(&mut session);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
-        session.submit_placed(strong, IoIntent::Announce, placement);
+        session.submit_placed(strong, IoIntent::Hint(ReadHint::Announce), placement);
         session.submit_placed(strong, demand, placement);
         scope.flush(&mut session);
         let copies = Arc::new(AtomicUsize::new(0));
@@ -1083,7 +1103,10 @@ mod tests {
         );
         scheduler.complete(
             reads[0].id,
-            Ok(ReadResult::new(BufferHandle::new_device(bytes), None)),
+            Ok(PhysicalReadResult::new(
+                BufferHandle::new_device(bytes),
+                None,
+            )),
         );
         let mut done = Vec::new();
         assert_eq!(session.poll_completions(&mut done), 2);
@@ -1114,12 +1137,12 @@ mod tests {
         // 1. Adjacent Host [0..1024) + Device(0) [1024..2048) MUST NOT coalesce!
         let id_host = session.submit_placed(
             ReadTarget::new(obj, ByteRead::range(0, 1024)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
             MemoryPlacement::Host,
         );
         let id_dev0_a = session.submit_placed(
             ReadTarget::new(obj, ByteRead::range(1024, 1024)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
             MemoryPlacement::Device(DeviceId(0)),
         );
 
@@ -1127,17 +1150,17 @@ mod tests {
         //    while adjacent Device(1) [6144..7168) MUST stay separate!
         let id_dev0_b1 = session.submit_placed(
             ReadTarget::new(obj, ByteRead::range_aligned(4096, 1024, Alignment::new(32))),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
             MemoryPlacement::Device(DeviceId(0)),
         );
         let id_dev0_b2 = session.submit_placed(
             ReadTarget::new(obj, ByteRead::range_aligned(5120, 1024, Alignment::new(64))),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
             MemoryPlacement::Device(DeviceId(0)),
         );
         let id_dev1 = session.submit_placed(
             ReadTarget::new(obj, ByteRead::range(6144, 1024)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
             MemoryPlacement::Device(DeviceId(1)),
         );
         scope.flush(&mut session);
@@ -1170,7 +1193,7 @@ mod tests {
                 && r.alignment() == Alignment::new(64)
         }));
 
-        let mut completions: Vec<Completion> = Vec::new();
+        let mut completions: Vec<IoResponse> = Vec::new();
         assert_eq!(session.poll_completions(&mut completions), 5);
         for c in &completions {
             let bh = c.result.as_ref().map_err(|e| vortex_err!("{e}"))?;
@@ -1271,13 +1294,13 @@ mod tests {
         for &obj in &dev_objs {
             let _ = session.submit_placed(
                 ReadTarget::new(obj, ByteRead::range(0, 4_096)),
-                IoIntent::Fetch(Priority::Demand),
+                IoIntent::Fetch(FetchPriority::Normal),
                 MemoryPlacement::Device(DeviceId(0)),
             );
         }
         let _ = session.submit_placed(
             ReadTarget::new(host_obj, ByteRead::range(0, 16_384)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
             MemoryPlacement::Host,
         );
         scope.flush(&mut session);
@@ -1363,12 +1386,12 @@ mod tests {
 
         let _ = session.submit_placed(
             ReadTarget::new(oversized_pf_obj, ByteRead::range(0, 12_288)),
-            IoIntent::Prefetch,
+            IoIntent::Hint(ReadHint::Prefetch),
             MemoryPlacement::Device(DeviceId(0)),
         );
         let oversized_id = session.submit_placed(
             ReadTarget::new(oversized_obj, ByteRead::range(0, 12_288)),
-            IoIntent::Fetch(Priority::Demand),
+            IoIntent::Fetch(FetchPriority::Normal),
             MemoryPlacement::Device(DeviceId(0)),
         );
         scope.flush(&mut session);
@@ -1499,7 +1522,7 @@ mod tests {
         let mut sess = scope.session();
         let tail_id = sess.submit_placed(
             ReadTarget::new(obj_a, ByteRead::suffix(16)),
-            IoIntent::Fetch(Priority::Pioneer),
+            IoIntent::Fetch(FetchPriority::Pioneer),
             MemoryPlacement::Device(DeviceId(0)),
         );
         scope.flush(&mut sess);

@@ -16,7 +16,7 @@ use crate::VortexRun;
 /// Extension trait opening a sans-IO $K$-way [`Merge<K>`] over sorted Vortex file runs.
 pub trait VortexMergeExt<K: MergeKey>: Sized {
     /// Opens a sans-IO $K$-way `Merge` over sorted Vortex files (`0..K`, oldest -> newest),
-    /// coalescing all $K$ `ZonedLayout` statistics-table reads into a single `Priority::Pioneer` wave!
+    /// coalescing all $K$ `ZonedLayout` statistics-table reads into a single `FetchPriority::Pioneer` wave!
     fn open_vortex_runs(
         vortex_runs: Vec<VortexRun>,
         key_col: FieldId,
@@ -56,7 +56,7 @@ impl<K: MergeKey> VortexMergeExt<K> for Merge<K> {
 pub trait VortexCompositeMergeExt: Sized {
     /// Opens a sans-IO $K$-way `Merge<RowKey>` over sorted Vortex files (`0..K`, oldest -> newest)
     /// ordered by `key_spec`, coalescing all $K$ leading-column `ZonedLayout` statistics-table reads
-    /// into a single `Priority::Pioneer` wave for sound zero-decode `PassthroughZone` emission!
+    /// into a single `FetchPriority::Pioneer` wave for sound zero-decode `PassthroughZone` emission!
     fn open_vortex_composite_runs(
         vortex_runs: Vec<VortexRun>,
         key_spec: CompositeKeySpec,

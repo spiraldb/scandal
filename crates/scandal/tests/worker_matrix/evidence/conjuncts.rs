@@ -8,8 +8,8 @@ use std::sync::mpsc;
 use futures::future::BoxFuture;
 use scandal::compile::ScanProgram;
 use scandal::io::{
-    ByteRead, IoIntent, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, Priority, ReadResult,
-    ReadTarget,
+    ByteRead, FetchPriority, IoIntent, IoLimits, IoScheduler, ObjectSpec, PhysicalRead,
+    PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
@@ -219,7 +219,7 @@ fn respond(io: &IoScheduler, read: PhysicalRead, value: u8) {
     let bytes = ByteBuffer::from(vec![value; read.read.len()]);
     io.complete(
         read.id,
-        Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),
+        Ok(PhysicalReadResult::new(BufferHandle::new_host(bytes), None)),
     );
 }
 
@@ -357,7 +357,7 @@ fn check_abandoned_probe(pair: Pair, queued: bool) -> VortexResult<()> {
         // leaves a stale queue ticket until the next global drain.
         let peer = pair.io.scope();
         let mut session = peer.session();
-        let _ = session.submit(pair.pages[0], IoIntent::Fetch(Priority::Demand));
+        let _ = session.submit(pair.pages[0], IoIntent::Fetch(FetchPriority::Normal));
         peer.flush(&mut session);
         let mut reads = Vec::new();
         assert_eq!(
@@ -589,7 +589,7 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
         let scope = io.scope();
         let mut peer = scope.session();
         let subscription = shared.then(|| {
-            let id = peer.submit(sibling, IoIntent::Fetch(Priority::Demand));
+            let id = peer.submit(sibling, IoIntent::Fetch(FetchPriority::Normal));
             scope.flush(&mut peer);
             id
         });

@@ -1247,7 +1247,7 @@ mod tests {
                             vortex_buffer::ByteBuffer::from(src.slice(s..e)).aligned(alignment);
                         scheduler.complete(
                             pr.id,
-                            Ok(scandal::io::ReadResult::new(
+                            Ok(scandal::io::PhysicalReadResult::new(
                                 vortex_array::buffer::BufferHandle::new_host(bb),
                                 Some(src.len() as u64),
                             )),

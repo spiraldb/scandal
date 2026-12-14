@@ -68,7 +68,7 @@ fn a_cross_block_probe_owns_only_one_transient_block() -> VortexResult<()> {
             let scope = io.scope();
             let mut b = ReadBatchBuilder::default();
             b.add_fetch(ReadTarget::new(id, ByteRead::range(7, 2)));
-            let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+            let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
             let mut task = rt.io_router().execute_read_with_scheduler(read, Some(io));
             if limit == 10 {
@@ -130,7 +130,7 @@ fn a_sync_route_stays_local_when_the_pump_changes_driver_mode() -> VortexResult<
             }
             let mut b = ReadBatchBuilder::default();
             b.add_fetch(ReadTarget::new(id, ByteRead::range(0, 8)));
-            let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+            let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
             let (read, ack) = io.issue_reads(None, 1).next().unwrap();
             assert_eq!(rt.io_router().is_synchronous(), !mixed);
             ack.complete(if mixed {
@@ -179,7 +179,7 @@ fn a_driver_view_cannot_pin_its_owner_after_route_retirement() -> VortexResult<(
                 let scope = io.scope();
                 let mut b = ReadBatchBuilder::default();
                 b.add_fetch(ReadTarget::new(lease.id(), ByteRead::range(2, 1)));
-                let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+                let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
                 let (read, ack) = io.issue_reads(None, 1).next().unwrap();
                 ack.complete(if sync {
                     rt.io_router().execute_read_sync(read).unwrap()

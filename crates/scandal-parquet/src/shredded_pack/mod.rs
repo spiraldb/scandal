@@ -39,7 +39,7 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use scandal::io::{IoIntent, IoRequest, ObjectId, Priority};
+use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId};
 use scandal::morsel::ColumnCache;
 use scandal::plan::{
     EvalCx, FieldId, FieldMask, IoCx, LeafNode, NestedNode, Plan, ReadBuffers, RowSet,
@@ -573,7 +573,7 @@ impl NestedNode for ShreddedPack {
             let batch = if targets.is_empty() {
                 None
             } else {
-                let fetch = io.submit_fetch(targets.iter().copied(), Priority::Demand);
+                let fetch = io.submit_fetch(targets.iter().copied(), FetchPriority::Normal);
                 Some((fetch, targets))
             };
             Ok((proj, needed, batch))
@@ -621,7 +621,10 @@ impl LeafNode for ShreddedPack {
             && let Ok(targets) = ParquetRangeSlicer::build_targets(self.object_id, &ranges)
         {
             for target in targets {
-                out.push(IoRequest::new(target, IoIntent::Fetch(Priority::Demand)));
+                out.push(IoRequest::new(
+                    target,
+                    IoIntent::Fetch(FetchPriority::Normal),
+                ));
             }
         }
     }
@@ -667,7 +670,10 @@ impl LeafNode for ShreddedSubFieldLeaf {
             && let Ok(targets) = ParquetRangeSlicer::build_targets(self.pack.object_id, &ranges)
         {
             for target in targets {
-                out.push(IoRequest::new(target, IoIntent::Fetch(Priority::Demand)));
+                out.push(IoRequest::new(
+                    target,
+                    IoIntent::Fetch(FetchPriority::Normal),
+                ));
             }
         }
     }

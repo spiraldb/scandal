@@ -1,6 +1,6 @@
 //! Apply frontier claims to the existing worker state machine.
 
-use super::{LazyStep, PendingNodeTask, ScanWorker};
+use super::{PendingNodeTask, ScanWorker};
 use crate::plan::Plan;
 use crate::scan::frontier::{
     DiscoveryGuard, DiscoveryResult, FilePermit, PartitionRun, PendingSubtree, PrefixWork,
@@ -121,7 +121,7 @@ impl ScanWorker {
                 return Ok(false);
             };
             self.advance_window(&claim.run);
-            let task = self.open_metadata(Arc::clone(&claim.node), true);
+            let (step, task) = self.open_metadata(Arc::clone(&claim.node), true);
             let subtree_context = claim
                 .run
                 .child_context(claim.physical_index, claim.row_placement);
@@ -137,7 +137,7 @@ impl ScanWorker {
                     task,
                     subtree,
                     discovery_guard: claim.discovery_guard,
-                    step: LazyStep::Prefetch,
+                    step,
                 },
                 0,
             )?;

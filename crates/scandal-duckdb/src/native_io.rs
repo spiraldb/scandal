@@ -44,7 +44,7 @@ use scandal::io::IoScheduler;
 use scandal::io::ObjectId;
 use scandal::io::ObjectSpec;
 use scandal::io::PhysicalRead;
-use scandal::io::ReadResult;
+use scandal::io::PhysicalReadResult;
 use scandal::operator::scan::InlineExecutor;
 use scandal::operator::scan::ScanWorker;
 use scandal::operator::scan::WorkerProgress;
@@ -83,8 +83,12 @@ fn is_local_location(location: &str) -> bool {
 /// Reads byte ranges of objects by id and location.
 pub(crate) trait ObjectReader: Send + Sync {
     /// Performs `read` of `object_id` at `location`. A `Suffix` result carries the object's length.
-    fn read(&self, object_id: ObjectId, location: &str, read: ByteRead)
-    -> VortexResult<ReadResult>;
+    fn read(
+        &self,
+        object_id: ObjectId,
+        location: &str,
+        read: ByteRead,
+    ) -> VortexResult<PhysicalReadResult>;
 }
 
 /// Reads an object through positional reads of a handle that knows the object's length.
@@ -92,7 +96,7 @@ pub(crate) fn read_with(
     read: ByteRead,
     object_len: impl FnOnce() -> VortexResult<u64>,
     read_into: impl FnOnce(&mut [u8], u64) -> VortexResult<()>,
-) -> VortexResult<ReadResult> {
+) -> VortexResult<PhysicalReadResult> {
     let (offset, len, alignment, object_len) = match read {
         ByteRead::Range {
             offset,
@@ -118,7 +122,7 @@ pub(crate) fn read_with(
     // SAFETY: `read_into` initializes every byte or fails, and a failed buffer is dropped.
     unsafe { buffer.set_len(len) };
     read_into(buffer.as_mut_slice(), offset)?;
-    Ok(ReadResult::new(
+    Ok(PhysicalReadResult::new(
         BufferHandle::new_host(buffer.freeze()),
         object_len,
     ))

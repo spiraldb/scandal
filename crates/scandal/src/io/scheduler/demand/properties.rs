@@ -7,11 +7,12 @@ use std::sync::Arc;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
 
-use super::{Demand, DemandEntry, EntryState, Hint, Retainer};
+use super::{DemandEntry, DemandEntryState, Retainer, RetentionInterest, StripeDemand};
 use crate::io::scope::ScopeId;
 use crate::io::{
-    ByteRead, CoalesceConfig, IoLimits, IoScheduler, MemoryPlacement, ObjectIdentity, ObjectSpec,
-    Priority, ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, DispatchPriority, FetchPriority, IoLimits, IoScheduler,
+    MemoryPlacement, ObjectIdentity, ObjectSpec, PhysicalReadResult, ReadBatchBuilder,
+    ReadBatchStep, ReadHint, ReadTarget,
 };
 
 fn extent(read: ByteRead) -> Range<u64> {
@@ -46,7 +47,7 @@ fn covers(physical: ByteRead, useful: &[Range<u64>]) -> bool {
 fn drain(reads: &[ByteRead], cfg: CoalesceConfig, separated: bool) -> bool {
     let mut bridged = false;
     let host = MemoryPlacement::Host;
-    let mut demand = Demand::new();
+    let mut stripe_demand = StripeDemand::new();
     let mut pending = BTreeMap::new();
     for &read in reads {
         let ByteRead::Range {
@@ -58,21 +59,25 @@ fn drain(reads: &[ByteRead], cfg: CoalesceConfig, separated: bool) -> bool {
             unreachable!()
         };
         assert!(pending.insert((offset, len), alignment).is_none());
-        demand.wanted_ranges.insert((host, offset, len));
+        stripe_demand.wanted_ranges.insert((host, offset, len));
         let mut entry = DemandEntry {
-            state: EntryState::Wanted {
-                seed_key: Some(demand.seeds.insert((read, host), Priority::Prefetch)),
+            state: DemandEntryState::Wanted {
+                seed_key: Some(
+                    stripe_demand
+                        .seeds
+                        .insert((read, host), DispatchPriority::Speculative),
+                ),
             },
-            fetches: Default::default(),
+            subscribers: Default::default(),
             retainers: Default::default(),
             shared_scopes: Default::default(),
         };
         entry.retain(Retainer {
             alignment,
             scope: ScopeId(1),
-            hint: Hint::Prefetch,
+            interest: RetentionInterest::Scope(ReadHint::Prefetch),
         });
-        demand.entries.insert((read, host), entry);
+        stripe_demand.entries.insert((read, host), entry);
     }
 
     for &seed in reads {
@@ -88,10 +93,10 @@ fn drain(reads: &[ByteRead], cfg: CoalesceConfig, separated: bool) -> bool {
             continue;
         }
         let (physical, group) =
-            demand.plan_coalesced_range(host, offset, len, alignment, Some(cfg), None);
-        assert_eq!(demand.seeds.len(), pending.len());
+            stripe_demand.plan_coalesced_range(host, offset, len, alignment, Some(cfg), None);
+        assert_eq!(stripe_demand.seeds.len(), pending.len());
         assert!(
-            demand
+            stripe_demand
                 .wanted_ranges
                 .iter()
                 .copied()
@@ -116,10 +121,15 @@ fn drain(reads: &[ByteRead], cfg: CoalesceConfig, separated: bool) -> bool {
             let key = (extent(read).start, read.len() as u32);
             assert_eq!(pending.remove(&key), Some(read.alignment()));
         }
-        assert!(demand.commit_coalesced_members(&group));
-        assert_eq!(demand.seeds.len(), pending.len());
+        stripe_demand.commit_coalesced_members(&group);
+        assert!(
+            group
+                .iter()
+                .all(|key| matches!(stripe_demand.entries[key].state, DemandEntryState::InFlight))
+        );
+        assert_eq!(stripe_demand.seeds.len(), pending.len());
         let wanted = pending.keys().map(|&(o, n)| (host, o, n));
-        assert!(demand.wanted_ranges.iter().copied().eq(wanted));
+        assert!(stripe_demand.wanted_ranges.iter().copied().eq(wanted));
     }
     assert!(pending.is_empty());
     bridged
@@ -140,7 +150,7 @@ fn check_delivery(reads: &[ByteRead], cfg: CoalesceConfig) -> bool {
     for &read in reads {
         builder.add_fetch(ReadTarget::new(object, read));
     }
-    let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
+    let batch = scope.submit_batch(&mut session, builder, FetchPriority::Normal);
     let bytes: Vec<_> = (0..128_u8).collect();
     let mut issued = Vec::new();
     let mut queue = Vec::new();
@@ -161,7 +171,7 @@ fn check_delivery(reads: &[ByteRead], cfg: CoalesceConfig) -> bool {
         );
         io.complete(
             request.id,
-            Ok(ReadResult::new(BufferHandle::new_host(data), None)),
+            Ok(PhysicalReadResult::new(BufferHandle::new_host(data), None)),
         );
     }
     let delivered = union(issued.into_iter());

@@ -83,7 +83,7 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
     assert_eq!(scan.resource_snapshot().active_file_count, 1);
     scheduler.complete(
         reads[0].id,
-        Ok(ReadResult::new(
+        Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(16)),
             None,
         )),

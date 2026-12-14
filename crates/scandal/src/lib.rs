@@ -87,9 +87,10 @@ pub use cache::{
 pub use format::Layout;
 pub use format::request::ScanRequest;
 pub use io::{
-    ByteRead, Completion, DeviceId, IoIntent, IoLimits, IoRequest, IoRequestId, IoScheduler,
-    IoScope, IoSession, MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
-    PhysicalReadId, Priority, ReadBatch, ReadResult, ReadTarget,
+    ByteRead, DeviceId, DispatchPriority, FetchPriority, IoIntent, IoLimits, IoRequest,
+    IoRequestId, IoResponse, IoScheduler, IoScope, IoSession, MemoryPlacement, ObjectId,
+    ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadId, PhysicalReadResult, ReadBatch,
+    ReadHint, ReadTarget,
 };
 pub use kernel::{
     CoalesceConfig, CompressedProbe, Cursor, DuplicateKeyPolicy, KeyEncode, KeyMergeResult, KeyRun,

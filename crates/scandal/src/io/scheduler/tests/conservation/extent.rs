@@ -5,7 +5,6 @@ use crate::cache::{
     CacheKey, CacheNamespace, CacheWriteJob, CacheWritePayload, CacheWriteSink, KvCacheStats,
 };
 use crate::io::ReadBatch;
-use crate::io::session::Destination;
 use crate::plan::IoCx;
 use vortex_array::{IntoArray, arrays::PrimitiveArray, validity::Validity};
 use vortex_session::VortexSession;
@@ -24,11 +23,8 @@ fn peer_waits_for_the_filled_slot_while_sibling_withdrawal_is_blocked() {
     let mut builder = ReadBatchBuilder::default();
     builder.add_fetch(a);
     builder.add_fetch(b);
-    let batch = builder.submit_into(&mut session, Priority::Demand);
-    let Destination::Batch(sink, _) = &session.submits[0].1 else {
-        unreachable!()
-    };
-    let sink = sink.clone();
+    let batch = builder.submit_into(&mut session, FetchPriority::Normal);
+    let sink = batch.sink();
     scope.flush(&mut session);
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     ack.complete(Ok(ledger.read(8)));
@@ -37,10 +33,10 @@ fn peer_waits_for_the_filled_slot_while_sibling_withdrawal_is_blocked() {
     let mut waiting = ReadBatchBuilder::default();
     waiting.add_fetch(key(&peer, "c", 8));
     let next_scope = peer.scope();
-    let next = next_scope.submit_batch(&mut next_scope.session(), waiting, Priority::Demand);
+    let next = next_scope.submit_batch(&mut next_scope.session(), waiting, FetchPriority::Normal);
     thread::scope(|threads| {
         let blocked = shard.sub_shards[shard.sub_shard_for_read(other.read)]
-            .demand
+            .stripe_demand
             .lock();
         let retire = threads.spawn(move || drop(batch));
         while sink.is_live() {
@@ -70,26 +66,29 @@ fn short_prefix_still_serves_a_covered_late_join_through_aligned_admission() {
     let target = ReadTarget::new(file, ByteRead::range(0, 4));
     let _ = session.submit(
         ReadTarget::new(file, ByteRead::range(4, 4)),
-        IoIntent::Announce,
+        IoIntent::Hint(ReadHint::Announce),
     );
     let original = ReadBatch::subscribe_at(
         &mut session,
         target,
         MemoryPlacement::Host,
-        Priority::Demand,
+        FetchPriority::Normal,
     );
     scope.flush(&mut session);
     let mut cx = IoCx::new(&scope, &mut session);
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 8);
     let align = Alignment::new(16);
-    let mut late = cx.submit_fetch([target.with_alignment(align)], Priority::Demand);
+    let mut late = cx.submit_fetch([target.with_alignment(align)], FetchPriority::Normal);
     let bytes = ByteBuffer::copy_from_preferred_aligned([4; 5], align, None).slice_unaligned(1..);
-    ack.complete(Ok(ReadResult::new(BufferHandle::new_host(bytes), None)));
+    ack.complete(Ok(PhysicalReadResult::new(
+        BufferHandle::new_host(bytes),
+        None,
+    )));
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 4);
     assert_eq!(read.read.alignment(), align);
-    ack.complete(Ok(ReadResult::new(
+    ack.complete(Ok(PhysicalReadResult::new(
         BufferHandle::new_host(ByteBuffer::copy_from_aligned([4; 4], align)),
         None,
     )));
@@ -111,11 +110,11 @@ fn an_inbox_cannot_inherit_inflated_backing_from_a_cache_hit() {
         let first = ReadTarget::new(obj, ByteRead::range(0, 4));
         let second = ReadTarget::new(obj, ByteRead::range(4, 4));
         let mut session = scope.session();
-        let _ = session.submit(second, IoIntent::Announce);
+        let _ = session.submit(second, IoIntent::Hint(ReadHint::Announce));
         let mut b = ReadBatchBuilder::default();
         b.add_fetch_retained(first, slab);
         b.add_fetch_retained(second, true);
-        let mut warm = IoCx::new(&scope, &mut session).submit_batch(b, Priority::Demand);
+        let mut warm = IoCx::new(&scope, &mut session).submit_batch(b, FetchPriority::Normal);
         let (read, ack) = io.issue_reads(None, 1).next().unwrap();
         assert_eq!(read.read.len(), 8);
         ack.complete(Ok(ledger.read(8)));
@@ -125,7 +124,7 @@ fn an_inbox_cannot_inherit_inflated_backing_from_a_cache_hit() {
         let client = io.scope();
         let mut inbox = client.session();
         for target in [second, key(&io, "other", 4)] {
-            let _ = inbox.submit(target, IoIntent::Fetch(Priority::Demand));
+            let _ = inbox.submit(target, IoIntent::Fetch(FetchPriority::Normal));
         }
         client.flush(&mut inbox);
         let mut out = Vec::new();
@@ -155,7 +154,7 @@ fn a_direct_batch_pays_for_coverage_even_with_duplicates_and_overlaps() {
             reads.add_fetch(ReadTarget::new(file, ByteRead::range(at, 4)));
         }
         reads.add_announce(ReadTarget::new(file, ByteRead::range(6, 2)));
-        let batch = scope.submit_batch(&mut scope.session(), reads, Priority::Demand);
+        let batch = scope.submit_batch(&mut scope.session(), reads, FetchPriority::Normal);
         let issued = io.issue_reads(None, 2);
         assert_eq!(issued.len(), if gap { 2 } else { 1 });
         for (read, ack) in issued {
@@ -180,14 +179,14 @@ fn a_format_can_keep_its_first_result_while_reading_the_second() {
     let mut b = ReadBatchBuilder::default();
     b.add_fetch(ReadTarget::new(file, ByteRead::range(0, 4)));
     b.add_announce(ReadTarget::new(file, ByteRead::range(4, 4)));
-    let mut batch = cx.submit_batch(b, Priority::Demand);
+    let mut batch = cx.submit_batch(b, FetchPriority::Normal);
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 4);
     ack.complete(Ok(ledger.read(4)));
     let ReadBatchStep::Ready(Ok(first)) = batch.poll() else {
         panic!("first read")
     };
-    let mut second = cx.submit_fetch([key(&io, "second", 4)], Priority::Demand);
+    let mut second = cx.submit_fetch([key(&io, "second", 4)], FetchPriority::Normal);
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 4);
     ack.complete(Ok(ledger.read(4)));
@@ -208,15 +207,15 @@ fn a_late_optional_alias_cannot_force_reissue_or_export_a_larger_slab() {
     let mut b = ReadBatchBuilder::default();
     b.add_fetch(first);
     b.add_fetch(ReadTarget::new(file, ByteRead::range(4, 4)));
-    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 8);
     let optional = scope.speculative_child();
     let mut inbox = optional.session();
-    let _ = inbox.submit(first, IoIntent::Fetch(Priority::Demand));
+    let _ = inbox.submit(first, IoIntent::Fetch(FetchPriority::Normal));
     let mut listener = ReadBatchBuilder::default();
     listener.add_fetch_retained(first, true);
-    let retained = optional.submit_batch(&mut optional.session(), listener, Priority::Demand);
+    let retained = optional.submit_batch(&mut optional.session(), listener, FetchPriority::Normal);
     optional.flush(&mut inbox);
     ack.complete(Ok(ledger.read(8)));
     assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
@@ -241,7 +240,7 @@ fn a_queued_cache_write_cannot_pin_the_input_of_another_read() {
         let get = |name| {
             let mut b = ReadBatchBuilder::default();
             b.add_fetch(key(&io, name, 64));
-            let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+            let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
             let (_, ack) = io.issue_reads(None, 1).next().unwrap();
             ack.complete(Ok(ledger.read(64)));
             let ReadBatchStep::Ready(Ok(mut parts)) = batch.poll() else {
@@ -286,13 +285,13 @@ fn a_late_batch_cannot_spend_an_uncovered_slot_twice() {
     let mut b = ReadBatchBuilder::default();
     for at in [0, 4] {
         let target = ReadTarget::new(obj, ByteRead::range(at, 4));
-        let _ = hints.submit(target, IoIntent::Prefetch);
+        let _ = hints.submit(target, IoIntent::Hint(ReadHint::Prefetch));
         b.add_fetch(target);
     }
     scope.flush(&mut hints);
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 8);
-    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
     ack.complete(Ok(ledger.read(4)));
     assert_eq!(ledger.charged(), 0);
     let reads = io.issue_reads(None, 2);
@@ -318,17 +317,20 @@ fn a_malformed_transfer_cannot_export_its_backing_to_a_weaker_late_join() {
     for at in [0, 4] {
         b.add_fetch(ReadTarget::new(obj, ByteRead::range_aligned(at, 4, align)));
     }
-    let batch = scope.submit_batch(&mut scope.session(), b, Priority::Demand);
+    let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
     let (read, ack) = io.issue_reads(None, 1).next().unwrap();
     assert_eq!(read.read.len(), 8);
     let mut late = scope.session();
     let _ = late.submit(
         ReadTarget::new(obj, ByteRead::range(0, 4)),
-        IoIntent::Fetch(Priority::Demand),
+        IoIntent::Fetch(FetchPriority::Normal),
     );
     scope.flush(&mut late);
     let host = ByteBuffer::copy_from_preferred_aligned([0; 9], align, None).slice_unaligned(1..);
-    ack.complete(Ok(ReadResult::new(BufferHandle::new_host(host), None)));
+    ack.complete(Ok(PhysicalReadResult::new(
+        BufferHandle::new_host(host),
+        None,
+    )));
     assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
     let mut out = Vec::new();
     assert_eq!(late.poll_completions(&mut out), 1);

@@ -12,7 +12,7 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use scandal::io::ByteRead;
 use scandal::io::ObjectId;
-use scandal::io::ReadResult;
+use scandal::io::PhysicalReadResult;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex_utils::aliases::hash_map::HashMap;
@@ -176,7 +176,7 @@ impl DuckDbFileSystem {
         object_id: ObjectId,
         shared: &SharedLocalFsFile,
         read: ByteRead,
-    ) -> VortexResult<ReadResult> {
+    ) -> VortexResult<PhysicalReadResult> {
         let result = read_with(
             read,
             || shared.0.size(),
@@ -193,7 +193,7 @@ impl DuckDbFileSystem {
         object_id: ObjectId,
         file: FsFile,
         read: ByteRead,
-    ) -> VortexResult<ReadResult> {
+    ) -> VortexResult<PhysicalReadResult> {
         let result = read_with(
             read,
             || file.size(),
@@ -212,7 +212,7 @@ impl ObjectReader for DuckDbFileSystem {
         object_id: ObjectId,
         location: &str,
         read: ByteRead,
-    ) -> VortexResult<ReadResult> {
+    ) -> VortexResult<PhysicalReadResult> {
         let guard = self.local_shard(object_id).slots.load();
         if let Some((_, shared)) = guard.iter().find(|(id, _)| *id == object_id) {
             return self.read_shared(object_id, shared, read);

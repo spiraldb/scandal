@@ -1,10 +1,10 @@
 //! Compare the incremental index to a full scan and sort after every edit.
-use super::{Eligibility, ObjectId, PREFIX, Pass, Ready};
+use super::{Eligibility, ObjectId, PREFIX, Pass, ReadyStripes};
 
 #[test]
 fn order_tracks_parking_promotion_and_independent_passes() {
     const N: usize = 41;
-    let ready = Ready::default();
+    let ready_stripes = ReadyStripes::default();
     let mut positions = [None; N];
     let mut model = [None; N];
     let mut clock = 0;
@@ -34,8 +34,8 @@ fn order_tracks_parking_promotion_and_independent_passes() {
                 age[pass as usize] = clock;
             }
         }
-        let key = |slot: usize| (ObjectId((slot / 4) as u32), slot % 4);
-        ready.update(key(i), &mut positions[i], next, attempted);
+        let stripe_key = |slot: usize| (ObjectId((slot / 4) as u32), slot % 4);
+        ready_stripes.update(stripe_key(i), &mut positions[i], next, attempted);
         model[i] = next.map(|class| (class, age));
 
         let mut ranked = Vec::new();
@@ -43,44 +43,43 @@ fn order_tracks_parking_promotion_and_independent_passes() {
         for (slot, state) in model.iter().enumerate() {
             if let Some((class, [p, o])) = *state {
                 if class == Eligibility::Pioneer {
-                    ranked.push((Pass::Pioneer, p, key(slot)));
+                    ranked.push((Pass::Pioneer, p, stripe_key(slot)));
                 }
                 if class != Eligibility::Parked {
                     count += 1;
-                    ranked.push((Pass::Ordinary, o, key(slot)));
+                    ranked.push((Pass::Ordinary, o, stripe_key(slot)));
                 }
             }
         }
         ranked.sort_unstable();
-        assert_eq!(ready.len(), count);
+        assert_eq!(ready_stripes.len(), count);
         assert_eq!(
-            ready.directory.lock().seeded,
+            ready_stripes.schedule.lock().seeded,
             model.iter().flatten().count()
         );
         assert!(
-            ready
-                .candidates()
-                .map(|(p, k, _)| (p, k))
-                .eq(ranked.into_iter().map(|(pass, _, key)| (pass, key)))
+            ready_stripes.candidates().map(|(p, k, _)| (p, k)).eq(ranked
+                .into_iter()
+                .map(|(pass, _, stripe_key)| (pass, stripe_key)))
         );
     }
 }
 
 #[test]
 fn a_competing_session_cannot_hide_a_sibling_or_extend_a_drain_indefinitely() {
-    let ready = Ready::default();
+    let ready_stripes = ReadyStripes::default();
     let mut positions = [None; PREFIX * 3];
-    let key = |i: usize| (ObjectId(i as u32), 0);
+    let stripe_key = |i: usize| (ObjectId(i as u32), 0);
     for (i, position) in positions.iter_mut().enumerate() {
-        ready.update(key(i), position, Some(Eligibility::Ordinary), None);
+        ready_stripes.update(stripe_key(i), position, Some(Eligibility::Ordinary), None);
     }
-    let mut drain = ready.candidates().map(|(p, k, _)| (p, k));
+    let mut drain = ready_stripes.candidates().map(|(p, k, _)| (p, k));
     // A peer prices and restores both an already visited stripe and one
     // outside the initial snapshot. Each must still be visited exactly once.
     let mut seen = vec![drain.next().unwrap()];
     for i in [0, PREFIX + 1] {
-        ready.update(
-            key(i),
+        ready_stripes.update(
+            stripe_key(i),
             &mut positions[i],
             Some(Eligibility::Ordinary),
             Some(Pass::Ordinary),
@@ -89,7 +88,7 @@ fn a_competing_session_cannot_hide_a_sibling_or_extend_a_drain_indefinitely() {
     for (pass, stripe) in drain {
         seen.push((pass, stripe));
         assert!(seen.len() <= positions.len());
-        ready.update(
+        ready_stripes.update(
             stripe,
             &mut positions[stripe.0.0 as usize],
             Some(Eligibility::Ordinary),
@@ -99,37 +98,42 @@ fn a_competing_session_cannot_hide_a_sibling_or_extend_a_drain_indefinitely() {
     seen.sort_unstable();
     assert!(
         seen.into_iter()
-            .eq((0..positions.len()).map(|i| (Pass::Ordinary, key(i))))
+            .eq((0..positions.len()).map(|i| (Pass::Ordinary, stripe_key(i))))
     );
 }
 
 #[test]
 fn arrivals_and_new_pioneers_wait_for_the_next_turn() {
-    let ready = Ready::default();
+    let ready_stripes = ReadyStripes::default();
     for size in [PREFIX, PREFIX + 1, PREFIX * 3] {
-        let key = |i: usize| (ObjectId(i as u32), 0);
+        let stripe_key = |i: usize| (ObjectId(i as u32), 0);
         let mut positions = vec![None; size + 1];
         for (i, position) in positions[..size].iter_mut().enumerate() {
-            ready.update(key(i), position, Some(Eligibility::Ordinary), None);
+            ready_stripes.update(stripe_key(i), position, Some(Eligibility::Ordinary), None);
         }
-        let mut drain = ready.candidates();
+        let mut drain = ready_stripes.candidates();
         let (pass, stripe, _) = drain.next().unwrap();
-        assert_eq!((pass, stripe), (Pass::Ordinary, key(0)));
-        ready.update(
-            key(size),
+        assert_eq!((pass, stripe), (Pass::Ordinary, stripe_key(0)));
+        ready_stripes.update(
+            stripe_key(size),
             &mut positions[size],
             Some(Eligibility::Pioneer),
             None,
         );
-        ready.update(
-            key(size - 1),
+        ready_stripes.update(
+            stripe_key(size - 1),
             &mut positions[size - 1],
             Some(Eligibility::Pioneer),
             None,
         );
         for i in [1, PREFIX].into_iter().filter(|&i| i + 1 < size) {
-            ready.update(key(i), &mut positions[i], None, None);
-            ready.update(key(i), &mut positions[i], Some(Eligibility::Ordinary), None);
+            ready_stripes.update(stripe_key(i), &mut positions[i], None, None);
+            ready_stripes.update(
+                stripe_key(i),
+                &mut positions[i],
+                Some(Eligibility::Ordinary),
+                None,
+            );
         }
         let claimed = drain.filter_map(|(pass, stripe, id)| {
             positions[stripe.0.0 as usize]
@@ -139,17 +143,17 @@ fn arrivals_and_new_pioneers_wait_for_the_next_turn() {
         assert!(
             claimed.eq((1..size)
                 .filter(|&i| i != 1 && (i != PREFIX || size == PREFIX + 1))
-                .map(|i| (Pass::Ordinary, key(i))))
+                .map(|i| (Pass::Ordinary, stripe_key(i))))
         );
         assert_eq!(
-            ready
+            ready_stripes
                 .candidates()
                 .filter(|(p, _, _)| *p == Pass::Pioneer)
                 .count(),
             2
         );
         for (i, position) in positions.iter_mut().enumerate() {
-            ready.update(key(i), position, None, None);
+            ready_stripes.update(stripe_key(i), position, None, None);
         }
     }
 }

@@ -11,7 +11,7 @@ use vortex_buffer::{Alignment, ByteBuffer};
 /// underlying allocation capacity of an arbitrary `ByteBuffer`. `DetachPolicy` runs directly at
 /// the physical slice boundary in `scandal::io` and `scandal::budget` where `parent_len` is known,
 /// copying sparse slices (`slice_len * 4 < parent_len`) into fresh tight `ByteBuffer`s so retaining
-/// a 4 KiB dictionary, footer, or `EntryState::Held` slice never pins a 16 MiB coalesced buffer!
+/// a 4 KiB dictionary, footer, or `DemandEntryState::Held` slice never pins a 16 MiB coalesced buffer!
 #[derive(Debug, Default)]
 pub struct DetachPolicy;
 
