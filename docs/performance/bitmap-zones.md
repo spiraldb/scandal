@@ -163,3 +163,19 @@ planning alone rose from 1.04 to 1.27 ms. This unfiltered query is
 a control for unrelated changes. The paired measurements do not
 isolate how much of that difference comes from binary layout, setup
 or actual execution. Treat these as costs of the measured build.
+
+A separate reader-order check ran 16 four-process blocks **per order**,
+alternating the order between blocks and using two warm repetitions.
+With native Parquet first, Scandal's median paired fresh-session cost
+rose 15.6% (arm medians 3.32 → 3.79 ms). With Scandal first it rose 7.2%
+(5.45 → 5.74 ms). Scandal planning rose 12.4% and 8.7% respectively.
+Even the native Parquet control showed a planning increase of 5.1% and
+7.5%. Warm Scandal completion changed by −3.2% and +3.9%, with both
+intervals crossing zero. Reader order changes the magnitude and does
+not explain away the cold regression. Before generalizing the result,
+repeat with multiple independently linked builds and isolate planning
+from a prepared scan.
+
+The measurements precede a follow-up correction to DuckDB's test-only
+inline read counter. That correction preserves the choice of reads,
+calling threads and completion handling.
