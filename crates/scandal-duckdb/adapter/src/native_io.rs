@@ -344,7 +344,6 @@ pub struct RegisteredObject {
 }
 
 impl RegisteredObject {
-    #[cfg(feature = "_test-harness")]
     pub fn id(&self) -> ObjectId {
         self.object_id
     }

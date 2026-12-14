@@ -86,8 +86,11 @@ impl ScandalFormat {
         .with_session(SESSION.clone())
         .with_file_replay();
         match self {
-            Self::Parquet => scan.with_worker_cleanup(trim_thread_local_page_caches),
-            _ => scan,
+            Self::Parquet => scan
+                .with_remote_footer_reuse()
+                .with_worker_cleanup(trim_thread_local_page_caches),
+            Self::Vortex => scan.with_remote_footer_reuse(),
+            Self::DuckDb => scan,
         }
     }
 }

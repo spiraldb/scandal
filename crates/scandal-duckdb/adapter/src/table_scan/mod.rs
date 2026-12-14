@@ -17,7 +17,8 @@ use ::vortex::scan::selection::Selection;
 use scandal::io::IoScheduler;
 use scandal::operator::scan::ScanOrder;
 
-use self::files::bind_files;
+use self::files::BoundFiles;
+pub(crate) use self::files::LastFooter;
 #[cfg(feature = "_extension")]
 pub use self::files::file_spec;
 use crate::cpp;
@@ -57,10 +58,15 @@ const MIN_ROWS_PER_THREAD: u64 = 32_768;
 /// Maximum conversions a long-lived cross-file worker keeps cached between batches.
 const MAX_CACHED_CONVERSIONS: usize = 256;
 
+enum BoundSource {
+    Plan(PlanBinding),
+    Files(BoundFiles),
+}
+
 #[derive(Clone)]
 pub(crate) struct TableBindState {
     pub bind: BindState,
-    source: Arc<PlanBinding>,
+    source: Arc<BoundSource>,
     file_count: u64,
     cleanup: Option<fn()>,
 }
@@ -101,7 +107,8 @@ pub(crate) fn table_scan_bind(
         Source::Files { bind, .. } => {
             let reader = bind(input)?;
             // SAFETY: all bind reads complete before DuckDB releases its context.
-            let filesystem = unsafe { DuckDbFileSystem::new(client_context, session.clone()) };
+            let filesystem =
+                Arc::new(unsafe { DuckDbFileSystem::new(client_context, session.clone()) });
             let io = DuckDbIo::new(
                 Arc::new(IoScheduler::new(
                     session
@@ -109,10 +116,18 @@ pub(crate) fn table_scan_bind(
                         .unwrap_or_else(|| default_io_limits(remote)),
                     session.scan_budget(),
                 )),
-                Arc::new(filesystem),
+                Arc::<DuckDbFileSystem>::clone(&filesystem),
             );
-            let (plan, dtype, rows) = bind_files(reader, &paths, &io)?;
-            (plan, dtype, rows, remote)
+            let (files, dtype, rows) = BoundFiles::bind(
+                reader,
+                &paths,
+                &args,
+                client_context,
+                &io,
+                &filesystem,
+                registration.footer.as_ref(),
+            )?;
+            (BoundSource::Files(files), dtype, rows, remote)
         }
         Source::Plan(bind) => {
             let plan = bind(input)?;
@@ -124,7 +139,7 @@ pub(crate) fn table_scan_bind(
                 .objects
                 .iter()
                 .any(|spec| is_remote_path(&spec.identity.location));
-            (plan, dtype, rows, remote)
+            (BoundSource::Plan(plan), dtype, rows, remote)
         }
     };
     let bind = BindState::from_dtype(dtype, rows, session.clone(), is_remote, result)?;
@@ -167,7 +182,18 @@ pub(crate) fn table_scan_init_global(
     table: &TableBindState,
     init_input: &TableInitInput,
 ) -> VortexResult<TableGlobalState> {
-    let plan = &table.source;
+    let file_plan;
+    let plan = match table.source.as_ref() {
+        BoundSource::Plan(plan) => plan,
+        BoundSource::Files(files) => {
+            file_plan = files.plan(
+                init_input.client_context(),
+                table.bind.dtype.clone(),
+                table.bind.first_cardinality.rows(),
+            )?;
+            &file_plan
+        }
+    };
     let reader = plan.reader.clone();
     let global = init_scan(init_input, true, reader)?;
     let io = global

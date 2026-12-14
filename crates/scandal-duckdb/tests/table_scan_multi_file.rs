@@ -560,6 +560,7 @@ struct FileServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     gets: Arc<AtomicUsize>,
+    heads: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -574,13 +575,16 @@ impl FileServer {
         let server_stop = Arc::clone(&stop);
         let gets = Arc::new(AtomicUsize::new(0));
         let server_gets = Arc::clone(&gets);
+        let heads = Arc::new(AtomicUsize::new(0));
+        let server_heads = Arc::clone(&heads);
         let thread = std::thread::spawn(move || {
             while !server_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let dir = dir.clone();
                         let count = Arc::clone(&server_gets);
-                        std::thread::spawn(move || drop(serve(stream, &dir, &count)));
+                        let heads = Arc::clone(&server_heads);
+                        std::thread::spawn(move || drop(serve(stream, &dir, &count, &heads)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(1));
@@ -593,6 +597,7 @@ impl FileServer {
             addr,
             stop,
             gets,
+            heads,
             thread: Some(thread),
         })
     }
@@ -607,7 +612,12 @@ impl Drop for FileServer {
     }
 }
 
-fn serve(mut stream: TcpStream, dir: &Path, gets: &AtomicUsize) -> std::io::Result<()> {
+fn serve(
+    mut stream: TcpStream,
+    dir: &Path,
+    gets: &AtomicUsize,
+    heads: &AtomicUsize,
+) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     loop {
@@ -631,9 +641,15 @@ fn serve(mut stream: TcpStream, dir: &Path, gets: &AtomicUsize) -> std::io::Resu
         let len = body.len();
         let mut hasher = DefaultHasher::new();
         body.hash(&mut hasher);
-        let etag = hasher.finish();
+        let etag = match path {
+            "/weak.parquet" => "ETag: W/\"weak\"\r\n".to_owned(),
+            "/untagged.parquet" => String::new(),
+            _ => format!("ETag: \"fixture-{:x}\"\r\n", hasher.finish()),
+        };
         if method == "GET" {
             gets.fetch_add(1, Ordering::Relaxed);
+        } else if method == "HEAD" {
+            heads.fetch_add(1, Ordering::Relaxed);
         }
         let range = request.lines().find_map(|line| {
             let (start, end) = line
@@ -652,7 +668,7 @@ fn serve(mut stream: TcpStream, dir: &Path, gets: &AtomicUsize) -> std::io::Resu
                 let slice = &body[range.clone()];
                 write!(
                     stream,
-                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{len}\r\nAccept-Ranges: bytes\r\nETag: \"fixture-{etag:x}\"\r\n\r\n",
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{len}\r\nAccept-Ranges: bytes\r\n{etag}\r\n",
                     slice.len(),
                     range.start(),
                     range.end()
@@ -662,7 +678,7 @@ fn serve(mut stream: TcpStream, dir: &Path, gets: &AtomicUsize) -> std::io::Resu
             _ => {
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nETag: \"fixture-{etag:x}\"\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\n{etag}\r\n"
                 )?;
                 if !head {
                     stream.write_all(&body)?;
@@ -844,5 +860,62 @@ fn common_subplans_distinguish_pushed_filters() -> VortexResult<()> {
     assert_eq!(tagged(&sql)?, expected, "optimizer enabled");
     conn.query("PRAGMA disable_optimizer")?;
     assert_eq!(tagged(&sql)?, expected, "optimizer disabled");
+    Ok(())
+}
+
+#[test]
+fn remote_footer_reuse_respects_connection_query_and_validator() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    if let Err(e) = conn.query("LOAD httpfs") {
+        eprintln!("skipping HTTP table scans: httpfs is not installed ({e})");
+        return Ok(());
+    }
+    conn.query("SET GLOBAL enable_external_file_cache = false")?;
+    let server = FileServer::start(dir.path().to_owned())?;
+    let replace = |file: &str, n: i64| -> VortexResult<()> {
+        let path = dir.path().join(file);
+        conn.query(&format!(
+            "COPY (SELECT i FROM range({n}) t(i)) TO '{}' (FORMAT parquet)",
+            path.display()
+        ))?;
+        Ok(())
+    };
+    let check = |client: &ConnectionRef, sql: &str, count: i64, gets: usize| -> VortexResult<()> {
+        server.gets.store(0, Ordering::Relaxed);
+        server.heads.store(0, Ordering::Relaxed);
+        let actual = rows(client, sql)?;
+        let expected = rows(client, &format!("SELECT {count}::BIGINT"))?;
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        assert_eq!(server.heads.load(Ordering::Relaxed), 1, "{sql}");
+        assert_eq!(server.gets.load(Ordering::Relaxed), gets, "{sql}");
+        Ok(())
+    };
+    let sql = |file: &str| {
+        format!(
+            "SELECT COUNT(*) FROM scandal_parquet('http://{}/{file}')",
+            server.addr
+        )
+    };
+    replace("strong.parquet", 27)?;
+    let strong = sql("strong.parquet");
+    check(&conn, &strong, 27, 1)?;
+    check(&conn, &strong, 27, 0)?;
+    let other = db.connect()?;
+    check(&other, &strong, 27, 1)?;
+    conn.query("BEGIN")?;
+    conn.query(&format!("PREPARE bound AS {strong}"))?;
+    replace("strong.parquet", 41)?;
+    check(&conn, "EXECUTE bound", 41, 1)?;
+    conn.query("COMMIT")?;
+    check(&conn, &strong, 41, 1)?;
+    check(&conn, &strong, 41, 0)?;
+    for file in ["weak.parquet", "untagged.parquet"] {
+        replace(file, 5)?;
+        check(&conn, &sql(file), 5, 1)?;
+        check(&conn, &sql(file), 5, 1)?;
+    }
     Ok(())
 }

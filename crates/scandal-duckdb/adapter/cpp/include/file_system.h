@@ -20,6 +20,13 @@ duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_context,
                                     size_t path_len,
                                     duckdb_vx_error *error_out);
 
+// Optional validation of a previously parsed footer, using an already-open handle.
+// The returned bytes are owned by the handle until the next call or close.
+duckdb_state duckdb_vx_fs_version(duckdb_vx_fs_file file, const char **tag, size_t *len, duckdb_vx_error *error_out);
+
+// The identity of this execution. No context pointer survives the query.
+bool duckdb_vx_active_query(duckdb_client_context client_context, idx_t *connection, idx_t *query);
+
 // Reads exactly `len` bytes at `offset` into `buffer`.
 duckdb_state
 duckdb_vx_fs_read(duckdb_vx_fs_file file, void *buffer, idx_t len, idx_t offset, duckdb_vx_error *error_out);

@@ -11,6 +11,7 @@ use vortex::error::VortexResult;
 use vortex::session::VortexSession;
 
 use crate::ObjectReader;
+use crate::table_scan::LastFooter;
 
 /// One DuckDB bind. Arguments exclude the leading file path or path list.
 pub struct BindInput<'a> {
@@ -108,6 +109,7 @@ pub struct TableScan {
     pub(crate) session: VortexSession,
     pub(crate) source: Source,
     pub(crate) replayable: bool,
+    pub(crate) footer: Option<LastFooter>,
     pub(crate) cleanup: Option<fn()>,
 }
 
@@ -118,6 +120,7 @@ impl TableScan {
             session: crate::SESSION.clone(),
             source,
             replayable: false,
+            footer: None,
             cleanup: None,
         }
     }
@@ -164,6 +167,16 @@ impl TableScan {
     #[must_use]
     pub fn with_file_replay(mut self) -> Self {
         self.replayable = self.extension().is_some();
+        self
+    }
+
+    /// Reuse one parsed remote footer across binds on the same connection.
+    /// Opt in only when the primary object's bytes, path and SQL arguments
+    /// determine all reusable metadata. A reader with mutable sidecars must
+    /// validate those separately and leave this disabled.
+    #[must_use]
+    pub fn with_remote_footer_reuse(mut self) -> Self {
+        self.footer = self.extension().map(|_| LastFooter::default());
         self
     }
 
