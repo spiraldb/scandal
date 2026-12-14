@@ -38,7 +38,6 @@ use vortex::dtype::FieldPath;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
 use vortex::dtype::StructFields;
-use vortex::encodings::uuid::Uuid;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
@@ -781,9 +780,10 @@ fn can_push_projection_aggregate(
         return false;
     }
 
-    // UUID is backed by FixedSizeList which aggregations can't compute over
-    if dtype.as_extension_opt().is_some_and(|ext| ext.is::<Uuid>())
-        && !matches!(aggregate, PushedAggregate::Count)
+    if matches!(
+        aggregate,
+        PushedAggregate::Min | PushedAggregate::Max | PushedAggregate::AnyValue
+    ) && !crate::convert::supports_scalar_export(&dtype)
     {
         return false;
     }
@@ -799,7 +799,7 @@ pub fn pushdown_projection_aggregates(
     bind_data: &mut BindState,
     input: &AggregatePushdownInputRef,
 ) -> VortexResult<bool> {
-    if bind_data.unnest.is_some() {
+    if bind_data.unnest.is_some() || !bind_data.aggregates.is_empty() {
         return Ok(false);
     }
     let len = input.len();
@@ -904,6 +904,10 @@ pub fn cardinality(bind_data: &BindState, file_count: u64) -> Cardinality {
         .first_cardinality
         .rows()
         .saturating_mul(max(file_count, 1));
+    // Even an empty input produces one ungrouped aggregate row.
+    if !bind_data.aggregates.is_empty() {
+        return Cardinality::Estimate(total.max(1));
+    }
     // Unnesting expands parent rows into 0..N element rows, so never report
     // `Cardinality::Exact` (`has_max_cardinality = true`) based on parent row count.
     if bind_data.unnest.is_some() {

@@ -176,7 +176,9 @@ impl<E: IntegerPType> ColumnExporter for RunEndExporter<E> {
             E::from_usize(abs_offset + len).vortex_expect("the request end fits the run-end type");
 
         // The request end is exclusive, so equality still leaves every row inside this run.
-        if end <= self.ends.as_slice::<E>()[first_run] {
+        if end <= self.ends.as_slice::<E>()[first_run]
+            && crate::convert::supports_scalar_export(self.values.dtype())
+        {
             let constant = self.values.execute_scalar(first_run, ctx)?;
             let value = constant.try_to_duckdb_scalar()?;
             vector.reference_value(&value);

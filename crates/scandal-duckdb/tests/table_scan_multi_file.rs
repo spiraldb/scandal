@@ -13,8 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use scandal::plan::{ConstantLeaf, Plan};
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
+use scandal_duckdb_adapter::PlanBinding;
 use tempfile::tempdir;
+use vortex::dtype::{DType, Nullability, PType, StructFields};
+use vortex::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 /// Rows per file; three files differ in every column so a dropped or repeated file shows.
@@ -113,15 +117,144 @@ fn check_reduction(
     projection: &str,
     pushed: bool,
 ) -> VortexResult<()> {
-    let query = format!("SELECT {projection} FROM {{t}}");
+    check_aggregate_plan(
+        conn,
+        source,
+        &format!("SELECT {projection} FROM {{t}}"),
+        pushed,
+    )
+}
+
+fn check_aggregate_plan(
+    conn: &ConnectionRef,
+    source: &str,
+    query: &str,
+    pushed: bool,
+) -> VortexResult<()> {
     let sql = query.replace("{t}", source);
     let plan = rows(conn, &format!("EXPLAIN (FORMAT JSON) {sql}"))?;
     assert_eq!(
-        format!("{plan:?}").contains("UNGROUPED_AGGREGATE"),
-        !pushed,
+        format!("{plan:?}").matches("UNGROUPED_AGGREGATE").count(),
+        usize::from(!pushed),
         "{sql}: {plan:?}"
     );
-    assert_same(conn, source, &query)
+    assert_same(conn, source, query)
+}
+
+#[test]
+fn aggregate_falls_back_for_nested_values_without_scalar_export() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query(
+        "CREATE TABLE native AS SELECT ['88776655-4433-2211-0000-000000000000'::UUID] AS ids",
+    )?;
+    let path = dir.path().join("ids.vortex");
+    let path = path.display();
+    conn.query(&format!("COPY native TO '{path}' (FORMAT vortex)"))?;
+    check_reduction(
+        &conn,
+        &format!("scandal_vortex('{path}')"),
+        "ANY_VALUE(ids)::VARCHAR",
+        false,
+    )
+}
+
+#[test]
+fn aggregate_pushdown_on_empty_and_nonempty_plan_roots() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let dtype = DType::Struct(
+        StructFields::new(
+            ["id"].into(),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let row = Scalar::struct_(dtype, [Scalar::from(7_i64)]);
+    for n in [0, 17] {
+        let row = row.clone();
+        let name = format!("constant_rows_{n}");
+        db.register_table_scan(
+            &name,
+            scandal_duckdb::TableScan::plan(0, move |_| {
+                if n == 0 {
+                    return Ok(Plan::try_from_partitions(row.dtype().clone(), vec![])?.into());
+                }
+                let row = row.clone();
+                Ok(PlanBinding::for_execution(row.dtype().clone(), move |_| {
+                    Ok(ConstantLeaf::new(row.clone(), n).into_plan())
+                }))
+            }),
+        )?;
+        conn.query(&format!(
+            "CREATE OR REPLACE TABLE native AS SELECT 7::BIGINT AS id FROM range({n})"
+        ))?;
+        check_reduction(
+            &conn,
+            &format!("{name}()"),
+            "COUNT(*), SUM(id), MIN(id)",
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn aggregate_pushdown_resolves_table_columns_and_preserves_fallbacks() -> VortexResult<()> {
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=4")?;
+    conn.query("SET debug_verify_serializer=true")?;
+    write_files(&conn, dir.path())?;
+    let d = dir.path().display();
+    for source in [
+        format!("scandal_vortex('{d}/*.vortex')"),
+        format!("scandal_parquet('{d}/*.parquet')"),
+        format!("scandal_duckdb('{d}/*.duckdb', 't')"),
+    ] {
+        check_reduction(
+            &conn,
+            &source,
+            "COUNT(*), MIN(id), MAX(val), SUM(cat)",
+            true,
+        )?;
+        // The filter column is absent from the aggregate inputs. Both aliases
+        // and repeated uses must still resolve to the physical column.
+        check_aggregate_plan(
+            &conn,
+            &source,
+            "SELECT MAX(y), COUNT(*), SUM(x), MIN(y) FROM
+             (SELECT cat AS x, id AS y FROM {t} WHERE val > 30000) q",
+            true,
+        )?;
+        assert_same(
+            &conn,
+            &source,
+            "SELECT cat, SUM(id) FROM {t} GROUP BY cat ORDER BY cat",
+        )?;
+        // After reducing the inner query, the outer aggregate must still run.
+        check_aggregate_plan(
+            &conn,
+            &source,
+            "SELECT SUM(m) FROM (SELECT MAX(id) AS m FROM {t}) q",
+            false,
+        )?;
+        for projection in [
+            "COUNT(*)",
+            "COUNT(DISTINCT id)",
+            "MAX(id), SUM(cat) FILTER (WHERE id > 12)",
+            "SUM(id % 3)",
+            "MAX(id), MEDIAN(cat)",
+        ] {
+            check_reduction(&conn, &source, projection, false)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -214,7 +347,7 @@ fn integer_reductions_do_not_require_a_whole_scan_bound() -> VortexResult<()> {
         ))?;
     }
 
-    for reader in ["read_vortex", "vortex_scan"] {
+    for reader in ["read_vortex", "vortex_scan", "scandal_vortex"] {
         for (paths, single) in [
             (format!("'{d}/0.vortex'"), true),
             (format!("'{d}/*.vortex'"), false),
@@ -635,7 +768,16 @@ fn prepared_count_reopens_empty_and_nonempty_files() -> VortexResult<()> {
             conn.query(&format!(
                 "PREPARE q AS SELECT COUNT(*) FROM scandal_parquet('{path}')"
             ))?;
+            conn.query(&format!(
+                "PREPARE totals AS SELECT COUNT(*), SUM(range) FROM scandal_parquet('{path}')"
+            ))?;
         }
+        let expected = rows(
+            &conn,
+            &format!("SELECT COUNT(*), SUM(range) FROM range({count})"),
+        )?;
+        let actual = rows(&conn, "EXECUTE totals")?;
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
         assert!(matches!(rows(&conn, "EXECUTE q")?[0][0], ExtractedValue::BigInt(n) if n == count));
     }
     Ok(())

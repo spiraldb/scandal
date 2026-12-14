@@ -82,7 +82,9 @@ mod tests {
     use vortex::array::arrays::FixedSizeListArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::validity::Validity;
+    use vortex::buffer::buffer;
     use vortex::dtype::extension::ExtDType;
+    use vortex::encodings::runend::RunEnd;
     use vortex::encodings::uuid::Uuid;
     use vortex::encodings::uuid::UuidMetadata;
 
@@ -91,6 +93,7 @@ mod tests {
     use crate::cpp;
     use crate::duckdb::DataChunk;
     use crate::duckdb::LogicalType;
+    use crate::exporter::{ConversionCache, new_array_exporter};
 
     fn parse_uuid(uuid: &str) -> [u8; UUID_BYTE_LEN] {
         let hex: Vec<u8> = uuid
@@ -126,6 +129,21 @@ mod tests {
                 .expect("valid uuid storage")
                 .erased();
         ExtensionArray::new(ext_dtype, storage)
+    }
+
+    #[test]
+    fn single_run_uses_vector_export_for_uuid() -> VortexResult<()> {
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        let values = uuid_array(&[None, Some(id)]).into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+        let runs = RunEnd::try_new(buffer![2u32, 6].into_array(), values, &mut ctx)?;
+        let exporter =
+            new_array_exporter(runs.into_array(), &ConversionCache::default(), &mut ctx)?;
+        let mut chunk = DataChunk::new([LogicalType::new(cpp::duckdb_type::DUCKDB_TYPE_UUID)]);
+        exporter.export(3, 2, chunk.get_vector_mut(0), &mut ctx)?;
+        chunk.set_len(2);
+        assert!(String::try_from(&*chunk)?.contains(&format!("[ {id}, {id}]")));
+        Ok(())
     }
 
     #[test]

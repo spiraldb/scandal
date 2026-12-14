@@ -1,47 +1,78 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include "aggregate_fn_pushdown.hpp"
-#include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+#include "scan_state.hpp"
 #include "table_function.h"
 #include "table_function.hpp"
 
 using enum LogicalOperatorType;
 
-LogicalOperatorPtr TryPushdownAggregateFunctions(ClientContext &context, LogicalOperatorPtr plan) {
-    Analyses analyses;
-    Projections projections;
-    FindGetsAndProjections(*plan, analyses, projections);
-    if (analyses.empty()) {
-        return plan;
+namespace {
+
+LogicalGet *GetChildGet(const LogicalAggregate &agg) {
+    if (agg.children.size() != 1) {
+        return nullptr;
     }
-    return RewriteAggregates(context, std::move(plan), analyses, projections);
+    auto *op = agg.children[0].get();
+    if (op->type == LOGICAL_PROJECTION && op->children.size() == 1) {
+        // The entire projection disappears, including any unused expressions.
+        for (const auto &expr : op->expressions) {
+            if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+                expr->Cast<BoundColumnRefExpression>().Depth() != 0) {
+                return nullptr;
+            }
+        }
+        op = op->children[0].get();
+    }
+    if (op->type != LOGICAL_GET) {
+        return nullptr;
+    }
+    LogicalGet &get = op->Cast<LogicalGet>();
+    if (!is_scandal_scan(get.function) || !get.bind_data || get.ordinality_idx.IsValid() ||
+        get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY) {
+        return nullptr;
+    }
+    return &get;
 }
 
-LogicalOperatorPtr RewriteAggregates(ClientContext &context,
-                                     LogicalOperatorPtr op,
-                                     Analyses &analyses,
-                                     const Projections &projections) {
-    for (auto &child : op->children) {
-        child = RewriteAggregates(context, std::move(child), analyses, projections);
+// DuckDB's type-pushdown discovery requires a cast callback. Aggregate pushdown
+// needs only the input slot of this GET, possibly through one column alias.
+optional<idx_t> ScanColumn(const BoundColumnRefExpression &column,
+                           const LogicalOperator &child,
+                           const LogicalGet &get) {
+    if (column.Depth() != 0) {
+        return nullopt;
     }
-    if (op->type == LOGICAL_AGGREGATE_AND_GROUP_BY) {
-        return TryReplaceAggregate(context, std::move(op), analyses, projections);
+    auto binding = column.Binding();
+    if (child.type == LOGICAL_PROJECTION) {
+        const auto &projection = child.Cast<LogicalProjection>();
+        const idx_t index = binding.column_index;
+        if (binding.table_index != projection.table_index || index >= projection.expressions.size()) {
+            return nullopt;
+        }
+        binding = projection.expressions[index]->Cast<BoundColumnRefExpression>().Binding();
     }
-    return op;
+    const idx_t index = binding.column_index;
+    const auto &columns = get.GetColumnIds();
+    if (binding.table_index != get.table_index || index >= columns.size() ||
+        !columns[index].HasPrimaryIndex() || columns[index].HasChildren() ||
+        IsVirtualColumn(columns[index].GetPrimaryIndex())) {
+        return nullopt;
+    }
+    return index;
 }
 
-static bool IsUngrouped(const LogicalAggregate &agg) {
+bool IsUngrouped(const LogicalAggregate &agg) {
     return agg.groups.empty() && agg.grouping_sets.empty() && agg.grouping_functions.empty() &&
            !agg.expressions.empty();
 }
 
-LogicalOperatorPtr TryReplaceAggregate(ClientContext &context,
-                                       LogicalOperatorPtr op,
-                                       Analyses &analyses,
-                                       const Projections &projections) {
+LogicalOperatorPtr TryReplaceAggregate(ClientContext &context, LogicalOperatorPtr op) {
     LogicalAggregate &agg = op->Cast<LogicalAggregate>();
     if (!IsUngrouped(agg)) {
         return op;
@@ -67,7 +98,20 @@ LogicalOperatorPtr TryReplaceAggregate(ClientContext &context,
             return op;
         }
 
+        // A user aggregate in another schema can have the same unqualified name.
+        const auto &definition = bound_aggr.Function().GetDefinition();
+        if (!definition) {
+            return op;
+        }
+        const auto &name = definition->GetQualifiedName();
+        if ((!name.Catalog().empty() && name.Catalog() != SYSTEM_CATALOG) ||
+            (!name.Schema().empty() && name.Schema() != DEFAULT_SCHEMA)) {
+            return op;
+        }
         if (bound_aggr.Function().GetName() == "count_star") {
+            if (!bound_aggr.GetChildren().empty()) {
+                return op;
+            }
             input.emplace_back(COUNT_STAR_PROJ_IDX, *expr);
             continue;
         }
@@ -77,20 +121,26 @@ LogicalOperatorPtr TryReplaceAggregate(ClientContext &context,
             return op;
         }
         const auto &bound_col = bound_aggr.GetChildren()[0]->Cast<BoundColumnRefExpression>();
-        const auto binding = Resolve(bound_col.Binding(), analyses, projections);
-        if (!binding || &binding->analysis.get != get) {
+        const auto index = ScanColumn(bound_col, *agg.children[0], *get);
+        if (!index) {
             return op;
         }
-        input.emplace_back(binding->column_index, *expr);
+        input.emplace_back(*index, *expr);
     }
 
     if (!aggregate_pushdown(context, {*get, input})) {
         return op;
     }
-    // Vortex now evaluates the table filters
+    // The scan now evaluates the table filters.
     get->table_filters.ClearFilters();
 
-    // GET now returns one column per aggregate. Expand existing columns
+    // This bound table scan publishes a single combined row. Asking DuckDB
+    // to preserve insertion order here serializes the entire source pipeline.
+    if (is_table_scan(get->function)) {
+        get->function.order_preservation_type = OrderPreservationType::NO_ORDER;
+    }
+
+    // GET now returns one column per aggregate.
     const vector<ColumnIndex> scan_column_ids = get->GetColumnIds();
     auto &column_ids = get->GetMutableColumnIds();
     get->types.resize(aggregates_len);
@@ -125,20 +175,16 @@ LogicalOperatorPtr TryReplaceAggregate(ClientContext &context,
     return std::move(child->children[0]);
 }
 
-LogicalGet *GetChildGet(const LogicalAggregate &agg) {
-    if (agg.children.size() != 1) {
-        return nullptr;
+} // namespace
+
+LogicalOperatorPtr TryPushdownAggregateFunctions(ClientContext &context, LogicalOperatorPtr plan) {
+    // Visit the parent first. Replacing an inner aggregate with a GET must
+    // never make an outer aggregate eligible in the same pass.
+    if (plan->type == LOGICAL_AGGREGATE_AND_GROUP_BY) {
+        plan = TryReplaceAggregate(context, std::move(plan));
     }
-    LogicalOperator &child = *agg.children[0];
-    LogicalOperator *op;
-    if (child.type == LOGICAL_GET) {
-        op = &child;
-    } else if (child.type == LOGICAL_PROJECTION && child.children.size() == 1 &&
-               child.children[0]->type == LOGICAL_GET) {
-        op = child.children[0].get();
-    } else {
-        return nullptr;
+    for (auto &child : plan->children) {
+        child = TryPushdownAggregateFunctions(context, std::move(child));
     }
-    LogicalGet &get = op->Cast<LogicalGet>();
-    return is_scandal_scan(get.function) ? &get : nullptr;
+    return plan;
 }
