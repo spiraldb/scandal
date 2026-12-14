@@ -402,3 +402,6 @@ fn predicate_work() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[path = "predicate_work/delayed.rs"]
+mod delayed;

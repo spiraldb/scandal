@@ -23,6 +23,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use futures::future::BoxFuture;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::buffer::BufferHandle;
@@ -35,16 +36,16 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use scandal::compile::EvidenceEvaluator;
 use scandal::host::HostScanTelemetry;
 use scandal::io::{
-    ByteRead, CoalesceConfig, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
-    ObjectIdentity, ObjectSpec, PhysicalReadResult, ReadTarget,
+    ByteRead, CoalesceConfig, DispatchPriority, FetchPriority, IoIntent, IoLimits, IoRequest,
+    IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult, ReadTarget,
 };
 use scandal::kernel::{LateMatCostGate, LateMaterializationMode, ObjectLatencyProfile};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::ListMapping;
 use scandal::plan::{
-    ColMask, DecodeCx, FieldId, FieldMask, FieldMaskOps, FieldSource, LeafNode, Plan, ReadBuffers,
-    RowSet, and, col, gt_eq, lit, lt,
+    AsyncLeafNode, ColMask, DecodeCx, FieldId, FieldMask, FieldMaskOps, FieldSource, IoCx,
+    LeafNode, Plan, ReadBuffers, RowSet, and, col, gt_eq, lit, lt,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -423,6 +424,165 @@ fn compile_q6_request(plan: &Plan) -> VortexResult<ScanRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct StagedIds(ReadTarget, DType);
+
+    impl AsyncLeafNode for StagedIds {
+        fn row_count(&self) -> u64 {
+            8
+        }
+
+        fn dtype(&self) -> &DType {
+            &self.1
+        }
+
+        fn execute<'a>(
+            &'a self,
+            rows: &'a RowSet,
+            _masks: &'a [FieldMask],
+            io: &'a mut IoCx<'_>,
+        ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
+            Box::pin(async move {
+                io.fetch([self.0]).await?;
+                let ids = rows
+                    .to_runs_vec()
+                    .into_iter()
+                    .flatten()
+                    .map(|i| i.cast_signed());
+                Ok(PrimitiveArray::from_iter(ids).into_array())
+            })
+        }
+    }
+
+    fn staged_scan(
+        scheduler: &IoScheduler,
+        separate: bool,
+        upper: i32,
+    ) -> VortexResult<(Arc<Plan>, ScanRequest, u64)> {
+        let object = |name| {
+            scheduler.register(ObjectSpec::object_storage(name, None).with_rtt_ns(30_000_000))
+        };
+        let obj = object("s3://bucket/staged");
+        let sibling = if separate {
+            object("s3://bucket/sibling")
+        } else {
+            obj
+        };
+        let flat = |obj, offset| {
+            let (leaf, _, _) = SyntheticSegmentLeaf::new(
+                PrimitiveArray::from_iter(0..8_i32).into_array(),
+                obj,
+                offset..offset + 4096,
+            );
+            Arc::new(Plan::Leaf(leaf))
+        };
+        let payload = 8 * 1024 * 1024;
+        let ids = Arc::new(Plan::AsyncLeaf(Arc::new(StagedIds(
+            ReadTarget::new(obj, ByteRead::range(payload, 4096)),
+            DType::Primitive(PType::I64, Nullability::NonNullable),
+        ))));
+        let plan = Arc::new(Plan::Struct {
+            row_count: 8,
+            fields: TestFieldSource::new(
+                &["a", "b", "ids"],
+                vec![flat(obj, 0), flat(sibling, 4096), ids],
+            ),
+        });
+        let lower = if separate { 8_i32 } else { 2 };
+        let predicate =
+            and(gt_eq(col("a"), lit(lower)), lt(col("b"), lit(upper))).bind(plan.dtype())?;
+        let request = ScanRequest::project_columns(
+            plan.dtype(),
+            Some(predicate),
+            ColMask::from_indices(vec![FieldId(2)]),
+        )?;
+        Ok((plan, request, payload))
+    }
+
+    #[test]
+    fn rejecting_filter_does_not_wait_for_an_unrelated_transfer() -> VortexResult<()> {
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+        let (plan, request, _) = staged_scan(&scheduler, true, 0)?;
+        let scan = Scan::open_with_scheduler(
+            plan,
+            request,
+            Arc::clone(&scheduler),
+            ScanOrder::RowOrdered,
+        )?;
+        let mut worker = scan.worker();
+        let mut outstanding = None;
+        for _ in 0..64 {
+            match worker.step()? {
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
+                    assert!(outstanding.is_none(), "waiting for speculative input");
+                    let reads = scheduler.issue_reads(None, 8);
+                    assert_eq!(reads.len(), 2);
+                    for (read, ack) in reads {
+                        if read.priority == DispatchPriority::Speculative {
+                            outstanding = Some(ack);
+                        } else {
+                            let buf =
+                                ByteBuffer::zeroed_aligned(read.read.len(), read.read.alignment());
+                            ack.complete(Ok(PhysicalReadResult::new(
+                                BufferHandle::new_host(buf),
+                                None,
+                            )));
+                        }
+                    }
+                }
+                ScanWorkerProgress::Done => {
+                    assert!(outstanding.is_some());
+                    assert_eq!(scheduler.issue_reads(None, 8).len(), 0);
+                    return Ok(());
+                }
+                ScanWorkerProgress::Batch(_) => vortex_bail!("both filters reject all rows"),
+            }
+        }
+        vortex_bail!("scan did not retire")
+    }
+
+    #[test]
+    fn staged_projection_overlaps_only_independent_filters() -> VortexResult<()> {
+        let run = |mode, upper: i32| -> VortexResult<RunOutcome> {
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+            let rtt_ns = 30_000_000;
+            let (plan, request, payload) = staged_scan(&scheduler, false, upper)?;
+            let mut driver = SimulatedStorageDriver::s3_50ms();
+            driver.rtt_ns = rtt_ns;
+            drive_simulated_scan(
+                plan,
+                request,
+                scheduler,
+                ScanOptions::new().with_late_materialization_mode(mode),
+                &mut driver,
+                payload,
+            )
+        };
+
+        // Both predicates pass some rows individually, even for the empty intersection.
+        for (upper, expected) in [(6_i32, vec![2, 3, 4, 5]), (2, vec![])] {
+            let late = run(LateMaterializationMode::AlwaysLate, upper)?;
+            let adaptive = run(LateMaterializationMode::Adaptive, upper)?;
+            eprintln!(
+                "30 ms staged upper={upper} late={:?} adaptive={:?}",
+                late.io, adaptive.io
+            );
+            assert_eq!(late.rows_out, expected);
+            assert_eq!(adaptive.rows_out, expected);
+            let payload_waves = u64::from(!expected.is_empty());
+            assert_eq!(adaptive.payload_bytes_fetched, payload_waves * 4096);
+            assert_eq!(adaptive.io.bytes_transferred, late.io.bytes_transferred);
+            assert_eq!(adaptive.io.bytes_transferred, 8192 + payload_waves * 4096);
+            assert_eq!(late.io.rtt_waves, 2 + payload_waves);
+            assert_eq!(adaptive.io.rtt_waves, 1 + payload_waves);
+            assert_eq!(adaptive.telemetry.morsels_offered_fused_reads, 0);
+            assert_eq!(adaptive.telemetry.morsels_with_deferred_reads, 1);
+        }
+        Ok(())
+    }
 
     #[test]
     fn s3_50ms_small_payload_q6_collapses_all_morsels_to_single_rtt() -> VortexResult<()> {

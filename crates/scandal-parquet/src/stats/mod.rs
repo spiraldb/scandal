@@ -19,7 +19,7 @@ use arrow_schema::{DataType, Field};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::basic::{ColumnOrder, ConvertedType, LogicalType, Type as PhysicalType};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
-use parquet::file::page_index::offset_index::OffsetIndexMetaData;
+use parquet::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
 use parquet::schema::types::ColumnDescriptor;
 use vortex_array::{ArrayRef, VortexSessionExecute};
 use vortex_arrow::ArrowSessionExt;
@@ -123,29 +123,31 @@ impl ParquetStatsExtractor {
         offset_index: &OffsetIndexMetaData,
         rg_num_rows: u64,
     ) -> Option<Arc<[Range<u64>]>> {
-        let locs = offset_index.page_locations();
-        if locs.is_empty() || rg_num_rows == 0 {
+        let starts = Self::page_starts(offset_index, rg_num_rows)?;
+        let mut ranges = Vec::with_capacity(starts.len());
+        let mut start = 0;
+        for page in &starts[1..] {
+            let end = page.first_row_index.cast_unsigned();
+            ranges.push(start..end);
+            start = end;
+        }
+        ranges.push(start..rg_num_rows);
+        Some(ranges.into())
+    }
+
+    /// Window planning only needs the cut positions. Validate the borrowed
+    /// index with the same rules used when constructing physical evidence.
+    pub(crate) fn page_starts(index: &OffsetIndexMetaData, rows: u64) -> Option<&[PageLocation]> {
+        let pages = index.page_locations();
+        if pages.first()?.first_row_index != 0
+            || pages.last()?.first_row_index.cast_unsigned() >= rows
+            || pages
+                .windows(2)
+                .any(|pair| pair[0].first_row_index >= pair[1].first_row_index)
+        {
             return None;
         }
-        let mut ranges = Vec::with_capacity(locs.len());
-        let first_start = u64::try_from(locs[0].first_row_index).ok()?;
-        if first_start != 0 {
-            return None;
-        }
-        for pair in locs.windows(2) {
-            let s = u64::try_from(pair[0].first_row_index).ok()?;
-            let e = u64::try_from(pair[1].first_row_index).ok()?;
-            if e <= s || e > rg_num_rows {
-                return None;
-            }
-            ranges.push(s..e);
-        }
-        let last_start = u64::try_from(locs[locs.len() - 1].first_row_index).ok()?;
-        if last_start >= rg_num_rows {
-            return None;
-        }
-        ranges.push(last_start..rg_num_rows);
-        Some(Arc::from(ranges))
+        Some(pages)
     }
 
     /// Extracts hardened `ZoneStats` across all row groups for a single-leaf top-level `field`.

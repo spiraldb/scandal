@@ -860,56 +860,14 @@ impl ScanWorker {
             return false;
         }
 
-        // Guard against opaque `Plan::AsyncLeaf` tasks on projected columns (which execute their own
-        // async I/O inside `AsyncLeafNode::execute`), while allowing `Plan::List` columns to fuse
-        // their Wave-1 offsets + speculative elements when `LateMatCostGate` approves total bytes.
-        let decode_masks = masks_for_plan(&execution.morsel.plan, decode_cols);
-        if ReadGoal::Collect.needs_stage(&execution.morsel.plan, &decode_masks) {
-            if !execution.late_mat_recorded {
-                execution.late_mat_recorded = true;
-                self.stats.morsels_with_deferred_reads += 1;
-            }
-            return false;
-        }
-        for &next_c in order.get((step + 1)..).unwrap_or(&[]) {
-            if self
-                .planner
-                .residuals(&execution.satisfaction_by_slot)
-                .covers(next_c)
-            {
-                continue;
-            }
-            let next_masks = masks_for_plan(
-                &execution.morsel.plan,
-                &self.planner.request.program().conjuncts[next_c].filter_cols,
-            );
-            if ReadGoal::Decode.needs_stage(&execution.morsel.plan, &next_masks) {
-                if !execution.late_mat_recorded {
-                    execution.late_mat_recorded = true;
-                    self.stats.morsels_with_deferred_reads += 1;
-                }
-                return false;
-            }
-        }
-
-        // On high-RTT storage (`profile.rtt_ns >= min_rtt_ns_for_fusion`), even when the cost gate
-        // defers the large payload column to Wave 2 (`DeferTwoRtt`), fusing the remaining small
-        // filter conjunct columns into Wave 1 avoids sequential 50 ms RTT
-        // hops across multi-conjunct filters (`f0 -> f1 -> f2`) at negligible byte cost!
-        let mut extra_filter_raw = Vec::new();
-        let mut extra_payload_raw = Vec::new();
+        // A staged input keeps payload (including list previews) and dictionary
+        // codes on their normal path. Independent filter reads can still overlap
+        // this step, but only for rows on which each predicate remains unresolved.
+        let plan = &execution.morsel.plan;
         let program = self.planner.request.program();
-        if let Some((codes_plan, ancestor_validities)) = dict_codes {
-            ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
-                execution.collect_reads(program, codes_plan, active_rows, out)?;
-                for validity in ancestor_validities {
-                    execution.collect_reads(program, validity, active_rows, out)?;
-                }
-                Ok(())
-            });
-        }
-        // Speculation has the same row demand as exact evaluation. Payload
-        // and other consumers contribute their own reads below.
+        let decode_masks = masks_for_plan(plan, decode_cols);
+        let mut staged = ReadGoal::Collect.needs_stage(plan, &decode_masks);
+        let mut extra_filter_raw = Vec::new();
         for &next_c in &order[step + 1..] {
             let scope = self
                 .planner
@@ -918,27 +876,40 @@ impl ScanWorker {
             if scope.is_empty() {
                 continue;
             }
+            let masks = masks_for_plan(plan, &program.conjuncts[next_c].filter_cols);
+            if ReadGoal::Decode.needs_stage(plan, &masks) {
+                staged = true;
+                continue;
+            }
             ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
-                execution.collect_reads_masked(
-                    program,
-                    &execution.morsel.plan,
-                    &scope,
-                    &program.conjuncts[next_c].filter_cols,
-                    out,
-                )
+                execution.collect_reads_with_masks(program, plan, &scope, &masks, true, out)
             });
+        }
+        if !staged && let Some((codes_plan, ancestor_validities)) = dict_codes {
+            let siblings = extra_filter_raw.len();
+            ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
+                execution.collect_reads(program, codes_plan, active_rows, out)?;
+                for validity in ancestor_validities {
+                    execution.collect_reads(program, validity, active_rows, out)?;
+                }
+                Ok(())
+            });
+            // Keep the current dictionary first for latency profile selection.
+            extra_filter_raw.rotate_left(siblings);
         }
         let headroom_bytes = self.registration.scheduler.prefetch_headroom_bytes() as u64;
         let pipelined_morsels = self.estimate_pipelined_wave_morsels();
 
+        let mut extra_payload_raw = Vec::new();
         let mut list_cands = Vec::new();
-        if !decode_cols.is_empty() {
+        if !staged && !decode_cols.is_empty() {
             ReadDependencies::collect_optional(&mut extra_payload_raw, |out| {
-                execution.collect_reads_masked(
+                execution.collect_reads_with_masks(
                     program,
-                    &execution.morsel.plan,
+                    plan,
                     active_rows,
-                    decode_cols,
+                    &decode_masks,
+                    true,
                     out,
                 )
             });
@@ -1000,6 +971,10 @@ impl ScanWorker {
         }
 
         if reads.optional().is_empty() {
+            if staged {
+                execution.late_mat_recorded = true;
+                self.stats.morsels_with_deferred_reads += 1;
+            }
             return false;
         }
         let extra_filters = &reads.requests()[base_end..filter_end];
@@ -1032,7 +1007,7 @@ impl ScanWorker {
             pipelined_morsels,
         );
 
-        if decision.should_fuse() {
+        if !staged && decision.should_fuse() {
             if has_extra_filters {
                 execution.wave1_fused_filters = true;
             }
@@ -1041,15 +1016,14 @@ impl ScanWorker {
             self.stats.morsels_offered_fused_reads += 1;
             true
         } else {
-            // Payload stays in Wave 2 (`2-RTT` late materialization), but if the filter wave
-            // alone passes the 1-RTT cost gate on high-RTT storage (e.g. `32 KiB` of sibling filter
-            // conjuncts on 50 ms S3), coalesce all filter conjuncts into Wave 1 so multi-conjunct
-            // 2-RTT late materialization takes strictly 2 RTTs (`filter wave` -> `payload wave`)
-            // instead of `K + 1` sequential RTTs!
-            if has_extra_filters
-                && gate.mode == crate::kernel::LateMaterializationMode::Adaptive
-                && (gate
-                    .evaluate_pipelined(
+            // Admit independent filters under the same policy even when an
+            // opaque child requires a later payload stage. In that case the
+            // initial decision already priced only the sibling filters.
+            let filters_fit = || {
+                let fits_wave = if staged {
+                    decision.should_fuse()
+                } else {
+                    gate.evaluate_pipelined(
                         profile,
                         filter_extra_bytes,
                         active_rows.len(),
@@ -1058,20 +1032,29 @@ impl ScanWorker {
                         pipelined_morsels,
                     )
                     .should_fuse()
+                };
+                fits_wave
                     || gate.should_fuse_filter_reads(
                         step_sel_ppm,
                         true,
                         filter_extra_bytes,
                         usize::try_from(pipelined_morsels).unwrap_or(usize::MAX),
                         headroom_bytes,
-                    ))
+                    )
+            };
+            if has_extra_filters
+                && ((staged && decision.should_fuse())
+                    || (gate.mode == crate::kernel::LateMaterializationMode::Adaptive
+                        && filters_fit()))
             {
                 reads.truncate(filter_end);
-                execution.wave1_fused_filters = true;
+                // Read-ahead is independent of permission to chain synchronous
+                // computation across the remaining predicates.
+                execution.wave1_fused_filters = !staged;
             } else {
                 reads.truncate(base_end);
             }
-            if step == 0 {
+            if staged || step == 0 {
                 execution.late_mat_recorded = true;
                 self.stats.morsels_with_deferred_reads += 1;
             }

@@ -4,6 +4,8 @@ Comprehensive benchmark results comparing **ScanDAL** (*Scanning Data Access Lay
 
 For a controlled comparison of physical reads, repeated decodes and first-batch latency, see [Predicate evidence and Parquet scheduling windows](performance/predicate-work.md).
 
+For the restacked engine, real 30 ms waits, worker scaling and the four optimization trials, see [Predicate work after compute handoff](performance/predicate-locality.md).
+
 ---
 
 ## Test Environment & Methodology
