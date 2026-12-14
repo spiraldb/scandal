@@ -118,6 +118,10 @@ fn execute_scan_parallel<D: HostIoDriver>(
                     let mut local_batches = Vec::new();
                     loop {
                         match worker.step()? {
+                            ScanWorkerProgress::Compute(work) => {
+                                worker.complete(work.execute()?)?;
+                                continue;
+                            }
                             ScanWorkerProgress::Batch(arr) => local_batches.push(arr),
                             ScanWorkerProgress::Done => break,
                             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
@@ -801,6 +805,10 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
     let mut agg_worker = scan_agg.worker();
     loop {
         match agg_worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                agg_worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Batch(_)
             | ScanWorkerProgress::Yield
@@ -1546,6 +1554,10 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut cnt_worker = scan_cnt.worker();
     loop {
         match cnt_worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                cnt_worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Batch(_)
             | ScanWorkerProgress::Yield
@@ -1701,6 +1713,10 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut tbl_w = scan_tbl_cnt.worker();
     loop {
         match tbl_w.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                tbl_w.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Batch(_)
             | ScanWorkerProgress::Yield
@@ -1748,6 +1764,10 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut tbl_mm_w = scan_tbl_mm.worker();
     loop {
         match tbl_mm_w.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                tbl_mm_w.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Batch(_)
             | ScanWorkerProgress::Yield
@@ -1837,6 +1857,10 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut sf_w = sf_scan.worker();
     loop {
         match sf_w.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                sf_w.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Batch(_)
             | ScanWorkerProgress::Yield
@@ -1930,6 +1954,10 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
         let mut out = Vec::new();
         loop {
             match probe.step()? {
+                SortedProbeProgress::Compute(work) => {
+                    probe.complete(work.execute()?)?;
+                    continue;
+                }
                 SortedProbeProgress::Batch(b) => out.push(b),
                 SortedProbeProgress::Yield => {}
                 SortedProbeProgress::Blocked(_) => {
@@ -2121,6 +2149,10 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
     let mut str_seqs = Vec::new();
     loop {
         match str_probe.step()? {
+            SortedProbeProgress::Compute(work) => {
+                str_probe.complete(work.execute()?)?;
+                continue;
+            }
             SortedProbeProgress::Batch(b) => {
                 let st = b.execute::<StructArray>(&mut ctx)?;
                 let seqs = st
@@ -2229,6 +2261,10 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
 
     let w1_batch = loop {
         match rprobe.step()? {
+            RandomProbeProgress::Compute(work) => {
+                rprobe.complete(work.execute()?)?;
+                continue;
+            }
             RandomProbeProgress::Batch(b) => break b,
             RandomProbeProgress::Yield => {}
             RandomProbeProgress::Blocked(_) => {
@@ -2304,6 +2340,10 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     rprobe.finish_input();
     let w2_batch = loop {
         match rprobe.step()? {
+            RandomProbeProgress::Compute(work) => {
+                rprobe.complete(work.execute()?)?;
+                continue;
+            }
             RandomProbeProgress::Batch(b) => break b,
             RandomProbeProgress::Yield => {}
             RandomProbeProgress::Blocked(_) => {
@@ -2367,6 +2407,10 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     key_probe.finish_input();
     let kb = loop {
         match key_probe.step()? {
+            RandomProbeProgress::Compute(work) => {
+                key_probe.complete(work.execute()?)?;
+                continue;
+            }
             RandomProbeProgress::Batch(b) => break b,
             RandomProbeProgress::Yield => {}
             RandomProbeProgress::Blocked(_) => {
@@ -2456,6 +2500,10 @@ fn materialize_passthrough_range(
     let mut all_rows = Vec::new();
     loop {
         match w.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                w.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => all_rows.extend(decode_merge_test_rows(&arr, ctx)?),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {
@@ -2700,6 +2748,10 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         let mut segments: Vec<Result<usize, Vec<MergeTestRow>>> = Vec::new();
         loop {
             match merge.step()? {
+                MergeProgress::Compute(work) => {
+                    merge.complete(work.execute()?)?;
+                    continue;
+                }
                 MergeProgress::PassthroughZone {
                     source_idx,
                     plan,
@@ -2824,6 +2876,10 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         let mut segs: Vec<Result<usize, Vec<(i64, i64)>>> = Vec::new();
         loop {
             match m.step()? {
+                MergeProgress::Compute(work) => {
+                    m.complete(work.execute()?)?;
+                    continue;
+                }
                 MergeProgress::PassthroughZone {
                     plan,
                     source_row_range,

@@ -37,12 +37,12 @@ impl CompiledProof {
     ) -> VortexResult<Option<ResidentProof>> {
         let mut inputs = Vec::new();
         for slot in &*self.stat_slots {
-            if !slot.shareable || inputs.iter().any(|(key, _)| *key == &slot.input) {
+            if !slot.shareable || inputs.iter().any(|(key, _)| key == &slot.input) {
                 continue;
             }
             let facts = resolve(&slot.input)?
                 .filter(|facts| facts.describes(&slot.input) && facts.bounds.covers(rows));
-            inputs.push((&slot.input, facts));
+            inputs.push((slot.input.clone(), facts));
         }
         let Some(bounds) = ZoneBounds::refinement(
             inputs
@@ -61,7 +61,7 @@ impl CompiledProof {
             &bounds,
             |input, agg, stat_dtype| match inputs
                 .iter()
-                .find(|(key, _)| *key == input)
+                .find(|(key, _)| key == input)
                 .and_then(|(_, facts)| facts.as_ref())
             {
                 Some(facts) => facts.bind(ZoneStatRequest {

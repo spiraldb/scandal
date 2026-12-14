@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use futures::future::BoxFuture;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
@@ -8,8 +9,8 @@ use vortex_error::VortexResult;
 
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, FieldId, IoCx, Plan, RowSet, ZoneBounds, ZoneSelection,
-    ZoneSource,
+    AggRequest, ColMask, DeleteSource, FieldId, IoCx, Plan, ResidentAggregates, RowSet, ZoneBounds,
+    ZoneSelection, ZoneSource,
 };
 use crate::probe::ProbeCache;
 use crate::probe::{KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave};
@@ -27,10 +28,11 @@ impl ObjectBinding for Routes {
 }
 
 #[derive(Debug)]
-struct Metadata(ObjectSpec);
+struct Metadata(ObjectSpec, AtomicUsize);
 
 impl ZoneSource for Metadata {
     fn zone_bounds(&self) -> ZoneBounds {
+        self.1.fetch_add(1, Ordering::Relaxed);
         ZoneBounds::Fixed {
             rows_per_zone: 1,
             row_count: 2,
@@ -66,8 +68,7 @@ impl DeleteSource for Metadata {
     }
 }
 
-#[test]
-fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()> {
+fn keyed_plan(metadata: Arc<Metadata>) -> Arc<Plan> {
     let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
     let fields = SingleColTable {
         dtype: DType::Struct(
@@ -79,8 +80,7 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
             values: vec![10, 20],
         }))),
     };
-    let metadata = Arc::new(Metadata(ObjectSpec::nvme("metadata", None)));
-    let plan = Arc::new(Plan::Deleted {
+    Arc::new(Plan::Deleted {
         data: Arc::new(Plan::zoned(
             Arc::new(Plan::Struct {
                 fields: Arc::new(fields),
@@ -89,8 +89,15 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
             metadata.clone(),
         )),
         deletes: metadata,
-    });
+    })
+}
 
+#[test]
+fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()> {
+    let plan = keyed_plan(Arc::new(Metadata(
+        ObjectSpec::nvme("metadata", None),
+        AtomicUsize::default(),
+    )));
     for _ in 0..2 {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let routes = Arc::new(Routes::default());
@@ -103,7 +110,7 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
         );
         for _ in 0..2 {
             probe.push_input(RandomProbeWave::from_scalar_keys([10_i64, 20_i64]))?;
-            let RandomProbeProgress::Batch(batch) = probe.step()? else {
+            let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
                 panic!("expected a filtered key batch");
             };
             assert_eq!(batch.request_indices, [1]);
@@ -114,10 +121,13 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
     Ok(())
 }
 
-/// This malformed source omitted the missing first zone. Neither extremum
-/// can be attributed to a zone, so a point probe must ignore the column.
+/// Omitting the first zone must not shift the second zone onto the
+/// first. Exercise both the direct and per-column routes to an owned job.
 #[derive(Debug)]
-struct ShortBounds;
+struct ShortBounds {
+    driver: thread::ThreadId,
+    calls: AtomicUsize,
+}
 
 impl ZoneSource for ShortBounds {
     fn zone_bounds(&self) -> ZoneBounds {
@@ -127,50 +137,136 @@ impl ZoneSource for ShortBounds {
         }
     }
 
-    fn eval_aggregate<'a>(
-        &'a self,
-        _: &'a AggRequest,
-        _: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        Box::pin(async { Ok(vec![Some(Scalar::from(20_i64))]) })
+    fn resident_aggregates(
+        self: Arc<Self>,
+        _: &[AggRequest],
+        _: &ZoneSelection,
+    ) -> Option<ResidentAggregates> {
+        Some(Box::new(move |_| {
+            assert_ne!(thread::current().id(), self.driver);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![vec![Some(Scalar::from(20_i64))]])
+        }))
     }
 }
 
 #[test]
 fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
-    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
-    let fields = SingleColTable {
-        dtype: DType::Struct(
-            StructFields::new(FieldNames::from(["k"]), vec![dtype.clone()]),
-            Nullability::NonNullable,
-        ),
-        leaf: Arc::new(Plan::Leaf(Arc::new(MemLeaf {
-            dtype,
+    for on_field in [false, true] {
+        let bounds = Arc::new(ShortBounds {
+            driver: thread::current().id(),
+            calls: AtomicUsize::default(),
+        });
+        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let mut leaf = Arc::new(Plan::Leaf(Arc::new(MemLeaf {
+            dtype: dtype.clone(),
             values: vec![10, 20],
-        }))),
-    };
-
-    let plan = Arc::new(Plan::zoned(
-        Arc::new(Plan::Struct {
+        })));
+        if on_field {
+            leaf = Arc::new(Plan::zoned(leaf, bounds.clone()));
+        }
+        let fields = SingleColTable {
+            dtype: DType::Struct(
+                StructFields::new(FieldNames::from(["k"]), vec![dtype]),
+                Nullability::NonNullable,
+            ),
+            leaf,
+        };
+        let mut plan = Arc::new(Plan::Struct {
             fields: Arc::new(fields),
             row_count: 2,
-        }),
-        Arc::new(ShortBounds),
+        });
+        if !on_field {
+            plan = Arc::new(Plan::zoned(plan, bounds.clone()));
+        }
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+        let mut probe = RandomProbe::open_files_in_scope(
+            vec![plan],
+            ColMask::all(),
+            Some(KeySchema::single(FieldId(0))),
+            scheduler.scope(),
+            ProbeCache::new(&scheduler, 1024, 1024),
+        );
+        probe.push_input(RandomProbeWave::from_scalar_keys([10_i64]))?;
+        let batch = loop {
+            match probe.step()? {
+                RandomProbeProgress::Compute(work) => {
+                    let result = thread::spawn(move || work.execute())
+                        .join()
+                        .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                    probe.complete(result)?;
+                }
+                RandomProbeProgress::Batch(batch) => break batch,
+                other => panic!("missing bound must leave the key for evaluation, got {other:?}"),
+            }
+        };
+        assert_eq!(batch.request_indices, [0]);
+        assert_eq!(bounds.calls.load(Ordering::Relaxed), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn synchronous_prerequisites_advance_once_per_turn_without_rescanning_files() -> VortexResult<()> {
+    const FILES: usize = 32;
+    let metadata = Arc::new(Metadata(
+        ObjectSpec::nvme("metadata", None),
+        AtomicUsize::default(),
     ));
+    let plan = keyed_plan(Arc::clone(&metadata));
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let routes = Arc::new(Routes::default());
     let mut probe = RandomProbe::open_files_in_scope(
-        vec![plan],
+        vec![plan; FILES],
         ColMask::all(),
         Some(KeySchema::single(FieldId(0))),
-        scheduler.scope(),
-        ProbeCache::new(&scheduler, 1024, 1024),
+        scheduler.scope().with_object_binding(routes.clone()),
+        ProbeCache::for_scheduler(&scheduler),
     );
-    probe.push_input(RandomProbeWave::from_scalar_keys([10_i64]))?;
-    let RandomProbeProgress::Batch(batch) = probe.step()? else {
-        panic!("a missing bound must leave the key for evaluation");
-    };
-    assert_eq!(batch.request_indices, [0]);
+    probe.push_input(RandomProbeWave::from_scalar_keys([10_i64, 20]))?;
+    probe.finish_input();
+    for _ in 0..(4 * FILES) {
+        let polls = routes.0.load(Ordering::Relaxed);
+        let progress = probe.step()?;
+        let after = routes.0.load(Ordering::Relaxed);
+        assert!(after - polls <= 1, "a turn polled unrelated format tasks");
+        match progress {
+            RandomProbeProgress::Compute(work) => {
+                probe.complete(work.execute()?)?;
+                assert_eq!(routes.0.load(Ordering::Relaxed), after);
+            }
+            RandomProbeProgress::Batch(batch) => {
+                assert_eq!(batch.request_indices, vec![1; FILES]);
+                assert_eq!(after, 3 * FILES);
+                // Includes layout checks and pruning, but no prefix replay.
+                assert!(metadata.1.load(Ordering::Relaxed) < 10 * FILES);
+                return Ok(());
+            }
+            other => panic!("unexpected immediate progress {other:?}"),
+        }
+    }
+    panic!("point lookup stalled");
+}
+
+#[test]
+fn mismatched_cache_reports_layout_error_on_first_step() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::default());
+    let other = Arc::new(IoScheduler::default());
+    let mut probe = RandomProbe::open_files_with_cache(
+        vec![],
+        ColMask::all(),
+        None,
+        scheduler,
+        ProbeCache::for_scheduler(&other),
+    );
+    probe.push_input(RandomProbeWave::from_global_row_ids([0]))?;
+    let error = probe.step().expect_err("cache scheduler must match");
+    assert!(error.to_string().contains("another I/O scheduler"));
+    assert!(
+        probe
+            .push_input(RandomProbeWave::from_global_row_ids([0]))
+            .is_err()
+    );
     Ok(())
 }
 
@@ -186,7 +282,10 @@ fn a_single_inherited_zone_does_not_hide_local_key_partitions() -> VortexResult<
             dtype,
             values: vec![10, 20],
         }))),
-        Arc::new(Metadata(ObjectSpec::nvme("key pages", None))),
+        Arc::new(Metadata(
+            ObjectSpec::nvme("key pages", None),
+            AtomicUsize::default(),
+        )),
     );
     let chunk = Arc::new(Plan::Struct {
         fields: Arc::new(SingleColTable {
@@ -215,7 +314,7 @@ fn a_single_inherited_zone_does_not_hide_local_key_partitions() -> VortexResult<
     );
     for key in [10_i64, 20] {
         probe.push_input(RandomProbeWave::from_scalar_keys([key]))?;
-        let RandomProbeProgress::Batch(batch) = probe.step()? else {
+        let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
             panic!("expected a key batch");
         };
         assert_eq!(batch.request_indices, [0, 0]);

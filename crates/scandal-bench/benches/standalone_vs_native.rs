@@ -856,10 +856,11 @@ fn run_nvme_worker_blocking(
     let _ = (file, file_len);
     loop {
         let step_t0 = Instant::now();
-        let step = w.step()?;
+        let step = w.step_inline()?;
         cpu_ns =
             cpu_ns.saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         match step {
+            ScanWorkerProgress::Compute(_) => unreachable!("inline step executes compute"),
             ScanWorkerProgress::Batch(arr) => {
                 let arrow = arr.execute_arrow(Some(target_field), &mut exec_ctx)?;
                 let rb = RecordBatch::from(arrow.as_struct().clone());
@@ -1039,11 +1040,14 @@ async fn run_scandal_cloud_to_arrow(
                 let mut wait_ns = 0_u64;
                 loop {
                     let step_t0 = Instant::now();
-                    let step = w.step()?;
+                    let step = w.step_inline()?;
                     cpu_ns = cpu_ns.saturating_add(
                         u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     );
                     match step {
+                        ScanWorkerProgress::Compute(_) => {
+                            unreachable!("inline step executes compute")
+                        }
                         ScanWorkerProgress::Batch(arr) => {
                             let arrow = arr.execute_arrow(Some(field_w.as_ref()), &mut exec_ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());
@@ -1678,6 +1682,10 @@ async fn bench_scandal_vortex_filtered_or_agg(
             let mut w = scan.worker();
             loop {
                 match w.step()? {
+                    ScanWorkerProgress::Compute(work) => {
+                        w.complete(work.execute()?)?;
+                        continue;
+                    }
                     ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
                     ScanWorkerProgress::Blocked(_) => {
                         return Err("expected 0 leaf I/O on 0-I/O lineitem_agg!".into());

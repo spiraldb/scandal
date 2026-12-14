@@ -293,7 +293,7 @@ impl KeyEncode for String {
 }
 
 /// Ordered key contract for `SortedProbe` and `Merge`, supporting integers, IEEE/ALP floats (`±0.0`), and strings.
-pub trait ProbeKey: Clone + fmt::Debug + KeyEncode {
+pub trait ProbeKey: Clone + fmt::Debug + KeyEncode + Send + 'static {
     /// Encode one ordered batch for the key column the leaf will see.
     /// Values outside its representable domain cannot match. Return the
     /// number of keys actually encoded, excluding those values.

@@ -7,12 +7,13 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::combine::{MergeBatchAssembler, MergeRecipe};
+use super::compute::KeyStats;
 use super::key::{ExtractedKeys, MergeKey, NullableKey};
 use super::page::PagePrefix;
 use super::plan_io::MergePlanIo;
 use super::projection::MergeProjection;
 use super::slice_merger::{SliceMergeOutcome, SliceMerger};
-use super::state::{MergeStats, PayloadCombineMode};
+use super::state::PayloadCombineMode;
 use crate::kernel::{DuplicateKeyPolicy, KeyMergeResult, LoserTree, SortOrder};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{IoRequest, Plan, ReadBuffers, RowSet};
@@ -39,7 +40,7 @@ impl MergeSelection {
         prefixes: Vec<Option<PagePrefix<K>>>,
         duplicate_key_policy: DuplicateKeyPolicy,
         order: SortOrder,
-        stats: &mut MergeStats,
+        stats: &mut KeyStats,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
         let outcome = Self::merge(&prefixes, duplicate_key_policy, order);

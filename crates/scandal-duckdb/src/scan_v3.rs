@@ -185,7 +185,7 @@ mod tests {
     use scandal::operator::scan::Scan;
     use scandal::operator::scan::ScanOrder;
     use scandal::operator::scan::ScanRequest;
-    use scandal::operator::scan::WorkerStep;
+    use scandal::operator::scan::ScanWorkerProgress;
     use scandal::plan::Emit;
     use scandal::plan::Plan;
     use scandal::plan::RowIdLeaf;
@@ -325,7 +325,7 @@ mod tests {
         )?;
         let table = ScandalTableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
-        let WorkerStep::Compute(held) = owner.worker_mut().poll()? else {
+        let ScanWorkerProgress::Compute(held) = owner.worker_mut().step()? else {
             panic!("expected first morsel")
         };
         // Private compute can leave all queues empty before any output.
@@ -344,10 +344,11 @@ mod tests {
             table.next_array(&mut replacement, Waiting::Park(&counter)),
             Polled::Blocked(IoWait::Parked)
         ));
-        assert_eq!(
-            owner.worker_mut().complete(held.execute()?)?.unwrap().len(),
-            1
-        );
+        owner.worker_mut().complete(held.execute()?)?;
+        let ScanWorkerProgress::Batch(batch) = owner.worker_mut().step()? else {
+            panic!("completed work must publish its private batch")
+        };
+        assert_eq!(batch.len(), 1);
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);
         assert!(matches!(
             table.next_array(&mut replacement, Waiting::Block),
@@ -369,7 +370,7 @@ mod tests {
         )?;
         let table = ScandalTableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
-        let WorkerStep::Compute(held) = owner.worker_mut().poll()? else {
+        let ScanWorkerProgress::Compute(held) = owner.worker_mut().step()? else {
             panic!("first morsel")
         };
         let mut peer = table.worker();
@@ -380,10 +381,11 @@ mod tests {
         drop(peer);
         assert!(!table.is_drained()?);
         assert!(table.progress() < 100.0);
-        assert_eq!(
-            owner.worker_mut().complete(held.execute()?)?.unwrap().len(),
-            1
-        );
+        owner.worker_mut().complete(held.execute()?)?;
+        let ScanWorkerProgress::Batch(batch) = owner.worker_mut().step()? else {
+            panic!("completed work must publish its private batch")
+        };
+        assert_eq!(batch.len(), 1);
         drop(owner);
         assert!(table.is_drained()?);
         assert!((table.progress() - 100.0).abs() < f64::EPSILON);

@@ -169,6 +169,10 @@ fn drive_scan_in_memory(
     let mut batches = Vec::new();
     for _ in 0..4096_u64 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => batches.push(arr),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {
@@ -509,6 +513,10 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         let mut rows = 0usize;
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(arr) => rows += arr.len(),
                 ScanWorkerProgress::Yield => {}
                 ScanWorkerProgress::Blocked(_) => {
@@ -649,6 +657,10 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         let mut data_gets = 0usize;
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
                 ScanWorkerProgress::Blocked(_) => {
                     data_gets += ObjectStoreIoPump::pump_in_memory(&scheduler, &file_bytes);
@@ -722,6 +734,10 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         let mut surv_rows = 0usize;
         loop {
             match w_flt.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    w_flt.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(arr) => surv_rows += arr.len(),
                 ScanWorkerProgress::Yield => {}
                 ScanWorkerProgress::Blocked(_) => {

@@ -169,6 +169,10 @@ fn measure_full_parquet_scan_io(
 
     loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(b) => rows += b.len(),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {
@@ -271,6 +275,10 @@ fn run_sorted_probe_batches<K: ProbeKey>(
 
     loop {
         match sorted_probe.step()? {
+            SortedProbeProgress::Compute(work) => {
+                sorted_probe.complete(work.execute()?)?;
+                continue;
+            }
             SortedProbeProgress::NeedInput => {
                 assert!(!finished_pushed, "requested more keys after finish_input");
                 seek_row_hints.push(sorted_probe.cursor().seek_row_hint);
@@ -362,6 +370,10 @@ mod tests {
         let mut values = Vec::new();
         loop {
             match probe.step()? {
+                SortedProbeProgress::Compute(work) => {
+                    probe.complete(work.execute()?)?;
+                    continue;
+                }
                 SortedProbeProgress::Batch(batch) => {
                     let rows = batch.execute::<StructArray>(&mut ctx)?;
                     assert_eq!(rows.names(), &FieldNames::from(["k", "v"]));
@@ -1211,6 +1223,10 @@ mod tests {
         let mut merged_tags = Vec::new();
         loop {
             match multi_probe.step()? {
+                SortedProbeProgress::Compute(work) => {
+                    multi_probe.complete(work.execute()?)?;
+                    continue;
+                }
                 SortedProbeProgress::Batch(arr) => {
                     let canon = arr.execute::<StructArray>(&mut exec_ctx)?;
                     let ks = canon

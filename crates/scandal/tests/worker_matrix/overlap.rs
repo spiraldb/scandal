@@ -14,7 +14,7 @@ use scandal::io::{
 };
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, WorkerStep};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, ScanWorkerProgress};
 use scandal::plan::{Chunking, Plan};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -78,18 +78,22 @@ impl Trial {
     async fn drive(self: Arc<Self>, index: usize, mut worker: ScanWorker) -> Vec<ArrayRef> {
         let mut output = Vec::new();
         loop {
-            let batch = match worker.poll().expect("poll") {
-                WorkerStep::Batch(batch) => Some(batch),
-                WorkerStep::Compute(work) => worker
-                    .complete(work.execute().expect("decode"))
-                    .expect("publish"),
-                WorkerStep::Blocked(waiter) => {
+            let batch = match worker.step().expect("poll") {
+                ScanWorkerProgress::Yield => continue,
+                ScanWorkerProgress::Batch(batch) => Some(batch),
+                ScanWorkerProgress::Compute(work) => {
+                    worker
+                        .complete(work.execute().expect("decode"))
+                        .expect("publish");
+                    continue;
+                }
+                ScanWorkerProgress::Blocked(waiter) => {
                     self.stop(index, State::Parked(waiter.clone()));
                     waiter.wait().await;
                     self.timeline.lock().workers[index] = State::Running;
                     continue;
                 }
-                WorkerStep::Done => {
+                ScanWorkerProgress::Done => {
                     drop(worker);
                     self.stop(index, State::Done);
                     return output;
@@ -334,8 +338,8 @@ fn completing_tiny_reads_at_each_yield_cannot_delay_compute_until_eof() -> Vorte
     let mut worker = scan.worker();
     let mut issued = 0;
     for _ in 0..4 {
-        match worker.poll()? {
-            WorkerStep::Blocked(_) => {
+        match worker.step()? {
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
                 let mut reads = Vec::new();
                 io.take_reads(512, &mut reads);
                 issued += reads.len();
@@ -350,7 +354,7 @@ fn completing_tiny_reads_at_each_yield_cannot_delay_compute_until_eof() -> Vorte
                     );
                 }
             }
-            WorkerStep::Compute(work) => {
+            ScanWorkerProgress::Compute(work) => {
                 assert!(issued > 0);
                 worker.complete(work.execute()?)?;
                 return Ok(());
@@ -367,7 +371,7 @@ fn the_byte_share_can_cover_multiple_large_morsels() -> VortexResult<()> {
         let io = Arc::new(IoScheduler::new(LIMITS, None));
         let (scan, _) = Trial::scan::<VISITS>(&io, 1, 32 << 20, max, None, false, 2 << 20)?;
         let mut worker = scan.worker();
-        assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
         let issued = io.issue_reads(None, 8);
         assert_eq!(issued.len(), 4);
         assert_eq!(io.in_flight_bytes(), LIMITS.in_flight_bytes);
@@ -382,7 +386,7 @@ fn one_physical_slot_can_merge_multiple_morsels() -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::new(8 << 20, 1), None));
     let (scan, _) = Trial::scan::<VISITS>(&io, 1, PAGE, 4 * PAGE, None, false, PAGE)?;
     let mut worker = scan.worker();
-    assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
     let (read, ack) = io.issue_reads(None, 1).next().expect("first transfer");
     assert_eq!(read.read, ByteRead::range(0, 4 * 65536));
     drop((worker, scan, ack));
@@ -395,11 +399,11 @@ fn repolling_a_limited_scan_cannot_stage_a_second_payload() -> VortexResult<()> 
     let io = Arc::new(IoScheduler::new(LIMITS, None));
     let (scan, _) = Trial::scan::<VISITS>(&io, 1, 32 << 20, 0, None, true, PAGE)?;
     let mut worker = scan.worker();
-    assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
     let (read, ack) = io.issue_reads(None, 1).next().expect("first transfer");
     assert_eq!(read.read, ByteRead::range(0, 65536));
     for _ in 0..8 {
-        assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
         assert_eq!(worker.dependencies().read_batch_count, 1);
         assert_eq!(io.issue_reads(None, 8).len(), 0);
     }

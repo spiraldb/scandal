@@ -129,6 +129,10 @@ impl ScanBuilder {
     }
 
     /// Limit emitted rows. Reductions retain their full input.
+    ///
+    /// If the limit cuts a projection or UNNEST chunk, the final batch
+    /// may be a lazy slice. Execute it in the consumer's context if a
+    /// particular physical encoding is required.
     pub const fn with_row_limit(mut self, limit: u64) -> Self {
         self.traversal.requested_limit = Some(limit);
         self

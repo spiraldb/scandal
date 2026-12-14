@@ -5,7 +5,8 @@ use std::sync::atomic::Ordering;
 use std::task::Waker;
 
 use scandal::io::{ByteRead, DispatchPriority, PhysicalReadResult};
-use scandal::operator::scan::{ScanWorkerProgress, WorkerStep};
+use scandal::operator::ComputeWork;
+use scandal::operator::scan::ScanWorkerProgress;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexError, vortex_err};
 
@@ -32,6 +33,14 @@ impl Host<'_> {
         Observed::Error
     }
 
+    pub(super) fn issue_compute(&mut self, id: usize, work: ComputeWork) -> Observed {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        let row = work.delivery_row_start();
+        self.tasks.insert(ticket, (id, Task::Issued(work)));
+        Observed::Compute { ticket, row }
+    }
+
     /// Called only after validating the exact action and its actor against enabled().
     pub(super) fn step(&mut self, action: Action) -> Check<Observed> {
         let stopped = self.stopped()
@@ -46,31 +55,13 @@ impl Host<'_> {
             Action::Poll(id) => {
                 let actor = self.actors.get_mut(&id).expect("enabled actor");
                 let polled = if self.case.schedule.offload {
-                    actor.worker.scan().poll().map(|step| match step {
-                        WorkerStep::Done => Ok(ScanWorkerProgress::Done),
-                        WorkerStep::Blocked(wait) => Ok(ScanWorkerProgress::Blocked(wait)),
-                        WorkerStep::Batch(batch) => Ok(ScanWorkerProgress::Batch(batch)),
-                        WorkerStep::Compute(work) => Err(work),
-                    })
+                    actor.worker.scan().step()
                 } else {
-                    actor.worker.scan().step().map(Ok)
+                    actor.worker.scan().step_inline()
                 };
                 let step = match polled {
                     Err(error) => return Ok(self.failed(id, error)),
-                    Ok(Ok(step)) => step,
-                    Ok(Err(work)) => {
-                        if stopped {
-                            return Err(Finding::new(
-                                Kind::Engine,
-                                "compute after the scan stopped",
-                            ));
-                        }
-                        let ticket = self.next_ticket;
-                        self.next_ticket += 1;
-                        let row = work.delivery_row_start();
-                        self.tasks.insert(ticket, (id, Task::Issued(work)));
-                        return Ok(Observed::Compute { ticket, row });
-                    }
+                    Ok(step) => step,
                 };
                 if stopped && !matches!(step, ScanWorkerProgress::Done) {
                     return Err(Finding::new(
@@ -80,6 +71,7 @@ impl Host<'_> {
                 }
                 let actor = self.actors.get_mut(&id).expect("enabled actor");
                 match step {
+                    ScanWorkerProgress::Compute(work) => Ok(self.issue_compute(id, work)),
                     ScanWorkerProgress::Done => {
                         // Only Done releases speculation. LIMIT may still owe
                         // committed slices even when input has already closed.
@@ -111,7 +103,15 @@ impl Host<'_> {
                 else {
                     unreachable!()
                 };
-                let result = work.execute_with(&mut self.ctx)?;
+                let result = match work.execute_with(&mut self.ctx) {
+                    Ok(result) => result,
+                    // The next scan step observes the terminal decision. A
+                    // concurrent LIMIT may still owe committed rows.
+                    Err(_) if matches!(self.actors[&issuer].worker, Worker::Scan(_)) => {
+                        return Ok(Observed::Error);
+                    }
+                    Err(error) => return Ok(self.failed(issuer, error)),
+                };
                 self.tasks.insert(ticket, (issuer, Task::Executed(result)));
                 Ok(Observed::Ok)
             }
@@ -124,9 +124,13 @@ impl Host<'_> {
                 // A return may publish while parked. Keep the registration
                 // live until the worker's own wake is delivered.
                 let actor = self.actors.get_mut(&issuer).expect("live issuer");
-                match actor.worker.scan().complete(result) {
-                    Ok(Some(batch)) => self.publish(batch),
-                    Ok(None) => Ok(Observed::Ok),
+                let completion = match &mut actor.worker {
+                    Worker::Scan(worker) => worker.complete(result),
+                    #[cfg(feature = "merge")]
+                    Worker::Op(op) => op.complete(result),
+                };
+                match completion {
+                    Ok(()) => Ok(Observed::Ok),
                     Err(error) => Ok(self.failed(issuer, error)),
                 }
             }

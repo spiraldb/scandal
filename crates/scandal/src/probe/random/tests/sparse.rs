@@ -103,7 +103,7 @@ fn sibling_waves_reuse_the_group_and_preserve_nested_delete_origins() -> VortexR
             RowAddress::global(start + 1),
             RowAddress::global(8), // outside the restriction, its child would fail to open
         ]))?;
-        let RandomProbeProgress::Batch(batch) = probe.step()? else {
+        let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
             panic!("expected a surviving row from each page");
         };
         assert_eq!(batch.request_indices, [survivor]);
@@ -139,7 +139,7 @@ fn sparse_points_cache_physical_hits_and_pruned_spans_across_waves() -> VortexRe
             RowAddress::global(far + 4),
             RowAddress::global(far),
         ]))?;
-        let RandomProbeProgress::Batch(batch) = probe.step()? else {
+        let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
             panic!("expected a point batch");
         };
         assert_eq!(batch.request_indices, [0, 2, 3, 6]);
@@ -157,7 +157,7 @@ fn sparse_points_cache_physical_hits_and_pruned_spans_across_waves() -> VortexRe
     ]))?;
     probe.finish_input();
     for _ in 0..2 {
-        let Err(error) = probe.step() else {
+        let Err(error) = probe.step_inline() else {
             panic!("must not serve a partial wave");
         };
         assert!(error.to_string().contains("poison partition 2"));
@@ -185,7 +185,7 @@ fn projection_read_planning_and_decode_skip_unrequested_field_partitions() -> Vo
         RowAddress::global(row_count - 1),
         RowAddress::global(0),
     ]))?;
-    let RandomProbeProgress::Batch(batch) = probe.step()? else {
+    let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
         panic!("expected a projected point batch");
     };
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());

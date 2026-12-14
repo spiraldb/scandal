@@ -1,3 +1,5 @@
+mod unordered_limit;
+
 use super::*;
 
 pub(super) fn element_view(
@@ -135,20 +137,24 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
         let mut worker = scan.worker();
         let mut held = Vec::new();
         for _ in 0..32 {
-            let WorkerStep::Compute(work) = worker.poll()? else {
+            let ScanWorkerProgress::Compute(work) = worker.step()? else {
                 break;
             };
-            match work.delivery_row_start() {
+            match work.delivery_row_start().unwrap() {
                 0 | 3 => held.push(work),
-                _ => assert!(worker.complete(work.execute()?)?.is_none()),
+                _ => worker.complete(work.execute()?)?,
             }
         }
         assert_eq!(held.len(), 2);
         let first = held.remove(0);
-        assert_eq!(first.delivery_row_start(), 0);
-        assert!(worker.complete(first.execute()?)?.is_none());
+        assert_eq!(first.delivery_row_start().unwrap(), 0);
+        worker.complete(first.execute()?)?;
         let first = loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Yield => continue,
                 ScanWorkerProgress::Batch(arr) => break arr,
                 other => panic!("head did not complete {other:?}"),
@@ -192,14 +198,14 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             // Hold an issued suffix across a winning LIMIT. Its owner can
             // retire immediately, even while the shared page still has rows.
             let mut suffix = if limit == Some(5) {
-                let WorkerStep::Compute(first) = workers[0].poll()? else {
+                let ScanWorkerProgress::Compute(first) = workers[0].step()? else {
                     panic!("missing head")
                 };
-                let WorkerStep::Compute(second) = workers[1].poll()? else {
+                let ScanWorkerProgress::Compute(second) = workers[1].step()? else {
                     panic!("missing suffix")
                 };
-                assert!(first.delivery_row_start() < second.delivery_row_start());
-                assert!(workers[0].complete(first.execute()?)?.is_none());
+                assert!(first.delivery_row_start().unwrap() < second.delivery_row_start().unwrap());
+                workers[0].complete(first.execute()?)?;
                 Some(second)
             } else {
                 None
@@ -210,6 +216,10 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             for _ in 0..256 {
                 let slot = turn % 2;
                 match workers[slot].step()? {
+                    ScanWorkerProgress::Compute(work) => {
+                        workers[slot].complete(work.execute()?)?;
+                        continue;
+                    }
                     ScanWorkerProgress::Batch(batch) => {
                         assert!(batch.len() <= 2);
                         if let Some(issued) = suffix.take() {
@@ -265,12 +275,16 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             }
             .start();
             let mut owner = scan.worker();
-            let WorkerStep::Compute(head) = owner.poll()? else {
+            let ScanWorkerProgress::Compute(head) = owner.step()? else {
                 panic!("expected first parent")
             };
             let mut peer = scan.worker();
             for _ in 0..64 {
                 match peer.step()? {
+                    ScanWorkerProgress::Compute(work) => {
+                        peer.complete(work.execute()?)?;
+                        continue;
+                    }
                     ScanWorkerProgress::Blocked(_) => break,
                     ScanWorkerProgress::Yield => {}
                     other => panic!("suffix escaped before head: {other:?}"),
@@ -293,11 +307,13 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 actual.extend_from_slice(items.as_slice::<i64>());
                 Ok(())
             };
-            if let Some(batch) = owner.complete(head.execute()?)? {
-                collect(batch)?;
-            }
+            owner.complete(head.execute()?)?;
             for _ in 0..4096 {
                 match owner.step()? {
+                    ScanWorkerProgress::Compute(work) => {
+                        owner.complete(work.execute()?)?;
+                        continue;
+                    }
                     ScanWorkerProgress::Done => break,
                     ScanWorkerProgress::Batch(batch) => collect(batch)?,
                     ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {}
@@ -314,7 +330,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             }
             assert_eq!(actual.len(), expected.len());
             assert_eq!(actual, expected);
-            assert!(matches!(owner.step()?, ScanWorkerProgress::Done));
+            assert!(matches!(owner.step_inline()?, ScanWorkerProgress::Done));
         }
     }
     Ok(())
@@ -353,6 +369,10 @@ fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
         let mut values = Vec::new();
         for _ in 0..64 {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(batch) => {
                     if values.is_empty() {
                         *source.mode.lock() = 3;

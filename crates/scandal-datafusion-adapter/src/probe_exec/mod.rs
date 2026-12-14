@@ -716,6 +716,13 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
                 continue;
             };
             match probe.step().map_err(vortex_to_df_err)? {
+                SortedProbeProgress::Compute(work) => {
+                    st.io.pump.kick();
+                    let result = work
+                        .execute_with(&mut st.exec_ctx)
+                        .map_err(vortex_to_df_err)?;
+                    probe.complete(result).map_err(vortex_to_df_err)?;
+                }
                 SortedProbeProgress::Blocked(waiter) => {
                     st.io.pump.kick();
                     waiter.wait().await;

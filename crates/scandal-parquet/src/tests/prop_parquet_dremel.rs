@@ -121,6 +121,10 @@ fn read_with_scandal(
     let mut done = false;
     for _ in 0..10_000 {
         match w.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                w.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => {
                 let mut ctx = vortex_array::ExecutionCtx::new(VortexSession::empty());
                 let arrow = arr.execute_arrow(None, &mut ctx)?;

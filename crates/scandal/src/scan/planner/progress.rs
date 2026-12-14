@@ -7,6 +7,7 @@ mod tests;
 
 use std::borrow::Cow;
 
+use rustc_hash::FxHashMap;
 use vortex_mask::Mask;
 
 use super::{ProofStrength, Selection};
@@ -18,7 +19,9 @@ pub(in crate::scan) struct PruningEvidence {
     zone_count: usize,
     rejected: ZoneSet,
     dynamic: ZoneSet,
-    satisfied: Vec<Option<ZoneSet>>,
+    // A field probe usually contributes to just one slot. Only the lease
+    // owns a dense satisfaction vector across all predicates.
+    satisfied: FxHashMap<usize, ZoneSet>,
     candidates: Option<RowSet>,
     exact: smallvec::SmallVec<[usize; 2]>,
 }
@@ -32,16 +35,12 @@ pub(in crate::scan) struct PruningResult {
 }
 
 impl PruningEvidence {
-    pub(in crate::scan) fn new(zones: usize, conjuncts: usize) -> Self {
+    pub(in crate::scan) fn new(zones: usize) -> Self {
         Self {
             zone_count: zones,
             rejected: ZoneSet::default(),
             dynamic: ZoneSet::default(),
-            satisfied: if zones == 0 {
-                Vec::new()
-            } else {
-                vec![None; conjuncts]
-            },
+            satisfied: FxHashMap::default(),
             candidates: None,
             exact: Default::default(),
         }
@@ -89,24 +88,20 @@ impl PruningEvidence {
     pub(in crate::scan) fn satisfy(&mut self, idx: usize, mask: Mask, strength: ProofStrength) {
         if strength == ProofStrength::Static && mask.len() == self.zone_count && !mask.all_false() {
             let incoming = ZoneSet::from_mask(mask);
-            self.satisfied[idx] = Some(match self.satisfied[idx].take() {
-                Some(previous) => previous.union(&incoming),
-                None => incoming,
-            });
+            self.satisfied
+                .entry(idx)
+                .and_modify(|previous| *previous = previous.union(&incoming))
+                .or_insert(incoming);
         }
     }
 
     pub(in crate::scan) fn proven(&self, idx: usize) -> bool {
         self.exact.contains(&idx)
-            || self
-                .satisfied
-                .get(idx)
-                .and_then(Option::as_ref)
-                .is_some_and(|proof| {
-                    proof.count() == self.zone_count
-                        || (!self.rejected.is_empty()
-                            && self.rejected.union(proof).count() == self.zone_count)
-                })
+            || self.satisfied.get(&idx).is_some_and(|proof| {
+                proof.count() == self.zone_count
+                    || (!self.rejected.is_empty()
+                        && self.rejected.union(proof).count() == self.zone_count)
+            })
     }
 
     /// Price a cold input before publishing the resident facts. Keep masks
@@ -118,7 +113,7 @@ impl PruningEvidence {
         demand: Cow<'a, RowSet>,
     ) -> Cow<'a, RowSet> {
         let Some(bounds) = bounds else { return demand };
-        let proof = self.satisfied[idx].as_ref();
+        let proof = self.satisfied.get(&idx);
         if self.rejected.is_empty() && proof.is_none() {
             return demand;
         }
@@ -155,9 +150,7 @@ impl PruningEvidence {
     }
 
     pub(in crate::scan) fn unchanged(&self) -> bool {
-        self.rejected.is_empty()
-            && self.candidates.is_none()
-            && self.satisfied.iter().all(Option::is_none)
+        self.rejected.is_empty() && self.candidates.is_none() && self.satisfied.is_empty()
     }
 
     /// Intersect with the current selection, which may have narrowed while
@@ -206,8 +199,7 @@ impl PruningEvidence {
         let removed = touched.intersection(&self.rejected).count();
         let dynamic_pruned = touched.intersection(&self.dynamic).count();
         if !live.is_empty() {
-            for (idx, proof) in self.satisfied.into_iter().enumerate() {
-                let Some(proof) = proof else { continue };
+            for (idx, proof) in self.satisfied {
                 if residuals.get(idx).is_none_or(ConjunctSatisfaction::is_all) {
                     continue;
                 }

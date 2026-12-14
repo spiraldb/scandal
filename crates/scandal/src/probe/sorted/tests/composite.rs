@@ -185,7 +185,7 @@ fn inconsistent_or_absent_fields_fail_before_pruning() {
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         );
         probe.finish_input();
-        assert!(probe.step().is_err());
+        assert!(probe.step_inline().is_err());
     }
 }
 
@@ -216,7 +216,7 @@ fn duplicate_physical_names_cannot_alias_distinct_key_fields() -> VortexResult<(
     );
     scalar.push_input(&[2])?;
     scalar.finish_input();
-    assert!(scalar.step().is_err());
+    assert!(scalar.step_inline().is_err());
     let mut probe = SortedProbe::open_composite(
         plan,
         spec.clone(),
@@ -225,7 +225,7 @@ fn duplicate_physical_names_cannot_alias_distinct_key_fields() -> VortexResult<(
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
     );
     probe.finish_input();
-    assert!(probe.step().is_err());
+    assert!(probe.step_inline().is_err());
     Ok(())
 }
 

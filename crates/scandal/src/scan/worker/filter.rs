@@ -1,5 +1,6 @@
 //! Static & dynamic filter stepping, dictionary pushdown cache, and pre-filter evidence waves.
 
+use super::evidence::FieldWave;
 use super::reads::ReadDependencies;
 use super::*;
 use crate::scan::compute::should_use_full_span;
@@ -59,10 +60,10 @@ impl ScanWorker {
         &mut self,
         mut execution: MorselExecution,
         order: Vec<usize>,
-        mut active_rows: RowSet,
+        active_rows: RowSet,
     ) -> VortexResult<()> {
         let program = Arc::clone(self.planner.request.program());
-        let mut io_candidates = Vec::new();
+        let mut wave = FieldWave::default();
 
         // Apply resident proofs before pricing any optional cold work.
         for &c_idx in &order {
@@ -98,34 +99,9 @@ impl ScanWorker {
                     return Ok(());
                 }
             }
-            if let Some(candidate) = self.path_evidence(c_idx, &mut execution, &mut active_rows)? {
-                io_candidates.push(candidate);
-            }
-            if active_rows.is_empty() {
-                self.prune_morsel(execution);
-                return Ok(());
-            }
+            self.path_evidence(c_idx, &mut execution, &mut wave)?;
         }
-
-        if !io_candidates.is_empty()
-            && let Some((tasks, estimated_bytes)) =
-                self.spawn_path_evidence(io_candidates, &mut execution, &order, &active_rows)
-        {
-            let _ = self.poll_pending_evidence_slot(
-                PendingEvidence::Fields {
-                    execution,
-                    order,
-                    step: 0,
-                    active_rows,
-                    carried_bufs: ReadBuffers::empty(),
-                    tasks,
-                },
-                estimated_bytes,
-            )?;
-            return Ok(());
-        }
-
-        self.advance_filter_step(execution, order, 0, active_rows, &ReadBuffers::empty())
+        self.start_field_wave(wave, execution, order, 0, active_rows, ReadBuffers::empty())
     }
 
     /// The cursor only orders attempts. A declined strategy does not
@@ -255,31 +231,17 @@ impl ScanWorker {
                     }
                     Evaluation::Fields { fields, validity } => (fields, validity),
                 };
-            // Independent column paths and comparisons of several fields.
-            if let Some(candidate) = self.path_evidence(c_idx, &mut execution, &mut active_rows)?
-                && let Some((tasks, estimated_bytes)) = self.spawn_path_evidence(
-                    [candidate],
-                    &mut execution,
-                    &order[step..],
-                    &active_rows,
-                )
-            {
-                let _ = self.poll_pending_evidence_slot(
-                    PendingEvidence::Fields {
-                        execution,
-                        order,
-                        step,
-                        active_rows,
-                        carried_bufs: buffers.clone(),
-                        tasks,
-                    },
-                    estimated_bytes,
-                )?;
-                return Ok(());
-            }
-            if active_rows.is_empty() {
-                self.prune_morsel(execution);
-                return Ok(());
+            let mut wave = FieldWave::default();
+            self.path_evidence(c_idx, &mut execution, &mut wave)?;
+            if !wave.is_empty() {
+                return self.start_field_wave(
+                    wave,
+                    execution,
+                    order,
+                    step,
+                    active_rows,
+                    buffers.clone(),
+                );
             }
             let eval_rows = self
                 .planner

@@ -18,6 +18,7 @@ use scandal::operator::probe::{
     KeySchema, MatchMode, RandomProbe, RandomProbeProgress, RandomProbeWave, SortedProbe,
     SortedProbeOrderMode, SortedProbeProgress,
 };
+use scandal::operator::{ComputeResult, ComputeWork};
 use scandal::plan::{ColMask, FieldId, Plan};
 use vortex_array::ArrayRef;
 use vortex_error::VortexResult;
@@ -46,6 +47,20 @@ impl Host<'_> {
             ));
         }
         Ok(match progress {
+            Progress::Compute(work) if self.case.schedule.offload => self.issue_compute(id, work),
+            Progress::Compute(work) => {
+                let Worker::Op(op) = &mut self.actors.get_mut(&id).expect("live issuer").worker
+                else {
+                    unreachable!()
+                };
+                match work
+                    .execute_with(&mut self.ctx)
+                    .and_then(|r| op.complete(r))
+                {
+                    Ok(()) => Observed::Ok,
+                    Err(error) => self.failed(id, error),
+                }
+            }
             Progress::Input => Observed::Input,
             Progress::Yield => Observed::Yield,
             Progress::Blocked(wait) => {
@@ -86,6 +101,7 @@ impl Host<'_> {
 }
 
 pub(super) enum Progress {
+    Compute(ComputeWork),
     /// Rows, with each row's global request and each request's found bit
     /// for a random probe.
     Rows(ArrayRef, Option<(Vec<usize>, Vec<bool>)>),
@@ -101,6 +117,7 @@ pub(super) enum Progress {
 /// finishes input after the last, and reports `Input`.
 pub(super) trait Operated {
     fn step(&mut self) -> VortexResult<Progress>;
+    fn complete(&mut self, result: ComputeResult) -> VortexResult<()>;
 }
 
 /// The probe or merge key for a validated case value.
@@ -115,6 +132,7 @@ impl<K: MergeKey> Key for K {}
 macro_rules! common {
     ($p:ident, $step:expr, $($arm:tt)*) => {
         Ok(match $step {
+            $p::Compute(work) => Progress::Compute(work),
             $p::Yield => Progress::Yield,
             $p::Blocked(w) => Progress::Blocked(w),
             $p::Done => Progress::Done,
@@ -138,6 +156,10 @@ impl<K: Key> Operated for Sorted<K> {
                 Progress::Input
             }
         )
+    }
+
+    fn complete(&mut self, result: ComputeResult) -> VortexResult<()> {
+        self.0.complete(result)
     }
 }
 
@@ -164,6 +186,10 @@ impl Operated for Random {
             }
         )
     }
+
+    fn complete(&mut self, result: ComputeResult) -> VortexResult<()> {
+        self.0.complete(result)
+    }
 }
 
 impl<K: Key> Operated for Merge<K> {
@@ -174,6 +200,10 @@ impl<K: Key> Operated for Merge<K> {
                 Progress::Copy(source_idx, source_row_range)
             }
         )
+    }
+
+    fn complete(&mut self, result: ComputeResult) -> VortexResult<()> {
+        Merge::complete(self, result)
     }
 }
 

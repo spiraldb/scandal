@@ -149,6 +149,140 @@ impl ProjectionBatch {
         Ok(ProjectionId(index))
     }
 
+    pub(super) fn poll(
+        &mut self,
+        cache: &ProbeCache,
+        scope: &IoScope,
+        session: &mut IoSession,
+        submitted: &mut usize,
+    ) -> VortexResult<ProjectionPoll> {
+        let ordinary = self.reads.poll(cache, scope, session, submitted)?;
+        if let Some(staged) = &mut self.staged {
+            let epoch = staged.waiter();
+            staged.poll_nested(&mut self.selections, submitted)?;
+            if staged.reads.can_reuse() {
+                staged.reads.reuse(&self.reads.buffers);
+            }
+            let list = staged.reads.poll(cache, scope, session, submitted)?;
+            if let Some(job) = staged.compute.take() {
+                return Ok(ProjectionPoll::Format(job));
+            }
+            if list.is_none() && !staged.dirty.is_empty() {
+                // A nested sibling or a flat column can still have outstanding I/O.
+                // Leave the futures, registrations and pending reads here.
+                return Ok(ProjectionPoll::Lists(ListResolution {
+                    selections: mem::take(&mut self.selections),
+                    dirty: mem::take(&mut staged.dirty),
+                    buffers: mem::take(&mut staged.reads.buffers),
+                }));
+            }
+            if list.is_some() || ordinary.is_some() || !staged.is_idle() {
+                staged.bridge(ordinary.as_ref(), list.as_ref());
+                return Ok(ProjectionPoll::Blocked(epoch));
+            }
+            debug_assert!(
+                self.selections
+                    .iter()
+                    .filter_map(|s| s.decode.as_ref())
+                    .all(|s| !s.lists && s.active.is_empty())
+            );
+            self.reads.buffers =
+                mem::take(&mut self.reads.buffers).merged(mem::take(&mut staged.reads.buffers));
+            self.staged = None;
+        } else if let Some(waiter) = ordinary {
+            return Ok(ProjectionPoll::Blocked(waiter));
+        }
+        Ok(ProjectionPoll::Ready)
+    }
+
+    pub(super) fn resume_lists(
+        &mut self,
+        lists: ListResolution,
+        scope: &IoScope,
+    ) -> VortexResult<()> {
+        let staged = self
+            .staged
+            .as_mut()
+            .ok_or_else(|| vortex_err!("missing staged probe reads"))?;
+        self.selections = lists.selections;
+        staged.reads.buffers = lists.buffers;
+        for index in lists.dirty {
+            let sel = &mut self.selections[index];
+            let deps = sel.collect(&self.scratch, |leaf, rows, path| {
+                if path.in_list() {
+                    staged.reads.collect(leaf, rows, path.in_dictionary());
+                }
+            })?;
+            staged.schedule(index, sel, deps, scope);
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_ready(self) -> ReadyProjection {
+        debug_assert!(self.staged.is_none());
+        ReadyProjection {
+            selections: self.selections,
+            buffers: self.reads.buffers,
+            scratch: self.scratch,
+        }
+    }
+}
+
+pub(super) enum ProjectionPoll {
+    Format(crate::plan::FormatJob),
+    Ready,
+    Blocked(Waiter),
+    Lists(ListResolution),
+}
+
+pub(super) struct ListResolution {
+    selections: Vec<ProbeSelection>,
+    dirty: FxHashSet<usize>,
+    buffers: ReadBuffers,
+}
+
+impl ListResolution {
+    pub(super) fn resolve(
+        mut self,
+        slots: &CanonicalSlots,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
+        for &index in &self.dirty {
+            let sel = &mut self.selections[index];
+            let decode = sel
+                .decode
+                .as_mut()
+                .ok_or_else(|| vortex_err!("list probe lost its decode cache"))?;
+            debug_assert!(decode.lists);
+            debug_assert_eq!(decode.pending_metadata, 0);
+            if !decode.decode_cache.resolve_lists(
+                &sel.plan,
+                &sel.rows,
+                &sel.masks,
+                &self.buffers,
+                slots,
+                ctx,
+            )? {
+                vortex_bail!("probe list metadata unavailable after all inputs completed");
+            }
+        }
+        Ok(self)
+    }
+}
+
+/// Only completed, owned inputs cross the CPU boundary.
+#[derive(Debug, Default)]
+pub(super) struct ReadyProjection {
+    selections: Vec<ProbeSelection>,
+    scratch: DecodeCache,
+    buffers: ReadBuffers,
+}
+
+impl ReadyProjection {
+    pub(super) fn plan(&self, id: ProjectionId) -> &Plan {
+        &self.selections[id.0].plan
+    }
+
     /// Resolve against the same masks used to collect reads. A primary
     /// column can still have its own leaf when other keys are packed.
     pub(super) fn search(
@@ -171,12 +305,12 @@ impl ProjectionBatch {
         }
         Ok(Some(Search {
             plan,
-            buffers: &self.reads.buffers,
+            buffers: &self.buffers,
         }))
     }
 
     pub(super) fn into_buffers(self) -> ReadBuffers {
-        self.reads.buffers
+        self.buffers
     }
 
     pub(super) fn decode(
@@ -188,7 +322,6 @@ impl ProjectionBatch {
         let sel = &mut self.selections[id.0];
         // Each binding is consumed once. Unordered output may keep the
         // rest of the wave alive long after this batch has been released.
-        debug_assert!(self.staged.is_none());
         let mut completed = sel.decode.take();
         let decode_cache = match &mut completed {
             Some(decode) => &mut decode.decode_cache,
@@ -197,14 +330,8 @@ impl ProjectionBatch {
                 &mut self.scratch
             }
         };
-        let arr = decode_cache.decode(
-            &sel.plan,
-            &sel.rows,
-            &sel.masks,
-            &self.reads.buffers,
-            slots,
-            ctx,
-        )?;
+        let arr =
+            decode_cache.decode(&sel.plan, &sel.rows, &sel.masks, &self.buffers, slots, ctx)?;
         if arr.len() as u64 != sel.rows.len() {
             vortex_bail!("projected row count changed during probe decode");
         }
@@ -230,76 +357,12 @@ impl ProjectionBatch {
         )?;
         if !requests
             .iter()
-            .all(|r| self.reads.buffers.get_request(r).is_some())
+            .all(|r| self.buffers.get_request(r).is_some())
         {
             return Ok(false);
         }
         sel.rows = rows.clone();
         Ok(true)
-    }
-
-    pub(super) fn poll(
-        &mut self,
-        cache: &ProbeCache,
-        scope: &IoScope,
-        session: &mut IoSession,
-        submitted: &mut usize,
-        slots: &CanonicalSlots,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Waiter>> {
-        let ordinary = self.reads.poll(cache, scope, session, submitted)?;
-        let Some(mut staged) = self.staged.take() else {
-            return Ok(ordinary);
-        };
-        loop {
-            let epoch = staged.waiter();
-            staged.poll_nested(&mut self.selections, submitted)?;
-            if staged.reads.can_reuse() {
-                staged.reads.reuse(&self.reads.buffers);
-            }
-            let list = staged.reads.poll(cache, scope, session, submitted)?;
-            if list.is_none() && !staged.dirty.is_empty() {
-                for index in mem::take(&mut staged.dirty) {
-                    let sel = &mut self.selections[index];
-                    let decode = sel
-                        .decode
-                        .as_mut()
-                        .ok_or_else(|| vortex_err!("list probe lost its decode cache"))?;
-                    debug_assert!(decode.lists);
-                    debug_assert_eq!(decode.pending_metadata, 0);
-                    if !decode.decode_cache.resolve_lists(
-                        &sel.plan,
-                        &sel.rows,
-                        &sel.masks,
-                        &staged.reads.buffers,
-                        slots,
-                        ctx,
-                    )? {
-                        vortex_bail!("probe list metadata unavailable after all inputs completed");
-                    }
-                    let deps = sel.collect(&self.scratch, |leaf, rows, path| {
-                        if path.in_list() {
-                            staged.reads.collect(leaf, rows, path.in_dictionary());
-                        }
-                    })?;
-                    staged.schedule(index, sel, deps, scope);
-                }
-                continue;
-            }
-            if list.is_some() || ordinary.is_some() || !staged.is_idle() {
-                staged.bridge(ordinary.as_ref(), list.as_ref());
-                self.staged = Some(staged);
-                return Ok(Some(epoch));
-            }
-            debug_assert!(
-                self.selections
-                    .iter()
-                    .filter_map(|s| s.decode.as_ref())
-                    .all(|s| !s.lists && s.active.is_empty())
-            );
-            self.reads.buffers = mem::take(&mut self.reads.buffers).merged(staged.reads.buffers);
-            return Ok(None);
-        }
     }
 }
 

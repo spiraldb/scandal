@@ -4,10 +4,38 @@
 mod tests;
 
 use super::*;
-use crate::compile::evidence::ProofBatch;
+use crate::compile::evidence::{CompiledProof, ProofBatch};
 use crate::kernel::zones::ZoneWindow;
+use crate::scan::compute::ResultCacheCandidate;
+use crate::scan::frontier::{ExpansionPermit, SharedZoneEvidence};
+use crate::scan::scheduling::turn::SchedulingPurpose;
 use smallvec::SmallVec;
 use vortex_mask::Mask;
+
+type Generations = SmallVec<[u64; 4]>;
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The suspended operation is already boxed and owns this continuation"
+)]
+pub(super) enum Recheck {
+    Claim {
+        run: Arc<PartitionRun>,
+        ordinal: usize,
+        purpose: SchedulingPurpose,
+        expansion_permit: Option<Arc<ExpansionPermit>>,
+        discovery_guard: DiscoveryGuard,
+    },
+    Subtree(PendingSubtree, DiscoveryGuard, bool),
+    Morsel(PendingSubtree, Option<ResultCacheCandidate>),
+    Filter(MorselExecution, ReadBuffers),
+}
+
+pub(super) struct MissingProofs {
+    generations: Generations,
+    sources: Vec<Arc<SharedZoneEvidence>>,
+    proofs: Vec<Arc<CompiledProof>>,
+}
 
 impl ScanWorker {
     #[inline]
@@ -17,59 +45,105 @@ impl ScanWorker {
             .collect()
     }
 
-    fn eval_retained_dynamic_falsify(
-        &mut self,
-        recheck: &ZoneRecheck,
-        cur_gens: &SmallVec<[u64; 4]>,
-    ) -> VortexResult<Option<Mask>> {
-        let zones = &recheck.zones;
-        let observed = zones.falsified.load();
-        if let Some((gens, mask)) = observed.as_deref()
-            && gens == cur_gens
-        {
-            return Ok(Some(mask.clone()));
+    /// The proof cache spans siblings. Check it before consuming a claim,
+    /// creating a child plan or issuing any dependent payload reads.
+    pub(super) fn missing_proofs(&mut self, context: &SubtreeContext) -> Option<MissingProofs> {
+        if context.zone_rechecks.is_empty() || !self.planner.has_any_dynamic_conjunct() {
+            return None;
         }
-
-        let nzones = zones.bounds.len();
-        if nzones == 0 {
-            return Ok(None);
+        let generations = self.current_dyn_gens();
+        let sources: Vec<_> = context
+            .zone_rechecks
+            .iter()
+            .filter(|r| r.evaluated_dyn_gens != generations && r.mask(&generations).is_none())
+            .map(|r| Arc::clone(&r.zones))
+            .collect();
+        if sources.is_empty() {
+            return None;
         }
-
         self.refresh_all_dynamic_proofs();
-        let mut combined: Option<Mask> = None;
-        let num_conjuncts = self.planner.request.program().conjuncts.len();
-        let mut batch = ProofBatch::new(zones.source.as_ref(), &zones.bounds, num_conjuncts > 1);
-        for c_idx in 0..num_conjuncts {
-            let Some(proof) = self
-                .planner
-                .proofs
-                .get(c_idx)
-                .and_then(Option::as_ref)
-                .and_then(|dp| dp.falsify_proof.clone())
-            else {
-                continue;
-            };
-            let mut node_io = IoCx::new(&self.registration.io_scope, &mut self.io_session);
-            match batch.eval_now(&proof, &mut node_io, &mut self.exec_ctx) {
-                Some(Ok(mask)) => {
-                    combined = Some(match combined {
-                        None => mask,
-                        Some(prev) => prev | &mask,
-                    });
+        let proofs = self
+            .planner
+            .proofs
+            .iter()
+            .filter_map(|p| p.as_ref()?.falsify_proof.clone())
+            .collect();
+        Some(MissingProofs {
+            generations,
+            sources,
+            proofs,
+        })
+    }
+
+    pub(super) fn schedule_recheck(
+        &mut self,
+        missing: MissingProofs,
+        next: Recheck,
+    ) -> VortexResult<()> {
+        let bytes = match &next {
+            Recheck::Filter(_, buffers) => buffers.total_bytes(),
+            _ => 0,
+        };
+        let session = self.registration.request.session().clone();
+        let scope = Arc::clone(&self.registration.io_scope);
+        let task = NodeTask::for_worker(Arc::new(missing), (), scope, move |missing, _, io| {
+            Box::pin(async move {
+                let mut ctx = ExecutionCtx::new(session);
+                for zones in &missing.sources {
+                    let observed = zones.falsified.load_full();
+                    if observed
+                        .as_ref()
+                        .is_some_and(|e| e.0 == missing.generations)
+                    {
+                        continue;
+                    }
+                    let mut batch = ProofBatch::new(
+                        zones.source.as_ref(),
+                        &zones.bounds,
+                        missing.proofs.len() > 1,
+                    );
+                    let mut combined = Mask::new_false(zones.bounds.len());
+                    for proof in &missing.proofs {
+                        if let Some(mask) = batch.eval_resident(proof, io, &mut ctx).await? {
+                            combined = combined | &mask;
+                        }
+                    }
+                    // A newer generation may have completed on a peer while this
+                    // task was suspended. Never replace that peer's answer.
+                    if observed.as_ref().is_none_or(|e| {
+                        e.0.iter()
+                            .zip(&missing.generations)
+                            .all(|(old, new)| old <= new)
+                    }) {
+                        let entry = Arc::new((missing.generations.clone(), combined));
+                        zones.falsified.compare_and_swap(&observed, Some(entry));
+                    }
                 }
-                Some(Err(e)) => return Err(e),
-                None => {}
+                Ok(next)
+            })
+        });
+        self.poll_pending_evidence_slot(PendingEvidence::Retained(task), bytes)?;
+        Ok(())
+    }
+
+    pub(super) fn resume_recheck(&mut self, next: Recheck) -> VortexResult<()> {
+        match next {
+            Recheck::Claim {
+                run,
+                ordinal,
+                purpose,
+                expansion_permit,
+                discovery_guard,
+            } => {
+                self.resume_claim(&run, ordinal, purpose, expansion_permit, discovery_guard)?;
+                Ok(())
+            }
+            Recheck::Subtree(subtree, guard, ahead) => self.advance_subtree(subtree, guard, ahead),
+            Recheck::Morsel(subtree, cache) => self.start_morsel(subtree, cache),
+            Recheck::Filter(execution, buffers) => {
+                self.resume_invalidated_filter(execution, &buffers)
             }
         }
-
-        let mask = combined.unwrap_or_else(|| Mask::new_false(nzones));
-        // Concurrent misses may compute independently. Never wait on a
-        // format callback, or replace a peer's newer result on completion.
-        if self.current_dyn_gens() == *cur_gens {
-            let entry = Arc::new((cur_gens.clone(), mask.clone()));
-            zones.falsified.compare_and_swap(&observed, Some(entry));
-        }
-        Ok(Some(mask))
     }
 
     /// A whole subtree can skip materialization. Partial rechecks are applied
@@ -91,7 +165,7 @@ impl ScanWorker {
             if recheck.evaluated_dyn_gens == cur_gens {
                 continue;
             }
-            let Some(falsified) = self.eval_retained_dynamic_falsify(recheck, &cur_gens)? else {
+            let Some(falsified) = recheck.mask(&cur_gens) else {
                 continue;
             };
             if falsified.true_count() == 0 {
@@ -136,10 +210,10 @@ impl ScanWorker {
             if recheck.evaluated_dyn_gens == cur_gens {
                 continue;
             }
-            recheck.evaluated_dyn_gens = cur_gens.clone();
-            let Some(falsified) = self.eval_retained_dynamic_falsify(recheck, &cur_gens)? else {
+            let Some(falsified) = recheck.mask(&cur_gens) else {
                 continue;
             };
+            recheck.evaluated_dyn_gens = cur_gens.clone();
             if falsified.true_count() == 0 {
                 continue;
             }
@@ -163,5 +237,13 @@ impl ScanWorker {
             self.flush_telemetry();
         }
         Ok(!live_rows.is_empty())
+    }
+}
+
+impl ZoneRecheck {
+    fn mask(&self, generations: &Generations) -> Option<Mask> {
+        let observed = self.zones.falsified.load();
+        let (version, mask) = observed.as_deref()?;
+        (version == generations).then(|| mask.clone())
     }
 }

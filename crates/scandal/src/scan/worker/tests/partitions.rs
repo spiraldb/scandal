@@ -99,8 +99,14 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
     .start();
     let mut first = scan.worker();
     let mut second = scan.worker();
-    assert!(matches!(first.step()?, ScanWorkerProgress::Blocked(_)));
-    assert!(matches!(second.step()?, ScanWorkerProgress::Blocked(_)));
+    assert!(matches!(
+        first.step_inline()?,
+        ScanWorkerProgress::Blocked(_)
+    ));
+    assert!(matches!(
+        second.step_inline()?,
+        ScanWorkerProgress::Blocked(_)
+    ));
     let mut reads = vec![];
     assert_eq!(scheduler.take_reads(4, &mut reads), 1);
     assert_eq!(manifest.materializations.load(Ordering::Relaxed), 1);
@@ -380,6 +386,10 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
     let mut reads = Vec::new();
     for _ in 0..32 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(batch) => rows += batch.len(),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {
@@ -465,7 +475,10 @@ fn a_manifest_permit_cannot_open_every_file_in_a_directory() -> VortexResult<()>
     .start();
     let mut workers = [scan.worker(), scan.worker()];
     for worker in &mut workers {
-        assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
+        assert!(matches!(
+            worker.step_inline()?,
+            ScanWorkerProgress::Blocked(_)
+        ));
     }
     let mut reads = Vec::new();
     scheduler.take_reads(4, &mut reads);

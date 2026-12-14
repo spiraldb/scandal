@@ -14,7 +14,8 @@ use vortex_array::scalar::Scalar;
 use vortex_array::serde::{SerializeOptions, SerializedArray};
 use vortex_array::session::ArraySessionExt;
 use vortex_array::{
-    ArrayContext, ArrayId, ArrayRef, IntoArray, RecursiveCanonical, VortexSessionExecute,
+    ArrayContext, ArrayId, ArrayRef, ExecutionCtx, IntoArray, RecursiveCanonical,
+    VortexSessionExecute,
 };
 use vortex_buffer::{ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -445,6 +446,20 @@ pub fn decode_aggregate_partials(
     expected_dtypes: &[DType],
     session: &VortexSession,
 ) -> VortexResult<Vec<Option<Scalar>>> {
+    decode_aggregate_partials_with_ctx(
+        bytes,
+        expected_dtypes,
+        session,
+        &mut session.create_execution_ctx(),
+    )
+}
+
+pub(crate) fn decode_aggregate_partials_with_ctx(
+    bytes: ByteBuffer,
+    expected_dtypes: &[DType],
+    session: &VortexSession,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<Option<Scalar>>> {
     let mut cursor = verify_header(bytes.as_slice(), KIND_AGGREGATE_PARTIALS)?;
     let count = usize::try_from(read_u32_le(&mut cursor)?)
         .map_err(|e| vortex_err!("SCKV partials count overflow: {e}"))?;
@@ -472,7 +487,6 @@ pub fn decode_aggregate_partials(
     }
 
     let mut offset = 6 + 4 + bitmap_bytes;
-    let mut exec_ctx = session.create_execution_ctx();
     let mut out = Vec::with_capacity(count);
 
     for (idx, expected_dt) in expected_dtypes.iter().enumerate() {
@@ -490,7 +504,7 @@ pub fn decode_aggregate_partials(
         let scalar = if let Some(s) = arr.as_constant() {
             s.clone()
         } else {
-            arr.execute_scalar(0, &mut exec_ctx)?
+            arr.execute_scalar(0, exec_ctx)?
         };
         out.push(Some(scalar));
     }

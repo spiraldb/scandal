@@ -39,8 +39,6 @@ impl VortexFileNode {
         params: &VortexScanParams<'_>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<Plan>, u64)> {
-        let root = self.footer.layout();
-        let full_rows = root.row_count();
         let pruned = self.prune(object, params, io).await?;
         let dyn_pruned = pruned.dynamic_zones_pruned;
         if pruned.windows.is_empty() {
@@ -48,87 +46,94 @@ impl VortexFileNode {
         }
 
         let base_cx = self.lower_cx(object, params, io);
-        // Ordered readers require independently addressable key windows.
-        // The core ranks a bounded set of physical partitions at a time.
-        // A key zone can cross data chunks without expanding their plans.
+        let root = self.footer.layout();
         let key_rows = params.ordered_key.and_then(|key| self.zone_len(key));
-        if let Some(key) = params.ranking_key
+        let ranking = if let Some(key) = params.ranking_key
             && root.encoding_id() == crate::layout_ids::struct_()
             && let Some(field) = self.field_layout(key)
-            && field.row_count() == full_rows
+            && field.row_count() == root.row_count()
             && let Some(source) = VortexZoneSource::for_layout(&field, &base_cx)?
         {
             source.prepare_stats(io).await?;
-            let source: Arc<dyn scandal::plan::ZoneSource> = Arc::new(source);
-            let children = pruned
-                .windows
+            Some((key, Arc::new(source) as Arc<dyn scandal::plan::ZoneSource>))
+        } else {
+            None
+        };
+
+        let file = self.clone();
+        let deletes = params.deletes.cloned();
+        let ordered = params.ordered_key.is_some() || params.ranking_key.is_some();
+        let use_footer = ordered && params.static_conjuncts.is_empty();
+        let target_rows = params.target_morsel_rows;
+        let demand = params.demand.clone();
+        let natural = params.prefer_natural_chunks;
+        io.compute(move |_| {
+            let root = file.footer.layout();
+            let full_rows = root.row_count();
+            if let Some((key, source)) = ranking {
+                let children = pruned
+                    .windows
+                    .into_iter()
+                    .map(|rows| {
+                        let first = rows.start;
+                        StructLowerer::ranked(root, &base_cx, rows, key, Arc::clone(&source))
+                            .with_file_deletes(deletes.as_ref(), first)
+                    })
+                    .collect::<VortexResult<Vec<_>>>()?;
+                return Ok((file.concat(children)?, dyn_pruned));
+            }
+            if key_rows.is_none()
+                && pruned.windows.len() == 1
+                && pruned.windows[0] == (0..full_rows)
+            {
+                let data = BUILTIN_LOWERERS
+                    .lower(root, &base_cx)?
+                    .with_file_deletes(deletes.as_ref(), 0)?;
+                if use_footer {
+                    let evidence = VortexFileZoneSource::new(
+                        full_rows,
+                        file.footer.statistics().cloned().map(Arc::new),
+                        root.dtype().clone(),
+                    );
+                    return Ok((Arc::new(Plan::zoned(data, Arc::new(evidence))), dyn_pruned));
+                }
+                return Ok((data, dyn_pruned));
+            }
+
+            let morsels = if let Some(chunks) = file.natural_chunks(natural, demand.as_deref())? {
+                split_along_natural_chunks(&pruned.windows, &chunks)
+            } else {
+                let mut morsels = Vec::new();
+                for win in pruned.windows {
+                    match key_rows.or(target_rows) {
+                        Some(target)
+                            if target > 0 && (key_rows.is_some() || pruned.rows > 65_536) =>
+                        {
+                            let mut pos = win.start;
+                            while pos < win.end {
+                                let next = pos.saturating_add(target - pos % target).min(win.end);
+                                morsels.push(pos..next);
+                                pos = next;
+                            }
+                        }
+                        _ => morsels.push(win),
+                    }
+                }
+                morsels
+            };
+            let children = morsels
                 .into_iter()
-                .map(|rows| {
-                    let first = rows.start;
-                    StructLowerer::ranked(root, &base_cx, rows, key, Arc::clone(&source))
-                        .with_file_deletes(params.deletes, first)
+                .map(|win| {
+                    let first_row = win.start;
+                    base_cx
+                        .with_row_window(Some(win))
+                        .lower(root)?
+                        .with_file_deletes(deletes.as_ref(), first_row)
                 })
                 .collect::<VortexResult<Vec<_>>>()?;
-            return Ok((self.concat(children)?, dyn_pruned));
-        }
-
-        if key_rows.is_none() && pruned.windows.len() == 1 && pruned.windows[0] == (0..full_rows) {
-            let data = BUILTIN_LOWERERS
-                .lower(root, &base_cx)?
-                .with_file_deletes(params.deletes, 0)?;
-            if (params.ordered_key.is_some() || params.ranking_key.is_some())
-                && params.static_conjuncts.is_empty()
-            {
-                let evidence = VortexFileZoneSource::new(
-                    full_rows,
-                    self.footer.statistics().cloned().map(Arc::new),
-                    root.dtype().clone(),
-                );
-                return Ok((Arc::new(Plan::zoned(data, Arc::new(evidence))), dyn_pruned));
-            }
-            return Ok((data, dyn_pruned));
-        }
-
-        let morsels = if let Some(chunks) = self.natural_chunks(params)? {
-            split_along_natural_chunks(&pruned.windows, &chunks)
-        } else {
-            let mut morsels = Vec::new();
-            for win in pruned.windows {
-                match key_rows.or(params.target_morsel_rows) {
-                    Some(target) if target > 0 && (key_rows.is_some() || pruned.rows > 65_536) => {
-                        let mut pos = win.start;
-                        while pos < win.end {
-                            let next = pos.saturating_add(target - pos % target).min(win.end);
-                            morsels.push(pos..next);
-                            pos = next;
-                        }
-                    }
-                    _ => morsels.push(win),
-                }
-            }
-            morsels
-        };
-        Ok((self.lower_windows(base_cx, morsels, params)?, dyn_pruned))
-    }
-
-    fn lower_windows(
-        &self,
-        base_cx: VortexLowerCx,
-        morsels: Vec<Range<u64>>,
-        params: &VortexScanParams<'_>,
-    ) -> VortexResult<Arc<Plan>> {
-        let root = self.footer.layout();
-        let children = morsels
-            .into_iter()
-            .map(|win| {
-                let first_row = win.start;
-                base_cx
-                    .with_row_window(Some(win))
-                    .lower(root)?
-                    .with_file_deletes(params.deletes, first_row)
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
-        self.concat(children)
+            Ok((file.concat(children)?, dyn_pruned))
+        })
+        .await
     }
 
     /// Prunes zones with the open-time conjuncts, counting those the dynamic ones pruned.
@@ -209,13 +214,14 @@ impl VortexFileNode {
 
     fn natural_chunks(
         &self,
-        params: &VortexScanParams<'_>,
+        natural: bool,
+        demand: Option<&scandal::format::SubtreeDemand>,
     ) -> VortexResult<Option<Vec<Range<u64>>>> {
-        if !params.prefer_natural_chunks {
+        if !natural {
             return Ok(None);
         }
         let root = self.footer.layout();
-        let active_cols = params.demand.as_ref().map(|q| {
+        let active_cols = demand.map(|q| {
             let ids = FieldMaskOps::resolve_struct_indices(root.dtype(), q.field_masks());
             ColMask::from_indices(ids.into_iter().map(FieldId).collect())
         });

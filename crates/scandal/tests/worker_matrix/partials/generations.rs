@@ -81,6 +81,10 @@ fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
             if before == 1 {
                 for _ in 0..128 {
                     match producer.step()? {
+                        ScanWorkerProgress::Compute(work) => {
+                            producer.complete(work.execute()?)?;
+                            continue;
+                        }
                         ScanWorkerProgress::Batch(batch) => {
                             batches.push(batch);
                             break;

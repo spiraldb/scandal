@@ -395,6 +395,9 @@ impl<'a> ScanRun<'a> {
         let mut got = Vec::new();
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                }
                 ScanWorkerProgress::Batch(arr) => {
                     got.extend_from_slice(
                         arr.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),

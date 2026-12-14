@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::sync::Arc;
+use std::thread;
 
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -14,9 +15,10 @@ use crate::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec,
     PhysicalReadResult, ReadTarget,
 };
-use crate::kernel::{DuplicateKeyPolicy, SortOrder};
+use crate::kernel::{DuplicateKeyPolicy, SortOrder, ZoneKeySpan};
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::{ColMask, DecodeCx, FieldId, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::probe::sorted::key_spans::KeySpanReadPlan;
 use crate::scan::worker::WORKER_SESSION;
 
 use super::{Merge, MergeProgress};
@@ -63,7 +65,7 @@ impl LeafNode for Segment {
 }
 
 fn expect_keys(merge: &mut Merge<i64>, expected: &[i64]) -> VortexResult<()> {
-    let MergeProgress::Batch(batch) = merge.step()? else {
+    let MergeProgress::Batch(batch) = merge.step_inline()? else {
         vortex_bail!("expected {expected:?} without another physical read");
     };
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
@@ -119,7 +121,7 @@ fn refills_reuse_one_segment_then_yield_the_entire_budget_to_the_tail() -> Vorte
                 Ok(PhysicalReadResult::new(BufferHandle::new_host(bytes), None)),
             );
         };
-        assert!(matches!(merge.step()?, MergeProgress::Blocked(_)));
+        assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
         complete(dispatch(head), 0..16);
         for key in (0..16).step_by(2) {
             expect_keys(&mut merge, &[key, key + 1])?;
@@ -129,7 +131,7 @@ fn refills_reuse_one_segment_then_yield_the_entire_budget_to_the_tail() -> Vorte
         if matches!(exit, Exit::DropPrefix) {
             drop(merge);
         } else {
-            assert!(matches!(merge.step()?, MergeProgress::Blocked(_)));
+            assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
             let id = dispatch(tail);
             assert_eq!(budget.total_bytes(), 128);
             if matches!(exit, Exit::FailTail) {
@@ -170,7 +172,7 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
     )
     .with_window_rows(1);
     for index in 0_u8..12 {
-        assert!(matches!(merge.step()?, MergeProgress::Blocked(_)));
+        assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
         assert_eq!(scheduler.resource_snapshot().reclaimable_host_bytes, 0);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
@@ -184,5 +186,114 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
     }
     assert!(matches!(merge.step()?, MergeProgress::Done));
     assert_eq!(scheduler.resource_snapshot().reclaimable_host_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn abandoned_key_work_wakes_merge_and_releases_retained_reads() -> VortexResult<()> {
+    for execute in [false, true] {
+        let budget = SegmentBudget::new(128).with_host_io_reservation(true);
+        let scheduler = Arc::new(IoScheduler::new(
+            IoLimits::new(128, 1),
+            Some(budget.clone()),
+        ));
+        let object = scheduler.register(ObjectSpec::nvme("keys", Some(16)));
+        let target = ReadTarget::new(object, ByteRead::range(0, 16));
+        let plan = Arc::new(Plan::Leaf(Arc::new(Segment(target, 16))));
+        let mut merge = Merge::<i64>::open_runs(
+            vec![(plan, None)],
+            FieldId(0),
+            ColMask::all(),
+            SortOrder::ascending_sql(),
+            DuplicateKeyPolicy::KeepAll,
+            Arc::clone(&scheduler),
+        )
+        .with_window_rows(2);
+        assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
+        let mut reads = Vec::new();
+        assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+        scheduler.complete(
+            reads[0].id,
+            Ok(PhysicalReadResult::new(
+                BufferHandle::new_host(ByteBuffer::full(1, 16)),
+                None,
+            )),
+        );
+        let MergeProgress::Compute(work) = merge.step()? else {
+            vortex_bail!("expected key computation");
+        };
+        let MergeProgress::Blocked(waiter) = merge.step()? else {
+            vortex_bail!("expected computation waiter");
+        };
+        assert_eq!(budget.resident_bytes(), 16);
+        if execute {
+            drop(work.execute()?);
+        } else {
+            drop(work);
+        }
+        assert!(waiter.has_advanced());
+        assert!(merge.step().is_err());
+        assert_eq!(budget.total_bytes(), 0);
+        assert!(matches!(merge.step()?, MergeProgress::Done));
+    }
+    Ok(())
+}
+
+#[test]
+fn metadata_decodes_off_driver_before_passthrough() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::default());
+    let object = scheduler.register(ObjectSpec::nvme("bounds", Some(1)));
+    let plan = ConstantLeaf::new(Scalar::from(7_i64), 1).into_plan();
+    let mut bounds =
+        KeySpanReadPlan::new(Arc::clone(&plan), Arc::clone(&scheduler), FieldId(0), None);
+    let driver = thread::current().id();
+    bounds.push(
+        ReadTarget::new(object, ByteRead::range(0, 1)),
+        move |bytes, _| {
+            assert_ne!(thread::current().id(), driver);
+            let key = i64::from(bytes.as_host().as_slice()[0]);
+            Ok(Some(vec![(
+                0..1,
+                ZoneKeySpan::Bounded {
+                    min: key,
+                    max: key,
+                    has_nulls: false,
+                },
+            )]))
+        },
+    );
+    let mut merge = Merge::open_runs(
+        vec![(plan, None)],
+        FieldId(0),
+        ColMask::all(),
+        SortOrder::ascending_sql(),
+        DuplicateKeyPolicy::KeepAll,
+        Arc::clone(&scheduler),
+    )
+    .with_key_span_read_plans(vec![(0, bounds)]);
+    assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
+    let mut reads = Vec::new();
+    assert_eq!(scheduler.take_reads(1, &mut reads), 1);
+    scheduler.complete(
+        reads[0].id,
+        Ok(PhysicalReadResult::new(
+            BufferHandle::new_host(ByteBuffer::full(7, 1)),
+            None,
+        )),
+    );
+    let MergeProgress::Compute(work) = merge.step()? else {
+        vortex_bail!("expected key metadata computation");
+    };
+    let result = thread::spawn(move || work.execute())
+        .join()
+        .expect("metadata task")?;
+    assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
+    merge.complete(result)?;
+    assert!(matches!(
+        merge.step()?,
+        MergeProgress::PassthroughZone { source_idx: 0, .. }
+    ));
+    assert!(matches!(merge.step()?, MergeProgress::Done));
+    assert_eq!(merge.stats().key_pages, 0);
     Ok(())
 }

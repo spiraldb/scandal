@@ -348,6 +348,10 @@ fn materialize_passthrough_for_oracle(
     let mut all_rows = Vec::new();
     loop {
         match w.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                w.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => all_rows.extend(decode_lsm_rows(&arr, ctx)?),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {
@@ -380,6 +384,10 @@ fn drive_merge_to_completion<K: MergeKey>(
     let mut merge_io = PumpMetrics::default();
     for _ in 0..4_096 {
         match merge.step()? {
+            MergeProgress::Compute(work) => {
+                merge.complete(work.execute()?)?;
+                continue;
+            }
             MergeProgress::PassthroughZone {
                 source_idx,
                 plan,
@@ -434,6 +442,10 @@ fn measure_full_3file_scan_io(
         let mut w = scan.worker();
         loop {
             match w.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    w.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
                 ScanWorkerProgress::Blocked(_) => {
                     let m = pump_multi_object_scheduler(&scheduler, &obj_map);
@@ -821,6 +833,10 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
     let mut out_keys: Vec<Option<i64>> = Vec::new();
     loop {
         match merge_n.step()? {
+            MergeProgress::Compute(work) => {
+                merge_n.complete(work.execute()?)?;
+                continue;
+            }
             MergeProgress::PassthroughZone { .. } => {
                 return Err(vortex_err!(
                     "Zone with has_nulls=true must NEVER emit PassthroughZone!"
@@ -913,6 +929,10 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
     let mut merged_rows = 0usize;
     loop {
         match merge_d.step()? {
+            MergeProgress::Compute(work) => {
+                merge_d.complete(work.execute()?)?;
+                continue;
+            }
             MergeProgress::PassthroughZone {
                 source_row_range, ..
             } => {

@@ -56,6 +56,8 @@ pub struct SortedFileState<K> {
     cursor: FileCursor,
     total_rows: u64,
     probed_zone_flags: Vec<bool>,
+    probed: usize,
+    skipped: usize,
 }
 
 impl<K: ProbeKey> SortedFileState<K> {
@@ -82,6 +84,8 @@ impl<K: ProbeKey> SortedFileState<K> {
             cursor: FileCursor::new(),
             total_rows: file.row_count(),
             probed_zone_flags: vec![false; n],
+            probed: 0,
+            skipped: 0,
         };
         if let Some(spans) = zone_spans {
             file_state.install_zone_spans(&spans);
@@ -167,19 +171,22 @@ impl<K: ProbeKey> SortedFileState<K> {
     /// Returns `(zones_probed, zones_skipped)` across all steps so far (and at stream completion).
     #[must_use]
     pub fn zone_counts(&self, stream_done: bool) -> (usize, usize) {
-        let probed = self.probed_zone_flags.iter().filter(|&&b| b).count();
-        let reached = if stream_done {
-            self.chunks.len()
+        let skipped = if stream_done {
+            self.num_zones() - self.probed
         } else {
-            self.cursor.zone_idx.min(self.chunks.len())
+            self.skipped
         };
-        let skipped = reached.saturating_sub(
-            self.probed_zone_flags[..reached]
-                .iter()
-                .filter(|&&b| b)
-                .count(),
-        );
-        (probed, skipped)
+        (self.probed, skipped)
+    }
+
+    // Only the newly sealed interval can contribute additional skips.
+    // Sampling a cursor while its next job is in flight must stay cheap.
+    fn seal_to(&mut self, end: usize) {
+        self.skipped += self.probed_zone_flags[self.cursor.zone_idx..end]
+            .iter()
+            .filter(|&&probed| !probed)
+            .count();
+        self.cursor.zone_idx = end;
     }
 
     /// Minimum key of the next unscanned zone (if bounded), enabling build-side index seek!
@@ -204,7 +211,7 @@ impl<K: ProbeKey> SortedFileState<K> {
             let next = chunk_idx + usize::from(end == chunk.end);
             if next > self.gallop.cursor() {
                 self.gallop = ZoneGallop::with_cursor(next);
-                self.cursor.zone_idx = next;
+                self.seal_to(next);
             }
         }
     }
@@ -218,9 +225,11 @@ impl<K: ProbeKey> SortedFileState<K> {
             self.order,
         );
         for (idx, _) in &per_chunk {
-            self.probed_zone_flags[*idx] = true;
+            if !std::mem::replace(&mut self.probed_zone_flags[*idx], true) {
+                self.probed += 1;
+            }
         }
-        self.cursor.zone_idx = self.gallop.cursor();
+        self.seal_to(self.gallop.cursor());
         let zone_start = self
             .chunks
             .get(self.cursor.zone_idx)

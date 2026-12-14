@@ -906,6 +906,9 @@ mod tests {
         let mut out = Vec::new();
         loop {
             match worker.step().expect("step") {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute().unwrap()).unwrap()
+                }
                 ScanWorkerProgress::Batch(arr) => {
                     let prim = arr.execute::<PrimitiveArray>(&mut ctx).expect("prim");
                     out.extend_from_slice(prim.as_slice::<u64>());

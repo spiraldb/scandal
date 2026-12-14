@@ -13,7 +13,7 @@ use scandal::io::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
-    EvidenceEvent, EvidencePolicy, Scan, ScanOptions, ScanOrder, WorkerStep,
+    EvidenceEvent, EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorkerProgress,
 };
 use scandal::plan::{
     BoundExpression, EvidenceCost, FieldId, FieldMask, FieldMaskOps, FieldSource, IndexEvidence,
@@ -330,8 +330,14 @@ fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<P
 fn dropping_a_handed_back_queue_releases_probe_and_page() -> VortexResult<()> {
     let Pair { scan, io, rx, .. } = pair(false)?;
     let mut worker = scan.worker();
-    assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
-    assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+    assert!(matches!(
+        super::step_inline(&mut worker)?,
+        ScanWorkerProgress::Blocked(_)
+    ));
+    assert!(matches!(
+        super::step_inline(&mut worker)?,
+        ScanWorkerProgress::Blocked(_)
+    ));
     assert!(
         rx.try_iter()
             .any(|event| matches!(event, EvidenceEvent::Prefetched { .. }))
@@ -355,7 +361,10 @@ fn abandoned_probe_cannot_justify_a_second_remote_probe() -> VortexResult<()> {
 
 fn check_abandoned_probe(pair: Pair, queued: bool) -> VortexResult<()> {
     let mut worker = pair.scan.worker();
-    assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+    assert!(matches!(
+        super::step_inline(&mut worker)?,
+        ScanWorkerProgress::Blocked(_)
+    ));
     let probe = if queued {
         // A peer dispatches only the page. The abandoned root request
         // leaves a stale queue ticket until the next global drain.
@@ -368,21 +377,28 @@ fn check_abandoned_probe(pair: Pair, queued: bool) -> VortexResult<()> {
             pair.io.take_reads_for_session(session.id(), 2, &mut reads),
             1
         );
-        assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+        assert!(matches!(
+            super::step_inline(&mut worker)?,
+            ScanWorkerProgress::Blocked(_)
+        ));
         respond(&pair.io, reads.remove(0), 0);
         None
     } else {
         let probe = dispatch(&pair.io, pair.evidence.positive_byte);
-        assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+        assert!(matches!(
+            super::step_inline(&mut worker)?,
+            ScanWorkerProgress::Blocked(_)
+        ));
         respond(&pair.io, dispatch(&pair.io, pair.pages[0]), 0);
         Some(probe)
     };
     for _ in 0..16 {
-        let step = worker.poll()?;
+        let step = worker.step()?;
         assert_eq!(pair.evidence.other_calls.load(Ordering::Relaxed), 0);
         match step {
-            WorkerStep::Compute(work) => assert!(worker.complete(work.execute()?)?.is_none()),
-            WorkerStep::Blocked(waiter) => {
+            ScanWorkerProgress::Yield => continue,
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            ScanWorkerProgress::Blocked(waiter) => {
                 let mut reads = Vec::new();
                 pair.io.take_reads(2, &mut reads);
                 assert!(!reads.is_empty() || waiter.has_advanced());
@@ -394,7 +410,7 @@ fn check_abandoned_probe(pair: Pair, queued: bool) -> VortexResult<()> {
                     respond(&pair.io, read, 2);
                 }
             }
-            WorkerStep::Done => {
+            ScanWorkerProgress::Done => {
                 if let Some(probe) = probe {
                     assert!(pair.io.retire_if_unused(probe.id));
                     respond(&pair.io, probe, 1);
@@ -402,7 +418,9 @@ fn check_abandoned_probe(pair: Pair, queued: bool) -> VortexResult<()> {
                 assert_eq!(pair.io.take_reads(2, &mut Vec::new()), 0);
                 return Ok(());
             }
-            WorkerStep::Batch(_) => panic!("the first residual should have rejected the row"),
+            ScanWorkerProgress::Batch(_) => {
+                panic!("the first residual should have rejected the row")
+            }
         }
     }
     panic!("the stale probe held up residual execution")
@@ -429,24 +447,27 @@ fn two_keys(host: Host, cheap_first: bool, cheap_matches: bool) -> VortexResult<
     run_trace(host, async move {
         if cheap_matches {
             // Finish before the grace turn. No page is dispatched for this probe.
-            let WorkerStep::Blocked(waiter) = worker.poll()? else {
+            let ScanWorkerProgress::Blocked(waiter) = super::step_inline(&mut worker)? else {
                 panic!("expected the cheap probe");
             };
             respond(&io, dispatch(&io, index), 1);
             waiter.wait().await;
         }
-        let WorkerStep::Blocked(_) = worker.poll()? else {
+        let ScanWorkerProgress::Blocked(_) = super::step_inline(&mut worker)? else {
             panic!("expected the negative probe");
         };
         let pending = dispatch(&io, probe);
-        let WorkerStep::Blocked(waiter) = worker.poll()? else {
+        let ScanWorkerProgress::Blocked(waiter) = super::step_inline(&mut worker)? else {
             panic!("expected overlap while the negative probe is pending");
         };
         let speculative = dispatch(&io, expected);
         respond(&io, pending, 0);
         respond(&io, speculative, 0);
         waiter.wait().await;
-        assert!(matches!(worker.poll()?, WorkerStep::Done));
+        assert!(matches!(
+            super::step_inline(&mut worker)?,
+            ScanWorkerProgress::Done
+        ));
         Ok(())
     })?;
     assert_eq!(evidence.positive_calls.load(Ordering::Relaxed), 1);
@@ -577,7 +598,10 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
         .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::WaitForEvidence))
         .start();
         let mut worker = scan.worker();
-        assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+        assert!(matches!(
+            super::step_inline(&mut worker)?,
+            ScanWorkerProgress::Blocked(_)
+        ));
         let mut reads = Vec::new();
         assert_eq!(io.resource_snapshot().queued_logical_reads, 2);
         let n = if dispatched { 2 } else { 1 };
@@ -600,7 +624,10 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
         drop(worker);
         let mut worker = scan.worker();
         respond(&io, winner, 0);
-        assert!(matches!(worker.poll()?, WorkerStep::Done));
+        assert!(matches!(
+            super::step_inline(&mut worker)?,
+            ScanWorkerProgress::Done
+        ));
         assert_eq!(
             io.take_reads(2, &mut reads),
             usize::from(shared && !dispatched)

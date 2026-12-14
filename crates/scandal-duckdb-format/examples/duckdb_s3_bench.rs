@@ -353,7 +353,7 @@ where
     // Pre-split root `Plan::Concat` onto `Frontier` so all `workers` pop RowGroups concurrently!
     {
         let mut seed_worker = scan.worker();
-        let _ = seed_worker.step()?;
+        let _ = seed_worker.step_inline()?;
     }
 
     let accumulate_fn = Arc::new(accumulate_batch);
@@ -367,7 +367,8 @@ where
             let mut ctx = DuckDbSession::new().create_execution_ctx();
             let mut worker = s.worker();
             loop {
-                match worker.step() {
+                match worker.step_inline() {
+                    Ok(ScanWorkerProgress::Compute(_)) => unreachable!("inline execution"),
                     Ok(ScanWorkerProgress::Batch(arr)) => {
                         if let Err(e) = accumulate(&mut acc, arr, &mut ctx) {
                             s.cancel();

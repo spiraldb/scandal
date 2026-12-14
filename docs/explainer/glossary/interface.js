@@ -14,9 +14,9 @@ SCANDAL_GLOSSARY.define("interface", {
   "wrapper-node": { def: "A node that adds information to a child while preserving its positions. An index adds evidence. Deletes restrict which positions are visible.",
     where: "interface.html#plan", code: "Plan::Zoned, Plan::Indexed, Plan::Selected, Plan::Deleted" },
   "compute-work": { def: "A computation the host can execute with the supplied inputs and scratch space, such as decoding a range or testing dictionary entries.",
-    where: "hosts.html#pull", code: "WorkerStep::Compute(IssuedCompute)" },
+    where: "hosts.html#pull", code: "ScanWorkerProgress::Compute(ComputeWork)" },
   "blocked": { def: "A worker result identifying the dependency that prevents progress. The host arranges a wakeup when the dependency changes.",
-    where: "hosts.html#pull", code: "WorkerStep::Blocked" },
+    where: "hosts.html#pull", code: "ScanWorkerProgress::Blocked" },
   "host-adapter": { def: "The component that translates one engine’s requests into ScanDAL operations, applies the resulting guarantees to the engine plan and delivers output in the engine’s vector representation.",
     where: "engine.html#embed", code: "" }
 });

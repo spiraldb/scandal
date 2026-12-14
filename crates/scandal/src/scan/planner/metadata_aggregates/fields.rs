@@ -7,8 +7,113 @@ use rustc_hash::FxHashMap;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
+use super::{AggregateInputs, GroupRequest, ZoneAggregateCoverage};
+use crate::format::ExpansionRequest;
+use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{AggRequest, EvidenceCost, FieldPath, Plan, ZoneBounds, ZoneSource};
+use crate::scan::Morsel;
+use crate::scan::agg::PartialWindow;
 use crate::scan::compute::resolve_path_in_plan;
+use crate::scan::planner::fields::Projection;
+
+/// Prepared on the compute turn. Grouped answers share a single zone
+/// ordinal, while scalar inputs can use independently cut partitions.
+pub(in crate::scan) enum FieldAggregates {
+    Groups {
+        coverage: ZoneAggregateCoverage,
+        fields: FieldBatches,
+    },
+    Measures {
+        inputs: AggregateInputs,
+        fields: Vec<(FieldBatch, ZoneAggregateCoverage)>,
+        report: Option<(ZoneBounds, u64)>,
+    },
+}
+
+impl FieldAggregates {
+    pub(in crate::scan) fn prepare(
+        request: &ExpansionRequest,
+        morsel: &Morsel,
+        projection: Projection,
+        window: Option<&PartialWindow>,
+    ) -> VortexResult<Option<Self>> {
+        let program = request.program();
+        let plan = &morsel.plan;
+        let live = &morsel.live_rows;
+        if projection == Projection::MetadataGroups {
+            let Some(group) = GroupRequest::new(program) else {
+                return Ok(None);
+            };
+            let Some(fields) = FieldBatches::bind(plan, &group.requests, |_| true)? else {
+                return Ok(None);
+            };
+            let Some(bounds) = fields.common_bounds(group.requests.len()) else {
+                return Ok(None);
+            };
+            let rows = plan.require_exact_physical_rows("group aggregates")?;
+            return Ok(ZoneAggregateCoverage::selected(bounds, rows, live)
+                .filter(ZoneAggregateCoverage::has_eligible_zones)
+                .map(|coverage| Self::Groups { coverage, fields }));
+        }
+
+        let requests = program.aggregates();
+        let inherited = &morsel.subtree_context.residual_aggregate_rows;
+        if requests.is_empty() || live.is_empty() {
+            return Ok(None);
+        }
+        let batches = if projection == Projection::Decode {
+            None
+        } else {
+            FieldBatches::bind(plan, requests, |slot| {
+                inherited.outstanding(slot)
+                    && window.is_none_or(|window| window.permits(slot, Some(live.len())))
+                    && program.has_stable_aggregate_input(slot)
+                    && (inherited.needs_whole(slot) || request.can_reorder_slot(slot))
+            })?
+            .filter(|f| !f.batches.is_empty())
+        };
+        if batches.is_none() && inherited.uses_common_selection() {
+            return Ok(None);
+        }
+
+        let mut inputs = AggregateInputs::new(requests.len(), inherited, live);
+        let mut fields = Vec::new();
+        let mut report = None;
+        if let Some(batches) = batches {
+            let rows = plan.require_exact_physical_rows("field aggregates")?;
+            // Only telemetry needs a shared scalar partition.
+            if !morsel.subtree_context.reported_aggregate_zones
+                && let Some(bounds) = batches.common_bounds(requests.len())
+                && bounds.covers(rows)
+            {
+                report = Some((
+                    bounds.clone(),
+                    ZoneSet::touched(bounds, live).count() as u64,
+                ));
+            }
+            for slot in batches.counts {
+                inputs.count(slot);
+            }
+            for field in batches.batches {
+                if field
+                    .slots
+                    .iter()
+                    .any(|&slot| !inputs.remaining[slot].is_empty())
+                    && let Some(coverage) =
+                        ZoneAggregateCoverage::selected(&field.bounds, rows, live)
+                    && coverage.has_eligible_zones()
+                {
+                    fields.push((field, coverage));
+                }
+            }
+        }
+        Ok(Some(Self::Measures {
+            inputs,
+            fields,
+            report,
+        }))
+    }
+}
 
 pub(in crate::scan) struct FieldBatches {
     pub(in crate::scan) batches: Vec<FieldBatch>,
@@ -24,7 +129,7 @@ pub(in crate::scan) struct FieldBatch {
 }
 
 impl FieldBatches {
-    pub(in crate::scan) fn bind(
+    fn bind(
         plan: &Arc<Plan>,
         requests: &[AggRequest],
         eligible: impl Fn(usize) -> bool,
@@ -96,7 +201,7 @@ impl FieldBatches {
 
     /// Group keys and measures combine by zone ordinal, so all fields must
     /// partition the same physical rows in precisely the same way.
-    pub(in crate::scan) fn common_bounds(&self, request_count: usize) -> Option<&ZoneBounds> {
+    fn common_bounds(&self, request_count: usize) -> Option<&ZoneBounds> {
         if self
             .batches
             .iter()

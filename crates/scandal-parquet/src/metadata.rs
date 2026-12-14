@@ -629,6 +629,23 @@ impl ParquetRangeSlicer {
     }
 }
 
+enum MetadataStep {
+    Done(Arc<ParquetMetaData>),
+    Fetch(Box<ParquetMetaDataPushDecoder>, Vec<Range<u64>>),
+}
+
+impl MetadataStep {
+    fn advance(mut decoder: ParquetMetaDataPushDecoder) -> VortexResult<Self> {
+        match decoder.try_decode().map_err(pq_err)? {
+            DecodeResult::Data(metadata) => Ok(Self::Done(Arc::new(metadata))),
+            DecodeResult::NeedsData(ranges) => Ok(Self::Fetch(Box::new(decoder), ranges)),
+            DecodeResult::Finished => {
+                vortex_bail!("ParquetMetaDataPushDecoder unexpectedly returned Finished")
+            }
+        }
+    }
+}
+
 /// Sans-IO two-phase Parquet metadata & selective page-index loader.
 #[derive(Clone, Debug)]
 pub struct ParquetMetadataLoader {
@@ -724,17 +741,8 @@ impl ParquetMetadataLoader {
         &self,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, Option<(Range<u64>, Bytes)>)> {
-        let mut decoder = ParquetMetaDataPushDecoder::try_new(self.file_len)
-            .map_err(pq_err)?
-            .with_page_index_policy(PageIndexPolicy::Skip);
-
-        let mut cached_tail = None;
-        if let Some((tail_range, bytes)) = &self.prefetched_tail {
-            cached_tail = Some((tail_range.clone(), bytes.clone()));
-            decoder
-                .push_range(tail_range.clone(), bytes.clone())
-                .map_err(pq_err)?;
-        } else if self.tail_prefetch_bytes > 0 && self.file_len >= 8 {
+        let mut cached_tail = self.prefetched_tail.clone();
+        if cached_tail.is_none() && self.tail_prefetch_bytes > 0 && self.file_len >= 8 {
             let tail_len = self.tail_prefetch_bytes.min(self.file_len);
             let tail_range = (self.file_len - tail_len)..self.file_len;
             let mut bufs = ParquetRangeSlicer::fetch_ranges(
@@ -744,30 +752,16 @@ impl ParquetMetadataLoader {
                 io,
             )
             .await?;
-            if let Some(bytes) = bufs.pop() {
-                cached_tail = Some((tail_range.clone(), bytes.clone()));
-                decoder.push_range(tail_range, bytes).map_err(pq_err)?;
-            }
+            cached_tail = bufs.pop().map(|bytes| (tail_range, bytes));
         }
 
-        loop {
-            match decoder.try_decode().map_err(pq_err)? {
-                DecodeResult::Data(meta) => return Ok((Arc::new(meta), cached_tail)),
-                DecodeResult::NeedsData(ranges) => {
-                    let bufs = ParquetRangeSlicer::fetch_ranges(
-                        self.object_id,
-                        &ranges,
-                        FetchPriority::Pioneer,
-                        io,
-                    )
-                    .await?;
-                    decoder.push_ranges(ranges, bufs).map_err(pq_err)?;
-                }
-                DecodeResult::Finished => {
-                    vortex_bail!("ParquetMetaDataPushDecoder unexpectedly returned Finished")
-                }
-            }
-        }
+        let metadata = self
+            .decode(io, cached_tail.clone(), |len| {
+                Ok(ParquetMetaDataPushDecoder::try_new(len)?
+                    .with_page_index_policy(PageIndexPolicy::Skip))
+            })
+            .await?;
+        Ok((metadata, cached_tail))
     }
 
     /// Phase 2: Lazily loads `ColumnIndex` (for `filter_leaves`) and `OffsetIndex` (for `offset_leaves`)
@@ -816,33 +810,45 @@ impl ParquetMetadataLoader {
             PageIndexPolicy::Optional
         };
 
-        let col_mask = ColumnChunkMask::row_groups_and_columns(
-            surviving_row_groups.iter().copied(),
-            filter_leaves.iter().copied(),
-        );
-        let off_mask = ColumnChunkMask::row_groups_and_columns(
-            surviving_row_groups.iter().copied(),
-            offset_leaves.iter().copied(),
-        );
+        let groups = surviving_row_groups.to_vec();
+        let filter = filter_leaves.to_vec();
+        let offsets = offset_leaves.to_vec();
+        self.decode(io, cached_tail.cloned(), move |len| {
+            let col_mask = ColumnChunkMask::row_groups_and_columns(groups.iter().copied(), filter);
+            let off_mask = ColumnChunkMask::row_groups_and_columns(groups, offsets);
+            Ok(ParquetMetaDataPushDecoder::try_new_with_metadata(
+                len,
+                Arc::unwrap_or_clone(metadata),
+            )?
+            .with_column_index_policy(col_idx_policy)
+            .with_offset_index_policy(off_idx_policy)
+            .with_column_index_mask(col_mask)
+            .with_offset_index_mask(off_mask))
+        })
+        .await
+    }
 
-        let mut decoder =
-            ParquetMetaDataPushDecoder::try_new_with_metadata(self.file_len, (*metadata).clone())
-                .map_err(pq_err)?
-                .with_column_index_policy(col_idx_policy)
-                .with_offset_index_policy(off_idx_policy)
-                .with_column_index_mask(col_mask)
-                .with_offset_index_mask(off_mask);
-
-        if let Some((tail_range, tail_bytes)) = cached_tail {
-            decoder
-                .push_range(tail_range.clone(), tail_bytes.clone())
-                .map_err(pq_err)?;
-        }
-
+    /// Build and advance the decoder in the same job, suspending only for missing ranges.
+    async fn decode(
+        &self,
+        io: &mut IoCx<'_>,
+        tail: Option<(Range<u64>, Bytes)>,
+        start: impl FnOnce(u64) -> Result<ParquetMetaDataPushDecoder, ParquetError> + Send + 'static,
+    ) -> VortexResult<Arc<ParquetMetaData>> {
+        let len = self.file_len;
+        let mut step = io
+            .compute(move |_| {
+                let mut decoder = start(len).map_err(pq_err)?;
+                if let Some((range, bytes)) = tail {
+                    decoder.push_range(range, bytes).map_err(pq_err)?;
+                }
+                MetadataStep::advance(decoder)
+            })
+            .await?;
         loop {
-            match decoder.try_decode().map_err(pq_err)? {
-                DecodeResult::Data(enriched) => return Ok(Arc::new(enriched)),
-                DecodeResult::NeedsData(ranges) => {
+            match step {
+                MetadataStep::Done(metadata) => return Ok(metadata),
+                MetadataStep::Fetch(mut decoder, ranges) => {
                     let bufs = ParquetRangeSlicer::fetch_ranges(
                         self.object_id,
                         &ranges,
@@ -850,12 +856,12 @@ impl ParquetMetadataLoader {
                         io,
                     )
                     .await?;
-                    decoder.push_ranges(ranges, bufs).map_err(pq_err)?;
-                }
-                DecodeResult::Finished => {
-                    vortex_bail!(
-                        "ParquetMetaDataPushDecoder Phase 2 unexpectedly returned Finished"
-                    )
+                    step = io
+                        .compute(move |_| {
+                            decoder.push_ranges(ranges, bufs).map_err(pq_err)?;
+                            MetadataStep::advance(*decoder)
+                        })
+                        .await?;
                 }
             }
         }

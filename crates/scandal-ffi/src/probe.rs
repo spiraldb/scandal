@@ -26,7 +26,7 @@ use crate::table::ScandalTable;
 
 /// Opaque random-probe handle for point lookups by global row ID.
 pub struct ScandalProbe {
-    probe: RandomProbe,
+    probe: Option<RandomProbe>,
     io_driver: Arc<dyn HostIoDriver>,
     session: VortexSession,
     schema: SchemaRef,
@@ -83,7 +83,7 @@ pub extern "C" fn scandal_probe_open(
             Arc::clone(rt.inner.scheduler()),
         );
         let handle = ScandalProbe {
-            probe,
+            probe: Some(probe),
             io_driver: rt.io_driver(),
             session,
             schema: parsed.projected_schema,
@@ -143,23 +143,41 @@ pub extern "C" fn scandal_probe_row_ids(
         };
 
         let mut batches: Vec<RecordBatch> = Vec::new();
+        // An error or unwind during a wave must release pending reads even
+        // when the C caller retains the handle. Only NeedInput permits reuse.
+        let mut point = p.probe.take().ok_or_else(|| {
+            (
+                ScandalStatus::Internal,
+                "probe failed during a previous request".to_owned(),
+            )
+        })?;
         if !ids.is_empty() {
             let wave = RandomProbeWave::from_global_row_ids(ids.iter().copied());
-            p.probe.push_input(wave).map_err(|e| {
+            point.push_input(wave).map_err(|e| {
                 (
                     ScandalStatus::Internal,
                     format!("failed to push probe wave: {e}"),
                 )
             })?;
 
+            let mut ctx = p.session.create_execution_ctx();
             loop {
-                match p
-                    .probe
+                match point
                     .step()
                     .map_err(|e| (ScandalStatus::Internal, format!("probe step failed: {e}")))?
                 {
+                    RandomProbeProgress::Compute(work) => {
+                        p.io_driver.drive_sync(point.scheduler(), 64);
+                        work.execute_with(&mut ctx)
+                            .and_then(|result| point.complete(result))
+                            .map_err(|e| {
+                                (
+                                    ScandalStatus::Internal,
+                                    format!("probe computation failed: {e}"),
+                                )
+                            })?;
+                    }
                     RandomProbeProgress::Batch(pb) => {
-                        let mut ctx = p.session.create_execution_ctx();
                         let arrow_arr = pb.batch.execute_arrow(None, &mut ctx).map_err(|e| {
                             (
                                 ScandalStatus::Internal,
@@ -178,7 +196,7 @@ pub extern "C" fn scandal_probe_row_ids(
                         batches.push(RecordBatch::from(struct_arr));
                     }
                     RandomProbeProgress::Blocked(waiter) => {
-                        let completed = p.io_driver.drive_sync(p.probe.scheduler(), 64);
+                        let completed = p.io_driver.drive_sync(point.scheduler(), 64);
                         // A deferred decoder may have woken itself during the poll.
                         if completed == 0 && !waiter.has_advanced() {
                             return Err((
@@ -200,6 +218,7 @@ pub extern "C" fn scandal_probe_row_ids(
             }
         }
 
+        p.probe = Some(point);
         let combined = if batches.is_empty() {
             RecordBatch::new_empty(Arc::clone(&p.schema))
         } else {

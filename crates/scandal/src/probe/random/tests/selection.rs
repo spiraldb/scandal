@@ -55,7 +55,7 @@ fn global_rows_cross_empty_files_without_shifting_file_indices() -> VortexResult
         RowAddress::new(1, 2), // File-relative rows cannot spill into the next file.
         RowAddress::global(2),
     ]))?;
-    let RandomProbeProgress::Batch(batch) = probe.step()? else {
+    let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
         panic!("expected a point batch");
     };
     assert_eq!(batch.request_indices, [0, 1, 3, 5, 7]);
@@ -152,13 +152,16 @@ fn paged_struct(io: &IoScheduler) -> Arc<Plan> {
 
 fn assert_middle_read(mut probe: RandomProbe, io: &IoScheduler, index: u32) -> VortexResult<()> {
     probe.finish_input();
-    assert!(matches!(probe.step()?, RandomProbeProgress::Blocked(_)));
+    assert!(matches!(
+        probe.step_inline()?,
+        RandomProbeProgress::Blocked(_)
+    ));
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(2, &mut reads), 1);
     assert_eq!(reads[0].read, ByteRead::range(1, 1));
     let buffer = BufferHandle::new_host(ByteBuffer::full(1, 1));
     io.complete(reads[0].id, Ok(PhysicalReadResult::new(buffer, None)));
-    let RandomProbeProgress::Batch(batch) = probe.step()? else {
+    let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
         panic!("expected the middle row after one read");
     };
     assert_eq!(batch.request_indices, [index]);
@@ -220,7 +223,7 @@ fn only_the_probe_cache_can_keep_bytes_across_waves() -> VortexResult<()> {
             probe.push_input(RandomProbeWave::from_row_ids(vec![RowAddress::global(1)]))?;
             if wave == 0 || capacity == 0 {
                 assert!(
-                    matches!(probe.step()?, RandomProbeProgress::Blocked(_)),
+                    matches!(probe.step_inline()?, RandomProbeProgress::Blocked(_)),
                     "unexpected reuse in wave {wave} with capacity {capacity}"
                 );
                 let mut reads = Vec::new();
@@ -228,7 +231,10 @@ fn only_the_probe_cache_can_keep_bytes_across_waves() -> VortexResult<()> {
                 let buffer = BufferHandle::new_host(ByteBuffer::full(1, 1));
                 io.complete(reads[0].id, Ok(PhysicalReadResult::new(buffer, None)));
             }
-            assert!(matches!(probe.step()?, RandomProbeProgress::Batch(_)));
+            assert!(matches!(
+                probe.step_inline()?,
+                RandomProbeProgress::Batch(_)
+            ));
         }
     }
     Ok(())

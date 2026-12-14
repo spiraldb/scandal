@@ -245,6 +245,10 @@ fn drive_simulated_scan(
 
     for _ in 0..8_192_u32 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut exec_ctx)?;
                 let p0 = st
@@ -935,6 +939,10 @@ mod tests {
             let mut reqs = Vec::new();
             loop {
                 match worker.step()? {
+                    ScanWorkerProgress::Compute(work) => {
+                        worker.complete(work.execute()?)?;
+                        continue;
+                    }
                     ScanWorkerProgress::Batch(arr) => rows += arr.len(),
                     ScanWorkerProgress::Done => break,
                     ScanWorkerProgress::Yield => {}

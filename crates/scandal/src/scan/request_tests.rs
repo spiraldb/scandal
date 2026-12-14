@@ -101,6 +101,10 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
         let mut worker = scan.worker();
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(_) => panic!("all rows pruned"),
                 ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
                 ScanWorkerProgress::Done => break,

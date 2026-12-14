@@ -1,6 +1,6 @@
 //! Apply frontier claims to the existing worker state machine.
 
-use super::{PendingNodeTask, ScanWorker};
+use super::{PendingNodeTask, Recheck, ScanWorker};
 use crate::plan::Plan;
 use crate::scan::frontier::{
     DiscoveryGuard, DiscoveryResult, ExpansionPermit, PartitionRun, PendingSubtree, PrefixWork,
@@ -195,6 +195,30 @@ impl ScanWorker {
         let Some(ordinal) = claimed else {
             return Ok(false);
         };
+        if let Some(missing) = self.missing_proofs(&run.subtree_context) {
+            self.schedule_recheck(
+                missing,
+                Recheck::Claim {
+                    run: Arc::clone(run),
+                    ordinal,
+                    purpose,
+                    expansion_permit,
+                    discovery_guard,
+                },
+            )?;
+            return Ok(true);
+        }
+        self.resume_claim(run, ordinal, purpose, expansion_permit, discovery_guard)
+    }
+
+    pub(super) fn resume_claim(
+        &mut self,
+        run: &Arc<PartitionRun>,
+        ordinal: usize,
+        purpose: SchedulingPurpose,
+        expansion_permit: Option<Arc<ExpansionPermit>>,
+        discovery_guard: DiscoveryGuard,
+    ) -> VortexResult<bool> {
         self.advance_window(run);
         let child = run.child(ordinal)?;
         // A provisional reservation belongs to the claim until the physical

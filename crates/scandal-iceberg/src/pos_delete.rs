@@ -84,7 +84,7 @@ enum DeleteCacheOrigin {
 #[derive(Debug)]
 pub struct PosDeleteSource {
     initial: Option<RowSet>,
-    sorted_positions: Vec<u64>,
+    sorted_positions: Arc<[u64]>,
     fetch_calls: Arc<AtomicUsize>,
     cache_origin: DeleteCacheOrigin,
 }
@@ -95,7 +95,7 @@ impl PosDeleteSource {
     pub fn preloaded(mask: RowSet) -> Self {
         Self {
             initial: Some(mask),
-            sorted_positions: Vec::new(),
+            sorted_positions: Arc::default(),
             fetch_calls: Arc::new(AtomicUsize::new(0)),
             cache_origin: DeleteCacheOrigin::PreloadedRowSet,
         }
@@ -110,7 +110,7 @@ impl PosDeleteSource {
         sorted_positions.dedup();
         Self {
             initial: None,
-            sorted_positions,
+            sorted_positions: sorted_positions.into(),
             fetch_calls,
             cache_origin: DeleteCacheOrigin::Unidentifiable,
         }
@@ -159,21 +159,24 @@ impl DeleteSource for PosDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         self.fetch_calls.fetch_add(1, Ordering::Relaxed);
-        let mut deleted = Vec::new();
-        for r in surviving.to_runs_vec() {
-            let start_idx = self.sorted_positions.partition_point(|&p| p < r.start);
-            for &pos in &self.sorted_positions[start_idx..] {
-                if pos >= r.end {
-                    break;
+        let positions = Arc::clone(&self.sorted_positions);
+        let surviving = surviving.clone();
+        Box::pin(io.compute(move |_| {
+            let mut deleted = Vec::new();
+            for r in surviving.to_runs_vec() {
+                let start_idx = positions.partition_point(|&p| p < r.start);
+                for &pos in &positions[start_idx..] {
+                    if pos >= r.end {
+                        break;
+                    }
+                    deleted.push(pos);
                 }
-                deleted.push(pos);
             }
-        }
-        let out = RowSet::from_indices(deleted);
-        Box::pin(async move { Ok(out) })
+            Ok(RowSet::from_indices(deleted))
+        }))
     }
 
     fn cache_digest(&self) -> Option<[u8; 32]> {

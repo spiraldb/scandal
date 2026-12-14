@@ -58,6 +58,10 @@ impl Record {
                     tasks.insert(ticket, id);
                     unexecuted.insert(ticket);
                 }
+                (Action::Execute(ticket), Some(Observed::Error)) => {
+                    tasks.remove(&ticket);
+                    unexecuted.remove(&ticket);
+                }
                 (Action::Execute(ticket), Some(Observed::Ok)) => {
                     result.held_result |= tasks.len() > unexecuted.len();
                     result.reversed_execution |= unexecuted.first().is_some_and(|&t| t < ticket);

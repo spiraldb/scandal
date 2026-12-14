@@ -15,31 +15,29 @@ impl DeleteAction {
     }
 }
 
-/// With no predicates left, zones still participate in aggregate planning.
-/// Lookups run only when an outstanding predicate needs evidence.
+/// Aggregation, ranking and dynamic rechecks can still need a partition
+/// after all current predicates have been satisfied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::scan) enum EvidenceUse {
-    Prune,
     Descend,
-    AggregatesOnly,
+    PartitionOnly,
     Evaluate,
 }
 
 impl EvidenceUse {
     pub(in crate::scan) fn choose(
-        rows: u64,
-        available: bool,
-        ordered: bool,
+        rows: Option<u64>,
+        needs_partition: bool,
         residual: impl FnOnce() -> bool,
     ) -> Self {
-        if rows == 0 && ordered {
-            Self::Prune
-        } else if !available || rows == 0 {
+        if matches!(rows, None | Some(0)) {
             Self::Descend
-        } else if !residual() {
-            Self::AggregatesOnly
-        } else {
+        } else if residual() {
             Self::Evaluate
+        } else if needs_partition {
+            Self::PartitionOnly
+        } else {
+            Self::Descend
         }
     }
 }
@@ -71,25 +69,22 @@ mod tests {
 
     #[test]
     fn zone_demand_checks_scope_before_binding() {
-        let no_filter = || unreachable!("there are no zones to evaluate");
+        for rows in [None, Some(0)] {
+            assert_eq!(
+                EvidenceUse::choose(rows, true, || unreachable!()),
+                EvidenceUse::Descend
+            );
+        }
         assert_eq!(
-            EvidenceUse::choose(0, true, true, no_filter),
-            EvidenceUse::Prune
-        );
-        assert_eq!(
-            EvidenceUse::choose(0, true, false, no_filter),
+            EvidenceUse::choose(Some(8), false, || false),
             EvidenceUse::Descend
         );
         assert_eq!(
-            EvidenceUse::choose(8, false, true, no_filter),
-            EvidenceUse::Descend
+            EvidenceUse::choose(Some(8), true, || false),
+            EvidenceUse::PartitionOnly
         );
         assert_eq!(
-            EvidenceUse::choose(8, true, true, || false),
-            EvidenceUse::AggregatesOnly
-        );
-        assert_eq!(
-            EvidenceUse::choose(8, true, false, || true),
+            EvidenceUse::choose(Some(8), false, || true),
             EvidenceUse::Evaluate
         );
     }

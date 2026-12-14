@@ -325,6 +325,10 @@ async fn drive_single_probe_wave(
     let sched = Arc::clone(probe.scheduler());
     loop {
         match probe.step()? {
+            RandomProbeProgress::Compute(work) => {
+                probe.complete(work.execute()?)?;
+                continue;
+            }
             RandomProbeProgress::Batch(b) => return Ok(b),
             RandomProbeProgress::Yield => {}
             RandomProbeProgress::Blocked(_) => {
@@ -773,6 +777,10 @@ async fn bench_full_scan_single_pass(
                 continue;
             }
             match w.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    w.complete(work.execute()?)?;
+                    any_progress = true;
+                }
                 ScanWorkerProgress::Batch(arr) => {
                     total_rows += arr.len();
                     any_progress = true;
@@ -1298,6 +1306,10 @@ async fn bench_sorted_probe_mode(
 
                 loop {
                     match sp.step()? {
+                        SortedProbeProgress::Compute(work) => {
+                            sp.complete(work.execute()?)?;
+                            continue;
+                        }
                         SortedProbeProgress::Batch(arr) => {
                             let arrow = arr.execute_arrow_with_options(None, &opts, &mut ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());

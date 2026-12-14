@@ -18,7 +18,7 @@ Query engines ($M$: DuckDB, DataFusion, ClickHouse, Spark/Trino, Postgres, CUDA)
 
 A scan engine must **never** own threads, Tokio runtimes, syscalls, or `Instant::now()`.
 
-A host passes a `ScanRequest` to `Scan::open` or reuses the `PreparedScan` from `DirectorySnapshot::prepare`. Each `PreparedScan::start` creates a separate execution. The host calls `Scan::worker` and uses `ScanWorker::step` or `drive` inline. For compute offload it pairs `poll` with `complete`.
+A host passes a `ScanRequest` to `Scan::open` or reuses the `PreparedScan` from `DirectorySnapshot::prepare`. Each `PreparedScan::start` creates a separate execution. The host creates a worker with `scan.worker()`. It can use `drive` for inline execution or pair `step` with `complete` to choose where each CPU task runs.
 
 Hosts step probes and merges directly. Both probes accept `push_input`, report `NeedInput`, and drain through `Done` after `finish_input`. A merge writer validates the source and schema before copying a `PassthroughZone`.
 

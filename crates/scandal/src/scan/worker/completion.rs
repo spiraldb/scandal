@@ -13,6 +13,20 @@ impl ScanWorker {
 
         let mut progressed = false;
         let pending = match pending {
+            PendingEvidence::Resident(mut task) => {
+                if let Poll::Ready(result) = task.poll(&mut cx) {
+                    self.resume_resident(result?)?;
+                    return Ok(true);
+                }
+                PendingEvidence::Resident(task)
+            }
+            PendingEvidence::Retained(mut task) => {
+                if let Poll::Ready(result) = task.poll(&mut cx) {
+                    self.resume_recheck(result?)?;
+                    return Ok(true);
+                }
+                PendingEvidence::Retained(task)
+            }
             PendingEvidence::Fields {
                 mut execution,
                 order,
@@ -56,19 +70,18 @@ impl ScanWorker {
                 }
             }
             PendingEvidence::Subtree {
-                mut subtree,
+                subtree,
                 subtree_evidence,
                 discovery_guard,
                 mut task,
             } => {
                 if let Poll::Ready(result) = task.poll(&mut cx) {
-                    if self.apply_subtree_evidence(
-                        &mut subtree,
+                    self.finish_subtree_evidence(
+                        subtree,
+                        discovery_guard,
                         &subtree_evidence,
-                        Some(result?),
-                    )? {
-                        self.registration.frontier.publish(subtree, None);
-                    }
+                        result?,
+                    )?;
                     return Ok(true);
                 }
                 PendingEvidence::Subtree {

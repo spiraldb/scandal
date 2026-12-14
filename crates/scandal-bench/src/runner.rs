@@ -165,11 +165,12 @@ impl ScandalRunner {
                     let mut wait_ns = 0_u64;
                     loop {
                         let step_t0 = Instant::now();
-                        let step = w.step()?;
+                        let step = w.step_inline()?;
                         cpu_ns = cpu_ns.saturating_add(
                             u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                         );
                         match step {
+                            ScanWorkerProgress::Compute(_) => unreachable!("inline execution"),
                             ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
                             ScanWorkerProgress::Blocked(waiter) => {
                                 let block_t0 = Instant::now();

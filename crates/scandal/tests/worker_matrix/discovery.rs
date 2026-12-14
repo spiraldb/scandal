@@ -12,7 +12,7 @@ use scandal::format::{
 };
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerStep};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     BoundExpression, CompareOperator, IoCx, LazyNode, Plan, RowIdLeaf, dynamic, eq, lit, root,
 };
@@ -132,13 +132,13 @@ async fn hold_first_footer(
     repolls: usize,
 ) -> Vec<ArrayRef> {
     let mut worker = scan.worker();
-    let WorkerStep::Blocked(mut waiter) = worker.poll().expect("discover files") else {
+    let ScanWorkerProgress::Blocked(mut waiter) = worker.step().expect("discover files") else {
         panic!("expected pending footers");
     };
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(3, &mut reads), 2, "serialized discovery");
     for _ in 0..repolls {
-        let WorkerStep::Blocked(next) = worker.poll().expect("repoll") else {
+        let ScanWorkerProgress::Blocked(next) = worker.step().expect("repoll") else {
             panic!("no footer has completed");
         };
         waiter = next;
@@ -322,7 +322,7 @@ fn metadata_overlaps_large_payload_without_lowering_ahead_of_feedback() -> Vorte
         let scan = dynamic_limit(plan, Arc::clone(&io), Arc::clone(&cutoff))?;
         let mut worker = scan.worker();
         let task = async move {
-            let WorkerStep::Blocked(waiter) = worker.poll().expect("start payload") else {
+            let ScanWorkerProgress::Blocked(waiter) = worker.step().expect("start payload") else {
                 panic!("expected payload and footer");
             };
             let mut pending = Vec::new();
@@ -337,7 +337,8 @@ fn metadata_overlaps_large_payload_without_lowering_ahead_of_feedback() -> Vorte
             };
             finish(meta.id, vec![2]);
             waiter.wait().await;
-            let WorkerStep::Blocked(waiter) = worker.poll().expect("retain opened file") else {
+            let ScanWorkerProgress::Blocked(waiter) = worker.step().expect("retain opened file")
+            else {
                 panic!("only the first file should be running");
             };
             assert!(first.get().is_some());

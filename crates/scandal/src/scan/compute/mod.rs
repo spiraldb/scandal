@@ -1,25 +1,32 @@
-//! Decoupled sans-IO CPU work units (`WorkerStep`, `IssuedCompute`, `ComputeResult`) and per-morsel state.
+//! Decoupled sans-IO CPU work units (`ScanWorkerProgress`, `ComputeWork`, `ComputeResult`) and per-morsel state.
 //!
-//! `ScanWorker::poll()` runs only cheap metadata/planning work and I/O submission, returning
-//! concrete, `Send`, zero-I/O [`IssuedCompute`] units for the host to execute (typically inline right
+//! `ScanWorker::step()` runs only cheap metadata/planning work and I/O submission, returning
+//! concrete, `Send`, zero-I/O [`ComputeWork`] units for the host to execute (typically inline right
 //! after kicking `IoScheduler`, or offloaded to a compute/GPU pool) and feed back via
 //! [`super::ScanWorker::complete`].
 
+pub(super) mod cache;
 mod decode;
 mod execute;
 mod issued;
+pub use crate::operator::{ComputeResult, ComputeWork};
 pub(super) use issued::ComputeIssuer;
-pub use issued::{ComputeResult, IssuedCompute};
+pub(crate) use issued::{ScanResult, ScanWork};
 mod decode_cache;
 mod decode_path;
+mod delivery;
+pub(crate) use delivery::OutputBatch;
 mod dictionary_cache;
 mod fields;
 mod filter;
 mod lists;
+pub(super) mod metadata;
 mod morsel_execution;
 mod partial;
 mod preview;
 mod project;
+mod reduction;
+pub(super) use reduction::{AggregateResult, Contribution, Reduction};
 mod rows;
 mod staging;
 pub(crate) use decode_cache::{DecodeCache, DecodeInputCollector};
@@ -42,7 +49,8 @@ use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId};
 use crate::sync::Waiter;
 
-use super::frontier::Morsel;
+use super::agg::AccumulatorSet;
+use super::frontier::{DiscoveryGuard, Morsel, PendingSubtree};
 use super::planner::Selection;
 use super::planner::fields::ProjectInput;
 use super::planner::metadata_aggregates::AggregateInputs;
@@ -62,7 +70,7 @@ pub(crate) use self::filter::{
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
 pub(crate) use self::morsel_execution::{MorselExecution, ResultCacheCandidate};
 pub(crate) use self::project::{
-    apply_bound_with_row_idx, decode_morsel, eval_expr_with_dict_pushdown, execute_projected_array,
+    apply_bound_with_row_idx, eval_expr_with_dict_pushdown, execute_projected_array,
     expr_contains_row_idx,
 };
 pub(crate) use self::rows::{
@@ -71,33 +79,14 @@ pub(crate) use self::rows::{
     subset_positional_mask,
 };
 
-/// Result of one non-blocking planning step (`ScanWorker::poll()`).
-///
-/// Keeps the host integration surface to 4 arms: `ScanWorker::poll` loops internally over cheap
-/// metadata transitions and submits I/O up to `SegmentBudget` headroom, returning as soon as
-/// an output `Batch`, a ready pure-CPU `IssuedCompute`, a `Blocked(Waiter)`, or `Done` is reached.
-#[derive(Debug)]
-pub enum WorkerStep {
-    /// A ready output batch (e.g., drained from `OrderBuffer` or zero-CPU fast path).
-    Batch(ArrayRef),
-    /// A ready pure-CPU work unit (`Send`, zero I/O, zero blocking).
-    ///
-    /// The host kicks `IoScheduler` so newly planned reads are in flight, runs `work.execute()`
-    /// (inline or on a compute/GPU pool), and passes the result to [`super::ScanWorker::complete`].
-    Compute(IssuedCompute),
-    /// All active pipelines are waiting on I/O, `SegmentBudget`, `OrderBuffer`, or `Frontier`.
-    Blocked(Waiter),
-    /// This worker has finished. Other workers may still have output.
-    Done,
-}
-
-/// Shared result of one inline step or a budgeted drive turn.
-///
-/// Hides [`WorkerStep::Compute`] scheduling and `IoScheduler` overlap kicks inside `scandal` so
-/// host engines only handle batches, cooperative yields, I/O waits, and completion.
+/// One turn of a scan worker. An inline [`super::ScanWorker::drive`]
+/// executes compute work before returning to its caller.
 #[derive(Debug)]
 pub enum ScanWorkerProgress {
-    /// A ready output batch.
+    /// Kick pending I/O and return the executed result to the issuer.
+    Compute(ComputeWork),
+    /// A ready output batch. UNNEST chunk boundaries and LIMIT may
+    /// return lazy slice views over the encoded page.
     Batch(ArrayRef),
     /// Service queued I/O and resume on another turn. No external wake is promised.
     Yield,
@@ -109,7 +98,7 @@ pub enum ScanWorkerProgress {
 
 /// Minimal host execution hooks for [`super::ScanWorker::drive`].
 ///
-/// Hosts can bound a turn or submit I/O. Use [`super::ScanWorker::poll`] and
+/// Hosts can bound a turn or submit I/O. Use [`super::ScanWorker::step`] and
 /// [`super::ScanWorker::complete`] directly to offload work to a compute pool.
 pub trait WorkerExecutor {
     /// The host can publish already committed rows if the next step
@@ -143,6 +132,11 @@ pub struct InlineExecutor;
 impl WorkerExecutor for InlineExecutor {}
 
 pub(super) enum ComputeTask {
+    Cache(Box<cache::CacheTask>),
+    Metadata(Box<metadata::MetadataTask>),
+    Summary(Box<reduction::SummaryTask>),
+    Merge(Box<reduction::MergeTask>),
+    Format(crate::plan::FormatJob, vortex_session::VortexSession),
     Morsel(Box<MorselTask>),
     AggregatePartial(Box<partial::AggregatePartialTask>),
 }
@@ -171,8 +165,20 @@ impl fmt::Debug for ReadyCompute {
 }
 
 impl ReadyCompute {
+    pub(super) fn format(
+        job: crate::plan::FormatJob,
+        session: vortex_session::VortexSession,
+    ) -> Self {
+        Self {
+            unlocks_io: true,
+            // Issued from the suspended node, never placed on the ordered deque.
+            delivery_row_start: 0,
+            task: ComputeTask::Format(job, session),
+        }
+    }
+
     #[inline]
-    pub(crate) fn new(
+    pub(super) fn new(
         snapshot: ComputeSnapshot,
         execution: MorselExecution,
         buffers: ReadBuffers,
@@ -214,7 +220,7 @@ impl ReadyCompute {
 
 pub(super) struct ComputeOutput {
     pub(super) expansion_permit: Option<Arc<super::frontier::ExpansionPermit>>,
-    pub(crate) outcome: Box<ComputeOutcome>,
+    pub(super) outcome: Box<ComputeOutcome>,
 }
 
 /// Per-dispatch snapshot. Dynamic generations must follow the work even when stolen.
@@ -230,6 +236,8 @@ pub(crate) struct ComputeBindings {
     pub(crate) ewma: Arc<ConjunctEwmaTable>,
     pub(crate) dictionaries: DictionaryCache,
     pub(crate) row_idx_offset: u64,
+    pub(crate) reverse_rows: bool,
+    pub(crate) unnest_max_rows: Option<usize>,
     pub(crate) delivery_row_ends: Option<Arc<[u64]>>,
     pub(crate) session: VortexSession,
 }
@@ -294,7 +302,7 @@ impl ComputeSnapshot {
     }
 }
 
-pub(crate) enum MorselOperation {
+pub(super) enum MorselOperation {
     FilterStep {
         order: Vec<usize>,
         step: usize,
@@ -355,6 +363,7 @@ pub(crate) enum MorselOperation {
         key_dtype: DType,
     },
     Decode,
+    Reduce(Reduction),
     UnnestResolveOffsets {
         target: UnnestListTarget,
     },
@@ -380,15 +389,26 @@ pub(crate) enum MorselOperation {
     },
 }
 
-pub(crate) enum DecodedOutput {
+pub(super) enum DecodedOutput {
     Empty,
-    Project(ArrayRef),
+    Project(OutputBatch, Option<ArrayRef>),
     AcrossSegments(ArrayRef, Box<RowSet>),
-    AggregateRows(u64),
-    AggregateBatch(super::agg::AggregateBatch, super::frontier::SourcePosition),
+    Aggregate(AggregateResult),
 }
 
-pub(crate) enum ComputeOutcome {
+pub(super) enum ComputeOutcome {
+    Cache {
+        continuation: cache::KvLookupContinuation,
+        output: cache::CacheOutput,
+    },
+    Metadata(metadata::MetadataResult),
+    Summary {
+        subtree: PendingSubtree,
+        guard: DiscoveryGuard,
+        contribution: Contribution,
+    },
+    Merged(AccumulatorSet),
+    Format(crate::plan::FormatReply),
     AggregatePartial {
         batch: ArrayRef,
         next: Option<(ReadyCompute, usize)>,
@@ -453,7 +473,7 @@ pub(crate) enum ComputeOutcome {
         execution: MorselExecution,
         target: UnnestListTarget,
         next_offsets: UnnestOffsetsPlan,
-        output: Option<ArrayRef>,
+        output: Option<OutputBatch>,
     },
     Decoded {
         delivery_row_range: Range<u64>,

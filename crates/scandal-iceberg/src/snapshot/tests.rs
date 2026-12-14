@@ -166,7 +166,7 @@ fn snapshot_expansion_permit_covers_payload_until_retirement_or_cancel() -> Vort
             let mut pending = Vec::new();
             for turn in 0..16 {
                 for worker in &mut workers {
-                    if let ScanWorkerProgress::Batch(batch) = worker.step()? {
+                    if let ScanWorkerProgress::Batch(batch) = worker.step_inline()? {
                         rows += batch.len();
                     }
                 }
@@ -202,7 +202,7 @@ fn snapshot_expansion_permit_covers_payload_until_retirement_or_cancel() -> Vort
         }
         for _ in 0..16 {
             for worker in &mut workers {
-                if let ScanWorkerProgress::Batch(batch) = worker.step()? {
+                if let ScanWorkerProgress::Batch(batch) = worker.step_inline()? {
                     rows += batch.len();
                 }
             }

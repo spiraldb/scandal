@@ -1,0 +1,329 @@
+//! A subtree owns its discovery guard across resident evaluation, optional
+//! lookup and delete admission. Each operation runs at most once per binding.
+
+use super::resident::ColumnEvidence;
+use super::*;
+use crate::scan::planner::expansion::EvidenceUse;
+
+pub(in crate::scan::worker) struct SubtreeAcquisition {
+    subtree: PendingSubtree,
+    guard: DiscoveryGuard,
+    sources: Sources,
+    rows: u64,
+    generations: Option<SmallVec<[u64; 4]>>,
+    bindings: Vec<(usize, Option<u64>, EvidenceBinding)>,
+    progress: PruningEvidence,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The suspended operation is already boxed and owns this continuation"
+)]
+pub(in crate::scan::worker) enum BeforeIo {
+    Delete {
+        subtree: PendingSubtree,
+        guard: DiscoveryGuard,
+        rows: u64,
+        deletes: Arc<dyn DeleteSource>,
+    },
+    Lookup(SubtreeAcquisition),
+}
+
+impl BeforeIo {
+    fn scope(&mut self) -> (&mut PendingSubtree, u64) {
+        match self {
+            Self::Delete { subtree, rows, .. } => (subtree, *rows),
+            Self::Lookup(lookup) => (&mut lookup.subtree, lookup.rows),
+        }
+    }
+}
+
+impl ScanWorker {
+    pub(in crate::scan::worker) fn acquire_subtree_evidence(
+        &mut self,
+        mut subtree: PendingSubtree,
+        guard: DiscoveryGuard,
+        known: Option<(Sources, Arc<Plan>)>,
+        rows: u64,
+        generations: Option<SmallVec<[u64; 4]>>,
+        demand: EvidenceUse,
+    ) -> VortexResult<()> {
+        let n = self.planner.request.program().conjuncts.len();
+        let bindings = if demand == EvidenceUse::Evaluate {
+            self.refresh_all_dynamic_proofs();
+            (0..n)
+                .filter_map(|idx| {
+                    self.planner
+                        .evidence_binding(idx, EvidenceScope::Root, &subtree.satisfaction_by_slot)
+                        .map(|binding| (idx, self.bound_generation(idx), binding))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let plan = subtree.plan.clone();
+        let bind = move |(sources, data): (Sources, Arc<Plan>)| {
+            subtree.plan = data;
+            let progress = PruningEvidence::new(sources.bounds().map_or(0, ZoneBounds::len));
+            SubtreeAcquisition {
+                subtree,
+                guard,
+                sources,
+                rows,
+                generations,
+                bindings,
+                progress,
+            }
+        };
+        let session = self.registration.request.session().clone();
+        self.poll_resident(0, move |io| {
+            Box::pin(async move {
+                let mut acquisition = match known {
+                    Some(sources) => bind(sources),
+                    None => {
+                        io.compute(move |_| Ok(bind(Sources::gather(&plan, rows))))
+                            .await?
+                    }
+                };
+                if acquisition.bindings.is_empty()
+                    || acquisition.sources.cost() != Some(EvidenceCost::InMemory)
+                {
+                    return Ok(Resident::Zones(acquisition));
+                }
+                let share = n > 1
+                    || acquisition.bindings.first().is_some_and(|(_, _, binding)| {
+                        binding.falsify.is_some() && binding.satisfy.is_some()
+                    });
+                if let Some(mut batch) = acquisition.sources.batch(share) {
+                    let mut ctx = ExecutionCtx::new(session);
+                    for (idx, _, binding) in &mut acquisition.bindings {
+                        binding
+                            .consume_resident(
+                                *idx,
+                                &mut batch,
+                                &mut acquisition.progress,
+                                io,
+                                &mut ctx,
+                            )
+                            .await?;
+                        if acquisition.progress.exhausted() {
+                            break;
+                        }
+                    }
+                }
+                Ok(Resident::Zones(acquisition))
+            })
+        })
+    }
+
+    pub(super) fn check_before_lookup(
+        &mut self,
+        mut acquisition: SubtreeAcquisition,
+    ) -> VortexResult<()> {
+        if !acquisition.sources.available() {
+            // No partition survived validation and no lookup can use these
+            // bindings. Descend without preparing a sibling proof wave.
+            acquisition.bindings.clear();
+            return self.price_subtree(acquisition);
+        }
+        let indexed = acquisition.sources.has_indexes();
+        acquisition.bindings.retain(|(idx, _, binding)| {
+            !acquisition.progress.proven(*idx)
+                && (indexed || binding.falsify.is_some() || binding.satisfy.is_some())
+        });
+        if acquisition.bindings.is_empty() || acquisition.progress.exhausted() {
+            return self.price_subtree(acquisition);
+        }
+        self.prune_before_io(BeforeIo::Lookup(acquisition))
+    }
+
+    // A sibling field can settle part or all of a root predicate. Only now
+    // can we compare each offer with the exact inputs it could still avoid.
+    fn price_subtree(&mut self, acquisition: SubtreeAcquisition) -> VortexResult<()> {
+        let SubtreeAcquisition {
+            subtree,
+            guard,
+            sources,
+            rows,
+            generations,
+            bindings,
+            progress,
+        } = acquisition;
+        let mut pending = EvidenceQueue::default();
+        if !bindings.is_empty() && !progress.exhausted_in(sources.bounds()) {
+            let cost = sources.cost();
+            let live = subtree.rows(rows);
+            for (idx, generation, binding) in bindings {
+                if generation.is_some_and(|g| g != self.conjunct_dyn_gen(idx)) {
+                    continue;
+                }
+                let residuals = self.planner.residuals(&subtree.satisfaction_by_slot);
+                if residuals.covers(idx) {
+                    continue;
+                }
+                let demand =
+                    progress.preview(idx, sources.bounds(), residuals.outstanding(idx, &live));
+                if demand.is_empty() {
+                    continue;
+                }
+                let lookup = sources.lookup(&binding.predicate, |source| {
+                    if !binding.can_prepare {
+                        return None;
+                    }
+                    self.planner
+                        .get_or_prepare_index(source, idx)
+                        .map(|(cost, index)| (cost, IndexProbe::Prepared(index)))
+                });
+                if let Acquisition::Probe(plan) = binding.plan_acquisition(
+                    cost,
+                    lookup,
+                    self.binding_trace(idx, false, generation),
+                    |predicate, columns| {
+                        self.evidence_cost_inputs(
+                            &subtree.plan,
+                            &subtree.subtree_context,
+                            &demand,
+                            FilterInput::Root(predicate, columns),
+                        )
+                    },
+                ) {
+                    pending.push(idx, plan);
+                }
+            }
+        }
+        let evidence = SubtreeEvidence {
+            physical_rows: rows,
+            zones: sources.zones,
+            generations,
+        };
+        if pending.is_empty() {
+            return self.finish_subtree_evidence(subtree, guard, &evidence, progress);
+        }
+        let bytes = pending.bytes();
+        let task = self.evidence_task(
+            evidence.zones.clone(),
+            0..rows,
+            pending.into_ordered(),
+            progress,
+        );
+        self.poll_pending_evidence_slot(
+            PendingEvidence::Subtree {
+                subtree,
+                subtree_evidence: evidence,
+                discovery_guard: guard,
+                task,
+            },
+            bytes,
+        )?;
+        Ok(())
+    }
+
+    pub(in crate::scan::worker) fn check_before_delete(
+        &mut self,
+        subtree: PendingSubtree,
+        guard: DiscoveryGuard,
+        rows: u64,
+        deletes: Arc<dyn DeleteSource>,
+    ) -> VortexResult<()> {
+        self.prune_before_io(BeforeIo::Delete {
+            subtree,
+            guard,
+            rows,
+            deletes,
+        })
+    }
+
+    fn prune_before_io(&mut self, mut next: BeforeIo) -> VortexResult<()> {
+        let (subtree, _) = next.scope();
+        let mut plan = &subtree.plan;
+        while let Plan::Deleted { data, .. } = plan.as_ref() {
+            plan = data;
+        }
+        let n = self.planner.request.program().conjuncts.len();
+        if n == 0 || !matches!(plan.as_ref(), Plan::Struct { .. }) {
+            return self.finish_before_io(next, Vec::new());
+        }
+        self.refresh_all_dynamic_proofs();
+        let plan = Arc::clone(plan);
+        let mut jobs = Vec::new();
+        for idx in 0..n {
+            if let Some(binding) = self.planner.evidence_binding(
+                idx,
+                EvidenceScope::Root,
+                &subtree.satisfaction_by_slot,
+            ) {
+                FieldJob::collect(&mut jobs, idx, self.bound_generation(idx), binding);
+            }
+        }
+        if jobs.is_empty() {
+            return self.finish_before_io(next, Vec::new());
+        }
+        self.poll_resident(0, move |io| {
+            Box::pin(async move {
+                let answers = io
+                    .compute(move |ctx| FieldJob::evaluate(&plan, jobs, ctx))
+                    .await?;
+                Ok(Resident::BeforeIo(next, answers))
+            })
+        })
+    }
+
+    pub(super) fn finish_before_io(
+        &mut self,
+        mut next: BeforeIo,
+        answers: Vec<ColumnEvidence>,
+    ) -> VortexResult<()> {
+        let (subtree, rows) = next.scope();
+        let mut active = subtree.rows(rows).into_owned();
+        let satisfaction = &mut subtree.satisfaction_by_slot;
+        self.apply_resident_columns(answers, &mut active, satisfaction);
+        for idx in 0..satisfaction.len() {
+            Selection::new(&active, satisfaction).promote(idx);
+        }
+        subtree.restrict(active.clone(), rows);
+        match next {
+            BeforeIo::Delete {
+                subtree,
+                guard,
+                deletes,
+                ..
+            } => {
+                if active.is_empty() {
+                    self.registration.output.retire_if_placed(
+                        subtree.subtree_context.row_placement.delivery_row_range(),
+                    );
+                    return Ok(());
+                }
+                let task = self.spawn_delete_task(deletes, active);
+                self.poll_pending_node_slot(
+                    PendingNodeTask::Delete {
+                        subtree,
+                        discovery_guard: guard,
+                        task,
+                    },
+                    0,
+                )?;
+                Ok(())
+            }
+            BeforeIo::Lookup(mut acquisition) => {
+                acquisition.progress.restrict_acquisition(&active, rows);
+                self.price_subtree(acquisition)
+            }
+        }
+    }
+
+    pub(in crate::scan::worker) fn finish_subtree_evidence(
+        &mut self,
+        subtree: PendingSubtree,
+        guard: DiscoveryGuard,
+        evidence: &SubtreeEvidence,
+        progress: PruningEvidence,
+    ) -> VortexResult<()> {
+        if let Some((subtree, _guard)) =
+            self.apply_subtree_evidence(subtree, guard, evidence, Some(progress))?
+        {
+            self.registration.frontier.publish(subtree, None);
+        }
+        Ok(())
+    }
+}

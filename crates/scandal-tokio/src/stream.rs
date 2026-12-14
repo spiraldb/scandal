@@ -288,6 +288,7 @@ impl Stream for ScanArrayStream {
                 buffered: !this.pending_batches.is_empty(),
             };
             match exec.drive(worker, &mut this.exec_ctx) {
+                Ok(ScanWorkerProgress::Compute(_)) => unreachable!("drive executes inline"),
                 Ok(ScanWorkerProgress::Batch(array)) => {
                     let rows = array.len();
                     if rows == 0 {

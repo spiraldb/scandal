@@ -154,6 +154,10 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
 
         for _ in 0..1024_u64 {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(arr) => batches.push(arr),
                 ScanWorkerProgress::Yield => {}
                 ScanWorkerProgress::Blocked(_) => {
@@ -359,6 +363,10 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
                         })?;
                 }
                 match w.step()? {
+                    ScanWorkerProgress::Compute(work) => {
+                        w.complete(work.execute()?)?;
+                        progressed = true;
+                    }
                     ScanWorkerProgress::Batch(b) => {
                         let st = b.as_opt::<Struct>().expect("StructArray batch");
                         assert!(
@@ -511,6 +519,10 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
         let mut batches = Vec::new();
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(b) => batches.push(b),
                 ScanWorkerProgress::Yield => {}
                 ScanWorkerProgress::Blocked(_) => {
@@ -741,6 +753,10 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         let mut batches = Vec::new();
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(arr) => batches.push(arr),
                 ScanWorkerProgress::Yield => {}
                 ScanWorkerProgress::Blocked(_) => {
@@ -987,6 +1003,10 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         let mut total_rows = 0usize;
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(b) => total_rows += b.len(),
                 ScanWorkerProgress::Yield => {}
                 ScanWorkerProgress::Blocked(_) => {

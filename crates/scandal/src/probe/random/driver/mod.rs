@@ -2,6 +2,7 @@
 //! composite/scalar keys), backed by [`ProbeCache`] and tight `CoalesceConfig::point_probe()` I/O.
 
 mod chunks;
+mod compute;
 mod decode;
 mod key_match;
 mod prereqs;
@@ -13,37 +14,30 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use rustc_hash::FxHashMap;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
-use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_buffer::BitBufferMut;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::io::{IoLimits, IoScheduler, IoScope, IoSession};
 use crate::kernel::SortOrder;
 use crate::morsel::CanonicalSlots;
+use crate::operator::{ComputeResult, SerialCompute};
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, FieldId, FieldMaskOps, NodeTask, Plan, ReadBuffers, RowSet,
-    ZoneSelection, ZoneSource,
+    ColMask, DeleteSource, FieldId, FieldMaskOps, Plan, ReadBuffers, RowSet, ZoneSource,
 };
 use crate::probe::ProbeCache;
 use crate::probe::projection::{ProjectionBatch, ProjectionId};
-use crate::scan::worker::WORKER_SESSION;
-use crate::sync::{WaitQueue, Waiter};
+use crate::sync::WaitQueue;
 
 use self::chunks::FileEntry;
-use self::key_match::{expand_row_set_ordinals, prune_chunk_zones_for_keys, shift_row_set_left};
+use self::compute::RandomOutput;
+use self::prereqs::{Pending, Prerequisites};
 use super::batch::{
     CompositeKey, RandomProbeBatch, RandomProbeProgress, RandomProbeState, RandomProbeStats,
     RandomProbeWave, RowCoordinates,
 };
 
 type CachedColBoundsMap = FxHashMap<FieldId, Vec<(Option<Scalar>, Option<Scalar>)>>;
-type ZoneBoundsFuture = NodeTask<Vec<Option<Scalar>>>;
 
 #[derive(Clone, Debug)]
 pub(super) struct ChunkDesc {
@@ -97,6 +91,29 @@ impl KeySchema {
         Ok(types)
     }
 
+    fn validate(
+        &self,
+        files: &[FileEntry],
+        cached: &mut Option<Vec<key_match::KeyType>>,
+        keys: &[CompositeKey],
+    ) -> VortexResult<()> {
+        let types = match cached {
+            Some(types) => types,
+            None => cached.insert(self.check(files)?),
+        };
+        for key in keys {
+            if key.fields().len() != types.len() {
+                vortex_bail!("point key arity differs from key schema");
+            }
+            for (expected, field) in types.iter().zip(key.fields()) {
+                if !field.is_null() {
+                    expected.check(field.dtype())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Single-column unsorted key schema (`FieldId`).
     #[must_use]
     pub fn single(col: FieldId) -> Self {
@@ -134,7 +151,6 @@ pub(super) struct RandomPayloadProjection {
 
 #[derive(Debug)]
 pub(super) struct KeyChunkTask {
-    projection_id: ProjectionId,
     pub(super) file_idx: usize,
     pub(super) chunk_idx: usize,
     pub(super) candidates: Vec<(u32, CompositeKey)>,
@@ -178,29 +194,19 @@ enum ResolvedWave {
 #[derive(Debug)]
 enum RandomProbePhase {
     Idle,
+    Computing,
+    Preparing(Prerequisites),
+    InvalidWave(VortexError),
+    InvalidLayout(VortexError),
+    Batch(RandomProbeBatch),
     OpenFailed(VortexError),
-    ResolvingDeletes {
-        pending_wave: ResolvedWave,
-        file_idx: usize,
-        chunk_idx: usize,
-        del_idx: usize,
-        surviving: RowSet,
-        task: NodeTask<RowSet>,
-    },
-    ResolvingZoneBounds {
-        pending_wave: ResolvedWave,
-        file_idx: usize,
-        chunk_idx: usize,
-        zone_src_idx: usize,
-        col_pos: usize,
-        is_max: bool,
-        nzones: usize,
-        acc_mins: Vec<Option<Scalar>>,
-        task: ZoneBoundsFuture,
+    Resolving {
+        cursor: Prerequisites,
+        task: Pending,
     },
     FetchingKeyColumns {
         wave_len: usize,
-        tasks: Vec<KeyChunkTask>,
+        tasks: Vec<(ProjectionId, KeyChunkTask)>,
         wave: ProjectionBatch,
     },
     FetchingPayload {
@@ -225,8 +231,8 @@ pub struct RandomProbe {
     pub(super) io_scope: IoScope,
     pub(super) io_session: IoSession,
     cache: ProbeCache,
-    pub(super) canonical_slots: CanonicalSlots,
-    pub(super) exec_ctx: ExecutionCtx,
+    canonical_slots: Arc<CanonicalSlots>,
+    compute: SerialCompute<RandomOutput>,
     pub(super) stats: RandomProbeStats,
 }
 
@@ -266,18 +272,18 @@ impl RandomProbe {
         let mut global_cursor = 0_u64;
         let mut phase = match cache.check_scheduler(io_scope.scheduler()) {
             Ok(()) => RandomProbePhase::Idle,
-            Err(e) => RandomProbePhase::OpenFailed(e),
+            Err(e) => RandomProbePhase::InvalidLayout(e),
         };
         for plan in file_plans {
             let Some(row_count) = plan.row_domain().exact_rows() else {
-                phase = RandomProbePhase::OpenFailed(vortex_err!(
+                phase = RandomProbePhase::InvalidLayout(vortex_err!(
                     "point probes require exact physical row counts"
                 ));
                 break;
             };
             let Some(end) = global_cursor.checked_add(row_count) else {
                 phase =
-                    RandomProbePhase::OpenFailed(vortex_err!("probe file offsets overflow u64"));
+                    RandomProbePhase::InvalidLayout(vortex_err!("probe file offsets overflow u64"));
                 break;
             };
             files.push(FileEntry::new(plan, global_cursor, row_count));
@@ -298,8 +304,8 @@ impl RandomProbe {
             io_scope,
             io_session,
             cache,
-            canonical_slots: CanonicalSlots::new(),
-            exec_ctx: ExecutionCtx::new(WORKER_SESSION.clone()),
+            canonical_slots: Arc::default(),
+            compute: SerialCompute::default(),
             stats: RandomProbeStats::default(),
         }
     }
@@ -320,34 +326,45 @@ impl RandomProbe {
     pub fn with_key_schema(mut self, key_schema: KeySchema) -> Self {
         match self.phase {
             RandomProbePhase::Idle
+            | RandomProbePhase::Batch(_)
             | RandomProbePhase::FetchingPayload { .. }
-            | RandomProbePhase::ResolvingDeletes {
-                pending_wave: ResolvedWave::Rows { .. },
+            | RandomProbePhase::Resolving {
+                cursor:
+                    Prerequisites {
+                        wave: ResolvedWave::Rows { .. },
+                        ..
+                    },
                 ..
             } => {
                 self.key_types = None;
                 self.key_schema = Some(key_schema);
             }
-            RandomProbePhase::OpenFailed(_) => {}
+            RandomProbePhase::OpenFailed(_) | RandomProbePhase::InvalidLayout(_) => {}
             _ => {
-                self.phase = RandomProbePhase::OpenFailed(vortex_err!(
+                self.fail(vortex_err!(
                     "cannot change point key schema while a wave is blocked"
                 ));
-                self.io_scope.clear();
             }
         }
         self
     }
 
-    /// Overrides the [`VortexSession`] used to construct `ExecutionCtx` for SIMD array kernels.
+    /// Overrides the default session used by [`crate::operator::ComputeWork::execute`].
+    /// A host using `execute_with` provides its own execution context.
     #[must_use]
     pub fn with_session(mut self, session: VortexSession) -> Self {
-        self.exec_ctx = ExecutionCtx::new(session);
+        self.compute.set_session(session);
         self
     }
 
     /// Enqueues an unsorted [`RandomProbeWave`] for micro-batched execution.
     pub fn push_input(&mut self, wave: RandomProbeWave) -> VortexResult<()> {
+        if let RandomProbePhase::OpenFailed(error) = &self.phase {
+            return Err(error.clone());
+        }
+        self.compute
+            .check_live()
+            .inspect_err(|e| self.fail(e.clone()))?;
         if self.finished_input {
             vortex_bail!("cannot submit a wave after RandomProbe::finish_input()");
         }
@@ -402,7 +419,32 @@ impl RandomProbe {
         self.advance().inspect_err(|_| self.io_scope.clear())
     }
 
+    /// Accept the result once. The next step publishes any completed batch.
+    pub fn complete(&mut self, result: ComputeResult) -> VortexResult<()> {
+        let _callbacks = crate::sync::CallbackPanicGuard::enter();
+        let output = self.compute.accept(result)?;
+        self.resume(output)
+            .inspect_err(|error| self.fail(error.clone()))
+    }
+
+    fn fail(&mut self, error: VortexError) {
+        self.phase = RandomProbePhase::OpenFailed(error);
+        self.queued_waves.clear();
+        self.io_scope.clear();
+        self.compute.wake_on_abort();
+    }
+
     fn advance(&mut self) -> VortexResult<RandomProbeProgress> {
+        if let RandomProbePhase::OpenFailed(error) = &self.phase {
+            return Err(error.clone());
+        }
+        if let Some(waiter) = self
+            .compute
+            .blocked()
+            .inspect_err(|e| self.fail(e.clone()))?
+        {
+            return Ok(RandomProbeProgress::Blocked(waiter));
+        }
         loop {
             match mem::replace(&mut self.phase, RandomProbePhase::Idle) {
                 RandomProbePhase::OpenFailed(err) => {
@@ -417,185 +459,59 @@ impl RandomProbe {
                         return Ok(RandomProbeProgress::NeedInput);
                     };
                     if wave.is_empty() {
-                        let empty_arr = self.build_empty_output()?;
-                        self.stats.waves_completed += 1;
-                        return Ok(RandomProbeProgress::Batch(RandomProbeBatch {
-                            batch: empty_arr,
-                            request_indices: Vec::new(),
-                            found: Mask::new_false(0),
-                            wave_len: 0,
-                        }));
+                        self.phase = self.payload(0, Vec::new(), ReadBuffers::empty())?;
+                        continue;
                     }
-                    if let RandomProbeWave::Keys(keys) = &wave {
-                        let Some(schema) = &self.key_schema else {
-                            vortex_bail!("missing KeySchema for point keys");
-                        };
-                        let types = match &self.key_types {
-                            Some(types) => types,
-                            None => self.key_types.insert(schema.check(&self.files)?),
-                        };
-                        for key in keys {
-                            if key.fields().len() != types.len() {
-                                vortex_bail!("point key arity differs from key schema");
-                            }
-                            for (expected, field) in types.iter().zip(key.fields()) {
-                                if !field.is_null() {
-                                    expected.check(field.dtype())?;
+                    let mut files = mem::take(&mut self.files);
+                    let total_rows = self.total_rows;
+                    let schema = self.key_schema.clone();
+                    let mut types = self.key_types.take();
+                    self.phase = RandomProbePhase::Computing;
+                    return Ok(RandomProbeProgress::Compute(self.compute.issue(
+                        move |_| {
+                            let columns = if let RandomProbeWave::Keys(keys) = &wave {
+                                let Some(schema) = schema else {
+                                    return Ok(RandomOutput::InvalidWave(
+                                        files,
+                                        vortex_err!("missing KeySchema for point keys"),
+                                    ));
+                                };
+                                if let Err(error) = schema.validate(&files, &mut types, keys) {
+                                    return Ok(RandomOutput::InvalidWave(files, error));
                                 }
-                            }
-                        }
-                    }
-                    let wave = self.resolve_wave_chunks(wave).inspect_err(|err| {
-                        self.phase = RandomProbePhase::OpenFailed(err.clone());
-                    })?;
-                    self.phase = self.prepare_wave_prereqs(wave)?;
-                }
-
-                RandomProbePhase::ResolvingDeletes {
-                    pending_wave,
-                    file_idx,
-                    chunk_idx,
-                    del_idx,
-                    surviving,
-                    mut task,
-                } => {
-                    let waiter = self.prereq_wake.waiter();
-                    let waker = Waker::from(self.prereq_wake.clone());
-                    match task.poll(&mut Context::from_waker(&waker)) {
-                        Poll::Ready(Ok(del_rows_in_src)) => {
-                            let chunk_rows = self.files[file_idx].chunks[chunk_idx]
-                                .local_range
-                                .end
-                                .saturating_sub(
-                                    self.files[file_idx].chunks[chunk_idx].local_range.start,
-                                );
-                            let cur_delta =
-                                self.files[file_idx].chunks[chunk_idx].deletes[del_idx].1;
-                            let window_in_src =
-                                RowSet::from_range(cur_delta..cur_delta.saturating_add(chunk_rows));
-                            let local_del = shift_row_set_left(
-                                &del_rows_in_src.intersect(&window_in_src),
-                                cur_delta,
-                            );
-                            let next_surv = surviving.difference(&local_del);
-                            if let Some(cont_phase) = self.advance_delete_chain(
-                                || pending_wave.clone(),
-                                file_idx,
-                                chunk_idx,
-                                del_idx + 1,
-                                next_surv,
-                            ) {
-                                self.phase = cont_phase;
-                                continue;
-                            }
-                            self.phase = self.prepare_wave_prereqs(pending_wave)?;
-                        }
-                        Poll::Ready(Err(e)) => return Err(e),
-                        Poll::Pending => {
-                            self.phase = RandomProbePhase::ResolvingDeletes {
-                                pending_wave,
-                                file_idx,
-                                chunk_idx,
-                                del_idx,
-                                surviving,
-                                task,
-                            };
-                            return Ok(RandomProbeProgress::Blocked(waiter));
-                        }
-                    }
-                }
-
-                RandomProbePhase::ResolvingZoneBounds {
-                    pending_wave,
-                    file_idx,
-                    chunk_idx,
-                    zone_src_idx,
-                    col_pos,
-                    is_max,
-                    nzones,
-                    mut acc_mins,
-                    mut task,
-                } => {
-                    let waiter = self.prereq_wake.waiter();
-                    let waker = Waker::from(self.prereq_wake.clone());
-                    match task.poll(&mut Context::from_waker(&waker)) {
-                        Poll::Ready(Ok(summaries)) => {
-                            // A short column might omit any zone. Using its prefix
-                            // could assign a later bound to the wrong physical rows.
-                            let vals = if summaries.len() == nzones {
-                                summaries
-                                    .into_iter()
-                                    .map(|s| s.filter(|v| !v.is_null()))
-                                    .collect()
+                                schema.key_cols
                             } else {
-                                vec![None; nzones]
+                                Vec::new()
                             };
-                            let col_id = self
-                                .key_schema
-                                .as_ref()
-                                .and_then(|ks| ks.key_cols.get(col_pos))
-                                .copied()
-                                .unwrap_or(FieldId(0));
-
-                            if !is_max {
-                                acc_mins = vals;
-                                let z_src = Arc::clone(
-                                    &self.files[file_idx].chunks[chunk_idx].zones[zone_src_idx].0,
-                                );
-                                let chunk_dt = self.files[file_idx].chunks[chunk_idx].plan.dtype();
-                                let Ok(req) = AggRequest::top_field(
-                                    chunk_dt,
-                                    col_id,
-                                    Max.bind(NumericalAggregateOpts::default()),
-                                ) else {
-                                    self.files[file_idx].chunks[chunk_idx]
-                                        .cached_col_bounds
-                                        .insert(col_id, vec![(None, None); nzones]);
-                                    self.phase = self.prepare_wave_prereqs(pending_wave)?;
-                                    continue;
-                                };
-                                let mask = ZoneSelection::all(nzones);
-                                let next_task = NodeTask::new_in_scope(
-                                    z_src,
-                                    (req, mask),
-                                    Arc::new(self.io_scope.child()),
-                                    |z, (rq, mk), node_io| z.eval_aggregate(rq, mk, node_io),
-                                );
-                                self.phase = RandomProbePhase::ResolvingZoneBounds {
-                                    pending_wave,
-                                    file_idx,
-                                    chunk_idx,
-                                    zone_src_idx,
-                                    col_pos,
-                                    is_max: true,
-                                    nzones,
-                                    acc_mins,
-                                    task: next_task,
-                                };
-                                continue;
-                            }
-
-                            let pairs: Vec<(Option<Scalar>, Option<Scalar>)> =
-                                acc_mins.into_iter().zip(vals).collect();
-                            self.files[file_idx].chunks[chunk_idx]
-                                .cached_col_bounds
-                                .insert(col_id, pairs);
-
-                            self.phase = self.prepare_wave_prereqs(pending_wave)?;
-                        }
-                        Poll::Ready(Err(e)) => return Err(e),
+                            let cursor =
+                                FileEntry::resolve_wave_chunks(&mut files, total_rows, wave)
+                                    .map(|wave| Prerequisites::new(wave, columns));
+                            Ok(RandomOutput::Resolved(files, types, cursor))
+                        },
+                    )));
+                }
+                RandomProbePhase::InvalidWave(error) => return Err(error),
+                RandomProbePhase::InvalidLayout(error) => {
+                    self.fail(error.clone());
+                    return Err(error);
+                }
+                RandomProbePhase::Preparing(cursor) => return Ok(self.prepare(cursor, None)),
+                RandomProbePhase::Computing => vortex_bail!("missing point probe computation"),
+                RandomProbePhase::Batch(batch) => return Ok(RandomProbeProgress::Batch(batch)),
+                RandomProbePhase::Resolving { cursor, mut task } => {
+                    let waiter = self.prereq_wake.waiter();
+                    let waker = Waker::from(self.prereq_wake.clone());
+                    match task.poll(&mut Context::from_waker(&waker)) {
+                        Poll::Ready(answer) => return Ok(self.prepare(cursor, Some(answer?))),
                         Poll::Pending => {
-                            self.phase = RandomProbePhase::ResolvingZoneBounds {
-                                pending_wave,
-                                file_idx,
-                                chunk_idx,
-                                zone_src_idx,
-                                col_pos,
-                                is_max,
-                                nzones,
-                                acc_mins,
-                                task,
-                            };
+                            let job = task.take_compute();
+                            self.phase = RandomProbePhase::Resolving { cursor, task };
+                            if let Some(job) = job {
+                                return Ok(RandomProbeProgress::Compute(
+                                    self.compute
+                                        .issue(move |ctx| Ok(RandomOutput::Format(job.run(ctx)))),
+                                ));
+                            }
                             return Ok(RandomProbeProgress::Blocked(waiter));
                         }
                     }
@@ -606,49 +522,61 @@ impl RandomProbe {
                     tasks,
                     mut wave,
                 } => {
-                    if let Some(waiter) = self.poll_wave(&mut wave)? {
+                    if let Some(progress) = self.poll_wave(&mut wave)? {
                         self.phase = RandomProbePhase::FetchingKeyColumns {
                             wave_len,
                             tasks,
                             wave,
                         };
-                        return Ok(RandomProbeProgress::Blocked(waiter));
+                        return Ok(progress);
                     }
-                    let matches = self.evaluate_key_tasks(&tasks, &mut wave)?;
-                    self.phase = self.payload(wave_len, matches, wave.into_buffers())?;
+                    let ks = self
+                        .key_schema
+                        .clone()
+                        .ok_or_else(|| vortex_err!("missing KeySchema"))?;
+                    let slots = Arc::clone(&self.canonical_slots);
+                    let mut wave = wave.into_ready();
+                    self.phase = RandomProbePhase::Computing;
+                    return Ok(RandomProbeProgress::Compute(self.compute.issue(
+                        move |ctx| {
+                            let matches = ks.evaluate_key_tasks(&tasks, &mut wave, &slots, ctx)?;
+                            Ok(RandomOutput::Matches(
+                                wave_len,
+                                matches,
+                                wave.into_buffers(),
+                            ))
+                        },
+                    )));
                 }
                 RandomProbePhase::FetchingPayload {
                     wave_len,
                     chunks,
                     mut wave,
                 } => {
-                    if let Some(waiter) = self.poll_wave(&mut wave)? {
+                    if let Some(progress) = self.poll_wave(&mut wave)? {
                         self.phase = RandomProbePhase::FetchingPayload {
                             wave_len,
                             chunks,
                             wave,
                         };
-                        return Ok(RandomProbeProgress::Blocked(waiter));
+                        return Ok(progress);
                     }
-                    let out = self.decode_and_scatter(wave_len, &chunks, &mut wave)?;
-                    return Ok(RandomProbeProgress::Batch(out));
+                    let root = self.files.first().map(|file| Arc::clone(&file.root));
+                    let cols = self.proj_cols.clone();
+                    let slots = Arc::clone(&self.canonical_slots);
+                    let mut wave = wave.into_ready();
+                    self.phase = RandomProbePhase::Computing;
+                    return Ok(RandomProbeProgress::Compute(self.compute.issue(
+                        move |ctx| {
+                            RandomProbeBatch::decode_and_scatter(
+                                root, &cols, &slots, ctx, wave_len, &chunks, &mut wave,
+                            )
+                            .map(RandomOutput::Batch)
+                        },
+                    )));
                 }
             }
         }
-    }
-
-    fn poll_wave(&mut self, wave: &mut ProjectionBatch) -> VortexResult<Option<Waiter>> {
-        let mut submitted = 0;
-        let result = wave.poll(
-            &self.cache,
-            &self.io_scope,
-            &mut self.io_session,
-            &mut submitted,
-            &self.canonical_slots,
-            &mut self.exec_ctx,
-        );
-        self.stats.io_targets_fetched += submitted as u64;
-        result
     }
 
     fn payload(
@@ -674,225 +602,6 @@ impl RandomProbe {
             wave_len,
             chunks,
             wave,
-        })
-    }
-
-    fn start_row_id_wave(
-        &mut self,
-        wave_len: usize,
-        requests: &[ChunkRequest],
-    ) -> VortexResult<RandomProbePhase> {
-        let mut tasks = Vec::new();
-        for group in requests.chunk_by(ChunkRequest::same_chunk) {
-            let fi = group[0].file_idx;
-            let ci = group[0].chunk_idx;
-            let deleted = &self.files[fi].chunks[ci].resolved_deleted;
-            let mut unique_rows = Vec::with_capacity(group.len());
-            let mut mappings = Vec::with_capacity(group.len());
-            for request in group {
-                let row = request.local_row;
-                if deleted.as_ref().is_some_and(|rows| rows.contains(row)) {
-                    continue;
-                }
-                if unique_rows.last().copied() != Some(row) {
-                    unique_rows.push(row);
-                }
-                mappings.push((row, request.request_idx));
-            }
-            if mappings.is_empty() {
-                continue;
-            }
-            self.stats.zones_touched += 1;
-            tasks.push(MatchedKeyChunk {
-                file_idx: fi,
-                chunk_idx: ci,
-                unique_local_rows: RowSet::from_sorted_unique_indices(unique_rows),
-                req_mappings: mappings,
-            });
-        }
-        self.payload(wave_len, tasks, ReadBuffers::empty())
-    }
-
-    fn start_key_wave(&mut self, keys: &[CompositeKey]) -> VortexResult<RandomProbePhase> {
-        let wave_len = keys.len();
-        let Some(ks) = self.key_schema.clone() else {
-            vortex_bail!("missing KeySchema");
-        };
-        let key_col_mask = ColMask::from_indices(ks.key_cols.clone());
-
-        let mut tasks: Vec<KeyChunkTask> = Vec::new();
-        let mut wave = ProjectionBatch::default();
-
-        for fi in 0..self.files.len() {
-            for ci in self.files[fi].physical_order() {
-                let chunk = &self.files[fi].chunks[ci];
-                let chunk_rows = chunk
-                    .local_range
-                    .end
-                    .saturating_sub(chunk.local_range.start);
-                if chunk_rows == 0 {
-                    continue;
-                }
-
-                let (cands, cand_rows, pruned_z, touched_z) =
-                    prune_chunk_zones_for_keys(chunk, chunk_rows, &ks.key_cols, keys);
-                self.stats.zones_pruned += pruned_z;
-                self.stats.zones_touched += touched_z;
-
-                if cands.is_empty() || cand_rows.is_empty() {
-                    continue;
-                }
-
-                let cand_rows = match &chunk.candidates {
-                    Some(rows) => cand_rows.intersect(rows),
-                    None => cand_rows,
-                };
-                let live_cand_rows = match &chunk.resolved_deleted {
-                    Some(del) => cand_rows.difference(del),
-                    None => cand_rows,
-                };
-                if live_cand_rows.is_empty() {
-                    continue;
-                }
-
-                let projection_id =
-                    wave.bind(&chunk.plan, &live_cand_rows, &key_col_mask, &self.io_scope)?;
-                tasks.push(KeyChunkTask {
-                    projection_id,
-                    file_idx: fi,
-                    chunk_idx: ci,
-                    candidates: cands,
-                    candidate_rows: live_cand_rows,
-                });
-            }
-        }
-
-        Ok(RandomProbePhase::FetchingKeyColumns {
-            wave_len,
-            tasks,
-            wave,
-        })
-    }
-
-    fn decode_and_scatter(
-        &mut self,
-        wave_len: usize,
-        chunk_specs: &[RandomPayloadProjection],
-        wave: &mut ProjectionBatch,
-    ) -> VortexResult<RandomProbeBatch> {
-        let mut chunk_arrays: Vec<ArrayRef> = Vec::with_capacity(chunk_specs.len());
-        let mut scatter_pairs: Vec<(u32, u64)> = Vec::with_capacity(wave_len);
-        let mut found_flags = vec![false; wave_len];
-        let mut concat_offset = 0_u64;
-
-        for spec in chunk_specs {
-            if spec.rows.is_empty() {
-                continue;
-            }
-            let decoded = wave.decode(
-                spec.projection_id,
-                &self.canonical_slots,
-                &mut self.exec_ctx,
-            )?;
-            let decoded_len = u64::try_from(decoded.len()).unwrap_or(0);
-
-            let mappings_sorted = spec.mappings.windows(2).all(|w| w[0].0 <= w[1].0);
-            if mappings_sorted {
-                let mut cur_local: Option<u64> = None;
-                let mut cur_pos: u64 = 0;
-                for &(local_r, req_idx) in &spec.mappings {
-                    match cur_local {
-                        None => {
-                            cur_local = Some(local_r);
-                            cur_pos = 0;
-                        }
-                        Some(prev) if prev != local_r => {
-                            cur_local = Some(local_r);
-                            cur_pos += 1;
-                        }
-                        Some(_) => {}
-                    }
-                    let global_pos = concat_offset + cur_pos;
-                    scatter_pairs.push((req_idx, global_pos));
-                    if let Some(slot) = found_flags.get_mut(req_idx as usize) {
-                        *slot = true;
-                    }
-                }
-            } else {
-                let unique_ordinals = expand_row_set_ordinals(&spec.rows);
-                for &(local_r, req_idx) in &spec.mappings {
-                    if let Ok(pos) = unique_ordinals.binary_search(&local_r) {
-                        let global_pos = concat_offset + (pos as u64);
-                        scatter_pairs.push((req_idx, global_pos));
-                        if let Some(slot) = found_flags.get_mut(req_idx as usize) {
-                            *slot = true;
-                        }
-                    }
-                }
-            }
-
-            concat_offset = concat_offset.saturating_add(decoded_len);
-            chunk_arrays.push(decoded);
-        }
-
-        let found_count = found_flags.iter().filter(|&&b| b).count() as u64;
-        self.stats.waves_completed += 1;
-        self.stats.requests_probed += wave_len as u64;
-        self.stats.requests_found += found_count;
-        self.stats.requests_missing += (wave_len as u64).saturating_sub(found_count);
-
-        let mut found_bits = BitBufferMut::with_capacity(wave_len);
-        for b in found_flags {
-            found_bits.append(b);
-        }
-        let found_mask = Mask::from_buffer(found_bits.freeze());
-
-        if scatter_pairs.is_empty() || chunk_arrays.is_empty() {
-            let empty_arr = self.build_empty_output()?;
-            return Ok(RandomProbeBatch {
-                batch: empty_arr,
-                request_indices: Vec::new(),
-                found: found_mask,
-                wave_len,
-            });
-        }
-
-        scatter_pairs.sort_unstable();
-
-        let concatenated = if chunk_arrays.len() == 1 {
-            chunk_arrays.remove(0)
-        } else {
-            let dt = chunk_arrays[0].dtype().clone();
-            ChunkedArray::try_new(chunk_arrays, dt)?.into_array()
-        };
-
-        let request_indices: Vec<u32> = scatter_pairs.iter().map(|&(r, _)| r).collect();
-        let take_indices: Vec<u64> = scatter_pairs.iter().map(|&(_, g)| g).collect();
-
-        let is_identity = take_indices.len() == concatenated.len()
-            && take_indices
-                .iter()
-                .enumerate()
-                .all(|(i, &v)| v == (i as u64));
-
-        let final_batch = if is_identity {
-            concatenated
-                .execute::<Canonical>(&mut self.exec_ctx)?
-                .into_array()
-        } else {
-            let idx_arr = PrimitiveArray::from_iter(take_indices).into_array();
-            concatenated
-                .take(idx_arr)?
-                .execute::<Canonical>(&mut self.exec_ctx)?
-                .into_array()
-        };
-
-        self.stats.rows_emitted += final_batch.len() as u64;
-        Ok(RandomProbeBatch {
-            batch: final_batch,
-            request_indices,
-            found: found_mask,
-            wave_len,
         })
     }
 }

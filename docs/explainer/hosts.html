@@ -21,17 +21,17 @@
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="pull">The poll interface</h2>
+    <h2 id="pull">Driving an operator</h2>
     <p>Each <a class="term" data-term="run" href="glossary.html#g-run">run</a> has a shared <code>Scan</code>. The host drives each <a class="term" data-term="worker" href="glossary.html#g-worker">ScanWorker</a> through <code>scandal::operator::scan</code>. Its choice of call determines who executes the <a class="term" data-term="compute-work" href="glossary.html#g-compute-work">CPU work</a>.</p>
-    <pre><code>step() or drive(ctx, executor) → ScanWorkerProgress
-    Batch(ArrayRef) | Yield | Blocked(Waiter) | Done
+    <pre><code>worker.step() → ScanWorkerProgress
+    Batch(ArrayRef) | Compute(ComputeWork) | Yield | Blocked(Waiter) | Done
+worker.complete(result) → ()
 
-poll() → WorkerStep
-    Batch(ArrayRef) | Compute(IssuedCompute) | Blocked(Waiter) | Done
-complete(result) → optional batch</code></pre>
+worker.drive(ctx, executor) → ScanWorkerProgress
+    Batch(ArrayRef) | Yield | Blocked(Waiter) | Done</code></pre>
     <p>Choose <code>ScanOrder</code> at binding. <code>RowOrdered</code> and <code>Reverse</code> require exact physical boundaries. <code>Unordered</code> and <code>WorkerOrdered</code> allow incremental discovery unless another requirement needs exact positions. Ranking can prioritize a subtree without proving output order.</p>
-    <p>Every call can also return an error. The host drains reads from <code>scan.scheduler()</code>. On <code>Compute</code>, kick I/O first, execute the job and return its result to the issuing worker through <code>complete</code>. Consume any batch it returns. The inline <code>drive</code> method supports the same overlap through executor hooks.</p>
-    <p>After <code>Yield</code>, schedule another turn without waiting for a wake. After <a class="term" data-term="blocked" href="glossary.html#g-blocked"><code>Blocked</code></a>, service queued I/O and register for the dependency. Retry if its epoch already advanced. The low-level poll path can also return an already-ready waiter at a cooperative boundary.</p>
+    <p>Every call can also return an error. The host drains reads from <code>scan.scheduler()</code>. On <code>Compute</code>, kick I/O first, execute the job and return its result to the issuing worker through <code>complete</code>. Call <code>step()</code> again for the batch. Both probes and merge use the same compute handoff. The inline <code>drive</code> method supports the same overlap through executor hooks.</p>
+    <p>After <code>Yield</code>, schedule another turn without waiting for a wake. After <a class="term" data-term="blocked" href="glossary.html#g-blocked"><code>Blocked</code></a>, service queued I/O and register for the dependency. Retry if its epoch already advanced. Keep servicing CPU completions while waiting for I/O.</p>
     <p><code>Done</code> ends this worker. Peers can still have work. A host that publishes a partition before attaching its worker can hold a <code>ScanLease</code> across the gap. Call <code>pause()</code> before suspending a runnable worker. A scalar aggregate host takes its accumulators once after completion. Streaming partials arrive in batches.</p>
     <p>The host supplies buffers, scratch space and timestamps. We can update a cost estimate from the interval between submission and completion without ever reading a clock in the core. This also makes it possible to replay the same sequence of events with exactly the same timings.</p>
   </section>

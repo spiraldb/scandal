@@ -226,6 +226,10 @@ fn measure_full_scan_io(
     let mut total_rows = 0usize;
     loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => total_rows += arr.len(),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {
@@ -252,6 +256,10 @@ fn run_sorted_probe_batches<K: ProbeKey>(
 
     loop {
         match sorted_probe.step()? {
+            SortedProbeProgress::Compute(work) => {
+                sorted_probe.complete(work.execute()?)?;
+                continue;
+            }
             SortedProbeProgress::Batch(arr) => out_batches.push(arr),
             SortedProbeProgress::Yield => {}
             SortedProbeProgress::Blocked(_) => {
@@ -863,6 +871,10 @@ fn sorted_probe_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
     let mut exec_ctx = session.create_execution_ctx();
     loop {
         match sorted_probe.step()? {
+            SortedProbeProgress::Compute(work) => {
+                sorted_probe.complete(work.execute()?)?;
+                continue;
+            }
             SortedProbeProgress::Batch(arr) => {
                 let canon = arr.execute::<Canonical>(&mut exec_ctx)?.into_array();
                 let st = canon.execute::<StructArray>(&mut exec_ctx)?;

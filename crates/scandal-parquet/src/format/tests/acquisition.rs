@@ -118,6 +118,10 @@ impl Trace {
         let mut reads = Vec::new();
         for _ in 0..1024 {
             let mut repoll = match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(batch) => {
                     let fields = batch.execute::<StructArray>(&mut ctx)?;
                     let values = fields
@@ -159,6 +163,10 @@ impl Trace {
                             break;
                         }
                         repoll = match worker.step()? {
+                            ScanWorkerProgress::Compute(work) => {
+                                worker.complete(work.execute()?)?;
+                                continue;
+                            }
                             ScanWorkerProgress::Blocked(waiter) => waiter.has_advanced(),
                             ScanWorkerProgress::Yield => true,
                             _ => vortex_bail!("unexpected output before completing the first read"),

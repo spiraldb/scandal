@@ -26,15 +26,15 @@ fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResul
             .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .start();
         let mut owner = scan.worker();
-        let WorkerStep::Compute(head) = owner.poll()? else {
+        let ScanWorkerProgress::Compute(head) = owner.step()? else {
             panic!("expected first filter")
         };
         let mut peer = scan.worker();
-        let WorkerStep::Blocked(waiter) = peer.poll()? else {
+        let ScanWorkerProgress::Blocked(waiter) = peer.step()? else {
             panic!("file must wait for the pioneer")
         };
         assert!(!waiter.has_advanced());
-        assert!(owner.complete(head.execute()?)?.is_none());
+        owner.complete(head.execute()?)?;
         drop(owner);
         assert!(
             waiter.has_advanced(),
@@ -53,20 +53,27 @@ fn parked_peers_do_not_outlive_their_wait() -> VortexResult<()> {
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(root.dtype()));
     let scan = Scan::builder(root, request, ScanOrder::RowOrdered)?.start();
     let mut worker = scan.worker();
-    let WorkerStep::Compute(held) = worker.poll()? else {
+    let ScanWorkerProgress::Compute(held) = worker.step()? else {
         panic!("expected first leaf")
     };
     for _ in 0..32 {
         let mut peer = scan.worker();
         let bridge = Arc::downgrade(&peer.wake_queue);
-        let WorkerStep::Blocked(waiter) = peer.poll()? else {
+        let ScanWorkerProgress::Blocked(waiter) = peer.step()? else {
             panic!("missing head")
         };
         assert!(!waiter.has_advanced());
         drop(peer);
         assert!(bridge.upgrade().is_none());
     }
-    assert_eq!(worker.complete(held.execute()?)?.unwrap().len(), 1);
+    assert_eq!(
+        {
+            worker.complete(held.execute()?)?;
+            worker.expect_batch()?
+        }
+        .len(),
+        1
+    );
     Ok(())
 }
 
@@ -111,10 +118,10 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
         .start(),
     );
     let mut owner = scan.worker();
-    assert!(matches!(owner.poll()?, WorkerStep::Blocked(_)));
+    assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
     assert!(!owner.registration.deque.is_empty());
     let mut peer = scan.worker();
-    let WorkerStep::Blocked(wait) = peer.poll()? else {
+    let ScanWorkerProgress::Blocked(wait) = peer.step()? else {
         panic!("peer must park")
     };
     let observer = Arc::new(ObserveTransfer {
@@ -126,7 +133,7 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
         .expect("park");
     drop(owner);
     assert!(observer.wakes.load(Ordering::Relaxed) > 0);
-    assert!(matches!(peer.poll()?, WorkerStep::Blocked(_)));
+    assert!(matches!(peer.step()?, ScanWorkerProgress::Blocked(_)));
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(8, &mut reads), 1);
     scheduler.complete(
@@ -139,6 +146,10 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
     let mut rows = 0;
     for _ in 0..32 {
         match peer.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                peer.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => rows += arr.len(),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Done => break,
@@ -201,11 +212,8 @@ fn self_waking_file_yields_to_its_io_driver() -> VortexResult<()> {
     let scan =
         Scan::builder_with_scheduler(plan, request, io.clone(), ScanOrder::Unordered)?.start();
     let mut worker = scan.worker();
-    let crate::scan::WorkerStep::Blocked(waiter) = worker.poll()? else {
-        panic!("cooperative poll should return a ready waiter")
-    };
-    assert!(waiter.has_advanced());
     assert!(matches!(worker.step()?, ScanWorkerProgress::Yield));
+    assert!(matches!(worker.step_inline()?, ScanWorkerProgress::Yield));
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     assert!(matches!(
         worker.drive(&mut ctx, &mut crate::scan::InlineExecutor)?,
@@ -220,8 +228,11 @@ fn self_waking_file_yields_to_its_io_driver() -> VortexResult<()> {
             None,
         )),
     );
-    assert!(matches!(worker.step()?, ScanWorkerProgress::Batch(_)));
-    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
+    assert!(matches!(
+        worker.step_inline()?,
+        ScanWorkerProgress::Batch(_)
+    ));
+    assert!(matches!(worker.step_inline()?, ScanWorkerProgress::Done));
     Ok(())
 }
 

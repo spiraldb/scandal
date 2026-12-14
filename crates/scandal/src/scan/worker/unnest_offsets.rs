@@ -31,12 +31,12 @@ impl ScanWorker {
 
     /// Publishing a parent interval is separate from consuming a physical
     /// page. A single parent may span several pages in either direction.
-    pub(super) fn complete_unnest_page(
+    pub(super) fn complete_unnest_page<const INLINE: bool>(
         &mut self,
         mut execution: MorselExecution,
         target: super::unnest::UnnestListTarget,
         next_offsets: super::unnest::UnnestOffsetsPlan,
-        page: Option<ArrayRef>,
+        page: Option<OutputBatch>,
     ) -> VortexResult<Option<ArrayRef>> {
         if !self.registration.needs_input() {
             return Ok(None);
@@ -49,17 +49,25 @@ impl ScanWorker {
         // position until the last page, including after dynamic revalidation.
         let ready = if let Some(arr) = page {
             if let Some(buffer) = self.registration.output.order_buffer() {
-                self.publish_ordered(buffer, execution.morsel.delivery_row_range(), arr, false)?;
-                self.try_pop_ordered_batch()?
+                self.publish_ordered(buffer, execution.morsel.delivery_row_range(), arr, false);
+                if INLINE {
+                    self.try_pop_ordered_batch()?
+                } else {
+                    None
+                }
             } else {
-                self.stage_unordered(arr)?;
-                self.pop_ready_batch()?
+                self.push_ready_batch(arr);
+                if INLINE {
+                    self.pop_ready_batch()?
+                } else {
+                    None
+                }
             }
         } else {
             None
         };
         if self.registration.needs_input() {
-            // The previous claim is irrevocable even if input closes during setup.
+            // Only inline execution can have claimed a batch before setup.
             let next = self.after_unnest_offsets_resolved(
                 execution,
                 target,
@@ -154,22 +162,27 @@ impl ScanWorker {
         };
         let rem_offsets = (!offsets_plan.is_exhausted()).then(|| Box::new(offsets_plan));
 
-        match (self.registration.output.order_buffer(), rem_offsets) {
-            (Some(buffer), tail)
-                if buffer
-                    .await_head(execution.morsel.delivery_row_range().start, tail.is_some()) =>
-            {
-                self.slots
-                    .push(WorkerTask::AwaitHead(Box::new(PendingUnnestPage {
-                        execution,
-                        target,
-                        page: page_offsets,
-                        tail,
-                        buffers: buffers.clone(),
-                    })));
-                Ok(())
-            }
-            (_, tail) => self.start_unnest_page(execution, target, page_offsets, tail, buffers),
+        // A staged page may already satisfy LIMIT. Defer further element
+        // reads and their possible errors until delivery has claimed it.
+        let await_delivery = match self.registration.output.order_buffer() {
+            Some(buffer) => buffer.await_head(
+                execution.morsel.delivery_row_range().start,
+                rem_offsets.is_some(),
+            ),
+            None => self.registration.output.has_row_limit() && !self.ready_batches.is_empty(),
+        };
+        if await_delivery {
+            self.slots
+                .push(WorkerTask::AwaitHead(Box::new(PendingUnnestPage {
+                    execution,
+                    target,
+                    page: page_offsets,
+                    tail: rem_offsets,
+                    buffers: buffers.clone(),
+                })));
+            Ok(())
+        } else {
+            self.start_unnest_page(execution, target, page_offsets, rem_offsets, buffers)
         }
     }
 
@@ -232,23 +245,10 @@ impl ScanWorker {
             return Ok(());
         }
 
-        if !elem_rows.is_empty()
-            && cu.elem_conjuncts.is_empty()
-            && let Some(mut final_plan) = super::unnest::build_unnest_final_plan(
-                &offsets_plan,
-                elem_rows.clone(),
-                None,
-                true,
-            )?
-        {
-            final_plan.remaining_offsets = rem_offsets;
-            return self.start_unnest_project_phase(execution, target, final_plan, buffers);
-        }
-
         // Even a fully pruned page must evaluate potential synthetic NULLs.
         // Resume remaining pages through compute completion so a run of
         // immediately available proofs consumes bounded worker turns.
-        if elem_rows.is_empty() {
+        if elem_rows.is_empty() || cu.elem_conjuncts.is_empty() {
             let work = ReadyCompute::new(
                 self.compute_snapshot(),
                 execution,

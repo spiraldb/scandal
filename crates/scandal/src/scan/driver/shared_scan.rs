@@ -252,6 +252,11 @@ impl SharedScan {
                 dictionaries: Default::default(),
                 ewma: execution_config.ewma.unwrap_or_default(),
                 row_idx_offset: options.row_idx_offset,
+                reverse_rows: output.is_reverse_rows(),
+                unnest_max_rows: request
+                    .program()
+                    .is_unnest()
+                    .then(|| options.chunking.max_rows()),
                 delivery_row_ends: output.segments().map(|s| Arc::clone(s.delivery_row_ends())),
                 session: request.session().clone(),
             }),

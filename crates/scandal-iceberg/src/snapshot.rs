@@ -7,10 +7,8 @@ mod tests;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use vortex_array::ArrayRef;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, Field, Nullability};
-use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
@@ -18,9 +16,7 @@ use scandal::cache::PlanCacheIdentity;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::format::ExpansionRequest;
 use scandal::io::ObjectIdentity;
-use scandal::plan::{
-    DeleteSource, FieldMaskOps, IoCx, LazyNode, Plan, RowSet, ZoneBounds, ZoneSource,
-};
+use scandal::plan::{DeleteSource, FieldMaskOps, IoCx, LazyNode, Plan, RowSet, ZoneBounds};
 
 /// Iceberg manifest content kind.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -152,8 +148,8 @@ impl DeleteSource for ChainedDeleteSource {
         io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         if let Some(pre) = &self.preloaded_union {
-            let out = surviving.intersect(pre);
-            return Box::pin(async move { Ok(out) });
+            let (surviving, pre) = (surviving.clone(), pre.clone());
+            return Box::pin(io.compute(move |_| Ok(surviving.intersect(&pre))));
         }
         let surv = surviving.clone();
         let parent = io.child_scope();
@@ -164,7 +160,7 @@ impl DeleteSource for ChainedDeleteSource {
                 let mut sess = scope.session();
                 let mut sub_io = IoCx::new(&scope, &mut sess);
                 let del = src.fetch_deleted(&surv, &mut sub_io).await?;
-                combined = combined.union(&del);
+                combined = sub_io.compute(move |_| Ok(combined.union(&del))).await?;
             }
             Ok(combined)
         })
@@ -189,51 +185,6 @@ impl DeleteSource for ChainedDeleteSource {
     }
 }
 
-#[derive(Debug)]
-struct DataFileKeyEvidence {
-    row_count: u64,
-    root_dtype: DType,
-    zone_stats: ZoneStats,
-}
-
-impl ZoneSource for DataFileKeyEvidence {
-    fn zone_bounds(&self) -> ZoneBounds {
-        ZoneBounds::Fixed {
-            rows_per_zone: self.row_count.max(1),
-            row_count: self.row_count,
-        }
-    }
-
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        let Some(fp) = FieldMaskOps::pure_field_path(input) else {
-            return Box::pin(async { Ok(None) });
-        };
-        let is_key_col = match fp.parts() {
-            [] if !self.root_dtype.is_struct() => true,
-            [Field::Name(name)] => {
-                self.root_dtype
-                    .as_struct_fields_opt()
-                    .and_then(|sf| sf.find(name))
-                    == Some(0)
-            }
-            _ => false,
-        };
-        if !is_key_col {
-            return Box::pin(async { Ok(None) });
-        }
-        let bounds = self.zone_bounds();
-        let zones = [Some(self.zone_stats.clone())];
-        let res = ZoneStats::bind_stat_array(&zones, &bounds, input.dtype(), agg, stat_dtype);
-        Box::pin(async move { res })
-    }
-}
-
 /// Immutable manifest and file metadata. Each expansion evaluates the current
 /// request's filters before attaching positional deletes to surviving files.
 #[derive(Debug)]
@@ -241,7 +192,7 @@ pub struct IcebergSnapshotNode {
     row_count: u64,
     dtype: DType,
     manifests: Vec<ManifestContent>,
-    files: Vec<DataFileEntry>,
+    files: Arc<[DataFileEntry]>,
 }
 
 impl IcebergSnapshotNode {
@@ -259,20 +210,20 @@ impl IcebergSnapshotNode {
             row_count,
             dtype,
             manifests,
-            files,
+            files: files.into(),
         })
     }
 
     fn is_pruned_by_query_filters(
-        &self,
+        dtype: &DType,
         entry: &DataFileEntry,
         filters: &[scandal::compile::CompiledConjunct],
-        io: &mut IoCx<'_>,
+        ctx: &mut ExecutionCtx,
     ) -> bool {
         if filters.is_empty() || (entry.min_key.is_none() && entry.max_key.is_none()) {
             return false;
         }
-        let key_dtype = match &self.dtype {
+        let key_dtype = match dtype {
             DType::Struct(sf, _) => {
                 let Some(dt) = sf.field_by_index(0) else {
                     return false;
@@ -295,30 +246,44 @@ impl IcebergSnapshotNode {
         if min.is_none() && max.is_none() {
             return false;
         }
-        let ev = DataFileKeyEvidence {
+        let zones = [Some(ZoneStats {
+            is_exact: min.is_some() && max.is_some(),
+            min,
+            max,
+            null_count: None,
+            nan_count: (!key_dtype.is_float()).then_some(0),
+        })];
+        let bounds = ZoneBounds::Fixed {
+            rows_per_zone: entry.row_count.max(1),
             row_count: entry.row_count,
-            root_dtype: self.dtype.clone(),
-            zone_stats: ZoneStats {
-                is_exact: min.is_some() && max.is_some(),
-                min,
-                max,
-                null_count: None,
-                nan_count: (!key_dtype.is_float()).then_some(0),
-            },
         };
-        let bounds = ev.zone_bounds();
-        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
-        for filter in filters {
-            if let Some(proof) = &filter.falsify_proof
-                && let Some(Ok(mask)) =
-                    EvidenceEvaluator::eval_compiled_proof_now(proof, &ev, &bounds, io, &mut ctx)
-                && !mask.is_empty()
-                && mask.value(0)
-            {
-                return true;
-            }
-        }
-        false
+        filters
+            .iter()
+            .filter_map(|filter| filter.falsify_proof.as_ref())
+            .any(|proof| {
+                EvidenceEvaluator::eval_compiled_proof_in_memory(
+                    proof,
+                    &bounds,
+                    |input, agg, stat_dtype| {
+                        let Some(path) = FieldMaskOps::pure_field_path(input) else {
+                            return Ok(None);
+                        };
+                        let key = match path.parts() {
+                            [] => !dtype.is_struct(),
+                            [Field::Name(name)] => {
+                                dtype.as_struct_fields_opt().and_then(|sf| sf.find(name)) == Some(0)
+                            }
+                            _ => false,
+                        };
+                        if !key || input.dtype() != &key_dtype {
+                            return Ok(None);
+                        }
+                        ZoneStats::bind_stat_array(&zones, &bounds, input.dtype(), agg, stat_dtype)
+                    },
+                    ctx,
+                )
+                .is_ok_and(|mask| mask.len() == 1 && mask.value(0))
+            })
     }
 
     async fn expand_inner(
@@ -343,9 +308,25 @@ impl IcebergSnapshotNode {
         }
 
         // Phase 2: Prune data files via file-level min/max stats before attaching DeleteSource.
+        let rejected = if prune && !file.open_conjuncts().is_empty() {
+            let entries = Arc::clone(&self.files);
+            let dtype = self.dtype.clone();
+            let filters = file.open_conjuncts().to_vec();
+            Some(
+                io.compute(move |ctx| {
+                    Ok(entries
+                        .iter()
+                        .map(|entry| Self::is_pruned_by_query_filters(&dtype, entry, &filters, ctx))
+                        .collect::<Vec<_>>())
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
         let mut surviving = Vec::new();
-        for f in &self.files {
-            if prune && self.is_pruned_by_query_filters(f, file.open_conjuncts(), io) {
+        for (index, f) in self.files.iter().enumerate() {
+            if rejected.as_ref().is_some_and(|mask| mask[index]) {
                 continue;
             }
 

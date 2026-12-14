@@ -16,6 +16,9 @@ impl ScanWorker {
         subtree: PendingSubtree,
         cache: Option<ResultCacheCandidate>,
     ) -> VortexResult<()> {
+        if let Some(missing) = self.missing_proofs(&subtree.subtree_context) {
+            return self.schedule_recheck(missing, Recheck::Morsel(subtree, cache));
+        }
         let (mut morsel, satisfaction_by_slot) = subtree.into_morsel()?;
         let physical_row_range = morsel.physical_row_range();
         if !self.prune_live_rows_with_retained_evidence(

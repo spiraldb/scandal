@@ -281,7 +281,11 @@ fn ordered_output_survives_independent_compute_and_return_order() {
             break;
         }
         script.push(event.action);
-        if let Some(Observed::Compute { ticket, row }) = event.observed {
+        if let Some(Observed::Compute {
+            ticket,
+            row: Some(row),
+        }) = event.observed
+        {
             issued.push((row, ticket));
         }
     }

@@ -12,8 +12,8 @@ use vortex_error::{VortexResult, vortex_bail};
 use crate::compile::ZoneStats;
 use crate::format::{FileZone, FileZones, ZoneAnswers};
 use crate::plan::{
-    AggRequest, DynamicExprUpdates, MetadataRequest, ValueBound, ZoneBounds, ZoneSelection,
-    ZoneStatRequest,
+    AggRequest, DynamicExprUpdates, MetadataRequest, ResidentAggregates, ValueBound, ZoneBounds,
+    ZoneSelection, ZoneSource, ZoneStatRequest,
 };
 
 /// Immutable statistics projected onto one source's physical zones. A missing
@@ -26,6 +26,33 @@ pub struct ZoneFacts {
 }
 
 impl ZoneFacts {
+    /// Evaluate an ordered batch over a source whose exact answers come
+    /// entirely from resident facts. Acquire and validate the physical
+    /// partition on the CPU executor, including any window projection.
+    pub fn aggregate_job(
+        source: Arc<dyn ZoneSource>,
+        requests: &[AggRequest],
+        live: &ZoneSelection,
+    ) -> ResidentAggregates {
+        let requests = requests.to_vec();
+        let live = live.clone();
+        Box::new(move |_| {
+            let bounds = source.zone_bounds();
+            requests
+                .iter()
+                .map(|request| {
+                    let facts = source.resident_zone_facts(request.input.as_ref())?;
+                    Ok(match facts {
+                        Some(facts) if facts.matches_bounds(&bounds) => {
+                            facts.partials(request, &live)
+                        }
+                        _ => vec![None; live.selected_count()],
+                    })
+                })
+                .collect()
+        })
+    }
+
     /// The native partition of these facts.
     #[must_use]
     pub const fn bounds(&self) -> &ZoneBounds {

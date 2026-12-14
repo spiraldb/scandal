@@ -8,7 +8,7 @@ use std::task::Wake;
 use scandal::Waiter;
 use scandal::host::ReadCompletion;
 use scandal::operator::scan::{
-    AccumulatorSet, ComputeResult, IssuedCompute, Scan, ScanLease, ScanWorker,
+    AccumulatorSet, ComputeResult, ComputeWork, Scan, ScanLease, ScanWorker,
 };
 use scandal::sync::WaitRegistration;
 use serde::{Deserialize, Serialize};
@@ -54,7 +54,7 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Observed {
     Batch(usize),
-    Compute { ticket: usize, row: u64 },
+    Compute { ticket: usize, row: Option<u64> },
     Yield,
     Blocked(usize),
     Done,
@@ -106,7 +106,7 @@ struct Read {
 }
 
 enum Task {
-    Issued(IssuedCompute),
+    Issued(ComputeWork),
     Executed(ComputeResult),
 }
 

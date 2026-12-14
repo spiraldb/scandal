@@ -60,7 +60,9 @@ fn differential_whole_and_residual_across_representations() -> Result<(), &'stat
                         .eq(expected.iter().copied())
                 );
                 let consumed_zones = expected.iter().map(|&i| i % 3 != 1).collect::<Vec<_>>();
-                assert_eq!(coverage.possible(true), !partial && !rows.is_empty());
+                assert_eq!(coverage.has_eligible_zones(), !expected.is_empty());
+                let all = vec![true; expected.len()];
+                assert_eq!(coverage.residual_rows(&all).is_empty(), !partial);
                 assert_eq!(coverage.residual_rows(&consumed_zones), remaining);
                 assert_eq!(coverage.residual_rows(&[]), *rows);
             }
@@ -87,7 +89,7 @@ fn exact_noncontiguous_selection_crossing_32_bit_boundary() -> Result<(), &'stat
     };
     let coverage =
         ZoneAggregateCoverage::selected(&bounds, mid + 5, &rows).ok_or("valid partition")?;
-    assert!(coverage.possible(true));
+    assert!(coverage.has_eligible_zones());
     assert!(coverage.eligible_zones().ordinals().eq([1, 3]));
     assert!(coverage.residual_rows(&[true, true]).is_empty());
     let consumed_zones = [true, false];

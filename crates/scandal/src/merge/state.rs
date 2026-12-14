@@ -1,10 +1,11 @@
-//! Explicit state machine, telemetry, `PayloadCombineMode`, and 5-arm `MergeProgress` for `Merge`.
+//! Explicit state machine, telemetry, `PayloadCombineMode`, and `MergeProgress` for `Merge`.
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
 
+use crate::operator::ComputeWork;
 use crate::plan::Plan;
 use crate::sync::Waiter;
 
@@ -19,6 +20,8 @@ pub enum MergeState {
     FetchingKeys,
     /// Stage 2 of an overlapping window: fetching payload columns ONLY for `LoserTree`-winning rows.
     FetchingPayloads,
+    /// A CPU task has been handed to the host.
+    Computing,
     /// All $K$ sorted runs are completely merged.
     Done,
 }
@@ -65,7 +68,7 @@ pub struct MergeStats {
     pub skipped_payload_runs: usize,
 }
 
-/// 5-arm progress result returned by [`super::Merge::step`].
+/// Progress result returned by [`super::Merge::step`].
 #[derive(Debug)]
 pub enum MergeProgress {
     /// A disjoint zone that can be copied without a key or payload read.
@@ -78,9 +81,13 @@ pub enum MergeProgress {
     },
     /// Materialized merged `ArrayRef` batch from an overlapping key window.
     Batch(ArrayRef),
+    /// Execute once and return the result to [`super::Merge::complete`].
+    /// This merge waits for every slot in its current read batch before
+    /// issuing compute. It submits dependent reads only on a later step.
+    Compute(ComputeWork),
     /// Service queued I/O and resume on another turn. No external wake is promised.
     Yield,
-    /// Blocked on `IoScheduler` completions (`Waiter`).
+    /// Waiting for reads or a previously issued computation.
     Blocked(Waiter),
     /// Compaction finished across all $K$ runs.
     Done,

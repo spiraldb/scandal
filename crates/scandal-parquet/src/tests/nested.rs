@@ -328,6 +328,10 @@ fn s1_variant_and_canonical_extension_types_uuid_json() -> VortexResult<()> {
     let mut batches = Vec::new();
     for _ in 0..32 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => batches.push(arr),
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
@@ -481,6 +485,10 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
     let mut total = 0usize;
     for _ in 0..256 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => total += arr.len(),
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
@@ -710,6 +718,7 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
         let mut rows = 0;
         for _ in 0..256 {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Batch(batch) => rows += batch.len(),
                 ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
@@ -731,6 +740,10 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
 
     for _ in 0..1024_u64 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => batches.push(arr),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {

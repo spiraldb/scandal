@@ -232,7 +232,7 @@ fn run_aggregates(plan: Arc<Plan>, query: ScanProgram) -> VortexResult<Vec<Scala
     )?;
     let mut worker = scan.worker();
     for _ in 0..256 {
-        if matches!(worker.step()?, ScanWorkerProgress::Done) {
+        if matches!(worker.step_inline()?, ScanWorkerProgress::Done) {
             return worker.take_accumulators()?.finish();
         }
     }
@@ -278,6 +278,10 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
     let mut batches = 0;
     loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(batch) => {
                 let row = batch.execute_scalar(0, &mut ctx)?;
                 for slot in 0..3 {

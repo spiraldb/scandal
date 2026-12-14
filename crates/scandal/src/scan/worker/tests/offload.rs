@@ -1,6 +1,6 @@
 //! Observe conservation through public host steps, output and wakeups.
 use super::*;
-use crate::scan::{IssuedCompute, ScanBuilder, ScanWorker};
+use crate::scan::{ComputeWork, ScanBuilder, ScanWorker};
 
 const ORDERS: [ScanOrder; 2] = [ScanOrder::Unordered, ScanOrder::RowOrdered];
 
@@ -14,9 +14,9 @@ fn projection(order: ScanOrder, values: &[i64]) -> VortexResult<ScanBuilder> {
     Scan::builder(Plan::from_partitions(dt, parts), request, order)
 }
 
-fn issue(worker: &mut ScanWorker) -> VortexResult<IssuedCompute> {
-    match worker.poll()? {
-        WorkerStep::Compute(work) => Ok(work),
+fn issue(worker: &mut ScanWorker) -> VortexResult<ComputeWork> {
+    match worker.step()? {
+        ScanWorkerProgress::Compute(work) => Ok(work),
         step => panic!("expected offload, got {step:?}"),
     }
 }
@@ -28,7 +28,7 @@ fn retiring_issuer_fails_before_the_host_releases_its_result() -> VortexResult<(
         let mut compute_issuer = scan.worker();
         let held = issue(&mut compute_issuer)?.execute()?;
         drop(compute_issuer);
-        assert!(scan.worker().poll().is_err());
+        assert!(scan.worker().step().is_err());
         drop(held);
     }
     Ok(())
@@ -53,11 +53,10 @@ fn misdirected_result_fails_only_the_issuing_scan() -> VortexResult<()> {
                 Some(issue(&mut receiver)?.execute()?)
             };
             assert!(receiver.complete(foreign).is_err());
-            assert!(compute_issuer.poll().is_err());
+            assert!(compute_issuer.step().is_err());
             if let Some(own) = own {
-                let batch = receiver
-                    .complete(own)?
-                    .expect("receiver lost its own result");
+                receiver.complete(own)?;
+                let batch = receiver.expect_batch()?;
                 let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
                 assert_eq!(
                     batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
@@ -82,9 +81,9 @@ fn cancelled_or_satisfied_output_releases_speculation() -> VortexResult<()> {
             .start();
             let mut worker = scan.worker();
             let first = issue(&mut worker)?;
-            let second = match worker.poll()? {
-                WorkerStep::Compute(task) => Some(task),
-                WorkerStep::Blocked(_) if !cancel && order == ScanOrder::RowOrdered => None,
+            let second = match worker.step()? {
+                ScanWorkerProgress::Compute(task) => Some(task),
+                ScanWorkerProgress::Blocked(_) if !cancel && order == ScanOrder::RowOrdered => None,
                 step => panic!("unexpected {step:?} in {order:?} cancel {cancel}"),
             };
             if cancel {
@@ -92,11 +91,18 @@ fn cancelled_or_satisfied_output_releases_speculation() -> VortexResult<()> {
                 scan.cancel();
                 drop(held);
             } else {
-                assert_eq!(worker.complete(first.execute()?)?.unwrap().len(), 1);
+                assert_eq!(
+                    {
+                        worker.complete(first.execute()?)?;
+                        worker.expect_batch()?
+                    }
+                    .len(),
+                    1
+                );
             }
             drop(second);
             drop(worker);
-            assert!(matches!(scan.worker().poll()?, WorkerStep::Done));
+            assert!(matches!(scan.worker().step()?, ScanWorkerProgress::Done));
         }
     }
     Ok(())
@@ -117,9 +123,9 @@ fn losing_the_prefix_never_publishes_a_buffered_suffix() -> VortexResult<()> {
         let mut compute_issuer = scan.worker();
         let first = issue(&mut compute_issuer)?;
         let last = issue(&mut compute_issuer)?.execute()?;
-        assert!(compute_issuer.complete(last)?.is_none());
+        compute_issuer.complete(last)?;
         let mut peer = scan.worker();
-        let WorkerStep::Blocked(waiter) = peer.poll()? else {
+        let ScanWorkerProgress::Blocked(waiter) = peer.step()? else {
             panic!("peer should park")
         };
         let wakes = Arc::new(Notify::default());
@@ -135,8 +141,8 @@ fn losing_the_prefix_never_publishes_a_buffered_suffix() -> VortexResult<()> {
         }
         assert_ne!(wakes.0.load(Ordering::Relaxed), 0);
         assert!(scan.is_cancelled());
-        assert!(peer.poll().is_err());
-        assert!(compute_issuer.poll().is_err());
+        assert!(peer.step().is_err());
+        assert!(compute_issuer.step().is_err());
     }
     Ok(())
 }
@@ -149,16 +155,19 @@ fn exhaustion_waits_for_every_offload_even_in_reverse_completion_order() -> Vort
     let second = issue(&mut worker)?;
     let mut values = Vec::new();
     for task in [second, first] {
-        let WorkerStep::Blocked(waiter) = worker.poll()? else {
+        let ScanWorkerProgress::Blocked(waiter) = worker.step()? else {
             panic!("premature EOF")
         };
-        let batch = worker.complete(task.execute()?)?.unwrap();
+        let batch = {
+            worker.complete(task.execute()?)?;
+            worker.expect_batch()?
+        };
         assert!(waiter.has_advanced());
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         values.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>());
     }
     assert_eq!(values, [22, 11]);
-    assert!(matches!(worker.poll()?, WorkerStep::Done));
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
     Ok(())
 }
 
@@ -193,9 +202,9 @@ fn offloaded_decode_failure_is_published_before_any_suffix() -> VortexResult<()>
     let mut compute_issuer = scan.worker();
     let prefix = issue(&mut compute_issuer)?;
     let suffix = issue(&mut compute_issuer)?.execute()?;
-    assert!(compute_issuer.complete(suffix)?.is_none());
+    compute_issuer.complete(suffix)?;
     let mut peer = scan.worker();
-    let WorkerStep::Blocked(waiter) = peer.poll()? else {
+    let ScanWorkerProgress::Blocked(waiter) = peer.step()? else {
         panic!("missing prefix")
     };
     let err = std::thread::spawn(move || prefix.execute())
@@ -204,7 +213,7 @@ fn offloaded_decode_failure_is_published_before_any_suffix() -> VortexResult<()>
         .unwrap_err();
     assert!(err.to_string().contains("injected prefix decode failure"));
     assert!(waiter.has_advanced());
-    assert_eq!(peer.poll().unwrap_err().to_string(), err.to_string());
+    assert_eq!(peer.step().unwrap_err().to_string(), err.to_string());
     Ok(())
 }
 
@@ -231,12 +240,19 @@ fn host_completion_wakes_a_worker_parked_on_unrelated_io() -> VortexResult<()> {
     .start();
     let mut worker = scan.worker();
     let first = issue(&mut worker)?;
-    let WorkerStep::Blocked(waiter) = worker.poll()? else {
+    let ScanWorkerProgress::Blocked(waiter) = worker.step()? else {
         panic!("second input must block")
     };
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(2, &mut reads), 1);
-    assert_eq!(worker.complete(first.execute()?)?.unwrap().len(), 1);
+    assert_eq!(
+        {
+            worker.complete(first.execute()?)?;
+            worker.expect_batch()?
+        }
+        .len(),
+        1
+    );
     assert!(waiter.has_advanced());
     scheduler.complete(
         reads[0].id,
@@ -246,8 +262,15 @@ fn host_completion_wakes_a_worker_parked_on_unrelated_io() -> VortexResult<()> {
         )),
     );
     let second = issue(&mut worker)?;
-    assert_eq!(worker.complete(second.execute()?)?.unwrap().len(), 1);
-    assert!(matches!(worker.poll()?, WorkerStep::Done));
+    assert_eq!(
+        {
+            worker.complete(second.execute()?)?;
+            worker.expect_batch()?
+        }
+        .len(),
+        1
+    );
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
     Ok(())
 }
 
@@ -272,9 +295,16 @@ fn a_late_failure_cannot_reopen_terminal_input() -> VortexResult<()> {
             scan.cancel();
             drop(prefix);
         } else {
-            assert_eq!(worker.complete(prefix.execute()?)?.unwrap().len(), 1);
+            assert_eq!(
+                {
+                    worker.complete(prefix.execute()?)?;
+                    worker.expect_batch()?
+                }
+                .len(),
+                1
+            );
         }
-        assert!(matches!(worker.poll()?, WorkerStep::Done));
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
         assert!(
             suffix
                 .execute()
@@ -282,7 +312,7 @@ fn a_late_failure_cannot_reopen_terminal_input() -> VortexResult<()> {
                 .to_string()
                 .contains("injected prefix decode failure")
         );
-        assert!(matches!(worker.poll()?, WorkerStep::Done));
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
         assert_eq!(scan.is_cancelled(), cancel);
     }
     Ok(())
@@ -301,12 +331,15 @@ fn a_queued_projection_gets_its_issuer_only_after_handoff() -> VortexResult<()> 
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     for _ in 0..2 {
         let work = issue(&mut receiver)?;
-        let batch = receiver.complete(work.execute()?)?.unwrap();
+        let batch = {
+            receiver.complete(work.execute()?)?;
+            receiver.expect_batch()?
+        };
         values.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>());
     }
     values.sort_unstable();
     assert_eq!(values, [17, 29]);
-    assert!(matches!(receiver.poll()?, WorkerStep::Done));
+    assert!(matches!(receiver.step()?, ScanWorkerProgress::Done));
     assert!(!scan.is_cancelled());
     Ok(())
 }
@@ -336,7 +369,7 @@ fn inline_dispatch_obeys_the_same_cancellation_as_offload() -> VortexResult<()> 
         worker.drive(&mut ctx, &mut CancelAtDispatch(&scan))?,
         crate::scan::ScanWorkerProgress::Done
     ));
-    assert!(matches!(worker.poll()?, WorkerStep::Done));
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
     Ok(())
 }
 
@@ -357,7 +390,10 @@ fn final_limit_batch_releases_undispatched_grants_without_repoll() -> VortexResu
         .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
         .start();
     let mut worker = scan.worker();
-    assert!(matches!(worker.step()?, ScanWorkerProgress::Batch(_)));
+    assert!(matches!(
+        worker.step_inline()?,
+        ScanWorkerProgress::Batch(_)
+    ));
     assert_eq!(scan.resource_snapshot().peak_expansion_permits, 1);
     assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
     assert!(scan.shared_work_exhausted());

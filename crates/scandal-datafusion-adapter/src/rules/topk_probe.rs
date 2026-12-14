@@ -543,8 +543,14 @@ async fn hydrate_deferred_columns_via_random_probe(
         .map_err(vortex_to_df_err)?;
     probe.finish_input();
 
+    let mut exec_ctx = sess.create_execution_ctx();
     let probe_batch: RandomProbeBatch = loop {
         match probe.step().map_err(vortex_to_df_err)? {
+            RandomProbeProgress::Compute(work) => {
+                pump.kick();
+                let result = work.execute_with(&mut exec_ctx).map_err(vortex_to_df_err)?;
+                probe.complete(result).map_err(vortex_to_df_err)?;
+            }
             RandomProbeProgress::Batch(b) => break b,
             RandomProbeProgress::Yield => {
                 pump.kick();
@@ -575,7 +581,6 @@ async fn hydrate_deferred_columns_via_random_probe(
             .saturating_sub(pre_open_metrics.bytes_read),
     );
 
-    let mut exec_ctx = sess.create_execution_ctx();
     let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
     let arrow_arr = probe_batch
         .batch
