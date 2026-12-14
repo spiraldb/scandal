@@ -35,7 +35,7 @@ impl ScanWorker {
                             subtree.subtree_context.row_placement.delivery_row_range(),
                         );
                     } else {
-                        self.registration.frontier.publish(subtree, None);
+                        self.registration.publish(subtree, None);
                     }
                     return Ok(true);
                 }
@@ -75,7 +75,7 @@ impl ScanWorker {
                     });
                     let (plan, domain) = match result {
                         Err(_) if matches!(step, ExpansionStep::SpeculativeMetadata) => {
-                            self.registration.frontier.retry_metadata_load(subtree);
+                            self.registration.retry_metadata_load(subtree);
                             return Ok(true);
                         }
                         result => result?,
@@ -98,7 +98,6 @@ impl ScanWorker {
                             subtree.cache = meta;
                         }
                         self.registration
-                            .frontier
                             .publish(subtree, self.subtree_ranking.as_ref());
                     }
                     return Ok(true);

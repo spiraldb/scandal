@@ -220,7 +220,7 @@ impl ScanWorker {
                     };
                     (subtree, discovery_guard) = next;
                     if !self.ready_batches.is_empty() {
-                        self.registration.frontier.publish(subtree, None);
+                        self.registration.publish(subtree, None);
                         return Ok(());
                     }
                 }
@@ -237,7 +237,7 @@ impl ScanWorker {
                 }
             }
         }
-        self.registration.frontier.publish(subtree, None);
+        self.registration.publish(subtree, None);
         Ok(())
     }
 
@@ -369,7 +369,7 @@ impl ScanWorker {
                 &subtree.plan,
                 domain,
             )?;
-            self.registration.frontier.publish(subtree, None);
+            self.registration.publish(subtree, None);
             return Ok(());
         }
         let cache = if whole

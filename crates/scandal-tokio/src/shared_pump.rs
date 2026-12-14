@@ -18,7 +18,6 @@ use tokio::task::AbortHandle;
 use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
 use crate::stream::{COMPUTE_PER_TURN, PumpExecutor};
-use scandal::budget::SegmentBudget;
 use scandal::io::{IoScheduler, PhysicalRead, PhysicalReadId, PhysicalReadResult};
 use scandal::operator::scan::{AccumulatorSet, Scan, ScanWorkerProgress};
 use scandal::sync::Waiter;
@@ -733,9 +732,6 @@ async fn run_pump_loop(
         // any `IoScope::flush` occurring during or after `take_reads` bumps the epoch past
         // `driver_waiter`, so waiting below will complete immediately.
         let driver_waiter: Waiter = sched.driver_waiter();
-        // A permit held outside the scheduler can be the last obstacle to
-        // dispatch. Its release advances only the budget epoch.
-        let budget_waiter = sched.budget().map(SegmentBudget::waiter);
         let pending = pump.upgrade().and_then(|owner| {
             let mut bg = owner.bg.lock();
             bg.as_mut()
@@ -811,19 +807,10 @@ async fn run_pump_loop(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        // The subscriber stays live across a concurrent drain's provisional
-        // offer. Sampling the queue and forming count separately can miss it.
-        let budget_waiter = budget_waiter.filter(|_| sched.needs_driver());
         tokio::select! {
             biased;
             () = notified => {}
             () = driver_waiter.wait() => {}
-            () = async {
-                match &budget_waiter {
-                    Some(waiter) => waiter.wait().await,
-                    None => std::future::pending().await,
-                }
-            } => {}
         }
     }
 }

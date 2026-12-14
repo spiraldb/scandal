@@ -252,7 +252,13 @@ impl Drop for DiscoveryGuard {
                 let mut state = frontier.state.lock();
                 debug_assert_ne!(state.active_discoveries, 0);
                 state.active_discoveries -= 1;
+                // Runs announce availability directly. The publisher of a
+                // queued subtree owns its wake through the end of its turn.
+                // Ordered prefix and deferred opens have separate gates.
                 state.active_discoveries == 0
+                    && (state.prefix.unclaimed != 0
+                        || !state.open_retries.is_empty()
+                        || state.is_exhausted())
             };
             if last {
                 frontier.notify_waiters();
@@ -370,6 +376,22 @@ impl Frontier {
     /// Wakes all workers parked waiting for new frontier work or scan termination.
     pub fn notify_waiters(&self) {
         let _ = self.waiters.notify_all();
+    }
+
+    /// The first peer signalled at publication may have retired, or
+    /// already be waiting for compute. Cover any unclaimed child before
+    /// its publisher yields control. Never wake while holding state.
+    pub(super) fn finish_publication(&self) {
+        let pending = {
+            let state = self.state.lock();
+            !state.queued_subtrees.is_empty()
+                || state.prefix.has_head()
+                || (!state.open_retries.is_empty()
+                    && state.runs.iter().all(|run| run.cursor.remaining() == 0))
+        };
+        if pending {
+            self.notify_waiters();
+        }
     }
 
     pub(crate) fn publish(&self, subtree: PendingSubtree, order: Option<&SubtreeRanking>) {
@@ -638,6 +660,11 @@ impl Frontier {
         let next = state.output.pop_front();
         self.has_output
             .store(!state.output.is_empty(), Ordering::Release);
+        let drained = next.is_some() && state.is_exhausted();
+        drop(state);
+        if drained {
+            self.notify_waiters();
+        }
         next
     }
 
@@ -668,6 +695,11 @@ impl Frontier {
         let pending = state.returned.pop();
         self.has_returned
             .store(!state.returned.is_empty(), Ordering::Release);
+        let drained = pending.is_some() && state.is_exhausted();
+        drop(state);
+        if drained {
+            self.notify_waiters();
+        }
         pending
     }
 
@@ -733,6 +765,7 @@ impl Frontier {
 #[cfg(all(test, not(all(loom, feature = "loom"))))]
 mod tests {
     use std::sync::Arc;
+    use std::task::Waker;
 
     use futures::future::BoxFuture;
     use vortex_array::dtype::{DType, Nullability, PType};
@@ -999,6 +1032,59 @@ mod tests {
         drop(held);
         assert!(frontier.is_exhausted());
         assert_eq!(frontier.expansion_permit_counts(), (0, 2));
+    }
+
+    #[test]
+    fn publication_covers_ordered_and_deferred_heads_while_another_discovery_stalls() {
+        for ordered in [false, true] {
+            let frontier = Arc::new(Frontier {
+                traversal_mode: if ordered {
+                    super::TraversalMode::OrderedOutput
+                } else {
+                    super::TraversalMode::Independent
+                },
+                ..Default::default()
+            });
+            let _stalled = frontier.publishing();
+            let wait = frontier.waiter_at(frontier.epoch());
+            let mut peer = wait.register_scoped(Waker::noop().clone()).unwrap();
+            let mut selected = wait.register_scoped(Waker::noop().clone()).unwrap();
+            let subtree = PendingSubtree::whole(
+                ConstantLeaf::new(Scalar::from(0_i32), 1).into_plan(),
+                Default::default(),
+                SubtreeContext::default(),
+            );
+            if ordered {
+                frontier.publish(subtree, None);
+            } else {
+                frontier.retry_metadata_load(subtree);
+            }
+            assert!(selected.take_notification());
+            frontier.finish_publication();
+            assert!(peer.take_notification());
+            if ordered {
+                assert!(frontier.take_prefix(|_, _, _| Some(0)).is_some());
+            } else {
+                assert!(frontier.pop_front_if(|_, _| true).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_notifies_only_after_the_last_run_claim_retires() {
+        let chunk = ConstantLeaf::new(Scalar::from(0_i32), 1).into_plan();
+        let frontier = Arc::new(Frontier::new());
+        let partitions = run(vec![chunk.clone(); 2], SeekGranularity::RowGroup);
+        frontier.push_partition_run(Arc::clone(&partitions));
+        let wait = frontier.waiter_at(frontier.epoch());
+        for ordinal in 0..2 {
+            let (_, guard) = frontier.begin_child(&partitions, ordinal).unwrap();
+            assert_eq!(partitions.cursor.claim_next(), Some(ordinal));
+            assert!(!wait.has_advanced());
+            drop(guard);
+        }
+        assert!(wait.has_advanced());
+        assert!(frontier.is_exhausted());
     }
 
     #[test]

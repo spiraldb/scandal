@@ -1,5 +1,5 @@
 //! Retirement under stalled input and synchronous notification.
-use std::task::Poll;
+use std::task::{Poll, Waker};
 
 use super::*;
 use crate::io::ReadBatchStep;
@@ -262,5 +262,39 @@ fn self_waking_split_returns_the_observed_epoch_to_the_driver() -> VortexResult<
         )),
     );
     assert!(matches!(splitter.step()?,SplitterProgress::Done(splits) if splits.len()==1));
+    Ok(())
+}
+
+#[test]
+fn publication_covers_selected_peer_retirement_without_waking_for_a_claimed_child()
+-> VortexResult<()> {
+    for consumed in [false, true] {
+        let (root, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([1_i64]).into_array());
+        let request = ScanRequest::new(None, crate::plan::Emit::project_all(root.dtype()));
+        let scan = Scan::builder(root, request, ScanOrder::Unordered)?.start();
+        let mut worker = scan.worker();
+        let frontier = Arc::clone(&worker.registration.frontier);
+        let (child, guard) = frontier.pop_front_if(|_, _| true).expect("root");
+        let idle = frontier.waiter_at(frontier.epoch());
+        let mut survivor = idle.register_scoped(Waker::noop().clone()).unwrap();
+        let mut retiring = idle.register_scoped(Waker::noop().clone()).unwrap();
+        let claimed = worker.transition(|worker| {
+            worker.registration.publish(child, None);
+            assert!(retiring.take_notification());
+            drop(retiring);
+            drop(guard);
+            Ok(if consumed {
+                frontier.pop_front_if(|_, _| true)
+            } else {
+                None
+            })
+        })?;
+        assert_eq!(survivor.take_notification(), !consumed);
+        let claimed = claimed
+            .or_else(|| frontier.pop_front_if(|_, _| true))
+            .expect("published child");
+        drop(claimed);
+        assert!(frontier.is_exhausted());
+    }
     Ok(())
 }

@@ -222,7 +222,9 @@ impl WaitQueue {
         next_epoch
     }
 
-    /// Advances the epoch (`SeqCst` fence) and wakes at most one registered waker outside the internal lock.
+    /// Advance the epoch and wake one waiter outside the lock. If that
+    /// callback panics it may never schedule its task. Wake the remaining
+    /// snapshot before propagating the panic, without retrying indefinitely.
     pub fn notify_one(&self) -> u64 {
         let prev = self.inner.epoch.fetch_add(1, Ordering::AcqRel);
         let next_epoch = prev.wrapping_add(1);
@@ -241,7 +243,9 @@ impl WaitQueue {
         };
         if let Some(waker) = one {
             let _callbacks = CallbackPanicGuard::enter();
-            let _ = CallbackPanicGuard::invoke(|| waker.wake());
+            if CallbackPanicGuard::invoke(|| waker.wake()).is_none() {
+                return self.notify_all();
+            }
         }
         next_epoch
     }
@@ -266,7 +270,7 @@ impl WaitQueueInner {
 /// decrements [`WaitQueue::waiter_count`] outside the waker drop, preventing stale waker accumulation.
 #[must_use = "the waker is removed when the registration is dropped"]
 pub struct WaitRegistration {
-    queue: Arc<WaitQueueInner>,
+    queue: Option<Arc<WaitQueueInner>>,
     slot_idx: usize,
     generation: u64,
 }
@@ -280,19 +284,28 @@ impl fmt::Debug for WaitRegistration {
     }
 }
 
-impl Drop for WaitRegistration {
-    fn drop(&mut self) {
+impl WaitRegistration {
+    /// True only when a notifier already took this generation. The callback
+    /// may still be in transit. Removing a live slot wins against selection.
+    pub(crate) fn take_notification(&mut self) -> bool {
+        let Some(queue) = self.queue.take() else {
+            return false;
+        };
         let removed = {
-            let mut guard = self.queue.lock_wakers();
+            let mut guard = queue.lock_wakers();
             let out = guard.remove(self.slot_idx, self.generation);
             if out.is_some() {
-                self.queue
-                    .waiters_len
-                    .store(guard.live_len, Ordering::Release);
+                queue.waiters_len.store(guard.live_len, Ordering::Release);
             }
             out
         };
-        drop(removed);
+        removed.is_none()
+    }
+}
+
+impl Drop for WaitRegistration {
+    fn drop(&mut self) {
+        self.take_notification();
     }
 }
 
@@ -370,7 +383,7 @@ impl Waiter {
         }
 
         Some(WaitRegistration {
-            queue: Arc::clone(&self.queue),
+            queue: Some(Arc::clone(&self.queue)),
             slot_idx,
             generation,
         })
@@ -550,6 +563,32 @@ mod tests {
                 already_advanced || woke_count == 1,
                 "lost wakeup: already_advanced={already_advanced}, woke_count={woke_count}"
             );
+        });
+    }
+
+    #[test]
+    #[cfg(all(loom, feature = "loom"))]
+    fn loom_selected_registration_transfers_on_concurrent_retirement() {
+        loom::model(|| {
+            let queue = WaitQueue::new();
+            let survivor = StdArc::new(AtomicUsize::new(0));
+            let mut other = queue
+                .waiter()
+                .register_scoped(CounterWaker::build(&survivor))
+                .unwrap();
+            let mut retiring = queue
+                .waiter()
+                .register_scoped(Waker::noop().clone())
+                .unwrap();
+            let notifier = queue.clone();
+            let thread = loom::thread::spawn(move || notifier.notify_one());
+            if retiring.take_notification() {
+                queue.notify_one();
+            }
+            thread.join().unwrap();
+            assert!(other.take_notification());
+            assert!(!other.take_notification());
+            assert_eq!(survivor.load(StdOrdering::SeqCst), 1);
         });
     }
 

@@ -59,7 +59,6 @@ use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use scandal::Waiter;
-use scandal::budget::SegmentBudget;
 use scandal::host::HostIoDriver;
 use scandal::io::{ByteRead, FetchPriority, IoScheduler, ReadBatchBuilder, ReadBatchStep};
 use scandal::kernel::ZoneGallop;
@@ -1677,20 +1676,14 @@ fn collect_data_segments_for_range(
 }
 
 /// Another driver may already own the read, or a grant may be unavailable.
-/// Snapshot both epochs before draining so a racing release cannot strand us.
+/// Snapshot before draining. The scheduler forwards a refund if funding fails.
 async fn drive_or_wait(scheduler: &Arc<IoScheduler>, driver: &dyn HostIoDriver, blocked: Waiter) {
     let demand = scheduler.driver_waiter();
-    let budget = scheduler.budget().map(SegmentBudget::waiter);
     if driver.drive_async(scheduler, 128).await != 0 {
         return;
     }
 
-    let progress = select(blocked.wait(), demand.wait());
-    if let Some(grant) = budget.filter(|_| scheduler.needs_driver()) {
-        let _ = select(progress, grant.wait()).await;
-    } else {
-        let _ = progress.await;
-    }
+    let _ = select(blocked.wait(), demand.wait()).await;
 }
 
 async fn fetch_raw_segments(

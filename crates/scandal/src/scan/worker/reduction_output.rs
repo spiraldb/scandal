@@ -91,7 +91,7 @@ impl ScanWorker {
         let context = &subtree.subtree_context;
         let count = self.planner.request.program().aggregates().len();
         if (0..count).any(|slot| context.residual_aggregate_rows.outstanding(slot)) {
-            self.registration.frontier.publish(subtree, None);
+            self.registration.publish(subtree, None);
         } else {
             self.stats.nodes_answered_from_metadata += 1;
             self.flush_telemetry();

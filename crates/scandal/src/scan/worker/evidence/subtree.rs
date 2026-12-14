@@ -404,7 +404,7 @@ impl ScanWorker {
         if let Some((subtree, _guard)) =
             self.apply_subtree_evidence(subtree, guard, evidence, applied)?
         {
-            self.registration.frontier.publish(subtree, None);
+            self.registration.publish(subtree, None);
         }
         Ok(())
     }

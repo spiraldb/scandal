@@ -6,6 +6,8 @@ pub(crate) use ahead::{InterestSink, ReadAheadLease};
 mod completion;
 mod demand;
 mod dispatch;
+mod drivers;
+pub use drivers::DispatchRegistration;
 mod flush;
 mod ready;
 mod reclaim;
@@ -33,7 +35,7 @@ use crate::io::scope::{IoScope, ScopeId};
 use crate::io::session::{IoSession, SessionId};
 use crate::io::types::{ByteRead, IoLimits, PhysicalRead, PhysicalReadId, PhysicalReadResult};
 use crate::kernel::ObjectLatencyProfile;
-use crate::sync::{WaitQueue, Waiter};
+use crate::sync::Waiter;
 
 pub use self::admission::IoResourceSnapshot;
 use self::demand::{DemandEntryState, StripeDemand};
@@ -161,7 +163,7 @@ impl Drop for ReadFormationGuard<'_> {
         // any subscriber to signal its departure. Retire only after all
         // restoration, publication and withdrawal callbacks are complete.
         if previous == 1 && !io.needs_driver() {
-            io.notify_driver();
+            io.drivers.idle();
         }
     }
 }
@@ -219,7 +221,7 @@ pub struct IoScheduler {
     in_flight_bytes: PaddedUsize,
     next_owner_id: AtomicU64,
     active_sessions: Arc<AtomicUsize>,
-    driver_queue: WaitQueue,
+    drivers: drivers::Drivers,
     orphan_epoch: PaddedU64,
     metadata_cache: Arc<crate::io::MetadataCache>,
 }
@@ -267,7 +269,7 @@ impl IoScheduler {
             in_flight_bytes: PaddedUsize(AtomicUsize::new(0)),
             next_owner_id: AtomicU64::new(1),
             active_sessions: Arc::new(AtomicUsize::new(0)),
-            driver_queue: WaitQueue::new(),
+            drivers: drivers::Drivers::default(),
             orphan_epoch: PaddedU64(AtomicU64::new(0)),
             metadata_cache: Arc::new(crate::io::MetadataCache::new()),
         }
@@ -705,16 +707,18 @@ impl IoScheduler {
         self.pending_fetches.0.load(Ordering::Acquire) != 0
     }
 
-    /// Epoch-checked [`Waiter`] notified whenever new formable demand arrives for the I/O driver.
+    /// Observe driver progress, including the end of provisional demand.
+    /// Capture before draining. A read blocked on funding arranges its own
+    /// refund wake. Cooperative workers can instead use [`Self::register_dispatch`].
     #[must_use]
     pub fn driver_waiter(&self) -> Waiter {
-        self.driver_queue.waiter()
+        self.drivers.observer()
     }
 
     /// Wakes any task waiting on [`Self::driver_waiter`] (for example when shutting down a shared
     /// multi-worker I/O pump).
     pub fn notify_driver(&self) {
-        let _ = self.driver_queue.notify_all();
+        self.drivers.ready();
     }
 
     /// Returns the known byte length of `object_id` if provided at registration or resolved via a `Suffix` read.

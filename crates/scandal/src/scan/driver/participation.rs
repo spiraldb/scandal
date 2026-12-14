@@ -5,8 +5,9 @@ use std::ops::Deref;
 use std::sync::Arc;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{Scan, SharedScan};
+use super::{Scan, SharedScan, SubtreeRanking};
 use crate::budget::segment_budget::InputProgressGuard;
+use crate::scan::frontier::{PartitionRun, PendingSubtree};
 use crate::scan::steal::WorkerDeque;
 use crate::sync::CallbackPanicGuard;
 
@@ -76,12 +77,41 @@ impl Drop for Scan {
 /// Keeps the deque registered through the entire handoff, including
 /// destruction of the worker's private continuations.
 pub(in crate::scan) struct WorkerRegistration {
+    published_subtree: bool,
     pub(in crate::scan) index: usize,
     pub(in crate::scan) shared_scan: Arc<SharedScan>,
     pub(in crate::scan) deque: Arc<WorkerDeque>,
     // Live from the beginning of Worker::drop through the final registry
     // decision. A synchronous wake cannot see a gap before backlog cleanup.
     pub(in crate::scan) handoff: Option<InputProgressGuard>,
+}
+
+impl WorkerRegistration {
+    pub(in crate::scan) fn publish(
+        &mut self,
+        subtree: PendingSubtree,
+        ranking: Option<&SubtreeRanking>,
+    ) {
+        self.published_subtree = true;
+        self.frontier.publish(subtree, ranking);
+    }
+
+    pub(in crate::scan) fn advance_prefix(&mut self, run: &Arc<PartitionRun>, next: u64) {
+        self.published_subtree |= self.frontier.advance_prefix(run, next);
+    }
+
+    pub(in crate::scan) fn retry_metadata_load(&mut self, subtree: PendingSubtree) {
+        self.published_subtree = true;
+        self.frontier.retry_metadata_load(subtree);
+    }
+
+    // The publisher owes a fallback, never a worker that merely saw a
+    // child it could not admit. Peers can claim it during this turn.
+    pub(in crate::scan) fn finish_publication(&mut self) {
+        if std::mem::take(&mut self.published_subtree) {
+            self.frontier.finish_publication();
+        }
+    }
 }
 
 impl Deref for WorkerRegistration {
@@ -105,6 +135,7 @@ impl SharedScan {
         let (index, deque) = self.steal_pool.try_register(cap)?;
         Some(WorkerRegistration {
             handoff: None,
+            published_subtree: false,
             index,
             shared_scan: Arc::clone(self),
             deque,
