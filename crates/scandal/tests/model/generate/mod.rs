@@ -5,6 +5,9 @@ use super::{
     Predicate, Schedule, Type, VERSION,
 };
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+
 mod table;
 mod variants;
 
@@ -16,8 +19,14 @@ use table::{aggregate, column, literal, value};
 pub use variants::flat;
 pub use variants::variants;
 
-/// Separate SplitMix streams for independent sets of choices.
+/// Separate SplitMix streams for independent sets of choices, unless a
+/// fuzzer supplies the bytes. See [`from_bytes`].
 pub struct Choices(u64);
+
+thread_local! {
+    /// Fuzzer bytes every stream reads in draw order while generating.
+    static BYTES: RefCell<Option<VecDeque<u8>>> = const { RefCell::new(None) };
+}
 
 impl Choices {
     pub fn schedule(seed: u64) -> Self {
@@ -25,6 +34,16 @@ impl Choices {
     }
 
     pub fn pick(&mut self, count: usize) -> usize {
+        // Hypothesis-style: just enough bytes for `count`, so mutations edit
+        // single decisions. Once exhausted, this stream's SplitMix continues.
+        let width = (usize::BITS - count.saturating_sub(1).leading_zeros()).div_ceil(8);
+        let fuzzed = BYTES.with_borrow_mut(|b| {
+            let b = b.as_mut().filter(|b| !b.is_empty())?;
+            Some((0..width).fold(0, |n, _| n << 8 | usize::from(b.pop_front().unwrap_or(0))))
+        });
+        if let Some(n) = fuzzed {
+            return n % count;
+        }
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut n = self.0;
         n = (n ^ (n >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -206,6 +225,19 @@ impl Swarm {
             }
         }
     }
+}
+
+/// A case whose early generator decisions read `bytes`; later ones continue
+/// SplitMix streams from the seed, an FNV-1a hash of `bytes`, which also
+/// drives PCT priorities and injected faults on replay.
+pub fn from_bytes(bytes: &[u8]) -> Case {
+    let seed = bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    BYTES.set(Some(bytes.iter().copied().collect()));
+    let case = case(seed);
+    BYTES.set(None);
+    case
 }
 
 pub fn case(seed: u64) -> Case {
