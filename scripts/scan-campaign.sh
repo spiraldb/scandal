@@ -22,7 +22,7 @@ if [[ ${GITHUB_ACTIONS:-} != true ]]; then
         unset CARGO_BUILD_BUILD_DIR
     fi
 fi
-unset SCANDAL_CASE SCANDAL_REDUCE SCANDAL_SAVE_CONTROLS SCANDAL_SCHEDULE_SEED
+unset SCANDAL_CASE SCANDAL_REDUCE SCANDAL_SAVE_CONTROLS
 root=${SCANDAL_CASE_DIR:-target/execution-failures}
 mkdir -p "$root"
 dir=$(mktemp -d "$(realpath "$root")/$mode.XXXXXX")
@@ -52,7 +52,7 @@ replay() {
         # recorded eight-row control and its one-row reduction belong here.
         jq -e --arg kind "$expected" --arg control "$3" --argjson rows "$4" '
             .case.control == $control and .failure.kind == $kind and
-            (.case.rows | length) == $rows and (.events | length) > 0
+            (.case.columns[0].values | length) == $rows and (.events | length) > 0
         ' "$path" >/dev/null
     fi
     log="$dir/${path##*/}.log"
@@ -97,11 +97,6 @@ run=${GITHUB_RUN_NUMBER:?set GITHUB_RUN_NUMBER to the recorded workflow run numb
 if [[ $mode == develop ]]; then
     start=$((run * 1000000 + 400000))
     count=2000
-    export SCANDAL_SCHEDULE_START="$start" SCANDAL_SCHEDULE_COUNT=10000
-    echo "schedule start=$start count=10000 per property" | tee -a "$dir/context.log"
-    timeout -k 5s 8m "${test_cmd[@]}" --test schedule_replay -- --nocapture 2>&1 | tee "$dir/schedule.log"
-    grep -q '^test result: ok. 2 passed; 0 failed;' "$dir/schedule.log"
-    echo "seeds=$start..=$((start+9999)) executed=10000 per property (normal and cancellation)" >>"$dir/schedule.log"
 else
     [[ ${SHARD:?expected shard 0 to 3} =~ ^[0-3]$ ]]
     start=$((run * 1000000 + SHARD * 100000))

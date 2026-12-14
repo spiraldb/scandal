@@ -1,0 +1,159 @@
+//! Plan-facing leaves, field tables, zone sources and lazy files.
+
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use scandal::compile::evidence::ZoneFacts;
+use scandal::format::ExpansionRequest;
+use scandal::io::{FetchPriority, IoIntent, IoRequest, ReadTarget};
+use scandal::plan::{
+    BoundExpression, DecodeCx, ExpansionScope, FieldMask, FieldMaskOps, FieldSource, IoCx,
+    LazyNode, LeafNode, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSource,
+};
+use vortex_array::ArrayRef;
+use vortex_array::dtype::DType;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+
+use super::codec::{Field, array, parse};
+
+pub(super) const FOOTER: &[u8] = b"OPEN";
+
+#[derive(Debug)]
+pub(super) struct Page {
+    pub(super) target: ReadTarget,
+    pub(super) field: Field,
+    pub(super) dtype: DType,
+    pub(super) count: usize,
+}
+
+impl LeafNode for Page {
+    fn row_count(&self) -> u64 {
+        self.count as u64
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
+        if !rows.is_empty() {
+            out.push(IoRequest::new(
+                self.target,
+                IoIntent::Fetch(FetchPriority::Normal),
+            ));
+        }
+    }
+
+    fn decode(
+        &self,
+        rows: &RowSet,
+        bufs: &ReadBuffers,
+        _: &mut DecodeCx<'_>,
+    ) -> VortexResult<ArrayRef> {
+        let mut selected = Vec::new();
+        if !rows.is_empty() {
+            let bytes = bufs
+                .get(&self.target)
+                .ok_or_else(|| vortex_err!("missing page {:?}", self.target))?
+                .as_host();
+            let cells = parse(self.field, bytes.as_slice())?;
+            if cells.len() != self.count {
+                vortex_bail!("wrong page size for {:?}", self.target);
+            }
+            for run in rows.to_runs_vec() {
+                if run.end > self.row_count() {
+                    vortex_bail!("row range {run:?} exceeds page {:?}", self.target);
+                }
+                let to = |x: u64| usize::try_from(x).map_err(|_| vortex_err!("row"));
+                selected.extend_from_slice(&cells[to(run.start)?..to(run.end)?]);
+            }
+        }
+        Ok(array(self.field, selected))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Fields {
+    pub(super) dtype: DType,
+    pub(super) columns: Vec<Arc<Plan>>,
+}
+
+impl FieldSource for Fields {
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+            .into_iter()
+            .map(|i| (i, Arc::clone(&self.columns[i])))
+            .collect())
+    }
+}
+
+/// Exact statistics for every column, over the child's physical rows.
+#[derive(Debug)]
+pub(super) struct Zones {
+    pub(super) bounds: ZoneBounds,
+    pub(super) facts: Vec<(BoundExpression, Arc<ZoneFacts>)>,
+}
+
+impl ZoneSource for Zones {
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.bounds.clone()
+    }
+
+    fn resident_zone_facts(
+        &self,
+        input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        Ok(self
+            .facts
+            .iter()
+            .find(|(e, _)| Some(e) == input)
+            .map(|(_, f)| Arc::clone(f)))
+    }
+}
+
+/// Opens its child after reading a footer through the scan's own I/O.
+#[derive(Debug)]
+pub(super) struct Open {
+    pub(super) plan: Arc<Plan>,
+    pub(super) target: ReadTarget,
+    pub(super) opaque: bool,
+}
+
+impl LazyNode for Open {
+    fn expansion_scope(&self) -> ExpansionScope {
+        if self.opaque {
+            ExpansionScope::Independent
+        } else {
+            ExpansionScope::Inherited
+        }
+    }
+
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.plan.row_domain().estimated_rows())
+    }
+
+    fn dtype(&self) -> &DType {
+        self.plan.dtype()
+    }
+
+    fn expand<'a>(
+        &'a self,
+        _: &'a ExpansionRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        Box::pin(async move {
+            let buffers = io.fetch([self.target]).await?;
+            let footer = buffers
+                .get(&self.target)
+                .ok_or_else(|| vortex_err!("missing footer"))?;
+            if footer.as_host().as_slice() != FOOTER {
+                vortex_bail!("wrong footer at {:?}", self.target);
+            }
+            Ok(Arc::clone(&self.plan))
+        })
+    }
+}

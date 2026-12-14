@@ -1,31 +1,123 @@
 //! Scalar reference. No engine types, expression evaluator or masks.
-use super::{Case, Check, Control, Direction, Finding, Kind, Output, Predicate};
+use std::cmp::Ordering;
 
-fn evaluate(predicate: &Predicate, score: Option<i32>) -> Option<bool> {
+use super::{
+    Case, Check, Control, Direction, Finding, Float, FloatOrder, Kind, Node, Op, Output, Predicate,
+    Value,
+};
+
+/// Compare under the host's float order (vortex `FloatOrder`). Integers and
+/// strings always use their natural (byte) order. For floats:
+/// - `TotalOrder` (vortex scalars and statistics): `f64::total_cmp` on bits,
+///   so `-0 < +0`, and NaNs order by sign and payload (negative NaNs below
+///   `-inf`, positive NaNs above `+inf`), equal only when bitwise equal.
+/// - `ZerosEqual` (DataFusion): `-0 = +0`, NaNs as in `TotalOrder`.
+/// - `Canonical` (DuckDB, Spark, Polars): `-0 = +0`, every NaN equals every
+///   other NaN and is greater than all non-NaN values.
+/// - `Ieee754` (PyArrow): `-0 = +0`, any comparison with NaN is false
+///   except `!=`, which is true.
+///
+/// Zone statistics are always total-order; pruning and dictionary pushdown
+/// must still agree with this rule. A difference is an engine bug.
+pub fn compare(order: FloatOrder, op: Op, value: &Value, literal: &Value) -> bool {
+    let ordering = match (value, literal) {
+        (Value::F64(Float(x)), Value::F64(Float(y))) => {
+            let zero = |v: f64| if v == 0.0 { 0.0 } else { v };
+            match order {
+                FloatOrder::TotalOrder => Some(x.total_cmp(y)),
+                FloatOrder::ZerosEqual => Some(zero(*x).total_cmp(&zero(*y))),
+                FloatOrder::Canonical => Some(match (x.is_nan(), y.is_nan()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    _ => x.partial_cmp(y).expect("not NaN"),
+                }),
+                FloatOrder::Ieee754 => x.partial_cmp(y),
+            }
+        }
+        _ => Some(value.cmp(literal)),
+    };
+    let Some(order) = ordering else {
+        return op == Op::Ne;
+    };
+    match op {
+        Op::Lt => order == Ordering::Less,
+        Op::Le => order != Ordering::Greater,
+        Op::Eq => order == Ordering::Equal,
+        Op::Ne => order != Ordering::Equal,
+        Op::Ge => order != Ordering::Less,
+        Op::Gt => order == Ordering::Greater,
+    }
+}
+
+/// Three-valued logic. `None` is SQL NULL.
+pub fn evaluate(
+    order: FloatOrder,
+    predicate: &Predicate,
+    row: &dyn Fn(usize) -> Option<Value>,
+) -> Option<bool> {
     match predicate {
-        Predicate::Less(x) => score.map(|s| s < *x),
-        Predicate::AtLeast(x) => score.map(|s| s >= *x),
-        Predicate::IsNull => Some(score.is_none()),
-        Predicate::And(a, b) => match (evaluate(a, score), evaluate(b, score)) {
+        Predicate::Cmp(c, op, literal) => row(*c).map(|v| compare(order, *op, &v, literal)),
+        Predicate::IsNull(c) => Some(row(*c).is_none()),
+        Predicate::And(a, b) => match (evaluate(order, a, row), evaluate(order, b, row)) {
             (Some(false), _) | (_, Some(false)) => Some(false),
             (Some(true), Some(true)) => Some(true),
             _ => None,
         },
-        Predicate::Or(a, b) => match (evaluate(a, score), evaluate(b, score)) {
+        Predicate::Or(a, b) => match (evaluate(order, a, row), evaluate(order, b, row)) {
             (Some(true), _) | (_, Some(true)) => Some(true),
             (Some(false), Some(false)) => Some(false),
             _ => None,
         },
+        Predicate::Not(a) => evaluate(order, a, row).map(|b| !b),
+    }
+}
+
+/// Absolute positions that survive every ancestor selection and delete.
+fn live(node: &Node, base: usize, out: &mut Vec<usize>) {
+    match node {
+        Node::Columns { rows, .. } => out.extend(base..base + rows),
+        Node::Empty => {}
+        Node::Partitions(children) => {
+            let mut start = base;
+            for child in children {
+                live(child, start, out);
+                start += child.rows();
+            }
+        }
+        Node::Zoned { child, .. } | Node::Lazy { child, .. } => live(child, base, out),
+        Node::Selected {
+            include,
+            rows,
+            child,
+        } => {
+            let first = out.len();
+            live(child, base, out);
+            let kept = out.split_off(first);
+            out.extend(
+                kept.into_iter()
+                    .filter(|r| rows.contains(&(r - base)) == *include),
+            );
+        }
+        Node::Deleted { rows, child } => {
+            let first = out.len();
+            live(child, base, out);
+            let kept = out.split_off(first);
+            out.extend(kept.into_iter().filter(|r| !rows.contains(&(r - base))));
+        }
     }
 }
 
 pub fn eligible(c: &Case) -> Vec<Output> {
+    let mut positions = Vec::new();
+    live(&c.plan, 0, &mut positions);
     let mut rows = Vec::new();
-    for (i, row) in (0_u32..).zip(&c.rows) {
-        if !c.deletes.contains(&(i as usize)) && evaluate(&c.predicate, row.score) == Some(true) {
+    for i in positions {
+        let cell = |column: usize| c.columns[column].values[i].clone();
+        if evaluate(c.float_order, &c.predicate, &cell) == Some(true) {
             rows.push(Output {
-                ordinal: c.ordinal.then_some(i),
-                payload: row.payload,
+                ordinal: c.ordinal.then(|| u32::try_from(i).expect("bounded rows")),
+                values: c.projection.iter().map(|&p| cell(p)).collect(),
             });
         }
     }
@@ -57,13 +149,17 @@ pub fn check(c: &Case, actual: &[Output], cancelled: bool) -> Check<()> {
                 "expected payload control requires ordered output",
             ));
         }
-        let Some(row) = allowed.first_mut() else {
-            return Err(Finding::new(
-                Kind::Harness,
-                "payload control has no witness",
-            ));
-        };
-        row.payload = Some(row.payload.map_or(0, |x| x.wrapping_add(1)));
+        let row = &mut allowed[0];
+        match row.values.first_mut() {
+            Some(value) => {
+                *value = if value.is_some() {
+                    None
+                } else {
+                    Some(Value::I32(0))
+                }
+            }
+            None => row.ordinal = row.ordinal.map(|o| o.wrapping_add(1)),
+        }
     }
     if c.direction == Direction::Unordered {
         // Remove a single occurrence. Even with LIMIT, an emitted duplicate

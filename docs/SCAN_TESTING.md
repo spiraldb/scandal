@@ -1,6 +1,6 @@
 # Replaying scan execution
 
-The `generated_execution` integration test builds a fresh virtual object and scan per case. It runs alongside the existing `schedule_replay` tests. The two suites have independent seed ranges. Run the commands below from the workspace root.
+The `generated_execution` integration test builds a fresh virtual object and scan per case. Run the commands below from the workspace root.
 
 ## Run a range
 
@@ -9,7 +9,9 @@ SCANDAL_CASE_START=10000 SCANDAL_CASE_COUNT=1000 SCANDAL_CASE_DIR="$PWD/target/c
   cargo test --profile ci --locked -p scandal --test generated_execution generated_cases -- --exact --nocapture
 ```
 
-The default range is 0 through 31. Each seed runs a plain reference layout, a neighbor that changes one choice and the generated layout. A subset of nonempty inputs adds cancellation after issue. Each run gets its own scalar check. Ordered output must equal the required prefix, including nulls and duplicates. An unordered LIMIT may take any eligible submultiset of the requested size. Each position in the JSON rows is an original source ordinal. Cuts and deletes refer to those positions. The worked fixture encodes a through d as 97 through 100.
+The default range is 0 through 31. Each seed runs a plain reference layout, a neighbor that changes one choice and the generated layout. A subset of nonempty inputs adds cancellation after issue. Each run gets its own scalar check. Ordered output must equal the required prefix, including nulls and duplicates. An unordered LIMIT may take any eligible submultiset of the requested size.
+
+A case (format `VERSION` 2) is a logical table of 2 to 4 nullable `I32`, `F64` or `Utf8` columns and a `plan` tree over its rows: `Columns` leaves with per-field page cuts and dictionaries, `Partitions` (children may be empty), `Empty`, `Zoned` (exact statistics), `Selected` (query restriction), `Deleted` (stored deletes) and `Lazy` (opens after reading a footer through the host). Positions inside a node are relative to that node. Output ordinals are absolute table positions. Each seed first draws a swarm of allowed node kinds, types, operators and connectives, so most cases exercise a few features heavily. The predicate compares any column with literals near the data. Floats follow the engine's default total order (`oracle::compare`): `-0.0 < +0.0` and NaN is greater than infinity. Under `schedule.pct` the whole run uses random per-entity priorities with demotion at `change_points` and on every yield. The campaign summary's `generated` map counts the features each generated case reached. The worked fixture encodes a through d as 97 through 100.
 
 Use one output directory per concurrent shard and feature configuration. `progress.json` is replaced before each variant and at successful completion. A stopped process can leave an inconclusive input there. Extract it with `jq -e '.pending.input' progress.json > interrupted.json` and replay it. Investigate the original stop even if another run succeeds. An event budget overrun is retried once with twice the bound. Exhaustion remains a failure to establish progress.
 
@@ -72,7 +74,7 @@ PR tests run the fixed corpus and small properties. The controls job checks both
 scripts/scan-campaign.sh replay /path/to/execution/controls.XXXXXX
 ```
 
-Develop runs both legacy properties on 10,000 seeds and the new runner on 2,000. Each nightly shard runs 20,000 new seeds. Both include fixed ownership tests. The workflow reserves a million seeds per run number. Shards 0 through 3 start at offsets 0, 100,000, 200,000 and 300,000. Develop starts at 400,000. Reruns preserve the range and separate artifacts by attempt. Weekly checks run host, adapter and concurrency tests. Set `SCANDAL_LARGE_FORMATS=1` to reproduce the weekly 1,021-row cases with ragged final groups. The DuckDB writer and extension are covered in ordinary CI. Retention is 14 days for PR records and 30 days for separate campaigns.
+Develop runs the generator on 2,000 seeds. Each nightly shard runs 20,000 new seeds. Both include fixed ownership tests. The workflow reserves a million seeds per run number. Shards 0 through 3 start at offsets 0, 100,000, 200,000 and 300,000. Develop starts at 400,000. Reruns preserve the range and separate artifacts by attempt. Weekly checks run host, adapter and concurrency tests. Set `SCANDAL_LARGE_FORMATS=1` to reproduce the weekly 1,021-row cases with ragged final groups. The DuckDB writer and extension are covered in ordinary CI. Retention is 14 days for PR records and 30 days for separate campaigns.
 
 Read `summary.log` for a successful range. Every generated variant must validate and execute or the run fails. Variant counts include zeros. Interaction counts overlap. A pending input, a timeout or a reduction that fails to replay is never evidence of a pass. Preserve the original trace and metadata, group repeated failures by property, first different observation and causal order, and promote a small reproducible example into an ordinary named test. Keep engine corrections separate.
 
