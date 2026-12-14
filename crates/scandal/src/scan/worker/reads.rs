@@ -203,10 +203,14 @@ impl ScanWorker {
                 ..
             } = resume_point
         {
+            let scope = self
+                .planner
+                .residuals(&execution.satisfaction_by_slot)
+                .outstanding(order[*step], active_rows);
             ReadDependencies::collect_optional(&mut reqs, |out| {
-                execution.collect_reads(program, codes_plan, active_rows, out)?;
+                execution.collect_reads(program, codes_plan, &scope, out)?;
                 for validity in ancestor_validities {
-                    execution.collect_reads(program, validity, active_rows, out)?;
+                    execution.collect_reads(program, validity, &scope, out)?;
                 }
                 Ok(())
             });

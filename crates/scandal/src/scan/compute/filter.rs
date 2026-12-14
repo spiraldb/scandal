@@ -311,14 +311,10 @@ pub(crate) fn apply_dict_codes_filter(
     buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
-    let codes_arr = decode_column_plan(
-        execution,
-        snapshot,
-        codes_plan,
-        active_rows,
-        buffers,
-        exec_ctx,
-    )?;
+    let scope = snapshot
+        .residuals(&execution.satisfaction_by_slot)
+        .outstanding(c_idx, active_rows);
+    let codes_arr = decode_column_plan(execution, snapshot, codes_plan, &scope, buffers, exec_ctx)?;
     let len = codes_arr.len();
     let val_mask = if let Some(gens) = &snapshot.conjunct_dyn_gens
         && let Some(Some(cur_gen)) = gens.get(c_idx)
@@ -335,14 +331,7 @@ pub(crate) fn apply_dict_codes_filter(
     };
     let mut mask = crate::kernel::eval_codes_mask(&codes_arr, &val_mask, exec_ctx)?;
     for val_plan in ancestor_validities {
-        let anc_arr = decode_column_plan(
-            execution,
-            snapshot,
-            val_plan,
-            active_rows,
-            buffers,
-            exec_ctx,
-        )?;
+        let anc_arr = decode_column_plan(execution, snapshot, val_plan, &scope, buffers, exec_ctx)?;
         let anc_mask = anc_arr
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
@@ -355,6 +344,27 @@ pub(crate) fn apply_dict_codes_filter(
         .checked_div(len)
         .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
     snapshot.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
+    if scope.len() < active_rows.len() {
+        // Never cache a scoped code array under the complete live selection.
+        if surv < len {
+            let matches = narrow_active_rows(&scope, &mask, surv);
+            let payload = FieldDemand::payload(program, &execution.morsel);
+            let live = LiveInputs::new(
+                program,
+                &payload,
+                snapshot.residuals(&execution.satisfaction_by_slot),
+                Some(c_idx),
+                &execution.morsel.plan,
+            );
+            *active_rows = live.apply_scoped_matches(
+                &mut execution.decode_cache.col_cache,
+                active_rows,
+                &scope,
+                &matches,
+            );
+        }
+        return Ok(!active_rows.is_empty());
+    }
     if surv == 0 {
         return Ok(false);
     }

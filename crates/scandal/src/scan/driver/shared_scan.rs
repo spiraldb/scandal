@@ -251,6 +251,7 @@ impl SharedScan {
                 dictionaries: Default::default(),
                 ewma: execution_config.ewma.unwrap_or_default(),
                 row_idx_offset: options.row_idx_offset,
+                partial_dictionary_evaluation: options.partial_dictionary_evaluation,
                 reverse_rows: output.is_reverse_rows(),
                 unnest_max_rows: request
                     .program()
